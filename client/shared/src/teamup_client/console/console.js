@@ -751,16 +751,18 @@ async function refreshRoom(before) {
       if (!valid()) throw new Error("Room read superseded");
       return result;
     });
-    if (!valid()) return;
+    if (!valid()) return false;
     state.chat = page;
     if (JSON.stringify(previous) !== JSON.stringify(page)) {
       renderChat({prepend: Boolean(before) && !reset, reset});
     }
+    return page.state !== "unavailable";
   } catch {
     if (valid()) {
       state.chat = {state:"unavailable", messages:[]};
       renderChat();
     }
+    return false;
   } finally {
     if (state.roomRead?.request === request) state.roomRead = null;
   }
@@ -1093,8 +1095,12 @@ async function refresh() {
       displayWorkspace();
       const visibleRead = applyWorkspace(snapshot);
       if (finishingUpdate) {
-        await visibleRead;
+        const current = await visibleRead;
         if (request !== workspaceRequest) return;
+        if (current === false) {
+          showConnection({connection: "connecting"});
+          return;
+        }
         showConnection(snapshot, {clear: false});
       }
       if (!readOnly()) void refreshAdminEntry(request);

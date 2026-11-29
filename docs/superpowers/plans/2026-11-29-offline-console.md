@@ -17,5 +17,6 @@
 | NS-24A–B | The profile signs in as someone else or Forget runs before the desktop has loaded its grant. | The old grant cannot open the saved Workspace. Forget removes the Client-side admission as well as the Keychain copy. |
 | NS-25 | A successful task read is held while a membership leaves and the Workspace revalidates. | Releasing the old response cannot show or repopulate its tasks, including after another disconnect. |
 | NS-26A | The native restore cycle exhausts its first deadline while a valid offline grant is available. | A later Workspace poll starts a new cycle. An expired grant or definitive rejection does not keep starting cycles. |
-| NS-26B | A saved transcript has no live delta pages, a task page is missing, or the selected room is slow to refresh. | Cached content stays visible, pagination ends at the saved boundary, and Updating stays until the current pane clears its refresh. |
+| NS-26B | A saved transcript has no live delta pages, a task page is missing, or the selected room is slow to refresh. | Cached content stays visible, pagination ends at the saved boundary, and Updating stays until the current pane refreshes successfully or returns a definitive access denial. |
 | NS-27 | A write waits for an account check while another request observes account revocation. | The late check cannot dispatch the write or reopen the cache. |
+| NS-28 | The app quits after Server revocation and the previously active Client still owns IPC. | Reopen the same pending sign-in endpoint without starting a competing Client. |

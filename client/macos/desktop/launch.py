@@ -235,9 +235,12 @@ def ensure_console(config, client, state_dir):
         ):
             status = console_state(value)
             running = live_socket(socket_path)
-            if record.get("socket") is None and running is None:
-                if status == "sign_in_required":
-                    return value
+            recorded_socket = record.get("socket")
+            if status == "sign_in_required" and (
+                recorded_socket is None or recorded_socket == list(running or ())
+            ):
+                return value
+            if recorded_socket is None and running is None:
                 raise LaunchError(
                     "TeamUp Client is still waiting for sign-in but its Console did not respond. "
                     "Try opening TeamUp again."

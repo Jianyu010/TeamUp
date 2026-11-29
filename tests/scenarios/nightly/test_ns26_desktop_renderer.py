@@ -25,6 +25,9 @@ def test_native_restore_retries_only_while_appropriate():
               const native = {exports:{}};
               const statuses = [];
               const grants = [];
+              let statusReads = 0;
+              let retryStarted;
+              const retried = new Promise(resolve => {retryStarted=resolve});
               let timer;
               const timeout = AbortSignal.timeout;
               AbortSignal.timeout = () => (timer = new AbortController()).signal;
@@ -36,10 +39,12 @@ def test_native_restore_retries_only_while_appropriate():
                   }},
                   "./console-protocol.cjs": {
                     async requestPrivateLogin(_endpoint, credentials, _signal, grant) {
-                      if (!credentials) return {
-                        result:{state:"sign_in_required",remember_scope:"scope",offline_supported:true}
-                      };
+                      if (!credentials) {
+                        statusReads++;
+                        return {result:{state:"sign_in_required",remember_scope:"scope",offline_supported:true}};
+                      }
                       grants.push(grant);
+                      if (grants.length === 2) retryStarted();
                       return statuses.shift();
                     },
                     async requestPrivateForget(_endpoint, grant) { grants.push(grant ?? "profile"); },
@@ -55,7 +60,9 @@ def test_native_restore_retries_only_while_appropriate():
                 await manager.restore(first);
                 const firstCycle = grants.length;
                 manager.workspace(first, 200, offline);
-                await manager.restore(first);
+                await Promise.race([retried, new Promise((_, reject) =>
+                  setTimeout(() => reject(new Error("Workspace polling did not restart saved sign-in")), 800)
+                )]);
                 const secondCycle = grants.length;
 
                 const expired = {loginSocket:"fixture-two"};
@@ -63,14 +70,14 @@ def test_native_restore_retries_only_while_appropriate():
                 await manager.restore(expired);
                 manager.workspace(expired, 200, {...offline,offline_expires_at:0});
                 await Promise.resolve();
-                const afterExpiry = grants.length;
+                const afterExpiry = [grants.length, statusReads];
 
                 const refused = {loginSocket:"fixture-three"};
                 statuses.push({status:401,result:{state:"wrong_credentials"}});
                 await manager.restore(refused);
                 manager.workspace(refused, 200, offline);
                 await Promise.resolve();
-                const afterDenial = grants.length;
+                const afterDenial = [grants.length, statusReads];
 
                 let unblock;
                 let started;
@@ -96,8 +103,8 @@ def test_native_restore_retries_only_while_appropriate():
         assert outcome == {
             "firstCycle": 1,
             "secondCycle": 2,
-            "afterExpiry": 3,
-            "afterDenial": 4,
+            "afterExpiry": [3, 3],
+            "afterDenial": [4, 4],
             "grants": ["a" * 43] * 4 + ["profile"],
         }
 
@@ -112,6 +119,7 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
     phase = "connecting"
     workspace_requests = []
     held = []
+    available = False
     task = {
         "task_id": "task", "title": "Saved task", "task_number": "1",
         "participant_member_ids": [], "addressed_member_ids": [], "visible_to": ["reader"],
@@ -142,8 +150,10 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
                     "messages": [{"id": "1", "sender": "Reader", "text": "Saved message"}],
                 })
             case "/api/tasks":
-                if phase == "live":
+                if phase == "live" and not available:
                     held.append(route)
+                elif phase == "live":
+                    respond(route, {"state": "ready", "tasks": [{**task, "title": "Current task"}], "next_after": None})
                 elif "after" in params:
                     respond(route, {"state": "unavailable"})
                 else:
@@ -197,7 +207,12 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
             page.wait_for_timeout(100)
         assert held
         expect(connection).to_have_text("Updating")
-        for route in held:
+        first_attempt = held[:]
+        for route in first_attempt:
+            respond(route, {"state": "unavailable"})
+        expect(connection).to_have_text("Connecting")
+        available = True
+        for route in held[len(first_attempt):]:
             respond(route, {"state": "ready", "tasks": [{**task, "title": "Current task"}], "next_after": None})
         expect(connection).to_have_text("Live")
         expect(page.locator("#task-lanes")).to_contain_text("Current task")

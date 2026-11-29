@@ -123,7 +123,7 @@ export function taskPanel(context) {
       more.hidden = true;
       status.textContent = problem === "board_ack_required"
         ? errors[problem] : "Room tasks are unavailable to your current sessions.";
-      return;
+      return problem !== "unavailable";
     }
     const data = Array.from(new Map(items.map((task) => [task.task_id, task])).values());
     const actor = context.actor();
@@ -131,10 +131,11 @@ export function taskPanel(context) {
     const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
     const key = JSON.stringify([finished, actor?.id, actor?.member_id, sessionMembers, data]);
     more.hidden = next === null;
-    if (key === signature && !force) return;
+    if (key === signature && !force) return true;
     signature = key;
     if (!busy) status.textContent = "";
     render(data, sessions, actor);
+    return true;
   }
 
   function changeActor() {
