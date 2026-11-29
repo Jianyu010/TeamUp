@@ -24,6 +24,9 @@ class Notices:
     def sessions(self):
         return []
 
+    def last_contact(self, _scope):
+        return None
+
 
 class Upstream:
     def __init__(self):

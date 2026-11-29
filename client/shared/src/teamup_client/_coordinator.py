@@ -4,10 +4,12 @@ import json
 import re
 import secrets
 import sqlite3
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 
+from ._catch_up import Backlog, Contact, catch_up_notice, select_rooms
 from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
 from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
@@ -303,6 +305,7 @@ class Session:
     room_name_lookup: asyncio.Lock = field(default_factory=asyncio.Lock)
     room_name_retry_at: dict[str, float] = field(default_factory=dict)
     workers: list = field(default_factory=list)
+    contact: Contact = field(default_factory=Contact)
 
     @property
     def identity(self):
@@ -370,6 +373,7 @@ class Coordinator:
         self._notice_output = notice_output
         self._notifier = notifier
         self._drivers = drivers
+        self._clock = time.time
         self._static = {
             binding.binding_key: (binding.harness_instance_id, binding.session_key)
             for binding in config.bindings
@@ -422,6 +426,7 @@ class Coordinator:
         session = Session(
             binding, scope, self._revision, member_id=member, owner_id=owner,
             retirement_generation=retirement,
+            contact=Contact(last_contact=self._notices.last_contact(scope)),
         )
         if member is None and not self._signed_in_console:
             session.identity_ready.set()
@@ -1504,12 +1509,13 @@ class Coordinator:
 
     async def _watch_stream(self, binding, session, lines):
         request = partial(self._bound_request, session, session.revision)
+        contact = session.contact
         if self._room_commands is None:
-            await self._drain_with_hints(binding, session, lines, request)
+            await self._drain_with_hints(binding, session, lines, request, contact)
             return
         recovery = asyncio.create_task(self._room_commands.retry_pending(self._binding(session)))
         try:
-            await self._drain_with_hints(binding, session, lines, request)
+            await self._drain_with_hints(binding, session, lines, request, contact)
         finally:
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
@@ -1579,11 +1585,22 @@ class Coordinator:
         self._require_binding(session, revision)
         return result
 
-    async def _drain_with_hints(self, binding, session, lines, request):
+    async def _drain_with_hints(self, binding, session, lines, request, contact=None):
         wake = session.inbox_changed
         reminder_wake = asyncio.Event()
         room_wake = asyncio.Event()
-        reader = asyncio.create_task(self._read_hints(lines, wake, reminder_wake, room_wake))
+        heard = backlog = None
+        if contact is not None:
+            # Every SSE line, keepalives included, proves the Server is reachable.
+            since, opened, backlog = contact.last_contact, self._clock(), Backlog()
+
+            def heard():
+                if contact.heard(self._clock()):
+                    self._save_contact(session)
+
+        reader = asyncio.create_task(
+            self._read_hints(lines, wake, reminder_wake, room_wake, heard=heard)
+        )
         reminders = asyncio.create_task(
             self._watch_task_reminders(binding, reminder_wake, request)
         )
@@ -1593,7 +1610,13 @@ class Coordinator:
         try:
             while True:
                 wake.clear()
-                await self._drain(binding.member_token, session, request)
+                await self._drain(binding.member_token, session, request, backlog)
+                if backlog is not None:
+                    assert contact is not None
+                    if contact.resumed(since, opened, self._clock(), backlog):
+                        self._record_catch_up(session)
+                    self._save_contact(session)
+                    backlog = None
                 if reader.done():
                     await reader
                     return
@@ -1603,6 +1626,14 @@ class Coordinator:
             reminders.cancel()
             room_notices.cancel()
             await asyncio.gather(reader, reminders, room_notices, return_exceptions=True)
+            if contact is not None and contact.lost(self._clock()):
+                self._save_contact(session)
+
+    def _save_contact(self, session):
+        if (at := session.contact.last_contact) is not None:
+            # Losing this record only weakens restart detection; never stop the stream.
+            with suppress(sqlite3.Error):
+                self._notices.save_contact(session.scope, at)
 
     async def _watch_room_notices(self, binding, session, wake, request):
         def record(notice):
@@ -1646,11 +1677,13 @@ class Coordinator:
                 await asyncio.sleep(delay)
 
     @staticmethod
-    async def _read_hints(lines, *wakes):
+    async def _read_hints(lines, *wakes, heard=None):
         event = ""
         data = False
         try:
             async for line in lines:
+                if heard is not None:
+                    heard()
                 if not line:
                     if event == "inbox_changed" and data:
                         for wake in wakes:
@@ -1664,7 +1697,7 @@ class Coordinator:
             for wake in wakes:
                 wake.set()
 
-    async def _drain(self, token, session, request):
+    async def _drain(self, token, session, request, backlog=None):
         scope = session.scope
         after = 0
         limit = 100
@@ -1693,6 +1726,8 @@ class Coordinator:
                     raise unavailable()
                 event_id = event["event_id"]
                 after = event_id
+                if backlog is not None and event["kind"] in ("message", "mention"):
+                    backlog.add(event)
                 if event["kind"] == "message":
                     ordinary.append(event_id)
                     continue
@@ -1884,6 +1919,7 @@ class Coordinator:
                             scope, notice["event_id"], state
                         )
                     control_waiting = await self._deliver_room_notices(binding, session)
+                    await self._deliver_catch_up(binding, session)
                     if control_waiting and self._leases.get(session.identity) is not None:
                         with suppress(TimeoutError):
                             await asyncio.wait_for(session.harness_changed.wait(), timeout=5)
@@ -1979,6 +2015,77 @@ class Coordinator:
                 if isinstance(leadership, dict) and is_uuid(leadership.get("acting_member_id")):
                     return leadership["acting_member_id"]
         return None
+
+    def _catch_up_admits(self, session, room_id):
+        # Like a room control notice: no sender, so a senders list excludes it.
+        return self._wake_allowed(session, {"room_id": room_id, "sender_member_id": None})
+
+    def _record_catch_up(self, session):
+        """Record the catch-up notice as soon as the first drain finishes.
+
+        Recording before any mention from the backlog reaches the harness keeps
+        the notice from landing behind a cursor the agent has already advanced.
+        """
+        contact = session.contact
+        pending = contact.pending
+        assert pending is not None
+        admits = partial(self._catch_up_admits, session)
+        rooms = select_rooms(pending.rooms, admits)
+        # Each mention is delivered on its own; an all-mention backlog needs no summary.
+        # The ID covers every admitted room, not just the listed ones.
+        event_id = max(
+            (entry.last_event_id for room_id, entry in pending.rooms.items() if admits(room_id)),
+            default=0,
+        )
+        if not rooms or not event_id:
+            contact.pending = None
+            return
+        # Names come from the local cache only: no Server round trip on this path.
+        names = {room_id: self._notices.room_name(session.scope, room_id) for room_id, _ in rooms}
+        notice = catch_up_notice(event_id, pending, rooms, names)
+        try:
+            recorded = self._notices.record_local_notice(
+                session.scope, notice, replaces=pending.replaces
+            )
+        except sqlite3.Error:
+            recorded = False
+        if not recorded:
+            contact.pending = None
+            return
+        pending.notice = notice
+        self._notice_output.emit({key: val for key, val in notice.items() if key != "text"})
+        session.harness_changed.set()
+
+    async def _deliver_catch_up(self, binding, session):
+        """Hand the session at most one catch-up prompt for the latest reconnect."""
+        contact = session.contact
+        pending = contact.pending
+        if pending is None or pending.notice is None:
+            return
+        if self._clock() > pending.deadline:
+            # No harness attached in time; the notice stays in teamup_notifications.
+            contact.pending = None
+            return
+        lease = self._leases.get(session.identity)
+        if lease is None:
+            return
+        driver = self._drivers.get(lease.kind)
+        if driver is None:
+            contact.pending = None
+            return
+        if session.member_id is not None:
+            await self._verify_member(session)
+        self._require_binding(session)
+        if contact.pending is not pending or self._leases.get(session.identity) is not lease:
+            return
+        contact.pending = None
+        notice = pending.notice
+        # Settings may have changed since the notice was recorded.
+        if self._clock() > pending.deadline or not all(
+            self._catch_up_admits(session, row["room_id"]) for row in notice["rooms"]
+        ):
+            return
+        await driver(lease.address, lease.token, notice["text"])
 
     def _wake_allowed(self, session: Session, notice):
         identity = session.identity
