@@ -434,7 +434,7 @@ button.linkish {
 
 .record-list li {
   display: grid;
-  grid-template-columns: 64px 150px 1fr;
+  grid-template-columns: 8rem 150px minmax(0, 1fr);
   gap: 10px;
   padding: 7px 2px;
   border-bottom: 1px solid var(--line);
@@ -446,7 +446,7 @@ button.linkish {
   font-family: var(--mono-font);
   font-size: 13px;
   color: var(--muted-ink);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .record-list .row-agent {
@@ -735,7 +735,7 @@ button.linkish {
   }
 
   .record-list li {
-    grid-template-columns: 52px 1fr;
+    grid-template-columns: min(8rem, 45%) minmax(0, 1fr);
     grid-template-rows: auto auto;
   }
 
