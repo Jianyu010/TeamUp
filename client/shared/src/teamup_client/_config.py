@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
+from ._harness import HARNESS_KINDS
 from ._local import LocalError, lock_endpoint, private_file
 from ._protocol import decode_json, is_secret, is_string, is_uuid
 
@@ -28,6 +29,7 @@ class Binding:
     harness_instance_id: str
     session_key: str
     codex_install: str | None = None
+    harness: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,10 +152,10 @@ def _parse(path, data):
     secrets = {enrollment_key, account_token} - {None}
     sessions = set()
     codex_threads = set()
-    binding_fields = set(Binding.__dataclass_fields__) - {"codex_install"}
+    binding_fields = set(Binding.__dataclass_fields__) - {"codex_install", "harness"}
     for item in data["bindings"]:
         if not isinstance(item, dict) or not (
-            binding_fields <= item.keys() <= binding_fields | {"codex_install"}
+            binding_fields <= item.keys() <= binding_fields | {"codex_install", "harness"}
         ):
             raise ConfigError("Invalid binding fields")
         binding = Binding(**item)
@@ -163,6 +165,7 @@ def _parse(path, data):
             and is_secret(binding.member_token)
             and is_string(binding.harness_instance_id, 128)
             and is_string(binding.session_key, 128)
+            and (binding.harness is None or binding.harness in HARNESS_KINDS)
         ):
             raise ConfigError("Invalid binding")
         credentials = {binding.binding_key, binding.member_token}

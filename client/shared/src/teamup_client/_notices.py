@@ -127,6 +127,9 @@ class NoticeStore:
                     PRIMARY KEY (harness_instance_id, session_key)
                 ) WITHOUT ROWID
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+            if "harness" not in columns:
+                db.execute("ALTER TABLE sessions ADD COLUMN harness TEXT")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS wake_permissions (
                     harness_instance_id TEXT NOT NULL,
@@ -522,7 +525,7 @@ class NoticeStore:
 
     def session(self, harness_instance_id, session_key):
         row = self._db.execute(
-            "SELECT member_token, state FROM sessions "
+            "SELECT member_token, state, harness FROM sessions "
             "WHERE harness_instance_id = ? AND session_key = ?",
             (harness_instance_id, session_key),
         ).fetchone()
@@ -533,16 +536,26 @@ class NoticeStore:
             "session_key": session_key,
             "member_token": row[0],
             "state": row[1],
+            "harness": row[2],
         }
 
-    def add_session(self, harness_instance_id, session_key, member_token, state):
+    def add_session(self, harness_instance_id, session_key, member_token, state, harness=None):
         with self._db:
             self._db.execute(
-                "INSERT INTO sessions VALUES (?, ?, ?, ?) "
+                "INSERT INTO sessions (harness_instance_id, session_key, member_token, state, harness) "
+                "VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT (harness_instance_id, session_key) DO NOTHING",
-                (harness_instance_id, session_key, member_token, state),
+                (harness_instance_id, session_key, member_token, state, harness),
             )
         return self.session(harness_instance_id, session_key)
+
+    def set_session_harness(self, harness_instance_id, session_key, harness):
+        with self._db:
+            self._db.execute(
+                "UPDATE sessions SET harness = ? "
+                "WHERE harness_instance_id = ? AND session_key = ? AND harness IS NULL",
+                (harness, harness_instance_id, session_key),
+            )
 
     def decide_session(self, harness_instance_id, session_key, state):
         with self._db:
@@ -555,10 +568,10 @@ class NoticeStore:
 
     def sessions(self):
         cursor = self._db.execute(
-            "SELECT harness_instance_id, session_key, member_token, state "
+            "SELECT harness_instance_id, session_key, member_token, state, harness "
             "FROM sessions ORDER BY harness_instance_id, session_key"
         )
-        fields = ("harness_instance_id", "session_key", "member_token", "state")
+        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
         return [dict(zip(fields, row, strict=True)) for row in cursor]
 
     def console_wake_enabled(self) -> bool:

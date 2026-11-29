@@ -17,7 +17,7 @@ from teamup_client._reachability import (
 )
 from teamup_client.ipc import ClientError
 
-BINDING = Binding("binding", "member-token", "codex@mac", "session")
+BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
 ROOM = "00000000-0000-4000-8000-000000000001"
 SENDER = "00000000-0000-4000-8000-000000000002"
@@ -26,12 +26,15 @@ PROFILE = {"member_id": OTHER, "role_description": "Agent"}
 HEARTBEAT = ("POST", "/presence/heartbeat", BINDING.member_token)
 
 
-def config(*, legacy=False):
+def config(*, legacy=False, harness="codex"):
     return SimpleNamespace(
         server_url="http://127.0.0.1:8000",
         enrollment_key="enrollment-key" if legacy else None,
         account_token=None if legacy else "account-token",
-        bindings=(BINDING,),
+        bindings=(Binding(
+            BINDING.binding_key, BINDING.member_token,
+            BINDING.harness_instance_id, BINDING.session_key, harness=harness,
+        ),),
         installs=(),
     )
 
@@ -179,10 +182,14 @@ def test_coordinator_reports_each_state_for_the_session(tmp_path):
                 session.wake_outcomes.record(now - offset, "failed")
             assert console.reachability(session) == report("ready", sorted([ROOM, OTHER]))
 
-            # A lease whose kind has no driver cannot start a turn.
+        # A lease whose kind has no driver cannot start a turn.
+        with open_store(tmp_path / "missing-driver.sock") as notices:
+            missing, session = await coordinator(
+                notices, config={"harness": "claude-code"}, signed_in_console=True
+            )
             claude = Lease("claude-code", "/tmp/claude.sock", "token")
-            console._set_lease(IDENTITY, claude)
-            assert console.reachability(session)["state"] == "no_driver"
+            missing._set_lease(IDENTITY, claude)
+            assert missing.reachability(session)["state"] == "no_driver"
 
         with open_store(tmp_path / "headless.sock") as notices:
             headless, session = await coordinator(notices)
@@ -198,7 +205,8 @@ def test_released_claude_attachment_reports_no_driver(tmp_path, monkeypatch):
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
             console, session = await coordinator(
-                notices, driver_map={"claude-code": _noop_driver}, signed_in_console=True
+                notices, driver_map={"claude-code": _noop_driver}, signed_in_console=True,
+                config={"harness": "claude-code"},
             )
             session.reachability_changed.clear()
             release = console.attach(

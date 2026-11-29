@@ -8,8 +8,9 @@ import pytest
 from teamup_client._config import Binding, owner_key
 from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._notices import open_store
+from teamup_client.ipc import ClientError
 
-BINDING = Binding("binding", "member-token", "codex@mac", "session")
+BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
 ROOM = "00000000-0000-4000-8000-000000000001"
 SENDER = "00000000-0000-4000-8000-000000000002"
@@ -21,6 +22,13 @@ NOTICE = {
     "room_id": ROOM,
     "sender_member_id": SENDER,
 }
+
+
+async def noop_driver(address, token, text):
+    return True
+
+
+DRIVERS = {"codex": noop_driver}
 
 
 def config(*, legacy=False):
@@ -62,7 +70,7 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
         with open_store(socket) as notices:
             console = Coordinator(
                 config(), SimpleNamespace(request=member_profile),
-                notices, None, None, {}, signed_in_console=True,
+                notices, None, None, DRIVERS, signed_in_console=True,
             )
             await confirm(console)
             session = console._sessions[IDENTITY]
@@ -83,7 +91,7 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
         with open_store(socket) as notices:
             console = Coordinator(
                 config(), SimpleNamespace(request=member_profile),
-                notices, None, None, {}, signed_in_console=True,
+                notices, None, None, DRIVERS, signed_in_console=True,
             )
             await confirm(console)
             assert await console.console_wake_settings() == {
@@ -101,7 +109,7 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
         with open_store(socket) as notices:
             console = Coordinator(
                 config(), SimpleNamespace(request=member_profile),
-                notices, None, None, {}, signed_in_console=True,
+                notices, None, None, DRIVERS, signed_in_console=True,
             )
             await confirm(console)
             assert await console.console_wake_settings() == {
@@ -116,14 +124,14 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
 def test_headless_and_legacy_still_need_an_explicit_room_permission(tmp_path):
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
-            headless = Coordinator(config(), None, notices, None, None, {})
+            headless = Coordinator(config(), None, notices, None, None, DRIVERS)
             legacy = Coordinator(
                 config(legacy=True),
                 None,
                 notices,
                 None,
                 None,
-                {},
+                DRIVERS,
                 signed_in_console=True,
             )
             for coordinator in (headless, legacy):
@@ -271,5 +279,65 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_unidentified_or_unconfigured_harness_cannot_enable_wake(tmp_path):
+    async def scenario():
+        unidentified = Binding("binding", "member-token", "agent", "session")
+        config = SimpleNamespace(
+            server_url="http://127.0.0.1:8000", enrollment_key=None,
+            account_token="account-token", bindings=(unidentified,), installs=(),
+        )
+        identity = ("agent", "session")
+
+        async def profile(method, path, token, *, query):
+            return PROFILE
+
+        with open_store(tmp_path / "unidentified.sock") as notices:
+            console = Coordinator(
+                config, SimpleNamespace(request=profile), notices, None, None, DRIVERS,
+                signed_in_console=True,
+            )
+            session = console._sessions[identity]
+            session.identity_ready.set()
+            assert not console._wake_allowed(session, NOTICE)
+            assert console.reachability(session)["state"] == "no_driver"
+            with pytest.raises(ClientError) as unsupported:
+                await console.execute(owner_key(config), "set_wake", {
+                    "harness_instance_id": identity[0], "session_key": identity[1],
+                    "rooms": [ROOM], "senders": [],
+                })
+            assert unsupported.value.code == "wake_unsupported"
+            assert notices.wake(*identity) is None
+
+            # A live native reference identifies this legacy static binding.
+            await console.execute(
+                unidentified.binding_key, "notifications", {},
+                {"id": "session", "kind": "codex"},
+            )
+            assert session.kind == "codex"
+            await console.execute(owner_key(config), "set_wake", {
+                "harness_instance_id": identity[0], "session_key": identity[1],
+                "rooms": [ROOM], "senders": [],
+            })
+            assert console._wake_allowed(session, NOTICE)
+
+        declared = Binding("binding", "member-token", "agent", "session", harness="codex")
+        config.bindings = (declared,)
+        with open_store(tmp_path / "no-driver.sock") as notices:
+            console = Coordinator(config, None, notices, None, None, {})
+            with pytest.raises(ClientError) as unsupported:
+                await console.execute(owner_key(config), "set_wake", {
+                    "harness_instance_id": identity[0], "session_key": identity[1],
+                    "rooms": [ROOM], "senders": [],
+                })
+            assert unsupported.value.code == "wake_unsupported"
+            # Revocation never requires a driver.
+            await console.execute(owner_key(config), "set_wake", {
+                "harness_instance_id": identity[0], "session_key": identity[1],
+                "rooms": [], "senders": [],
+            })
 
     asyncio.run(scenario())

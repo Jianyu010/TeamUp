@@ -13,7 +13,7 @@ from ._catch_up import Backlog, Contact, catch_up_notice, select_rooms
 from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
 from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
-from ._harness import owned_socket, wake_prompt
+from ._harness import HARNESS_KINDS, owned_socket, wake_prompt
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
 from ._reachability import WakeOutcomes, reachability_report
@@ -240,9 +240,7 @@ OPERATIONS = {
 }
 LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
-HARNESS_KINDS = ("claude-code", "codex")
-# Harnesses addressed by a resumable session/thread ID without a live attach socket.
-# Their (kind, address) leases carry no secrets and persist across Client restarts.
+# Resumable session addresses carry no secrets and persist across Client restarts.
 PERSISTED_LEASE_KINDS = frozenset({"codex"})
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
@@ -285,6 +283,7 @@ class Session:
     binding: Binding
     scope: str
     revision: int
+    kind: str | None = None
     member_id: str | None = None
     owner_id: str | None = None
     retirement_generation: str | None = None
@@ -375,6 +374,7 @@ class Coordinator:
             binding.binding_key: (binding.harness_instance_id, binding.session_key)
             for binding in config.bindings
         }
+        self._static_bindings = {binding.binding_key: binding for binding in config.bindings}
         self._codex_static = {
             (binding.codex_install, binding.session_key.lower()): self._static[binding.binding_key]
             for binding in config.bindings
@@ -420,6 +420,7 @@ class Coordinator:
             member_token=row["member_token"],
             harness_instance_id=row["harness_instance_id"],
             session_key=row["session_key"],
+            harness=row["harness"],
         )
 
     def _add_session(self, binding):
@@ -427,7 +428,8 @@ class Coordinator:
         member, owner, retirement = self._notices.binding_member(scope) or (None, None, None)
         self._revision += 1
         session = Session(
-            binding, scope, self._revision, member_id=member, owner_id=owner,
+            binding, scope, self._revision, kind=binding.harness,
+            member_id=member, owner_id=owner,
             retirement_generation=retirement,
             contact=Contact(last_contact=self._notices.last_contact(scope)),
         )
@@ -689,14 +691,16 @@ class Coordinator:
 
     def _identity(self, key, session_ref):
         if identity := self._static.get(key):
-            if (
-                session_ref is not None
-                and session_ref["kind"] == "claude-code"
+            binding = self._static_bindings[key]
+            if session_ref is not None and (
+                session_ref["kind"] == "claude-code"
                 and session_ref["id"] != identity[1]
+                or binding.harness is not None
+                and (session_ref["kind"], session_ref["id"]) != (binding.harness, identity[1])
             ):
                 raise ClientError(
                     "unauthorized",
-                    "This static binding belongs to a different Claude Code session. "
+                    "This static binding belongs to a different harness session. "
                     "Configure a per-session install with teamup-client init-install.",
                 )
             return identity, None
@@ -717,16 +721,33 @@ class Coordinator:
             return static, None
         return identity, install
 
+    def _identify(self, identity, kind):
+        session = self._sessions.get(identity)
+        if session is None:
+            return
+        if session.kind is not None and session.kind != kind:
+            raise ClientError("unauthorized", "The session harness kind has changed")
+        if session.kind is None:
+            session.kind = kind
+            session.harness_changed.set()
+            session.reachability_changed.set()
+
     async def _resolve(self, identity, install, session_ref):
         if install is None:
-            if session_ref is not None and session_ref["kind"] in PERSISTED_LEASE_KINDS:
-                # Resumable harnesses are addressed by session ID and have no live connection.
-                self._set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
+            if session_ref is not None:
+                self._identify(identity, session_ref["kind"])
+                if session_ref["kind"] in PERSISTED_LEASE_KINDS:
+                    # Resumable harnesses are addressed by ID with no live connection.
+                    self._set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
             return self._sessions[identity]
         row = self._notices.session(*identity)
+        if row is not None and row["harness"] not in (None, session_ref["kind"]):
+            raise ClientError("unauthorized", "The session harness kind has changed")
         if row is None:
             state = "approved" if install.auto_approve else "pending"
-            row = self._notices.add_session(*identity, secrets.token_urlsafe(32), state)
+            row = self._notices.add_session(
+                *identity, secrets.token_urlsafe(32), state, session_ref["kind"]
+            )
             if row["state"] == "pending":
                 await self._notifier.show(
                     "A new agent session asks to join TeamUp",
@@ -735,10 +756,13 @@ class Coordinator:
                     f"{identity[0]} {identity[1]}",
                 )
                 row = self._notices.session(*identity) or row
+        elif row["harness"] is None:
+            self._notices.set_session_harness(*identity, session_ref["kind"])
+            row["harness"] = session_ref["kind"]
         if row["state"] == "rejected":
             raise ClientError("unauthorized", "The owner declined this session")
-        if session_ref is not None and session_ref["kind"] in PERSISTED_LEASE_KINDS:
-            # Resumable harnesses are addressed by session ID and have no live connection.
+        if session_ref["kind"] in PERSISTED_LEASE_KINDS:
+            # Resumable harnesses are addressed by ID with no live connection.
             self._set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
             raise ClientError(
@@ -753,6 +777,7 @@ class Coordinator:
     # Leases -----------------------------------------------------------------
 
     def _set_lease(self, identity, lease):
+        self._identify(identity, lease.kind)
         current = self._leases.get(identity)
         if (
             current is not None
@@ -792,6 +817,7 @@ class Coordinator:
             raise self._retirement_pending_error()
         if session is not None and session.inconsistent:
             raise self._member_changed()
+        self._identify(identity, session_ref["kind"])
         lease = self._set_lease(
             identity, Lease("claude-code", params["address"], params["token"])
         )
@@ -971,9 +997,16 @@ class Coordinator:
             return {"state": state}
         if identity not in self._sessions:
             raise ClientError("not_found", "Unknown or unapproved session")
+        session = self._sessions[identity]
+        if params["rooms"] and not self._wake_supported(session):
+            raise ClientError(
+                "wake_unsupported",
+                "This session has no identified, configured wake driver; "
+                "notifications remain available through teamup_notifications",
+            )
         self._notices.set_wake(*identity, params["rooms"], params["senders"])
-        self._sessions[identity].harness_changed.set()
-        self._sessions[identity].reachability_changed.set()
+        session.harness_changed.set()
+        session.reachability_changed.set()
         return {"rooms": sorted(params["rooms"]), "senders": sorted(params["senders"])}
 
     @staticmethod
@@ -1376,10 +1409,17 @@ class Coordinator:
         )
 
     def _session_report(self):
+        rows = self._notices.sessions()
         identities = {identity: "approved" for identity in self._static.values()} | {
             (row["harness_instance_id"], row["session_key"]): row["state"]
-            for row in self._notices.sessions()
+            for row in rows
             if row["harness_instance_id"] in self._install_harnesses
+        }
+        harnesses = {
+            identity: binding.harness for binding in self._static_bindings.values()
+            for identity in [self._static[binding.binding_key]]
+        } | {
+            (row["harness_instance_id"], row["session_key"]): row["harness"] for row in rows
         }
         report = []
         identities.update(dict.fromkeys(self._retired, "retired"))
@@ -1391,13 +1431,16 @@ class Coordinator:
                 identities[identity] = "inconsistent"
         for identity, state in sorted(identities.items()):
             lease = self._leases.get(identity)
+            session = self._sessions.get(identity)
             report.append(
                 {
                     "harness_instance_id": identity[0],
                     "session_key": identity[1],
+                    "harness": session.kind if session is not None else harnesses.get(identity),
                     "static": identity in self._static.values(),
                     "state": state,
                     "attached": lease.kind if lease else None,
+                    "wake_capable": session is not None and self._wake_supported(session),
                     "wake": self._notices.wake(*identity),
                 }
             )
@@ -2105,10 +2148,13 @@ class Coordinator:
             return
         await driver(lease.address, lease.token, notice["text"])
 
+    def _wake_supported(self, session):
+        return session.kind is not None and self._drivers.get(session.kind) is not None
+
     def _wake_allowed(self, session: Session, notice):
         identity = session.identity
         if (self._sessions.get(identity) is not session or self._suspended(session)
-                or not session.identity_ready.is_set()):
+                or not session.identity_ready.is_set() or not self._wake_supported(session)):
             return False
         allowed = self._notices.wake(*identity)
         if allowed is None:

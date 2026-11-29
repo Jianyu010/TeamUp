@@ -150,6 +150,8 @@ async def run_wake(root, port):
             listed = b.sessions()
             assert listed[first.session_id]["state"] == "pending"
             assert listed[first.session_id]["attached"] == "claude-code"
+            assert listed[first.session_id]["harness"] == "claude-code"
+            assert listed[first.session_id]["wake_capable"] is False  # approval is still pending
             b.owner(
                 "sessions",
                 "--config",
