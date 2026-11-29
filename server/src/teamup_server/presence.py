@@ -84,7 +84,8 @@ def _scoped(reachability: dict | None, shared_rooms: frozenset[str]) -> dict | N
     """Limit a report's room list to rooms the requester shares with the member."""
     if reachability is None or reachability["rooms"] is None:
         return reachability
-    return {**reachability, "rooms": [room for room in reachability["rooms"] if room in shared_rooms]}
+    shared = {room.lower() for room in shared_rooms}
+    return {**reachability, "rooms": [room for room in reachability["rooms"] if room.lower() in shared]}
 
 
 def _utc_now() -> str:
