@@ -841,7 +841,7 @@ def test_console_versions_follow_the_configured_server_without_member_credential
                 transport=httpx.MockTransport(upstream),
             ) as server,
             serve_console(
-                ConsoleReader(lambda: (), ServerTransport(server, server).request)
+                ConsoleReader(lambda: (), ServerTransport([server], server).request)
             ) as url,
             httpx.AsyncClient(trust_env=False) as client,
         ):

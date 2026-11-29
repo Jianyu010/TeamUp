@@ -39,7 +39,7 @@ flowchart LR
 
 Room Sync, Room Commands, and Room Store belong inside `client/shared/src/teamup_client/`. The Client's `main.py` opens the stores and wires the components through their interfaces. Room Sync depends on the coordinator's binding interface and the Server transport. Room Commands receives a captured verified binding and a revision check. The coordinator invalidates views through an injected callback when the binding changes. SQLite adapters neither make network requests nor decide which rows a caller is allowed to see.
 
-The Server transport keeps ordinary requests and long-lived SSE streams in separate connection pools. Ordinary requests can keep reusing connections as more sessions attach.
+The Client transport keeps long-lived SSE streams in their own connection pool. It assigns each ordinary request to one of several connection pools using its bearer token. Requests with the same token can reuse connections, and opening more bindings adds less work to each pool. The ordinary pools share the Client's keep-alive connection budget.
 
 ### Client room database
 
