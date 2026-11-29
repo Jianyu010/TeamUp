@@ -22,29 +22,40 @@ from typing import Any
 
 from scripts.ci.gate import API, GitHub, load_policy
 
-# Dashboard series → (workflow names, event or None for any event). The older names keep the days
-# before the DigitalMate-style rename counted.
+# Dashboard series → (workflow names, workflow paths, event or None for any event).
+# Matching by workflow path handles workflows that set a dynamic `run-name` (such as
+# opencode-review.yml, whose API `name` is "OpenCode review of #<pr> at <sha>"), while
+# keeping the older names so runs without a matching `path` remain counted.
 SERIES = {
-    "pr_checks": (("CI", "PR checks"), "pull_request"),
-    "main_checks": (("CI", "PR checks"), "push"),
-    "gate": (("Merge Gate", "Gate"), None),
-    "review": (("AI Review", "OpenCode Review"), None),
-    "nightly": (("Nightly",), None),
-    "weekly": (("Weekly",), None),
+    "pr_checks": (("CI", "PR checks"), (".github/workflows/pr.yml",), "pull_request"),
+    "main_checks": (("CI", "PR checks"), (".github/workflows/pr.yml",), "push"),
+    "gate": (("Merge Gate", "Gate"), (".github/workflows/gate.yml",), None),
+    "review": (
+        ("AI Review", "OpenCode Review"),
+        (".github/workflows/opencode-review.yml",),
+        None,
+    ),
+    "nightly": (("Nightly",), (".github/workflows/nightly.yml",), None),
+    "weekly": (("Weekly",), (".github/workflows/weekly.yml",), None),
 }
 PASSED = frozenset({"success"})
 FAILED = frozenset({"failure", "timed_out", "startup_failure"})
 
 
 def tally(
-    runs: list[dict[str, Any]], workflow: str | tuple[str, ...], event: str | None
+    runs: list[dict[str, Any]],
+    workflow: str | tuple[str, ...],
+    event: str | None,
+    *,
+    paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Counts and pass rate for one series."""
     names = (workflow,) if isinstance(workflow, str) else workflow
     mine = [
         r
         for r in runs
-        if r.get("name") in names and (event is None or r.get("event") == event)
+        if (r.get("name") in names or (paths and r.get("path") in paths))
+        and (event is None or r.get("event") == event)
     ]
     done = [r for r in mine if r.get("status") == "completed"]
     passed = sum(1 for r in done if r.get("conclusion") in PASSED)
@@ -78,8 +89,8 @@ def collect(gh: GitHub, day: dt.date, freeze_label: str) -> dict[str, Any]:
         "date": day.isoformat(),
         "collected_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    for key, (workflow, event) in SERIES.items():
-        line[key] = tally(runs, workflow, event)
+    for key, (workflow, paths, event) in SERIES.items():
+        line[key] = tally(runs, workflow, event, paths=paths)
     query = urllib.parse.quote(f"repo:{gh.repo} is:pr is:merged merged:{span}")
     found = gh.call("GET", f"{API}/search/issues?q={query}&per_page=100") or {}
     hours = [
