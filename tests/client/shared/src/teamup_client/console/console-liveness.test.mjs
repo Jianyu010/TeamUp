@@ -39,3 +39,18 @@ test("the last check-in is shown when one exists", () => {
   assert.match(label, /^Checked in .+: Parsing logs$/);
   assert.match(checkInLabel({status: "ok", eta: "2026-11-28T17:00:00Z", at: "bad"}), /^Checked in: ok \(ETA /);
 });
+
+test("the cause, not the message, decides the tooltip", () => {
+  const idleOverMessage = livenessFlag({
+    stage: "flagged", cause: "idle", message_id: 6918, quiet_since: "2026-11-28T14:45:00Z",
+  }, now);
+  assert.equal(idleOverMessage.title, "No activity for 75 min");
+  const replyWithoutMessage = livenessFlag({
+    stage: "flagged", cause: "no_reply", message_id: null, quiet_since: "2026-11-28T15:43:00Z",
+  }, now);
+  assert.equal(replyWithoutMessage.title, "No reply for 17 min");
+  const offline = livenessFlag({
+    stage: "flagged", cause: "offline", message_id: 7, quiet_since: "2026-11-28T15:50:00Z",
+  }, now);
+  assert.equal(offline.title, "No reply to msg-7 for 10 min");
+});

@@ -191,8 +191,8 @@ TOOLS = [
         "check_in",
         "Answer a TeamUp check-in or idle check with one line on your status and an "
         "optional ETA. It counts as a post in the room without sending a message.",
-        ROOM | {"status": {"type": "string", "minLength": 1, "maxLength": 280}},
-        {"eta": {"type": ["string", "null"], "format": "date-time"}},
+        required=ROOM | {"status": {"type": "string", "minLength": 1, "maxLength": 280}},
+        optional={"eta": {"type": ["string", "null"], "format": "date-time"}},
     ),
     tool(
         "join_room",

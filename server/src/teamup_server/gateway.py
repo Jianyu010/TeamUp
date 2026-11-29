@@ -416,9 +416,13 @@ class _Reachability(_Body):
     @field_validator("rooms")
     @classmethod
     def distinct_rooms(cls, value: list[str] | None) -> list[str] | None:
-        if value is not None and len(set(value)) != len(value):
+        # Room IDs compare without regard to case; store the canonical lower case.
+        if value is None:
+            return None
+        rooms = [room.lower() for room in value]
+        if len(set(rooms)) != len(rooms):
             raise ValueError("List each room at most once")
-        return value
+        return rooms
 
 
 class _Heartbeat(_Body):
