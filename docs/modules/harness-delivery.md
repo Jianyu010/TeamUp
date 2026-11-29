@@ -1,6 +1,6 @@
 # Harness Delivery Design
 
-**Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code Driver, and Codex Driver are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Rate limiting and turn marker verification are still pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
+**Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code Driver, Codex Driver, and Kimi Driver are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Rate limiting and turn marker verification are still pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
 
 ## Goal
 
@@ -24,8 +24,8 @@ The registry uses the same record format for every harness. The `kind` and its D
 | --- | --- |
 | `harness`, `session_id` | The declared harness type and its session identifier, such as Claude Code's `CLAUDE_CODE_SESSION_ID` or Codex's `threadId`. Together they form the `(harness_instance_id, session_key)` registered with the Server. Dynamic sessions persist the harness type observed on their first session reference. Static sessions can declare `harness` in the binding; legacy unidentified static sessions can learn it from a live reference but cannot be granted wake while unidentified. |
 | `member_id` | The member for this session. Resuming the same session restores the same member and its room memberships. |
-| `endpoint` | A `kind` and an address, such as `claude-code` and a socket path, or `codex` and a thread ID. Claude Code also has a local message token held only in memory. |
-| `lease` | Whether the address is still usable. Claude Code uses the MCP process's connection. Codex uses the latest tool call. |
+| `endpoint` | A `kind` and an address, such as `claude-code` and a socket path, `codex` and a thread ID, or `kimi` and a concrete Daimon conversation key. Claude Code also has a local message token held only in memory. |
+| `lease` | Whether the address is still usable. Claude Code uses the MCP process's connection. Codex and Kimi use the latest explicit session reference and persist their resumable addresses. |
 | `wake` | Local session permission. Explicit restrictions or revocation take precedence over the default for a signed-in console. |
 
 The registry serves local delivery only. TeamUp authorization uses its own state. The Client is the registry's sole writer and stores it in the user's private directory.
@@ -42,7 +42,7 @@ Both tests ran on macOS 26.6.2 with a logging stdio MCP Server. The logs include
 A static `TEAMUP_BINDING_KEY` corresponds to a single member. A Claude Code installation with multiple sessions shares one installation secret. The Client assigns each session a binding when it receives the session ID.
 
 1. **Installation credentials.** `TEAMUP_BINDING_KEY` becomes a per-installation access secret. It proves that the caller is a harness installation approved by the owner and carries no session identity. Dedicated sessions can still use static session bindings. The Claude Code session ID must match the static binding's `session_key`.
-2. **Attachment.** For Claude Code, `teamup-mcp` sends the session ID to the Client with every tool request. When the environment provides both the messaging socket and token, MCP sends `attach` and holds that IPC connection open. For Codex, `teamup-mcp` sends `_meta.threadId` to the Client with each tool call.
+2. **Attachment.** For Claude Code, `teamup-mcp` sends the session ID to the Client with every tool request. When the environment provides both the messaging socket and token, MCP sends `attach` and holds that IPC connection open. For Codex, `teamup-mcp` sends `_meta.threadId` to the Client with each tool call. Kimi MCP currently has no native session metadata, so each per-session launch supplies `TEAMUP_KIMI_CONVERSATION`; TeamUp does not infer a conversation from process order or workspace state.
 3. **New session approval.** On first contact with an unknown session, the Client records it as pending and sends a desktop alert if configured. After the owner approves it with `teamup-client sessions approve`, the Client uses account credentials to register the session's member on the next registration request. Future calls from the same `(harness, session_id)` restore the original member. The owner can explicitly configure automatic approval for all new sessions from a given harness.
 4. **Leases.** A Claude Code entry expires when its `attach` connection closes, so its address disappears when the session exits. A Codex thread can resume, so its entry persists until the owner removes it. The Driver checks whether delivery is possible when it submits the message.
 5. **Validation.** The Client accepts only sockets owned by the current system user. The message token stays in memory and never goes to the Server.
@@ -69,6 +69,7 @@ Desktop alerts and session requests share the Client's room-name lookup. If the 
 | --- | --- | --- | --- |
 | `claude-code` | Writes one JSON line with `type: user` to the session socket. [Method](claude-code-wake.md) | An idle desktop session starts a turn. | Whether the socket requires `CLAUDE_CODE_MESSAGING_TOKEN`, busy sessions, and differences between `-p` and desktop sessions. |
 | `codex` | Runs `codex_command` with `queue --disable daemon_auto_start --resume --thread <id> --message <body>` passed directly as argv, without a shell, with a 15-second timeout. [Method](codex-wake.md) | TeamUp wakes an idle, loaded desktop thread. Desktop tool calls carry `_meta.threadId`. The CLI can queue for a busy chat when called directly and exits with code 1 for an unknown thread. | TeamUp wake for a busy or unloaded thread. |
+| `kimi` | Reads the running Daimon's private control endpoint and calls `conversations.send` over authenticated loopback WebSocket. A matching JSON-RPC success maps to `submitted`; a definitive RPC error maps to `failed`; a transport failure or timeout after sending maps to `unknown`. | Kimi Desktop 3.2.29: a dedicated conversation started a turn and returned the requested probe response. | CLI daemon and busy-conversation behavior. |
 
 A successful socket write or queue submission establishes that the message reached the harness and is recorded as `unknown`. Record `delivered` once the harness log shows a turn marked with the `event_id`. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 

@@ -28,7 +28,7 @@ from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
 from ._desktop import DesktopNotifier, default_command
-from ._harness import default_codex_command, drivers
+from ._harness import default_codex_command, default_kimi_state, drivers
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
@@ -50,6 +50,7 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
         command = config.notify_command
         notifier = DesktopNotifier(default_command() if command is None else command)
         codex = config.codex_command
+        kimi = config.kimi_state
 
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
@@ -60,7 +61,10 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
             notices,
             NoticeOutput(),
             notifier,
-            drivers(default_codex_command() if codex is None else codex),
+            drivers(
+                default_codex_command() if codex is None else codex,
+                default_kimi_state() if kimi is None else kimi,
+            ),
             signed_in_console=signed_in_console,
             open_console=open_console,
         )

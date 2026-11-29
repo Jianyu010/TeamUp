@@ -336,6 +336,14 @@ def codex_session(meta: Any) -> dict | None:
     return None
 
 
+def kimi_session(environ=os.environ) -> dict[str, str] | None:
+    """Kimi requires an explicit concrete conversation key per MCP process."""
+    conversation = environ.get("TEAMUP_KIMI_CONVERSATION")
+    if conversation:
+        return {"id": conversation, "kind": "kimi"}
+    return None
+
+
 async def hold_attachment(
     socket_path: str,
     binding_key: str,
@@ -388,6 +396,7 @@ def create_mcp(
     binding_key: str,
     claude: dict[str, str] | None = None,
     *,
+    kimi: dict[str, str] | None = None,
     require_claude_session: bool = False,
 ) -> Server:
     server = Server(
@@ -471,7 +480,7 @@ def create_mcp(
                     "Claude Code did not provide a session ID. Reconnect TeamUp from a "
                     "local Claude Code version that provides CLAUDE_CODE_SESSION_ID.",
                 )
-            session = claude or codex_session(server.request_context.meta)
+            session = claude or kimi or codex_session(server.request_context.meta)
             result = await call(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
@@ -500,6 +509,7 @@ async def serve(socket_path: str, binding_key: str) -> None:
         socket_path,
         binding_key,
         claude,
+        kimi=kimi_session(),
         require_claude_session=bool(os.getenv("CLAUDECODE") or address or token),
     )
     holder = (

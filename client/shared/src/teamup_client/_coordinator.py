@@ -247,7 +247,7 @@ OPERATIONS = {
 LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 # Resumable session addresses carry no secrets and persist across Client restarts.
-PERSISTED_LEASE_KINDS = frozenset({"codex"})
+PERSISTED_LEASE_KINDS = frozenset({"codex", "kimi"})
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
 
@@ -412,10 +412,13 @@ class Coordinator:
             elif row["state"] == "pending":
                 pending_sessions.add(identity)
         for identity, (kind, address) in notices.session_leases().items():
-            if kind in PERSISTED_LEASE_KINDS and (
+            if kind not in PERSISTED_LEASE_KINDS or not (
                 identity in self._sessions or identity in pending_sessions
             ):
-                self._leases[identity] = Lease(kind, address)
+                # Do not resurrect an address if this identity is configured again later.
+                notices.delete_session_lease(*identity)
+                continue
+            self._leases[identity] = Lease(kind, address)
 
     # Identity ---------------------------------------------------------------
 
@@ -748,6 +751,8 @@ class Coordinator:
 
     async def _resolve(self, identity, install, session_ref):
         if install is None:
+            if identity not in self._sessions:
+                raise ClientError("unauthorized", "Unknown or inactive static session")
             if session_ref is not None:
                 self._identify(identity, session_ref["kind"])
                 if session_ref["kind"] in PERSISTED_LEASE_KINDS:
@@ -794,6 +799,9 @@ class Coordinator:
 
     def _set_lease(self, identity, lease):
         self._identify(identity, lease.kind)
+        if lease.kind not in PERSISTED_LEASE_KINDS or lease.token is not None:
+            # Clear even a stale row with no matching in-memory lease.
+            self._notices.delete_session_lease(*identity)
         current = self._leases.get(identity)
         if (
             current is not None
@@ -807,8 +815,6 @@ class Coordinator:
             return current
         if lease.kind in PERSISTED_LEASE_KINDS and lease.token is None:
             self._notices.set_session_lease(*identity, lease.kind, lease.address)
-        elif current is not None and current.kind in PERSISTED_LEASE_KINDS:
-            self._notices.delete_session_lease(*identity)
         self._leases[identity] = lease
         if session := self._sessions.get(identity):
             session.harness_changed.set()

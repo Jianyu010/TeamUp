@@ -2467,10 +2467,12 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
                 ),
                 migrated_id: ("codex", static_thread),
             }
+            store.set_session_lease("removed-install", "orphan", "codex", static_thread)
 
         # Simulate a Client restart with a fresh Coordinator on the same store.
         with open_store(socket) as store:
             restarted = make_coordinator(store)
+            assert ("removed-install", "orphan") not in store.session_leases()
             approved_id = (install["harness_instance_id"], approved_thread)
             pending_id = (install["harness_instance_id"], pending_thread)
             rejected_id = (install["harness_instance_id"], rejected_thread)

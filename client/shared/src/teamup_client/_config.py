@@ -52,6 +52,7 @@ class ClientConfig:
     notify_command: tuple[str, ...] | None = None
     installs: tuple[Install, ...] = ()
     codex_command: tuple[str, ...] | None = None
+    kimi_state: str | None = None
     server_socket: Path | None = None
 
     @property
@@ -115,6 +116,7 @@ def _read(path):
         "enrollment_key",
         "notify_command",
         "codex_command",
+        "kimi_state",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -226,6 +228,13 @@ def _parse(path, data):
     notify_command, codex_command = (
         _argv(data, name) for name in ("notify_command", "codex_command")
     )
+    kimi_state = data.get("kimi_state")
+    if kimi_state is not None and (
+        not is_string(kimi_state, require_content=False)
+        or "\0" in kimi_state
+        or kimi_state and not Path(kimi_state).is_absolute()
+    ):
+        raise ConfigError("kimi_state must be an absolute path or an empty string")
     return ClientConfig(
         server_url,
         socket_path,
@@ -236,6 +245,7 @@ def _parse(path, data):
         notify_command,
         tuple(installs),
         codex_command,
+        kimi_state,
         server_socket,
     )
 
