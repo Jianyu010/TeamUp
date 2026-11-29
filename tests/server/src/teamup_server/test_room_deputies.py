@@ -625,7 +625,8 @@ def test_role_changes_write_room_log_entries_with_contract_reasons(roles):
     roles.settle("spare")  # The emergency deputy appears after a 60 s hold …
     roles.settle("spare")  # … and the sweep records it as acting leader 60 s later.
     assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries()
-    assert ("acting_leader_changed", "leader_unavailable", None) in entries()
+    # The leader was already acting only nominally when the emergency deputy appeared.
+    assert ("acting_leader_changed", "emergency_deputy_available", None) in entries()
     roles.beat("deputy")
     roles.settle("spare", "deputy")
     assert ("emergency_deputy_changed", "deputy_available", None) in entries()
@@ -956,3 +957,34 @@ def test_the_deaf_grace_is_configurable(tmp_path):
     roles.beat("peer")
     roles.db.sweep_room_leadership()
     assert roles.role_ids()[0] == roles.id(roles.tokens["peer"])
+
+
+def test_appointing_an_available_deputy_clears_the_emergency_deputy_in_the_same_transaction(roles):
+    roles.add("helper")
+    roles.add("deputy")
+    roles.settle("original", "helper", "deputy")  # No deputy yet: an emergency deputy exists.
+    emergency = roles.role_ids()[2]
+    assert emergency is not None
+    name = next(n for n, t in roles.tokens.items() if roles.id(t) == emergency)
+    other = "deputy" if name == "helper" else "helper"
+    roles.beat("original", other, name)
+    roles.appoint(other)  # The deputy is available, so the emergency deputy goes at once.
+    with closing(sqlite3.connect(roles.path)) as connection:
+        assert connection.execute(
+            "SELECT emergency_member_id FROM room_leadership WHERE room_id = ?", (roles.room,)
+        ).fetchone()[0] is None
+    assert _log(roles, "emergency_deputy_changed")[-1] == {
+        "from": emergency, "to": None, "reason": "deputy_available", "leadership_epoch": 1,
+    }
+
+
+def test_the_recorded_acting_leader_tracks_whether_it_really_acts(roles):
+    roles.add("deputy")
+    roles.appoint("deputy")
+    roles.tick()  # Nobody available: the leader acts nominally.
+    roles.settle()
+    roles.beat("original", "deputy")
+    roles.settle("original", "deputy")  # Same acting member, now really available.
+    roles.tick("deputy")  # The leader drops out while the deputy is available.
+    roles.settle("deputy")
+    assert _log(roles, "acting_leader_changed")[-1]["reason"] == "leader_unavailable"

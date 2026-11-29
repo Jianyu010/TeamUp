@@ -4521,7 +4521,7 @@ class Collaboration:
 
     def _reconcile_room_roles(
         self, connection: sqlite3.Connection, room_id: str, now: int, *, cause: str | None = None,
-        sweep: bool = False,
+        sweep: bool = False, deputy_changed: bool = False,
     ) -> list[str]:
         """Bring the deputy, emergency deputy and recorded acting leader of one room up to
         date (leadership.md#deputy, #emergency-deputy, #room-log). Idempotent: a room whose
@@ -4567,7 +4567,7 @@ class Collaboration:
             self._log_settled_roles(connection, room_id, now)
         self._maintain_emergency_deputy(
             connection, _room_leader(connection, room_id) or state, now, cause=cause, sweep=sweep,
-            immediate=clear is not None or replacement is not None,
+            immediate=deputy_changed or clear is not None or replacement is not None,
         )
         return visible
 
@@ -4745,13 +4745,16 @@ class Collaboration:
         acting = view.acting if view is not None else None
         previous = state["acting_member_id"]
         if acting == previous:
-            if state["acting_pending_since"] is not None:
+            # Keep whether the recorded acting leader is really acting or only nominally,
+            # so a later change names its real cause.
+            really = int(view is not None and view.available.get(acting, False))
+            if state["acting_pending_since"] is not None or state["acting_was_available"] != really:
                 connection.execute(
                     """
                     UPDATE room_leadership SET acting_pending_member_id = NULL,
-                        acting_pending_since = NULL WHERE room_id = ?
+                        acting_pending_since = NULL, acting_was_available = ? WHERE room_id = ?
                     """,
-                    (room_id,),
+                    (really, room_id),
                 )
             return
         if state["acting_pending_since"] is None or state["acting_pending_member_id"] != acting:
@@ -4820,12 +4823,13 @@ class Collaboration:
             ):
                 raise CollaborationError("conflict")
             visible: list[str] = []
-            if state["deputy_member_id"] != member_id or state["deputy_source"] != "appointed":
+            changed = state["deputy_member_id"] != member_id
+            if changed or state["deputy_source"] != "appointed":
                 self._set_room_deputy(
-                    connection, state, member_id, "appointed", "appointed", visible,
-                    chat=state["deputy_member_id"] != member_id,
+                    connection, state, member_id, "appointed", "appointed", visible, chat=changed,
                 )
-            visible.extend(self._reconcile_room_roles(connection, room_id, now))
+            # A deputy change recalculates the emergency deputy in this transaction.
+            visible.extend(self._reconcile_room_roles(connection, room_id, now, deputy_changed=changed))
             projection = _leadership_projection(connection, room_id, now)
         self._notify(visible)
         assert projection is not None
