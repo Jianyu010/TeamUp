@@ -1922,21 +1922,22 @@ class Coordinator:
             guarded = notice["kind"] in LEADER_KINDS
             ranking = None
             acting = None
-            if guarded and notice["kind"] == "child_lease_due":
-                # Lease offers go to the acting leader, which may be a deputy that cannot
-                # read candidates. Newer Servers project it on the joined-room summary.
+            if guarded:
                 try:
-                    acting = await self._acting_member(binding, room_id)
+                    ranking = await self._upstream.request(
+                        "GET", f"/rooms/{room_id}/leadership/candidates", binding.member_token
+                    )
                 except ClientError as exc:
                     if exc.code not in OBSOLETE_CODES:
                         return True
                 except OSError:
                     return True
-            if guarded and acting is None:
+            if ranking is None and notice["kind"] == "child_lease_due":
+                # Lease offers go to the acting leader (leadership.md#acting-leader), which
+                # may be a deputy that cannot read candidates. Newer Servers project it on
+                # the joined-room summary.
                 try:
-                    ranking = await self._upstream.request(
-                        "GET", f"/rooms/{room_id}/leadership/candidates", binding.member_token
-                    )
+                    acting = await self._acting_member(binding, room_id)
                 except ClientError as exc:
                     if exc.code not in OBSOLETE_CODES:
                         return True

@@ -249,6 +249,31 @@ def test_current_leader_receives_lease_offer_after_epoch_changes(tmp_path):
     assert submitted == [f"TeamUp room {ROOM}: {kind} instructions"]
 
 
+DEPUTY = RANKING["candidates"][0]["member_id"]
+
+
+def leadership_rooms(acting):
+    return {"rooms": [{"room_id": ROOM, "leadership": {"leadership_epoch": 3, "acting_member_id": acting}}]}
+
+
+@pytest.mark.parametrize(("acting", "wakes"), [(DEPUTY, True), (RANKING["candidates"][1]["member_id"], False)])
+def test_acting_deputy_receives_a_lease_offer_it_cannot_read_candidates_for(tmp_path, acting, wakes):
+    kind, fields = LEASE
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({DETAIL: LEASED, CANDIDATES: forbidden, "/rooms": leadership_rooms(acting)})
+    waiting, submitted, pending, _ = deliver(tmp_path, server, [control(kind, **fields)])
+    assert (waiting, pending, server.reads) == (False, [], [DETAIL, CANDIDATES, "/rooms"])
+    assert submitted == ([f"TeamUp room {ROOM}: {kind} instructions"] if wakes else [])
+
+
+def test_lease_offer_without_a_projection_is_skipped_on_an_older_server(tmp_path):
+    kind, fields = LEASE
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({DETAIL: LEASED, CANDIDATES: forbidden, "/rooms": {"rooms": [{"room_id": ROOM}]}})
+    _, submitted, pending, _ = deliver(tmp_path, server, [control(kind, **fields)])
+    assert (submitted, pending) == ([], [])
+
+
 @pytest.mark.parametrize(
     "notice, room, candidates",
     [

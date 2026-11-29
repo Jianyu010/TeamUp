@@ -71,16 +71,17 @@ async def run_deferred_handoff(root, port):
                 successor, "create_task", room_id=room_id, client_task_id="brief-1",
                 title="Verify the release configuration",
             )
-            ranking = await eligible_successor(incumbent, room_id, candidate["member_id"])
             InstallDeveloper.owner(
                 leader, "wake", "--config", str(leader.config_path),
                 "desktop", harness.session_id, "--room", room_id,
             )
 
+            # Only a reachable member is an available successor (leadership.md#availability).
             InstallDeveloper.owner(
                 peer, "wake", "--config", str(peer.config_path),
                 "desktop", successor_harness.session_id, "--room", room_id,
             )
+            ranking = await eligible_successor(incumbent, room_id, candidate["member_id"])
 
             pending = await tool(
                 incumbent, "handoff_room_leadership", room_id=room_id,
