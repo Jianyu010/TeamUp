@@ -80,9 +80,19 @@
             <button class="tab" type="button" role="tab" id="tabChats" aria-selected="false" aria-controls="panelChats">Chats</button>
           </div>
           <section class="panel" id="panelTimeline" role="tabpanel" aria-labelledby="tabTimeline">
-            <p class="pane-status" id="timelineStatus" role="status" aria-live="polite"></p>
-            <ol class="record-list" id="timelineList"></ol>
-            <button class="more" type="button" id="timelineMore" hidden>Load more activity</button>
+            <div class="timeline-columns">
+              <div class="timeline-column">
+                <p class="pane-status" id="timelineStatus" role="status" aria-live="polite"></p>
+                <ol class="record-list" id="timelineList"></ol>
+                <button class="more" type="button" id="timelineMore" hidden>Load more activity</button>
+              </div>
+              <section class="room-log" aria-labelledby="roomLogTitle">
+                <h3 class="room-log-title" id="roomLogTitle">Room log</h3>
+                <p class="pane-status" id="roomLogStatus" role="status" aria-live="polite"></p>
+                <ol class="record-list" id="roomLogList"></ol>
+                <button class="more" type="button" id="roomLogMore" hidden>Load more log entries</button>
+              </section>
+            </div>
           </section>
           <section class="panel" id="panelChats" role="tabpanel" aria-labelledby="tabChats" hidden>
             <p class="denied" id="chatsDenied" hidden></p>

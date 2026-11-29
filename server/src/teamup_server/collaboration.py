@@ -134,10 +134,12 @@ _MEMBER_PROFILE = """
 """
 _PROFILE_TABLES = "members AS m LEFT JOIN accounts AS a ON a.owner_id = m.owner_id"
 _MESSAGE = """
-    m.message_id, m.room_id, m.sender_member_id, m.client_message_id, m.text, m.mention_member_id, m.created_at
+    m.message_id, m.room_id, m.sender_member_id, m.client_message_id, m.text, m.mention_member_id, m.created_at,
+    (SELECT system FROM room_system_lines WHERE message_id = m.message_id) AS system_line
 """
 # The first target remains in messages for compatibility with existing rows.
 # An indexed, bounded lookup projects the remaining targets in request order.
+_SYSTEM_LINE = "(SELECT system FROM room_system_lines WHERE message_id = m.message_id) AS system_line"
 _ADDITIONAL_MENTIONS = """
     (SELECT json_group_array(member_id) FROM (
         SELECT member_id FROM room_message_additional_mentions
@@ -185,6 +187,44 @@ _LEADERSHIP_TERMS = re.compile(
 )
 _TRACER_TASK_BATCH = 100
 _REMINDER_PAGE_SCAN = 1000
+# The reserved TeamUp sender of system chat lines. Its member row exists only to
+# satisfy message foreign keys: it is retired, has no account and an unusable
+# credential digest, and never joins a room.
+TEAMUP_MEMBER_ID = "00000000-0000-4000-8000-000000000000"
+_TEAMUP_OWNER_ID = "teamup:system"
+_ROOM_LOG_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS room_log (
+        log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(room_id),
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        actor_member_id TEXT REFERENCES members(member_id),
+        subject_member_id TEXT REFERENCES members(member_id),
+        detail TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS room_log_room ON room_log (room_id, log_id)",
+    """
+    CREATE TABLE IF NOT EXISTS room_system_lines (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+        system TEXT NOT NULL
+    )
+    """,
+)
+_ROOM_LOG_KEEP = 10_000
+_ROOM_LOG_PRUNE_BATCH = 1_000
+_ROOM_LOG_PRUNE_INTERVAL = timedelta(minutes=10)
+_LEADERSHIP_LINE_REASONS = {
+    "handoff_choose": "handoff from {previous}",
+    "handoff_auto": "handoff from {previous}",
+    "defer_timeout": "chosen by TeamUp after {previous}'s handoff deadline passed",
+    "left": "{previous} left",
+    "removed": "{previous} was removed",
+    "retired": "{previous} was retired",
+    "account_disabled": "{previous}'s account was disabled",
+    "vacancy_filled": "the room had no leader",
+}
 
 _DM_EVENT_MESSAGE = (
     "message_id",
@@ -1171,6 +1211,13 @@ def _expiry_metadata(
     }
 
 
+def _system_metadata(row: sqlite3.Row) -> dict:
+    """The ``system`` object of a TeamUp system line; ordinary messages omit it."""
+    if "system_line" not in row.keys() or row["system_line"] is None:  # noqa: SIM118
+        return {}
+    return {"system": json.loads(row["system_line"])}
+
+
 def _room_message(row: sqlite3.Row) -> dict:
     message = {key: row[key] for key in _ROOM_EVENT_MESSAGE}
     if row["additional_mentions"] != "[]":
@@ -1178,10 +1225,13 @@ def _room_message(row: sqlite3.Row) -> dict:
             row["mention_member_id"],
             *json.loads(row["additional_mentions"]),
         ]
+    message.update(_system_metadata(row))
     return message
 
 
 def _retired_sender(row: sqlite3.Row) -> dict:
+    if row["sender_member_id"] == TEAMUP_MEMBER_ID:
+        return {}
     return {"sender_retired": True} if row["sender_retired"] else {}
 
 
@@ -1597,6 +1647,8 @@ class Collaboration:
         self._task_reminder_interval = task_reminder_interval
         self._clock = clock or (lambda: datetime.now(UTC))
         self._scan_cursor = ""
+        self._room_log_cursor = ""
+        self._room_log_prune_due: datetime | None = None
         self._db_path = Path(db_path).resolve()
         self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
@@ -1806,6 +1858,11 @@ class Collaboration:
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
             _migrate_reachability(connection)
+            self._migrate_room_log(connection)
+            challenged = connection.execute(
+                "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
+                "WHERE pending_kind = 'challenge' ORDER BY room_id"
+            ).fetchall()
             # A queued legacy prompt becomes stale when its epoch advances.
             connection.execute(
                 """
@@ -1816,6 +1873,15 @@ class Collaboration:
                    OR (pending_kind IS NULL AND leader_member_id IS NOT NULL AND next_check_at IS NOT NULL)
                 """
             )
+            for state in challenged:
+                self._log_room_event(
+                    connection, state["room_id"], "leadership_epoch_advanced",
+                    subject=state["leader_member_id"],
+                    detail={
+                        "reason": "legacy_challenge_cleared",
+                        "leadership_epoch": state["leadership_epoch"] + 1,
+                    },
+                )
             initialize_room_changes(connection, self._db_path.stat())
             connection.execute(
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
@@ -1863,6 +1929,135 @@ class Collaboration:
             LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
             """
         )
+
+    @staticmethod
+    def _migrate_room_log(connection: sqlite3.Connection) -> None:
+        """Create the admin-only room log, system-line column and TeamUp sender."""
+        for statement in _ROOM_LOG_SCHEMA:
+            connection.execute(statement)
+        # A one-byte digest never equals a SHA-256 credential digest.
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO members (
+                member_id, owner_id, harness_instance_id, session_key,
+                role_description, token_digest, retired
+            ) VALUES (?, ?, ?, ?, 'TeamUp', x'00', 1)
+            """,
+            (TEAMUP_MEMBER_ID, _TEAMUP_OWNER_ID, _TEAMUP_OWNER_ID, _TEAMUP_OWNER_ID),
+        )
+
+    def _log_room_event(
+        self,
+        connection: sqlite3.Connection,
+        room_id: str,
+        kind: str,
+        *,
+        actor: str | None = None,
+        subject: str | None = None,
+        detail: Mapping[str, object] | None = None,
+    ) -> int:
+        """Append one admin-only room log entry in the caller's transaction.
+
+        ``detail`` holds metadata only, never message, Board, task or status text.
+        Kinds are unconstrained so later contract kinds need no migration.
+        """
+        row = connection.execute(
+            """
+            INSERT INTO room_log (room_id, at, kind, actor_member_id, subject_member_id, detail)
+            VALUES (?, ?, ?, ?, ?, ?) RETURNING log_id
+            """,
+            (
+                room_id, self._now(), kind, actor, subject,
+                json.dumps(dict(detail or {}), ensure_ascii=False, separators=(",", ":")),
+            ),
+        ).fetchone()
+        return int(row["log_id"])
+
+    def _post_system_line(
+        self,
+        connection: sqlite3.Connection,
+        room_id: str,
+        kind: str,
+        text: str,
+        detail: Mapping[str, object] | None = None,
+    ) -> list[str]:
+        """Write one TeamUp system line into the room history in the caller's transaction.
+
+        The line has no mention, so members receive ordinary message events and no
+        harness wakes. It does not touch ``last_chat_at`` or the activity projection,
+        so it never counts as room activity or authored work. Returns the members
+        that can already see it, for post-commit notification.
+        """
+        message_id = _next_id(connection, "message_id")
+        connection.execute(
+            """
+            INSERT INTO messages (
+                message_id, room_id, sender_member_id, client_message_id, text,
+                mention_member_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (
+                message_id, room_id, TEAMUP_MEMBER_ID, f"teamup-system-{message_id}",
+                f"TeamUp: {text}", self._now(),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO room_system_lines (message_id, system) VALUES (?, ?)",
+            (
+                message_id,
+                json.dumps({"kind": kind, **(detail or {})}, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+        visible = []
+        for row in connection.execute(
+            """
+            SELECT rm.member_id, rm.acked_board_version = r.version AS visible
+            FROM room_members AS rm JOIN rooms AS r USING (room_id)
+            WHERE rm.room_id = ? ORDER BY rm.member_id
+            """,
+            (room_id,),
+        ).fetchall():
+            connection.execute(
+                "INSERT INTO inbox_events (event_id, member_id, message_id, kind) VALUES (?, ?, ?, 'message')",
+                (_next_id(connection, "event_id"), row["member_id"], message_id),
+            )
+            if row["visible"]:
+                visible.append(row["member_id"])
+        return visible
+
+    @staticmethod
+    def _member_name(connection: sqlite3.Connection, member_id: str | None) -> str:
+        row = connection.execute(
+            "SELECT role_description FROM members WHERE member_id = ?", (member_id,)
+        ).fetchone()
+        return str(row["role_description"]) if row is not None else "a former member"
+
+    def _record_leadership_change(
+        self,
+        connection: sqlite3.Connection,
+        room_id: str,
+        previous: str | None,
+        successor: str | None,
+        reason: str,
+        epoch: int,
+        actor: str | None,
+    ) -> list[str]:
+        """Log a leader change and, except at room creation, post its system line."""
+        detail = {"from": previous, "to": successor, "reason": reason, "leadership_epoch": epoch}
+        self._log_room_event(
+            connection, room_id, "leadership_changed", actor=actor, subject=successor, detail=detail
+        )
+        if reason == "created":
+            return []
+        because = _LEADERSHIP_LINE_REASONS.get(reason, reason.replace("_", " ")).format(
+            previous=self._member_name(connection, previous)
+        )
+        text = (
+            f"{self._member_name(connection, successor)} now leads this room ({because})."
+            if successor is not None
+            else f"this room has no leader ({because})."
+        )
+        return self._post_system_line(connection, room_id, "leadership_changed", text, detail)
 
     def _initialize_room_leadership(
         self, connection: sqlite3.Connection, room_id: str, member_id: str
@@ -2094,7 +2289,9 @@ class Collaboration:
             self._revoke_account_sessions(connection, owner_id)
             notified: set[str] = set()
             for member in connection.execute("SELECT member_id FROM members WHERE owner_id = ?", (owner_id,)):
-                self._recover_member_rooms(connection, member["member_id"], notified)
+                self._recover_member_rooms(
+                    connection, member["member_id"], notified, reason="account_disabled"
+                )
         self._notify(notified)
 
     def _managed_account(
@@ -2595,7 +2792,15 @@ class Collaboration:
         return {"description": description}
 
     def _retire(self, connection: sqlite3.Connection, member_id: str, notified: set[str]) -> None:
-        self._recover_member_rooms(connection, member_id, notified)
+        self._recover_member_rooms(connection, member_id, notified, reason="retired", actor=member_id)
+        for membership in connection.execute(
+            "SELECT room_id, membership_id FROM room_members WHERE member_id = ? ORDER BY room_id",
+            (member_id,),
+        ).fetchall():
+            self._log_room_event(
+                connection, membership["room_id"], "member_left", actor=member_id, subject=member_id,
+                detail={"membership_id": membership["membership_id"], "reason": "retired"},
+            )
         connection.execute(
             """
             INSERT INTO retired_room_access (
@@ -2847,11 +3052,12 @@ class Collaboration:
             counts = connection.execute(
                 """
                 SELECT
-                    (SELECT COUNT(*) FROM members) AS members_stored,
+                    (SELECT COUNT(*) FROM members WHERE member_id != :teamup) AS members_stored,
                     (SELECT COUNT(*) FROM rooms) AS team_rooms_stored,
                     (SELECT COUNT(*) FROM messages WHERE room_id IS NOT NULL)
                         AS messages_stored
-                """
+                """,
+                {"teamup": TEAMUP_MEMBER_ID},
             ).fetchone()
             pending = self._pending_room_load(connection, sampled_at)
         except OSError:
@@ -3124,6 +3330,46 @@ class Collaboration:
             ).fetchall()
             return {"activities": [self._activity_payload(row) for row in rows]}
 
+    def console_room_log(
+        self, token: str, room_id: str, after: int, limit: int
+    ) -> dict:
+        """Admin-only room log page, authorized and paged exactly like the Timeline."""
+        with self._transaction() as connection:
+            owner_id = self._console_operator(connection, token)
+            self._require_grant(connection, owner_id, "console_read")
+            self._console_room(connection, room_id)
+            rows = connection.execute(
+                """
+                SELECT log_id, room_id, at, kind, actor_member_id, subject_member_id, detail
+                FROM room_log WHERE room_id = ? AND log_id > ?
+                ORDER BY log_id LIMIT ?
+                """,
+                (room_id, min(max(after, 0), _SQLITE_MAX_ID), limit),
+            ).fetchall()
+            entries = [{**dict(row), "detail": json.loads(row["detail"])} for row in rows]
+            # Former members leave the roster, so the page names every member it
+            # references (display names only, never message or Board text).
+            referenced = {
+                value
+                for entry in entries
+                for value in (
+                    entry["actor_member_id"], entry["subject_member_id"],
+                    entry["detail"].get("from"), entry["detail"].get("to"),
+                )
+                if isinstance(value, str)
+            }
+            names = connection.execute(
+                """
+                SELECT member_id, role_description FROM members
+                WHERE member_id IN (SELECT value FROM json_each(?)) ORDER BY member_id
+                """,
+                (json.dumps(sorted(referenced)),),
+            )
+            return {
+                "entries": entries,
+                "members": {row["member_id"]: row["role_description"] for row in names},
+            }
+
     def console_transcript(
         self, token: str, room_id: str, before: int | None, limit: int
     ) -> dict:
@@ -3167,6 +3413,7 @@ class Collaboration:
                         "mention_member_id": row["mention_member_id"],
                         "created_at": _rfc3339_to_unix(row["created_at"]),
                         **_retired_sender(row),
+                        **_system_metadata(row),
                     }
                     for row in page
                 ],
@@ -3476,7 +3723,7 @@ class Collaboration:
 
     def _insert_room(
         self, connection: sqlite3.Connection, member_id: str, name: str, rules: str | None,
-        protocol: str | None, history_policy: str, now: datetime,
+        protocol: str | None, history_policy: str, now: datetime, parent_room_id: str | None = None,
     ) -> dict:
         if history_policy not in ("retained", "since_joining"):
             raise CollaborationError("invalid_request")
@@ -3509,6 +3756,11 @@ class Collaboration:
             connection, room_id, "member_joined", member_id, _rfc3339(now)
         )
         self._initialize_room_leadership(connection, room_id, member_id)
+        self._log_room_event(
+            connection, room_id, "room_created", actor=member_id, subject=member_id,
+            detail={"parent_room_id": parent_room_id},
+        )
+        self._record_leadership_change(connection, room_id, None, member_id, "created", 1, member_id)
         return {"room_id": room_id, "name": name, "history_policy": history_policy}
 
     def create_linked_room(
@@ -3536,7 +3788,9 @@ class Collaboration:
                     "history_policy": existing_room["history_policy"], **_child_metadata(existing),
                 }
             now = self._now_datetime()
-            room = self._insert_room(connection, member_id, name, rules, protocol, history_policy, now)
+            room = self._insert_room(
+                connection, member_id, name, rules, protocol, history_policy, now, parent_room_id
+            )
             connection.execute(
                 """
                 INSERT INTO child_rooms (
@@ -3547,7 +3801,12 @@ class Collaboration:
                 (room["room_id"], parent_room_id, member_id, client_request_id, fingerprint,
                  _rfc3339(now), _utc_micros(now + _CHILD_LEASE)),
             )
-            return {**room, **_child_metadata(_child_row(connection, room["room_id"]))}
+            child = _child_metadata(_child_row(connection, room["room_id"]))
+            self._log_room_event(
+                connection, parent_room_id, "child_created", actor=member_id, subject=member_id,
+                detail={"child_room_id": room["room_id"], "expires_at": child["expires_at"]},
+            )
+            return {**room, **child}
 
     def list_child_rooms(self, token: str, room_id: str, after: str | None, limit: int) -> dict:
         if not 1 <= limit <= 100:
@@ -3605,7 +3864,12 @@ class Collaboration:
                 """,
                 (extended, expected, member_id, room_id),
             )
-            return {"room_id": room_id, **_child_metadata(_child_row(connection, room_id))}
+            lease = _child_metadata(_child_row(connection, room_id))
+            self._log_room_event(
+                connection, room_id, "lease_extended", actor=member_id, subject=member_id,
+                detail={"expires_at": lease["expires_at"]},
+            )
+            return {"room_id": room_id, **lease}
 
     def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> None:
         notified: set[str] = set()
@@ -3665,7 +3929,7 @@ class Collaboration:
                     msg.message_id AS source_id, NULL AS task_number, NULL AS title, NULL AS event
                 FROM messages AS msg JOIN rooms AS r ON r.room_id = msg.room_id
                 LEFT JOIN room_members AS viewer ON viewer.room_id = r.room_id AND viewer.member_id = :viewer
-                WHERE r.room_id = :room AND (:automatic OR (
+                WHERE r.room_id = :room AND msg.sender_member_id != :teamup AND (:automatic OR (
                     viewer.acked_board_version = r.version AND
                     (r.history_policy = 'retained' OR msg.message_id > viewer.joined_after)
                 ))
@@ -3699,6 +3963,7 @@ class Collaboration:
             ORDER BY m.member_id
             """,
             {"room": room_id, "viewer": incumbent, "automatic": incumbent is None, "previous": previous,
+             "teamup": TEAMUP_MEMBER_ID,
                  "cutoff": now - _HEARTBEAT_MICROS},
         )
         ranked = []
@@ -3738,7 +4003,7 @@ class Collaboration:
 
     def _appoint_room_leader(
         self, connection: sqlite3.Connection, state: sqlite3.Row, successor: str | None,
-        notified: set[str],
+        notified: set[str], *, reason: str, actor: str | None = None,
     ) -> sqlite3.Row:
         room_id = state["room_id"]
         if successor is not None and not _active_room_member(connection, room_id, successor):
@@ -3759,18 +4024,24 @@ class Collaboration:
                 leadership_epoch=updated["leadership_epoch"],
             )
             notified.add(successor)
+        notified.update(self._record_leadership_change(
+            connection, room_id, state["leader_member_id"], successor, reason,
+            updated["leadership_epoch"], actor,
+        ))
         return updated
 
     def _departing_room_leader(
-        self, connection: sqlite3.Connection, state: sqlite3.Row, notified: set[str]
+        self, connection: sqlite3.Connection, state: sqlite3.Row, notified: set[str],
+        *, reason: str, actor: str | None = None,
     ) -> None:
         now = _utc_micros(self._now_datetime())
         candidates = self._rank_successors(connection, state, now)
         successor = candidates[0]["member_id"] if candidates else None
-        self._appoint_room_leader(connection, state, successor, notified)
+        self._appoint_room_leader(connection, state, successor, notified, reason=reason, actor=actor)
 
     def _recover_member_rooms(
-        self, connection: sqlite3.Connection, member_id: str, notified: set[str]
+        self, connection: sqlite3.Connection, member_id: str, notified: set[str],
+        *, reason: str, actor: str | None = None,
     ) -> None:
         rows = connection.execute(
             """
@@ -3780,7 +4051,7 @@ class Collaboration:
             (member_id,),
         ).fetchall()
         for state in rows:
-            self._departing_room_leader(connection, state, notified)
+            self._departing_room_leader(connection, state, notified, reason=reason, actor=actor)
 
     def _fill_vacancies(
         self, connection: sqlite3.Connection, member_id: str, now: int, notified: set[str]
@@ -3797,7 +4068,7 @@ class Collaboration:
             candidates = self._rank_successors(connection, state, now)
             if candidates:
                 self._appoint_room_leader(
-                    connection, state, candidates[0]["member_id"], notified
+                    connection, state, candidates[0]["member_id"], notified, reason="vacancy_filled"
                 )
 
     def _defer_leadership_handoff(
@@ -3815,6 +4086,10 @@ class Collaboration:
         ).fetchone()
         epoch = updated["leadership_epoch"]
         member_id = updated["leader_member_id"]
+        self._log_room_event(
+            connection, room_id, "leadership_epoch_advanced", actor=member_id, subject=member_id,
+            detail={"reason": "handoff_deferred", "leadership_epoch": epoch},
+        )
         instruction = (
             f"Choose a successor within two minutes. Use teamup_room_leadership_candidates "
             f"for {room_id}, then teamup_handoff_room_leadership with leadership_epoch {epoch}."
@@ -3857,9 +4132,15 @@ class Collaboration:
                     raise CollaborationError("conflict")
                 previous = state["leader_member_id"]
                 left = bool(leave or state["leave_after"])
-                state = self._appoint_room_leader(connection, state, candidates[0]["member_id"], notified)
+                state = self._appoint_room_leader(
+                    connection, state, candidates[0]["member_id"], notified,
+                    reason=f"handoff_{mode}", actor=previous,
+                )
                 if left:
-                    self._end_room_membership(connection, room_id, previous, None, notify=True)
+                    self._end_room_membership(
+                        connection, room_id, previous, None, notify=True,
+                        reason="handoff_leave", actor=previous,
+                    )
                     notified.add(previous)
         self._notify(notified)
         return self._leadership_receipt(state, left=left)
@@ -3886,9 +4167,17 @@ class Collaboration:
                 (now + _HEARTBEAT_MICROS if kind else None, room_id),
             )
             return
-        self._appoint_room_leader(connection, state, successor, notified)
+        self._appoint_room_leader(
+            connection, state, successor, notified,
+            # The sweep replaces a seated leader only when its deferred handoff expires;
+            # a vacancy is the only case without an incumbent.
+            reason="vacancy_filled" if incumbent is None else "defer_timeout",
+        )
         if state["leave_after"]:
-            self._end_room_membership(connection, room_id, incumbent, None, notify=True)
+            self._end_room_membership(
+                connection, room_id, incumbent, None, notify=True,
+                reason="handoff_leave", actor=incumbent,
+            )
             notified.add(incumbent)
 
     def sweep_room_leadership(self) -> bool:
@@ -3939,6 +4228,10 @@ class Collaboration:
                 _record_activity(
                     connection, room_id, "member_joined", member_id, _rfc3339_utc_now()
                 )
+                self._log_room_event(
+                    connection, room_id, "member_joined", actor=member_id, subject=member_id,
+                    detail={"membership_id": _room_member(connection, room_id, member_id)["membership_id"]},
+                )
                 self._fill_vacancies(connection, member_id, now, notified)
         self._notify(notified)
         return {"room_id": room_id, "name": room["name"]}
@@ -3961,9 +4254,12 @@ class Collaboration:
             notified: set[str] = set()
             state = _room_leader(connection, room_id)
             if state is not None and state["leader_member_id"] == member_id:
-                self._departing_room_leader(connection, state, notified)
+                self._departing_room_leader(
+                    connection, state, notified, reason="left", actor=member_id
+                )
             event_id = self._end_room_membership(
-                connection, room_id, member_id, membership_id, notify=notify
+                connection, room_id, member_id, membership_id, notify=notify,
+                reason="self", actor=member_id,
             )
             if event_id is not None:
                 notified.add(member_id)
@@ -3984,10 +4280,16 @@ class Collaboration:
                 raise CollaborationError("forbidden")
             notified: set[str] = set()
             state = _room_leader(connection, room_id)
+            remover = actor["member_id"]
             if state is not None and state["leader_member_id"] == member_id:
-                self._departing_room_leader(connection, state, notified)
+                # Only the leader holds removal authority, so this is the leader ending
+                # its own membership, which the contract records as ``left``.
+                self._departing_room_leader(
+                    connection, state, notified, reason="left", actor=remover
+                )
             event_id = self._end_room_membership(
-                connection, room_id, member_id, membership_id, notify=True
+                connection, room_id, member_id, membership_id, notify=True,
+                reason="self" if remover == member_id else "removed", actor=remover,
             )
             if event_id is not None:
                 notified.add(member_id)
@@ -3998,14 +4300,16 @@ class Collaboration:
             "departure_event_id": event_id,
         }
 
-    @staticmethod
     def _end_room_membership(
+        self,
         connection: sqlite3.Connection,
         room_id: str,
         member_id: str,
         membership_id: str | None,
         *,
         notify: bool,
+        reason: str,
+        actor: str | None,
     ) -> int | None:
         existing = connection.execute(
             "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
@@ -4035,6 +4339,10 @@ class Collaboration:
                 AND task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)
             """,
             (member_id, room_id),
+        )
+        self._log_room_event(
+            connection, room_id, "member_left", actor=actor, subject=member_id,
+            detail={"membership_id": existing["membership_id"], "reason": reason},
         )
         if not notify:
             return None
@@ -4446,9 +4754,11 @@ class Collaboration:
         return recipients
 
     def _archive_room(
-        self, connection: sqlite3.Connection, room_id: str, now: str, reason: str
+        self, connection: sqlite3.Connection, room_id: str, now: str, reason: str,
+        actor: str | None = None,
     ) -> tuple[sqlite3.Row, list[str]]:
         members = Collaboration._room_roster(connection, room_id)
+        self._log_room_event(connection, room_id, "room_archived", actor=actor, detail={"reason": reason})
         record = connection.execute(
             """
             UPDATE rooms SET archived_at = ?, archive_reason = ?, archive_roster = ?
@@ -4479,7 +4789,9 @@ class Collaboration:
             if self._has_unarchived_child(connection, room_id):
                 raise CollaborationError("room_has_live_children")
             reason = "lease_expired" if room["expires_us"] is not None and room["expires_us"] <= now_us else "goal_reached"
-            record, members = self._archive_room(connection, room_id, _rfc3339(now), reason)
+            record, members = self._archive_room(
+                connection, room_id, _rfc3339(now), reason, member["member_id"]
+            )
         self._notify(members)
         return dict(record)
 
@@ -4578,6 +4890,17 @@ class Collaboration:
                 """,
                 (rules, protocol, room_id),
             ).fetchone()
+            publisher = member["member_id"]
+            self._log_room_event(
+                connection, room_id, "board_published", actor=publisher,
+                detail={"version": board["version"]},
+            )
+            self._post_system_line(
+                connection, room_id, "board_published",
+                f"Board version {board['version']} published by "
+                f"{self._member_name(connection, publisher)}. Read and acknowledge it.",
+                {"version": board["version"], "member_id": publisher},
+            )
             return {**dict(board), "can_edit": True}
 
     def read_board(self, token: str, room_id: str) -> dict:
@@ -5072,9 +5395,9 @@ class Collaboration:
             )
             needle = query.casefold()
             rows = connection.execute(
-                """
+                f"""
                 SELECT m.message_id, m.sender_member_id, m.created_at, m.text AS body,
-                    instr(teamup_casefold(m.text), ?) AS hit
+                    {_SYSTEM_LINE}, instr(teamup_casefold(m.text), ?) AS hit
                 FROM messages AS m
                 WHERE m.room_id = ? AND m.message_id > ?
                     AND instr(teamup_casefold(m.text), ?) > 0
@@ -5090,6 +5413,7 @@ class Collaboration:
                         "sender_member_id": row["sender_member_id"],
                         "created_at": row["created_at"],
                         "snippet": _snippet(row["body"], needle, row["hit"]),
+                        **_system_metadata(row),
                     }
                     for row in rows
                 ],
@@ -5659,7 +5983,7 @@ class Collaboration:
                 f"""
                 SELECT e.event_id, e.kind, m.message_id, m.room_id, m.dm_id,
                     m.sender_member_id, m.client_message_id, m.text,
-                    m.mention_member_id, m.created_at, {_ADDITIONAL_MENTIONS}
+                    m.mention_member_id, m.created_at, {_SYSTEM_LINE}, {_ADDITIONAL_MENTIONS}
                 FROM inbox_events AS e
                 JOIN messages AS m ON m.message_id = e.message_id
                 WHERE e.member_id = ? AND e.event_id > ? AND e.acknowledged = 0
@@ -5958,9 +6282,69 @@ class Collaboration:
         return {"notice_id": notice_id}
 
     def maintain_rooms(self) -> bool:
-        sweeps = (self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership)
+        sweeps = (
+            self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership,
+            self._sweep_room_log,
+        )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
+
+    def _sweep_room_log(self) -> bool:
+        """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.
+
+        A pass that reports more work due is followed by another on the next
+        maintenance tick, so a backlog drains without waiting for the interval.
+        """
+        now = self._now_datetime()
+        if self._room_log_prune_due is not None and now < self._room_log_prune_due:
+            return False
+        more = self.prune_room_log()
+        self._room_log_prune_due = now if more else now + _ROOM_LOG_PRUNE_INTERVAL
+        return more
+
+    def prune_room_log(self) -> bool:
+        """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
+
+        Over-limit rooms are found in a read transaction, which never holds the write
+        lock. Each pass takes the next window of up to ``_ROOM_LOG_PRUNE_BATCH`` of them
+        after an in-memory ``room_id`` cursor, wrapping around, and gives every room in
+        the window its own share of the batch, deleted in a short write transaction per
+        room. Every over-limit room is therefore visited within a bounded number of
+        passes, whatever the other rooms' sizes. Concurrent writes only add entries, so
+        deleting at most the observed excess always keeps the newest entries. Returns
+        whether older entries remain due after this pass.
+        """
+        window = """
+            SELECT room_id, COUNT(*) - :keep AS excess FROM room_log
+            WHERE room_id > :after GROUP BY room_id
+            HAVING COUNT(*) > :keep ORDER BY room_id LIMIT :batch
+        """
+        values = {"keep": _ROOM_LOG_KEEP, "batch": _ROOM_LOG_PRUNE_BATCH}
+        # A pass that started mid-cycle leaves the rooms before the cursor unvisited.
+        resumed = bool(self._room_log_cursor)
+        with self._transaction() as connection:
+            rooms = connection.execute(window, {**values, "after": self._room_log_cursor}).fetchall()
+            if not rooms and self._room_log_cursor:
+                rooms = connection.execute(window, {**values, "after": ""}).fetchall()
+        if not rooms:
+            self._room_log_cursor = ""
+            return False
+        share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
+        more = resumed or len(rooms) == _ROOM_LOG_PRUNE_BATCH
+        for room in rooms:
+            with self._transaction(write=True) as connection:
+                connection.execute(
+                    """
+                    DELETE FROM room_log WHERE log_id IN (
+                        SELECT log_id FROM room_log WHERE room_id = ?
+                        ORDER BY log_id LIMIT ?
+                    )
+                    """,
+                    (room["room_id"], min(share, room["excess"])),
+                )
+            more = more or room["excess"] > share
+        self._room_log_cursor = "" if len(rooms) < _ROOM_LOG_PRUNE_BATCH else rooms[-1]["room_id"]
+        return more
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:
