@@ -84,6 +84,15 @@ class Roles(Team):
     def can_edit(self, name, room_id=None):
         return self.db.view_board(self.tokens[name], room_id or self.room)["can_edit"]
 
+    def settle(self, *available):
+        """Sweep, then let 61 s pass with ``available`` heartbeating, and sweep again, so
+        debounced acting-leader and emergency-deputy entries are written."""
+        self.db.sweep_room_leadership()
+        for _ in range(2):
+            self.now += timedelta(seconds=31)
+            self.beat(*available)
+            self.db.sweep_room_leadership()
+
     def rows(self):
         with closing(sqlite3.connect(self.path)) as connection:
             return connection.execute("SELECT * FROM room_leadership ORDER BY room_id").fetchall()
@@ -399,7 +408,7 @@ def test_sweep_is_bounded_and_idempotent(roles):
     assert roles.rows() == before
 
 
-def test_acting_leader_changes_are_recorded_by_the_sweep(roles):
+def test_acting_leader_changes_are_recorded_by_the_sweep_after_60_seconds(roles):
     roles.add("helper")
     roles.beat("original")
     roles.db.sweep_room_leadership()
@@ -410,13 +419,44 @@ def test_acting_leader_changes_are_recorded_by_the_sweep(roles):
                 "SELECT acting_member_id FROM room_leadership WHERE room_id = ?", (roles.room,)
             ).fetchone()[0]
 
+    helper = roles.id(roles.tokens["helper"])
     assert recorded() == roles.id(roles.leader)
     roles.tick("helper")
     roles.db.sweep_room_leadership()
-    assert recorded() == roles.id(roles.tokens["helper"])
-    roles.beat("original")
+    # Authority follows the live acting leader at once; the record waits 60 seconds.
+    assert roles.leadership()["acting_member_id"] == helper and roles.can_edit("helper")
+    assert recorded() == roles.id(roles.leader)
+    roles.now += timedelta(seconds=30)
+    roles.beat("helper")
     roles.db.sweep_room_leadership()
     assert recorded() == roles.id(roles.leader)
+    roles.now += timedelta(seconds=31)
+    roles.beat("helper")
+    roles.db.sweep_room_leadership()
+    assert recorded() == helper
+    roles.beat("original")
+    roles.settle("original", "helper")
+    assert recorded() == roles.id(roles.leader)
+
+
+def test_a_flapping_acting_leader_writes_no_room_log_entries(roles):
+    roles.add("helper")
+    roles.beat("original")
+    roles.settle("original", "helper")
+
+    def acting_entries():
+        with closing(sqlite3.connect(roles.path)) as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM room_log WHERE kind IN ('acting_leader_changed', 'emergency_deputy_changed')"
+            ).fetchone()[0]
+
+    before = acting_entries()
+    for _ in range(6):
+        roles.tick("helper")  # The leader drops out for one sweep …
+        roles.db.sweep_room_leadership()
+        roles.beat("original")  # … and is back before 60 seconds pass.
+        roles.db.sweep_room_leadership()
+    assert acting_entries() == before
 
 
 def test_lease_offer_goes_to_the_acting_leader(roles):
@@ -566,24 +606,25 @@ def test_role_changes_write_room_log_entries_with_contract_reasons(roles):
     roles.appoint("deputy")
     assert entries()[-1] == ("deputy_changed", "appointed", "appointed")
     roles.tick("spare")
-    roles.db.sweep_room_leadership()
+    roles.settle("spare")
     assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries()
     assert ("acting_leader_changed", "leader_unavailable", None) in entries()
     roles.beat("deputy")
-    roles.db.sweep_room_leadership()
+    roles.settle("spare", "deputy")
     assert ("emergency_deputy_changed", "deputy_available", None) in entries()
     assert ("acting_leader_changed", "deputy_available", None) in entries()
     roles.beat("original")
-    roles.db.sweep_room_leadership()
+    roles.settle("spare", "deputy", "original")
     assert entries()[-1] == ("acting_leader_changed", "leader_available", None)
     count = len(entries())
-    roles.db.sweep_room_leadership()
+    roles.settle("spare", "deputy", "original")
     assert len(entries()) == count  # A correct room writes nothing.
     roles.db.leave_room(roles.leader, roles.room)
     later = entries()[count:]
     assert ("leadership_changed", "left", None) in later
     assert ("deputy_changed", "became_leader", "cleared") in later
-    assert ("acting_leader_changed", "leadership_changed", None) in later
+    roles.settle("spare", "deputy")
+    assert ("acting_leader_changed", "leadership_changed", None) in entries()[count:]
     with closing(sqlite3.connect(roles.path)) as connection:
         detail = json.loads(connection.execute(
             "SELECT detail FROM room_log WHERE kind = 'deputy_changed' ORDER BY log_id LIMIT 1"
@@ -636,3 +677,28 @@ def test_a_deaf_member_is_not_available(roles):
     roles.db.sweep_room_leadership()
     assert roles.leadership()["acting_member_id"] == roles.id(roles.tokens["deputy"])
     assert roles.leadership()["emergency_deputy"] is None
+
+
+@pytest.mark.parametrize("change", ["appointed_deputy", "leader_account"])
+def test_emergency_deputy_is_replaced_in_the_same_transaction_as_a_role_change(roles, change):
+    roles.add("deputy", beat=False)
+    roles.add("helper", "helper-account")
+    roles.add("sibling", "helper-account")
+    roles.add("other")
+    roles.tick("helper", "other", "sibling")
+    roles.db.sweep_room_leadership()
+    helper = roles.id(roles.tokens["helper"])
+    assert roles.role_ids()[2] == helper
+    if change == "appointed_deputy":
+        roles.beat("original")
+        roles.appoint("helper")  # The emergency deputy becomes the deputy …
+    else:
+        row = next(r for r in roles.candidates()["candidates"] if r["member_id"] == roles.id(roles.tokens["sibling"]))
+        roles.handoff(1, "choose", member_id=row["member_id"], membership_id=row["membership_id"])
+    with closing(sqlite3.connect(roles.path)) as connection:
+        stored, reason = connection.execute(
+            "SELECT emergency_member_id, emergency_reason FROM room_leadership WHERE room_id = ?", (roles.room,)
+        ).fetchone()
+    # … or now shares the leader's account, and is replaced without waiting for a sweep.
+    assert stored != helper
+    assert reason == ("ineligible" if change == "appointed_deputy" else "leadership_changed")

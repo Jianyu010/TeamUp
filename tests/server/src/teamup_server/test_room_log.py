@@ -187,8 +187,8 @@ def test_handoff_logs_the_leadership_change_and_announces_it(team):
     line, = team.system_lines(successor)
     assert line["text"] == "TeamUp: Release Lead now leads this room (handoff from QA Lead)."
     assert line["system"] == {"kind": "leadership_changed", **detail}
-    acting, = [e for e in team.log(after=start, acting=True) if e["kind"] == "acting_leader_changed"]
-    assert acting["detail"] == {"from": previous, "to": new, "reason": "leadership_changed", "leadership_epoch": 2}
+    # Acting-leader entries are debounced by the sweep, so a handoff alone writes none.
+    assert [e for e in team.log(after=start, acting=True) if e["kind"] == "acting_leader_changed"] == []
     # The line is an ordinary message event: nobody is mentioned or woken.
     assert team.db.inbox(successor, 0, 100, ("mention",)) == []
 
