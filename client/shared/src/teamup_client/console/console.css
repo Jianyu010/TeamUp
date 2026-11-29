@@ -500,3 +500,14 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   #team-nav, #open-room-archive, #retired-sessions, #focus-tab, #archive-room,
   #wake-settings, #board-publish, .task-actions, .task-expanded label
 ) { display: none; }
+
+/* Room leadership header and roster role labels (leadership.md#display). */
+.room-leadership { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 8px; font-size: 12px; }
+.room-leadership[hidden] { display: none; }
+.leadership-entry { display: inline-flex; align-items: center; gap: 5px; }
+.leadership-title { color: var(--muted); }
+.leadership-acting { color: var(--muted); font-style: italic; }
+.presence-dot { width: 7px; height: 7px; border-radius: 50%; border: 1px solid #9a9a9a; background: #9a9a9a; }
+.presence-dot[data-presence="online"] { background: var(--active); border-color: var(--active); }
+.leadership-role { margin-left: 6px; padding: 0 5px; border-radius: 6px; border: 1px solid currentColor; color: var(--muted); font-size: 10px; }
+.member-detail-action { margin-top: 8px; }

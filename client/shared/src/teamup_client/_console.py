@@ -50,6 +50,7 @@ FOCUSED_ROOM_WRITES = {
     "/api/room-invitations": "invitations",
     "/api/room-lease": "lease/extend",
     "/api/room-leadership": "leadership/handoff",
+    "/api/room-deputy": "leadership/deputy",
 }
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -664,6 +665,14 @@ class Handler(BaseHTTPRequestHandler):
                 fields != {"seconds", "expected_expires_at"}
                 or not is_integer(body["seconds"], 1, 3600)
                 or not is_string(body["expected_expires_at"], 40)
+            ):
+                raise ValueError
+        elif path == "/api/room-deputy":
+            if (
+                fields != {"leadership_epoch", "member_id", "membership_id"}
+                or not is_integer(body["leadership_epoch"], 1)
+                or not is_uuid(body["member_id"])
+                or not self._hex_id(body["membership_id"], 32)
             ):
                 raise ValueError
         elif path == "/api/room-leadership":

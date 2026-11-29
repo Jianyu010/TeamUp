@@ -1256,6 +1256,9 @@ def test_desktop_admin_session_requires_private_socket_and_launcher_authorizatio
             "leadership_epoch": 7, "mode": "choose", "leave": True,
             "member_id": REVIEWER, "membership_id": "a" * 32,
         }),
+        ("room-deputy", "leadership/deputy", {
+            "leadership_epoch": 7, "member_id": REVIEWER, "membership_id": "a" * 32,
+        }),
     ],
 )
 def test_focused_room_write_uses_exact_origin_and_requested_approved_session(route, suffix, body):
@@ -1343,6 +1346,67 @@ def test_focused_room_workspace_preserves_joined_leadership_and_lease_metadata()
         assert {name: result["rooms"][0][name] for name in lease} == lease
         assert result["rooms"][0]["leader_member_id"] == BACKEND
         assert result["rooms"][0]["leadership_epoch"] == 7
+
+    asyncio.run(scenario())
+
+
+def test_workspace_keeps_the_server_leadership_projection_and_drops_malformed_ones():
+    async def scenario():
+        upstream = Upstream()
+        projection = {
+            "leadership_epoch": 7,
+            "leader": {"member_id": BACKEND, "role_description": "Lead", "description": None, "available": False},
+            "deputy": {
+                "member_id": REVIEWER, "role_description": "QA", "description": "Tests",
+                "available": True, "source": "auto",
+            },
+            "emergency_deputy": None,
+            "acting_member_id": REVIEWER,
+        }
+        current = {"value": projection}
+
+        async def request(method, path, token, *, query=None):
+            data = await upstream(method, path, token, query=query)
+            if path == "/rooms":
+                data["rooms"][0].update(leadership=current["value"])
+            return data
+
+        result = await ConsoleReader(sessions, request).workspace()
+        assert result["rooms"][0]["leadership"] == projection
+        current["value"] = {"leadership_epoch": "7", "leader": None}
+        result = await ConsoleReader(sessions, request).workspace()
+        assert "leadership" not in result["rooms"][0]
+
+    asyncio.run(scenario())
+
+
+def test_room_deputy_write_rejects_malformed_bodies():
+    async def scenario():
+        actor = "9" * 64
+        active = [ConsoleSession(actor, "codex", "api", "selected-secret")]
+        calls = []
+
+        async def upstream(method, path, token, *, query=None, body=None):
+            calls.append(path)
+            return {}
+
+        async with (
+            serve_console(ConsoleReader(lambda: tuple(active), upstream)) as url,
+            httpx.AsyncClient(trust_env=False) as client,
+        ):
+            origin, token = url.split("#")
+            headers = {"Authorization": "Bearer " + token, "Origin": origin.rstrip("/")}
+            params = {"session": actor, "room": ROOM}
+            for body in (
+                {"leadership_epoch": 0, "member_id": REVIEWER, "membership_id": "a" * 32},
+                {"leadership_epoch": 1, "member_id": "nope", "membership_id": "a" * 32},
+                {"leadership_epoch": 1, "member_id": REVIEWER, "membership_id": "x"},
+                {"leadership_epoch": 1, "member_id": REVIEWER},
+                {"leadership_epoch": 1, "member_id": REVIEWER, "membership_id": "a" * 32, "extra": 1},
+            ):
+                response = await client.post(origin + "api/room-deputy", params=params, json=body, headers=headers)
+                assert response.status_code == 400, body
+            assert calls == []
 
     asyncio.run(scenario())
 

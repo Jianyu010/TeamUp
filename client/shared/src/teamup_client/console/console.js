@@ -4,7 +4,9 @@ import {memberNames, roomMembers, renderSessionChoices, renderTeam} from "/conso
 import {roomCommandError, taskPanel} from "/console-tasks.js";
 import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
-import {focusedRoomPanel, isRoomLeader, leadershipDialog} from "/console-focused-rooms.mjs";
+import {
+  focusedRoomPanel, hasRoomAuthority, isRoomLeader, leadershipDialog, leadershipRole, renderLeadershipHeader,
+} from "/console-focused-rooms.mjs";
 
 const get = (id) => document.getElementById(id);
 const svg = (name) => document.createElementNS("http://www.w3.org/2000/svg", name);
@@ -125,6 +127,12 @@ function roomLeader(room) {
     isRoomLeader(room, sessionFor(item.session), item))) ?? null;
 }
 
+// The local session that currently holds leader authority, preferring the leader itself.
+function roomAuthority(room) {
+  return roomLeader(room) ?? (room && readyMemberships(room).find((item) =>
+    hasRoomAuthority(room, sessionFor(item.session), item))) ?? null;
+}
+
 const boardPanel = roomBoard({get, request: read, roomCommandError});
 
 const tasks = taskPanel({
@@ -190,7 +198,37 @@ const members = roomMembers({
   policyChanged: renderHistoryBoundary,
   namesChanged: tasks.updateMemberNames,
   actionFor: rosterAction,
+  detailActionFor: deputyAction,
 });
+
+// The leader's local session can appoint another member as deputy (leadership.md#deputy).
+function deputyAction(member) {
+  const room = activeRoom();
+  const leader = roomLeader(room);
+  if (!room?.leadership || !leader || !member.membership_id) return null;
+  if (sessionFor(leader.session)?.member_id === member.id) return null;
+  if (["leader", "deputy"].includes(leadershipRole(room, member.id))) return null;
+  return {label: "Make deputy", run: () => appointDeputy(room, leader.session, member)};
+}
+
+async function appointDeputy(room, session, member) {
+  const status = get("leadership-action-status");
+  try {
+    const result = await read("/api/room-deputy", {room: room.id, session}, {body: {
+      leadership_epoch: room.leadership.leadership_epoch,
+      member_id: member.id,
+      membership_id: member.membership_id,
+    }});
+    status.textContent = result.state === "ready" ? member.role + " is now the deputy."
+      : result.state === "conflict"
+        ? "TeamUp could not appoint " + member.role + ". The deputy must use another account and still be in the room."
+        : roomCommandError(result.state) ?? "TeamUp could not appoint the deputy.";
+  } catch {
+    status.textContent = "TeamUp could not confirm the deputy appointment.";
+  }
+  await refresh();
+  if (state.page === "room" && state.room === room.id) members.refresh();
+}
 
 function rosterAction(member) {
   const room = activeRoom();
@@ -203,9 +241,12 @@ function rosterAction(member) {
       ? leadership.open(session, room, local.membership_id)
       : lifecycle.leave(session, room, local.membership_id)};
   }
-  const leader = roomLeader(room);
-  if (leader && !local && member.membership_id) {
-    return {kind: "remove", run: () => removeRoomMember(room, leader.session, member)};
+  const authority = roomAuthority(room);
+  if (authority && !local && member.membership_id) {
+    // An acting deputy or emergency deputy cannot remove the leader or the deputy.
+    const protectedRole = ["leader", "deputy"].includes(leadershipRole(room, member.id));
+    if (protectedRole && !isRoomLeader(room, sessionFor(authority.session), authority)) return;
+    return {kind: "remove", run: () => removeRoomMember(room, authority.session, member)};
   }
 }
 
@@ -245,7 +286,7 @@ let archiveBefore = null;
 
 async function markGoalReached() {
   const room = activeRoom();
-  const leader = roomLeader(room);
+  const leader = roomAuthority(room);
   if (!leader || !window.confirm("Mark the goal reached and archive this room?")) return;
   const button = get("archive-room");
   const status = get("session-action-status");
@@ -652,7 +693,10 @@ function renderRoomHeader() {
   const membership = room.memberships.find((item) => item.session === state.reader);
   get("room-heading").textContent = room.name;
   get("room-heading").hidden = Boolean(membership);
-  get("archive-room").hidden = !roomLeader(room);
+  // Keyed to current authority: the leader, or an acting deputy while the leader is away.
+  get("archive-room").hidden = !roomAuthority(room);
+  renderLeadershipHeader(get("room-leadership"), room, (id) =>
+    state.workspace.sessions.find((item) => item.member_id === id)?.label ?? null);
   const boardSessions = readyMemberships(room).map((entry) => ({
     ...sessionFor(entry.session),
     current: entry.current,

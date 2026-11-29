@@ -62,9 +62,85 @@ function leaseText(room) {
 
 export function isRoomLeader(room, session, membership) {
   if (!session || !membership) return false;
+  if (room.leadership && typeof room.leadership === "object") {
+    return room.leadership.leader?.member_id === session.member_id;
+  }
   return Number.isInteger(room.leadership_epoch)
     ? room.leader_member_id === session.member_id
     : membership.can_remove_members === true;
+}
+
+// The leadership role a member holds in the Server's projection, or null.
+export function leadershipRole(room, memberId) {
+  const lead = room?.leadership;
+  if (!lead || typeof lead !== "object" || !memberId) return null;
+  if (lead.leader?.member_id === memberId) return "leader";
+  if (lead.deputy?.member_id === memberId) return "deputy";
+  if (lead.emergency_deputy?.member_id === memberId) return "emergency_deputy";
+  return null;
+}
+
+// Whether this session currently holds leader authority (leadership.md#authority). The
+// Server rechecks every write; this only decides which controls the console offers.
+export function hasRoomAuthority(room, session, membership) {
+  if (!session || !membership) return false;
+  const lead = room?.leadership;
+  if (!lead || typeof lead !== "object") return isRoomLeader(room, session, membership);
+  const leaderAway = lead.leader?.available !== true;
+  switch (leadershipRole(room, session.member_id)) {
+    case "leader": return true;
+    case "deputy": return leaderAway;
+    case "emergency_deputy": return leaderAway && lead.deputy?.available !== true;
+    default: return false;
+  }
+}
+
+const leadershipTitles = [
+  ["leader", "Leader"], ["deputy", "Deputy"], ["emergency_deputy", "Emergency deputy"],
+];
+
+// The leadership header at the top of the room view (leadership.md#display): leader,
+// deputy and, when present, emergency deputy, each with a presence dot. Older Servers
+// project no leadership; the header then names only the leader when known.
+export function renderLeadershipHeader(container, room, nameFor = () => null) {
+  const make = (tag, text, css) => {
+    const item = document.createElement(tag);
+    if (text !== undefined) item.textContent = text;
+    if (css) item.className = css;
+    return item;
+  };
+  const lead = room?.leadership;
+  const entries = [];
+  if (lead && typeof lead === "object") {
+    for (const [key, title] of leadershipTitles) {
+      const holder = lead[key];
+      if (!holder && key === "emergency_deputy") continue;
+      const entry = make("span", undefined, "leadership-entry");
+      entry.dataset.role = key;
+      entry.append(make("span", title + ":", "leadership-title"));
+      if (holder) {
+        const dot = make("span", undefined, "presence-dot");
+        dot.dataset.presence = holder.available ? "online" : "offline";
+        dot.title = holder.available ? "Available" : "Unavailable";
+        const name = holder.role_description ?? nameFor(holder.member_id) ?? holder.member_id;
+        const label = make("span", name, "leadership-name");
+        if (holder.description) label.title = holder.description;
+        entry.append(dot, label);
+        if (lead.acting_member_id === holder.member_id && key !== "leader") {
+          entry.append(make("small", "acting", "leadership-acting"));
+        }
+      } else entry.append(make("span", key === "leader" ? "Vacant" : "None", "leadership-name"));
+      entries.push(entry);
+    }
+  } else if (room?.leader_member_id) {
+    const entry = make("span", undefined, "leadership-entry");
+    entry.dataset.role = "leader";
+    entry.append(make("span", "Leader:", "leadership-title"),
+      make("span", nameFor(room.leader_member_id) ?? room.leader_member_id, "leadership-name"));
+    entries.push(entry);
+  }
+  container.replaceChildren(...entries);
+  container.hidden = entries.length === 0;
 }
 
 export function leadershipKnown(room) {
@@ -298,7 +374,7 @@ export function focusedRoomPanel(context) {
   function leader(room, actor) {
     if (!room || !actor) return false;
     const membership = room.memberships.find((join) => join.session === actor.id);
-    return isRoomLeader(room, actor, membership) ||
+    return hasRoomAuthority(room, actor, membership) ||
       (scope?.room === room.id && leadState === "leader");
   }
 
@@ -336,7 +412,7 @@ export function focusedRoomPanel(context) {
     if (child) renderLease(room, leads);
     create.disabled = busy;
     inviteForm.hidden = !leads;
-    inviteHint.textContent = leads ? "" : "Only the current room leader can send invitations.";
+    inviteHint.textContent = leads ? "" : "Only the room leader, or an acting deputy, can send invitations.";
     if (leads) renderInvite(room);
     invite.disabled = busy || !leads || !inviteMember.value;
     if (rows) renderChildren();
@@ -360,7 +436,7 @@ export function focusedRoomPanel(context) {
     leaseHint.textContent = retrying
       ? "An earlier extension is unconfirmed. Retry repeats the same request."
       : !leads
-        ? "The current room leader can renew the lease in the last 15 minutes."
+        ? "The room leader, or an acting deputy, can renew the lease in the last 15 minutes."
         : renewal === "due"
           ? "Renewal is open until the lease expires."
           : renewal === "expired"
