@@ -16,7 +16,6 @@ test("the default list keeps registered sessions and hides hundreds of MCP place
   assert.deepEqual(view.sessions.map(({id}) => id), ["Deploy", "Primary", "Retry", "Review"]);
   assert.equal(view.count, 4);
   assert.equal(view.total, 267);
-  assert.equal(view.pages, 1);
   assert.deepEqual(workspace, before);
 });
 
@@ -26,24 +25,17 @@ test("active tasks and joined rooms take priority with stable label ordering", (
   assert.deepEqual(sessionPage(workspace).sessions.map(({id}) => id), ["Z", "B", "C", "A"]);
 });
 
-test("all sessions are paged in groups of eight and shrinking inventories clamp the page", () => {
+test("all matching sessions stay together in one scrollable list", () => {
   const workspace = {rooms: [], sessions: Array.from({length: 19}, (_, i) =>
     session("mcp-" + i, "not_registered"))};
-  const seen = [];
-  for (let page = 0; page < 3; page++) {
-    const view = sessionPage(workspace, {all: true, page});
-    assert.ok(view.sessions.length <= 8);
-    assert.equal(view.pages, 3);
-    seen.push(...view.sessions.map(({id}) => id));
-  }
-  assert.equal(new Set(seen).size, 19);
-  assert.equal(sessionPage(workspace, {all: true, page: 99}).page, 2);
+  const view = sessionPage(workspace, {all: true});
+  assert.equal(view.sessions.length, 19);
+  assert.equal(new Set(view.sessions.map(({id}) => id)).size, 19);
   workspace.sessions.length = 3;
-  assert.equal(sessionPage(workspace, {all: true, page: 2}).page, 0);
+  assert.equal(sessionPage(workspace, {all: true}).sessions.length, 3);
   const empty = sessionPage(workspace);
   assert.equal(empty.count, 0);
-  assert.equal(empty.start, 0);
-  assert.equal(empty.page, 0);
+  assert.deepEqual(empty.sessions, []);
   assert.equal(empty.total, 3);
 });
 
@@ -61,13 +53,12 @@ test("search matches labels, harnesses and identifiers within the chosen scope",
   assert.deepEqual(ids({all: true, query: "missing"}), []);
 });
 
-test("refresh keeps the selected session visible when its page changes", () => {
+test("growing inventories retain every session without truncation", () => {
   const workspace = {rooms: [], sessions: Array.from({length: 17}, (_, i) => session("Session " + i))};
-  const view = sessionPage(workspace, {page: 0, focused: "Session 16"});
-  assert.equal(view.page, 2);
-  assert.equal(view.sessions[0].id, "Session 16");
+  assert.ok(sessionPage(workspace).sessions.some(({id}) => id === "Session 16"));
   workspace.sessions.unshift(session("Earlier"));
-  const updated = sessionPage(workspace, {page: view.page, focused: "Session 16"});
+  const updated = sessionPage(workspace);
+  assert.equal(updated.sessions.length, 18);
   assert.ok(updated.sessions.some(({id}) => id === "Session 16"));
-  assert.equal(sessionPage(workspace, {page: 2, query: "Earlier", focused: "Session 16"}).page, 0);
+  assert.deepEqual(sessionPage(workspace, {query: "Earlier"}).sessions.map(({id}) => id), ["Earlier"]);
 });
