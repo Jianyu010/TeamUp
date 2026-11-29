@@ -60,6 +60,7 @@ function memberView(member) {
   return {id:member.member_id,role:member.role_description,name:member.name||member.display_name,
     owner_username:member.owner_username,description:member.description,
     ...(member.leadership_role?{leadership_role:member.leadership_role}:{}),
+    ...(member.liveness&&typeof member.liveness==='object'?{liveness:member.liveness}:{}),
     presence:{state:'unknown',observed_at:null,age_ms:null}};
 }
 function messageView(message, members) {

@@ -993,3 +993,51 @@ def test_a_retired_or_disabled_member_loses_every_liveness_record(tmp_path, end)
     live.advance(7200)
     assert about_quiet() == before
     assert member_rows(live, quiet_id)["liveness_memberships"] == 0
+
+
+def test_an_idle_flag_over_an_unanswered_message_reports_the_last_activity(tmp_path):
+    policy = LivenessPolicy(
+        enabled=True, reply_after=7200, check_grace=300, idle_after=3600, idle_grace=600,
+        alert_interval=600,
+    )
+    live = Live(tmp_path / "idle-message.sqlite3", policy=policy)
+    peer = live.member("Peer")
+    live.advance(3000)
+    message = live.send(live.leader, mention=peer)
+    live.advance(1200)
+    record = live.liveness(peer)
+    assert (record["stage"], record["cause"]) == ("flagged", "idle")
+    assert record["message_id"] == message["message_id"]
+    assert record["quiet_since"] == "2026-11-28T15:30:00.000000Z"
+
+
+def test_a_malformed_stored_report_counts_as_reachable(live):
+    peer = live.member("Peer")
+    live.send(live.leader, mention=peer)
+    for value in ("not json", "[1, 2]", '{"rooms": null}'):
+        with live.db._transaction(write=True) as connection:
+            connection.execute(
+                "UPDATE leadership_heartbeats SET reachability = ? WHERE member_id = ?",
+                (value, live.id(peer)),
+            )
+            assert live.db._liveness_reachable(connection, None, live.id(peer), 0) is True
+    live.reports.pop(peer, None)
+    live.advance(600)
+    assert live.liveness(peer)["stage"] == "checked"
+
+
+def test_inactive_members_get_no_idle_record_from_heartbeats_or_sweeps(live):
+    peer = live.member("Peer")
+    peer_id = live.id(peer)
+    with live.db._transaction(write=True) as connection:
+        connection.execute("UPDATE members SET retired = 1 WHERE member_id = ?", (peer_id,))
+        connection.execute("DELETE FROM liveness_idle WHERE member_id = ?", (peer_id,))
+        live.db._liveness.observe_heartbeat(connection, peer_id, None, 10**15)
+    assert member_rows(live, peer_id)["liveness_idle"] == 0
+    with live.db._transaction(write=True) as connection:
+        connection.execute(
+            "INSERT INTO liveness_idle (member_id, last_activity_at, due_at) VALUES (?, 0, 0)",
+            (peer_id,),
+        )
+    live.sweep()
+    assert member_rows(live, peer_id)["liveness_idle"] == 0
