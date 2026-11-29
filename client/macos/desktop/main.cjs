@@ -50,7 +50,7 @@ async function prepareConsole() {
     throw new Error(detail || "TeamUp could not start the local Client console.");
   }
   const endpoint = parseConsoleEndpoint(stdout);
-  await desktopLogin.restore(endpoint);
+  void desktopLogin.restore(endpoint);
   return endpoint;
 }
 
@@ -110,7 +110,7 @@ function showConsole() {
 
 async function forgetSavedCredentials() {
   try {
-    await desktopLogin.forget();
+    await desktopLogin.forget(await getEndpoint().catch(() => undefined));
     await dialog.showMessageBox({message: "Saved TeamUp credentials removed."});
   } catch {
     await dialog.showMessageBox({

@@ -14,6 +14,8 @@ Generated task-assignment messages use a feed-safe retry label derived from the 
 
 The Client validates the response envelope and local approval before serving cached bodies, and commits records and cursor together. It bounds each window and falls back to existing authorized history paging outside that window. Board, membership, generation, and account transitions prevent reuse of older projections. The existing Console history route keeps its response fields and revalidates on its normal refresh cadence. A request naming a binding already removed from the approved local view returns `not_found` without messages, including after account revocation. Transport errors hide protected data when revalidation fails. Archive history follows its own authorized read.
 
+The [macOS offline Workspace](client-console.md#offline-workspace-on-macos) uses a separate, time-limited copy of pages previously returned to the Console. The Client discards these saved pages at the online cutover and re-enters the authorized read path for fresh room data.
+
 ## Command and session contract
 
 `GET /v1/rooms/{room_id}/membership-state` takes `expected_member_id` and returns `member_id`, `room_id`, `server_generation`, nullable `membership_id`, and `membership_revision`. It uses the existing discovery scope and may check the absent membership of the authenticated actor only.

@@ -11,8 +11,10 @@ function credentialRecord(value) {
   )) {
     throw unavailable();
   }
-  const { username, password, scope } = value;
-  return { username, password, scope };
+  const { username, password, scope, offlineGrant } = value;
+  if (offlineGrant !== undefined &&
+      (typeof offlineGrant !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(offlineGrant))) throw unavailable();
+  return { username, password, scope, ...(offlineGrant === undefined ? {} : {offlineGrant}) };
 }
 
 function accountFor(profilePath) {

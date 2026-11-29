@@ -34,10 +34,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   background: var(--shell); border: 1px solid var(--edge); border-radius: 13px;
   width: min(1400px, 100%); margin: auto; overflow: hidden;
   height: calc(100dvh - 2 * var(--inset)); min-height: 330px;
-  display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+  display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto;
   box-shadow: 0 21px 40px #080d1033;
 }
 .chrome {
+  grid-row: 1;
   display: flex; gap: 16px; align-items: center; padding: 10px 16px;
   border-bottom: 1px solid var(--edge); background: linear-gradient(180deg,#293032,#202628);
 }
@@ -48,7 +49,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #admin-entry { color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
 #connection { color: var(--muted); font-size: 12px; }
 #connection[data-live="true"] { color: var(--active); }
-.sign-in { display: grid; align-items: safe center; justify-items: center; padding: 24px; overflow: auto; }
+.sign-in { grid-row: 3; display: grid; align-items: safe center; justify-items: center; padding: 24px; overflow: auto; }
 .sign-in form {
   display: grid; gap: 16px; width: min(100%, 340px);
   padding: clamp(16px, 4vw, 28px); border: 1px solid var(--edge);
@@ -66,11 +67,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .sign-in button:disabled { opacity: .6; cursor: wait; }
 #sign-in-status { min-height: 1.45em; color: var(--muted); }
 .stage {
+  grid-row: 3;
   --rail: 22%; position: relative; isolation: isolate;
   overflow: hidden;
   background: radial-gradient(ellipse at 50% 35%,#2f423b40,transparent 69%);
 }
 .versions {
+  grid-row: 4;
   display: flex; flex-wrap: wrap; gap: 2px 16px; padding: 6px 16px;
   border-top: 1px solid var(--edge); color: var(--muted); font-size: 12px;
   font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
@@ -466,3 +469,31 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .focus-child > div { min-width: 0; }
 .focus-child strong, .focus-child small { display: block; }
 .focus-child small { color: var(--muted); font-size: 11px; }
+
+.cached-view-status {
+  grid-row: 2;
+  margin: 0;
+  padding: 8px 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+#connection[data-phase="connecting"]::after,
+#connection[data-phase="updating"]::after {
+  content: "";
+  display: inline-block;
+  width: 0.72em;
+  height: 0.72em;
+  margin-inline-start: 0.55em;
+  border: 1px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  animation: connection-spin 0.85s linear infinite;
+}
+@keyframes connection-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  #connection[data-phase]::after { animation: none; }
+}
+:root:is([data-connection="connecting"], [data-connection="updating"]) :is(
+  #team-nav, #open-room-archive, #retired-sessions, #focus-tab, #archive-room,
+  #wake-settings, #board-publish, .task-actions, .task-expanded label
+) { display: none; }

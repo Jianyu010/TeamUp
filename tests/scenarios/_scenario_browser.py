@@ -52,28 +52,34 @@ def client_console(ws, server, username, *, bindings=1):
 
 
 @contextmanager
-def console_listener(developer):
+def console_listener(developer, *, desktop=False):
     argv, env = command("client", developer.bin_dir)
     proc = developer.ws.spawn(
         f"console-{developer.name}",
-        [*argv, "serve", "--config", str(developer.config_path), "--console"],
+        [
+            *argv, "serve", "--config", str(developer.config_path),
+            "--desktop-console" if desktop else "--console",
+        ],
         env,
     )
     try:
         pattern = re.compile(
-            r"^(http://127\.0\.0\.1:\d+)/#([A-Za-z0-9_-]+)$", re.MULTILINE
+            r"^(http://127\.0\.0\.1:\d+)/#([A-Za-z0-9_-]+)"
+            + (r"\n(/tmp/teamup-console-[^/]+/login\.sock)$" if desktop else "$"),
+            re.MULTILINE,
         )
         launch = wait_for(
             lambda: pattern.search(proc.text()), proc, what="Console launch URL"
         )
-        origin, bearer = launch.groups()
+        origin, bearer, *sock = launch.groups()
         # Process logs are printed on failure. Keep the launch bearer out.
         proc.log.write_text(proc.text().replace(bearer, "[redacted]"))
         with httpx.Client(
             base_url=origin,
             headers={"Authorization": f"Bearer {bearer}"},
-            timeout=10,
+            timeout=20 if desktop else 10,
             trust_env=False,
+            transport=httpx.HTTPTransport(uds=sock[0]) if desktop else None,
         ) as console:
             yield console, launch.group()
     finally:

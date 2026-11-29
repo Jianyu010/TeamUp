@@ -149,6 +149,8 @@ class ConsoleSession:
 
 
 class SessionLifecycle(Protocol):
+    async def verify_console_account(self) -> str | None: ...
+
     async def console_admin_session(self) -> dict: ...
 
     async def console_access(self, *, private: bool = False) -> dict: ...
@@ -199,6 +201,11 @@ class ConsoleReader:
         self._version = (
             None if installed_version == "0.0.0+unknown" else installed_version
         )
+
+    async def verify_console_account(self) -> str | None:
+        if self._lifecycle is None:
+            return None
+        return await self._lifecycle.verify_console_account()
 
     async def access(self, *, private: bool = False) -> dict:
         if self._lifecycle is None:

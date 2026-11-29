@@ -1,71 +1,174 @@
-const {requestPrivateLogin} = require("./console-protocol.cjs");
+const {setTimeout: delay} = require("node:timers/promises");
+const {requestPrivateLogin, requestPrivateForget} = require("./console-protocol.cjs");
+
+const grantPattern = /^[A-Za-z0-9_-]{43}$/;
+const restoreTimeout = 35_000;
+const restoreRetryDelay = 2_000;
 
 function createDesktopLogin(keychain, profile) {
+  const endpoints = new WeakMap();
   let pending = Promise.resolve();
+  let lastEndpoint;
+
+  function entry(endpoint) {
+    if (!endpoints.has(endpoint)) endpoints.set(endpoint, {});
+    return endpoints.get(endpoint);
+  }
+
   function run(operation) {
     const attempt = pending.then(operation);
     pending = attempt.catch(() => {});
     return attempt;
   }
 
+  async function restoreSaved(endpoint, current, cancellation) {
+    try {
+      current.retryUnavailable = false;
+      const {result: state} = await requestPrivateLogin(endpoint, undefined, cancellation);
+      current.supported = state.offline_supported === true;
+      if (typeof state.remember_scope !== "string" ||
+          (state.state !== "sign_in_required" && !(current.supported && state.state === "ready"))) return;
+      const saved = await keychain.get(profile);
+      if (saved?.scope !== state.remember_scope || cancellation.aborted) return;
+      current.grant = current.supported ? saved.offlineGrant : undefined;
+      if (state.state !== "sign_in_required") return;
+      const credentials = {
+        username: saved.username,
+        password: saved.password,
+        remember_scope: saved.scope,
+        ...(current.supported ? {remember_offline: true} : {}),
+      };
+      const signal = AbortSignal.any([cancellation, AbortSignal.timeout(restoreTimeout)]);
+      while (!signal.aborted) {
+        const result = await run(async () => {
+          signal.throwIfAborted();
+          return requestPrivateLogin(endpoint, credentials, signal, current.grant);
+        });
+        if (result.result.state === "profile_unavailable") {
+          current.grant = undefined;
+        } else if (result.status === 401 && result.result.state === "wrong_credentials") {
+          current.grant = undefined;
+          await run(async () => {
+            if (!cancellation.aborted) await keychain.forget(profile);
+          });
+        } else if (result.result.state === "ready" && grantPattern.test(result.result.offline_grant ?? "")) {
+          const grant = result.result.offline_grant;
+          current.grant = grant;
+          if (grant !== saved.offlineGrant) {
+            await run(async () => {
+              if (!cancellation.aborted) await keychain.put(profile, {...saved, offlineGrant: grant});
+            });
+          }
+        }
+        current.retryUnavailable = result.status === 503 && result.result.state === "unavailable";
+        if (!current.retryUnavailable) return;
+        await delay(restoreRetryDelay, undefined, {signal});
+      }
+    } catch {
+      // The interactive form remains available if the saved sign-in cannot run.
+    }
+  }
+
+  function restore(endpoint) {
+    if (!endpoint.loginSocket) return;
+    if (lastEndpoint && lastEndpoint !== endpoint) entry(lastEndpoint).controller?.abort();
+    lastEndpoint = endpoint;
+    const current = entry(endpoint);
+    if (current.restoring) return current.restoring;
+    const controller = new AbortController();
+    current.controller = controller;
+    current.restoring = restoreSaved(endpoint, current, controller.signal).finally(() => {
+      if (current.controller === controller) {
+        current.controller = undefined;
+        current.restoring = undefined;
+      }
+    });
+    return current.restoring;
+  }
+
   return {
+    restore,
+    grant(endpoint) {
+      return entry(endpoint).grant;
+    },
+    workspace(endpoint, status, snapshot) {
+      const current = entry(endpoint);
+      if (snapshot.connection === "live") current.online = true;
+      if (snapshot.connection === "connecting" && current.retryUnavailable &&
+          snapshot.offline_expires_at * 1000 > Date.now() && !current.restoring) {
+        void restore(endpoint);
+      }
+      if (status === 409 && snapshot.state === "sign_in_required") {
+        if (current.online && snapshot.reauthenticate === true) {
+          current.online = false;
+          current.grant = undefined;
+          void restore(endpoint);
+        }
+        if (current.restoring) return {rooms: [], sessions: [], connection: "connecting"};
+      }
+      return null;
+    },
     async status(endpoint, signal) {
+      lastEndpoint = endpoint;
       const {status, result} = await requestPrivateLogin(endpoint, undefined, signal);
+      entry(endpoint).supported = result.offline_supported === true;
       return {
         status,
         result: {state: result.state, remember_available: typeof result.remember_scope === "string"},
       };
     },
 
-    restore(endpoint) {
-      return run(async () => {
-        if (!endpoint.loginSocket) return;
-        try {
-          const {result: state} = await requestPrivateLogin(endpoint);
-          if (state.state !== "sign_in_required" || typeof state.remember_scope !== "string") return;
-          const saved = await keychain.get(profile);
-          if (saved?.scope !== state.remember_scope) return;
-          const {status, result} = await requestPrivateLogin(endpoint, {
-            username: saved.username,
-            password: saved.password,
-            remember_scope: saved.scope,
-          });
-          if (status === 401 && result.state === "wrong_credentials") {
-            await keychain.forget(profile);
-          }
-        } catch {
-          // The interactive form remains available if the saved sign-in cannot run.
-        }
-      });
-    },
-
     signIn(endpoint, {username, password, remember = false}, signal) {
+      lastEndpoint = endpoint;
+      const current = entry(endpoint);
+      current.controller?.abort();
       return run(async () => {
-        const {status, result} = await requestPrivateLogin(endpoint, {username, password}, signal);
-        const {state, authenticated_scope} = result;
+        const {status, result} = await requestPrivateLogin(endpoint, {
+          username, password, ...(current.supported ? {remember_offline: remember} : {}),
+        }, signal, current.grant);
+        const {state, authenticated_scope, offline_grant} = result;
         const view = {state};
-        if (state === "ready") {
+        if (state === "ready" && Object.hasOwn(result, "authenticated_scope")) {
+          current.grant = undefined;
           try {
             if (remember) {
               if (typeof authenticated_scope !== "string") {
                 view.keychain = "save_failed";
               } else {
-                await keychain.put(profile, {username, password, scope: authenticated_scope});
+                const credentials = {username, password, scope: authenticated_scope};
+                if (grantPattern.test(offline_grant ?? "")) credentials.offlineGrant = offline_grant;
+                await keychain.put(profile, credentials);
+                current.grant = credentials.offlineGrant;
               }
-            } else if (Object.hasOwn(result, "authenticated_scope")) {
-              // An already-active Client never validates the credentials in this request.
+            } else {
               await keychain.forget(profile);
             }
           } catch {
             view.keychain = remember ? "save_failed" : "forget_failed";
           }
+        } else if (state === "ready" && remember && !current.grant) {
+          view.keychain = "save_failed";
         }
         return {status, result: view};
       });
     },
 
-    forget() {
-      return run(() => keychain.forget(profile));
+    forget(endpoint = lastEndpoint) {
+      const current = endpoint && entry(endpoint);
+      current?.controller?.abort();
+      return run(async () => {
+        const grant = current?.grant;
+        if (current) current.grant = undefined;
+        try {
+          if (endpoint?.loginSocket && (grant || current?.supported ||
+              (current?.supported === undefined &&
+               (await requestPrivateLogin(endpoint)).result.offline_supported === true))) {
+            await requestPrivateForget(endpoint, grant);
+          }
+        } finally {
+          await keychain.forget(profile);
+        }
+      });
     },
   };
 }

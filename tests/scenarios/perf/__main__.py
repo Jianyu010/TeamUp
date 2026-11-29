@@ -10,6 +10,7 @@ from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
 
 def benchmark_registry(profile):
     from tests.scenarios.perf.console_pressure import CONSOLE_BENCHMARKS
+    from tests.scenarios.perf.desktop_offline import DESKTOP_OFFLINE_BENCHMARKS
     from tests.scenarios.perf.focused_rooms import FOCUSED_BENCHMARKS
     from tests.scenarios.perf.pressure import PRESSURE_BENCHMARKS
     from tests.scenarios.perf.recovery import ARCHIVE_BENCHMARKS
@@ -24,7 +25,7 @@ def benchmark_registry(profile):
         | FOCUSED_BENCHMARKS
     )
     if profile == "weekly":
-        return dict(sorted((scaled | ROOM_SYNC_BENCHMARKS).items()))
+        return dict(sorted((scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS).items()))
     return BENCHMARKS | {
         key: value for key, value in sorted(scaled.items()) if key != "NP-10"
     }
