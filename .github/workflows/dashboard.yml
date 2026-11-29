@@ -28,6 +28,7 @@ jobs:
       actions: read # workflow runs for the CI health statistics
       contents: write # the ci-data branch
       issues: read # open freeze issues
+      pull-requests: read # merged PR throughput for CI health statistics
     steps:
       - name: Fetch main's scripts and pages (API tarball)
         timeout-minutes: 5
