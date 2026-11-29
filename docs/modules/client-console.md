@@ -91,15 +91,17 @@ The listener relays the [focused room](focused-rooms.md) operations through the 
 
 Workspace initially lists registered sessions: those whose workspace read succeeds
 or returns a member identity. Unregistered and failed reads without a member
-identity remain available through **All sessions**. Each view shows at most eight
-sessions per page and supports searching labels, harness names and identifiers.
-Active task participants appear first, followed by joined-room sessions and then
-the remaining registered sessions. Labels determine order within each group.
+identity remain available through **All sessions**. Each view shows every matching
+session in one continuously scrollable panel and supports searching labels, harness
+names and identifiers. Active task participants appear first, followed by
+joined-room sessions and then the remaining registered sessions. Labels determine
+order within each group.
 
-Refresh keeps the selected session visible. Changing search, scope or page clears
-the selected session. The All sessions entry remains available when no registered
-sessions exist. Room inventory, member-name disambiguation, scoped read and action
-contexts, and Retired sessions continue to use all approved sessions.
+Refresh keeps the selected session visible. Changing search or scope clears the
+selected session and returns the panel to the top. The All sessions entry remains
+available when no registered sessions exist. Room inventory, member-name
+disambiguation, scoped read and action contexts, and Retired sessions continue to
+use all approved sessions.
 
 Right-click a ready session card or press Shift+F10 or the Context Menu key on it
 to open its actions. **Retire identity…** opens the confirmation for that card.
@@ -125,7 +127,7 @@ The panel offers editing when the authorized view returns `can_edit: true`. The 
 
 `GET /api/workspace` groups the current memberships of all approved sessions and adds the team-public rooms from the [Server directory](client-server-v1.md#team-public-room-directory-56). Each refresh reads the directory from the first page using one approved, registered session. The Client deduplicates by room ID and exposes the history policy for directory entries. A discoverable room with no joined local session has an empty `memberships` array and a null `latest_message_id`. Opening it shows the history policy and a copyable room ID for the existing agent join workflow.
 
-In Workspace, click a room or press Space on its card to select it. The console highlights the selected room, its joined local sessions on the current page, and their visible membership links. The room stays selected while you search or page through sessions. A room with no local members has no highlighted sessions or links. Click a selected room again or press Space on its card to clear the selection. Selecting a session switches back to highlighting its rooms. Double-click a room or press Enter on its card to open it. Room entry prefers the session selected when the gesture started, provided it is eligible to read or act in the room. The room list beside the open room and links under **Focused rooms** open rooms with one click.
+In Workspace, click a room or press Space on its card to select it. The console highlights the selected room, all of its joined local sessions, and their visible membership links. The room stays selected while you search or scroll through sessions. A room with no local members has no highlighted sessions or links. Click a selected room again or press Space on its card to clear the selection. Selecting a session switches back to highlighting its rooms. Double-click a room or press Enter on its card to open it. Room entry prefers the session selected when the gesture started, provided it is eligible to read or act in the room. The room list beside the open room and links under **Focused rooms** open rooms with one click.
 
 The workspace reports `directory_available` when a complete directory read succeeds for a session still approved on this Client. The optional directory read stops early enough to return the joined-room summaries already collected within the local workspace request deadline. On an older Server or a failed directory read, the console shows the joined rooms and reports that the directory is unavailable. Chats, Members and Tasks use the existing scoped read paths after a local session joins. Joining and acknowledging the board require the member's explicit operations.
 

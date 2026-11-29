@@ -1,7 +1,6 @@
-const pageSize = 8;
 const registered = (session) => session.state === "ready" || Boolean(session.member_id);
 
-export function sessionPage(workspace, {all = false, query = "", page = 0, focused = null} = {}) {
+export function sessionPage(workspace, {all = false, query = ""} = {}) {
   const joined = new Set();
   const active = new Set();
   for (const room of workspace.rooms) {
@@ -19,17 +18,9 @@ export function sessionPage(workspace, {all = false, query = "", page = 0, focus
   matches.sort((a, b) => priority(a) - priority(b) ||
     a.label.localeCompare(b.label, undefined, {numeric: true, sensitivity: "base"}) ||
     a.id.localeCompare(b.id));
-  const pages = Math.max(1, Math.ceil(matches.length / pageSize));
-  const selected = matches.findIndex((session) => session.id === focused);
-  page = selected >= 0 ? Math.floor(selected / pageSize) : Math.max(0, Math.min(page, pages - 1));
-  const offset = page * pageSize;
   return {
-    sessions: matches.slice(offset, offset + pageSize),
-    page,
-    pages,
+    sessions: matches,
     count: matches.length,
-    start: matches.length ? offset + 1 : 0,
-    end: Math.min(offset + pageSize, matches.length),
     registered: workspace.sessions.filter(registered).length,
     total: workspace.sessions.length,
   };

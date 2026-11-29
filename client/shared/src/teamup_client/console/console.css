@@ -97,9 +97,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 #session-search::placeholder { color: var(--muted); }
 #all-sessions { border-color: var(--edge); }
-.session-pages { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
-#session-range { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.session-pages button:disabled { cursor: default; opacity: .4; }
 .room-panel {
   left: 66%; width: 34%; transition: left 440ms var(--ease), width 440ms var(--ease), background 220ms var(--ease);
 }
@@ -316,8 +313,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .stage { --rail: 0%; }
   .session-panel { width: 48%; }
   .session-tools { grid-template-columns: minmax(0,1fr); }
-  .session-pages { flex-wrap: wrap; justify-content: center; }
-  #session-range { order: -1; width: 100%; text-align: center; }
   .room-panel { left: 53%; width: 47%; }
   .stage[data-page="room"] .room-panel { left: 0; width: 100%; height: 43px; padding-block: 5px; }
   .stage[data-page="room"] .room-panel .scroll-frame { display: none; }

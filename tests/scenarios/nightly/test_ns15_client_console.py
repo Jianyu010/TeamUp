@@ -838,7 +838,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
     server.start()
     with (
         closing(Api(server.url, trust_env=False)) as api,
-        client_console(ws, server, "alice", bindings=8) as (developer, console, url),
+        client_console(ws, server, "alice", bindings=12) as (developer, console, url),
     ):
         enrollment = api.call(
             "POST", "/v1/auth/login", json={"username": "alice", "password": password}
@@ -879,7 +879,8 @@ def test_browser_connections_follow_both_scroll_panels(ws):
                 "**/api/wake-settings", lambda route: wake_requests.append(route)
             )
             page.goto(url, wait_until="domcontentloaded")
-            expect(page.locator("#sessions button")).to_have_count(8)
+            expect(page.locator("#sessions button")).to_have_count(12)
+            expect(page.locator("#session-pages")).to_have_count(0)
             expect(page.locator("#rooms button")).to_have_count(14)
             sessions = page.locator("#session-scroll")
             rooms = page.locator("#room-scroll")

@@ -17,7 +17,7 @@ const state = {
   page: "workspace",
   focused: null,
   selectedRoom: null,
-  sessionView: {all: false, query: "", page: 0},
+  sessionView: {all: false, query: ""},
   room: null,
   reader: null,
   teamReader: null,
@@ -503,8 +503,7 @@ function renderWorkspace() {
   const positions = animate ? new Map(Array.from(get("rooms").querySelectorAll("button"), (button) =>
     [button.dataset.room, button.getBoundingClientRect().top])) : new Map();
   const sessions = state.workspace.sessions;
-  const view = sessionPage(state.workspace, {...state.sessionView, focused: state.focused});
-  state.sessionView.page = view.page;
+  const view = sessionPage(state.workspace, state.sessionView);
   if (!view.sessions.some((session) => session.id === state.focused)) state.focused = null;
   const rooms = [...state.workspace.rooms];
   if (!rooms.some(({id}) => id === state.selectedRoom)) state.selectedRoom = null;
@@ -516,10 +515,6 @@ function renderWorkspace() {
     : "All sessions (" + view.total + ")";
   get("all-sessions").hidden = view.registered === view.total;
   get("all-sessions").setAttribute("aria-pressed", String(state.sessionView.all));
-  get("session-pages").hidden = view.pages < 2;
-  get("session-range").textContent = view.start + "–" + view.end + " of " + view.count;
-  get("previous-sessions").disabled = view.page === 0;
-  get("next-sessions").disabled = view.page === view.pages - 1;
   get("rooms-title").textContent = "Rooms (" + rooms.length + ")";
   const names = memberNames(sessions.map(({id, member_id, label}) => ({
     id: member_id ?? id, name: label,
@@ -1266,13 +1261,9 @@ function changeSessionView(update) {
 }
 
 get("all-sessions").addEventListener("click", () =>
-  changeSessionView({all: !state.sessionView.all, page: 0}));
+  changeSessionView({all: !state.sessionView.all}));
 get("session-search").addEventListener("input", (event) =>
-  changeSessionView({query: event.target.value, page: 0}));
-get("previous-sessions").addEventListener("click", () =>
-  changeSessionView({page: state.sessionView.page - 1}));
-get("next-sessions").addEventListener("click", () =>
-  changeSessionView({page: state.sessionView.page + 1}));
+  changeSessionView({query: event.target.value}));
 get("sessions").addEventListener("contextmenu", openSessionMenu);
 get("sessions").addEventListener("keydown", (event) => {
   if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openSessionMenu(event);
