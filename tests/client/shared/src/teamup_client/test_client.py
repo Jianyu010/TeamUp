@@ -2342,3 +2342,161 @@ def test_server_retirement_surfaces_while_local_archive_write_is_retried(tmp_pat
             assert coordinator.console_retired_sessions()[0]["member_id"] == profile["member_id"]
 
     asyncio.run(run())
+
+
+def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(tmp_path):
+    from teamup_client._config import owner_key, read_config
+    from teamup_client._coordinator import Coordinator, Lease
+    from teamup_client._desktop import DesktopNotifier
+    from teamup_client._notice_output import NoticeOutput
+    from teamup_client._notices import open_store
+    from teamup_client.ipc import ClientError
+
+    install = {"binding_key": "H" * 42 + "A", "harness_instance_id": "codex@persist"}
+    approved_thread = "00000000-0000-4000-8000-0000000000b1"
+    pending_thread = "00000000-0000-4000-8000-0000000000b2"
+    rejected_thread = "00000000-0000-4000-8000-0000000000b3"
+    static_thread = "00000000-0000-4000-8000-0000000000b4"
+
+    class StubServer:
+        async def request(self, verb, path, token, **kwargs):
+            if (verb, path) == ("GET", "/members/me"):
+                return {"member_id": MEMBERS[0], "role_description": "Worker"}
+            if (verb, path) == ("POST", "/members"):
+                return {"member_id": MEMBERS[0], "role_description": "Worker"}
+            if (verb, path) == ("GET", "/sync/capabilities"):
+                raise ClientError("not_found", "Legacy server")
+            if (verb, path) == ("POST", "/members/me/retire"):
+                return {
+                    "member_id": MEMBERS[0],
+                    "role_description": "Worker",
+                    "retired": True,
+                }
+            return {"rooms": []}
+
+    async def noop_driver(*_args):
+        return True
+
+    async def run():
+        config_path, socket = write_config(
+            tmp_path,
+            "http://127.0.0.1:1",
+            bindings=[BINDINGS[0]],
+            installs=[install],
+        )
+        config = read_config(config_path)
+        owner = owner_key(config)
+        drivers = {"codex": noop_driver}
+
+        def make_coordinator(store):
+            return Coordinator(
+                config,
+                StubServer(),
+                store,
+                NoticeOutput(),
+                DesktopNotifier([]),
+                drivers,
+            )
+
+        with open_store(socket) as store:
+            first = make_coordinator(store)
+            # Record Codex leases on pending, approved, rejected, and static sessions.
+            for thread in (approved_thread, pending_thread, rejected_thread):
+                with pytest.raises(ClientError) as pending:
+                    await first.execute(
+                        install["binding_key"],
+                        "register",
+                        {"name": "Worker", "description": "Handles tasks."},
+                        {"kind": "codex", "id": thread},
+                    )
+                assert pending.value.code == "session_pending"
+            await first.execute(
+                owner,
+                "decide_session",
+                {
+                    "harness_instance_id": install["harness_instance_id"],
+                    "session_key": approved_thread,
+                    "state": "approved",
+                },
+            )
+            await first.execute(
+                owner,
+                "decide_session",
+                {
+                    "harness_instance_id": install["harness_instance_id"],
+                    "session_key": rejected_thread,
+                    "state": "rejected",
+                },
+            )
+            # A rejected session cannot re-establish a persisted lease.
+            with pytest.raises(ClientError) as denied:
+                await first.execute(
+                    install["binding_key"],
+                    "register",
+                    {"name": "Worker", "description": "Handles tasks."},
+                    {"kind": "codex", "id": rejected_thread},
+                )
+            assert denied.value.code == "unauthorized"
+            # Static binding with a Codex call also persists its thread address.
+            await first.execute(
+                BINDINGS[0]["binding_key"],
+                "list_rooms",
+                {},
+                {"kind": "codex", "id": static_thread},
+            )
+            # Connection-bound leases with secrets are never persisted to disk.
+            first._set_lease(
+                (BINDINGS[0]["harness_instance_id"], BINDINGS[0]["session_key"]),
+                Lease("claude-code", "/tmp/claude.sock", "secret-token"),
+            )
+            assert store.session_leases() == {
+                (install["harness_instance_id"], approved_thread): ("codex", approved_thread),
+                (install["harness_instance_id"], pending_thread): ("codex", pending_thread),
+                (BINDINGS[0]["harness_instance_id"], BINDINGS[0]["session_key"]): (
+                    "codex",
+                    static_thread,
+                ),
+            }
+
+        # Simulate a Client restart with a fresh Coordinator on the same store.
+        with open_store(socket) as store:
+            restarted = make_coordinator(store)
+            approved_id = (install["harness_instance_id"], approved_thread)
+            pending_id = (install["harness_instance_id"], pending_thread)
+            rejected_id = (install["harness_instance_id"], rejected_thread)
+            static_id = (BINDINGS[0]["harness_instance_id"], BINDINGS[0]["session_key"])
+
+            assert (restarted._leases[approved_id].kind, restarted._leases[approved_id].address) == (
+                "codex",
+                approved_thread,
+            )
+            assert (restarted._leases[pending_id].kind, restarted._leases[pending_id].address) == (
+                "codex",
+                pending_thread,
+            )
+            assert (restarted._leases[static_id].kind, restarted._leases[static_id].address) == (
+                "codex",
+                static_thread,
+            )
+            assert rejected_id not in restarted._leases
+
+            report = {
+                (item["harness_instance_id"], item["session_key"]): item
+                for item in (await restarted.execute(owner, "sessions", {}))["sessions"]
+            }
+            assert report[approved_id]["attached"] == "codex"
+            assert report[pending_id]["attached"] == "codex"
+            assert report[static_id]["attached"] == "codex"
+            assert report[rejected_id]["attached"] is None
+
+            # Retiring the approved session clears its persisted Codex lease.
+            await restarted.execute(
+                install["binding_key"],
+                "retire_identity",
+                {},
+                {"kind": "codex", "id": approved_thread},
+            )
+            assert approved_id not in restarted._leases
+            assert approved_id not in store.session_leases()
+
+    asyncio.run(run())

@@ -27,6 +27,9 @@ class Notices:
     def last_contact(self, _scope):
         return None
 
+    def session_leases(self):
+        return {}
+
 
 class Upstream:
     def __init__(self):
