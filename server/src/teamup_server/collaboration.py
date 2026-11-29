@@ -1646,6 +1646,7 @@ class Collaboration:
         self._task_reminder_interval = task_reminder_interval
         self._clock = clock or (lambda: datetime.now(UTC))
         self._scan_cursor = ""
+        self._room_log_cursor = ""
         self._db_path = Path(db_path).resolve()
         self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
@@ -6289,19 +6290,24 @@ class Collaboration:
     def prune_room_log(self) -> bool:
         """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
 
-        The rooms with the largest logs go first, and each selected room gets its own
-        share of the batch, so one busy room cannot starve the others. Returns whether
-        older entries remain due after this pass.
+        Each pass takes the next window of up to ``_ROOM_LOG_PRUNE_BATCH`` over-limit
+        rooms after an in-memory ``room_id`` cursor, wrapping around, and gives every
+        room in the window its own share of the batch. So every over-limit room is
+        visited within a bounded number of passes, whatever the other rooms' sizes.
+        Returns whether older entries remain due after this pass.
         """
         with self._transaction(write=True) as connection:
-            rooms = connection.execute(
-                """
-                SELECT room_id, COUNT(*) - ? AS excess FROM room_log GROUP BY room_id
-                HAVING COUNT(*) > ? ORDER BY COUNT(*) DESC, room_id LIMIT ?
-                """,
-                (_ROOM_LOG_KEEP, _ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
-            ).fetchall()
+            window = """
+                SELECT room_id, COUNT(*) - :keep AS excess FROM room_log
+                WHERE room_id > :after GROUP BY room_id
+                HAVING COUNT(*) > :keep ORDER BY room_id LIMIT :batch
+            """
+            values = {"keep": _ROOM_LOG_KEEP, "batch": _ROOM_LOG_PRUNE_BATCH}
+            rooms = connection.execute(window, {**values, "after": self._room_log_cursor}).fetchall()
+            if not rooms and self._room_log_cursor:
+                rooms = connection.execute(window, {**values, "after": ""}).fetchall()
             if not rooms:
+                self._room_log_cursor = ""
                 return False
             share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
             more = len(rooms) == _ROOM_LOG_PRUNE_BATCH
@@ -6316,6 +6322,7 @@ class Collaboration:
                     (room["room_id"], min(share, room["excess"])),
                 )
                 more = more or room["excess"] > share
+            self._room_log_cursor = "" if len(rooms) < _ROOM_LOG_PRUNE_BATCH else rooms[-1]["room_id"]
             return more
 
     @staticmethod

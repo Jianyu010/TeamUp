@@ -402,7 +402,7 @@ def test_reserved_sender_is_never_a_member_or_a_credential(team):
     assert TEAMUP_MEMBER_ID not in {m["member_id"] for m in team.db.room_members(worker, team.room)}
     assert all(m["member_id"] != TEAMUP_MEMBER_ID for m in team.db.search_members(worker, "TeamUp"))
     assert all(m["member_id"] != TEAMUP_MEMBER_ID for m in team.db.search_members(worker, ""))
-    assert TEAMUP_MEMBER_ID not in team.db.authorized_presence_members(worker)
+    assert TEAMUP_MEMBER_ID not in team.db.authorized_presence_scope(worker)
     with pytest.raises(CollaborationError, match="invalid_peer"):
         team.db.open_dm(worker, TEAMUP_MEMBER_ID)
     with pytest.raises(CollaborationError, match="invalid_mention"):
@@ -513,3 +513,22 @@ def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
     while team.db.prune_room_log():
         pass
     assert team.log() == busy[-2:] and team.log(later) == quiet[-2:]
+
+
+def test_pruning_rotates_through_more_over_limit_rooms_than_one_window(team, monkeypatch):
+    from teamup_server import collaboration
+
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
+    team.join("one")
+    rooms = [team.room] + [team.db.create_room(team.leader, f"r{i}", None, None)["room_id"] for i in range(4)]
+    for room in rooms[1:]:
+        team.db.archive_room(team.leader, room)
+    # Every room now has three entries: one over the limit each, five rooms, windows of two.
+    assert all(len(team.log(room)) == 3 for room in rooms)
+    passes = 0
+    while team.db.prune_room_log():
+        passes += 1
+        assert passes < 10
+    assert all(len(team.log(room)) == 2 for room in rooms)
+    assert passes >= 2

@@ -908,10 +908,12 @@ async function loadRoomLog(epoch) {
       "/log?" +
       query.toString()
   );
+  // Always settle this request's flag, even for a stale response: the same room
+  // object can outlive an epoch change, and a stuck flag would block every reload.
+  pane.loading = false;
   if (epoch !== state.epoch || state.room !== room) {
     return;
   }
-  pane.loading = false;
   if (result.status === 401) {
     sessionExpired();
     return;
@@ -1187,7 +1189,7 @@ function messageRow(message) {
   if (message.system && typeof message.system === "object") {
     li.className = "system-line";
     li.append(element("span", "row-agent", "TeamUp"));
-    li.append(element("span", "row-text", message.text));
+    li.append(element("span", "row-text", String(message.text ?? "").replace(/^TeamUp:\s*/, "")));
     return li;
   }
   const sender =
