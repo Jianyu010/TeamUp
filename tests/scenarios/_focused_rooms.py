@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import uvicorn
-from teamup_server.main import create_app
+from teamup_server.main import LivenessPolicy, create_app
 
 from tests.scenarios._stack import Member, free_port, new_secret
 
@@ -32,8 +32,13 @@ class FocusedServer:
     ``client`` never routes loopback traffic through a configured proxy.
     """
 
-    def __init__(self, ws, keys, clock, *, connections=32):
+    def __init__(self, ws, keys, clock, *, connections=32, liveness=None):
         self.keys, self.clock = keys, clock
+        # ``liveness`` is a mapping of ``LivenessPolicy`` durations; it enables the
+        # timers like ``teamup-server --liveness`` with the matching options.
+        self.liveness = (
+            None if liveness is None else LivenessPolicy(enabled=True, **liveness)
+        )
         self.db = ws.path("focused.db")
         self.port = free_port()
         self._server = None
@@ -57,13 +62,18 @@ class FocusedServer:
         await self.client.aclose()
 
     async def start(self):
-        app = create_app(self.db, self.keys, clock=lambda: self.clock.now)
+        app = create_app(
+            self.db, self.keys, clock=lambda: self.clock.now, liveness=self.liveness
+        )
         config = uvicorn.Config(
             app,
             host="127.0.0.1",
             port=self.port,
             log_level="error",
             timeout_graceful_shutdown=5,
+            # Outlast the client's idle pooled connections, so a request never
+            # races the Server closing a keep-alive connection under load.
+            timeout_keep_alive=600,
         )
         self._server = uvicorn.Server(config)
         self._serving = asyncio.create_task(self._server.serve())
