@@ -102,7 +102,6 @@ class Crew:
     clock: object
     keys: dict
     names: dict = field(default_factory=dict)
-    watched: list = field(default_factory=list)  # rooms whose log shows sweep progress
     _admin: Operator | None = None
 
     @classmethod
@@ -155,19 +154,21 @@ class Crew:
         The startup pass runs on the Server's maintenance thread and repeats at once
         while work remains due. Every observable effect of the leadership and
         liveness sweeps writes a room-log entry in its transaction, so the passes
-        have finished once the watched rooms' logs stop growing for half a second.
+        have finished once no room's log has grown for half a second. Every room on
+        the Server is watched, as the console lists it, not just the caller's.
         """
         token = (await self.admin()).console
         cursors = {}
 
         async def snapshot():
-            for room in self.watched:
+            listed = await self.api.call("GET", "/v1/console/rooms", token)
+            for room in listed["rooms"]:
                 entries, _ = await room_log(
                     self.api, token, room, after=cursors.get(room["room_id"], 0)
                 )
                 if entries:
                     cursors[room["room_id"]] = entries[-1]["log_id"]
-            return dict(cursors)
+            return len(listed["rooms"]), dict(cursors)
 
         last, stable = await snapshot(), 0
         async with asyncio.timeout(timeout):
