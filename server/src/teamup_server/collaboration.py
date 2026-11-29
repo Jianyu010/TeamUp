@@ -2502,6 +2502,7 @@ class Collaboration:
             self._revoke_account_sessions(connection, owner_id)
             notified: set[str] = set()
             for member in connection.execute("SELECT member_id FROM members WHERE owner_id = ?", (owner_id,)):
+                _liveness.forget_member(connection, member["member_id"])
                 self._recover_member_rooms(
                     connection, member["member_id"], notified, reason="account_disabled"
                 )
@@ -3042,6 +3043,7 @@ class Collaboration:
             "UPDATE members SET retired = 1 WHERE member_id = ?", (member_id,)
         )
         connection.execute("DELETE FROM room_members WHERE member_id = ?", (member_id,))
+        _liveness.forget_member(connection, member_id)
         now = _utc_micros(self._now_datetime())
         for room_id in joined:
             notified.update(self._reconcile_room_roles(connection, room_id, now, cause="retired"))

@@ -930,3 +930,66 @@ def test_a_member_that_turns_deaf_during_the_idle_grace_is_still_flagged(live):
     assert record["stage"] == "flagged" and record["cause"] == "idle"
     [alert] = live.notices(live.leader, "member_unresponsive")
     assert "Peer: no activity for" in alert["text"]
+
+
+def member_rows(live, member_id):
+    with closing(sqlite3.connect(live.path)) as connection:
+        return {
+            table: connection.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE member_id = ?", (member_id,)
+            ).fetchone()[0]
+            for table in ("liveness_memberships", "liveness_alerts", "liveness_idle")
+        }
+
+
+@pytest.mark.parametrize("end", ["retire", "disable"])
+def test_a_retired_or_disabled_member_loses_every_liveness_record(tmp_path, end):
+    live = Live(tmp_path / f"{end}.sqlite3")
+    live.db.create_account("carol", "another sufficiently long password")
+    carol = live.db.login("carol", "another sufficiently long password")["access_token"]
+    quiet, asker = credential("Quiet"), live.member("Asker")
+    live.db.enroll(
+        carol, harness_instance_id="Quiet", session_key="Quiet", member_token=quiet,
+        name="Quiet", description="Works on things.",
+    )
+    live.enter(quiet, live.room)
+    live.beat(quiet)
+    other = live.create("R2")
+    live.enter(quiet, other)
+    live.send(asker, mention=quiet)
+    live.advance(900)
+    quiet_id = live.id(quiet)
+    assert live.liveness(quiet)["stage"] == "flagged"
+    live.send(live.leader, mention=quiet, room=other)
+    # The leader's interval has passed for the asker's alert; queue one more by hand.
+    with live.db._transaction(write=True) as connection:
+        connection.execute(
+            """
+            INSERT INTO liveness_alerts (
+                room_id, member_id, cause, message_id, sender_member_id, since, queued_at
+            ) VALUES (?, ?, 'idle', NULL, NULL, 0, 0)
+            """,
+            (other, quiet_id),
+        )
+    assert all(member_rows(live, quiet_id).values())
+    live.offline(quiet)
+    if end == "retire":
+        live.db.retire_self(quiet)
+    else:
+        live.db.disable_account("carol")
+    assert member_rows(live, quiet_id) == {
+        "liveness_memberships": 0, "liveness_alerts": 0, "liveness_idle": 0,
+    }
+    def about_quiet():
+        return [
+            row["notice_id"] for token in (live.leader, asker)
+            for row in live.notices(token, "member_unresponsive") if quiet_id in row["member_ids"]
+        ]
+
+    before = about_quiet()
+    if end == "disable":
+        # A disabled member stays on the roster and can still be mentioned: no timer arms.
+        live.db.send_message(asker, live.room, "after-disable", "still there?", quiet_id)
+    live.advance(7200)
+    assert about_quiet() == before
+    assert member_rows(live, quiet_id)["liveness_memberships"] == 0
