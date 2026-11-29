@@ -141,7 +141,7 @@ The Server enables the timers when started with `--liveness`. The durations use 
 ## Bounds
 
 - Records never exceed one reply record per active membership plus one idle record per member.
-- Each arming of a reply record produces at most one check-in and one flag. Each idle window produces at most one idle check and one flag.
+- Each arming of a reply record produces at most one check-in and one flag. Each idle window produces at most one idle check, and at most one flag per room listed in that check.
 - Alerts are at most one per room per recipient per alert interval.
 - Notices, system lines and catch-up prompts never arm a timer, so no TeamUp output can start another cycle. A check-in clears the reply record and refreshes the idle timer like any post, but it never creates a reply record for anyone.
 - The sweep runs at startup and every 15 seconds, selects only rows whose due time has passed through an index, and processes at most 200 rows per pass.
