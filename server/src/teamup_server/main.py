@@ -87,6 +87,7 @@ def _compose(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        collaboration.start_liveness()
         with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
             async with gateway_lifespan(app):
                 yield

@@ -269,11 +269,16 @@ class Liveness:
         self._alert_cursor: tuple[str, int] = ("", 0)
 
     def initialize(self, connection: Connection) -> None:
+        """Create the tables. Never changes state: tools open the database too."""
         for statement in SCHEMA:
             connection.execute(statement)
+
+    def reset_disabled(self, connection: Connection) -> None:
+        """Clear timer state left by an earlier run, for a Server without timers.
+
+        Only the Server's startup calls this; check-ins and post times are kept.
+        """
         if not self.policy.enabled:
-            # Without timers every record stays clear, including ones left by an
-            # earlier run with timers enabled. Check-ins and post times are kept.
             connection.execute(
                 """
                 UPDATE liveness_memberships SET stage = 'clear', stage_since = NULL,

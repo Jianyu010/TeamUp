@@ -844,7 +844,7 @@ def test_alert_rows_count_toward_the_sweep_budget(live, monkeypatch):
     assert live.rows("liveness_alerts") == 0
 
 
-def test_restarting_without_timers_clears_earlier_flags(tmp_path):
+def test_a_server_started_without_timers_clears_earlier_flags(tmp_path):
     live = Live(tmp_path / "restart.sqlite3")
     peer = live.member("Peer")
     live.send(live.leader, mention=peer)
@@ -852,10 +852,46 @@ def test_restarting_without_timers_clears_earlier_flags(tmp_path):
     live.send(live.leader, mention=peer)
     live.advance(900)
     assert live.liveness(peer)["stage"] == "flagged"
+    app = create_app(live.path, KEYS, clock=lambda: live.now)
+    with TestClient(app):
+        pass
     live.db = Collaboration(live.path, KEYS, clock=lambda: live.now, liveness=LivenessPolicy())
     record = live.liveness(peer)
     assert record["stage"] == "clear" and record["last_check_in"]["status"] == "earlier"
     assert live.rows("liveness_alerts") == 0 and live.rows("liveness_idle") == 0
+
+
+def test_tools_opening_the_database_never_touch_a_running_servers_timers(tmp_path):
+    live = Live(tmp_path / "shared.sqlite3")
+    peer = live.member("Peer")
+    live.send(live.leader, mention=peer)
+    live.advance(300)
+    before = live.liveness(peer)
+    assert before["stage"] == "waiting"
+    idle_rows = live.rows("liveness_idle")
+    # The accounts CLI and other tools build a default Collaboration on the same file.
+    tool = Collaboration(live.path, {})
+    tool.list_accounts()
+    assert not tool.sweep_liveness()
+    assert live.liveness(peer) == before
+    assert live.rows("liveness_idle") == idle_rows
+    live.advance(300)
+    assert live.liveness(peer)["stage"] == "checked"
+    assert len(live.notices(peer, "liveness_check")) == 1
+
+
+def test_the_accounts_cli_leaves_liveness_state_intact(tmp_path):
+    live = Live(tmp_path / "cli.sqlite3")
+    peer = live.member("Peer")
+    live.send(live.leader, mention=peer)
+    result = subprocess.run(
+        [*server_command(live.path)[:-2], "accounts", "--db", str(live.path), "list"],
+        check=False, env=server_env(), capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert live.liveness(peer)["stage"] == "waiting"
+    live.advance(600)
+    assert live.liveness(peer)["stage"] == "checked"
 
 
 def test_heartbeat_room_ids_compare_without_regard_to_case(tmp_path):
