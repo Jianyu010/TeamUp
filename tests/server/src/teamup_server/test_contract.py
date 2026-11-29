@@ -812,6 +812,15 @@ def test_sse_signals_committed_visible_changes_and_closes_on_shutdown(tmp_path):
         assert send(client, room_path, "visible").json() == second.json()
         with pytest.raises(Empty):
             lines.get(timeout=0.15)
+        events = get(client, "target", "/inbox").json()["events"]
+        event_id = events[0]["event_id"]
+        assert events[0]["kind"] == "message"
+        assert post(client, "target", f"/inbox/{event_id}/ack").json() == {
+            "event_id": event_id,
+        }
+        assert get(client, "target", "/inbox").json()["events"] == events[1:]
+        with pytest.raises(Empty):
+            lines.get(timeout=0.15)
         process.terminate()
         assert lines.get(timeout=3) is None
         reader.join(timeout=3)

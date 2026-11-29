@@ -2,8 +2,10 @@
 
 import sqlite3
 from base64 import urlsafe_b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -300,13 +302,36 @@ def test_maintenance_cli_preserves_existing_schema_and_grants(owner, db_path):
     )
 
 
-def test_owner_counters_include_login_grant_and_sqlite_lock_failures(db_path):
-    class ImmediateLockCollaboration(Collaboration):
-        def _connect(self):
-            connection = super()._connect()
-            connection.execute("PRAGMA busy_timeout = 0")
-            return connection
+class ImmediateLockCollaboration(Collaboration):
+    def _connect(self):
+        connection = super()._connect()
+        connection.execute("PRAGMA busy_timeout = 0")
+        return connection
 
+
+def test_collaboration_waits_for_its_active_writer(db_path):
+    owner = ImmediateLockCollaboration(db_path, {})
+    owner.create_account(USERNAME, PASSWORD)
+    token = console_token(owner)
+    owner.set_maintenance_grant(USERNAME, "maintenance_read", True)
+    started = Event()
+
+    def grant():
+        started.set()
+        owner.grant_console_read(USERNAME)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with owner._transaction(write=True):
+            waiting = workers.submit(grant)
+            assert started.wait(timeout=2)
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.2)
+        waiting.result(timeout=2)
+
+    assert owner.console_maintenance_snapshot(token)["source"] == "collaboration"
+
+
+def test_owner_counters_include_login_grant_and_sqlite_lock_failures(db_path):
     owner = ImmediateLockCollaboration(db_path, {})
     owner.create_account(USERNAME, PASSWORD)
     token = console_token(owner)

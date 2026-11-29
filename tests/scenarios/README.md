@@ -53,6 +53,7 @@
 | NP-16 | 聚焦房间租约、续租与任务接续 | nightly 为 4 个父房间各 16 个子房间、3 轮续租，weekly 为 10 个父房间各 100 个子房间、4 轮续租，`--quick` 为 2×4、2 轮。子房间按角色分为到期、续租、手动关闭和待通知四类，并发创建。验证父房间归档与子房间创建的竞争、重复续租请求只续一次、启动清扫把未续租和多次续租的租约一并归档，以及父房间任务与未完成来源一一对应且重启后不重复。报告各类请求在并发下的延迟（ms）、重启到各到期房间可见的时间 `child_expiry_observed_lag` 和整轮清扫收敛时间 `startup_sweep_settle` |
 | NP-17 | 房间同步离线恢复 | 仅 weekly。6 个 Client 离线期间通过旧接口发送 10,001 条消息，并归档另一个房间。验证旧游标失效后重建的视图与新 Client 一致，私有任务不可见，归档仍可按权限阅读。`--quick` 用 2 个 Client 和 120 条消息验证分页追赶。各 Client 依次登录同一账号，再并发读取房间。`room_sync_client_recovery`（ms）测量每个 Client 请求当前房间到历史返回的时间 |
 | NP-18 | macOS 离线授权与账号到期 | 仅 weekly。模拟本地授权到期、服务器会话到期和账号撤销，验证重新登录、房间追赶和旧内容被清除 |
+| NP-19 | 同一个 Client 的多会话并发 @ 提醒 | nightly 验证 5 个和 10 个会话，weekly 验证 50 个会话。检查提醒路由、重试和连接状态，记录延迟和重试次数。参见[负载配置与实测记录](../../docs/ci/shared-client-load.md) |
 
 每条指标的 `labels` 区分序列，例如 `{"agents": 5, "load": "low"}`、`{"history": 10000}`。`extra` 记录 CPU 数、Python 版本和平台。NP-02、NP-03 里单值指标的 `stats` 五项相同。
 
@@ -81,6 +82,8 @@ uv run --no-sync python -m tests.scenarios.perf --quick --out results/nightly/pe
 uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json
 uv run --no-sync python -m tests.scenarios.perf --only NP-01,NP-03
 uv run --no-sync python -m tests.scenarios.perf --suite weekly
+uv run --no-sync python -m tests.scenarios.perf --suite nightly --only NP-19
+uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-19
 ```
 
 ## 结果文件
