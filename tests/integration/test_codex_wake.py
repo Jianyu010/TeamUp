@@ -392,3 +392,104 @@ async def check_signed_in_console_wake(root, port):
 def test_signed_in_console_wakes_an_approved_thread_without_a_wake_command():
     with tempfile.TemporaryDirectory(prefix="tu-default-wake-", dir="/tmp") as root:
         asyncio.run(check_signed_in_console_wake(Path(root), available_port()))
+
+
+async def run_codex_wake_across_restart(root, port):
+    codex = FakeCodex(root)
+    a = Developer(root, "alice", port)
+    b = CodexDeveloper(root, "bob", port, codex)
+    keys = json.dumps({"alice": a.enrollment_key, "bob": b.enrollment_key})
+    thread = str(uuid.uuid4())
+
+    with (
+        process(
+            "teamup_server.main",
+            "server/src",
+            ["--db", root / "server.db", "--port", port],
+            root / "server.log",
+            {"TEAMUP_ENROLLMENT_KEYS": keys},
+        ) as server,
+        a.daemon(),
+    ):
+        wait_for(lambda: tcp_is_ready(port), server)
+        async with a.agent() as agent_a:
+            alice = await call(
+                agent_a,
+                None,
+                "register",
+                name="Backend",
+                description="Owns backend API behavior and service handoffs.",
+            )
+            room_id = (await call(agent_a, None, "create_room", name="Restart Room"))["room_id"]
+            await call(agent_a, None, "get_board", room_id=room_id)
+            await call(agent_a, None, "ack_board", room_id=room_id, version=1)
+
+            with b.daemon():
+                async with b.codex_process() as codex_mcp:
+                    await call(
+                        codex_mcp,
+                        thread,
+                        "register",
+                        "session_pending",
+                        name="Worker",
+                        description="Handles tasks after restarts.",
+                    )
+                    b.approve(thread)
+                    worker = await call(
+                        codex_mcp,
+                        thread,
+                        "register",
+                        name="Codex worker",
+                        description="Handles tasks after restarts.",
+                    )
+                    await call(codex_mcp, thread, "join_room", room_id=room_id)
+                    await call(codex_mcp, thread, "get_board", room_id=room_id)
+                    await call(codex_mcp, thread, "ack_board", room_id=room_id, version=1)
+                    b.owner(
+                        "wake",
+                        "--config",
+                        str(b.config_path),
+                        "codex@mac",
+                        thread,
+                        "--room",
+                        room_id,
+                        "--sender",
+                        alice["member_id"],
+                    )
+
+            # Restart Bob's Client daemon without any new Codex MCP call.
+            with b.daemon():
+                assert b.sessions()[thread]["attached"] == "codex"
+                ping = await call(
+                    agent_a,
+                    None,
+                    "send_message",
+                    room_id=room_id,
+                    client_message_id="after-restart-1",
+                    text="Wake idle Codex worker after Client restart",
+                    mention_member_id=worker["member_id"],
+                )
+                await until(
+                    lambda: b.harness_states().get(ping["message_id"]) == {"submitted"}
+                )
+                (argv,) = await until(lambda: len(codex.calls()) == 1 and codex.calls())
+                assert argv[:7] == [
+                    "queue",
+                    "--disable",
+                    "daemon_auto_start",
+                    "--resume",
+                    "--thread",
+                    thread,
+                    "--message",
+                ]
+                assert "Wake idle Codex worker after Client restart" in argv[7]
+
+
+def test_codex_wake_survives_client_restart():
+    with tempfile.TemporaryDirectory(prefix="tu-codex-restart-", dir="/tmp") as directory:
+
+        async def run():
+            async with asyncio.timeout(90):
+                await run_codex_wake_across_restart(Path(directory), available_port())
+
+        asyncio.run(run())

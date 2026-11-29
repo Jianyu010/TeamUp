@@ -241,6 +241,9 @@ OPERATIONS = {
 LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 HARNESS_KINDS = ("claude-code", "codex")
+# Harnesses addressed by a resumable session/thread ID without a live attach socket.
+# Their (kind, address) leases carry no secrets and persist across Client restarts.
+PERSISTED_LEASE_KINDS = frozenset({"codex"})
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
 
@@ -393,14 +396,20 @@ class Coordinator:
         for binding in config.bindings:
             if (binding.harness_instance_id, binding.session_key) not in self._retired:
                 self._add_session(binding)
+        pending_sessions = set()
         for row in notices.sessions():
             identity = (row["harness_instance_id"], row["session_key"])
-            if (
-                row["state"] == "approved"
-                and identity[0] in self._install_harnesses
-                and identity not in self._retired
-            ):
+            if identity[0] not in self._install_harnesses or identity in self._retired:
+                continue
+            if row["state"] == "approved":
                 self._add_session(self._session_binding(row))
+            elif row["state"] == "pending":
+                pending_sessions.add(identity)
+        for identity, (kind, address) in notices.session_leases().items():
+            if kind in PERSISTED_LEASE_KINDS and (
+                identity in self._sessions or identity in pending_sessions
+            ):
+                self._leases[identity] = Lease(kind, address)
 
     # Identity ---------------------------------------------------------------
 
@@ -709,10 +718,10 @@ class Coordinator:
         return identity, install
 
     async def _resolve(self, identity, install, session_ref):
-        if session_ref is not None and session_ref["kind"] == "codex":
-            # Codex sessions are addressed by thread and have no live connection.
-            self._set_lease(identity, Lease("codex", session_ref["id"]))
         if install is None:
+            if session_ref is not None and session_ref["kind"] in PERSISTED_LEASE_KINDS:
+                # Resumable harnesses are addressed by session ID and have no live connection.
+                self._set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
             return self._sessions[identity]
         row = self._notices.session(*identity)
         if row is None:
@@ -725,8 +734,12 @@ class Coordinator:
                     "Approve: teamup-client sessions --config <path> approve "
                     f"{identity[0]} {identity[1]}",
                 )
+                row = self._notices.session(*identity) or row
         if row["state"] == "rejected":
             raise ClientError("unauthorized", "The owner declined this session")
+        if session_ref is not None and session_ref["kind"] in PERSISTED_LEASE_KINDS:
+            # Resumable harnesses are addressed by session ID and have no live connection.
+            self._set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
             raise ClientError(
                 "session_pending",
@@ -751,6 +764,10 @@ class Coordinator:
             and current.token == lease.token
         ):
             return current
+        if lease.kind in PERSISTED_LEASE_KINDS and lease.token is None:
+            self._notices.set_session_lease(*identity, lease.kind, lease.address)
+        elif current is not None and current.kind in PERSISTED_LEASE_KINDS:
+            self._notices.delete_session_lease(*identity)
         self._leases[identity] = lease
         if session := self._sessions.get(identity):
             session.harness_changed.set()
@@ -946,8 +963,11 @@ class Coordinator:
             if state == "approved" and session is None:
                 row = self._notices.session(*identity)
                 self._add_session(self._session_binding(row))
-            elif state == "rejected" and session is not None:
-                self._stop(self._sessions.pop(identity))
+            elif state == "rejected":
+                self._leases.pop(identity, None)
+                self._notices.delete_session_lease(*identity)
+                if session is not None:
+                    self._stop(self._sessions.pop(identity))
             return {"state": state}
         if identity not in self._sessions:
             raise ClientError("not_found", "Unknown or unapproved session")
