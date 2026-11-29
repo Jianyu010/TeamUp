@@ -71,6 +71,9 @@ class FocusedServer:
             port=self.port,
             log_level="error",
             timeout_graceful_shutdown=5,
+            # Outlast the client's idle pooled connections, so a request never
+            # races the Server closing a keep-alive connection under load.
+            timeout_keep_alive=600,
         )
         self._server = uvicorn.Server(config)
         self._serving = asyncio.create_task(self._server.serve())

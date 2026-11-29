@@ -44,8 +44,8 @@ def run(ws, steps, accounts, *, timeout=150, before=None):
         extra = before(server, keys) if before else None
         async with server:
             crew = Crew(FocusedApi(server.client), server, clock, keys)
-            # Create the console operator before any timer is armed: the account
-            # CLI currently resets liveness state (reported with #171).
+            # Create the console operator before any timer is armed: earlier account
+            # CLIs reset liveness state when they opened the database.
             await crew.admin()
             await (steps(crew, extra) if before else steps(crew))
 

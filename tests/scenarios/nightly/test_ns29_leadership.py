@@ -49,8 +49,8 @@ def run(ws, steps, accounts, *, timeout=120, before=None):
         extra = before(server, keys) if before else None
         async with server:
             crew = Crew(FocusedApi(server.client), server, clock, keys)
-            # Create the console operator before any timer is armed: the account
-            # CLI currently resets liveness state (reported with #171).
+            # Create the console operator before any timer is armed: earlier account
+            # CLIs reset liveness state when they opened the database.
             await crew.admin()
             await steps(crew, extra) if before else await steps(crew)
 
@@ -113,8 +113,10 @@ def test_projection_over_http_and_mcp(ws):
             await until(
                 deaf_report, what="the deputy Client's disabled report", timeout=30
             )
+            # The appointment recalculates the emergency deputy in its transaction:
+            # the new deputy is deaf, so a stand-in from another account is chosen.
             _, appointed = await crew.appoint(leader, room, deputy)
-            assert role_ids(appointed) == ids(leader, deputy, None)
+            assert role_ids(appointed) == ids(leader, deputy, reviewer)
             assert appointed["leadership_epoch"] == 1
             assert appointed["leader"]["available"] is True
             assert appointed["deputy"] == {
@@ -127,16 +129,17 @@ def test_projection_over_http_and_mcp(ws):
             assert appointed["acting_member_id"] == leader.member_id
             assert await crew.leadership(leader, room) == appointed
 
-            # The leader goes stale while the deputy is deaf: nobody is available,
-            # the leader acts nominally and stays leader; the deaf deputy has no
-            # authority (leadership.md#authority).
+            # The leader goes stale while the deputy is deaf: the emergency deputy
+            # acts and the leader stays leader; the deaf deputy has no authority
+            # (leadership.md#authority).
             await crew.tick(reviewer)
             projection = await crew.leadership(leader, room)
             assert projection["leader"]["available"] is False
             assert projection["deputy"]["available"] is False
-            assert projection["acting_member_id"] == leader.member_id
+            assert role_ids(projection) == ids(leader, deputy, reviewer)
+            assert projection["acting_member_id"] == reviewer.member_id
             assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
-            assert await crew.publish(reviewer, room, expected=FORBIDDEN) == 403
+            assert await crew.publish(reviewer, room) == 200
 
             # Wake permitted in the room: the Client reports ready and the deputy acts.
             await asyncio.to_thread(developer.grant_wake, 0, room["room_id"])

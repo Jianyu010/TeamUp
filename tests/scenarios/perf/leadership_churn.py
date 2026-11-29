@@ -622,7 +622,7 @@ async def leadership_churn(ws, quick, profile):
             crew = Crew(FocusedApi(server.client), server, clock, keys)
             churn = Churn(crew, samples, names, concurrency)
             async with asyncio.timeout(budget):
-                await crew.admin()  # Before any timer: the account CLI resets them.
+                await crew.admin()  # Before any timer: earlier account CLIs reset them.
                 await churn.populate()
                 await churn.check("setup")
                 for round_ in range(rounds):
