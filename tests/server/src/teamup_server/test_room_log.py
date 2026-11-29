@@ -217,6 +217,12 @@ def test_deferred_handoff_timeout_is_logged_as_defer_timeout(team):
     assert entry["detail"]["reason"] == "defer_timeout"
     assert entry["actor_member_id"] is None
     assert entry["subject_member_id"] == team.id(successor)
+    team.ack(successor)
+    line, = team.system_lines(successor)
+    assert line["text"] == (
+        "TeamUp: Release Lead now leads this room "
+        "(chosen by TeamUp after QA Lead's handoff deadline passed)."
+    )
 
 
 def test_leader_leaving_without_candidates_leaves_a_vacancy_that_a_join_fills(team):
@@ -255,6 +261,7 @@ def test_removal_logs_member_left_with_the_remover(team):
 
 def test_retirement_and_account_disable_record_their_reasons(team, tmp_path):
     successor = team.join("Release Lead")
+    retired = team.id(team.leader)
     start = team.last_id()
     team.db.retire_self(team.leader)
     assert [(e["kind"], e["detail"]["reason"]) for e in team.log(after=start)] == [
@@ -263,6 +270,9 @@ def test_retirement_and_account_disable_record_their_reasons(team, tmp_path):
     team.ack(successor)
     line, = team.system_lines(successor)
     assert line["text"] == "TeamUp: Release Lead now leads this room (QA Lead was retired)."
+    # The console page names the retired leader even though it left the roster.
+    page = team.db.console_room_log(team.console, team.room, start, 100)
+    assert page["members"] == {retired: "QA Lead", team.id(successor): "Release Lead"}
 
     other = Team(tmp_path / "disable.sqlite3")
     bob_member = other.join("Release Lead")
@@ -338,6 +348,9 @@ def test_console_route_authorization_and_pagination_match_the_timeline(team):
         assert response.headers["cache-control"] == "no-store"
         entries = response.json()["entries"]
         assert len(entries) == total
+        assert set(response.json()["members"]) == {
+            e["subject_member_id"] for e in entries if e["subject_member_id"]
+        }
         assert set(entries[0]) == {
             "log_id", "room_id", "at", "kind", "actor_member_id", "subject_member_id", "detail"
         }
@@ -404,6 +417,9 @@ def test_system_lines_flow_through_every_message_read_and_expire(team):
     line, = team.system_lines(worker)
     match, = team.db.search(worker, team.room, "board version", 0, 10)["matches"]
     assert (match["message_id"], match["sender_member_id"]) == (line["message_id"], TEAMUP_MEMBER_ID)
+    assert match["system"]["kind"] == "board_published"
+    plain, = team.db.search(worker, team.room, "Working", 0, 10)["matches"]
+    assert "system" not in plain
     team.db.grant_transcript_read("ops", team.room)
     transcript = team.db.console_transcript(team.console, team.room, None, 50)["messages"]
     system, = [m for m in transcript if "system" in m]

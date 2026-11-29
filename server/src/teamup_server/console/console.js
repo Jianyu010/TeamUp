@@ -539,6 +539,7 @@ function freshRoom(roomId) {
     },
     roomLog: {
       rows: [],
+      names: new Map(),
       cursor: 0,
       done: false,
       loading: false,
@@ -927,6 +928,12 @@ async function loadRoomLog(epoch) {
     return;
   }
   const rows = result.payload.entries;
+  const names = result.payload.members;
+  if (names && typeof names === "object") {
+    for (const [memberId, name] of Object.entries(names)) {
+      if (typeof name === "string") pane.names.set(memberId, name);
+    }
+  }
   pane.rows = pane.rows.concat(rows);
   if (rows.length > 0) {
     const last = rows[rows.length - 1];
@@ -986,8 +993,11 @@ function memberName(room, memberId) {
   if (!memberId) {
     return "TeamUp";
   }
+  // Prefer the current roster, then the names the log page reported for former members.
   const member = room.members.find((entry) => entry.member_id === memberId);
-  return member ? member.role_description : "Member " + shortId(memberId);
+  if (member) return member.role_description;
+  const former = room.roomLog.names.get(memberId);
+  return former ? former + " (former member)" : "Member " + shortId(memberId);
 }
 
 const LEADERSHIP_REASONS = {

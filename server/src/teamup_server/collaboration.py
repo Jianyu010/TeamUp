@@ -3284,10 +3284,28 @@ class Collaboration:
                 """,
                 (room_id, min(max(after, 0), _SQLITE_MAX_ID), limit),
             ).fetchall()
+            entries = [{**dict(row), "detail": json.loads(row["detail"])} for row in rows]
+            # Former members leave the roster, so the page names every member it
+            # references (display names only, never message or Board text).
+            referenced = {
+                value
+                for entry in entries
+                for value in (
+                    entry["actor_member_id"], entry["subject_member_id"],
+                    entry["detail"].get("from"), entry["detail"].get("to"),
+                )
+                if isinstance(value, str)
+            }
+            names = connection.execute(
+                """
+                SELECT member_id, role_description FROM members
+                WHERE member_id IN (SELECT value FROM json_each(?)) ORDER BY member_id
+                """,
+                (json.dumps(sorted(referenced)),),
+            )
             return {
-                "entries": [
-                    {**dict(row), "detail": json.loads(row["detail"])} for row in rows
-                ]
+                "entries": entries,
+                "members": {row["member_id"]: row["role_description"] for row in names},
             }
 
     def console_transcript(
@@ -4082,7 +4100,9 @@ class Collaboration:
             return
         self._appoint_room_leader(
             connection, state, successor, notified,
-            reason="defer_timeout" if kind == "defer" and incumbent is not None else "vacancy_filled",
+            # The sweep replaces a seated leader only when its deferred handoff expires;
+            # a vacancy is the only case without an incumbent.
+            reason="vacancy_filled" if incumbent is None else "defer_timeout",
         )
         if state["leave_after"]:
             self._end_room_membership(
@@ -5306,9 +5326,9 @@ class Collaboration:
             )
             needle = query.casefold()
             rows = connection.execute(
-                """
+                f"""
                 SELECT m.message_id, m.sender_member_id, m.created_at, m.text AS body,
-                    instr(teamup_casefold(m.text), ?) AS hit
+                    {_SYSTEM_LINE}, instr(teamup_casefold(m.text), ?) AS hit
                 FROM messages AS m
                 WHERE m.room_id = ? AND m.message_id > ?
                     AND instr(teamup_casefold(m.text), ?) > 0
@@ -5324,6 +5344,7 @@ class Collaboration:
                         "sender_member_id": row["sender_member_id"],
                         "created_at": row["created_at"],
                         "snippet": _snippet(row["body"], needle, row["hit"]),
+                        **_system_metadata(row),
                     }
                     for row in rows
                 ],

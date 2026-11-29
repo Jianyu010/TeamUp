@@ -46,9 +46,9 @@ New kinds can be added; readers must ignore kinds they do not know.
 
 ## Console route
 
-`GET /v1/console/rooms/{room_id}/log` accepts `after` (default 0, exclusive) and `limit` (default 50, maximum 100) and returns `{"entries":[RoomLogEntry]}` in ascending `log_id` order. A page shorter than `limit` marks the end. The route requires a console session with `console_read` for the room, under the same authorization, error and pagination rules as the Timeline route. A member token, an account token or a console session without `console_read` for the room cannot read it. Archived rooms keep their log. Reading the log produces no audit entry.
+`GET /v1/console/rooms/{room_id}/log` accepts `after` (default 0, exclusive) and `limit` (default 50, maximum 100) and returns `{"entries":[RoomLogEntry],"members":{member_id: name}}` in ascending `log_id` order. `members` gives the current display name of every member the page references (actor, subject, and `from`/`to` in `detail`), so the panel can name members who have left the roster; it carries names only. A page shorter than `limit` marks the end. The route requires a console session with `console_read` for the room, under the same authorization, error and pagination rules as the Timeline route. A member token, an account token or a console session without `console_read` for the room cannot read it. Archived rooms keep their log. Reading the log produces no audit entry.
 
-The Admin Console shows a **Room log** panel beside the Timeline. Each row shows the time, a readable sentence built from the kind and detail (for example "Leadership: QA Lead → Release Lead (handoff, epoch 12)"), and member names resolved from the roster.
+The Admin Console shows a **Room log** panel beside the Timeline. Each row shows the time, a readable sentence built from the kind and detail (for example "Leadership: QA Lead → Release Lead (handoff, epoch 12)"), and member names resolved from the roster, falling back to the page's `members` names for former members.
 
 ## Retention
 
