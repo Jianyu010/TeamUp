@@ -116,7 +116,7 @@ The local console shows the leadership projection at the top of the room view: l
 
 ## Room log
 
-Collaboration records `leadership_changed`, `deputy_changed`, `emergency_deputy_changed` and `acting_leader_changed` entries in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded.
+Collaboration records `leadership_changed`, `deputy_changed`, `emergency_deputy_changed` and `acting_leader_changed` entries in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded.
 
 ## Sweep
 
