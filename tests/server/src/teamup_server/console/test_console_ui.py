@@ -881,4 +881,6 @@ def test_room_log_panel_sits_beside_the_timeline_and_clears_with_room_state(html
     assert '"Leadership: "' in sentence and "epoch" in sentence
     # Names come from the roster; unknown kinds still render.
     assert "room.members" in function_source(js, "memberName")
+    assert "roomLog.names" in function_source(js, "memberName")
+    assert "payload.members" in function_source(js, "loadRoomLog")
     assert "default:" in sentence

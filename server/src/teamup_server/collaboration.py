@@ -220,6 +220,8 @@ _ROOM_LOG_SCHEMA = (
     )
     """,
 )
+_ROOM_LOG_KEEP = 10_000
+_ROOM_LOG_PRUNE_BATCH = 1_000
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
     "handoff_auto": "handoff from {previous}",
@@ -2013,6 +2015,11 @@ class Collaboration:
                 self._migrate_room_leadership(connection)
             self._migrate_leadership_roles(connection)
             _migrate_reachability(connection)
+            self._migrate_room_log(connection)
+            challenged = connection.execute(
+                "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
+                "WHERE pending_kind = 'challenge' ORDER BY room_id"
+            ).fetchall()
             # A queued legacy prompt becomes stale when its epoch advances.
             connection.execute(
                 """
@@ -2023,7 +2030,15 @@ class Collaboration:
                    OR (pending_kind IS NULL AND leader_member_id IS NOT NULL AND next_check_at IS NOT NULL)
                 """
             )
-            self._migrate_room_log(connection)
+            for state in challenged:
+                self._log_room_event(
+                    connection, state["room_id"], "leadership_epoch_advanced",
+                    subject=state["leader_member_id"],
+                    detail={
+                        "reason": "legacy_challenge_cleared",
+                        "leadership_epoch": state["leadership_epoch"] + 1,
+                    },
+                )
             initialize_room_changes(connection, self._db_path.stat())
             connection.execute(
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
@@ -3520,10 +3535,28 @@ class Collaboration:
                 """,
                 (room_id, min(max(after, 0), _SQLITE_MAX_ID), limit),
             ).fetchall()
+            entries = [{**dict(row), "detail": json.loads(row["detail"])} for row in rows]
+            # Former members leave the roster, so the page names every member it
+            # references (display names only, never message or Board text).
+            referenced = {
+                value
+                for entry in entries
+                for value in (
+                    entry["actor_member_id"], entry["subject_member_id"],
+                    entry["detail"].get("from"), entry["detail"].get("to"),
+                )
+                if isinstance(value, str)
+            }
+            names = connection.execute(
+                """
+                SELECT member_id, role_description FROM members
+                WHERE member_id IN (SELECT value FROM json_each(?)) ORDER BY member_id
+                """,
+                (json.dumps(sorted(referenced)),),
+            )
             return {
-                "entries": [
-                    {**dict(row), "detail": json.loads(row["detail"])} for row in rows
-                ]
+                "entries": entries,
+                "members": {row["member_id"]: row["role_description"] for row in names},
             }
 
     def console_transcript(
@@ -4276,6 +4309,10 @@ class Collaboration:
         ).fetchone()
         epoch = updated["leadership_epoch"]
         member_id = updated["leader_member_id"]
+        self._log_room_event(
+            connection, room_id, "leadership_epoch_advanced", actor=member_id, subject=member_id,
+            detail={"reason": "handoff_deferred", "leadership_epoch": epoch},
+        )
         instruction = (
             f"Choose a successor within two minutes. Use teamup_room_leadership_candidates "
             f"for {room_id}, then teamup_handoff_room_leadership with leadership_epoch {epoch}."
@@ -4356,7 +4393,9 @@ class Collaboration:
             return
         self._appoint_room_leader(
             connection, state, successor, notified,
-            reason="defer_timeout" if kind == "defer" and incumbent is not None else "vacancy_filled",
+            # The sweep replaces a seated leader only when its deferred handoff expires;
+            # a vacancy is the only case without an incumbent.
+            reason="vacancy_filled" if incumbent is None else "defer_timeout",
             reconcile=not state["leave_after"],
         )
         if state["leave_after"]:
@@ -5869,9 +5908,9 @@ class Collaboration:
             )
             needle = query.casefold()
             rows = connection.execute(
-                """
+                f"""
                 SELECT m.message_id, m.sender_member_id, m.created_at, m.text AS body,
-                    instr(teamup_casefold(m.text), ?) AS hit
+                    {_SYSTEM_LINE}, instr(teamup_casefold(m.text), ?) AS hit
                 FROM messages AS m
                 WHERE m.room_id = ? AND m.message_id > ?
                     AND instr(teamup_casefold(m.text), ?) > 0
@@ -5887,6 +5926,7 @@ class Collaboration:
                         "sender_member_id": row["sender_member_id"],
                         "created_at": row["created_at"],
                         "snippet": _snippet(row["body"], needle, row["hit"]),
+                        **_system_metadata(row),
                     }
                     for row in rows
                 ],
@@ -6756,10 +6796,47 @@ class Collaboration:
         return {"notice_id": notice_id}
 
     def maintain_rooms(self) -> bool:
-        # Leadership runs first so lease offers reach the acting leader it just recorded.
-        sweeps = (self.sweep_room_leadership, self.sweep_child_rooms, self.archive_inactive_rooms)
+        # Leadership runs first so lease offers reach the current acting leader.
+        sweeps = (
+            self.sweep_room_leadership, self.sweep_child_rooms, self.archive_inactive_rooms,
+            self.prune_room_log,
+        )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
+
+    def prune_room_log(self) -> bool:
+        """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
+
+        Returns whether older entries remain due after this pass.
+        """
+        with self._transaction(write=True) as connection:
+            budget = _ROOM_LOG_PRUNE_BATCH
+            rooms = connection.execute(
+                """
+                SELECT room_id FROM room_log GROUP BY room_id HAVING COUNT(*) > ?
+                ORDER BY room_id LIMIT ?
+                """,
+                (_ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
+            ).fetchall()
+            for room in rooms:
+                if budget <= 0:
+                    return True
+                # The oldest kept entry of the room; everything older is due.
+                floor = connection.execute(
+                    "SELECT log_id FROM room_log WHERE room_id = ? ORDER BY log_id DESC LIMIT 1 OFFSET ?",
+                    (room["room_id"], _ROOM_LOG_KEEP - 1),
+                ).fetchone()["log_id"]
+                deleted = connection.execute(
+                    """
+                    DELETE FROM room_log WHERE log_id IN (
+                        SELECT log_id FROM room_log WHERE room_id = ? AND log_id < ?
+                        ORDER BY log_id LIMIT ?
+                    )
+                    """,
+                    (room["room_id"], floor, budget),
+                ).rowcount
+                budget -= deleted
+            return budget <= 0 or len(rooms) == _ROOM_LOG_PRUNE_BATCH
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:

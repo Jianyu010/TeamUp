@@ -208,9 +208,17 @@ def test_auto_handoff_with_leave_logs_the_change_and_the_departure(team):
 
 def test_deferred_handoff_timeout_is_logged_as_defer_timeout(team):
     successor = team.join("Release Lead")
-    team.db.handoff_room_leadership(team.leader, team.room, 1, "defer")
     start = team.last_id()
-    # A deferral alone does not change the leader and writes nothing.
+    team.db.handoff_room_leadership(team.leader, team.room, 1, "defer")
+    # A deferral keeps the leader and records only the epoch advance.
+    advanced, = team.log(after=start)
+    leader = team.id(team.leader)
+    assert (advanced["kind"], advanced["actor_member_id"], advanced["subject_member_id"], advanced["detail"]) == (
+        "leadership_epoch_advanced", leader, leader, {"reason": "handoff_deferred", "leadership_epoch": 2}
+    )
+    # Repeating the deferral is idempotent and writes nothing more.
+    team.db.handoff_room_leadership(team.leader, team.room, 2, "defer")
+    start = advanced["log_id"]
     assert team.log(after=start) == []
     team.now += timedelta(seconds=30)
     team.db.record_leadership_heartbeat(successor)
@@ -221,11 +229,21 @@ def test_deferred_handoff_timeout_is_logged_as_defer_timeout(team):
     assert entry["detail"]["reason"] == "defer_timeout"
     assert entry["actor_member_id"] is None
     assert entry["subject_member_id"] == team.id(successor)
+    team.ack(successor)
+    line, = team.system_lines(successor)
+    assert line["text"] == (
+        "TeamUp: Release Lead now leads this room "
+        "(chosen by TeamUp after QA Lead's handoff deadline passed)."
+    )
 
 
 def test_leader_leaving_without_candidates_leaves_a_vacancy_that_a_join_fills(team):
     start = team.last_id()
+    notices = "SELECT COUNT(*) FROM room_control_notices WHERE kind = 'leadership_assigned'"
+    before = team.sql(notices)
     team.db.leave_room(team.leader, team.room)
+    # A change to null is logged but writes no leadership notice.
+    assert team.sql(notices) == before
     entries = team.log(after=start)
     leader = team.id(team.leader)
     assert [(e["kind"], e["subject_member_id"], e["detail"].get("reason")) for e in entries] == [
@@ -259,6 +277,7 @@ def test_removal_logs_member_left_with_the_remover(team):
 
 def test_retirement_and_account_disable_record_their_reasons(team, tmp_path):
     successor = team.join("Release Lead")
+    retired = team.id(team.leader)
     start = team.last_id()
     team.db.retire_self(team.leader)
     assert [(e["kind"], e["detail"]["reason"]) for e in team.log(after=start)] == [
@@ -267,6 +286,9 @@ def test_retirement_and_account_disable_record_their_reasons(team, tmp_path):
     team.ack(successor)
     line, = team.system_lines(successor)
     assert line["text"] == "TeamUp: Release Lead now leads this room (QA Lead was retired)."
+    # The console page names the retired leader even though it left the roster.
+    page = team.db.console_room_log(team.console, team.room, start, 100)
+    assert page["members"] == {retired: "QA Lead", team.id(successor): "Release Lead"}
 
     other = Team(tmp_path / "disable.sqlite3")
     bob_member = other.join("Release Lead")
@@ -342,6 +364,9 @@ def test_console_route_authorization_and_pagination_match_the_timeline(team):
         assert response.headers["cache-control"] == "no-store"
         entries = response.json()["entries"]
         assert len(entries) == total
+        assert set(response.json()["members"]) == {
+            e["subject_member_id"] for e in entries if e["subject_member_id"]
+        }
         assert set(entries[0]) == {
             "log_id", "room_id", "at", "kind", "actor_member_id", "subject_member_id", "detail"
         }
@@ -408,6 +433,9 @@ def test_system_lines_flow_through_every_message_read_and_expire(team):
     line, = team.system_lines(worker)
     match, = team.db.search(worker, team.room, "board version", 0, 10)["matches"]
     assert (match["message_id"], match["sender_member_id"]) == (line["message_id"], TEAMUP_MEMBER_ID)
+    assert match["system"]["kind"] == "board_published"
+    plain, = team.db.search(worker, team.room, "Working", 0, 10)["matches"]
+    assert "system" not in plain
     team.db.grant_transcript_read("ops", team.room)
     transcript = team.db.console_transcript(team.console, team.room, None, 50)["messages"]
     system, = [m for m in transcript if "system" in m]
@@ -426,3 +454,43 @@ def test_system_lines_flow_through_every_message_read_and_expire(team):
     assert result.expired_messages == 2
     assert team.sql("SELECT COUNT(*) FROM room_system_lines") == [(0,)]
     assert team.history(worker) == []
+
+
+def test_startup_clearing_of_legacy_challenges_logs_one_epoch_advance_per_room(team, tmp_path):
+    other = team.db.create_room(team.leader, "other", None, None)["room_id"]
+    with closing(sqlite3.connect(team.path)) as connection, connection:
+        connection.execute(
+            "UPDATE room_leadership SET pending_kind = 'challenge' WHERE room_id = ?", (team.room,)
+        )
+        connection.execute(
+            "UPDATE room_leadership SET next_check_at = 1 WHERE room_id = ?", (other,)
+        )
+    start = team.last_id()
+    team.db = Collaboration(team.path, KEYS, clock=lambda: team.now)
+    entry, = team.log(after=start)
+    assert (entry["kind"], entry["actor_member_id"], entry["subject_member_id"], entry["detail"]) == (
+        "leadership_epoch_advanced", None, team.id(team.leader),
+        {"reason": "legacy_challenge_cleared", "leadership_epoch": 2},
+    )
+    assert team.kinds(other) == ["room_created", "leadership_changed"]
+    Collaboration(team.path, KEYS, clock=lambda: team.now)
+    assert team.log(after=entry["log_id"]) == []
+
+
+def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, monkeypatch):
+    from teamup_server import collaboration
+
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 3)
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
+    quiet = team.db.create_room(team.leader, "quiet", None, None)["room_id"]
+    for name in ("one", "two", "three"):
+        team.join(name)
+    entries = team.log()
+    assert len(entries) == 5
+    assert team.db.prune_room_log() is True
+    assert team.log() == entries[2:]
+    assert team.db.prune_room_log() is False
+    assert team.log() == entries[2:]
+    # Rooms at or under the limit keep every entry.
+    assert team.kinds(quiet) == ["room_created", "leadership_changed"]
+    assert team.db.maintain_rooms() is False
