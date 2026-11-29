@@ -112,7 +112,7 @@ The directory includes only room IDs, names, and the history policy that applies
 
 ## Member presence (#31 / #43)
 
-The Client observes its own connection in the background for each approved and enrolled member binding. The Gateway passes the requests to Presence. Presence holds only transient observations. It identifies the member reporting a heartbeat through Collaboration's `get_member(token)` and obtains the member IDs visible to a query through `authorized_presence_members(token)`. In one read-only transaction, the latter validates the caller and account status, then returns the caller and eligible members who currently share at least one room with them, deduplicated by ID. The response excludes observations about members whose accounts are disabled. Read requests never generate heartbeats.
+The Client observes its own connection in the background for each approved and enrolled member binding. The Gateway passes the requests to Presence. Presence holds only transient observations. It identifies the member reporting a heartbeat through Collaboration's `get_member(token)` and obtains the member IDs visible to a query through `authorized_presence_scope(token)`. In one read-only transaction, the latter validates the caller and account status, then returns the caller and eligible members who currently share at least one room with them, deduplicated by ID, each with the room IDs they share; Presence uses those rooms to limit `reachability.rooms`. The response excludes observations about members whose accounts are disabled. Read requests never generate heartbeats.
 
 | Route | Request and response |
 | --- | --- |

@@ -47,12 +47,12 @@ class Presence:
         return {"observed_at": receipt.observed_at}
 
     def snapshot(self, token: str) -> dict:
-        member_ids = self._collaboration.authorized_presence_members(token)
+        scope = self._collaboration.authorized_presence_scope(token)
         with self._lock:
             now_ns = monotonic_ns()
             as_of = _utc_now()
             members = []
-            for member_id in member_ids:
+            for member_id, shared_rooms in sorted(scope.items()):
                 lease = self._leases.get(member_id)
                 online_since, online_for_ms, reachability = None, None, None
                 if lease is None:
@@ -65,7 +65,7 @@ class Presence:
                     if state == "online":
                         online_since = lease.start.observed_at
                         online_for_ms = (now_ns - lease.start.received_ns) // _NS_PER_MS
-                        reachability = lease.latest.reachability
+                        reachability = _scoped(lease.latest.reachability, shared_rooms)
                 members.append(
                     {
                         "member_id": member_id,
@@ -78,6 +78,13 @@ class Presence:
                     }
                 )
         return {"as_of": as_of, "members": members}
+
+
+def _scoped(reachability: dict | None, shared_rooms: frozenset[str]) -> dict | None:
+    """Limit a report's room list to rooms the requester shares with the member."""
+    if reachability is None or reachability["rooms"] is None:
+        return reachability
+    return {**reachability, "rooms": [room for room in reachability["rooms"] if room in shared_rooms]}
 
 
 def _utc_now() -> str:

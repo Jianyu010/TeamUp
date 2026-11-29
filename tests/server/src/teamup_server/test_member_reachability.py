@@ -77,8 +77,9 @@ def test_heartbeat_reports_reachability_to_presence_and_collaboration(tmp_path):
     with api(db_path) as client:
         enroll(client, "sender")
         peer = enroll(client, "peer", owner="bob").json()["member_id"]
-        join(client, "peer", room(client))
-        rooms = [f"00000000-0000-4000-8000-{index:012x}" for index in range(500)]
+        shared = room(client).split("/")[-1]
+        join(client, "peer", f"/rooms/{shared}")
+        rooms = [shared, *(f"00000000-0000-4000-8000-{index:012x}" for index in range(499))]
         for report in (
             {"state": "ready", "rooms": None},
             {"state": "restricted", "rooms": [ROOM_A.upper()]},
@@ -94,7 +95,11 @@ def test_heartbeat_reports_reachability_to_presence_and_collaboration(tmp_path):
             )
             observed = _peer(get(client, "sender", "/presence").json(), peer)
             assert observed["state"] == "online"
-            assert observed["reachability"] == expected
+            # Readers see only rooms they share with the member; storage keeps the report.
+            visible = None if expected["rooms"] is None else [
+                room_id for room_id in expected["rooms"] if room_id == shared
+            ]
+            assert observed["reachability"] == {**expected, "rooms": visible}
             assert _stored(db_path, peer) == expected
         # A heartbeat without a body leaves the member with no current report.
         assert post(client, "peer", "/presence/heartbeat").status_code == 200
@@ -132,7 +137,7 @@ def test_presence_reachability_expires_with_the_heartbeat(tmp_path, monkeypatch)
     assert reachability() == ("offline", None)
     observed.heartbeat(token)
     assert reachability() == ("online", None)
-    ready = {"state": "ready", "rooms": [ROOM_A]}
+    ready = {"state": "ready", "rooms": None}
     tick_ns += 1_000_000
     observed.heartbeat(token, ready)
     tick_ns += 1_000_000
@@ -224,3 +229,39 @@ def test_reachability_column_migration_is_idempotent(tmp_path):
     assert _stored(db_path, member_id) is None
     reopened.record_leadership_heartbeat(token, {"state": "failing", "rooms": None})
     assert _stored(db_path, member_id) == {"state": "failing", "rooms": None}
+
+
+def test_presence_never_reveals_rooms_outside_the_requesters_shared_rooms(tmp_path):
+    with api(tmp_path / "team.db") as client:
+        enroll(client, "sender")
+        peer = enroll(client, "peer", owner="bob").json()["member_id"]
+        enroll(client, "third", owner="bob")
+        shared = room(client).split("/")[-1]
+        join(client, "peer", f"/rooms/{shared}")
+        # A room the peer and third share, which the sender is not in.
+        created = post(client, "third", "/rooms", json={"name": "Private"})
+        private = created.json()["room_id"]
+        join(client, "peer", f"/rooms/{private}")
+        foreign = "00000000-0000-4000-8000-0000000000ff"
+
+        def seen(label):
+            return _peer(get(client, label, "/presence").json(), peer)["reachability"]
+
+        report = {"state": "restricted", "rooms": sorted([shared, private, foreign])}
+        assert post(client, "peer", "/presence/heartbeat", json={"reachability": report}).status_code == 200
+        assert seen("sender") == {"state": "restricted", "rooms": [shared]}
+        assert seen("third") == {"state": "restricted", "rooms": [private]}
+        assert seen("peer") == {"state": "restricted", "rooms": sorted([shared, private])}
+        null_rooms = {"state": "ready", "rooms": None}
+        assert post(client, "peer", "/presence/heartbeat", json={"reachability": null_rooms}).status_code == 200
+        for label in ("sender", "third", "peer"):
+            assert seen(label) == null_rooms
+        assert post(client, "peer", "/presence/heartbeat", json={"reachability": report}).status_code == 200
+        assert post(client, "peer", f"/rooms/{private}/leave").status_code == 200
+        # Third no longer shares a room with the peer, so it sees no entry for it at all.
+        assert peer not in {row["member_id"] for row in get(client, "third", "/presence").json()["members"]}
+        assert seen("peer") == {"state": "restricted", "rooms": [shared]}
+        assert all(
+            all(room_id == shared for room_id in (row["reachability"] or {}).get("rooms") or [])
+            for row in get(client, "sender", "/presence").json()["members"]
+        )
