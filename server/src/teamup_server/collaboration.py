@@ -214,11 +214,12 @@ _ROOM_LOG_SCHEMA = (
 )
 _ROOM_LOG_KEEP = 10_000
 _ROOM_LOG_PRUNE_BATCH = 1_000
+_ROOM_LOG_PRUNE_INTERVAL = timedelta(minutes=10)
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
     "handoff_auto": "handoff from {previous}",
     "defer_timeout": "chosen by TeamUp after {previous}'s handoff deadline passed",
-    "left": "{previous} left the room",
+    "left": "{previous} left",
     "removed": "{previous} was removed",
     "retired": "{previous} was retired",
     "account_disabled": "{previous}'s account was disabled",
@@ -1647,6 +1648,7 @@ class Collaboration:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._scan_cursor = ""
         self._room_log_cursor = ""
+        self._room_log_prune_due: datetime | None = None
         self._db_path = Path(db_path).resolve()
         self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
@@ -6282,36 +6284,55 @@ class Collaboration:
     def maintain_rooms(self) -> bool:
         sweeps = (
             self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership,
-            self.prune_room_log,
+            self._sweep_room_log,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
 
+    def _sweep_room_log(self) -> bool:
+        """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.
+
+        A pass that reports more work due is followed by another on the next
+        maintenance tick, so a backlog drains without waiting for the interval.
+        """
+        now = self._now_datetime()
+        if self._room_log_prune_due is not None and now < self._room_log_prune_due:
+            return False
+        more = self.prune_room_log()
+        self._room_log_prune_due = now if more else now + _ROOM_LOG_PRUNE_INTERVAL
+        return more
+
     def prune_room_log(self) -> bool:
         """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
 
-        Each pass takes the next window of up to ``_ROOM_LOG_PRUNE_BATCH`` over-limit
-        rooms after an in-memory ``room_id`` cursor, wrapping around, and gives every
-        room in the window its own share of the batch. So every over-limit room is
-        visited within a bounded number of passes, whatever the other rooms' sizes.
-        Returns whether older entries remain due after this pass.
+        Over-limit rooms are found in a read transaction, which never holds the write
+        lock. Each pass takes the next window of up to ``_ROOM_LOG_PRUNE_BATCH`` of them
+        after an in-memory ``room_id`` cursor, wrapping around, and gives every room in
+        the window its own share of the batch, deleted in a short write transaction per
+        room. Every over-limit room is therefore visited within a bounded number of
+        passes, whatever the other rooms' sizes. Concurrent writes only add entries, so
+        deleting at most the observed excess always keeps the newest entries. Returns
+        whether older entries remain due after this pass.
         """
-        with self._transaction(write=True) as connection:
-            window = """
-                SELECT room_id, COUNT(*) - :keep AS excess FROM room_log
-                WHERE room_id > :after GROUP BY room_id
-                HAVING COUNT(*) > :keep ORDER BY room_id LIMIT :batch
-            """
-            values = {"keep": _ROOM_LOG_KEEP, "batch": _ROOM_LOG_PRUNE_BATCH}
+        window = """
+            SELECT room_id, COUNT(*) - :keep AS excess FROM room_log
+            WHERE room_id > :after GROUP BY room_id
+            HAVING COUNT(*) > :keep ORDER BY room_id LIMIT :batch
+        """
+        values = {"keep": _ROOM_LOG_KEEP, "batch": _ROOM_LOG_PRUNE_BATCH}
+        # A pass that started mid-cycle leaves the rooms before the cursor unvisited.
+        resumed = bool(self._room_log_cursor)
+        with self._transaction() as connection:
             rooms = connection.execute(window, {**values, "after": self._room_log_cursor}).fetchall()
             if not rooms and self._room_log_cursor:
                 rooms = connection.execute(window, {**values, "after": ""}).fetchall()
-            if not rooms:
-                self._room_log_cursor = ""
-                return False
-            share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
-            more = len(rooms) == _ROOM_LOG_PRUNE_BATCH
-            for room in rooms:
+        if not rooms:
+            self._room_log_cursor = ""
+            return False
+        share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
+        more = resumed or len(rooms) == _ROOM_LOG_PRUNE_BATCH
+        for room in rooms:
+            with self._transaction(write=True) as connection:
                 connection.execute(
                     """
                     DELETE FROM room_log WHERE log_id IN (
@@ -6321,9 +6342,9 @@ class Collaboration:
                     """,
                     (room["room_id"], min(share, room["excess"])),
                 )
-                more = more or room["excess"] > share
-            self._room_log_cursor = "" if len(rooms) < _ROOM_LOG_PRUNE_BATCH else rooms[-1]["room_id"]
-            return more
+            more = more or room["excess"] > share
+        self._room_log_cursor = "" if len(rooms) < _ROOM_LOG_PRUNE_BATCH else rooms[-1]["room_id"]
+        return more
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:

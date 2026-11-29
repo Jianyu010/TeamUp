@@ -22,6 +22,9 @@ PRESENCE_OBSERVATION_SECONDS = 2
 VERSION_OBSERVATION_SECONDS = 2
 MAX_BEFORE = 1 << 63  # The Server treats this as an unbounded latest-page read.
 
+# The reserved sender of TeamUp system lines; never a directory member.
+TEAMUP_MEMBER_ID = "00000000-0000-4000-8000-000000000000"
+
 
 @dataclass(frozen=True)
 class _MessageMember:
@@ -66,6 +69,10 @@ def _message(item: dict, members: dict[str, _MessageMember]) -> dict:
     sender = item["sender_member_id"]
     sender_profile = member_for(sender)
     system = item.get("system")
+    if sender == TEAMUP_MEMBER_ID and not isinstance(system, dict):
+        # Older Servers or read paths may omit the projection; the reserved sender
+        # is still TeamUp.
+        system = {"kind": "unknown"}
     if isinstance(system, dict):
         # TeamUp system lines come from the reserved TeamUp sender, never a member.
         sender_profile = _MessageMember("TeamUp", "TeamUp")
@@ -868,6 +875,7 @@ class ConsoleReader:
                     members = _message_members(directory["members"])
             if view is not None and not legacy and any(
                 item.get("sender_retired") is not True and not isinstance(item.get("system"), dict)
+                and item["sender_member_id"] != TEAMUP_MEMBER_ID
                 and item["sender_member_id"] not in members
                 for item in history["messages"]
             ):

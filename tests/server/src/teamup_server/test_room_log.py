@@ -515,20 +515,57 @@ def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
     assert team.log() == busy[-2:] and team.log(later) == quiet[-2:]
 
 
-def test_pruning_rotates_through_more_over_limit_rooms_than_one_window(team, monkeypatch):
+def test_pruning_rotates_past_a_large_room_to_every_small_one(team, monkeypatch):
     from teamup_server import collaboration
 
     monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
     monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
-    team.join("one")
-    rooms = [team.room] + [team.db.create_room(team.leader, f"r{i}", None, None)["room_id"] for i in range(4)]
-    for room in rooms[1:]:
+    small = [team.db.create_room(team.leader, f"r{i}", None, None)["room_id"] for i in range(4)]
+    for room in small:
         team.db.archive_room(team.leader, room)
-    # Every room now has three entries: one over the limit each, five rooms, windows of two.
-    assert all(len(team.log(room)) == 3 for room in rooms)
-    passes = 0
+    for index in range(30):
+        team.join(f"member-{index}")
+    rooms = [team.room, *small]
+    assert len(team.log()) == 32 and all(len(team.log(room)) == 3 for room in small)
+    # Five over-limit rooms, windows of two: the large room may hold one window slot
+    # per pass, but the cursor moves on, so every small room is reached within
+    # ceil(5 / 2) = 3 passes while the large room is still over the limit.
+    for _ in range(3):
+        assert team.db.prune_room_log() is True
+    assert all(len(team.log(room)) == 2 for room in small)
+    assert len(team.log()) > 2
     while team.db.prune_room_log():
-        passes += 1
-        assert passes < 10
+        pass
     assert all(len(team.log(room)) == 2 for room in rooms)
-    assert passes >= 2
+
+
+def test_maintenance_throttles_room_log_pruning_unless_work_remains(team, monkeypatch):
+    from teamup_server import collaboration
+
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
+    calls = []
+    original = team.db.prune_room_log
+
+    def counted():
+        calls.append(team.now)
+        return original()
+
+    monkeypatch.setattr(team.db, "prune_room_log", counted)
+    team.db.maintain_rooms()
+    assert len(team.log()) == 2 and len(calls) == 1
+    team.join("late")
+    team.now += timedelta(minutes=9)
+    team.db.maintain_rooms()
+    assert len(calls) == 1 and len(team.log()) == 3
+    team.now += timedelta(minutes=1)
+    team.db.maintain_rooms()
+    assert len(calls) == 2 and len(team.log()) == 2
+
+
+def test_vacancy_line_matches_the_contract_sentence(team):
+    idle = team.join("idle", heartbeat=False)
+    team.ack(idle)
+    team.db.leave_room(team.leader, team.room)
+    line, = team.system_lines(idle)
+    assert line["text"] == "TeamUp: this room has no leader (QA Lead left)."
+    assert (line["system"]["to"], line["system"]["reason"]) == (None, "left")
