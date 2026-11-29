@@ -31,7 +31,7 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 | `restricted` | Wake admits only a nonempty `senders` list, so TeamUp room notices such as check-ins cannot start a turn |
 | `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` |
 
-`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. A malformed body returns 422 `invalid_request` and records no heartbeat.
+`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. A malformed body returns 422 `invalid_request` and records no heartbeat.
 
 ### Server use
 
@@ -46,8 +46,10 @@ The console and Team view show:
 | Dot | State | Tooltip |
 | --- | --- | --- |
 | Green | Online and reachable | "Online" |
-| Orange | Online but deaf | The reason, for example "Online, but wake is turned off for this session" or "Online, but the last 3 wake attempts failed" or "Online, but wake admits only selected senders" |
+| Orange | Online but deaf | The reason: "Online, but wake is turned off for this session" (`disabled`), "Online, but nothing is attached that TeamUp could wake" (`no_driver`), "Online, but wake admits only selected senders" (`restricted`), "Online, but the last 3 wake attempts failed" (`failing`), or, in a room roster, "Online, but wake is not permitted in this room" when `rooms` excludes the room |
 | Grey | Offline or unknown | As today |
+
+The Client checks the states in the order `disabled`, `no_driver`, `restricted`, `failing` and reports the first that applies. The Team view is not tied to a room, so it shows orange only for a state other than `ready`.
 
 A member flagged by Liveness carries an extra marker with the tooltip "No reply to msg-6918 for 17 min" or "No activity for 75 min", and the last check-in when one exists.
 

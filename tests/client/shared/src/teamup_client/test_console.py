@@ -669,6 +669,47 @@ def test_team_projects_optional_uptime_from_authorized_presence(online_for_ms):
 
 
 @pytest.mark.parametrize(
+    ("reachability", "kept"),
+    [
+        ({"state": "disabled", "rooms": []}, True),
+        ({"state": "ready", "rooms": [ROOM]}, True),
+        ({"state": "failing", "rooms": None}, True),
+        (None, False),
+        ({"state": "asleep", "rooms": None}, False),
+        ({"state": "ready"}, False),
+        ({"state": "ready", "rooms": None, "extra": 1}, False),
+        ({"state": "ready", "rooms": ["room"]}, False),
+        ({"state": "ready", "rooms": "all"}, False),
+        ("ready", False),
+    ],
+)
+def test_presence_reads_project_valid_reachability_for_online_members(reachability, kept):
+    async def scenario():
+        upstream = RosterUpstream()
+
+        async def request(method, path, token, *, query=None):
+            if path.endswith("/tasks"):
+                return {"tasks": [], "next_after": None}
+            result = await upstream(method, path, token, query=query)
+            if path == "/presence":
+                for member in result["members"]:
+                    member["reachability"] = reachability
+            return result
+
+        reader = ConsoleReader(sessions, request)
+        for result in (await reader.team("primary"), await reader.room_members("primary", ROOM)):
+            observations = {item["id"]: item["presence"] for item in result["members"]}
+            # Reachability travels only with an online observation.
+            assert "reachability" not in observations[REMOTE]
+            if kept:
+                assert observations[BACKEND]["reachability"] == reachability
+            else:
+                assert "reachability" not in observations[BACKEND]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
     "metadata",
     [
         {},

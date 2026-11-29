@@ -106,12 +106,16 @@ async def submit_codex(command, address, token, text, *, resume=True):
 
 
 def drivers(codex_command):
-    """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
-    return {
-        "claude-code": submit_claude_code,
-        "codex": partial(submit_codex, tuple(codex_command)),
-        "codex-notice": partial(submit_codex, tuple(codex_command), resume=False),
-    }
+    """Driver per endpoint kind: submit(address, token, text) -> True/False/None.
+
+    Without a Codex command there is no Codex Driver, so a Codex session reports
+    ``no_driver`` reachability instead of failing every wake.
+    """
+    available = {"claude-code": submit_claude_code}
+    if codex_command:
+        available["codex"] = partial(submit_codex, tuple(codex_command))
+        available["codex-notice"] = partial(submit_codex, tuple(codex_command), resume=False)
+    return available
 
 
 def wake_prompt(notice, sender_role, room_name, message, board):
