@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  deputyAppointmentMessage, hasRoomAuthority, isRoomLeader, leadershipRole, renderLeadershipHeader,
+  deputyAppointmentBody, deputyAppointmentMessage, hasRoomAuthority, isRoomLeader, leadershipRole,
+  offersMakeDeputy, offersRemoval, renderLeadershipHeader,
 } from "../../../../../../client/shared/src/teamup_client/console/console-focused-rooms.mjs";
 import {leadershipRank, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
 import {roomBoard} from "../../../../../../client/shared/src/teamup_client/console/console-board.js";
@@ -184,4 +185,34 @@ test("a deputy appointment conflict names no single cause and asks for a retry a
   assert.match(conflict, /reloaded; try again/);
   assert.doesNotMatch(conflict, /account/);
   assert.equal(deputyAppointmentMessage("forbidden", "QA"), null);
+});
+
+// Rows exactly as /api/room-members returns them (_console_data._member_with_presence):
+// `id`, not `member_id`, plus membership_id and leadership_role.
+const rosterRow = (id, extra = {}) => ({
+  id, role: id.toUpperCase(), acknowledged: 3, membership_id: id.padEnd(32, "0"),
+  presence: {state: "online", age_ms: 0}, tasks: [], ...extra,
+});
+
+test("Make deputy uses the roster row's id and membership in the request body", () => {
+  const room = roomWith({deputy: true});
+  const row = rosterRow("worker");
+  assert.equal(offersMakeDeputy(room, "lead", row), true);
+  assert.deepEqual(deputyAppointmentBody(room, row), {
+    leadership_epoch: 3, member_id: "worker", membership_id: "worker".padEnd(32, "0"),
+  });
+  // Never on the leader's own row, the leader, the current deputy, or a row without membership.
+  assert.equal(offersMakeDeputy(room, "lead", rosterRow("lead", {leadership_role: "leader"})), false);
+  assert.equal(offersMakeDeputy(room, "other", rosterRow("lead")), false);
+  assert.equal(offersMakeDeputy(room, "lead", rosterRow("dep")), false);
+  assert.equal(offersMakeDeputy(room, "lead", {...rosterRow("worker"), membership_id: undefined}), false);
+  assert.equal(offersMakeDeputy({id: "room"}, "lead", row), false);  // Older Server: no projection.
+});
+
+test("an acting deputy is not offered removal of the leader or the deputy", () => {
+  const room = roomWith({leader: false, deputy: true, emergency: true});
+  assert.equal(offersRemoval(room, false, rosterRow("lead")), false);
+  assert.equal(offersRemoval(room, false, rosterRow("dep")), false);
+  assert.equal(offersRemoval(room, false, rosterRow("worker")), true);
+  assert.equal(offersRemoval(room, true, rosterRow("dep")), true);  // The acting leader may.
 });
