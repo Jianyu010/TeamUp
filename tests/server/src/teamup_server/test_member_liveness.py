@@ -854,3 +854,29 @@ def test_restarting_without_timers_clears_earlier_flags(tmp_path):
     record = live.liveness(peer)
     assert record["stage"] == "clear" and record["last_check_in"]["status"] == "earlier"
     assert live.rows("liveness_alerts") == 0 and live.rows("liveness_idle") == 0
+
+
+def test_heartbeat_room_ids_compare_without_regard_to_case(tmp_path):
+    now = datetime(2026, 11, 28, 15, 30, tzinfo=UTC)
+    app = create_app(tmp_path / "case.sqlite3", KEYS, clock=lambda: now, liveness=POLICY)
+    with TestClient(app) as client:
+        token = credential("case-member")
+        assert client.post(
+            "/v1/members", headers=auth(KEYS["alice"]),
+            json={"harness_instance_id": "h", "session_key": "s", "name": "Lead",
+                  "description": "Leads.", "member_token": token},
+        ).status_code == 200
+        room = client.post("/v1/rooms", headers=auth(token), json={"name": "R"}).json()["room_id"]
+        beat = client.post(
+            "/v1/presence/heartbeat", headers=auth(token),
+            json={"reachability": {"state": "ready", "rooms": [room.upper()]}},
+        )
+        assert beat.status_code == 200, beat.text
+        duplicate = client.post(
+            "/v1/presence/heartbeat", headers=auth(token),
+            json={"reachability": {"state": "ready", "rooms": [room, room.upper()]}},
+        )
+        assert duplicate.status_code == 422
+        with closing(sqlite3.connect(tmp_path / "case.sqlite3")) as connection:
+            stored = connection.execute("SELECT reachability FROM leadership_heartbeats").fetchone()[0]
+        assert json.loads(stored)["rooms"] == [room]
