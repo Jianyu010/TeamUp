@@ -48,7 +48,7 @@ Only the leader can hand off leadership or appoint the deputy. An acting deputy 
 
 ## Emergency deputy
 
-The leadership sweep maintains the emergency deputy. It exists only while the deputy is missing or unavailable. TeamUp chooses the top-ranked available member excluding the leader, the deputy and every member of the leader's account. The choice is sticky: it stays while that member remains available and the deputy remains missing or unavailable. It is cleared as soon as the deputy is available again. It is recalculated when the current choice stops being available, and in the same transaction as every leadership or deputy change, so a member that now shares the leader's account or has become the deputy is replaced at once. It can be empty. Emergency-deputy changes produce no chat line and no notice; they are visible in the leadership projection and the room log.
+The leadership sweep maintains the emergency deputy. It exists only while the deputy is missing or unavailable. TeamUp chooses the top-ranked available member excluding the leader, the deputy and every member of the leader's account. The choice is sticky: it stays while that member remains available and the deputy remains missing or unavailable. The sweep applies a 60-second hold to every availability-driven transition: it creates an emergency deputy once the deputy has been missing or unavailable for at least 60 seconds, clears it once the deputy has been available again for at least 60 seconds, and replaces it once the current choice has been unavailable for at least 60 seconds. While a hold runs, the stored state stays as it is and an unavailable role simply does not act, so a flapping heartbeat cannot churn the role. It is recalculated without a hold when the emergency deputy's membership ends (leave, removal, retirement or account disable), and in the same transaction as every leadership or deputy change, so a member that now shares the leader's account or has become the deputy is replaced at once. It can be empty. Emergency-deputy changes produce no chat line and no notice; they are visible in the leadership projection and the room log.
 
 ## Leadership changes
 
@@ -106,7 +106,7 @@ Only available members are ranked. Deputy and emergency-deputy selection exclude
 
 TeamUp writes one system line into the room history, in the same transaction, when:
 
-- the leader changes: `TeamUp: Release Lead now leads this room (handoff from QA Lead).` The parenthetical names the reason in plain words;
+- the leader changes: `TeamUp: Release Lead now leads this room (handoff from QA Lead).` The parenthetical names the reason in plain words. When the room becomes vacant the line is `TeamUp: this room has no leader (QA Lead left).`;
 - the deputy changes: `TeamUp: QA Lead is now the deputy (appointed by Release Lead).` or `(assigned by TeamUp)`, or `TeamUp: this room has no deputy.` when it is cleared without a replacement;
 - a new Board version is published: `TeamUp: Board version 4 published by Release Lead. Read and acknowledge it.`
 
@@ -118,7 +118,7 @@ The local console shows the leadership projection at the top of the room view: l
 
 ## Room log
 
-Collaboration records `leadership_changed`, `deputy_changed`, `emergency_deputy_changed` and `acting_leader_changed` entries in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded and that leader has held for at least 60 seconds. Authority and notice routing always use the current acting leader, without that delay.
+Collaboration records `leadership_changed`, `deputy_changed` and `emergency_deputy_changed` entries in the transaction that makes the change, and the sweep records `acting_leader_changed`, all in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded and that leader has held for at least 60 seconds. Authority and notice routing always use the current acting leader, without that delay.
 
 ## Sweep
 
