@@ -364,3 +364,13 @@ def test_lease_replaced_during_candidate_read_submits_nothing(tmp_path):
             assert store.pending_room_notices(session.scope) == [notice]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("epoch", "wakes"), [(3, True), (2, False)])
+def test_leadership_at_risk_is_recorded_and_wakes_only_for_the_current_epoch(tmp_path, epoch, wakes):
+    notice = control("leadership_at_risk", leadership_epoch=epoch)
+    assert wakes_harness("leadership_at_risk")
+    server = Server({DETAIL: ACTIVE, CANDIDATES: RANKING})
+    waiting, submitted, pending, stored = deliver(tmp_path, server, [notice])
+    assert (waiting, pending, stored) == (False, [], [notice])
+    assert submitted == ([f"TeamUp room {ROOM}: leadership_at_risk instructions"] if wakes else [])

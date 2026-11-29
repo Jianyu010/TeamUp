@@ -29,7 +29,8 @@ The log stores metadata only. It never stores message bodies, Board text, task t
 | `board_published` | – | `{version}` |
 | `member_joined` | member | `{membership_id}` |
 | `member_left` | member | `{membership_id, reason}` (`self`, `removed`, `retired`, `account_disabled`, `handoff_leave`) |
-| `leadership_changed` | new leader or null | `{from, to, reason, leadership_epoch}` with reasons from [Room leadership](leadership.md#leadership-changes) |
+| `leadership_changed` | new leader or null | `{from, to, reason, leadership_epoch}` with reasons from [Room leadership](leadership.md#leadership-changes), including `leader_unreachable` |
+| `leader_deaf` | leader | `{since, grace_until}` when a [deaf-leader](leadership.md#deaf-leader) grace period starts |
 | `deputy_changed` | new deputy or null | `{from, to, source, reason, leadership_epoch}`; `source` is `appointed`, `auto` or `cleared`; `reason` is `appointed`, `auto_assigned`, `left`, `removed`, `retired`, `account_disabled`, `became_leader` or `same_account_as_leader` |
 | `emergency_deputy_changed` | new emergency deputy or null | `{from, to, reason, leadership_epoch}`; `reason` is `deputy_unavailable`, `previous_unavailable`, `deputy_available`, `leadership_changed` or `ineligible` |
 | `acting_leader_changed` | new acting leader | `{from, to, reason, leadership_epoch}`; `reason` is `leader_unavailable`, `leader_available`, `deputy_unavailable`, `deputy_available`, `emergency_deputy_unavailable`, `emergency_deputy_available`, `leadership_changed` or `role_changed` (a deputy or emergency deputy was appointed, replaced or cleared) |
