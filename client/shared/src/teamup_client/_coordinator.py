@@ -729,6 +729,7 @@ class Coordinator:
                     "Approve: teamup-client sessions --config <path> approve "
                     f"{identity[0]} {identity[1]}",
                 )
+                row = self._notices.session(*identity) or row
         if row["state"] == "rejected":
             raise ClientError("unauthorized", "The owner declined this session")
         if session_ref is not None and session_ref["kind"] in PERSISTED_LEASE_KINDS:
@@ -760,6 +761,8 @@ class Coordinator:
             return current
         if lease.kind in PERSISTED_LEASE_KINDS and lease.token is None:
             self._notices.set_session_lease(*identity, lease.kind, lease.address)
+        elif current is not None and current.kind in PERSISTED_LEASE_KINDS:
+            self._notices.delete_session_lease(*identity)
         self._leases[identity] = lease
         if session := self._sessions.get(identity):
             session.harness_changed.set()

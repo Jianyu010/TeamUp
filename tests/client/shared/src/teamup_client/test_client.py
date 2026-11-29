@@ -2381,7 +2381,7 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
         config_path, socket = write_config(
             tmp_path,
             "http://127.0.0.1:1",
-            bindings=[BINDINGS[0]],
+            bindings=[BINDINGS[0], BINDINGS[1]],
             installs=[install],
         )
         config = read_config(config_path)
@@ -2444,9 +2444,17 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
                 {},
                 {"kind": "codex", "id": static_thread},
             )
-            # Connection-bound leases with secrets are never persisted to disk.
+            # Replacing a persisted lease with a connection-bound lease clears the stored row.
+            migrated_id = (BINDINGS[1]["harness_instance_id"], BINDINGS[1]["session_key"])
+            await first.execute(
+                BINDINGS[1]["binding_key"],
+                "list_rooms",
+                {},
+                {"kind": "codex", "id": static_thread},
+            )
+            assert migrated_id in store.session_leases()
             first._set_lease(
-                (BINDINGS[0]["harness_instance_id"], BINDINGS[0]["session_key"]),
+                migrated_id,
                 Lease("claude-code", "/tmp/claude.sock", "secret-token"),
             )
             assert store.session_leases() == {
