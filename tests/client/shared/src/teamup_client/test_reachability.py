@@ -1,0 +1,344 @@
+"""Reachability reports sent with presence heartbeats (member-liveness.md#reachability)."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from teamup_client import _coordinator
+from teamup_client._config import Binding, owner_key
+from teamup_client._coordinator import Coordinator, Lease
+from teamup_client._harness import drivers
+from teamup_client._notices import open_store
+from teamup_client._reachability import (
+    FAILURE_WINDOW_SECONDS,
+    ROOM_LIMIT,
+    WakeOutcomes,
+    reachability_report,
+)
+from teamup_client.ipc import ClientError
+
+BINDING = Binding("binding", "member-token", "codex@mac", "session")
+IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
+ROOM = "00000000-0000-4000-8000-000000000001"
+SENDER = "00000000-0000-4000-8000-000000000002"
+OTHER = "00000000-0000-4000-8000-000000000003"
+PROFILE = {"member_id": OTHER, "role_description": "Agent"}
+HEARTBEAT = ("POST", "/presence/heartbeat", BINDING.member_token)
+
+
+def config(*, legacy=False):
+    return SimpleNamespace(
+        server_url="http://127.0.0.1:8000",
+        enrollment_key="enrollment-key" if legacy else None,
+        account_token=None if legacy else "account-token",
+        bindings=(BINDING,),
+        installs=(),
+    )
+
+
+def report(state, rooms=None):
+    return {"state": state, "rooms": rooms}
+
+
+def compute(permission=None, *, default=True, driver=True, failing=False):
+    return reachability_report(
+        permission=permission, default_enabled=default, driver_attached=driver, failing=failing
+    )
+
+
+async def _noop_driver(address, token, text):
+    return True
+
+
+class Server:
+    """Records heartbeats; ``reject_body`` emulates an older Server's 422."""
+
+    def __init__(self, *, reject_body=False):
+        self.reject_body = reject_body
+        self.heartbeats = []
+        self.received = asyncio.Event()
+
+    async def request(self, method, path, token, *, query=None, body=None):
+        if path == "/members/me":
+            return PROFILE
+        assert (method, path, token) == HEARTBEAT
+        self.heartbeats.append(body)
+        self.received.set()
+        if body is not None and self.reject_body:
+            raise ClientError("invalid_request", "Server rejected the request parameters")
+        return {"observed_at": "2026-11-29T00:00:00Z"}
+
+    async def next(self, count):
+        while len(self.heartbeats) < count:
+            self.received.clear()
+            await asyncio.wait_for(self.received.wait(), 2)
+        return self.heartbeats[count - 1]
+
+
+async def coordinator(notices, server=None, driver_map=None, **options):
+    console = Coordinator(
+        config(**options.pop("config", {})),
+        server or Server(),
+        notices,
+        None,
+        None,
+        {"codex": _noop_driver} if driver_map is None else driver_map,
+        **options,
+    )
+    assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
+    return console, console._sessions[IDENTITY]
+
+
+async def set_wake(console, rooms, senders):
+    await console.execute(
+        owner_key(config()),
+        "set_wake",
+        {"harness_instance_id": IDENTITY[0], "session_key": IDENTITY[1],
+         "rooms": rooms, "senders": senders},
+    )
+
+
+def test_report_states_follow_permission_driver_and_outcomes():
+    assert compute() == report("ready")
+    assert compute(default=False) == report("disabled", [])
+    assert compute(default=False, driver=False, failing=True) == report("disabled", [])
+    assert compute({"rooms": [], "senders": []}) == report("disabled", [])
+    assert compute({"rooms": [], "senders": [SENDER]}) == report("disabled", [])
+    assert compute({"rooms": [ROOM], "senders": []}, default=False) == report("ready", [ROOM])
+    assert compute(driver=False) == report("no_driver")
+    assert compute({"rooms": [ROOM], "senders": [SENDER]}, driver=False) == report(
+        "no_driver", [ROOM]
+    )
+    assert compute({"rooms": [ROOM], "senders": [SENDER]}) == report("restricted", [ROOM])
+    assert compute({"rooms": [ROOM], "senders": [SENDER]}, failing=True) == report(
+        "restricted", [ROOM]
+    )
+    assert compute(failing=True) == report("failing")
+    assert compute({"rooms": [ROOM], "senders": []}, failing=True) == report("failing", [ROOM])
+
+
+def test_report_rooms_are_normalized_and_bounded():
+    rooms = [f"00000000-0000-4000-8000-{index:012X}" for index in range(ROOM_LIMIT + 5)]
+    result = compute({"rooms": [*reversed(rooms), rooms[0], "not-a-room"], "senders": []})
+    assert result["state"] == "ready"
+    assert result["rooms"] == sorted(room.lower() for room in rooms)[:ROOM_LIMIT]
+    assert compute({"rooms": ["not-a-room"], "senders": []}) == report("disabled", [])
+
+
+def test_failing_needs_the_last_three_attempts_failed_within_thirty_minutes():
+    outcomes = WakeOutcomes()
+    assert not outcomes.failing(0)
+    outcomes.record(0, "failed")
+    outcomes.record(1, "unknown")
+    assert not outcomes.failing(2)
+    outcomes.record(2, "failed")
+    assert outcomes.failing(2)
+    assert outcomes.failing(FAILURE_WINDOW_SECONDS)
+    # The oldest of the three leaves the window.
+    assert not outcomes.failing(FAILURE_WINDOW_SECONDS + 0.5)
+    outcomes.record(FAILURE_WINDOW_SECONDS + 1, "unknown")
+    assert outcomes.failing(FAILURE_WINDOW_SECONDS + 1)
+    outcomes.record(FAILURE_WINDOW_SECONDS + 2, "submitted")
+    assert not outcomes.failing(FAILURE_WINDOW_SECONDS + 2)
+    for at in (10_000, 10_001):
+        outcomes.record(at, "failed")
+    assert not outcomes.failing(10_002)
+    outcomes.record(10_002, "failed")
+    assert outcomes.failing(10_002)
+
+
+def test_missing_codex_command_means_no_codex_driver():
+    assert set(drivers(())) == {"claude-code"}
+    assert set(drivers(("codex",))) == {"claude-code", "codex", "codex-notice"}
+
+
+def test_coordinator_reports_each_state_for_the_session(tmp_path):
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            assert console.reachability(session) == report("no_driver")
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert console.reachability(session) == report("ready")
+            await console.console_wake_settings(False)
+            assert console.reachability(session) == report("disabled", [])
+            await set_wake(console, [ROOM], [])
+            assert console.reachability(session) == report("ready", [ROOM])
+            await set_wake(console, [ROOM], [SENDER])
+            assert console.reachability(session) == report("restricted", [ROOM])
+            await set_wake(console, [], [])
+            await console.console_wake_settings(True)
+            assert console.reachability(session) == report("disabled", [])
+            await set_wake(console, [ROOM, OTHER], [])
+            for outcome in ("failed", "unknown", "failed"):
+                console._record_wake_outcome(session, outcome)
+            assert console.reachability(session) == report("failing", sorted([ROOM, OTHER]))
+            # Outcomes older than 30 minutes no longer count.
+            now = asyncio.get_running_loop().time()
+            session.wake_outcomes = WakeOutcomes()
+            for offset in (FAILURE_WINDOW_SECONDS + 3, 2, 1):
+                session.wake_outcomes.record(now - offset, "failed")
+            assert console.reachability(session) == report("ready", sorted([ROOM, OTHER]))
+
+            # A lease whose kind has no driver cannot start a turn.
+            claude = Lease("claude-code", "/tmp/claude.sock", "token")
+            console._set_lease(IDENTITY, claude)
+            assert console.reachability(session)["state"] == "no_driver"
+
+        with open_store(tmp_path / "headless.sock") as notices:
+            headless, session = await coordinator(notices)
+            headless._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert headless.reachability(session) == report("disabled", [])
+
+    asyncio.run(scenario())
+
+
+def test_released_claude_attachment_reports_no_driver(tmp_path, monkeypatch):
+    monkeypatch.setattr(_coordinator, "owned_socket", lambda address: True)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(
+                notices, driver_map={"claude-code": _noop_driver}, signed_in_console=True
+            )
+            session.reachability_changed.clear()
+            release = console.attach(
+                BINDING.binding_key,
+                {"id": BINDING.session_key, "kind": "claude-code"},
+                {"address": "/tmp/claude.sock", "token": "T" * 43},
+            )
+            assert session.reachability_changed.is_set()
+            assert console.reachability(session) == report("ready")
+            session.reachability_changed.clear()
+            release()
+            assert session.reachability_changed.is_set()
+            assert console.reachability(session) == report("no_driver")
+
+    asyncio.run(scenario())
+
+
+def test_heartbeat_carries_the_report_and_renews_early_when_it_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 30)
+    monkeypatch.setattr(_coordinator, "REACHABILITY_RENEWAL_SPACING", 0)
+
+    async def scenario():
+        server = Server()
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, server, signed_in_console=True)
+            worker = asyncio.create_task(console._publish_presence(BINDING, session))
+            try:
+                assert await server.next(1) == {"reachability": report("no_driver")}
+                console._set_lease(IDENTITY, Lease("codex", "thread"))
+                assert await server.next(2) == {"reachability": report("ready")}
+                await set_wake(console, [ROOM], [SENDER])
+                assert await server.next(3) == {"reachability": report("restricted", [ROOM])}
+                # A signal that leaves the report unchanged waits for the regular renewal.
+                session.reachability_changed.set()
+                await asyncio.sleep(0.05)
+                assert len(server.heartbeats) == 3
+                await set_wake(console, [ROOM], [])
+                for outcome in ("failed", "failed", "unknown"):
+                    console._record_wake_outcome(session, outcome)
+                # Changes made together coalesce into one early renewal.
+                assert await server.next(4) == {"reachability": report("failing", [ROOM])}
+                await console.console_wake_settings(False)
+                await asyncio.sleep(0.05)
+                # Explicit permissions override the console default.
+                assert len(server.heartbeats) == 4
+                console._record_wake_outcome(session, "submitted")
+                assert await server.next(5) == {"reachability": report("ready", [ROOM])}
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_older_server_422_falls_back_to_an_empty_heartbeat_and_stops_sending(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 0.02)
+    monkeypatch.setattr(_coordinator, "REACHABILITY_RENEWAL_SPACING", 0)
+
+    async def scenario():
+        server = Server(reject_body=True)
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, server, signed_in_console=True)
+            worker = asyncio.create_task(console._publish_presence(BINDING, session))
+            try:
+                assert await server.next(1) == {"reachability": report("no_driver")}
+                assert await server.next(2) is None
+                console._set_lease(IDENTITY, Lease("codex", "thread"))
+                await server.next(6)
+                assert server.heartbeats[1:6] == [None] * 5
+                assert not console._reachability_supported
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("code", ["unavailable", "not_found"])
+def test_other_heartbeat_errors_keep_sending_the_report(tmp_path, monkeypatch, code):
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 0.02)
+
+    async def scenario():
+        server = Server()
+        original = server.request
+
+        async def failing(method, path, token, *, query=None, body=None):
+            await original(method, path, token, query=query, body=body)
+            if path != "/members/me":
+                raise ClientError(code, "Failed")
+            return PROFILE
+
+        server.request = failing
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, server, signed_in_console=True)
+            worker = asyncio.create_task(console._publish_presence(BINDING, session))
+            try:
+                await server.next(3)
+                assert server.heartbeats[:3] == [{"reachability": report("no_driver")}] * 3
+                assert console._reachability_supported
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_failed_room_notice_wakes_mark_the_session_failing(tmp_path):
+    async def scenario():
+        attempts = []
+
+        async def driver(address, token, text):
+            attempts.append(text)
+            return [False, None, False, True][len(attempts) - 1]
+
+        class Rooms(Server):
+            async def request(self, method, path, token, *, query=None, body=None):
+                if path == f"/rooms/{ROOM}":
+                    return {"room_id": ROOM, "name": "Room"}
+                return await super().request(method, path, token, query=query, body=body)
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(
+                notices, Rooms(), {"codex": driver}, signed_in_console=True
+            )
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            for notice_id in (1, 2, 3):
+                assert notices.record_room_notice(session.scope, {
+                    "event_id": notice_id, "room_id": ROOM, "kind": "child_tasks_rolled_up",
+                    "text": f"check {notice_id}",
+                })
+            assert await console._deliver_room_notices(BINDING, session) is False
+            assert len(attempts) == 3
+            assert console.reachability(session) == report("failing")
+            notices.record_room_notice(session.scope, {
+                "event_id": 4, "room_id": ROOM, "kind": "child_tasks_rolled_up", "text": "check 4",
+            })
+            await console._deliver_room_notices(BINDING, session)
+            assert len(attempts) == 4
+            assert console.reachability(session) == report("ready")
+
+    asyncio.run(scenario())

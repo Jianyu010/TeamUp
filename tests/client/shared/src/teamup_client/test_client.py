@@ -1411,7 +1411,9 @@ def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindin
                         )
 
                     def heartbeat(token):
-                        return ("POST", "/v1/presence/heartbeat", {}, token, None)
+                        # Headless bindings without a wake permission report disabled.
+                        report = {"reachability": {"state": "disabled", "rooms": []}}
+                        return ("POST", "/v1/presence/heartbeat", {}, token, report)
 
                     try:
                         async with coordinator.watching_inboxes():
@@ -1956,8 +1958,8 @@ def test_old_server_leaves_normal_inbox_available(ignores_unknown_kinds):
                     with pytest.raises(ClientError) as error:
                         await call(socket, key_a, "open_dm", {"member_id": MEMBERS[1]})
                     assert error.value.code == "not_found"
-                    heartbeat = ("POST", "/v1/presence/heartbeat", {}, token_a, None)
-                    await until(lambda: heartbeat in upstream.calls)
+                    heartbeat = ("POST", "/v1/presence/heartbeat", {}, token_a)
+                    await until(lambda: any(call[:4] == heartbeat for call in upstream.calls))
                     await until(lambda: token_a in upstream.streams)
                     upstream.events[token_a] = {5: mention}
                     stream = upstream.streams[token_a]

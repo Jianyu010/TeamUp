@@ -15,6 +15,7 @@ _LEASE_NS = 45_000 * _NS_PER_MS
 class _Heartbeat:
     received_ns: int
     observed_at: str
+    reachability: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -29,9 +30,10 @@ class Presence:
         self._leases: dict[str, _Lease] = {}
         self._lock = Lock()
 
-    def heartbeat(self, token: str) -> dict:
+    def heartbeat(self, token: str, reachability: dict | None = None) -> dict:
+        """Record a heartbeat; its optional reachability report expires with it."""
         with self._lock:
-            receipt = _Heartbeat(monotonic_ns(), _utc_now())
+            receipt = _Heartbeat(monotonic_ns(), _utc_now(), reachability)
         member_id = self._collaboration.get_member(token)["member_id"]
         with self._lock:
             previous = self._leases.get(member_id)
@@ -45,14 +47,14 @@ class Presence:
         return {"observed_at": receipt.observed_at}
 
     def snapshot(self, token: str) -> dict:
-        member_ids = self._collaboration.authorized_presence_members(token)
+        scope = self._collaboration.authorized_presence_scope(token)
         with self._lock:
             now_ns = monotonic_ns()
             as_of = _utc_now()
             members = []
-            for member_id in member_ids:
+            for member_id, shared_rooms in sorted(scope.items()):
                 lease = self._leases.get(member_id)
-                online_since, online_for_ms = None, None
+                online_since, online_for_ms, reachability = None, None, None
                 if lease is None:
                     state, observed_at, age_ms = "unknown", None, None
                 else:
@@ -63,6 +65,7 @@ class Presence:
                     if state == "online":
                         online_since = lease.start.observed_at
                         online_for_ms = (now_ns - lease.start.received_ns) // _NS_PER_MS
+                        reachability = _scoped(lease.latest.reachability, shared_rooms)
                 members.append(
                     {
                         "member_id": member_id,
@@ -71,9 +74,18 @@ class Presence:
                         "age_ms": age_ms,
                         "online_since": online_since,
                         "online_for_ms": online_for_ms,
+                        "reachability": reachability,
                     }
                 )
         return {"as_of": as_of, "members": members}
+
+
+def _scoped(reachability: dict | None, shared_rooms: frozenset[str]) -> dict | None:
+    """Limit a report's room list to rooms the requester shares with the member."""
+    if reachability is None or reachability["rooms"] is None:
+        return reachability
+    shared = {room.lower() for room in shared_rooms}
+    return {**reachability, "rooms": [room for room in reachability["rooms"] if room.lower() in shared]}
 
 
 def _utc_now() -> str:

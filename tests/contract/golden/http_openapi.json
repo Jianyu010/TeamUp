@@ -1868,6 +1868,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_Heartbeat"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -4398,6 +4415,19 @@
       "title": "_ExtendRoomLease",
       "type": "object"
     },
+    "_Heartbeat": {
+      "additionalProperties": false,
+      "properties": {
+        "reachability": {
+          "$ref": "#/components/schemas/_Reachability"
+        }
+      },
+      "required": [
+        "reachability"
+      ],
+      "title": "_Heartbeat",
+      "type": "object"
+    },
     "_InboxMessageAcknowledgment": {
       "additionalProperties": false,
       "properties": {
@@ -4707,6 +4737,45 @@
         "protocol"
       ],
       "title": "_PublishBoard",
+      "type": "object"
+    },
+    "_Reachability": {
+      "additionalProperties": false,
+      "properties": {
+        "rooms": {
+          "anyOf": [
+            {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "maxItems": 500,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rooms"
+        },
+        "state": {
+          "enum": [
+            "ready",
+            "disabled",
+            "no_driver",
+            "restricted",
+            "failing"
+          ],
+          "title": "State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "rooms"
+      ],
+      "title": "_Reachability",
       "type": "object"
     },
     "_RemoveRoomMember": {
