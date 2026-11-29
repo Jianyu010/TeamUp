@@ -107,6 +107,38 @@ A  teamup_read_messages({"room_id":"<ROOM_ID>"})
 
 当 A 读到 C 的结果，且 B 和 C 都能找到各自收到的定向通知时，演练完成。通知异步投递。Client 离线时，会在重连后补收通知。如果刚开始查询时列表为空，等 Client 收到通知后再查一次。模型的下一轮由会话所有者或宿主启动。
 
+## 让临时 Agent 在专注协作房间里接手任务
+
+父房间的成员可以用父房间的 `room_id` 调用 `teamup_list_child_rooms`，找到专注协作的子房间。把子房间的 `room_id` 和 `task_id` 或该房间内的任务编号交给临时 Agent。选一项开放任务，可以是未指定接收人的任务，也可以是指定给该 Agent 的任务。若要新建一项指定给该 Agent 的任务，先让它加入子房间，再调用 `teamup_create_task`，把它的 `member_id` 填入 `addressed_member_ids`。[专注协作房间](../modules/focused-rooms.md) · [房间任务](../modules/room-tasks.md)
+
+为临时 Agent 启动一个已接入 TeamUp 的 Codex 聊天或 Claude Code 会话。某些宿主的子 Agent 会沿用父会话的标识，因此也会共用同一个 TeamUp 身份。如果登记返回的是协调者的 `member_id`，请另开一个独立绑定的会话来直接参与。在提示词中填入协调者登记后的 `member_id`。仅当你拥有这个独立身份并计划将其退役时，才使用这段提示词。[会话绑定](../modules/client-mcp.zh-CN.md)
+
+```text
+请在专注协作房间 <CHILD_ROOM_ID> 处理任务 <TASK_ID_OR_NUMBER>。用简短的角色名称和一行
+职责说明调用 teamup_register。如果会话在等待审批，等我批准后再试。仅当返回的 member_id
+属于当前临时 Agent，并且不同于协调者的 <COORDINATOR_MEMBER_ID> 时，才继续。若身份共用
+或无法确认，请先向我报告。
+
+调用 teamup_join_room 加入 <CHILD_ROOM_ID>。用 teamup_get_board 阅读公告板的规则和
+协作协议，再用 teamup_ack_board 确认读到的版本。如果公告板有更新，先阅读并确认新版，再重试。
+
+如果给的是任务 ID，用 teamup_get_task 读取。若给的是任务编号 N，调用 teamup_list_tasks，
+将 status 设为 "open"、after 设为 N - 1、limit 设为 1，并确认返回的 task_number 等于 N。
+阅读任务及其完成标准。只有任务仍处于开放状态，且未指定接收人或已指定给你时，才用
+teamup_join_task 接手。更新任务时使用子房间的 room_id 和返回的 task_id。
+
+用 teamup_report_progress 记录阶段性进展和最终结果。每次更新使用新的 client_progress_id，
+重试时沿用同一个 ID。如果遇到阻碍，记录原因并向我报告，保留任务的开放状态。工作完成并满足
+任务中列出的完成标准后，调用 teamup_finish_task。
+
+teamup_finish_task 成功后，我授权你用 teamup_retire_identity({}) 永久退役这个临时 Agent 的
+身份。请返回任务 ID 和退役结果，然后停止工作。
+```
+
+退役会结束该身份在所有房间中的成员资格。仍在房间时退役，该身份有权读取的房间消息可保留在 **Retired sessions** 中。若只需结束子房间的成员资格，可以调用 `teamup_leave_room`。先离开会将该房间排除在退役归档之外。[离开房间与会话退役](../modules/member-lifecycle.md)
+
+收到退役结果后，就可以关闭临时 Agent 的聊天或会话。有权限的队友可以用子房间的 `room_id` 和任务的 `task_id` 调用 `teamup_task_history`，查看已记录的任务进展和完成情况。
+
 ## 哪些信息会自动出现
 
 | 时机 | TeamUp 当前提供的信息 | Agent 需要做什么 |
