@@ -183,7 +183,7 @@ _HANDOFF_WINDOW_MICROS = 120_000_000
 _LEADERSHIP_BATCH = 100
 # TeamUp assigns a deputy automatically when a room has more than this many active members.
 _AUTO_DEPUTY_ABOVE = 5
-# Acting-leader and emergency-deputy room-log entries wait until the new state held this long.
+# A new acting leader is recorded, and an unavailable emergency deputy replaced, after this long.
 _ROLE_LOG_DEBOUNCE_MICROS = 60_000_000
 _LEADER_CHANGE_REASONS = frozenset({
     "handoff_choose", "handoff_auto", "defer_timeout", "left", "removed", "retired",
@@ -2081,13 +2081,11 @@ class Collaboration:
                 ("deputy_source", "TEXT CHECK (deputy_source IN ('appointed', 'auto'))"),
                 ("emergency_member_id", "TEXT REFERENCES members(member_id)"),
                 ("acting_member_id", "TEXT REFERENCES members(member_id)"),
-                # Room-log debounce (room-log.md#retention): a pending acting leader or
-                # emergency-deputy change is logged by the sweep once it held 60 s.
+                # Damping (room-log.md#retention): the sweep records a new acting leader once
+                # it held 60 s, and replaces an emergency deputy unavailable for 60 s.
                 ("acting_pending_member_id", "TEXT REFERENCES members(member_id)"),
                 ("acting_pending_since", "INTEGER"),
-                ("emergency_logged_member_id", "TEXT REFERENCES members(member_id)"),
-                ("emergency_changed_at", "INTEGER"),
-                ("emergency_reason", "TEXT"),
+                ("emergency_unavailable_since", "INTEGER"),
             ),
             "child_rooms": (("offered_member_id", "TEXT REFERENCES members(member_id)"),),
         }
@@ -2098,10 +2096,6 @@ class Collaboration:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
                     if name == "acting_member_id":
                         connection.execute("UPDATE room_leadership SET acting_member_id = leader_member_id")
-                    if name == "emergency_logged_member_id":
-                        connection.execute(
-                            "UPDATE room_leadership SET emergency_logged_member_id = emergency_member_id"
-                        )
 
     @staticmethod
     def _migrate_room_log(connection: sqlite3.Connection) -> None:
@@ -4502,16 +4496,18 @@ class Collaboration:
             state = self._set_room_deputy(
                 connection, state, replacement, "auto", "auto_assigned", visible
             )
-        self._maintain_emergency_deputy(connection, state, now, cause=cause)
+        self._maintain_emergency_deputy(connection, state, now, cause=cause, sweep=sweep)
         if sweep:
             self._log_settled_roles(connection, room_id, now)
         return visible
 
     def _maintain_emergency_deputy(
-        self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, *, cause: str | None = None
+        self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, *,
+        cause: str | None = None, sweep: bool = False,
     ) -> None:
-        """Keep the sticky emergency deputy current (leadership.md#emergency-deputy). The
-        state changes at once; its room-log entry waits for the sweep debounce."""
+        """Keep the sticky emergency deputy current (leadership.md#emergency-deputy) and log
+        each change in this transaction. An ineligible choice is replaced at once; the sweep
+        replaces one for unavailability only after it has been unavailable for 60 seconds."""
         room_id = state["room_id"]
         leader, deputy = state["leader_member_id"], state["deputy_member_id"]
         current = state["emergency_member_id"]
@@ -4520,14 +4516,26 @@ class Collaboration:
             and _active_room_member(connection, room_id, current)
             and not _same_account(connection, current, leader)
         )
+        current_available = eligible and _member_available(connection, room_id, current, now)
+        since = state["emergency_unavailable_since"]
         desired: str | None = None
         if leader is not None and not _member_available(connection, room_id, deputy, now):
-            if eligible and _member_available(connection, room_id, current, now):
+            stale = since is not None and now - since >= _ROLE_LOG_DEBOUNCE_MICROS
+            if current_available or (eligible and not (sweep and stale)):
                 desired = current
             else:
                 ranked = self._rank_successors(connection, state, now, role="emergency")
                 desired = ranked[0]["member_id"] if ranked else None
+        # Track since when the kept choice has been unavailable.
+        unavailable_since = None if desired is None or current_available or desired != current else (
+            since if since is not None else now
+        )
         if desired == current:
+            if unavailable_since != since:
+                connection.execute(
+                    "UPDATE room_leadership SET emergency_unavailable_since = ? WHERE room_id = ?",
+                    (unavailable_since, room_id),
+                )
             return
         if current is not None and not eligible:
             reason = "leadership_changed" if cause in _LEADER_CHANGE_REASONS else "ineligible"
@@ -4539,29 +4547,24 @@ class Collaboration:
             reason = "previous_unavailable"
         connection.execute(
             """
-            UPDATE room_leadership SET emergency_member_id = ?, emergency_changed_at = ?,
-                emergency_reason = ? WHERE room_id = ?
+            UPDATE room_leadership SET emergency_member_id = ?, emergency_unavailable_since = NULL
+            WHERE room_id = ?
             """,
-            (desired, now, reason, room_id),
+            (desired, room_id),
+        )
+        self._log_role_change(
+            connection, room_id, "emergency_deputy_changed", current, desired, reason,
+            state["leadership_epoch"],
         )
 
     def _log_settled_roles(self, connection: sqlite3.Connection, room_id: str, now: int) -> None:
-        """Sweep-only: log an emergency-deputy or acting-leader change once it has held for
-        60 seconds, so a heartbeat flapping at the 45-second boundary writes nothing."""
+        """Sweep-only: record a new acting leader once it has held for 60 seconds, so a
+        heartbeat flapping at the 45-second boundary writes nothing. ``from`` is the
+        previously recorded acting leader (room-log.md)."""
         state = _room_leader(connection, room_id)
         if state is None:
             return
         settled = now - _ROLE_LOG_DEBOUNCE_MICROS
-        emergency, logged = state["emergency_member_id"], state["emergency_logged_member_id"]
-        if emergency != logged and (state["emergency_changed_at"] or 0) <= settled:
-            self._log_role_change(
-                connection, room_id, "emergency_deputy_changed", logged, emergency,
-                state["emergency_reason"] or "previous_unavailable", state["leadership_epoch"],
-            )
-            connection.execute(
-                "UPDATE room_leadership SET emergency_logged_member_id = ? WHERE room_id = ?",
-                (emergency, room_id),
-            )
         view = _leadership_view(connection, room_id, now)
         acting = view.acting if view is not None else None
         previous = state["acting_member_id"]

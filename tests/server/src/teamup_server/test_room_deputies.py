@@ -373,10 +373,21 @@ def test_emergency_deputy_is_sticky_and_recalculated(roles):
     roles.beat("Chief Lead")
     roles.db.sweep_room_leadership()
     assert roles.role_ids()[2] == helper
-    # The choice is recalculated when it stops being available.
+    # An unavailable choice stays (without acting) until it has been away for 60 seconds …
     roles.tick("Chief Lead", "sibling Lead")
     roles.db.sweep_room_leadership()
+    assert roles.role_ids()[2] == helper
+    assert roles.leadership()["acting_member_id"] == roles.id(roles.leader)
+    roles.now += timedelta(seconds=30)
+    roles.beat("Chief Lead", "sibling Lead")
+    roles.db.sweep_room_leadership()
+    assert roles.role_ids()[2] == helper
+    # … and the sweep then recalculates it.
+    roles.now += timedelta(seconds=31)
+    roles.beat("Chief Lead", "sibling Lead")
+    roles.db.sweep_room_leadership()
     assert roles.role_ids()[2] == chief
+    assert roles.leadership()["acting_member_id"] == chief
     # It is cleared as soon as the deputy is available again, without a sweep.
     roles.beat("deputy")
     assert roles.role_ids()[2] is None
@@ -604,7 +615,10 @@ def test_role_changes_write_room_log_entries_with_contract_reasons(roles):
     roles.add("deputy")
     roles.add("spare")
     roles.appoint("deputy")
-    assert entries()[-1] == ("deputy_changed", "appointed", "appointed")
+    # The appointee was the emergency deputy, so it is replaced in the same transaction.
+    assert entries()[-2:] == [
+        ("deputy_changed", "appointed", "appointed"), ("emergency_deputy_changed", "ineligible", None),
+    ]
     roles.tick("spare")
     roles.settle("spare")
     assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries()
@@ -696,9 +710,15 @@ def test_emergency_deputy_is_replaced_in_the_same_transaction_as_a_role_change(r
         row = next(r for r in roles.candidates()["candidates"] if r["member_id"] == roles.id(roles.tokens["sibling"]))
         roles.handoff(1, "choose", member_id=row["member_id"], membership_id=row["membership_id"])
     with closing(sqlite3.connect(roles.path)) as connection:
-        stored, reason = connection.execute(
-            "SELECT emergency_member_id, emergency_reason FROM room_leadership WHERE room_id = ?", (roles.room,)
-        ).fetchone()
+        stored = connection.execute(
+            "SELECT emergency_member_id FROM room_leadership WHERE room_id = ?", (roles.room,)
+        ).fetchone()[0]
+        detail = json.loads(connection.execute(
+            "SELECT detail FROM room_log WHERE room_id = ? AND kind = 'emergency_deputy_changed' "
+            "ORDER BY log_id DESC LIMIT 1", (roles.room,)
+        ).fetchone()[0])
+    assert detail["from"] == helper
+    reason = detail["reason"]
     # … or now shares the leader's account, and is replaced without waiting for a sweep.
     assert stored != helper
     assert reason == ("ineligible" if change == "appointed_deputy" else "leadership_changed")
