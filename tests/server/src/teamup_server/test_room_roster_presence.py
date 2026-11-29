@@ -84,6 +84,7 @@ def test_presence_uses_current_shared_rooms_and_self_only(tmp_path):
             "age_ms": None,
             "online_since": None,
             "online_for_ms": None,
+            "reachability": None,
         }
         response = get(client, "sender", "/presence")
         assert response.status_code == 200, response.text
@@ -135,6 +136,7 @@ def test_presence_uses_current_shared_rooms_and_self_only(tmp_path):
                     "age_ms": peer_age,
                     "online_since": peer_presence["online_since"],
                     "online_for_ms": peer_presence["online_for_ms"],
+                    "reachability": None,
                 },
             ],
             key=lambda row: row["member_id"],
@@ -177,6 +179,7 @@ def test_disabled_account_immediately_loses_room_reads_and_presence(tmp_path):
                 "age_ms": None,
                 "online_since": None,
                 "online_for_ms": None,
+                "reachability": None,
             }
         ]
 
@@ -198,7 +201,7 @@ def test_presence_expiry_and_renewal_use_monotonic_time(tmp_path, monkeypatch):
     monkeypatch.setattr(presence, "monotonic_ns", lambda: tick_ns)
     monkeypatch.setattr(presence, "_utc_now", lambda: utc)
 
-    def check(state, observed_at, age_ms, online_since=None, online_for_ms=None):
+    def check(state, observed_at, age_ms, online_since=None, online_for_ms=None, reachability=None):
         assert observed.snapshot(token) == {
             "as_of": utc,
             "members": [
@@ -209,6 +212,7 @@ def test_presence_expiry_and_renewal_use_monotonic_time(tmp_path, monkeypatch):
                     "age_ms": age_ms,
                     "online_since": online_since,
                     "online_for_ms": online_for_ms,
+                    "reachability": reachability,
                 }
             ],
         }

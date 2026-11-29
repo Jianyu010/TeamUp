@@ -190,6 +190,7 @@ FOCUSED_TOOLS = {
     "teamup_room_leadership_candidates": {"room_id"},
     "teamup_handoff_room_leadership": {"room_id", "leadership_epoch", "mode"},
     "teamup_confirm_room_leadership": {"room_id", "leadership_epoch"},
+    "teamup_appoint_room_deputy": {"room_id", "leadership_epoch", "member_id", "membership_id"},
 }
 
 

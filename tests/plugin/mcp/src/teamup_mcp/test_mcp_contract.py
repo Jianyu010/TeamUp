@@ -185,6 +185,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
                 "teamup_room_leadership_candidates",
                 "teamup_handoff_room_leadership",
                 "teamup_confirm_room_leadership",
+                "teamup_appoint_room_deputy",
                 "teamup_join_room",
                 "teamup_leave_room",
                 "teamup_list_room_members",
@@ -299,7 +300,7 @@ def test_collaboration_skill_covers_focused_room_handoffs():
     for name in (
         "teamup_invite_to_room", "teamup_create_linked_room", "teamup_extend_room_lease",
         "teamup_room_leadership_candidates", "teamup_handoff_room_leadership",
-        "teamup_confirm_room_leadership",
+        "teamup_confirm_room_leadership", "teamup_appoint_room_deputy",
     ):
         assert f"`{name}`" in skill
     assert "read and acknowledge" in skill.lower()

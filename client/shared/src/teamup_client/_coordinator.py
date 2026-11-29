@@ -14,6 +14,7 @@ from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
 from ._harness import owned_socket, wake_prompt
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
+from ._reachability import WakeOutcomes, reachability_report
 from ._room_control_notices import (
     LEADER_KINDS,
     OBSOLETE_CODES,
@@ -46,6 +47,8 @@ HISTORY_POLICIES = ("retained", "since_joining")
 HANDOFF_MODES = ("choose", "auto", "defer")
 TASK_STATUSES = ("open", "finished")
 PRESENCE_INTERVAL = 15
+# Spacing between early heartbeats sent because the reachability report changed.
+REACHABILITY_RENEWAL_SPACING = 1
 TASK_REMINDER_POLL_INTERVAL = 1
 
 
@@ -162,6 +165,11 @@ OPERATIONS = {
         "/rooms/{room_id}/leadership/handoff",
         {**LEADERSHIP, "mode": lambda value: value in HANDOFF_MODES},
         {"member_id": is_uuid, "membership_id": _membership_id, "leave": lambda value: type(value) is bool},
+    ),
+    "appoint_room_deputy": Operation(
+        "POST",
+        "/rooms/{room_id}/leadership/deputy",
+        {**LEADERSHIP, "member_id": is_uuid, "membership_id": _membership_id},
     ),
     "confirm_room_leadership": Operation(
         "POST", "/rooms/{room_id}/leadership/confirm", LEADERSHIP
@@ -284,6 +292,8 @@ class Session:
     presence_ready: asyncio.Event = field(default_factory=asyncio.Event)
     notices_changed: asyncio.Event = field(default_factory=asyncio.Event)
     harness_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    reachability_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    wake_outcomes: WakeOutcomes = field(default_factory=WakeOutcomes)
     room_name_lookup: asyncio.Lock = field(default_factory=asyncio.Lock)
     room_name_retry_at: dict[str, float] = field(default_factory=dict)
     workers: list = field(default_factory=list)
@@ -368,6 +378,8 @@ class Coordinator:
             install.harness_instance_id for install in config.installs
         }
         self._leases: dict[tuple[str, str], Lease] = {}
+        # Cleared for this Server when it rejects the heartbeat body (older Servers).
+        self._reachability_supported = True
         self._watching = False
         self._sessions: dict[tuple[str, str], Session] = {}
         self._revision = 0
@@ -737,6 +749,7 @@ class Coordinator:
         self._leases[identity] = lease
         if session := self._sessions.get(identity):
             session.harness_changed.set()
+            session.reachability_changed.set()
         return lease
 
     def attach(self, key, session_ref, params):
@@ -764,6 +777,8 @@ class Coordinator:
         def release():
             if self._leases.get(identity) is lease:
                 del self._leases[identity]
+                if session := self._sessions.get(identity):
+                    session.reachability_changed.set()
 
         return release
 
@@ -933,6 +948,7 @@ class Coordinator:
             raise ClientError("not_found", "Unknown or unapproved session")
         self._notices.set_wake(*identity, params["rooms"], params["senders"])
         self._sessions[identity].harness_changed.set()
+        self._sessions[identity].reachability_changed.set()
         return {"rooms": sorted(params["rooms"]), "senders": sorted(params["senders"])}
 
     @staticmethod
@@ -1308,6 +1324,7 @@ class Coordinator:
             self._notices.set_console_wake_enabled(enabled)
             for session in self._sessions.values():
                 session.harness_changed.set()
+                session.reachability_changed.set()
         return {"state": "ready", "enabled": enabled}
 
     def console_bindings_pending(self) -> bool:
@@ -1491,18 +1508,48 @@ class Coordinator:
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
 
+    def reachability(self, session) -> dict:
+        """The session's reachability report from member-liveness.md#reachability."""
+        lease = self._leases.get(session.identity)
+        return reachability_report(
+            permission=self._notices.wake(*session.identity),
+            default_enabled=self._signed_in_console and self._notices.console_wake_enabled(),
+            driver_attached=lease is not None and self._drivers.get(lease.kind) is not None,
+            failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
+        )
+
+    def _record_wake_outcome(self, session, outcome):
+        session.wake_outcomes.record(asyncio.get_running_loop().time(), outcome)
+        session.reachability_changed.set()
+
+    async def _heartbeat(self, binding, report):
+        if self._reachability_supported:
+            try:
+                return await self._upstream.request(
+                    "POST", "/presence/heartbeat", binding.member_token,
+                    body={"reachability": report},
+                )
+            except ClientError as exc:
+                if exc.code != "invalid_request":
+                    raise
+                # An older Server rejects any body: stop sending the report to it.
+                self._reachability_supported = False
+        return await self._upstream.request("POST", "/presence/heartbeat", binding.member_token)
+
     async def _publish_presence(self, binding, session):
         ready = session.presence_ready
+        changed = session.reachability_changed
         loop = asyncio.get_running_loop()
         await ready.wait()
         while True:
             await session.identity_ready.wait()
             ready.clear()
-            renew_at = loop.time() + PRESENCE_INTERVAL
+            changed.clear()
+            sent_at = loop.time()
+            renew_at = sent_at + PRESENCE_INTERVAL
+            report = self.reachability(session)
             try:
-                await self._upstream.request(
-                    "POST", "/presence/heartbeat", binding.member_token
-                )
+                await self._heartbeat(binding, report)
             except ClientError as exc:
                 if exc.code in ("not_registered", "unauthorized"):
                     # Closing this drain forces the watcher to recheck the member.
@@ -1510,7 +1557,15 @@ class Coordinator:
                     continue
             except OSError:
                 pass
-            await asyncio.sleep(max(0, renew_at - loop.time()))
+            # Renew early when the report changes so the Server sees it promptly.
+            while (remaining := renew_at - loop.time()) > 0:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(changed.wait(), remaining)
+                changed.clear()
+                if self._reachability_supported and self.reachability(session) != report:
+                    spacing = sent_at + REACHABILITY_RENEWAL_SPACING - loop.time()
+                    await asyncio.sleep(max(0, min(spacing, renew_at - loop.time())))
+                    break
 
     async def _bound_request(self, session, revision, method, path, token, **kwargs):
         self._require_binding(session, revision)
@@ -1814,6 +1869,8 @@ class Coordinator:
                             state = "waiting"
                         else:
                             state = await self._hand_off(binding, session, notice)
+                            if state in ("submitted", "failed", "unknown"):
+                                self._record_wake_outcome(session, state)
                         if state == "waiting":
                             # Keep event order: later mentions wait behind this one.
                             blocked = True
@@ -1864,7 +1921,18 @@ class Coordinator:
                 return True
             guarded = notice["kind"] in LEADER_KINDS
             ranking = None
-            if guarded:
+            acting = None
+            if guarded and notice["kind"] == "child_lease_due":
+                # Lease offers go to the acting leader, which may be a deputy that cannot
+                # read candidates. Newer Servers project it on the joined-room summary.
+                try:
+                    acting = await self._acting_member(binding, room_id)
+                except ClientError as exc:
+                    if exc.code not in OBSOLETE_CODES:
+                        return True
+                except OSError:
+                    return True
+            if guarded and acting is None:
                 try:
                     ranking = await self._upstream.request(
                         "GET", f"/rooms/{room_id}/leadership/candidates", binding.member_token
@@ -1882,10 +1950,28 @@ class Coordinator:
                 continue
             if "expires_at" in notice and room.get("expires_at") != notice["expires_at"]:
                 continue
-            if guarded and not leadership_notice_is_current(ranking, notice):
+            if acting is not None:
+                if acting != session.member_id:
+                    continue
+            elif guarded and not leadership_notice_is_current(ranking, notice):
                 continue
-            await driver(lease.address, lease.token, wake_text(notice, ranking))
+            submitted = await driver(lease.address, lease.token, wake_text(notice, ranking))
+            self._record_wake_outcome(
+                session, "unknown" if submitted is None else "submitted" if submitted else "failed"
+            )
         return False
+
+    async def _acting_member(self, binding, room_id):
+        """The acting leader from the room's leadership projection, or None when the
+        Server is older and projects no leadership."""
+        page = await self._upstream.request("GET", "/rooms", binding.member_token)
+        rooms = page.get("rooms") if isinstance(page, dict) else None
+        for summary in rooms if isinstance(rooms, list) else ():
+            if isinstance(summary, dict) and summary.get("room_id") == room_id:
+                leadership = summary.get("leadership")
+                if isinstance(leadership, dict) and is_uuid(leadership.get("acting_member_id")):
+                    return leadership["acting_member_id"]
+        return None
 
     def _wake_allowed(self, session: Session, notice):
         identity = session.identity

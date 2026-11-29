@@ -547,7 +547,7 @@ def test_deputy_route(tmp_path):
 
 
 def test_role_changes_write_room_log_entries_with_contract_reasons(roles, monkeypatch):
-    import teamup_server.collaboration as collaboration
+    from teamup_server import collaboration
 
     entries = []
 
@@ -578,3 +578,25 @@ def test_role_changes_write_room_log_entries_with_contract_reasons(roles, monkey
     assert ("leadership_changed", "left", None) in entries[count:]
     assert ("deputy_changed", "became_leader", "cleared") in entries[count:]
     assert ("acting_leader_changed", "leadership_changed", None) in entries[count:]
+
+
+def test_a_deaf_member_is_not_available(roles):
+    roles.add("deputy")
+    roles.add("spare")
+    roles.appoint("deputy")
+    roles.tick("spare")
+    roles.db.record_leadership_heartbeat(
+        roles.tokens["deputy"], reachability={"state": "disabled", "rooms": None}
+    )
+    roles.db.sweep_room_leadership()
+    projection = roles.leadership()
+    assert projection["deputy"]["available"] is False
+    assert projection["emergency_deputy"]["member_id"] == roles.id(roles.tokens["spare"])
+    assert projection["acting_member_id"] == roles.id(roles.tokens["spare"])
+    # A report that admits only another room is deaf here too; a ready report restores it.
+    roles.db.record_leadership_heartbeat(
+        roles.tokens["deputy"], reachability={"state": "ready", "rooms": [roles.room]}
+    )
+    roles.db.sweep_room_leadership()
+    assert roles.leadership()["acting_member_id"] == roles.id(roles.tokens["deputy"])
+    assert roles.leadership()["emergency_deputy"] is None

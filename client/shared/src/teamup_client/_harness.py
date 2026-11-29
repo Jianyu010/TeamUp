@@ -106,7 +106,13 @@ async def submit_codex(command, address, token, text, *, resume=True):
 
 
 def drivers(codex_command):
-    """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
+    """Driver per endpoint kind: submit(address, token, text) -> True/False/None.
+
+    Without a Codex command there is no Codex Driver, so a Codex session reports
+    ``no_driver`` reachability instead of failing every wake.
+    """
+    if not codex_command:
+        return {"claude-code": submit_claude_code}
     return {
         "claude-code": submit_claude_code,
         "codex": partial(submit_codex, tuple(codex_command)),

@@ -580,6 +580,39 @@ def _has_table(connection: sqlite3.Connection, name: str) -> bool:
     )
 
 
+def _migrate_reachability(connection: sqlite3.Connection) -> None:
+    """Keep the latest Client reachability report beside each leadership heartbeat."""
+    columns = connection.execute("PRAGMA table_info(leadership_heartbeats)")
+    if "reachability" not in {row[1] for row in columns}:
+        connection.execute("ALTER TABLE leadership_heartbeats ADD COLUMN reachability TEXT")
+
+
+def _member_online(connection: sqlite3.Connection, member_id: str, now: int) -> bool:
+    """Whether the member's latest heartbeat is younger than 45 seconds at ``now`` (UTC micros)."""
+    row = connection.execute(
+        "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+    ).fetchone()
+    return row is not None and row[0] > now - _HEARTBEAT_MICROS
+
+
+def _member_reachable(
+    connection: sqlite3.Connection, member_id: str, room_id: str, now: int
+) -> bool:
+    """Whether a wake in the room can reach the member, per its live reachability report.
+
+    A member without a current report (none sent, or its heartbeat expired) counts as
+    reachable so older Clients keep their behavior. Deaf means online and not reachable.
+    """
+    row = connection.execute(
+        "SELECT observed_at, reachability FROM leadership_heartbeats WHERE member_id = ?",
+        (member_id,),
+    ).fetchone()
+    if row is None or row[1] is None or row[0] <= now - _HEARTBEAT_MICROS:
+        return True
+    report = json.loads(row[1])
+    return report["state"] == "ready" and (report["rooms"] is None or room_id in report["rooms"])
+
+
 def _auth_preview_v3(connection: sqlite3.Connection) -> bool:
     """Disambiguate the two v3 drafts by their table columns.
 
@@ -1081,20 +1114,12 @@ def _member_available(
         return False
     # 1. An active, nonretired member of the room on an enabled account.
     # 2. A Server heartbeat received less than 45 seconds ago.
-    row = connection.execute(
-        """
-        SELECT h.observed_at FROM room_members AS rm
-        JOIN members AS m ON m.member_id = rm.member_id
-        LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
-        JOIN leadership_heartbeats AS h ON h.member_id = rm.member_id
-        WHERE rm.room_id = ? AND rm.member_id = ? AND m.retired = 0
-            AND COALESCE(a.disabled, 0) = 0 AND h.observed_at > ?
-        """,
-        (room_id, member_id, now - _HEARTBEAT_MICROS),
-    ).fetchone()
-    available = row is not None
-    # 3. HOOK (#161 reachability): require the stored reachability report to be `ready`
-    #    for this room, or absent (older Clients): `available = available and _member_reachable(...)`.
+    # 3. Reachability `ready` for this room, or no report (older Clients).
+    available = (
+        _active_room_member(connection, room_id, member_id)
+        and _member_online(connection, member_id, now)
+        and _member_reachable(connection, member_id, room_id, now)
+    )
     # 4. HOOK (#163 liveness): require that Liveness has not flagged the member in this
     #    room: `available = available and not <liveness flagged>(connection, room_id, member_id)`.
     return available
@@ -1950,6 +1975,7 @@ class Collaboration:
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
             self._migrate_leadership_roles(connection)
+            _migrate_reachability(connection)
             # A queued legacy prompt becomes stale when its epoch advances.
             connection.execute(
                 """
@@ -3781,17 +3807,20 @@ class Collaboration:
             )
             return {"room_id": room_id, **_child_metadata(_child_row(connection, room_id))}
 
-    def record_leadership_heartbeat(self, token: str) -> None:
+    def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> None:
         notified: set[str] = set()
+        report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             now = _utc_micros(self._now_datetime())
             connection.execute(
                 """
-                INSERT INTO leadership_heartbeats (member_id, observed_at) VALUES (?, ?)
-                ON CONFLICT (member_id) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at)
+                INSERT INTO leadership_heartbeats (member_id, observed_at, reachability) VALUES (?, ?, ?)
+                ON CONFLICT (member_id) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at),
+                    reachability = CASE WHEN excluded.observed_at >= observed_at
+                        THEN excluded.reachability ELSE reachability END
                 """,
-                (member_id, now),
+                (member_id, now, report),
             )
             self._fill_vacancies(connection, member_id, now, notified)
         self._notify(notified)
