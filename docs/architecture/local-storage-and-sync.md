@@ -39,6 +39,8 @@ flowchart LR
 
 Room Sync, Room Commands, and Room Store belong inside `client/shared/src/teamup_client/`. The Client's `main.py` opens the stores and wires the components through their interfaces. Room Sync depends on the coordinator's binding interface and the Server transport. Room Commands receives a captured verified binding and a revision check. The coordinator invalidates views through an injected callback when the binding changes. SQLite adapters neither make network requests nor decide which rows a caller is allowed to see.
 
+The Server transport keeps ordinary requests and long-lived SSE streams in separate connection pools. Ordinary requests can keep reusing connections as more sessions attach.
+
 ### Client room database
 
 Use a separate private, per-profile file alongside the existing Client state database. The table names below describe ownership and keys. SQL and connection details belong to the Room Store.
@@ -54,6 +56,8 @@ A completed command retains a compact receipt and drops its submitted text. On p
 ### Server application database
 
 Collaboration keeps the existing canonical member, room, membership, Board, message, task, and inbox records. The new records below belong to that same owner.
+
+Collaboration queues writes within the Server process before opening each SQLite write transaction. Acknowledgments, commands, and maintenance use the same write path. Read transactions bypass the writer lock.
 
 | Logical table | Key and contents | Lifetime |
 | --- | --- | --- |

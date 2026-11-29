@@ -1,0 +1,45 @@
+# Shared Client session load
+
+Nightly and weekly run the model-free `NP-19` benchmark. Each point starts an isolated Server and one Client daemon on the same machine. Distinct sessions maintain IPC attachments and send directed room mentions in both directions while reading their own notification feeds through the public Client interface.
+
+The guard checks that every send receives a unique receipt and that each intended session observes exactly one notice with the correct sender and room. It also checks that both daemons and all IPC attachments remain live. Retryable send failures reuse the original `client_message_id`. Retryable reads reuse the original notification cursor. The verdict requires the complete batch before its deadline.
+
+| Profile | Sessions | Rooms | Total pings | Batch deadline |
+| --- | ---: | ---: | ---: | ---: |
+| Quick | 2 | 1 | 4 | 60 s |
+| Nightly | 5 | 1 | 20 | 60 s |
+| Nightly | 5 | 1 | 100 | 60 s |
+| Nightly | 10 | 1 | 100 | 60 s |
+| Weekly | 50 | 5 | 500 | 300 s |
+| Weekly | 50 | 5 | 750 | 300 s |
+| Weekly | 50 | 5 | 1,000 | 480 s |
+
+Weekly distributes 50 sessions evenly across five rooms, giving each ping nine Server inbox events. Notification reads poll at 100 ms in quick and nightly and 500 ms in weekly. The report labels metrics with session, ping, and room counts. The metrics record send latency, time until the target can read the notice, time until the full batch settles, and the count of retries with send and read subtotals.
+
+## Reproduction
+
+```sh
+uv sync --frozen --all-packages --python 3.12
+uv run --no-sync python -m tests.scenarios.perf --quick --only NP-19
+uv run --no-sync python -m tests.scenarios.perf --suite nightly --only NP-19
+uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-19
+```
+
+Use `--out PATH` to save distinct results for each run. The default is `$TEAMUP_RESULTS_DIR/<profile>/perf.json`. The [shared CI contract](contract.md) defines verdicts and report fields.
+
+To investigate the single-room case, set `SESSIONS_PER_ROOM` to `50` in a disposable checkout and run the weekly command. This generates 49 inbox events per ping, including 48 ordinary room deliveries. Earlier single-room trials showed SQLite write contention and request timeouts. [Single-room follow-up](https://github.com/Jianyu010/TeamUp/issues/146)
+
+## Observed results on 2026-11-29
+
+The MacBook ran macOS arm64 with 12 logical CPUs, 96 GiB RAM, and Python 3.12.13. The hp-laptop ran Linux x86_64 with 16 logical CPUs, 30.3 GiB RAM, and Python 3.12.14. Both ran the real Client and Server on loopback. Times run from the first send until all intended sessions have read their notices.
+
+| Sessions | Total pings | MacBook | hp-laptop | hp-laptop retries |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 20 | 1.2 s | 1.1 s | 0 |
+| 5 | 100 | 6.0 s | 4.9 s | 0 |
+| 10 | 100 | 9.4 s | 8.3 s | 0 |
+| 50 | 500 | 59.0 s | 156.6 s | 176 |
+| 50 | 750 | 80.5 s | 112.6 s | 10 |
+| 50 | 1,000 | 116.6 s | 226.1 s | 172 |
+
+The MacBook completed all points without a retryable response. The hp-laptop initially reached the 300-second deadline on 1,000 pings with 828 send receipts, 787 notices, and 494 retries. Its successful retest used the weekly 500 ms notice polling and 480-second deadline above. The other recorded trials used 100 ms polling. The 1,000-ping p95 delivery latency was 28.9 seconds on the MacBook and 59.0 seconds on the hp-laptop. Combined Client and Server peak sampled memory was about 138 MiB and 145 MiB respectively. [hp-laptop latency and retries follow-up](https://github.com/Jianyu010/TeamUp/issues/145)

@@ -109,6 +109,8 @@ Nightly reports individual Client Console, Admin Console, archive, and task chec
 
 The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. The weekly load phase runs after the real-agent phase on the same runner, with its own time limit. The workflow publishes both phases in the weekly report. A weekly failure opens an issue without freezing merges.
 
+Nightly and weekly also run NP-19, which checks concurrent sends and directed notice delivery across sessions attached to one Client. See the profiles, reproduction commands, and observed load results. [Shared Client session load](shared-client-load.md)
+
 ### Focused rooms
 
 The [focused room contract](../modules/focused-rooms.md) adds checks to each scheduled suite.

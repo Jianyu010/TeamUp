@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -1261,6 +1261,50 @@ def test_owner_methods_and_attach_reject_agent_credentials():
                         )
 
     asyncio.run(scenario())
+
+
+def test_upstream_reuses_request_connections_with_many_event_streams(tmp_path):
+    from teamup_client._config import read_config
+    from teamup_client._upstream import connect
+
+    request_ports = []
+
+    async def respond(reader, writer):
+        try:
+            while request := await reader.readline():
+                while (await reader.readline()).strip():
+                    pass
+                if request.split()[1] == b"/v1/events":
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                        b": ready\n\n"
+                    )
+                    await writer.drain()
+                    await reader.read()
+                    return
+                request_ports.append(writer.get_extra_info("peername")[1])
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 2\r\n\r\n{}"
+                )
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def scenario():
+        listener = await asyncio.start_server(respond, "127.0.0.1", 0)
+        async with listener, AsyncExitStack() as streams:
+            port = listener.sockets[0].getsockname()[1]
+            config_path, _ = write_config(tmp_path, f"http://127.0.0.1:{port}")
+            upstream = await streams.enter_async_context(connect(read_config(config_path)))
+            for _ in range(50):
+                await streams.enter_async_context(upstream.events("test-token"))
+            for _ in range(3):
+                assert await upstream.request("GET", "/version") == {}
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+    assert len(set(request_ports)) == 1, request_ports
 
 
 def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindings(

@@ -8,7 +8,13 @@ import sqlite3
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, closing, contextmanager, suppress
+from contextlib import (
+    AbstractContextManager,
+    closing,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1556,6 +1562,7 @@ class Collaboration:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._scan_cursor = ""
         self._db_path = Path(db_path).resolve()
+        self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
             "room_command_transaction", default=None
         )
@@ -1896,7 +1903,12 @@ class Collaboration:
         with self._metrics_lock:
             self._transactions_total += 1
         try:
-            with closing(self._connect()) as connection, connection:
+            # Queue this Server's writers before SQLite's busy timeout starts.
+            with (
+                self._write_lock if write else nullcontext(),
+                closing(self._connect()) as connection,
+                connection,
+            ):
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 grouped = write and self._room_changes_ready
                 if grouped:
@@ -5647,7 +5659,7 @@ class Collaboration:
                 raise CollaborationError("not_found")
             event = connection.execute(
                 """
-                SELECT m.room_id, m.dm_id, m.message_id, e.acknowledged
+                SELECT m.room_id, m.dm_id, m.message_id, e.acknowledged, e.kind
                 FROM inbox_events AS e
                 JOIN messages AS m ON m.message_id = e.message_id
                 WHERE e.event_id = ? AND e.member_id = ?
@@ -5686,7 +5698,8 @@ class Collaboration:
                     _rfc3339_utc_now(),
                     event["message_id"],
                 )
-        self._notify((member_id,))
+        if event["kind"] != "message":
+            self._notify((member_id,))
 
     def expire_due(
         self, max_age: timedelta, now: datetime | None = None

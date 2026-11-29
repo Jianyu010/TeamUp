@@ -15,6 +15,7 @@ def benchmark_registry(profile):
     from tests.scenarios.perf.pressure import PRESSURE_BENCHMARKS
     from tests.scenarios.perf.recovery import ARCHIVE_BENCHMARKS
     from tests.scenarios.perf.room_sync import ROOM_SYNC_BENCHMARKS
+    from tests.scenarios.perf.session_pings import SESSION_PING_BENCHMARKS
     from tests.scenarios.perf.task_pressure import TASK_BENCHMARKS
 
     scaled = (
@@ -23,6 +24,7 @@ def benchmark_registry(profile):
         | TASK_BENCHMARKS
         | CONSOLE_BENCHMARKS
         | FOCUSED_BENCHMARKS
+        | SESSION_PING_BENCHMARKS
     )
     if profile == "weekly":
         return dict(sorted((scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS).items()))

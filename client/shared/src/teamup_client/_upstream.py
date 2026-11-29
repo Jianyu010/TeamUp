@@ -59,34 +59,51 @@ def _status_error(response, *, member_auth):
     return unavailable()
 
 
+REQUEST_KEEPALIVE_CONNECTIONS = 256
+
+
 @asynccontextmanager
 async def connect(config):
-    limits = httpx.Limits(max_connections=None, max_keepalive_connections=20)
-    transport = None
     server_socket = None
     if config.server_socket is not None:
         try:
             server_socket = private_forward_socket(config.server_socket)
         except (OSError, LocalError, RuntimeError):
             raise unavailable() from None
-        transport = httpx.AsyncHTTPTransport(
-            uds=str(server_socket), limits=limits, trust_env=False,
+
+    def client(limits):
+        transport = (
+            httpx.AsyncHTTPTransport(uds=str(server_socket), limits=limits, trust_env=False)
+            if server_socket is not None
+            else None
         )
-    async with httpx.AsyncClient(
-        base_url=config.server_url,
-        verify=config.tls,
-        timeout=10,
-        trust_env=False,
-        follow_redirects=False,
-        limits=limits,
-        transport=transport,
-    ) as http:
-        yield Upstream(http, server_socket=server_socket)
+        return httpx.AsyncClient(
+            base_url=config.server_url,
+            verify=config.tls,
+            timeout=10,
+            trust_env=False,
+            follow_redirects=False,
+            limits=limits,
+            transport=transport,
+        )
+
+    # Keep every short connection eligible for reuse while event streams stay open.
+    async with (
+        client(
+            httpx.Limits(
+                max_connections=None,
+                max_keepalive_connections=REQUEST_KEEPALIVE_CONNECTIONS,
+            )
+        ) as http,
+        client(httpx.Limits(max_connections=None, max_keepalive_connections=0)) as streams,
+    ):
+        yield Upstream(http, streams, server_socket=server_socket)
 
 
 class Upstream:
-    def __init__(self, http, *, server_socket=None):
+    def __init__(self, http, streams, *, server_socket=None):
         self._http = http
+        self._streams = streams
         self.server_socket = server_socket
 
     async def login(self, username, password):
@@ -145,7 +162,7 @@ class Upstream:
     @asynccontextmanager
     async def events(self, token):
         try:
-            async with self._http.stream(
+            async with self._streams.stream(
                 "GET",
                 "/v1/events",
                 headers={
