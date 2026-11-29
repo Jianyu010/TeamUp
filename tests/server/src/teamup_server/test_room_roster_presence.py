@@ -45,8 +45,8 @@ def test_room_metadata_shows_current_members_with_pending_ack(tmp_path):
         assert get(client, "target", f"{path}/members").json() == {
             "members": sorted(
                 [
-                    {**sender, "acked_board_version": 1},
-                    {**target, "acked_board_version": None},
+                    {**sender, "acked_board_version": 1, "leadership_role": "leader"},
+                    {**target, "acked_board_version": None, "leadership_role": None},
                 ],
                 key=lambda row: row["member_id"],
             )

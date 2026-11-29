@@ -170,7 +170,7 @@ def test_retirement_discards_pending_delivery_and_preserves_history(lifecycle):
     assert get(client, "sender", "/members?q=target").json() == {"members": []}
     for path in (room_path, other_room):
         assert get(client, "sender", f"{path}/members").json() == {
-            "members": [{**peer, "acked_board_version": 1}]
+            "members": [{**peer, "acked_board_version": 1, "leadership_role": "leader"}]
         }
     assert [
         row["member_id"] for row in get(client, "sender", "/presence").json()["members"]
@@ -308,7 +308,7 @@ def test_leaving_a_room_ends_only_that_membership(lifecycle, policy):
         "invalid_mention",
     )
     assert get(client, "sender", f"{departing}/members").json() == {
-        "members": [{**peer, "acked_board_version": 1}]
+        "members": [{**peer, "acked_board_version": 1, "leadership_role": "leader"}]
     }
     assert get(client, "sender", f"{departing}/messages").json() == {
         "messages": [previous]
