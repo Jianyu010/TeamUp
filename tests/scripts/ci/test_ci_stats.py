@@ -143,3 +143,17 @@ def test_collect_tallies_review_runs_and_merged_prs() -> None:
     assert line["prs_merged"] == 2
     assert line["median_hours_to_merge"] == 3.0
     assert line["freeze_open"] == 1
+
+
+def test_tally_falls_back_to_legacy_workflow_name() -> None:
+    runs = [
+        {
+            "name": "OpenCode Review",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+        }
+    ]
+    names, paths, event = ci_stats.SERIES["review"]
+    assert ci_stats.tally(runs, names, event, paths=paths)["success"] == 1
