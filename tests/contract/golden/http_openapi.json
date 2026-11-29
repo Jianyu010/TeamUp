@@ -1115,6 +1115,51 @@
         "summary": "Inbox"
       }
     },
+    "/v1/inbox/ack": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_InboxMessageAcknowledgment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/_InboxMessageAcknowledgment"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Acknowledge Room Messages"
+      }
+    },
     "/v1/inbox/{event_id}/ack": {
       "post": {
         "parameters": [
@@ -4272,6 +4317,27 @@
         "expected_expires_at"
       ],
       "title": "_ExtendRoomLease",
+      "type": "object"
+    },
+    "_InboxMessageAcknowledgment": {
+      "additionalProperties": false,
+      "properties": {
+        "event_ids": {
+          "items": {
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "title": "Event Ids",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "event_ids"
+      ],
+      "title": "_InboxMessageAcknowledgment",
       "type": "object"
     },
     "_LeadershipEpoch": {

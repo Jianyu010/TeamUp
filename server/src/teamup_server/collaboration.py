@@ -5655,51 +5655,78 @@ class Collaboration:
     def acknowledge_event(self, token: str, event_id: int) -> None:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
-            if event_id > _SQLITE_MAX_ID:
-                raise CollaborationError("not_found")
-            event = connection.execute(
-                """
-                SELECT m.room_id, m.dm_id, m.message_id, e.acknowledged, e.kind
-                FROM inbox_events AS e
-                JOIN messages AS m ON m.message_id = e.message_id
-                WHERE e.event_id = ? AND e.member_id = ?
-                """,
-                (event_id, member_id),
-            ).fetchone()
-            if event is None:
-                departure = connection.execute(
-                    "UPDATE room_departures SET acknowledged = 1 "
-                    "WHERE event_id = ? AND member_id = ?",
-                    (event_id, member_id),
-                )
-                if not departure.rowcount:
-                    raise CollaborationError("not_found")
-                return
-            if event["dm_id"] is None:
-                room = _room_member(connection, event["room_id"], member_id)
-                if room["archived_at"] is not None and not event["acknowledged"]:
-                    raise CollaborationError("not_found")
-                _require_current_board(room)
-            else:
-                _dm_participant(connection, event["dm_id"], member_id)
-            if event["acknowledged"]:
-                return
-            connection.execute(
-                "UPDATE inbox_events SET acknowledged = 1 WHERE event_id = ?",
-                (event_id,),
-            )
-            if event["dm_id"] is None:
-                # DM acknowledgements never create room activity.
-                _record_activity(
-                    connection,
-                    event["room_id"],
-                    "delivery",
-                    member_id,
-                    _rfc3339_utc_now(),
-                    event["message_id"],
-                )
-        if event["kind"] != "message":
+            notify = self._acknowledge_event(connection, member_id, event_id)
+        if notify:
             self._notify((member_id,))
+
+    def acknowledge_room_messages(self, token: str, event_ids: list[int]) -> None:
+        if (
+            not 1 <= len(event_ids) <= 100
+            or any(type(event_id) is not int or event_id < 1 for event_id in event_ids)
+            or len(set(event_ids)) != len(event_ids)
+        ):
+            raise CollaborationError("invalid_request")
+        with self._transaction(write=True) as connection:
+            member_id = _member(connection, token)["member_id"]
+            for event_id in event_ids:
+                self._acknowledge_event(
+                    connection, member_id, event_id, ordinary_only=True
+                )
+
+    @staticmethod
+    def _acknowledge_event(
+        connection: sqlite3.Connection,
+        member_id: str,
+        event_id: int,
+        *,
+        ordinary_only: bool = False,
+    ) -> bool:
+        if event_id > _SQLITE_MAX_ID:
+            raise CollaborationError("not_found")
+        event = connection.execute(
+            """
+            SELECT m.room_id, m.dm_id, m.message_id, e.acknowledged, e.kind
+            FROM inbox_events AS e
+            JOIN messages AS m ON m.message_id = e.message_id
+            WHERE e.event_id = ? AND e.member_id = ?
+            """,
+            (event_id, member_id),
+        ).fetchone()
+        if ordinary_only and (
+            event is None or event["kind"] != "message" or event["room_id"] is None
+        ):
+            raise CollaborationError("not_found")
+        if event is None:
+            departure = connection.execute(
+                "UPDATE room_departures SET acknowledged = 1 "
+                "WHERE event_id = ? AND member_id = ?",
+                (event_id, member_id),
+            )
+            if not departure.rowcount:
+                raise CollaborationError("not_found")
+            return False
+        if event["dm_id"] is None:
+            room = _room_member(connection, event["room_id"], member_id)
+            if room["archived_at"] is not None and not event["acknowledged"]:
+                raise CollaborationError("not_found")
+            _require_current_board(room)
+        else:
+            _dm_participant(connection, event["dm_id"], member_id)
+        if event["acknowledged"]:
+            return False
+        connection.execute(
+            "UPDATE inbox_events SET acknowledged = 1 WHERE event_id = ?", (event_id,)
+        )
+        if event["dm_id"] is None:
+            _record_activity(
+                connection,
+                event["room_id"],
+                "delivery",
+                member_id,
+                _rfc3339_utc_now(),
+                event["message_id"],
+            )
+        return event["kind"] != "message"
 
     def expire_due(
         self, max_age: timedelta, now: datetime | None = None

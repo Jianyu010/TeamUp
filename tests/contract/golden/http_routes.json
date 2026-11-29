@@ -53,6 +53,7 @@
   "POST /v1/console/accounts/{username}/password",
   "POST /v1/dms",
   "POST /v1/dms/{dm_id}/messages",
+  "POST /v1/inbox/ack",
   "POST /v1/inbox/{event_id}/ack",
   "POST /v1/members",
   "POST /v1/members/me/retire",
