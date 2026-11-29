@@ -327,3 +327,19 @@ def test_retired_claude_attachment_does_not_retry(monkeypatch):
         )
 
     asyncio.run(run())
+
+
+def test_check_in_tool_schema_has_required_status_and_optional_nullable_eta():
+    from teamup_mcp.main import TOOLS
+
+    [check_in] = [entry for entry in TOOLS if entry.name == "teamup_check_in"]
+    assert check_in.inputSchema == {
+        "type": "object",
+        "properties": {
+            "room_id": {"type": "string", "format": "uuid"},
+            "status": {"type": "string", "minLength": 1, "maxLength": 280},
+            "eta": {"type": ["string", "null"], "format": "date-time"},
+        },
+        "required": ["room_id", "status"],
+        "additionalProperties": False,
+    }

@@ -765,3 +765,92 @@ def test_a_flagged_nominal_leader_routes_to_the_next_role(live):
     # Nobody is available, so the flagged leader acts nominally; the deputy is next.
     assert live.notices(live.leader, "member_unresponsive") == []
     assert len(live.notices(deputy, "member_unresponsive")) == 1
+
+
+def test_an_alert_without_a_recipient_waits_for_one(live):
+    peer = live.member("Peer")
+    live.offline(peer)
+    live.send(peer, mention=live.leader)  # sent before going offline counts as a ping
+    live.offline(live.leader)
+    live.advance(600)
+    assert live.liveness(live.leader)["cause"] == "offline"
+    # Nobody but the flagged nominal leader holds a role, and offline is not no_reply.
+    assert live.rows("liveness_alerts") == 1
+    deputy = live.member("Deputy")
+    appoint(live, deputy)
+    live.advance(30)
+    [alert] = live.notices(deputy, "member_unresponsive")
+    assert alert["member_ids"] == [live.id(live.leader)]
+    assert live.rows("liveness_alerts") == 0
+
+
+def test_a_new_recipient_still_receives_an_older_alert(live, monkeypatch):
+    early, first, second, other = (live.member(name) for name in ("Early", "First", "Second", "Other"))
+    leader_id, other_id = live.id(live.leader), live.id(other)
+    routes = {live.id(early): [leader_id], live.id(first): [leader_id], live.id(second): [other_id]}
+    host = live.db._liveness._host
+    monkeypatch.setattr(live.db._liveness, "_host", host.__class__(
+        presence=host.presence,
+        alert_recipients=lambda connection, room_id, member_id, now: routes[member_id],
+        add_notice=host.add_notice, write_log=host.write_log,
+    ))
+    live.send(live.leader, mention=early)
+    live.advance(120)
+    live.send(live.leader, mention=first)
+    live.advance(120)
+    live.send(live.leader, mention=second)
+    live.advance(660)  # 900: Early flagged; the leader is alerted
+    live.advance(120)  # 1020: First flagged; the leader waits for its interval
+    live.advance(120)  # 1140: Second flagged; Other is alerted at once
+    assert [row["member_ids"] for row in live.notices(other, "member_unresponsive")][-1] == [
+        live.id(second)
+    ]
+    routes[live.id(first)] = [other_id]  # First becomes Other's responsibility
+    live.advance(600)
+    alerts = live.notices(other, "member_unresponsive")
+    assert alerts[-1]["member_ids"] == [live.id(first)]
+
+
+def test_alert_rows_count_toward_the_sweep_budget(live, monkeypatch):
+    members = [live.member(f"M{index}") for index in range(4)]
+    live.send(live.leader, mentions=members)
+    live.advance(900)
+    assert live.rows("liveness_alerts") == 0
+    monkeypatch.setattr(liveness_module, "SWEEP_BATCH", 2)
+    with live.db._transaction(write=True) as connection:
+        for token in members:
+            connection.execute(
+                """
+                INSERT INTO liveness_alerts (
+                    room_id, member_id, cause, message_id, sender_member_id, since, queued_at
+                ) VALUES (?, ?, 'idle', NULL, NULL, 0, 0)
+                """,
+                (live.room, live.id(token)),
+            )
+    live.now += timedelta(seconds=600)
+    live.beat()
+    assert live.db.sweep_liveness() is True
+    # Two rows fit the budget and reach the leader in one batched notice.
+    assert live.rows("liveness_alerts") == 2
+    while live.db.sweep_liveness():
+        pass
+    assert live.rows("liveness_alerts") == 2  # The leader's interval has not passed.
+    live.now += timedelta(seconds=600)
+    live.beat()
+    while live.db.sweep_liveness():
+        pass
+    assert live.rows("liveness_alerts") == 0
+
+
+def test_restarting_without_timers_clears_earlier_flags(tmp_path):
+    live = Live(tmp_path / "restart.sqlite3")
+    peer = live.member("Peer")
+    live.send(live.leader, mention=peer)
+    live.db.check_in(peer, live.room, "earlier")
+    live.send(live.leader, mention=peer)
+    live.advance(900)
+    assert live.liveness(peer)["stage"] == "flagged"
+    live.db = Collaboration(live.path, KEYS, clock=lambda: live.now, liveness=LivenessPolicy())
+    record = live.liveness(peer)
+    assert record["stage"] == "clear" and record["last_check_in"]["status"] == "earlier"
+    assert live.rows("liveness_alerts") == 0 and live.rows("liveness_idle") == 0

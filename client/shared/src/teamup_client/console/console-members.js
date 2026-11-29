@@ -95,8 +95,11 @@ export function livenessFlag(liveness, now = Date.now()) {
   if (liveness?.stage !== "flagged") return null;
   const minutes = minutesSince(liveness.quiet_since ?? liveness.since, now);
   const elapsed = minutes === null ? "" : " for " + minutes + " min";
-  const message = Number.isSafeInteger(liveness.message_id) ? "msg-" + liveness.message_id : null;
-  const tip = message ? "No reply to " + message + elapsed : "No activity" + elapsed;
+  // The cause decides the wording: an idle flag can sit over an unanswered message.
+  const idle = liveness.cause === "idle";
+  const message = !idle && Number.isSafeInteger(liveness.message_id) ? "msg-" + liveness.message_id : null;
+  const tip = idle ? "No activity" + elapsed
+    : message ? "No reply to " + message + elapsed : "No reply" + elapsed;
   const marker = element("span", "!", "liveness-flag");
   marker.title = tip;
   marker.setAttribute("aria-label", tip);

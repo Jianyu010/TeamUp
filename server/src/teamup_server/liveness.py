@@ -91,6 +91,13 @@ SCHEMA = (
     """,
     "CREATE INDEX IF NOT EXISTS liveness_alerts_room ON liveness_alerts (room_id, alert_id)",
     """
+    CREATE TABLE IF NOT EXISTS liveness_alert_deliveries (
+        alert_id INTEGER NOT NULL REFERENCES liveness_alerts(alert_id) ON DELETE CASCADE,
+        recipient_member_id TEXT NOT NULL,
+        PRIMARY KEY (alert_id, recipient_member_id)
+    ) WITHOUT ROWID
+    """,
+    """
     CREATE TABLE IF NOT EXISTS liveness_alert_marks (
         room_id TEXT NOT NULL,
         recipient_member_id TEXT NOT NULL,
@@ -259,11 +266,24 @@ class Liveness:
     def __init__(self, policy: LivenessPolicy, host: LivenessHost):
         self.policy = policy
         self._host = host
+        self._alert_cursor: tuple[str, int] = ("", 0)
 
-    @staticmethod
-    def initialize(connection: Connection) -> None:
+    def initialize(self, connection: Connection) -> None:
         for statement in SCHEMA:
             connection.execute(statement)
+        if not self.policy.enabled:
+            # Without timers every record stays clear, including ones left by an
+            # earlier run with timers enabled. Check-ins and post times are kept.
+            connection.execute(
+                """
+                UPDATE liveness_memberships SET stage = 'clear', stage_since = NULL,
+                    message_id = NULL, sender_member_id = NULL, pinged_at = NULL,
+                    pending_pings = 0, due_at = NULL, cause = NULL
+                WHERE stage != 'clear'
+                """
+            )
+            connection.execute("DELETE FROM liveness_alerts")
+            connection.execute("DELETE FROM liveness_idle")
 
     # Records -----------------------------------------------------------------
 
@@ -587,16 +607,23 @@ class Liveness:
         budget -= len(idle)
         for record in idle:
             self._idle_due(connection, record, now, result)
-        rooms = [
-            row["room_id"]
-            for row in connection.execute(
-                "SELECT DISTINCT room_id FROM liveness_alerts ORDER BY room_id LIMIT ?",
-                (budget,),
-            )
-        ] if budget > 0 else []
-        budget -= len(rooms)
-        for room_id in rooms:
-            self._send_alerts(connection, room_id, now, result)
+        alerts = connection.execute(
+            """
+            SELECT * FROM liveness_alerts WHERE (room_id, alert_id) > (?, ?)
+            ORDER BY room_id, alert_id LIMIT ?
+            """,
+            (*self._alert_cursor, budget),
+        ).fetchall() if budget > 0 else []
+        budget -= len(alerts)
+        by_room: dict[str, list[Any]] = {}
+        for alert in alerts:
+            by_room.setdefault(alert["room_id"], []).append(alert)
+        for room_id, queued in by_room.items():
+            self._send_alerts(connection, room_id, queued, now, result)
+        # Rotate through rooms so alerts waiting for a recipient never starve others.
+        self._alert_cursor = (
+            (alerts[-1]["room_id"], alerts[-1]["alert_id"]) if alerts and budget <= 0 else ("", 0)
+        )
         result.more_due = budget <= 0
         return result
 
@@ -818,10 +845,10 @@ class Liveness:
         )
         result.notified.add(member_id)
 
-    def _send_alerts(self, connection: Connection, room_id: str, now: int, result: SweepResult) -> None:
-        queued = connection.execute(
-            "SELECT * FROM liveness_alerts WHERE room_id = ? ORDER BY alert_id", (room_id,)
-        ).fetchall()
+    def _send_alerts(
+        self, connection: Connection, room_id: str, queued: list[Any], now: int,
+        result: SweepResult,
+    ) -> None:
         active = self._room_active(connection, room_id, now)
         recipients_of: dict[int, set[str]] = {}
         by_recipient: dict[str, list[Any]] = {}
@@ -841,28 +868,28 @@ class Liveness:
                 recipients.add(sender)
             recipients.discard(member_id)
             recipients.discard(SYSTEM_SENDER)
+            delivered = {
+                row["recipient_member_id"]
+                for row in connection.execute(
+                    "SELECT recipient_member_id FROM liveness_alert_deliveries WHERE alert_id = ?",
+                    (alert["alert_id"],),
+                )
+            }
             recipients_of[alert["alert_id"]] = recipients
-            for recipient in recipients:
+            for recipient in recipients - delivered:
                 by_recipient.setdefault(recipient, []).append(alert)
-        marks = {
-            row["recipient_member_id"]: row
-            for row in connection.execute(
-                "SELECT * FROM liveness_alert_marks WHERE room_id = ?", (room_id,)
-            )
-        }
-        through: dict[str, int] = {
-            recipient: mark["through_alert_id"] for recipient, mark in marks.items()
-        }
         interval = self.policy.alert_interval * _MICROS
         for recipient in sorted(by_recipient):
-            mark = marks.get(recipient)
-            pending = [
-                alert for alert in by_recipient[recipient]
-                if mark is None or alert["alert_id"] > mark["through_alert_id"]
-            ]
-            if not pending or (mark is not None and now - mark["last_sent_at"] < interval):
+            pending = by_recipient[recipient]
+            mark = connection.execute(
+                """
+                SELECT last_sent_at FROM liveness_alert_marks
+                WHERE room_id = ? AND recipient_member_id = ?
+                """,
+                (room_id, recipient),
+            ).fetchone()
+            if mark is not None and now - mark["last_sent_at"] < interval:
                 continue
-            latest = max(alert["alert_id"] for alert in pending)
             members = list(dict.fromkeys(alert["member_id"] for alert in pending))
             self._host.add_notice(
                 connection, recipient, room_id, "member_unresponsive",
@@ -876,17 +903,34 @@ class Liveness:
                 ) VALUES (?, ?, ?, ?)
                 ON CONFLICT (room_id, recipient_member_id) DO UPDATE SET
                     last_sent_at = excluded.last_sent_at,
-                    through_alert_id = excluded.through_alert_id
+                    through_alert_id = MAX(through_alert_id, excluded.through_alert_id)
                 """,
-                (room_id, recipient, now, latest),
+                (room_id, recipient, now, max(alert["alert_id"] for alert in pending)),
+            )
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO liveness_alert_deliveries (alert_id, recipient_member_id)
+                VALUES (?, ?)
+                """,
+                [(alert["alert_id"], recipient) for alert in pending],
             )
             self._host.write_log(
                 connection, room_id, "leader_alerted", None, recipient, {"member_ids": members}
             )
-            through[recipient] = latest
             result.notified.add(recipient)
         for alert_id, recipients in recipients_of.items():
-            if all(through.get(recipient, 0) >= alert_id for recipient in recipients):
+            # An alert stays queued until a current recipient exists and every current
+            # recipient has actually received it, so a later acting leader still learns.
+            if recipients and all(
+                connection.execute(
+                    """
+                    SELECT 1 FROM liveness_alert_deliveries
+                    WHERE alert_id = ? AND recipient_member_id = ?
+                    """,
+                    (alert_id, recipient),
+                ).fetchone() is not None
+                for recipient in recipients
+            ):
                 connection.execute("DELETE FROM liveness_alerts WHERE alert_id = ?", (alert_id,))
 
     @staticmethod

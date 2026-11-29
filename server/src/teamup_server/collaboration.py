@@ -2029,7 +2029,7 @@ class Collaboration:
                 row["name"] for row in connection.execute("PRAGMA table_info(room_control_notices)")
             }:
                 connection.execute("ALTER TABLE room_control_notices ADD COLUMN detail TEXT")
-            Liveness.initialize(connection)
+            self._liveness.initialize(connection)
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
             self._migrate_leadership_roles(connection)
