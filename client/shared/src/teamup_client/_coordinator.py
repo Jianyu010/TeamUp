@@ -46,6 +46,7 @@ HISTORY_POLICIES = ("retained", "since_joining")
 HANDOFF_MODES = ("choose", "auto", "defer")
 TASK_STATUSES = ("open", "finished")
 PRESENCE_INTERVAL = 15
+TASK_REMINDER_POLL_INTERVAL = 1
 
 
 def _profile_text(value, limit):
@@ -1563,8 +1564,10 @@ class Coordinator:
                 await asyncio.wait_for(wake.wait(), timeout=retry_delay)
 
     async def _watch_task_reminders(self, binding, wake, request):
+        loop = asyncio.get_running_loop()
         while True:
             wake.clear()
+            next_poll = loop.time() + TASK_REMINDER_POLL_INTERVAL
             try:
                 if not await drain_task_reminders(
                     request, binding.member_token, self._notifier.show
@@ -1575,6 +1578,11 @@ class Coordinator:
                     await asyncio.wait_for(wake.wait(), timeout=5)
             else:
                 await wake.wait()
+            # Chat traffic sends the same hint. Coalesce the burst while
+            # keeping the signal set until the next reminder drain starts.
+            delay = next_poll - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
 
     @staticmethod
     async def _read_hints(lines, *wakes):

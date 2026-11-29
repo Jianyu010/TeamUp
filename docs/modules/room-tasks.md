@@ -67,6 +67,8 @@ TaskReminder fields are `reminder_id`, `room_id`, `task_id`, `title`, and `stall
 
 Existing inbox payloads and wake privileges stay unchanged. The Server sends the existing inbox-change hint after committing reminders. The tracer wakes at a bounded interval, including when there are no Client connections. A compatible Client checks the reminder page on startup and on hints and uses its existing desktop notification configuration. An older Server can omit the new endpoint. Reminder delivery creates no room messages and starts no agent turns.
 
+For each subscription, the Client groups rapid hints into at most one reminder drain start per second. A hint that arrives during a drain schedules another check. A drain can page through its backlog immediately.
+
 ## Verification expectations
 
 Cover addressed and unaddressed paths, board acknowledgment ordering, multiple participants, concurrent task changes, retry payload mismatches and restart persistence. Exercise the published HTTP boundary and MCP/Client paths. Check delivery and no duplicate claims across retry and restart, invalidation after progress or finish, and unchanged ordinary notifications. Verify the console updates its active task lanes and archive without mixing session scopes.
