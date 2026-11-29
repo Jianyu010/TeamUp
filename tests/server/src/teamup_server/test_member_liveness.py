@@ -301,6 +301,8 @@ def test_alerts_batch_per_room_and_recipient_within_the_interval(live):
     live.advance(3600)
     assert len(live.notices(live.leader, "member_unresponsive")) == 2
     assert live.rows("liveness_alerts") == 0
+    # Collaboration connections enforce foreign keys, so deliveries cascade away.
+    assert live.rows("liveness_alert_deliveries") == 0
 
 
 def test_alert_recipients_include_the_sender_only_for_no_reply(live):
@@ -880,3 +882,15 @@ def test_heartbeat_room_ids_compare_without_regard_to_case(tmp_path):
         with closing(sqlite3.connect(tmp_path / "case.sqlite3")) as connection:
             stored = connection.execute("SELECT reachability FROM leadership_heartbeats").fetchone()[0]
         assert json.loads(stored)["rooms"] == [room]
+
+
+def test_a_member_that_turns_deaf_during_the_idle_grace_is_still_flagged(live):
+    peer = idle_ready(live)
+    live.advance(600)
+    assert len(live.notices(peer, "idle_check")) == 1
+    live.reports[peer] = {"state": "disabled", "rooms": None}
+    live.advance(600)
+    record = live.liveness(peer)
+    assert record["stage"] == "flagged" and record["cause"] == "idle"
+    [alert] = live.notices(live.leader, "member_unresponsive")
+    assert "Peer: no activity for" in alert["text"]

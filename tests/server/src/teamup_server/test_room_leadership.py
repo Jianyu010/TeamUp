@@ -341,8 +341,9 @@ def test_all_rooms_keep_their_leader_through_disconnect_and_restart(team):
     team.db.sweep_room_leadership()
     team.restart()
     for room_id in rooms:
-        assert team.db.view_board(team.leader, room_id)["can_edit"]
-        # The available peer stands in as emergency deputy, but never becomes leader.
+        # The available peer stands in as emergency deputy and is the only acting leader;
+        # the away leader keeps leadership but not leader authority.
+        assert not team.db.view_board(team.leader, room_id)["can_edit"]
         assert team.db.view_board(peer, room_id)["can_edit"]
         summary = next(r for r in team.db.list_rooms(peer) if r["room_id"] == room_id)
         assert summary["leadership"]["leader"]["member_id"] == team.id(team.leader)

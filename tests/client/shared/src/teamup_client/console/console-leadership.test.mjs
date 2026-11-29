@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  hasRoomAuthority, isRoomLeader, leadershipRole, renderLeadershipHeader,
+  deputyAppointmentMessage, hasRoomAuthority, isRoomLeader, leadershipRole, renderLeadershipHeader,
 } from "../../../../../../client/shared/src/teamup_client/console/console-focused-rooms.mjs";
 import {leadershipRank, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
 import {roomBoard} from "../../../../../../client/shared/src/teamup_client/console/console-board.js";
@@ -92,12 +92,13 @@ function roomWith({leader = true, deputy = false, emergency = null} = {}) {
 const session = (member_id) => ({id: member_id + "-session", label: member_id, member_id});
 const membership = {session: "s"};
 
-test("authority follows the projection: leader always, deputy and emergency only while acting", () => {
+test("authority belongs only to the projection's acting leader", () => {
   const cases = [
     [{leader: true, deputy: true, emergency: null}, ["lead"]],
-    [{leader: false, deputy: true, emergency: null}, ["lead", "dep"]],
-    [{leader: false, deputy: false, emergency: true}, ["lead", "dep", "emer"]],
+    [{leader: false, deputy: true, emergency: null}, ["dep"]],
+    [{leader: false, deputy: false, emergency: true}, ["emer"]],
     [{leader: true, deputy: false, emergency: true}, ["lead"]],
+    [{leader: false, deputy: false, emergency: false}, ["lead"]],
   ];
   for (const [roles, holders] of cases) {
     const room = roomWith(roles);
@@ -174,4 +175,13 @@ test("the Board status names the session it is viewed as and never implies leade
   const status = get("board-status").textContent;
   assert.match(status, /Viewing as Reviewer/);
   assert.doesNotMatch(status, /lead/i);
+});
+
+test("a deputy appointment conflict names no single cause and asks for a retry after reload", () => {
+  assert.equal(deputyAppointmentMessage("ready", "QA"), "QA is now the deputy.");
+  const conflict = deputyAppointmentMessage("conflict", "QA");
+  assert.match(conflict, /Leadership changed/);
+  assert.match(conflict, /reloaded; try again/);
+  assert.doesNotMatch(conflict, /account/);
+  assert.equal(deputyAppointmentMessage("forbidden", "QA"), null);
 });

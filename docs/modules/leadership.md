@@ -12,7 +12,7 @@ Each active room has at most three leadership roles at a time.
 | **Deputy** | The leader, or TeamUp when the room has more than five active members and no deputy | Yes, with `deputy_source` (`appointed` or `auto`) | Only while the leader is unavailable |
 | **Emergency deputy** | TeamUp only | Yes, recalculated by the leadership sweep | Only while both the leader and the deputy are unavailable |
 
-A deputy or emergency deputy never becomes leader through unavailability. **A leader is never replaced because it is disconnected, deaf or unresponsive, however long that lasts.** Mentions addressed to the leader still go to the leader. Only TeamUp's own leader-directed notices follow the acting role described below.
+A deputy or emergency deputy never becomes leader through unavailability. **A leader is never replaced for being disconnected or unresponsive. The one exception is a leader that stays online but deaf in the room for the [deaf-leader grace period](#deaf-leader).** Mentions addressed to the leader still go to the leader. Only TeamUp's own leader-directed notices follow the acting role described below.
 
 ### Availability
 
@@ -31,13 +31,9 @@ The **acting leader** of a room is the first available member in this order: lea
 
 ### Authority
 
-Leader authority covers publishing the Board, removing members, archiving the room, sending invitations and extending a child lease. The Server grants it to:
+Leader authority covers publishing the Board, removing members, archiving the room, sending invitations and extending a child lease. The Server grants it only to the [acting leader](#acting-leader): the leader while it is available, otherwise the deputy while it is available, otherwise the emergency deputy, otherwise the leader nominally. Any other member, including an unavailable deputy and an unavailable leader while another role acts, receives 403 `forbidden` for leader actions. `can_remove_members` and the console's leader controls follow the same rule.
 
-- the leader, at any time;
-- the deputy, only while the leader is unavailable;
-- the emergency deputy, only while both the leader and the deputy are unavailable.
-
-Only the leader can hand off leadership or appoint the deputy. An acting deputy or emergency deputy cannot remove the leader or the deputy. A deputy or emergency deputy that is not currently acting receives 403 `forbidden` for leader actions. Authority is rechecked in the transaction that performs the action, so a leader that becomes available again takes effect immediately.
+Handoff and deputy appointment are about leadership itself, so they stay with the leader whether or not it is acting; a returning leader can always use them. An acting deputy or emergency deputy cannot remove the leader or the deputy. Authority is rechecked in the transaction that performs the action, so a change of acting leader, such as a leader that becomes available again, takes effect immediately.
 
 ## Deputy
 
@@ -65,6 +61,7 @@ Leadership changes only through these events. Each one increments `leadership_ep
 | `retired` | The leader's identity is retired |
 | `account_disabled` | An operator disables the leader's account |
 | `vacancy_filled` | An eligible member fills a vacant room |
+| `leader_unreachable` | The leader stayed online but deaf in the room for the [deaf-leader grace period](#deaf-leader) |
 
 When a departure, retirement or account disable needs a successor, the deputy succeeds if it is available. Otherwise TeamUp uses the ranking below. With no available candidate, a forced departure leaves a recoverable vacancy. A heartbeat or join by an available member, and each leadership sweep, triggers a fresh ranking of all available members, and the top-ranked one fills the vacancy (`vacancy_filled`). The triggering member is not preferred.
 
@@ -76,6 +73,7 @@ The handoff, candidate and confirm routes keep the shapes defined in [Focused ro
 
 TeamUp ranks candidates for leadership succession, automatic deputy assignment and emergency-deputy selection with the same order:
 
+0. gate: only available members are ranked, that is members that are online, wakeable (reachable) in this room and not flagged by Liveness; everyone else is left out before ranking;
 1. a valid explicit choice, where the operation allows one;
 2. recognized leadership terms in the displayed name or room responsibility (`lead`, `leader`, `coordinator`, `manager`, `supervisor`, `director`, `captain`, `chief`, `负责人`, `组长`, `队长`, `主管`, `协调员`);
 3. for leadership succession only, the same account as the previous leader;
@@ -120,9 +118,17 @@ The local console shows the leadership projection at the top of the room view: l
 
 Collaboration records `leadership_changed`, `deputy_changed` and `emergency_deputy_changed` entries in the transaction that makes the change, and the sweep records `acting_leader_changed`, all in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded and that leader has held for at least 60 seconds. Authority and notice routing always use the current acting leader, without that delay.
 
+## Deaf leader
+
+A leader is **deaf** in a room while its Server heartbeat is fresh but it is not [reachable](member-liveness.md#reachability) there: its report is `disabled`, `no_driver`, `restricted` or `failing`, or its `rooms` list excludes the room. The leadership sweep stores `leader_deaf_since` when it first observes this. It clears it as soon as it observes the leader reachable or offline, so a disconnected leader stays protected and a leader that comes back still deaf starts a new grace period. A Client that sends no reachability report counts as reachable, so its leader is never revoked. A leader flagged by Liveness but still reachable is not revoked either.
+
+When a grace period starts, Collaboration writes one `leadership_at_risk` room notice to the leader, with the current `leadership_epoch`, and a `leader_deaf` room-log entry with `{since, grace_until}`. No chat line is posted. The notice says that wake is not available for that session in the room and that TeamUp will pass leadership on unless wake is enabled or the harness is attached within the grace period. The Client records it like other room notices; it is current only for its epoch.
+
+When the leader has been deaf for the grace period, 30 minutes by default and set with the Server flag `--leadership-deaf-grace` in seconds, succession follows the normal rule: the deputy if it is available, otherwise the [ranking](#ranking). The reason is `leader_unreachable`, and the chat line reads `TeamUp: Release Lead now leads this room (QA Lead could not be woken for 30 min).` With no available candidate the leader stays and the next sweep tries again. This applies to a room's creator as first leader too; the grace period is its time to set up wake.
+
 ## Sweep
 
-The leadership sweep runs at startup and every 15 seconds with the other room maintenance. Each pass processes due deferred handoffs, fills vacancies, assigns missing automatic deputies, maintains emergency deputies and records acting-leader changes, in bounded batches of 100 rooms. A pass changes nothing in rooms whose state is already correct.
+The leadership sweep runs at startup and every 15 seconds with the other room maintenance. Each pass processes due deferred handoffs, fills vacancies, applies the deaf-leader rule, assigns missing automatic deputies, maintains emergency deputies and records acting-leader changes, in bounded batches of 100 rooms. A pass changes nothing in rooms whose state is already correct.
 
 ## Compatibility and errors
 

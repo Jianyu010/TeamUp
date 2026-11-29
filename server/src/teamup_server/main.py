@@ -33,6 +33,7 @@ def create_app(
     *,
     task_stall_after: int | None = None,
     task_reminder_interval: int | None = None,
+    leadership_deaf_grace: int | None = None,
     clock=None,
     liveness: LivenessPolicy | None = None,
 ) -> FastAPI:
@@ -41,6 +42,7 @@ def create_app(
         enrollment_keys or {},
         task_stall_after=task_stall_after,
         task_reminder_interval=task_reminder_interval,
+        leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
         liveness=liveness,
     ).app
@@ -52,6 +54,7 @@ def _compose(
     *,
     task_stall_after: int | None = None,
     task_reminder_interval: int | None = None,
+    leadership_deaf_grace: int | None = None,
     clock=None,
     liveness: LivenessPolicy | None = None,
 ) -> Gateway:
@@ -60,6 +63,7 @@ def _compose(
         enrollment_keys,
         task_stall_after=task_stall_after,
         task_reminder_interval=task_reminder_interval,
+        leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
         liveness=liveness,
     )
@@ -169,6 +173,10 @@ def main() -> None:
     parser.add_argument("--liveness-idle-after", type=_positive_seconds, default=3600)
     parser.add_argument("--liveness-idle-grace", type=_positive_seconds, default=600)
     parser.add_argument("--liveness-alert-interval", type=_positive_seconds, default=600)
+    parser.add_argument(
+        "--leadership-deaf-grace", type=_positive_seconds,
+        help="Seconds a leader may stay online but unwakeable in a room before losing leadership (default 1800)",
+    )
     parser.add_argument("--room-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     parser.add_argument("--dm-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     args = parser.parse_args()
@@ -213,6 +221,7 @@ def main() -> None:
                 idle_grace=args.liveness_idle_grace,
                 alert_interval=args.liveness_alert_interval,
             ),
+            leadership_deaf_grace=args.leadership_deaf_grace,
         )
     except ValueError as exc:
         parser.error(str(exc))

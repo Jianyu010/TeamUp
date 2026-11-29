@@ -266,6 +266,16 @@ def test_acting_deputy_receives_a_lease_offer_it_cannot_read_candidates_for(tmp_
     assert submitted == ([f"TeamUp room {ROOM}: {kind} instructions"] if wakes else [])
 
 
+def test_acting_leader_is_read_once_per_room_per_delivery_pass(tmp_path):
+    kind, fields = LEASE
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({DETAIL: LEASED, CANDIDATES: forbidden, "/rooms": leadership_rooms(DEPUTY)})
+    notices = [control(kind, event_id, **fields) for event_id in (1, 2)]
+    _, submitted, pending, _ = deliver(tmp_path, server, notices)
+    assert (len(submitted), pending) == (2, [])
+    assert server.reads.count("/rooms") == 1
+
+
 def test_lease_offer_without_a_projection_is_skipped_on_an_older_server(tmp_path):
     kind, fields = LEASE
     forbidden = ClientError("forbidden", "Only the leader reads candidates")
@@ -354,3 +364,13 @@ def test_lease_replaced_during_candidate_read_submits_nothing(tmp_path):
             assert store.pending_room_notices(session.scope) == [notice]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("epoch", "wakes"), [(3, True), (2, False)])
+def test_leadership_at_risk_is_recorded_and_wakes_only_for_the_current_epoch(tmp_path, epoch, wakes):
+    notice = control("leadership_at_risk", leadership_epoch=epoch)
+    assert wakes_harness("leadership_at_risk")
+    server = Server({DETAIL: ACTIVE, CANDIDATES: RANKING})
+    waiting, submitted, pending, stored = deliver(tmp_path, server, [notice])
+    assert (waiting, pending, stored) == (False, [], [notice])
+    assert submitted == ([f"TeamUp room {ROOM}: leadership_at_risk instructions"] if wakes else [])

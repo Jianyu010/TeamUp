@@ -533,7 +533,8 @@ def test_pruning_rotates_past_a_large_room_to_every_small_one(team, monkeypatch)
     for index in range(30):
         team.join(f"member-{index}")
     rooms = [team.room, *small]
-    assert len(team.log()) == 32 and all(len(team.log(room)) == 3 for room in small)
+    # 32 entries, plus the deputy_changed entry when the sixth member brings an automatic deputy.
+    assert len(team.log()) == 33 and all(len(team.log(room)) == 3 for room in small)
     # Five over-limit rooms, windows of two: the large room may hold one window slot
     # per pass, but the cursor moves on, so every small room is reached within
     # ceil(5 / 2) = 3 passes while the large room is still over the limit.

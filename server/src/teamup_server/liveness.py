@@ -767,8 +767,11 @@ class Liveness:
     def _idle_due(self, connection: Connection, record: Any, now: int, result: SweepResult) -> None:
         member_id = record["member_id"]
         idle_after = self.policy.idle_after * _MICROS
-        if self._host.presence(connection, None, member_id, now) != "available":
-            # Offline or unreachable: no idle check; the next heartbeat restarts the window.
+        presence = self._host.presence(connection, None, member_id, now)
+        # An idle check needs an online, reachable member; the flag after a sent check
+        # needs only that the member is still online (member-liveness.md#idle-timer).
+        if presence == "offline" or (presence == "deaf" and record["stage"] != "checked"):
+            # No idle check or flag; the next reachable heartbeat restarts the window.
             connection.execute(
                 """
                 UPDATE liveness_idle SET online_since = NULL, due_at = NULL, parked = 0,

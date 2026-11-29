@@ -187,6 +187,7 @@ _LEADERSHIP_BATCH = 100
 _AUTO_DEPUTY_ABOVE = 5
 # A new acting leader is recorded, and an unavailable emergency deputy replaced, after this long.
 _ROLE_LOG_DEBOUNCE_MICROS = 60_000_000
+_LEADER_DEAF_GRACE_SECONDS = 30 * 60
 _LEADERSHIP_TERMS = re.compile(
     r"\b(?:lead|leader|coordinator|manager|supervisor|director|captain|chief)\b|负责人|组长|队长|主管|协调员",
     re.IGNORECASE,
@@ -230,6 +231,7 @@ _LEADERSHIP_LINE_REASONS = {
     "retired": "{previous} was retired",
     "account_disabled": "{previous}'s account was disabled",
     "vacancy_filled": "the room had no leader",
+    "leader_unreachable": "{previous} could not be woken for {grace} min",
 }
 
 _DM_EVENT_MESSAGE = (
@@ -1109,23 +1111,17 @@ def _has_room_leadership(
 ) -> bool:
     """Whether ``member_id`` holds leader authority now (leadership.md#authority).
 
-    The leader always holds it, the deputy only while the leader is unavailable and the
-    emergency deputy only while both are unavailable. Callers run this inside the
-    transaction that performs the action, so a returning leader takes effect at once.
+    Only the acting leader holds it: the leader if available, else the deputy if
+    available, else the emergency deputy, else the leader nominally. Callers run this
+    inside the transaction that performs the action, so a change of acting leader takes
+    effect at once. Handoff and deputy appointment are leader-only and do not use this.
     """
     if not _active_room_member(connection, room_id, member_id):
         return False
-    view = _leadership_view(connection, room_id, _connection_now(connection) if now is None else now)
-    if view is None:
-        return False
-    if member_id == view.leader:
-        return True
-    leader_available = view.available.get(view.leader, False)
-    if member_id == view.deputy:
-        return not leader_available
-    if member_id == view.emergency:
-        return not leader_available and not view.available.get(view.deputy, False)
-    return False
+    acting = _acting_room_leader(
+        connection, room_id, _connection_now(connection) if now is None else now
+    )
+    return acting is not None and member_id == acting
 
 
 def _active_room_member(connection: sqlite3.Connection, room_id: str, member_id: str) -> bool:
@@ -1790,6 +1786,7 @@ class Collaboration:
         *,
         task_stall_after: int | None = None,
         task_reminder_interval: int | None = None,
+        leadership_deaf_grace: int | None = None,
         clock: Callable[[], datetime] | None = None,
         liveness: LivenessPolicy | None = None,
     ):
@@ -1817,6 +1814,8 @@ class Collaboration:
         )
         self._scan_cursor = ""
         self._roles_cursor = ""
+        # A leader online but unwakeable in a room this long loses leadership (leadership.md).
+        self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
         self._room_log_cursor = ""
         self._room_log_prune_due: datetime | None = None
         self._db_path = Path(db_path).resolve()
@@ -2127,6 +2126,8 @@ class Collaboration:
                 # The leadership epoch the emergency deputy was last evaluated at; a newer
                 # epoch means a leadership change, which recalculates it without a hold.
                 ("emergency_epoch", "INTEGER"),
+                # Since when the leader has been online but unwakeable in the room.
+                ("leader_deaf_since", "INTEGER"),
             ),
             "child_rooms": (("offered_member_id", "TEXT REFERENCES members(member_id)"),),
         }
@@ -2260,7 +2261,8 @@ class Collaboration:
         if reason == "created":
             return []
         because = _LEADERSHIP_LINE_REASONS.get(reason, reason.replace("_", " ")).format(
-            previous=self._member_name(connection, previous)
+            previous=self._member_name(connection, previous),
+            grace=self._deaf_grace_micros // 60_000_000,
         )
         text = (
             f"{self._member_name(connection, successor)} now leads this room ({because})."
@@ -4263,7 +4265,7 @@ class Collaboration:
             """
             UPDATE room_leadership SET leader_member_id = ?, previous_member_id = COALESCE(leader_member_id, previous_member_id),
                 leadership_epoch = leadership_epoch + 1, blocked_membership_id = NULL, pending_kind = NULL,
-                deadline = NULL, leave_after = 0, next_check_at = NULL
+                deadline = NULL, leave_after = 0, next_check_at = NULL, leader_deaf_since = NULL
             WHERE room_id = ? RETURNING *
             """,
             (successor, room_id),
@@ -4554,6 +4556,10 @@ class Collaboration:
             "SELECT archived_at IS NOT NULL FROM rooms WHERE room_id = ?", (room_id,)
         ).fetchone()[0]:
             return visible
+        if sweep:
+            state, revoked = self._check_deaf_leader(connection, state, now, visible)
+            if revoked:
+                return visible  # The appointment already reconciled the room's roles.
         leader, deputy = state["leader_member_id"], state["deputy_member_id"]
         # Clearing: departed, retired or disabled, became leader, or shares the leader's account.
         clear = None
@@ -4588,6 +4594,70 @@ class Collaboration:
             immediate=clear is not None or replacement is not None,
         )
         return visible
+
+    def _check_deaf_leader(
+        self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, notified: list[str]
+    ) -> tuple[sqlite3.Row, bool]:
+        """Sweep-only deaf-leader rule (leadership.md#deaf-leader).
+
+        A leader online but not reachable in the room starts a grace period with one
+        `leadership_at_risk` notice and a `leader_deaf` log entry. Being reachable or
+        offline clears it, so a disconnected leader is never replaced. When the grace
+        expires, the deputy succeeds if available, else the ranking; with no candidate
+        the leader stays and the sweep retries.
+        """
+        room_id, leader = state["room_id"], state["leader_member_id"]
+        since = state["leader_deaf_since"]
+        deaf = (
+            leader is not None and _active_room_member(connection, room_id, leader)
+            and _member_online(connection, leader, now)
+            and not _member_reachable(connection, leader, room_id, now)
+        )
+        if not deaf:
+            if since is not None:
+                connection.execute(
+                    "UPDATE room_leadership SET leader_deaf_since = NULL WHERE room_id = ?", (room_id,)
+                )
+                state = _room_leader(connection, room_id) or state
+            return state, False
+        grace = self._deaf_grace_micros
+        if since is None:
+            connection.execute(
+                "UPDATE room_leadership SET leader_deaf_since = ? WHERE room_id = ?", (now, room_id)
+            )
+            until = _rfc3339(_EPOCH + timedelta(microseconds=now + grace))
+            self._log_room_event(
+                connection, room_id, "leader_deaf", subject=leader,
+                detail={"since": _rfc3339(_EPOCH + timedelta(microseconds=now)), "grace_until": until},
+            )
+            minutes = grace // 60_000_000
+            self._add_room_notice(
+                connection, leader, room_id, "leadership_at_risk",
+                f"Wake is not available for this session in room {room_id}, so TeamUp cannot "
+                f"reach you as its leader. Enable wake for this room or attach the harness "
+                f"within {minutes} minutes, or TeamUp will pass leadership on.",
+                leadership_epoch=state["leadership_epoch"],
+            )
+            notified.append(leader)
+            return _room_leader(connection, room_id) or state, False
+        if now - since < grace:
+            return state, False
+        deputy = state["deputy_member_id"]
+        if deputy is not None and _member_available(connection, room_id, deputy, now) and not (
+            _same_account(connection, deputy, leader)
+        ):
+            successor: str | None = deputy
+        else:
+            ranked = self._rank_successors(connection, state, now)
+            successor = ranked[0]["member_id"] if ranked else None
+        if successor is None:
+            return state, False  # Keep the leader; the next sweep tries again.
+        appointed: set[str] = set()
+        updated = self._appoint_room_leader(
+            connection, state, successor, appointed, reason="leader_unreachable"
+        )
+        notified.extend(appointed)
+        return updated, True
 
     def _maintain_emergency_deputy(
         self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, *,
@@ -7005,7 +7075,7 @@ class Collaboration:
     def maintain_rooms(self) -> bool:
         # Leadership runs first so lease offers reach the current acting leader.
         sweeps = (
-            self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership,
+            self.sweep_room_leadership, self.sweep_child_rooms, self.archive_inactive_rooms,
             self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
