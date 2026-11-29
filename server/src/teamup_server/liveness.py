@@ -212,6 +212,23 @@ def forget_membership(connection: Connection, room_id: str, member_id: str) -> N
     )
 
 
+def forget_member(connection: Connection, member_id: str) -> None:
+    """Drop every liveness record of a retired member or a disabled account's member."""
+    connection.execute("DELETE FROM liveness_alerts WHERE member_id = ?", (member_id,))
+    connection.execute("DELETE FROM liveness_memberships WHERE member_id = ?", (member_id,))
+    connection.execute("DELETE FROM liveness_idle WHERE member_id = ?", (member_id,))
+
+
+def _member_active(connection: Connection, member_id: str) -> bool:
+    return connection.execute(
+        """
+        SELECT 1 FROM members AS m LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
+        WHERE m.member_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+        """,
+        (member_id,),
+    ).fetchone() is not None
+
+
 def suppresses_reminders(connection: Connection, room_id: str, member_id: str) -> bool:
     """Stalled-task reminders skip a member that is ``checked`` or ``flagged`` here."""
     return connection.execute(
@@ -393,7 +410,7 @@ class Liveness:
         sender: str,
         now: int,
     ) -> None:
-        if not self.policy.enabled:
+        if not self.policy.enabled or not _member_active(connection, member_id):
             return
         record = self._record(connection, room_id, member_id)
         if record is None:
@@ -646,6 +663,9 @@ class Liveness:
         )
 
     def _current(self, connection: Connection, record: Any, now: int) -> bool:
+        if not _member_active(connection, record["member_id"]):
+            forget_member(connection, record["member_id"])
+            return False
         membership = connection.execute(
             "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
             (record["room_id"], record["member_id"]),
@@ -869,7 +889,9 @@ class Liveness:
                 continue
             recipients = set(self._host.alert_recipients(connection, room_id, member_id, now))
             sender = alert["sender_member_id"]
-            if alert["cause"] == "no_reply" and sender is not None and connection.execute(
+            if alert["cause"] == "no_reply" and sender is not None and _member_active(
+                connection, sender
+            ) and connection.execute(
                 "SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?",
                 (room_id, sender),
             ).fetchone() is not None:
@@ -974,6 +996,7 @@ __all__ = [
     "LivenessHost",
     "LivenessPolicy",
     "SweepResult",
+    "forget_member",
     "forget_membership",
     "is_flagged",
     "rfc3339",

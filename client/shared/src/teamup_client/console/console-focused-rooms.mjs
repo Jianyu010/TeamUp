@@ -90,6 +90,30 @@ export function hasRoomAuthority(room, session, membership) {
   return Boolean(lead.acting_member_id) && lead.acting_member_id === session.member_id;
 }
 
+// Console roster rows identify a member by `id` (the Client's /api/room-members shape:
+// _console_data._member_with_presence and the Windows bridge's memberView).
+// Whether the leader's local session should offer "Make deputy" on this roster row.
+export function offersMakeDeputy(room, leaderMemberId, member) {
+  if (!room?.leadership || !leaderMemberId || !member?.id || !member.membership_id) return false;
+  if (member.id === leaderMemberId) return false;
+  return !["leader", "deputy"].includes(leadershipRole(room, member.id));
+}
+
+// The POST /api/room-deputy body for a roster row.
+export function deputyAppointmentBody(room, member) {
+  return {
+    leadership_epoch: room.leadership.leadership_epoch,
+    member_id: member.id,
+    membership_id: member.membership_id,
+  };
+}
+
+// Whether a session holding authority may be offered removal of this roster row: acting
+// roles cannot remove the leader or the deputy (leadership.md#authority).
+export function offersRemoval(room, actorIsLeader, member) {
+  return actorIsLeader || !["leader", "deputy"].includes(leadershipRole(room, member.id));
+}
+
 // The status line after "Make deputy". The Server answers 409 for a stale epoch as well as
 // for an ineligible candidate, so a conflict names neither and the room is reloaded.
 export function deputyAppointmentMessage(state, name) {

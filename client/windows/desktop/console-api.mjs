@@ -58,7 +58,9 @@ const cursor=(value,fallback)=>{
 const boardState=room=>({current:room.current_board_version,acknowledged:room.acked_board_version});
 function memberView(member) {
   return {id:member.member_id,role:member.role_description,name:member.name||member.display_name,
-    owner_username:member.owner_username,description:member.description,presence:{state:'unknown',observed_at:null,age_ms:null}};
+    owner_username:member.owner_username,description:member.description,
+    ...(member.leadership_role?{leadership_role:member.leadership_role}:{}),
+    presence:{state:'unknown',observed_at:null,age_ms:null}};
 }
 function messageView(message, members) {
   const recipients=message.mention_member_ids??(message.mention_member_id?[message.mention_member_id]:[]);

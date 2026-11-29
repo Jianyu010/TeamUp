@@ -485,6 +485,32 @@ class RosterUpstream(Upstream):
         return await super().__call__(method, path, token, query=query)
 
 
+def test_room_members_rows_carry_id_membership_and_leadership_role_for_the_console():
+    """The console's Make deputy and removal controls read `id`, `membership_id` and
+    `leadership_role` from these rows (console-focused-rooms.mjs)."""
+    async def scenario():
+        upstream = RosterUpstream()
+
+        async def request(method, path, token, *, query=None):
+            if path.endswith("/tasks"):
+                return {"tasks": [], "next_after": None}
+            data = await upstream(method, path, token, query=query)
+            if path == f"/rooms/{ROOM}/members":
+                roles = {BACKEND: "leader", REMOTE: "deputy"}
+                for index, row in enumerate(data["members"]):
+                    row["membership_id"] = f"{index:032x}"
+                    row["leadership_role"] = roles.get(row["member_id"])
+            return data
+
+        result = await ConsoleReader(sessions, request).room_members("primary", ROOM)
+        rows = {row["id"]: row for row in result["members"]}
+        assert all("member_id" not in row and len(row["membership_id"]) == 32 for row in rows.values())
+        assert (rows[BACKEND]["leadership_role"], rows[REMOTE]["leadership_role"]) == ("leader", "deputy")
+        assert "leadership_role" not in rows[REVIEWER]
+
+    asyncio.run(scenario())
+
+
 def test_room_members_route_keeps_scope_and_projects_complete_active_task_pages():
     async def scenario():
         upstream = RosterUpstream()
