@@ -655,7 +655,10 @@ def _member_reachable(
     if row is None or row[1] is None or row[0] <= now - _HEARTBEAT_MICROS:
         return True
     report = json.loads(row[1])
-    return report["state"] == "ready" and (report["rooms"] is None or room_id in report["rooms"])
+    rooms = report["rooms"]
+    return report["state"] == "ready" and (
+        rooms is None or room_id.lower() in {room.lower() for room in rooms}
+    )
 
 
 def _auth_preview_v3(connection: sqlite3.Connection) -> bool:
@@ -3182,14 +3185,16 @@ class Collaboration:
                 profile["owner_id"] = member["owner_id"]
             return profile
 
-    def authorized_presence_members(self, token: str) -> list[str]:
+    def authorized_presence_scope(self, token: str) -> dict[str, frozenset[str]]:
+        """The caller and active-account members sharing a room with it, each with the
+        room IDs the caller currently shares with it (the caller's own rooms for itself)."""
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
             rows = connection.execute(
                 """
-                SELECT ? AS member_id
+                SELECT ? AS member_id, NULL AS room_id
                 UNION
-                SELECT m.member_id
+                SELECT m.member_id, own.room_id
                 FROM room_members AS own
                 JOIN room_members AS peer ON peer.room_id = own.room_id
                 JOIN members AS m ON m.member_id = peer.member_id
@@ -3200,7 +3205,12 @@ class Collaboration:
                 """,
                 (member_id, member_id),
             )
-            return [row["member_id"] for row in rows]
+            scope: dict[str, set[str]] = {}
+            for row in rows:
+                rooms = scope.setdefault(row["member_id"], set())
+                if row["room_id"] is not None:
+                    rooms.add(row["room_id"])
+            return {member: frozenset(rooms) for member, rooms in scope.items()}
 
     def search_members(self, token: str, query: str) -> list[dict]:
         with self._transaction() as connection:

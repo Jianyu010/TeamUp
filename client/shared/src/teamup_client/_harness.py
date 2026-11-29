@@ -111,13 +111,11 @@ def drivers(codex_command):
     Without a Codex command there is no Codex Driver, so a Codex session reports
     ``no_driver`` reachability instead of failing every wake.
     """
-    if not codex_command:
-        return {"claude-code": submit_claude_code}
-    return {
-        "claude-code": submit_claude_code,
-        "codex": partial(submit_codex, tuple(codex_command)),
-        "codex-notice": partial(submit_codex, tuple(codex_command), resume=False),
-    }
+    available = {"claude-code": submit_claude_code}
+    if codex_command:
+        available["codex"] = partial(submit_codex, tuple(codex_command))
+        available["codex-notice"] = partial(submit_codex, tuple(codex_command), resume=False)
+    return available
 
 
 def wake_prompt(notice, sender_role, room_name, message, board):

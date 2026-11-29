@@ -4828,6 +4828,7 @@
           "anyOf": [
             {
               "items": {
+                "format": "uuid",
                 "type": "string"
               },
               "maxItems": 500,
