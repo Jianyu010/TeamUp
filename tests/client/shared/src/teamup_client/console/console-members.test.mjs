@@ -280,25 +280,6 @@ test("Team ranks Online first, sorts names, and clears uptime at local expiry", 
   assert.deepEqual(values()[0], ["Beta", onlineSince, "1m 2s"]);
 });
 
-test("room roster rows carry the liveness flag and the last check-in", async (t) => {
-  const flagged = {
-    ...member("a", "online"),
-    liveness: {
-      stage: "flagged", cause: "no_reply", message_id: 6918, since: null,
-      quiet_since: new Date(Date.now() - 17 * 60_000 - 1000).toISOString(),
-      last_check_in: {status: "Parsing logs", eta: null, at: "2026-11-28T15:42:00Z"},
-    },
-  };
-  const roster = room(t, [flagged, member("b", "online")], []);
-  await roster.refresh();
-  const button = (id) => document.getElementById("roster").children
-    .find((row) => row.dataset.member === id).children[0];
-  const marker = button("a").children.find((child) => child.className === "liveness-flag");
-  assert.equal(marker.title, "No reply to msg-6918 for 17 min");
-  const checkIn = button("a").children.find((child) => child.className === "member-check-in");
-  assert.match(checkIn.textContent, /Parsing logs$/);
-  assert.equal(button("b").children.some((child) => child.className === "liveness-flag"), false);
-
 const reasons = {
   disabled: "Online, but wake is turned off for this session",
   no_driver: "Online, but nothing is attached that TeamUp could wake",
@@ -375,4 +356,24 @@ test("Team view marks deaf members from their reported state", (t) => {
   assert.equal(badges.get("b").dataset.reachability, undefined);
   assert.equal(badges.get("b").title.split(" · ")[0], "Online");
   assert.equal(badges.get("c").title.split(" · ")[0], reasons.no_driver);
+});
+
+test("room roster rows carry the liveness flag and the last check-in", async (t) => {
+  const flagged = {
+    ...member("a", "online"),
+    liveness: {
+      stage: "flagged", cause: "no_reply", message_id: 6918, since: null,
+      quiet_since: new Date(Date.now() - 17 * 60_000 - 1000).toISOString(),
+      last_check_in: {status: "Parsing logs", eta: null, at: "2026-11-28T15:42:00Z"},
+    },
+  };
+  const roster = room(t, [flagged, member("b", "online")], []);
+  await roster.refresh();
+  const button = (id) => document.getElementById("roster").children
+    .find((row) => row.dataset.member === id).children[0];
+  const marker = button("a").children.find((child) => child.className === "liveness-flag");
+  assert.equal(marker.title, "No reply to msg-6918 for 17 min");
+  const checkIn = button("a").children.find((child) => child.className === "member-check-in");
+  assert.match(checkIn.textContent, /Parsing logs$/);
+  assert.equal(button("b").children.some((child) => child.className === "liveness-flag"), false);
 });
