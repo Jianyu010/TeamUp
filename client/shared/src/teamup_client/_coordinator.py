@@ -229,6 +229,7 @@ OPERATIONS = {
     "mention_status": Operation(),
 }
 LOOKUP_TIMEOUT = 2
+ROOM_NAME_RETRY_DELAY = 5
 HARNESS_KINDS = ("claude-code", "codex")
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
@@ -283,6 +284,8 @@ class Session:
     presence_ready: asyncio.Event = field(default_factory=asyncio.Event)
     notices_changed: asyncio.Event = field(default_factory=asyncio.Event)
     harness_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    room_name_lookup: asyncio.Lock = field(default_factory=asyncio.Lock)
+    room_name_retry_at: dict[str, float] = field(default_factory=dict)
     workers: list = field(default_factory=list)
 
     @property
@@ -1728,7 +1731,7 @@ class Coordinator:
                             await self._verify_member(session)
                         revision = session.revision
                         title, subtitle, body = await self._describe(
-                            binding, scope, notice
+                            binding, session, notice
                         )
                         self._require_binding(session, revision)
                         # Persist the attempt first so a crash never repeats it.
@@ -1739,12 +1742,13 @@ class Coordinator:
             except (ClientError, OSError, sqlite3.Error):
                 await asyncio.sleep(1)
 
-    async def _describe(self, binding, scope, notice):
-        role, room = await self._names(binding, scope, notice)
+    async def _describe(self, binding, session, notice):
+        role, room = await self._names(binding, session, notice)
         title = clean(f"{role} mentioned you", TITLE_LIMIT)
         return title, clean(room, TITLE_LIMIT), notice["preview"] or "New mention"
 
-    async def _names(self, binding, scope, notice):
+    async def _names(self, binding, session, notice):
+        scope = session.scope
         sender = notice["sender_member_id"]
         role = self._notices.member_role(scope, sender)
         if role is None:
@@ -1759,17 +1763,40 @@ class Coordinator:
             except (ClientError, OSError, OverflowError, TimeoutError):
                 pass
         room_id = notice["room_id"]
-        room_name = self._notices.room_name(scope, room_id)
-        if room_name is None:
+        room_name = await self._lookup_room_name(binding, session, room_id)
+        return role or "A teammate", room_name or f"Room {room_id[:8]}"
+
+    async def _lookup_room_name(self, binding, session, room_id):
+        scope = session.scope
+        if name := self._notices.room_name(scope, room_id):
+            return name
+        # Desktop and harness delivery can see the same cache miss together.
+        async with session.room_name_lookup:
+            if name := self._notices.room_name(scope, room_id):
+                return name
+            loop = asyncio.get_running_loop()
+            retry_at = session.room_name_retry_at
+            if retry_at.get(room_id, 0) > loop.time():
+                return None
+            self._require_binding(session)
+            revision = session.revision
+            detail = None
             with suppress(ClientError, OSError, OverflowError, TimeoutError):
                 async with asyncio.timeout(LOOKUP_TIMEOUT):
                     detail = await self._upstream.request(
                         "GET", f"/rooms/{room_id}", binding.member_token
                     )
-                if detail.get("room_id") == room_id:
-                    self._remember_room(scope, detail)
-                    room_name = self._notices.room_name(scope, room_id)
-        return role or "A teammate", room_name or f"Room {room_id[:8]}"
+            self._require_binding(session, revision)
+            if isinstance(detail, dict) and detail.get("room_id") == room_id:
+                self._remember_room(scope, detail)
+                if name := self._notices.room_name(scope, room_id):
+                    return name
+            failed_at = loop.time()
+            session.room_name_retry_at = {
+                room: deadline for room, deadline in retry_at.items() if deadline > failed_at
+            }
+            session.room_name_retry_at[room_id] = failed_at + ROOM_NAME_RETRY_DELAY
+            return None
 
     async def _deliver(self, binding, session):
         """Hand allowed mentions to the attached session, one at a time, in order."""
@@ -1886,7 +1913,7 @@ class Coordinator:
             await self._verify_member(session)
         revision = session.revision
         room = notice["room_id"]
-        role, room_name = await self._names(binding, session.scope, notice)
+        role, room_name = await self._names(binding, session, notice)
         try:
             # Read the message and acknowledged board under the same membership.
             page = await self._upstream.request(

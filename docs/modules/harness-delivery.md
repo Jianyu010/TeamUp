@@ -61,7 +61,7 @@ Each session entry can set `wake` allowlists for `rooms` and `senders`. Both mus
 
 The request to the session follows a fixed format. It includes the sender's role and `member_id`, the room name and `room_id`, `event_id`, the `msg-N` message reference, the message body, and the current Board. It identifies the payload as TeamUp data to be handled under the room Board and local permissions. Remote fields cannot specify commands, paths, permission modes, or tools.
 
-The desktop alert and session request use the same room name. If the Client has no cached name, it reads [joined-room metadata](client-server-v1.md#membership-and-policies-for-joined-rooms-34--43--44) with the recipient's member credentials and caches the name for that binding. If the name is unavailable, the Client displays a label based on the shortened room ID.
+Desktop alerts and session requests share the Client's room-name lookup. If the Client has no cached name, it reads [joined-room metadata](client-server-v1.md#membership-and-policies-for-joined-rooms-34--43--44) with the recipient's member credentials and caches the name for that binding. If the lookup fails, the Client displays the shortened room ID and waits briefly before trying again.
 
 ## Drivers
 
