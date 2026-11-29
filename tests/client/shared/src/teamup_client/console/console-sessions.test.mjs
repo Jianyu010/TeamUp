@@ -30,7 +30,7 @@ test("all matching sessions stay together in one scrollable list", () => {
     session("mcp-" + i, "not_registered"))};
   const view = sessionPage(workspace, {all: true});
   assert.equal(view.sessions.length, 19);
-  assert.equal(new Set(view.sessions).size, 19);
+  assert.equal(new Set(view.sessions.map(({id}) => id)).size, 19);
   workspace.sessions.length = 3;
   assert.equal(sessionPage(workspace, {all: true}).sessions.length, 3);
   const empty = sessionPage(workspace);
@@ -53,7 +53,7 @@ test("search matches labels, harnesses and identifiers within the chosen scope",
   assert.deepEqual(ids({all: true, query: "missing"}), []);
 });
 
-test("refresh retains the selected session as the complete list changes", () => {
+test("growing inventories retain every session without truncation", () => {
   const workspace = {rooms: [], sessions: Array.from({length: 17}, (_, i) => session("Session " + i))};
   assert.ok(sessionPage(workspace).sessions.some(({id}) => id === "Session 16"));
   workspace.sessions.unshift(session("Earlier"));

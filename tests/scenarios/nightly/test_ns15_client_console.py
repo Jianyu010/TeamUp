@@ -855,7 +855,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
         ]
         lead, *others = members
         first_room = api.create_room(lead, "Room 00")
-        for member in others:
+        for member in others[1:]:
             api.join(member, first_room)
         api.read_and_ack_board(lead, first_room)
         tasks = f"/v1/rooms/{first_room}/tasks"
@@ -909,3 +909,26 @@ def test_browser_connections_follow_both_scroll_panels(ws):
 
             sessions.evaluate("(panel) => { panel.scrollTop = 0; }")
             expect(active).to_have_count(1)
+
+            # A refresh that promotes the selected card keeps it in the viewport.
+            snapshot = console_read(console, "/api/workspace")
+            session_ids = {
+                session["member_id"]: session["id"] for session in snapshot["sessions"]
+            }
+            selected_id = session_ids[members[1].member_id]
+            selected = page.locator(f'#sessions button[data-session="{selected_id}"]')
+            selected.scroll_into_view_if_needed()
+            selected.click()
+            expect(selected).to_have_attribute("aria-pressed", "true")
+            expect(selected).to_be_in_viewport()
+            api.join(members[1], first_room)
+            expect(page.locator("#sessions button").nth(1)).to_have_attribute(
+                "data-session", selected_id
+            )
+            expect(selected).to_be_in_viewport()
+
+            # Filtering still returns a long result list to its first card.
+            sessions.evaluate("(panel) => { panel.scrollTop = panel.scrollHeight; }")
+            page.get_by_role("searchbox", name="Find a session").fill("Reviewer")
+            expect(sessions).to_have_js_property("scrollTop", 0)
+            expect(page.locator("#sessions button")).to_have_count(12)

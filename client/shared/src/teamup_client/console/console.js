@@ -499,6 +499,14 @@ function renderWorkspace() {
   closeSessionMenu();
   const oldSession = selected?.dataset.session;
   const oldRoom = selected?.dataset.room;
+  const sessionScroller = get("session-scroll");
+  const sessionScrollTop = sessionScroller.scrollTop;
+  const focusedButton = Array.from(get("sessions").querySelectorAll("button[data-session]"))
+    .find((button) => button.dataset.session === state.focused);
+  const scrollerBounds = sessionScroller.getBoundingClientRect();
+  const focusedBounds = focusedButton?.getBoundingClientRect();
+  const focusedVisible = focusedBounds && focusedBounds.top < scrollerBounds.bottom &&
+    focusedBounds.bottom > scrollerBounds.top;
   const animate = state.page === "workspace" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
   const positions = animate ? new Map(Array.from(get("rooms").querySelectorAll("button"), (button) =>
     [button.dataset.room, button.getBoundingClientRect().top])) : new Map();
@@ -555,6 +563,11 @@ function renderWorkspace() {
   const empty = state.sessionView.query.trim() ? "No matching sessions"
     : state.sessionView.all ? "No approved sessions" : "No registered sessions";
   get("sessions").replaceChildren(...(sessionButtons.length ? sessionButtons : [node("p", empty, "empty")]));
+  sessionScroller.scrollTop = sessionScrollTop;
+  if (focusedVisible) {
+    sessionButtons.find((button) => button.dataset.session === state.focused)
+      ?.scrollIntoView({block: "nearest"});
+  }
   const roomRows = [...roomButtons];
   if (!state.workspace.directory_available && sessions.some((session) => session.state === "ready")) {
     const status = node("p", "Room directory unavailable", "empty");
