@@ -487,6 +487,34 @@ button.linkish {
   margin-top: 12px;
 }
 
+.timeline-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.room-log-title {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+.room-log .record-list li {
+  grid-template-columns: 64px 1fr;
+}
+
+.record-list .system-line .row-agent,
+.record-list .system-line .row-text {
+  color: var(--muted-ink);
+  font-style: italic;
+}
+
+@media (max-width: 900px) {
+  .timeline-columns {
+    grid-template-columns: 1fr;
+  }
+}
+
 .console-views {
   display: flex;
   gap: 8px;

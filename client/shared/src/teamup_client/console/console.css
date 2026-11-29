@@ -278,6 +278,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .message-title { overflow-wrap: anywhere; }
 .message-legacy-details { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.message.system-line { display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center; color: var(--muted); font-size: 12px; }
+.message.system-line p { margin: 0; }
 .mention-disclosure { display: inline; }
 .mention-overflow summary {
   display: inline-block; cursor: pointer; padding-inline: 4px; border-radius: 3px;

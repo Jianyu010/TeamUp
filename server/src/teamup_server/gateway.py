@@ -717,6 +717,17 @@ class Gateway:
             _no_store(response)
             return collaboration.console_timeline(token, room_id, after, limit)
 
+        @app.get("/v1/console/rooms/{room_id}/log")
+        def console_room_log(
+            token: _Bearer,
+            room_id: _Identifier,
+            response: Response,
+            after: _After = 0,
+            limit: _Limit = 50,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.console_room_log(token, room_id, after, limit)
+
         @app.get("/v1/console/rooms/{room_id}/transcript")
         def console_transcript(
             token: _Bearer,

@@ -65,7 +65,11 @@ def _message(item: dict, members: dict[str, _MessageMember]) -> dict:
 
     sender = item["sender_member_id"]
     sender_profile = member_for(sender)
-    if item.get("sender_retired") is True:
+    system = item.get("system")
+    if isinstance(system, dict):
+        # TeamUp system lines come from the reserved TeamUp sender, never a member.
+        sender_profile = _MessageMember("TeamUp", "TeamUp")
+    elif item.get("sender_retired") is True:
         label = f"Retired member ({sender[:8]})"
         sender_profile = _MessageMember(label, label)
     first_target = item["mention_member_id"]
@@ -83,6 +87,8 @@ def _message(item: dict, members: dict[str, _MessageMember]) -> dict:
     }
     if len(mentioned) > 1:
         result["mentioned_recipients"] = mentioned
+    if isinstance(system, dict) and isinstance(system.get("kind"), str):
+        result["system"] = {"kind": system["kind"]}
     visible_targets = target_profiles[:2]
     displayed_profiles = [sender_profile, *visible_targets]
     legacy_titles = [profile.legacy_title for profile in displayed_profiles if profile.legacy_title]
@@ -845,7 +851,8 @@ class ConsoleReader:
                 else:
                     members = _message_members(directory["members"])
             if view is not None and not legacy and any(
-                item.get("sender_retired") is not True and item["sender_member_id"] not in members
+                item.get("sender_retired") is not True and not isinstance(item.get("system"), dict)
+                and item["sender_member_id"] not in members
                 for item in history["messages"]
             ):
                 # The active directory omits retired members. An authorized history read

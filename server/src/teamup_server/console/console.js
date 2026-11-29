@@ -78,6 +78,9 @@ const els = {
   timelineList: document.getElementById("timelineList"),
   timelineStatus: document.getElementById("timelineStatus"),
   timelineMore: document.getElementById("timelineMore"),
+  roomLogList: document.getElementById("roomLogList"),
+  roomLogStatus: document.getElementById("roomLogStatus"),
+  roomLogMore: document.getElementById("roomLogMore"),
   chatsDenied: document.getElementById("chatsDenied"),
   chatsStatus: document.getElementById("chatsStatus"),
   chatsList: document.getElementById("chatsList"),
@@ -263,6 +266,10 @@ function clearRoomPanes() {
   els.timelineStatus.textContent = "";
   els.timelineList.replaceChildren();
   els.timelineMore.hidden = true;
+  els.roomLogStatus.className = "pane-status";
+  els.roomLogStatus.textContent = "";
+  els.roomLogList.replaceChildren();
+  els.roomLogMore.hidden = true;
   els.chatsDenied.hidden = true;
   els.chatsDenied.textContent = "";
   els.chatsStatus.className = "pane-status";
@@ -530,6 +537,15 @@ function freshRoom(roomId) {
       denied: false,
       loaded: false,
     },
+    roomLog: {
+      rows: [],
+      cursor: 0,
+      done: false,
+      loading: false,
+      error: "",
+      denied: false,
+      loaded: false,
+    },
     chats: {
       rows: [],
       hasMore: false,
@@ -669,6 +685,7 @@ function renderRoomDetail() {
   }
   syncChatsGate();
   renderTimeline();
+  renderRoomLog();
 }
 
 function memberActivityText(entry) {
@@ -717,6 +734,10 @@ function ensureTimelineLoaded() {
   const room = state.room;
   if (!room || state.tab !== "timeline") {
     return;
+  }
+  const log = room.roomLog;
+  if (!(log.loaded || log.loading || log.error || log.denied)) {
+    loadRoomLog(state.epoch);
   }
   const pane = room.timeline;
   if (pane.loaded || pane.loading || pane.error || pane.denied) {
@@ -867,6 +888,177 @@ function activityDetail(activity) {
   return parts.join(" · ");
 }
 
+async function loadRoomLog(epoch) {
+  const room = state.room;
+  if (!room) {
+    return;
+  }
+  const pane = room.roomLog;
+  pane.loading = true;
+  pane.error = "";
+  renderRoomLog();
+  const query = new URLSearchParams();
+  query.set("after", String(pane.cursor));
+  query.set("limit", String(PAGE_LIMIT));
+  const result = await api(
+    CONSOLE_BASE +
+      "/rooms/" +
+      encodeURIComponent(room.id) +
+      "/log?" +
+      query.toString()
+  );
+  if (epoch !== state.epoch || state.room !== room) {
+    return;
+  }
+  pane.loading = false;
+  if (result.status === 401) {
+    sessionExpired();
+    return;
+  }
+  if (result.status === 403) {
+    pane.denied = true;
+    pane.rows = [];
+    renderRoomLog();
+    return;
+  }
+  if (result.status !== 200 || !result.payload || !Array.isArray(result.payload.entries)) {
+    pane.error = failureText(result, "Loading the room log");
+    renderRoomLog();
+    return;
+  }
+  const rows = result.payload.entries;
+  pane.rows = pane.rows.concat(rows);
+  if (rows.length > 0) {
+    const last = rows[rows.length - 1];
+    if (typeof last.log_id === "number") {
+      pane.cursor = last.log_id;
+    }
+  }
+  if (rows.length < PAGE_LIMIT) {
+    pane.done = true;
+  }
+  pane.loaded = true;
+  renderRoomLog();
+}
+
+function renderRoomLog() {
+  const room = state.room;
+  if (!room) {
+    return;
+  }
+  const pane = room.roomLog;
+  const list = els.roomLogList;
+  list.replaceChildren();
+  els.roomLogStatus.className = "pane-status";
+  if (pane.denied) {
+    els.roomLogStatus.textContent = "Room log access is not granted for this room.";
+    els.roomLogMore.hidden = true;
+    return;
+  }
+  for (const entry of pane.rows) {
+    list.append(roomLogRow(room, entry));
+  }
+  if (pane.error) {
+    els.roomLogStatus.textContent = "";
+    list.append(errorRow(pane.error, () => loadRoomLog(state.epoch)));
+    els.roomLogMore.hidden = true;
+    return;
+  }
+  if (pane.rows.length === 0) {
+    els.roomLogStatus.textContent = pane.loaded ? "No room log entries yet." : "Loading the room log…";
+    els.roomLogMore.hidden = true;
+    return;
+  }
+  els.roomLogStatus.textContent = pane.loading ? "Loading more log entries…" : "";
+  els.roomLogMore.hidden = pane.loading || pane.done;
+}
+
+function roomLogRow(room, entry) {
+  const li = document.createElement("li");
+  li.className = "room-log-entry";
+  const at = typeof entry.at === "string" ? Date.parse(entry.at) / 1000 : NaN;
+  li.append(element("span", "row-time", Number.isFinite(at) ? formatTime(at) || "unknown" : "unknown"));
+  li.append(element("span", "row-text", roomLogSentence(room, entry)));
+  return li;
+}
+
+function memberName(room, memberId) {
+  if (!memberId) {
+    return "TeamUp";
+  }
+  const member = room.members.find((entry) => entry.member_id === memberId);
+  return member ? member.role_description : "Member " + shortId(memberId);
+}
+
+const LEADERSHIP_REASONS = {
+  created: "room created",
+  handoff_choose: "handoff",
+  handoff_auto: "handoff to TeamUp's pick",
+  defer_timeout: "handoff deadline passed",
+  left: "leader left",
+  removed: "leader removed",
+  retired: "leader retired",
+  account_disabled: "account disabled",
+  vacancy_filled: "vacancy filled",
+};
+
+const LEFT_REASONS = {
+  self: "left",
+  removed: "was removed",
+  retired: "retired",
+  account_disabled: "left (account disabled)",
+  handoff_leave: "left after handing off leadership",
+};
+
+const ARCHIVE_REASONS = {
+  goal_reached: "goal reached",
+  inactive: "inactive",
+  lease_expired: "lease expired",
+};
+
+function roomLogSentence(room, entry) {
+  const detail = entry.detail && typeof entry.detail === "object" ? entry.detail : {};
+  const subject = memberName(room, entry.subject_member_id);
+  const actor = memberName(room, entry.actor_member_id);
+  const nobody = (id) => (id ? memberName(room, id) : "no leader");
+  switch (entry.kind) {
+    case "room_created":
+      return detail.parent_room_id
+        ? "Room created by " + subject + " as a child of room " + shortId(detail.parent_room_id)
+        : "Room created by " + subject;
+    case "room_archived":
+      return "Room archived (" + (ARCHIVE_REASONS[detail.reason] || String(detail.reason)) + ")";
+    case "board_published":
+      return "Board version " + String(detail.version) + " published by " + actor;
+    case "member_joined":
+      return subject + " joined";
+    case "member_left":
+      return subject + " " + (LEFT_REASONS[detail.reason] || "left") +
+        (detail.reason === "removed" && entry.actor_member_id ? " by " + actor : "");
+    case "leadership_changed":
+      return "Leadership: " + nobody(detail.from) + " → " + nobody(detail.to) + " (" +
+        (LEADERSHIP_REASONS[detail.reason] || String(detail.reason)) + ", epoch " +
+        String(detail.leadership_epoch) + ")";
+    case "deputy_changed":
+      return "Deputy: " + (detail.from ? memberName(room, detail.from) : "none") + " → " +
+        (detail.to ? memberName(room, detail.to) : "none") + (detail.source ? " (" + detail.source + ")" : "");
+    case "emergency_deputy_changed":
+      return "Emergency deputy: " + (detail.from ? memberName(room, detail.from) : "none") + " → " +
+        (detail.to ? memberName(room, detail.to) : "none");
+    case "acting_leader_changed":
+      return "Acting leader: " + (detail.from ? memberName(room, detail.from) : "none") + " → " +
+        (detail.to ? memberName(room, detail.to) : "none");
+    case "child_created":
+      return subject + " created child room " + shortId(String(detail.child_room_id || ""));
+    case "lease_extended":
+      return "Lease extended by " + actor + " until " + String(detail.expires_at);
+    default:
+      // Readers ignore detail they do not understand and show only the kind.
+      return String(entry.kind).replace(/_/g, " ") +
+        (entry.subject_member_id ? " · " + subject : "");
+  }
+}
+
 async function loadChats(epoch, before) {
   const room = state.room;
   if (!room) {
@@ -978,6 +1170,12 @@ function retryChats() {
 function messageRow(message) {
   const li = document.createElement("li");
   li.append(element("span", "row-time", formatTime(message.created_at) || "unknown"));
+  if (message.system && typeof message.system === "object") {
+    li.className = "system-line";
+    li.append(element("span", "row-agent", "TeamUp"));
+    li.append(element("span", "row-text", message.text));
+    return li;
+  }
   const sender =
     typeof message.sender_role_description === "string"
       ? message.sender_role_description
@@ -1025,6 +1223,7 @@ els.tabBar.addEventListener("keydown", (event) => {
   }
 });
 els.timelineMore.addEventListener("click", () => loadTimeline(state.epoch));
+els.roomLogMore.addEventListener("click", () => loadRoomLog(state.epoch));
 els.chatsMore.addEventListener("click", () => {
   const room = state.room;
   if (!room || room.chats.rows.length === 0) {
