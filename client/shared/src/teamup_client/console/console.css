@@ -171,10 +171,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .presence { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
 .presence::before { content: ""; width: 7px; height: 7px; border-radius: 50%; border: 1px solid currentColor; }
 .presence[data-presence="online"]::before { background: var(--active); border-color: var(--active); }
-.presence[data-presence="offline"]::before { background: #e0726c; border-color: #e0726c; }
-.presence[data-presence="unknown"]::before { background: #e99d47; border-color: #e99d47; }
 .liveness-flag { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; margin-left: 4px; border-radius: 50%; background: #e0726c; color: #fff; font-size: 10px; font-weight: 700; }
 .member-check-in { display: block; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.presence[data-presence="online"][data-reachability="deaf"]::before { background: #e99d47; border-color: #e99d47; }
+.presence[data-presence="offline"]::before { background: #9a9a9a; border-color: #9a9a9a; }
+.presence[data-presence="unknown"]::before { background: transparent; border-color: #9a9a9a; }
 #member-detail {
   position: fixed; inset: auto; margin: 0; width: min(256px, calc(100vw - 20px)); max-height: min(420px, 80dvh);
   overflow: auto; padding: 12px; border: 1px solid #52645f; border-radius: 7px; background: var(--panel);

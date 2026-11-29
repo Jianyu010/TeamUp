@@ -11,7 +11,14 @@ from teamup_server import liveness as liveness_module
 from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.liveness import SYSTEM_SENDER, LivenessPolicy
 from teamup_server.main import create_app
-from test_contract import KEYS, auth, credential, live_server, server_command, server_env
+from test_contract import (
+    KEYS,
+    auth,
+    credential,
+    live_server,
+    server_command,
+    server_env,
+)
 
 POLICY = LivenessPolicy(
     enabled=True, reply_after=600, check_grace=300, idle_after=3600, idle_grace=600,
@@ -27,6 +34,7 @@ class Live:
         self.db.create_account("alice", "a sufficiently long password")
         self.login = self.db.login("alice", "a sufficiently long password")["access_token"]
         self.online: set[str] = set()
+        self.reports: dict[str, dict] = {}
         self.leader = self.enroll("Lead")
         self.room = self.create("R1 State-Home-Bee")
         self.beat(self.leader)
@@ -65,7 +73,7 @@ class Live:
         for token in tokens:
             self.online.add(token)
         for token in self.online:
-            self.db.record_leadership_heartbeat(token)
+            self.db.record_leadership_heartbeat(token, self.reports.get(token))
 
     def offline(self, token):
         self.online.discard(token)
@@ -78,7 +86,7 @@ class Live:
             self.now += timedelta(seconds=delta)
             remaining -= delta
             for token in self.online:
-                self.db.record_leadership_heartbeat(token)
+                self.db.record_leadership_heartbeat(token, self.reports.get(token))
             self.sweep()
 
     def sweep(self):
@@ -192,13 +200,15 @@ def test_offline_member_at_waiting_due_is_flagged_without_a_check(live):
     assert "Peer: offline with msg-" in alert["text"]
 
 
-def test_deaf_member_at_waiting_due_is_flagged_directly(live, monkeypatch):
+@pytest.mark.parametrize("report", [
+    {"state": "disabled", "rooms": None},
+    {"state": "restricted", "rooms": None},
+    {"state": "ready", "rooms": ["00000000-0000-4000-8000-0000000000ff"]},
+])
+def test_deaf_member_at_waiting_due_is_flagged_directly(live, report):
     peer = live.member("Peer")
-    peer_id = live.id(peer)
     live.send(live.leader, mention=peer)
-    monkeypatch.setattr(
-        live.db, "_liveness_reachable", lambda connection, room_id, member_id: member_id != peer_id
-    )
+    live.reports[peer] = report
     live.advance(600)
     record = live.liveness(peer)
     assert record["stage"] == "flagged" and record["cause"] == "deaf"
@@ -571,7 +581,7 @@ def test_check_in_route_and_roster_over_http(tmp_path):
 def test_server_flags_parse_and_reject_invalid_durations(tmp_path):
     rejected = subprocess.run(
         [*server_command(tmp_path / "flags.sqlite3"), "--liveness", "--liveness-reply-after", "0"],
-        env=server_env(), capture_output=True, text=True, timeout=60,
+        check=False, env=server_env(), capture_output=True, text=True, timeout=60,
     )
     assert rejected.returncode == 2 and "--liveness-reply-after" in rejected.stderr
     extra = (
@@ -583,12 +593,9 @@ def test_server_flags_parse_and_reject_invalid_durations(tmp_path):
         assert client.get("/v1/health").status_code in (200, 404)
 
 
-def test_deaf_member_receives_no_idle_check(live, monkeypatch):
+def test_deaf_member_receives_no_idle_check(live):
     peer = live.member("Peer")
-    peer_id = live.id(peer)
-    monkeypatch.setattr(
-        live.db, "_liveness_reachable", lambda connection, room_id, member_id: member_id != peer_id
-    )
+    live.reports[peer] = {"state": "no_driver", "rooms": None}
     live.advance(3000)
     live.send(live.leader)
     live.advance(1800)
@@ -625,4 +632,27 @@ def test_heartbeat_gap_restarts_the_idle_window(live):
     live.advance(1200)
     assert live.notices(peer) == []
     live.advance(3600)
+    assert len(live.notices(peer, "idle_check")) == 1
+
+
+def test_ready_report_admitting_the_room_gets_a_check(live):
+    peer = live.member("Peer")
+    live.reports[peer] = {"state": "ready", "rooms": [live.room]}
+    live.send(live.leader, mention=peer)
+    live.advance(600)
+    assert live.liveness(peer)["stage"] == "checked"
+    assert len(live.notices(peer, "liveness_check")) == 1
+
+
+def test_becoming_unreachable_restarts_the_idle_window(live):
+    peer = live.member("Peer")
+    live.advance(1800)
+    live.reports[peer] = {"state": "failing", "rooms": None}
+    live.advance(60)
+    del live.reports[peer]
+    live.advance(1800)
+    live.send(live.leader)
+    live.advance(30)
+    assert live.notices(peer) == []
+    live.advance(1800)
     assert len(live.notices(peer, "idle_check")) == 1

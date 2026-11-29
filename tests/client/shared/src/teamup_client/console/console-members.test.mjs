@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {renderTeam, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
+import {deafReason, renderTeam, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
 
 class Element {
   dataset = {};
@@ -298,4 +298,81 @@ test("room roster rows carry the liveness flag and the last check-in", async (t)
   const checkIn = button("a").children.find((child) => child.className === "member-check-in");
   assert.match(checkIn.textContent, /Parsing logs$/);
   assert.equal(button("b").children.some((child) => child.className === "liveness-flag"), false);
+
+const reasons = {
+  disabled: "Online, but wake is turned off for this session",
+  no_driver: "Online, but nothing is attached that TeamUp could wake",
+  restricted: "Online, but wake admits only selected senders",
+  failing: "Online, but the last 3 wake attempts failed",
+};
+
+function reachable(id, reachability, state = "online", age_ms = 0) {
+  return {id, role: id, presence: {state, age_ms, observed_at: "2026-11-29T00:00:00Z", reachability}};
+}
+
+const badgeOf = (row) => row.children[0].children[1];
+
+test("deaf reasons follow the reported state and the room allowlist", () => {
+  for (const [state, reason] of Object.entries(reasons)) {
+    assert.equal(deafReason({state, rooms: null}, "room"), reason);
+    assert.equal(deafReason({state, rooms: ["room"]}, "room"), reason);
+  }
+  assert.equal(deafReason({state: "ready", rooms: null}, "room"), null);
+  assert.equal(deafReason({state: "ready", rooms: ["ROOM"]}, "room"), null);
+  assert.equal(deafReason({state: "ready", rooms: ["other"]}, "room"),
+    "Online, but wake is not permitted in this room");
+  // Team view has no room, so only the state matters.
+  assert.equal(deafReason({state: "ready", rooms: ["other"]}), null);
+  for (const value of [null, undefined, "ready", {state: "toString"}, {state: "asleep", rooms: null}]) {
+    assert.equal(deafReason(value, "room"), null);
+  }
+});
+
+test("room roster shows orange for online but deaf members and keeps them online", async (t) => {
+  const roster = room(t, [
+    reachable("ready", {state: "ready", rooms: null}),
+    reachable("old", undefined),
+    reachable("off", {state: "disabled", rooms: []}),
+    reachable("elsewhere", {state: "ready", rooms: ["other"]}),
+    reachable("here", {state: "ready", rooms: ["room"]}),
+    reachable("failing", {state: "failing", rooms: null}),
+    reachable("gone", {state: "disabled", rooms: []}, "offline"),
+  ], []);
+  await roster.refresh();
+  const rail = document.getElementById("roster");
+  const badges = new Map(rail.children.map((row) => [row.dataset.member, badgeOf(row)]));
+  const view = (id) => [badges.get(id).dataset.presence, badges.get(id).dataset.reachability,
+    badges.get(id).title?.split(" · ")[0]];
+  assert.deepEqual(view("ready"), ["online", undefined, "Online"]);
+  assert.deepEqual(view("old"), ["online", undefined, "Online"]);
+  assert.deepEqual(view("here"), ["online", undefined, "Online"]);
+  assert.deepEqual(view("off"), ["online", "deaf", reasons.disabled]);
+  assert.deepEqual(view("failing"), ["online", "deaf", reasons.failing]);
+  assert.deepEqual(view("elsewhere"), ["online", "deaf", "Online, but wake is not permitted in this room"]);
+  assert.equal(badges.get("off").textContent, "Online");
+  assert.deepEqual(view("gone"), ["offline", undefined, "Last heartbeat 0s ago at refresh"]);
+  assert.equal(roster.orderedIds().at(-1), "gone");
+
+  roster.advanceTime(45_000);
+  assert.deepEqual(view("off"), ["unknown", undefined, undefined]);
+});
+
+test("Team view marks deaf members from their reported state", (t) => {
+  const list = new Element();
+  globalThis.document = {getElementById: () => list, createElement: () => new Element()};
+  t.after(() => { delete globalThis.document; });
+  t.mock.method(performance, "now", () => 0);
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  renderTeam({members: [
+    reachable("a", {state: "restricted", rooms: ["r"]}),
+    reachable("b", {state: "ready", rooms: ["r"]}),
+    reachable("c", {state: "no_driver", rooms: null}),
+  ]}, 0);
+  const badges = new Map(list.children.map((row) => [row.children[0].children[0].children[0].textContent,
+    row.children[0].children[1]]));
+  assert.equal(badges.get("a").dataset.reachability, "deaf");
+  assert.equal(badges.get("a").title.split(" · ")[0], reasons.restricted);
+  assert.equal(badges.get("b").dataset.reachability, undefined);
+  assert.equal(badges.get("b").title.split(" · ")[0], "Online");
+  assert.equal(badges.get("c").title.split(" · ")[0], reasons.no_driver);
 });
