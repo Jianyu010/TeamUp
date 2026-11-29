@@ -995,20 +995,34 @@ def test_a_retired_or_disabled_member_loses_every_liveness_record(tmp_path, end)
     assert member_rows(live, quiet_id)["liveness_memberships"] == 0
 
 
-def test_an_idle_flag_over_an_unanswered_message_reports_the_last_activity(tmp_path):
-    policy = LivenessPolicy(
-        enabled=True, reply_after=7200, check_grace=300, idle_after=3600, idle_grace=600,
-        alert_interval=600,
-    )
-    live = Live(tmp_path / "idle-message.sqlite3", policy=policy)
+def test_an_idle_flag_never_overwrites_a_pending_reply_timer(live):
     peer = live.member("Peer")
+    asker = live.member("Asker", "alice")
+    other = live.create("R2")
+    live.enter(peer, other)
+    live.enter(asker, other)
     live.advance(3000)
-    message = live.send(live.leader, mention=peer)
-    live.advance(1200)
+    live.send(live.leader)
+    live.send(live.leader, room=other)
+    live.advance(600)
+    [check] = live.notices(peer, "idle_check")
+    assert set(check["room_ids"]) == {live.room, other}
+    message = live.send(asker, mention=peer)  # A ping during the idle grace
+    live.advance(600)
+    # The idle flag marks only the room without an unanswered message.
+    assert live.liveness(peer, room=other)["cause"] == "idle"
+    pending = live.liveness(peer)
+    assert pending["stage"] == "checked" and pending["message_id"] == message["message_id"]
+    live.advance(300)
     record = live.liveness(peer)
-    assert (record["stage"], record["cause"]) == ("flagged", "idle")
-    assert record["message_id"] == message["message_id"]
-    assert record["quiet_since"] == "2026-11-28T15:30:00.000000Z"
+    assert (record["stage"], record["cause"]) == ("flagged", "no_reply")
+    assert record["quiet_since"] == "2026-11-28T16:30:00.000000Z"
+    [alert] = live.notices(asker, "member_unresponsive")
+    assert alert["member_ids"] == [live.id(peer)]
+    # Activity elsewhere ends the idle flag; the unanswered ping keeps its flag.
+    live.send(peer, room=other)
+    assert live.liveness(peer, room=other)["stage"] == "clear"
+    assert live.liveness(peer)["stage"] == "flagged"
 
 
 def test_a_malformed_stored_report_counts_as_reachable(live):

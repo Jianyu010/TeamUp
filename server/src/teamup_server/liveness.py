@@ -830,9 +830,11 @@ class Liveness:
             rooms = json.loads(record["room_ids"] or "[]")
             for room_id in rooms:
                 reply = self._record(connection, room_id, member_id)
+                # A room with an unanswered message keeps its reply timer: the idle
+                # flag only marks rooms whose reply record is clear.
                 if (
                     reply is None
-                    or reply["stage"] == "flagged"
+                    or reply["stage"] != "clear"
                     or not self._room_active(connection, room_id, now)
                 ):
                     continue
