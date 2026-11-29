@@ -13,6 +13,7 @@ from teamup_server.collaboration import (
     _member_reachable,
     _utc_micros,
 )
+from teamup_server.presence import _scoped
 from test_contract import KEYS, api, credential, enroll, error, get, join, post, room
 
 ROOM_A = "00000000-0000-4000-8000-00000000000a"
@@ -265,3 +266,12 @@ def test_presence_never_reveals_rooms_outside_the_requesters_shared_rooms(tmp_pa
             all(room_id == shared for room_id in (row["reachability"] or {}).get("rooms") or [])
             for row in get(client, "sender", "/presence").json()["members"]
         )
+
+
+def test_presence_room_scoping_ignores_letter_case():
+    upper = ROOM_A.upper()
+    report = {"state": "ready", "rooms": [upper, ROOM_B]}
+    assert _scoped(report, frozenset({ROOM_A})) == {"state": "ready", "rooms": [upper]}
+    assert _scoped(report, frozenset({ROOM_B.upper()})) == {"state": "ready", "rooms": [ROOM_B]}
+    assert _scoped({"state": "ready", "rooms": None}, frozenset()) == {"state": "ready", "rooms": None}
+    assert _scoped(None, frozenset({ROOM_A})) is None
