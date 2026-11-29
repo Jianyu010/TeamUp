@@ -1,5 +1,6 @@
 """Deputy and emergency-deputy leadership (docs/modules/leadership.md)."""
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -8,6 +9,7 @@ from threading import Barrier
 
 import pytest
 from teamup_server.collaboration import (
+    TEAMUP_MEMBER_ID,
     CollaborationError,
     _acting_room_leader,
     _member_available,
@@ -546,38 +548,72 @@ def test_deputy_route(tmp_path):
         assert get(client, "sender", "/rooms").json()["rooms"][0]["leadership"] == receipt
 
 
-def test_role_changes_write_room_log_entries_with_contract_reasons(roles, monkeypatch):
-    from teamup_server import collaboration
+def test_role_changes_write_room_log_entries_with_contract_reasons(roles):
+    def entries():
+        with closing(sqlite3.connect(roles.path)) as connection:
+            rows = connection.execute(
+                "SELECT kind, detail FROM room_log WHERE room_id = ? ORDER BY log_id", (roles.room,)
+            ).fetchall()
+        return [
+            (kind, detail["reason"], detail.get("source"))
+            for kind, detail in ((kind, json.loads(text)) for kind, text in rows)
+            if kind.endswith("_changed")
+        ]
 
-    entries = []
-
-    def record(connection, room_id, kind, **detail):
-        entries.append((kind, detail["reason"], detail.get("source")))
-
-    monkeypatch.setattr(collaboration, "_record_room_log", record)
     roles.beat("original")
     roles.add("deputy")
     roles.add("spare")
     roles.appoint("deputy")
-    assert entries[-1] == ("deputy_changed", "appointed", "appointed")
+    assert entries()[-1] == ("deputy_changed", "appointed", "appointed")
     roles.tick("spare")
     roles.db.sweep_room_leadership()
-    assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries
-    assert ("acting_leader_changed", "leader_unavailable", None) in entries
+    assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries()
+    assert ("acting_leader_changed", "leader_unavailable", None) in entries()
     roles.beat("deputy")
     roles.db.sweep_room_leadership()
-    assert ("emergency_deputy_changed", "deputy_available", None) in entries
-    assert ("acting_leader_changed", "deputy_available", None) in entries
+    assert ("emergency_deputy_changed", "deputy_available", None) in entries()
+    assert ("acting_leader_changed", "deputy_available", None) in entries()
     roles.beat("original")
     roles.db.sweep_room_leadership()
-    assert entries[-1] == ("acting_leader_changed", "leader_available", None)
-    count = len(entries)
+    assert entries()[-1] == ("acting_leader_changed", "leader_available", None)
+    count = len(entries())
     roles.db.sweep_room_leadership()
-    assert len(entries) == count  # A correct room writes nothing.
+    assert len(entries()) == count  # A correct room writes nothing.
     roles.db.leave_room(roles.leader, roles.room)
-    assert ("leadership_changed", "left", None) in entries[count:]
-    assert ("deputy_changed", "became_leader", "cleared") in entries[count:]
-    assert ("acting_leader_changed", "leadership_changed", None) in entries[count:]
+    later = entries()[count:]
+    assert ("leadership_changed", "left", None) in later
+    assert ("deputy_changed", "became_leader", "cleared") in later
+    assert ("acting_leader_changed", "leadership_changed", None) in later
+    with closing(sqlite3.connect(roles.path)) as connection:
+        detail = json.loads(connection.execute(
+            "SELECT detail FROM room_log WHERE kind = 'deputy_changed' ORDER BY log_id LIMIT 1"
+        ).fetchone()[0])
+    assert set(detail) == {"from", "to", "source", "reason", "leadership_epoch"}
+
+
+def test_deputy_changes_post_system_lines(roles):
+    roles.add("deputy")
+    roles.add("helper")
+    roles.ack(roles.leader)
+    roles.appoint("deputy")
+    roles.appoint("deputy")  # An idempotent retry posts nothing.
+    roles.db.leave_room(roles.tokens["deputy"], roles.room)
+    texts = [
+        m["text"] for m in roles.db.history(roles.leader, roles.room, 0, 50)["messages"]
+        if m["sender_member_id"] == TEAMUP_MEMBER_ID and m.get("system", {}).get("kind") == "deputy_changed"
+    ]
+    assert texts == [
+        "TeamUp: deputy is now the deputy (appointed by original).",
+        "TeamUp: this room has no deputy.",
+    ]
+    # Emergency-deputy and acting-leader changes write no chat line.
+    roles.tick("helper")
+    roles.db.sweep_room_leadership()
+    kinds = {
+        m.get("system", {}).get("kind")
+        for m in roles.db.history(roles.leader, roles.room, 0, 50)["messages"]
+    }
+    assert kinds <= {None, "deputy_changed", "leadership_changed", "board_published"}
 
 
 def test_a_deaf_member_is_not_available(roles):

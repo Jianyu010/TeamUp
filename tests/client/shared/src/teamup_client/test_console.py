@@ -1357,3 +1357,26 @@ def test_account_check_can_recover_after_transport_closes():
         assert failed.value.code == "unavailable"
 
     asyncio.run(scenario())
+
+
+def test_console_attributes_system_lines_to_teamup_and_tolerates_unknown_senders():
+    teamup = "00000000-0000-4000-8000-000000000000"
+    system = _console_data._message(
+        {
+            "message_id": 7, "sender_member_id": teamup, "text": "TeamUp: Board version 2 published.",
+            "mention_member_id": None, "created_at": "2026-11-29T00:00:00Z",
+            "system": {"kind": "board_published", "version": 2},
+        },
+        {},
+    )
+    assert system["sender"] == "TeamUp"
+    assert system["system"] == {"kind": "board_published"}
+    assert system["recipient_member_ids"] == []
+    unknown = _console_data._message(
+        {
+            "message_id": 8, "sender_member_id": teamup, "text": "older server line",
+            "mention_member_id": None, "created_at": None,
+        },
+        {},
+    )
+    assert unknown["sender"] == teamup[:8] and "system" not in unknown
