@@ -319,6 +319,37 @@ class Churn:
             if board["can_edit"] != allowed:
                 self.violate(f"{where}: can_edit={board['can_edit']} for {member_id}")
 
+    async def hold(self, online):
+        """Pass the 60-second hold in two fresh 31-second steps, then sweep."""
+        for _ in range(2):
+            await self.advance(31, online)
+        await self.sweep()
+
+    async def emergencies(self, what, unavailable, *, previous=None):
+        """Every room has an available emergency deputy that acts; with
+        ``previous`` it must differ from the one chosen before. Returns them."""
+        views = await self.each(
+            self.crew.leadership(s.members[3], s.room) for s in self.rooms
+        )
+        chosen = {}
+        for state, view in zip(self.rooms, views, strict=True):
+            emergency = (view["emergency_deputy"] or {}).get("member_id")
+            where = f"{what} {state.names[0][0]}"
+            if emergency is None or emergency in unavailable:
+                self.violate(f"{where}: no available emergency deputy in {view}")
+                continue
+            if previous is not None and emergency == previous.get(
+                state.room["room_id"]
+            ):
+                self.violate(f"{where}: the unavailable emergency deputy was kept")
+                continue
+            if view["acting_member_id"] != emergency:
+                self.violate(f"{where}: the emergency deputy does not act {view}")
+                continue
+            self.counts[f"emergency_{what}"] += 1
+            chosen[state.room["room_id"]] = emergency
+        return chosen
+
     # Workload ----------------------------------------------------------------------
 
     async def post(self, state, member, text, mentions=()):
@@ -361,28 +392,26 @@ class Churn:
         # The leader drops, then the deputy soon after.
         await self.advance(46, [m for m in everyone if m.member_id not in leaders])
         await self.check(f"r{round_} leader out")
-        await self.advance(
-            20, [m for m in everyone if m.member_id not in leaders | deputies]
-        )
+        up = [m for m in everyone if m.member_id not in leaders | deputies]
+        for _ in range(2):  # The deputy's last heartbeat is 60 s old: stale.
+            await self.advance(30, up)
         await self.check(f"r{round_} deputy out")
-        await self.sweep()
+        await self.sweep()  # The sweep observes the missing deputy; the hold starts.
+        await self.check(f"r{round_} deputy out, hold running")
+        await self.hold(up)
         await self.check(f"r{round_} emergency chosen")
+        chosen = await self.emergencies("created", leaders | deputies)
 
-        # The emergency deputy drops too, long enough to be replaced.
-        summaries = await self.each(
-            self.crew.leadership(s.leader, s.room) for s in self.rooms
-        )
-        emergencies = {
-            v["emergency_deputy"]["member_id"]
-            for v in summaries
-            if v["emergency_deputy"]
-        }
-        down = leaders | deputies | emergencies
+        # The emergency deputy drops too, past its own 60-second hold.
+        down = leaders | deputies | set(chosen.values())
         rest = [m for m in everyone if m.member_id not in down]
-        for seconds in (46, 20, 45):
-            await self.advance(seconds, rest)
-            await self.sweep()
-            await self.check(f"r{round_} emergency out +{seconds}")
+        for _ in range(2):  # 62 s without a heartbeat: the emergency deputy is stale.
+            await self.advance(31, rest)
+        await self.sweep()
+        await self.check(f"r{round_} emergency out, hold running")
+        await self.hold(rest)
+        await self.check(f"r{round_} emergency replaced")
+        await self.emergencies("replaced", down, previous=chosen)
 
         # Everyone returns: authority is back at once; the sweep clears emergencies.
         await self.beat(everyone)
@@ -533,6 +562,9 @@ class Churn:
 
         emergency = by_kind["emergency_deputy_changed"]
         self.counts["emergency_changes"] += len(emergency)
+        reasons = Counter(e["detail"]["reason"] for e in emergency)
+        self.counts["log_emergency_created"] += reasons["deputy_unavailable"]
+        self.counts["log_emergency_replaced"] += reasons["previous_unavailable"]
         chosen_at = {}
         for entry in emergency:
             detail = entry["detail"]
@@ -642,6 +674,21 @@ async def leadership_churn(ws, quick, profile):
         )
     if churn.counts["deaf_leader_revocations"] != len(churn.rooms[::2]):
         raise BenchmarkFailure("NP-21: not every deaf leader was replaced", metrics())
+    # The churn must have exercised the emergency deputy in every room and round:
+    # chosen after the deputy's hold, replaced after its own, and logged as such.
+    expected = rooms * rounds
+    for name in (
+        "emergency_created",
+        "emergency_replaced",
+        "log_emergency_created",
+        "log_emergency_replaced",
+    ):
+        if churn.counts[name] < expected:
+            raise BenchmarkFailure(
+                f"NP-21 {level}: {name} is {churn.counts[name]}, expected at least "
+                f"{expected} ({rooms} rooms x {rounds} rounds)",
+                metrics(),
+            )
     for required in (
         "liveness_checks",
         "flags",
