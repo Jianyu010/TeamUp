@@ -158,7 +158,7 @@ class Developer:
             [sys.executable, "-m", "teamup_client.main", "wake", "--config", str(self.config_path),
              "desktop", self.harness.session_id, *(f"--room={room}" for room in rooms)],
             cwd=ROOT, env=os.environ | {"PYTHONPATH": str(ROOT / "client/shared/src")},
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert result.returncode == 0, result.stderr
 
