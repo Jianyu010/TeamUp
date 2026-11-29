@@ -174,6 +174,12 @@ def test_collaboration_reachability_helpers_follow_the_latest_fresh_report(tmp_p
     assert check() == (True, True, True)
     collaboration.record_leadership_heartbeat(token, {"state": "ready", "rooms": [ROOM_A]})
     assert check() == (True, True, False)
+    at = _utc_micros(now[0])
+    with collaboration._transaction() as connection:
+        # Room IDs match regardless of case on either side.
+        assert _member_reachable(connection, member_id, ROOM_A.upper(), at)
+    collaboration.record_leadership_heartbeat(token, {"state": "ready", "rooms": [ROOM_B.upper()]})
+    assert check() == (True, False, True)
     for state in ("disabled", "no_driver", "restricted", "failing"):
         collaboration.record_leadership_heartbeat(token, {"state": state, "rooms": None})
         assert check() == (True, False, False), state

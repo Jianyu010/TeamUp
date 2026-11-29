@@ -608,7 +608,10 @@ def _member_reachable(
     if row is None or row[1] is None or row[0] <= now - _HEARTBEAT_MICROS:
         return True
     report = json.loads(row[1])
-    return report["state"] == "ready" and (report["rooms"] is None or room_id in report["rooms"])
+    rooms = report["rooms"]
+    return report["state"] == "ready" and (
+        rooms is None or room_id.lower() in {room.lower() for room in rooms}
+    )
 
 
 def _auth_preview_v3(connection: sqlite3.Connection) -> bool:
