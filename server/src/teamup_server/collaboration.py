@@ -7063,6 +7063,12 @@ class Collaboration:
             except LivenessError as error:
                 raise CollaborationError(error.code) from None
 
+    def start_liveness(self) -> None:
+        """Server startup: without timers, clear records an earlier run left armed."""
+        if not self._liveness.policy.enabled:
+            with self._transaction(write=True) as connection:
+                self._liveness.reset_disabled(connection)
+
     def sweep_liveness(self) -> bool:
         """Advance one bounded page of due liveness records and alerts."""
         if not self._liveness.policy.enabled:

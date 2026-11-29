@@ -269,11 +269,16 @@ class Liveness:
         self._alert_cursor: tuple[str, int] = ("", 0)
 
     def initialize(self, connection: Connection) -> None:
+        """Create the tables. Never changes state: tools open the database too."""
         for statement in SCHEMA:
             connection.execute(statement)
+
+    def reset_disabled(self, connection: Connection) -> None:
+        """Clear timer state left by an earlier run, for a Server without timers.
+
+        Only the Server's startup calls this; check-ins and post times are kept.
+        """
         if not self.policy.enabled:
-            # Without timers every record stays clear, including ones left by an
-            # earlier run with timers enabled. Check-ins and post times are kept.
             connection.execute(
                 """
                 UPDATE liveness_memberships SET stage = 'clear', stage_since = NULL,
@@ -767,8 +772,11 @@ class Liveness:
     def _idle_due(self, connection: Connection, record: Any, now: int, result: SweepResult) -> None:
         member_id = record["member_id"]
         idle_after = self.policy.idle_after * _MICROS
-        if self._host.presence(connection, None, member_id, now) != "available":
-            # Offline or unreachable: no idle check; the next heartbeat restarts the window.
+        presence = self._host.presence(connection, None, member_id, now)
+        # An idle check needs an online, reachable member; the flag after a sent check
+        # needs only that the member is still online (member-liveness.md#idle-timer).
+        if presence == "offline" or (presence == "deaf" and record["stage"] != "checked"):
+            # No idle check or flag; the next reachable heartbeat restarts the window.
             connection.execute(
                 """
                 UPDATE liveness_idle SET online_since = NULL, due_at = NULL, parked = 0,

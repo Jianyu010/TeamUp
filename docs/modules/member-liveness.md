@@ -94,7 +94,7 @@ Then Liveness sends one `idle_check` notice to the member, addressed to the most
 
 The `idle_check` notice carries `room_id`, `room_ids` (the listed rooms, most recent first) and `due_at`.
 
-If the member has no activity within the idle grace (default 10 minutes) while still online, Liveness flags it in the listed rooms with cause `idle` and queues alerts. Any activity clears the idle record, starts a new window and ends an `idle` flag in a room without an unanswered message; an `idle` flag over an unanswered message ends, like any flag, with a post in that room. An offline member receives no idle check, and a member that goes offline during the idle grace is not flagged for idleness; the reply timers still flag it for any unanswered ping.
+If the member has no activity within the idle grace (default 10 minutes) while still online, Liveness flags it in the listed rooms with cause `idle` and queues alerts. Any activity clears the idle record, starts a new window and ends an `idle` flag in a room without an unanswered message; an `idle` flag over an unanswered message ends, like any flag, with a post in that room. An offline member receives no idle check, and a member that goes offline during the idle grace is not flagged for idleness (one that stays online but becomes deaf is); the reply timers still flag it for any unanswered ping.
 
 ## Check-in
 
