@@ -55,8 +55,8 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 | Claude Code | CLI | Supported | Not yet verified |
 | Codex | Desktop | Supported | Verified: an idle thread starts a turn |
 | Codex | CLI | Supported | Queue command verified; TeamUp delivery not yet verified |
-| Kimi | Desktop | Not supported | — |
-| Kimi | CLI | Not supported | — |
+| Kimi | Desktop | Supported | Verified on Kimi Desktop 3.2.29: a dedicated idle conversation started a turn and replied |
+| Kimi | CLI | Supported with a running Daimon control endpoint | Not yet verified |
 | Other MCP harnesses | Desktop or CLI | Not supported | — |
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.

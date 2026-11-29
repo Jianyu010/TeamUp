@@ -343,6 +343,24 @@ def test_unidentified_or_unconfigured_harness_cannot_enable_wake(tmp_path):
     asyncio.run(scenario())
 
 
+def test_inactive_static_session_cannot_resurrect_a_persisted_lease(tmp_path):
+    async def scenario():
+        with open_store(tmp_path / "inactive.sock") as notices:
+            console = Coordinator(config(), None, notices, None, None, DRIVERS)
+            console._sessions.pop(IDENTITY)
+            with pytest.raises(ClientError) as inactive:
+                await console.execute(
+                    BINDING.binding_key, "notifications", {},
+                    {"id": BINDING.session_key, "kind": "codex"},
+                )
+            assert inactive.value.code == "unauthorized"
+            assert IDENTITY not in console._leases
+            assert notices.session_leases() == {}
+
+    asyncio.run(scenario())
+
+
+
 def test_install_path_identifies_restored_session_before_persisting(tmp_path):
     async def scenario():
         install = SimpleNamespace(

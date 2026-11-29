@@ -2,7 +2,7 @@
 name = "teamup-client"
 dynamic = ["version"]
 requires-python = ">=3.12"
-dependencies = ["httpx>=0.28,<1", "pydantic>=2.10,<3"]
+dependencies = ["httpx>=0.28,<1", "pydantic>=2.10,<3", "websockets>=15,<18"]
 
 [project.scripts]
 teamup-client = "teamup_client.main:main"
