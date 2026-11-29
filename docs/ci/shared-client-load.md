@@ -43,3 +43,17 @@ The MacBook ran macOS arm64 with 12 logical CPUs, 96 GiB RAM, and Python 3.12.13
 | 50 | 1,000 | 116.6 s | 226.1 s | 172 |
 
 The MacBook completed all points without a retryable response. The hp-laptop initially reached the 300-second deadline on 1,000 pings with 828 send receipts, 787 notices, and 494 retries. Its successful retest used the weekly 500 ms notice polling and 480-second deadline above. The other recorded trials used 100 ms polling. The 1,000-ping p95 delivery latency was 28.9 seconds on the MacBook and 59.0 seconds on the hp-laptop. Combined Client and Server peak sampled memory was about 138 MiB and 145 MiB respectively. [hp-laptop latency and retries follow-up](https://github.com/Jianyu010/TeamUp/issues/145)
+
+## Request-pool and reminder changes
+
+Under concurrent load, the Client spent time scanning a shared HTTP connection pool and fetching empty reminder pages after chat hints. The Client now partitions ordinary requests by binding credential across eight pools with the same total keep-alive allowance. SSE uses its own pool. Desktop reminder polling combines rapid hints, while ordinary inbox and room-control polling follow their existing schedule.
+
+The hp-laptop rerun compared `906d413` with the Client changes at `9a6b9ed`. Both ran the documented weekly profile with 50 sessions, five rooms, and 500 ms notice polling. The MacBook ran that profile once with the changes. The same liveness and exactly-once checks passed in every reported batch.
+
+| Total pings | hp-laptop baseline batch | hp-laptop fixed batch | hp-laptop baseline p95 delivery | hp-laptop fixed p95 delivery | hp-laptop retries before / after | MacBook fixed batch | MacBook fixed p95 delivery |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 112.7 s | 55.8 s | 44.3 s | 25.6 s | 91 / 0 | 34.8 s | 14.8 s |
+| 750 | 236.3 s | 80.6 s | 54.7 s | 30.7 s | 279 / 0 | 52.0 s | 18.5 s |
+| 1,000 | 223.4 s | 103.0 s | 45.7 s | 36.5 s | 166 / 0 | 66.1 s | 20.6 s |
+
+The MacBook reported zero retries at all three points. At 500 pings, the hp-laptop recorded 3,410 reminder reads before the change and 2,315 after it. Both runs recorded 4,500 successful inbox acknowledgments. [Issue #145](https://github.com/Jianyu010/TeamUp/issues/145)
