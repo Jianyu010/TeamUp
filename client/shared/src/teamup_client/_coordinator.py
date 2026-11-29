@@ -418,6 +418,9 @@ class Coordinator:
                 # Do not resurrect an address if this identity is configured again later.
                 notices.delete_session_lease(*identity)
                 continue
+            self._identify(identity, kind)
+            # Backfill legacy dynamic rows from their persisted endpoint evidence.
+            notices.set_session_harness(*identity, kind)
             self._leases[identity] = Lease(kind, address)
 
     # Identity ---------------------------------------------------------------
