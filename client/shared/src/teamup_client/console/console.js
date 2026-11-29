@@ -5,8 +5,8 @@ import {roomCommandError, taskPanel} from "/console-tasks.js";
 import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
 import {
-  deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader, leadershipDialog, leadershipRole,
-  renderLeadershipHeader,
+  deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
+  leadershipDialog, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
 } from "/console-focused-rooms.mjs";
 
 const get = (id) => document.getElementById(id);
@@ -206,20 +206,16 @@ const members = roomMembers({
 function deputyAction(member) {
   const room = activeRoom();
   const leader = roomLeader(room);
-  if (!room?.leadership || !leader || !member.membership_id) return null;
-  if (sessionFor(leader.session)?.member_id === member.id) return null;
-  if (["leader", "deputy"].includes(leadershipRole(room, member.id))) return null;
+  if (!leader || !offersMakeDeputy(room, sessionFor(leader.session)?.member_id, member)) return null;
   return {label: "Make deputy", run: () => appointDeputy(room, leader.session, member)};
 }
 
 async function appointDeputy(room, session, member) {
   const status = get("leadership-action-status");
   try {
-    const result = await read("/api/room-deputy", {room: room.id, session}, {body: {
-      leadership_epoch: room.leadership.leadership_epoch,
-      member_id: member.id,
-      membership_id: member.membership_id,
-    }});
+    const result = await read(
+      "/api/room-deputy", {room: room.id, session}, {body: deputyAppointmentBody(room, member)},
+    );
     status.textContent = deputyAppointmentMessage(result.state, member.role)
       ?? roomCommandError(result.state) ?? "TeamUp could not appoint the deputy.";
   } catch {
@@ -243,8 +239,7 @@ function rosterAction(member) {
   const authority = roomAuthority(room);
   if (authority && !local && member.membership_id) {
     // An acting deputy or emergency deputy cannot remove the leader or the deputy.
-    const protectedRole = ["leader", "deputy"].includes(leadershipRole(room, member.id));
-    if (protectedRole && !isRoomLeader(room, sessionFor(authority.session), authority)) return;
+    if (!offersRemoval(room, isRoomLeader(room, sessionFor(authority.session), authority), member)) return;
     return {kind: "remove", run: () => removeRoomMember(room, authority.session, member)};
   }
 }
