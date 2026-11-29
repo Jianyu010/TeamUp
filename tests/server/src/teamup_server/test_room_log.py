@@ -252,6 +252,10 @@ def test_leader_leaving_without_candidates_leaves_a_vacancy_that_a_join_fills(te
     ]
     assert entries[0]["detail"]["to"] is None and entries[0]["detail"]["from"] == leader
     start = entries[-1]["log_id"]
+    # A sweep that finds no successor for the vacancy changes and writes nothing.
+    team.now += timedelta(minutes=1)
+    team.db.sweep_room_leadership()
+    assert team.log(after=start) == []
     newcomer = team.join("newcomer")
     team.ack(newcomer)
     assert team.kinds(after=start) == ["member_joined", "leadership_changed"]
@@ -486,10 +490,9 @@ def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, 
     quiet = team.db.create_room(team.leader, "quiet", None, None)["room_id"]
     for name in ("one", "two", "three"):
         team.join(name)
-    # Role bookkeeping (emergency deputy) adds entries too, so count every kind here.
+    # Count every kind: role bookkeeping can add entries too.
     entries = team.log(acting=True)
     assert len(entries) > 3
-    assert team.db.prune_room_log() is True
     while team.db.prune_room_log():
         pass
     assert team.log(acting=True) == entries[-3:]
@@ -497,3 +500,42 @@ def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, 
     # Rooms at or under the limit keep every entry.
     assert team.kinds(quiet) == ["room_created", "leadership_changed"]
     assert team.db.maintain_rooms() is False
+
+
+def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
+    from teamup_server import collaboration
+
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
+    later = team.db.create_room(team.leader, "later", None, None)["room_id"]
+    for name in ("one", "two", "three", "four", "five"):
+        team.join(name)
+    team.db.join_room(team.enroll("late-joiner", "bob"), later)
+    # The sixth member also brings an automatic deputy (deputy_changed), so count all kinds.
+    busy, quiet = team.log(acting=True), team.log(later, acting=True)
+    assert (len(busy) >= 7, len(quiet)) == (True, 3)
+    assert team.db.prune_room_log() is True
+    # Both rooms make progress in the same pass.
+    assert team.log(acting=True) == busy[1:] and team.log(later, acting=True) == quiet[1:]
+    while team.db.prune_room_log():
+        pass
+    assert team.log(acting=True) == busy[-2:] and team.log(later, acting=True) == quiet[-2:]
+
+
+def test_pruning_rotates_through_more_over_limit_rooms_than_one_window(team, monkeypatch):
+    from teamup_server import collaboration
+
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
+    monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
+    team.join("one")
+    rooms = [team.room] + [team.db.create_room(team.leader, f"r{i}", None, None)["room_id"] for i in range(4)]
+    for room in rooms[1:]:
+        team.db.archive_room(team.leader, room)
+    # Every room now has three entries: one over the limit each, five rooms, windows of two.
+    assert all(len(team.log(room)) == 3 for room in rooms)
+    passes = 0
+    while team.db.prune_room_log():
+        passes += 1
+        assert passes < 10
+    assert all(len(team.log(room)) == 2 for room in rooms)
+    assert passes >= 2
