@@ -99,7 +99,11 @@ class Contact:
             return False
         rooms = backlog.rooms
         replaces = None
-        if (earlier := self.pending) is not None:
+        earlier = self.pending
+        if earlier is not None and now > earlier.deadline:
+            # Its grace period ended: the expired prompt is dropped, not folded in.
+            earlier = self.pending = None
+        if earlier is not None:
             if earlier.notice is not None:
                 replaces = earlier.notice["event_id"]
             # A prompt that never went out folds into this one: one prompt per reconnect.

@@ -358,14 +358,14 @@ def test_undelivered_prompt_folds_into_the_next_reconnect(tmp_path):
         await h.reconnect(BACKLOG, at=OFFLINE + 60)
         await h.deliver()  # No harness attached yet.
         await h.reconnect(
-            [message(110, ROOM_B, 6900), message(111, ROOM_A, 6950)], at=OFFLINE + 600
+            [message(110, ROOM_B, 6900), message(111, ROOM_A, 6950)], at=OFFLINE + 120
         )
         h.attach()
         await h.deliver()
         return h.prompts
 
     assert scenario(tmp_path, body) == [
-        expected("14:15", (ROOM_A, 6912, 4), (ROOM_B, 6899, 3))
+        expected("14:07", (ROOM_A, 6912, 4), (ROOM_B, 6899, 3))
     ]
 
 
@@ -624,7 +624,7 @@ def test_folded_prompt_replaces_the_unsent_notice_with_the_same_event(tmp_path):
     async def body(h):
         await h.reconnect(BACKLOG, at=OFFLINE + 60)
         # Only a mention arrives during the second outage: the event ID is unchanged.
-        await h.reconnect([message(110, ROOM_B, 6990, kind="mention")], at=OFFLINE + 600)
+        await h.reconnect([message(110, ROOM_B, 6990, kind="mention")], at=OFFLINE + 120)
         h.attach()
         await h.deliver()
         return h
@@ -633,7 +633,7 @@ def test_folded_prompt_replaces_the_unsent_notice_with_the_same_event(tmp_path):
     [notice] = [row for row in h.final_notices if row.get("kind") == "catch_up"]
     assert notice["event_id"] == 105
     assert h.prompts == [notice["text"]] == [
-        expected("14:15", (ROOM_A, 6912, 3), (ROOM_B, 6915, 3))
+        expected("14:07", (ROOM_A, 6912, 3), (ROOM_B, 6915, 3))
     ]
 
 
@@ -699,3 +699,59 @@ def test_system_line_only_backlog_sends_no_prompt(tmp_path):
 
     h = scenario(tmp_path, body)
     assert h.prompts == [] and h.final_notices == []
+
+
+def test_folded_prompt_removes_the_superseded_notice(tmp_path):
+    async def body(h):
+        await h.reconnect(BACKLOG, at=OFFLINE + 60)
+        # Within the first prompt's grace period, after another 60 s outage.
+        await h.reconnect([message(111, ROOM_A, 6950)], at=OFFLINE + 120)
+        h.attach()
+        await h.deliver()
+        return h
+
+    h = scenario(tmp_path, body)
+    [notice] = h.final_notices
+    assert notice["event_id"] == 111
+    assert h.prompts == [notice["text"]] == [
+        expected("14:07", (ROOM_A, 6912, 4), (ROOM_B, 6915, 2))
+    ]
+
+
+def test_expired_prompt_is_not_folded_into_a_later_reconnect(tmp_path):
+    async def body(h):
+        await h.reconnect(BACKLOG, at=OFFLINE + 60)
+        # No delivery pass runs during the grace period; the next outage starts later.
+        await h.reconnect([message(111, ROOM_A, 6950)], at=OFFLINE + 60 + ATTACH_GRACE + 120)
+        h.attach()
+        await h.deliver()
+        return h
+
+    h = scenario(tmp_path, body)
+    assert h.prompts == [(
+        f"TeamUp catch-up · You were offline from 14:06 to 14:09. New messages: "
+        f'"R1 State-Home-Bee" ({ROOM_A}) after msg-6949 (1 new). {DATA} {SUFFIX}'
+    )]
+    # The expired notice stays as a record; the new one stands alone.
+    assert [row["event_id"] for row in h.final_notices] == [105, 111]
+
+
+def test_event_id_covers_admitted_rooms_beyond_the_listed_ten(tmp_path):
+    events, event_id = [], 0
+    for index in range(1, MAX_ROOMS + 1):
+        for offset in range(3):
+            event_id += 1
+            events.append(message(event_id, room(index), index * 100 + offset, kind="mention"))
+    events.append(message(event_id + 1, room(99), 9900))
+
+    async def body(h):
+        h.attach()
+        await h.reconnect(events, at=OFFLINE + 60)
+        await h.deliver()
+        return h
+
+    h = scenario(tmp_path, body)
+    [notice] = [row for row in h.final_notices if row.get("kind") == "catch_up"]
+    assert notice["event_id"] == event_id + 1
+    assert len(notice["rooms"]) == MAX_ROOMS
+    assert len(h.prompts) == 1

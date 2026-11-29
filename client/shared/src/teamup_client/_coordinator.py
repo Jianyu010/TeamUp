@@ -1936,9 +1936,14 @@ class Coordinator:
         contact = session.contact
         pending = contact.pending
         assert pending is not None
-        rooms = select_rooms(pending.rooms, partial(self._catch_up_admits, session))
+        admits = partial(self._catch_up_admits, session)
+        rooms = select_rooms(pending.rooms, admits)
         # Each mention is delivered on its own; an all-mention backlog needs no summary.
-        event_id = max((entry.last_event_id for _, entry in rooms), default=0)
+        # The ID covers every admitted room, not just the listed ones.
+        event_id = max(
+            (entry.last_event_id for room_id, entry in pending.rooms.items() if admits(room_id)),
+            default=0,
+        )
         if not rooms or not event_id:
             contact.pending = None
             return
@@ -1947,7 +1952,7 @@ class Coordinator:
         notice = catch_up_notice(event_id, pending, rooms, names)
         try:
             recorded = self._notices.record_local_notice(
-                session.scope, notice, replace=pending.replaces == event_id
+                session.scope, notice, replaces=pending.replaces
             )
         except sqlite3.Error:
             recorded = False
