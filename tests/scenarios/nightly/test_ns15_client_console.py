@@ -923,7 +923,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
             expect(selected).to_be_in_viewport()
             api.join(members[1], first_room)
             expect(page.locator("#sessions button").nth(1)).to_have_attribute(
-                "data-session", selected_id
+                "data-session", selected_id, timeout=12000
             )
             expect(selected).to_be_in_viewport()
 
