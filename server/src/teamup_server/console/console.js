@@ -1058,6 +1058,10 @@ function roomLogSentence(room, entry) {
     case "acting_leader_changed":
       return "Acting leader: " + (detail.from ? memberName(room, detail.from) : "none") + " → " +
         (detail.to ? memberName(room, detail.to) : "none");
+    case "leadership_epoch_advanced":
+      return "Leadership epoch " + String(detail.leadership_epoch) + " (" +
+        (detail.reason === "handoff_deferred" ? subject + " deferred the handoff"
+          : detail.reason === "legacy_challenge_cleared" ? "legacy challenge cleared" : String(detail.reason)) + ")";
     case "child_created":
       return subject + " created child room " + shortId(String(detail.child_room_id || ""));
     case "lease_extended":

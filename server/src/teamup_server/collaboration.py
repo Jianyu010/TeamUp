@@ -212,6 +212,8 @@ _ROOM_LOG_SCHEMA = (
     )
     """,
 )
+_ROOM_LOG_KEEP = 10_000
+_ROOM_LOG_PRUNE_BATCH = 1_000
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
     "handoff_auto": "handoff from {previous}",
@@ -1816,6 +1818,11 @@ class Collaboration:
 
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
+            self._migrate_room_log(connection)
+            challenged = connection.execute(
+                "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
+                "WHERE pending_kind = 'challenge' ORDER BY room_id"
+            ).fetchall()
             # A queued legacy prompt becomes stale when its epoch advances.
             connection.execute(
                 """
@@ -1826,7 +1833,15 @@ class Collaboration:
                    OR (pending_kind IS NULL AND leader_member_id IS NOT NULL AND next_check_at IS NOT NULL)
                 """
             )
-            self._migrate_room_log(connection)
+            for state in challenged:
+                self._log_room_event(
+                    connection, state["room_id"], "leadership_epoch_advanced",
+                    subject=state["leader_member_id"],
+                    detail={
+                        "reason": "legacy_challenge_cleared",
+                        "leadership_epoch": state["leadership_epoch"] + 1,
+                    },
+                )
             initialize_room_changes(connection, self._db_path.stat())
             connection.execute(
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
@@ -4021,6 +4036,10 @@ class Collaboration:
         ).fetchone()
         epoch = updated["leadership_epoch"]
         member_id = updated["leader_member_id"]
+        self._log_room_event(
+            connection, room_id, "leadership_epoch_advanced", actor=member_id, subject=member_id,
+            detail={"reason": "handoff_deferred", "leadership_epoch": epoch},
+        )
         instruction = (
             f"Choose a successor within two minutes. Use teamup_room_leadership_candidates "
             f"for {room_id}, then teamup_handoff_room_leadership with leadership_epoch {epoch}."
@@ -6213,9 +6232,46 @@ class Collaboration:
         return {"notice_id": notice_id}
 
     def maintain_rooms(self) -> bool:
-        sweeps = (self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership)
+        sweeps = (
+            self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership,
+            self.prune_room_log,
+        )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
+
+    def prune_room_log(self) -> bool:
+        """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
+
+        Returns whether older entries remain due after this pass.
+        """
+        with self._transaction(write=True) as connection:
+            budget = _ROOM_LOG_PRUNE_BATCH
+            rooms = connection.execute(
+                """
+                SELECT room_id FROM room_log GROUP BY room_id HAVING COUNT(*) > ?
+                ORDER BY room_id LIMIT ?
+                """,
+                (_ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
+            ).fetchall()
+            for room in rooms:
+                if budget <= 0:
+                    return True
+                # The oldest kept entry of the room; everything older is due.
+                floor = connection.execute(
+                    "SELECT log_id FROM room_log WHERE room_id = ? ORDER BY log_id DESC LIMIT 1 OFFSET ?",
+                    (room["room_id"], _ROOM_LOG_KEEP - 1),
+                ).fetchone()["log_id"]
+                deleted = connection.execute(
+                    """
+                    DELETE FROM room_log WHERE log_id IN (
+                        SELECT log_id FROM room_log WHERE room_id = ? AND log_id < ?
+                        ORDER BY log_id LIMIT ?
+                    )
+                    """,
+                    (room["room_id"], floor, budget),
+                ).rowcount
+                budget -= deleted
+            return budget <= 0 or len(rooms) == _ROOM_LOG_PRUNE_BATCH
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:
