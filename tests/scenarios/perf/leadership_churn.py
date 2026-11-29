@@ -73,6 +73,8 @@ class Room:
     accounts: dict = field(default_factory=dict)  # member_id -> account name
     leader: object = None
     deputy: str | None = None
+    epoch: int = 1
+    revoked: bool = False  # leadership passed on for a deaf leader
     pings: dict = field(
         default_factory=lambda: defaultdict(set)
     )  # member_id -> message IDs
@@ -198,10 +200,12 @@ class Churn:
 
     # Invariants ------------------------------------------------------------------
 
-    async def check(self, label):
-        await self.each(self.check_room(state, label) for state in self.rooms)
+    async def check(self, label, *, strict=False):
+        """Check every room. ``strict`` means every deputy has been available for
+        two sweeps at least 60 s apart, so no emergency deputy may remain."""
+        await self.each(self.check_room(state, label, strict) for state in self.rooms)
 
-    async def check_room(self, state, label):
+    async def check_room(self, state, label, strict=False):
         self.counts["invariant_checks"] += 1
         leader = state.leader
         summaries = await self.timed(
@@ -221,10 +225,12 @@ class Churn:
         rows = {row["member_id"]: row for row in roster["members"]}
         where = f"{label} room {state.names[0][0]}"
 
-        # Exactly one leader, never replaced for unavailability; the deputy stays.
+        # Exactly one leader, never replaced for being offline or unresponsive
+        # (only the deaf-leader phase revokes, and it updates the model); the
+        # deputy stays.
         if (view["leader"] or {}).get("member_id") != leader.member_id:
             self.violate(f"{where}: leader is {view['leader']}")
-        if view["leadership_epoch"] != 1:
+        if view["leadership_epoch"] != state.epoch:
             self.violate(f"{where}: epoch moved to {view['leadership_epoch']}")
         if (view["deputy"] or {}).get("member_id") != state.deputy:
             self.violate(f"{where}: deputy changed to {view['deputy']}")
@@ -278,7 +284,14 @@ class Churn:
             if emergency in (leader.member_id, state.deputy):
                 self.violate(f"{where}: emergency deputy holds another role")
             if available(state.deputy):
-                self.violate(f"{where}: emergency deputy while the deputy is available")
+                # Allowed while the 60-second clearing hold runs; it must not act.
+                self.counts["emergency_held_while_deputy_available"] += 1
+                if view["acting_member_id"] == emergency:
+                    self.violate(f"{where}: emergency deputy acts beside the deputy")
+                if strict:
+                    self.violate(
+                        f"{where}: emergency deputy outlived its clearing hold"
+                    )
         expected = next(
             (m for m in (ids["leader"], ids["deputy"], emergency) if available(m)),
             ids["leader"],
@@ -288,11 +301,12 @@ class Churn:
                 f"{where}: acting {view['acting_member_id']} expected {expected}"
             )
 
-        # Authority as the Server grants it right now (board view can_edit).
-        leader_up, deputy_up = available(ids["leader"]), available(ids["deputy"])
-        expect = {ids["leader"]: True, ids["deputy"]: not leader_up}
-        if emergency is not None:
-            expect[emergency] = not leader_up and not deputy_up
+        # Authority belongs only to the acting leader (board view can_edit).
+        expect = {
+            member_id: member_id == expected
+            for member_id in (ids["leader"], ids["deputy"], emergency)
+            if member_id is not None
+        }
         plain = next(m for m in state.members[3:] if m.member_id not in expect)
         expect[plain.member_id] = False
         for member_id, allowed in expect.items():
@@ -375,6 +389,11 @@ class Churn:
         await self.check(f"r{round_} restored")
         await self.sweep()
         await self.check(f"r{round_} restored and swept")
+        # Two 31-second steps keep every heartbeat fresh; the clearing hold passes.
+        for _ in range(2):
+            await self.advance(31, everyone)
+        await self.sweep()
+        await self.check(f"r{round_} emergency cleared", strict=True)
 
         # Leaders and some engineers flap around the 45-second bound.
         flappers = leaders | {
@@ -434,6 +453,54 @@ class Churn:
         )
         await self.check(f"r{round_} cleared")
 
+    async def deaf_leaders(self):
+        """Every other room's leader stays online but cannot be woken past the
+        30-minute grace; each such room converges to exactly one new leader, its
+        available deputy, while the other rooms keep theirs."""
+        victims = self.rooms[::2]
+        deaf = [s.leader for s in victims]
+        everyone = self.everyone()
+        await self.beat(everyone, deaf=deaf)
+        await self.sweep()
+        await self.check("deaf leaders: grace starts")
+        for state in victims:
+            notices = await self.crew.notices(
+                state.leader, "leadership_at_risk", room=state.room
+            )
+            if [n["leadership_epoch"] for n in notices] != [1]:
+                self.violate(f"deaf {state.names[0][0]}: at-risk notices {notices}")
+        # 40-second heartbeats keep everyone online through the grace period.
+        for step in range(1, 47):
+            await self.advance(40, everyone, deaf=deaf)
+            if step % 8 == 0:
+                await self.sweep()
+                await self.check(f"deaf leaders +{step * 40 // 60} min")
+        await self.advance(40, everyone, deaf=deaf)  # 31 minutes in
+        await self.sweep()
+        for state in victims:
+            view = await self.crew.leadership(state.members[3], state.room)
+            successor = (view["leader"] or {}).get("member_id")
+            if successor != state.deputy or view["leadership_epoch"] != 2:
+                self.violate(f"deaf {state.names[0][0]}: leadership is {view}")
+                continue
+            self.counts["deaf_leader_revocations"] += 1
+            state.leader, state.epoch, state.revoked = state.by_id(successor), 2, True
+            new_deputy = (view["deputy"] or {}).get("member_id")
+            if (
+                new_deputy is None
+                or state.accounts[new_deputy] == state.accounts[successor]
+            ):
+                self.violate(f"deaf {state.names[0][0]}: no valid new deputy {view}")
+            state.deputy = new_deputy
+        await self.check("deaf leaders: revoked")
+        await self.beat(everyone)  # The former leaders become wakeable again.
+        await self.check("deaf leaders: former leaders back")
+        await self.sweep()
+        for _ in range(2):
+            await self.advance(31, everyone)
+        await self.sweep()
+        await self.check("deaf leaders: settled", strict=True)
+
     # Room log --------------------------------------------------------------------
 
     async def audit(self, admin):
@@ -450,9 +517,8 @@ class Churn:
             by_kind[entry["kind"]].append(entry)
         self.counts["log_entries"] += len(entries)
 
-        if [e["detail"]["reason"] for e in by_kind["leadership_changed"]] != [
-            "created"
-        ]:
+        expected = ["created", "leader_unreachable"] if state.revoked else ["created"]
+        if [e["detail"]["reason"] for e in by_kind["leadership_changed"]] != expected:
             self.violate(f"{where}: leadership changed {by_kind['leadership_changed']}")
 
         acting = by_kind["acting_leader_changed"]
@@ -556,10 +622,12 @@ async def leadership_churn(ws, quick, profile):
             crew = Crew(FocusedApi(server.client), server, clock, keys)
             churn = Churn(crew, samples, names, concurrency)
             async with asyncio.timeout(budget):
+                await crew.admin()  # Before any timer: the account CLI resets them.
                 await churn.populate()
                 await churn.check("setup")
                 for round_ in range(rounds):
                     await churn.round(round_)
+                await churn.deaf_leaders()
                 await churn.audit(await crew.admin())
     except (AssertionError, TimeoutError) as failure:
         detail = str(failure) or type(failure).__name__
@@ -572,6 +640,8 @@ async def leadership_churn(ws, quick, profile):
             + "; ".join(churn.violations),
             metrics(),
         )
+    if churn.counts["deaf_leader_revocations"] != len(churn.rooms[::2]):
+        raise BenchmarkFailure("NP-21: not every deaf leader was replaced", metrics())
     for required in (
         "liveness_checks",
         "flags",

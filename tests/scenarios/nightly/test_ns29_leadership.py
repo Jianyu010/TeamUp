@@ -10,13 +10,12 @@ MCP session whose own reachability report drives the deputy's availability.
 import asyncio
 import itertools
 from contextlib import AsyncExitStack
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from tests.scenarios._focused_rooms import (
-    CADENCE,
     FocusedApi,
     FocusedServer,
     RoomClock,
@@ -37,6 +36,7 @@ from tests.scenarios._leadership import (
 from tests.scenarios._stack import Developer, tool
 
 UNAUTHORIZED = {401: {"unauthorized"}}
+GRACE = timedelta(minutes=30)  # --leadership-deaf-grace default
 
 
 def run(ws, steps, accounts, *, timeout=120, before=None):
@@ -49,6 +49,9 @@ def run(ws, steps, accounts, *, timeout=120, before=None):
         extra = before(server, keys) if before else None
         async with server:
             crew = Crew(FocusedApi(server.client), server, clock, keys)
+            # Create the console operator before any timer is armed: the account
+            # CLI currently resets liveness state (reported with #171).
+            await crew.admin()
             await steps(crew, extra) if before else await steps(crew)
 
     asyncio.run(asyncio.wait_for(scenario(), timeout))
@@ -110,10 +113,8 @@ def test_projection_over_http_and_mcp(ws):
             await until(
                 deaf_report, what="the deputy Client's disabled report", timeout=30
             )
-            # The appointment recalculates the emergency deputy in the same
-            # transaction: the new deputy is deaf, so a stand-in is chosen at once.
             _, appointed = await crew.appoint(leader, room, deputy)
-            assert role_ids(appointed) == ids(leader, deputy, reviewer)
+            assert role_ids(appointed) == ids(leader, deputy, None)
             assert appointed["leadership_epoch"] == 1
             assert appointed["leader"]["available"] is True
             assert appointed["deputy"] == {
@@ -126,18 +127,16 @@ def test_projection_over_http_and_mcp(ws):
             assert appointed["acting_member_id"] == leader.member_id
             assert await crew.leadership(leader, room) == appointed
 
-            # The leader goes stale while the deputy is deaf: the emergency deputy
-            # from another account acts, and the leader stays leader.
+            # The leader goes stale while the deputy is deaf: nobody is available,
+            # the leader acts nominally and stays leader; the deaf deputy has no
+            # authority (leadership.md#authority).
             await crew.tick(reviewer)
             projection = await crew.leadership(leader, room)
             assert projection["leader"]["available"] is False
-            assert role_ids(projection) == ids(leader, deputy, reviewer)
-            assert projection["acting_member_id"] == reviewer.member_id
-            assert projection["emergency_deputy"]["available"] is True
-            assert await crew.publish(reviewer, room) == 200
-            # The deputy holds authority whenever the leader is unavailable, even
-            # while it is deaf itself (leadership.md#authority).
-            assert await crew.publish(deputy, room) == 200
+            assert projection["deputy"]["available"] is False
+            assert projection["acting_member_id"] == leader.member_id
+            assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
+            assert await crew.publish(reviewer, room, expected=FORBIDDEN) == 403
 
             # Wake permitted in the room: the Client reports ready and the deputy acts.
             await asyncio.to_thread(developer.grant_wake, 0, room["room_id"])
@@ -182,14 +181,6 @@ def test_projection_over_http_and_mcp(ws):
                 m["member_id"]: m["leadership_role"] for m in listed_members["members"]
             } == roles
 
-            # With the deputy available the emergency deputy no longer stands in.
-            async def cleared():
-                view = await crew.leadership(reviewer, room)
-                return view["emergency_deputy"] is None
-
-            await until(
-                cleared, what="the emergency deputy to clear", timeout=CADENCE + 10
-            )
             await crew.beat(leader)
             projection = await crew.leadership(leader, room)
             assert projection["acting_member_id"] == leader.member_id
@@ -201,8 +192,11 @@ def test_projection_over_http_and_mcp(ws):
             )
             assert await crew.acting(leader, room) == deputy.member_id
             assert await crew.acting(leader, other) == leader.member_id
+            assert await crew.publish(leader, room, expected=FORBIDDEN) == 403
+            assert await crew.publish(leader, other) == 200
             await crew.beat(leader, reachability=READY)
             assert await crew.acting(leader, room) == leader.member_id
+            assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
         developer.stop()
 
     run(ws, steps, ("lead", "review"), before=before, timeout=150)
@@ -226,8 +220,11 @@ def test_auto_deputy_and_appointment(ws):
         await crew.post(sibling, room, "Prepared the notes.")
         for engineer in engineers[:2]:
             await crew.join(engineer, room)
-        # Five members: no deputy, so an emergency deputy stands in. The sibling
-        # outranks the supervisor but shares the leader's account.
+        # Five members: no deputy. After the 60-second hold an emergency deputy
+        # stands in; the sibling outranks the supervisor but shares the leader's
+        # account.
+        assert await crew.roles(leader, room) == ids(leader, None, None)
+        await crew.settle(*everyone)
         assert await crew.roles(leader, room) == ids(leader, None, supervisor)
 
         await crew.join(engineers[2], room)  # The sixth active member.
@@ -277,7 +274,7 @@ def test_auto_deputy_and_appointment(ws):
         # emergency deputy from another account than the leader's stands in.
         await crew.api.call("POST", f"{room_path(room)}/leave", engineers[0].token)
         await crew.tick(leader, sibling, supervisor, engineers[2])
-        await crew.sweep(leader, sibling, supervisor, engineers[2])
+        await crew.settle(leader, sibling, supervisor, engineers[2])
         assert await crew.roles(leader, room) == ids(leader, engineers[1], supervisor)
 
     run(ws, steps, ("lead", "qa", "eng1", "eng2", "eng3"))
@@ -304,18 +301,27 @@ def test_acting_authority_and_long_outage(ws):
         await crew.appoint(leader, room, deputy)
         leader_membership = await crew.membership(leader, room)
 
-        # Everyone available: only the leader publishes.
-        assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
-        assert await crew.publish(captain, room, expected=FORBIDDEN) == 403
-        assert await crew.publish(leader, room) == 200
+        published = []
+
+        async def publish(member, *, allowed):
+            if not allowed:
+                return await crew.publish(member, room, expected=FORBIDDEN) == 403
+            await crew.publish(member, room)
+            published.append(member.member_id)
+            return True
+
+        # Everyone available: only the leader, the acting leader, publishes.
+        assert await publish(deputy, allowed=False)
+        assert await publish(captain, allowed=False)
+        assert await publish(leader, allowed=True)
 
         # The leader's heartbeat goes stale: the deputy acts, within limits.
         await crew.tick(deputy, *others)
         projection = await crew.leadership(deputy, room)
         assert role_ids(projection) == ids(leader, deputy, None)
         assert projection["acting_member_id"] == deputy.member_id
-        assert await crew.publish(deputy, room) == 200
-        assert await crew.publish(captain, room, expected=FORBIDDEN) == 403
+        assert await publish(deputy, allowed=True)
+        assert await publish(captain, allowed=False)
         await crew.appoint(deputy, room, engineer, epoch=1, expected=FORBIDDEN)
         await crew.api.reject(
             "POST",
@@ -335,9 +341,10 @@ def test_acting_authority_and_long_outage(ws):
         # A heartbeat restores the leader's authority at once.
         await crew.beat(leader)
         assert await crew.acting(deputy, room) == leader.member_id
-        assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
+        assert await publish(deputy, allowed=False)
 
-        # Reachability other than ready makes the online leader unavailable.
+        # Reachability other than ready makes the online leader unavailable here:
+        # it is no longer the acting leader and loses authority until it is ready.
         for report in (
             {"state": "disabled", "rooms": []},
             {"state": "no_driver", "rooms": None},
@@ -345,26 +352,32 @@ def test_acting_authority_and_long_outage(ws):
         ):
             await crew.beat(leader, reachability=report)
             assert await crew.acting(deputy, room) == deputy.member_id, report
-            assert await crew.publish(leader, room) == 200, (
-                report
-            )  # The leader always may.
+            assert await publish(leader, allowed=False), report
+            assert await publish(deputy, allowed=True), report
+        # Handoff and deputy appointment stay with the leader even while it does
+        # not act: re-appointing the current deputy is an idempotent success.
+        await crew.appoint(leader, room, deputy)
         await crew.beat(leader, reachability=READY)
         assert await crew.acting(deputy, room) == leader.member_id
-        assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
+        assert await publish(deputy, allowed=False)
+        assert await publish(leader, allowed=True)
 
-        # Leader and deputy unavailable: the sweep picks an emergency deputy that
-        # is never on the leader's account.
+        # Leader and deputy unavailable: after the 60-second hold the sweep picks
+        # an emergency deputy that is never on the leader's account.
         await crew.tick(*others)
         assert await crew.roles(captain, room) == ids(leader, deputy, None)
         assert await crew.acting(captain, room) == leader.member_id  # nominally
-        assert await crew.publish(captain, room, expected=FORBIDDEN) == 403
+        assert await publish(captain, allowed=False)
         await crew.sweep()
+        assert await crew.roles(captain, room) == ids(leader, deputy, None)
+        await crew.settle(*others)
         projection = await crew.leadership(captain, room)
         assert role_ids(projection) == ids(leader, deputy, captain)
         assert projection["acting_member_id"] == captain.member_id
-        assert await crew.publish(captain, room) == 200
-        assert await crew.publish(engineer, room, expected=FORBIDDEN) == 403
-        assert await crew.publish(sibling, room, expected=FORBIDDEN) == 403
+        assert await publish(captain, allowed=True)
+        assert await publish(engineer, allowed=False)
+        assert await publish(sibling, allowed=False)
+        assert await publish(deputy, allowed=False)  # Unavailable: no authority.
         await crew.api.reject(
             "POST",
             f"{room_path(room)}/members/{deputy.member_id}/remove",
@@ -373,14 +386,18 @@ def test_acting_authority_and_long_outage(ws):
             json={"membership_id": await crew.membership(deputy, room)},
         )
 
-        # The deputy returns: it acts at once; the next sweep clears the emergency.
+        # The deputy returns and acts at once; the emergency deputy stays stored
+        # through the hold without acting, then clears.
         await crew.beat(deputy)
         assert await crew.acting(captain, room) == deputy.member_id
-        assert await crew.publish(captain, room, expected=FORBIDDEN) == 403
+        assert await publish(captain, allowed=False)
         await crew.sweep()
+        assert (await crew.roles(captain, room))[:2] == ids(leader, deputy)
+        await crew.settle(deputy, *others)
         assert await crew.roles(captain, room) == ids(leader, deputy, None)
 
-        # Twelve hours without the leader: never replaced, the epoch never moves.
+        # Twelve hours without the leader's heartbeat: an offline leader is never
+        # replaced and the epoch never moves.
         for hour in range(8):
             await crew.tick(deputy, *others, by=timedelta(minutes=90))
             await crew.post(deputy, room, f"Still covering, hour {hour * 1.5}.")
@@ -392,17 +409,9 @@ def test_acting_authority_and_long_outage(ws):
         assert await crew.system_lines(deputy, room, "leadership_changed") == []
         await crew.beat(leader)
         assert await crew.acting(deputy, room) == leader.member_id
-        assert await crew.publish(leader, room) == 200
+        assert await publish(leader, allowed=True)
         boards = await crew.system_lines(engineer, room, "board_published")
-        assert [line["system"]["member_id"] for line in boards] == [
-            leader.member_id,
-            deputy.member_id,
-            leader.member_id,
-            leader.member_id,
-            leader.member_id,
-            captain.member_id,
-            leader.member_id,
-        ]
+        assert [line["system"]["member_id"] for line in boards] == published
 
     run(ws, steps, ("lead", "qa", "ops", "eng"))
 
@@ -439,7 +448,7 @@ def test_succession_through_the_deputy(ws):
         assert projection["deputy"]["source"] == "auto"
         [line] = await crew.system_lines(manager, room, "leadership_changed")
         assert line["text"] == (
-            "TeamUp: QA Engineer now leads this room (Release Lead left the room)."
+            "TeamUp: QA Engineer now leads this room (Release Lead left)."
         )
         assert line["system"]["from"] == leader.member_id
         assert line["system"]["to"] == deputy.member_id
@@ -461,7 +470,7 @@ def test_succession_through_the_deputy(ws):
             for line in await crew.system_lines(manager, room, "leadership_changed")
         ]
         assert texts[-1] == (
-            "TeamUp: Release Manager now leads this room (QA Engineer left the room)."
+            "TeamUp: Release Manager now leads this room (QA Engineer left)."
         )
 
     run(ws, steps, ("lead", "qa", "mgr", "eng1", "eng2", "eng3"))
@@ -484,10 +493,10 @@ def test_room_log_entries(ws):
         room = await crew.open_room(leader, "Release", [deputy, *others])
         await crew.appoint(leader, room, deputy)
         await crew.sweep(leader, deputy, *others)
-        # While the room had no deputy an emergency deputy stood in; the appointment
-        # cleared it. Later checks read the entries written from here on.
+        # The deputy was appointed before any hold elapsed: no emergency deputy.
+        # Later checks read the entries written from here on.
         early, _ = await room_log(api, admin.console, room)
-        assert transitions(early, "emergency_deputy_changed")[-1][1] is None
+        assert transitions(early, "emergency_deputy_changed") == []
         mark = early[-1]["log_id"]
 
         # A 20-second leader outage is shorter than the hold: no acting entry.
@@ -508,7 +517,8 @@ def test_room_log_entries(ws):
         await crew.tick(deputy, *others)
         await crew.settle(deputy, *others)  # leader out
         await crew.tick(*others)
-        await crew.settle(*others)  # deputy out too: emergency deputy
+        await crew.settle(*others)  # deputy out too: the leader acts nominally
+        await crew.settle(*others)  # after the hold the emergency deputy acts
         await crew.beat(deputy)
         await crew.settle(deputy, *others)  # deputy back
         await crew.beat(leader)
@@ -547,19 +557,26 @@ def test_room_log_entries(ws):
             (None, cap, "leadership_changed"),
         ]
         acting = transitions(entries, "acting_leader_changed")
-        assert acting[:4] == [
-            (lead, dep, "leader_unavailable"),
-            (dep, cap, "deputy_unavailable"),
-            (cap, dep, "deputy_available"),
-            (dep, lead, "leader_available"),
+        assert [(f, t) for f, t, _ in acting] == [
+            (lead, dep),  # the leader is out
+            (dep, lead),  # the deputy is out too; nobody available, nominal leader
+            (lead, cap),  # the emergency deputy acts after its hold
+            (cap, dep),  # the deputy is back
+            (dep, lead),  # the leader is back
+            (lead, dep),  # the leader left; the deputy leads
         ]
+        assert [r for _, _, r in acting][:2] == [
+            "leader_unavailable",
+            "deputy_unavailable",
+        ]
+        assert acting[3][2] == "deputy_available" and acting[4][2] == "leader_available"
         chain = [(f, t) for f, t, _ in acting]
         assert all(a[1] == b[0] for a, b in itertools.pairwise(chain)), chain
         epochs = [
             e["detail"]["leadership_epoch"]
             for e in kinds(entries, "acting_leader_changed")
         ]
-        assert epochs[:4] == [1, 1, 1, 1]
+        assert epochs[:5] == [1, 1, 1, 1, 1]
         assert {lead, dep, cap} <= names.keys() and names[lead] == "Release Lead"
         assert kinds(entries, "board_published") == []
         # Emergency and acting changes write no chat line.
@@ -578,3 +595,136 @@ def test_room_log_entries(ws):
         )
 
     run(ws, steps, ("lead", "qa", "ops", "eng"))
+
+
+@pytest.mark.scenario(
+    "NS-29F",
+    "A leader deaf for the 30-minute grace is replaced; offline leaders stay protected",
+)
+def test_deaf_leader_revocation(ws):
+    async def steps(crew):
+        api = crew.api
+        admin = await crew.admin()
+        leader = await crew.enroll("Release Lead", "lead")
+        deputy = await crew.enroll("QA Lead", "qa")
+        manager = await crew.enroll("Release Manager", "mgr")
+        engineer = await crew.enroll("Engineer", "eng")
+        backup = await crew.enroll("Ops Backup", "ops")
+        everyone = [leader, deputy, manager, engineer, backup]
+        await crew.beat(*everyone)
+        with_deputy = await crew.open_room(leader, "Deputy room", [deputy, engineer])
+        ranked = await crew.open_room(
+            leader, "Ranked room", [manager, engineer, backup]
+        )
+        lonely = await crew.open_room(leader, "Lonely room", [backup])
+        wakeable = await crew.open_room(leader, "Wakeable room", [engineer])
+        await crew.appoint(leader, with_deputy, deputy)
+        await crew.appoint(leader, ranked, backup)
+        rooms = (with_deputy, ranked, lonely, wakeable)
+        # Wake reaches the leader only in the wakeable room.
+        deaf = {"state": "ready", "rooms": [wakeable["room_id"]]}
+
+        async def hold(minutes, online, *, leader_report=None):
+            """Pass ``minutes`` in 40-second heartbeats, sweeping every 5 minutes."""
+            for step in range(1, int(minutes * 60 / 40) + 1):
+                crew.clock.now += timedelta(seconds=40)
+                await crew.beat(*online)
+                if leader_report is not None:
+                    await crew.beat(leader, reachability=leader_report)
+                if step % 8 == 0:
+                    await crew.sweep()
+            await crew.sweep()
+
+        async def deaf_entries():
+            entries, _ = await room_log(api, admin.console, with_deputy)
+            return kinds(entries, "leader_deaf")
+
+        async def leaders():
+            return [
+                (
+                    await crew.leadership(
+                        engineer if room is not lonely else backup, room
+                    )
+                )["leader"]["member_id"]
+                for room in rooms
+            ]
+
+        others = [deputy, manager, engineer, backup]
+
+        # Deaf in three rooms: a grace period starts there with a notice and a log
+        # entry, but no chat line.
+        start = crew.clock.now
+        await crew.beat(leader, reachability=deaf)
+        await crew.sweep()
+        notices = await crew.notices(leader, "leadership_at_risk")
+        assert sorted(n["room_id"] for n in notices) == sorted(
+            r["room_id"] for r in (with_deputy, ranked, lonely)
+        )
+        assert all(n["leadership_epoch"] == 1 for n in notices)
+        [entry] = await deaf_entries()
+        assert entry["subject_member_id"] == leader.member_id
+        since = datetime.fromisoformat(entry["detail"]["since"])
+        until_ = datetime.fromisoformat(entry["detail"]["grace_until"])
+        assert since == start and until_ - since == GRACE
+        assert (
+            await crew.system_lines(engineer, with_deputy, "leadership_changed") == []
+        )
+
+        # Reachable again before the grace ends: the clock resets.
+        await hold(20, others, leader_report=deaf)
+        await crew.beat(leader, reachability=READY)
+        await crew.sweep()
+        await crew.beat(leader, reachability=deaf)
+        await crew.sweep()
+        assert len(await deaf_entries()) == 2
+        await hold(20, others, leader_report=deaf)  # 20 minutes into the new grace
+        assert await leaders() == [leader.member_id] * 4
+
+        # Offline far beyond the grace: protected. Back but still deaf: a new grace.
+        await hold(45, others)
+        assert await leaders() == [leader.member_id] * 4
+        assert len(await deaf_entries()) == 2
+        await crew.beat(leader, reachability=deaf)
+        await crew.sweep()
+        assert len(await deaf_entries()) == 3
+
+        # The ranked room's deputy goes offline; the lonely room has nobody left.
+        online = [deputy, manager, engineer]
+        await hold(29, online, leader_report=deaf)
+        assert await leaders() == [leader.member_id] * 4
+        await hold(1.5, online, leader_report=deaf)
+        projections = {
+            room["room_id"]: await crew.leadership(
+                engineer if room is not lonely else backup, room
+            )
+            for room in rooms
+        }
+        assert [p["leader"]["member_id"] for p in projections.values()] == [
+            deputy.member_id,  # the available deputy succeeds
+            manager.member_id,  # the deputy is offline: the ranking decides
+            leader.member_id,  # no available candidate: the leader stays
+            leader.member_id,  # reachable here: never deaf
+        ]
+        assert [p["leadership_epoch"] for p in projections.values()] == [2, 2, 1, 1]
+        [line] = await crew.system_lines(engineer, with_deputy, "leadership_changed")
+        assert line["text"] == (
+            "TeamUp: QA Lead now leads this room "
+            "(Release Lead could not be woken for 30 min)."
+        )
+        assert line["system"]["reason"] == "leader_unreachable"
+        entries, _ = await room_log(api, admin.console, ranked)
+        assert transitions(entries, "leadership_changed")[-1] == (
+            leader.member_id,
+            manager.member_id,
+            "leader_unreachable",
+        )
+        for member, room in ((deputy, with_deputy), (manager, ranked)):
+            assigned = await crew.notices(member, "leadership_assigned", room=room)
+            assert [n["leadership_epoch"] for n in assigned] == [2]
+        # Only the lonely room's warning stays current; the old leader is a member.
+        remaining = await crew.notices(leader, "leadership_at_risk")
+        assert {n["room_id"] for n in remaining} == {lonely["room_id"]}
+        roster = await crew.roster(engineer, with_deputy)
+        assert roster[leader.member_id]["leadership_role"] is None
+
+    run(ws, steps, ("lead", "qa", "mgr", "eng", "ops"), timeout=180)
