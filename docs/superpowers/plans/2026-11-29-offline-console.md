@@ -33,3 +33,11 @@ On macOS, the deployed Server reported `0.2.5.dev5`. Its source corresponds to `
 The test created accounts and registered active room members before stopping the previous Server. After starting the upgraded Server on the same port and database, the existing enrollment tokens returned the original capabilities response. Both Clients continued the same room conversation and delivered notifications. The SQLite schema stayed at version 12. The previous Server also reopened that database and both Clients passed the same checks after rollback. The rehearsal measured approximately 1.5 seconds to restore the listener, including a deliberate one-second outage. That timing applies to the test host.
 
 The regression checks include `tests/client/shared/src/teamup_client/test_console_cache.py`, nightly NS-21, NS-23, NS-26, and NS-28, and `python -m tests.scenarios.perf --suite weekly --only NP-18 --quick`. The HTTP contract golden records the optional Server query field. The tests confirm that ordinary credential expiry preserves the cache and that confirmed revocation or the offline deadline requires deliberate sign-in.
+
+## Pilot deployment on 2026-11-29
+
+The pilot Server and macOS app and Client runtime were deployed from `5633592` as `0.3.2.dev10`. Before the Server restart, the snapshot command captured and validated the live SQLite database. The staged release started on Linux using a private copy and matched schema version 12. The previous release and validated snapshot remain on the Server.
+
+The newly restarted Server returned its version 1.66 seconds after the release switch. All five older Client services with established connections before the restart opened connections again with the same process IDs. The pre-update Mac Client also returned to a Live Workspace on the same process before its app and runtime were updated. The previous Mac bundle and runtime pointer were kept together for rollback.
+
+On the installed `0.3.2.dev10` Mac app, a bounded 10.59-second interruption of the Mac's dedicated TeamUp tunnel produced Live, Connecting, Updating, and Live. The rendered Workspace kept 11 saved rooms visible read-only while Connecting. The sign-in form stayed hidden throughout, and the Client kept its process ID. Opening the app normally after the check returned to a Live Workspace on the upgraded Server.
