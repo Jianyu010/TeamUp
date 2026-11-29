@@ -1,6 +1,6 @@
 import re
 from collections.abc import Awaitable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Protocol
 
 import httpx
@@ -59,6 +59,7 @@ def _status_error(response, *, member_auth):
     return unavailable()
 
 
+REQUEST_POOL_COUNT = 8
 REQUEST_KEEPALIVE_CONNECTIONS = 256
 
 
@@ -87,22 +88,24 @@ async def connect(config):
             transport=transport,
         )
 
-    # Keep every short connection eligible for reuse while event streams stay open.
-    async with (
-        client(
-            httpx.Limits(
-                max_connections=None,
-                max_keepalive_connections=REQUEST_KEEPALIVE_CONNECTIONS,
-            )
-        ) as http,
-        client(httpx.Limits(max_connections=None, max_keepalive_connections=0)) as streams,
-    ):
-        yield Upstream(http, streams, server_socket=server_socket)
+    # Use smaller pools so each request scans fewer connections.
+    request_limits = httpx.Limits(
+        max_connections=None,
+        max_keepalive_connections=REQUEST_KEEPALIVE_CONNECTIONS // REQUEST_POOL_COUNT,
+    )
+    stream_limits = httpx.Limits(max_connections=None, max_keepalive_connections=0)
+    async with AsyncExitStack() as stack:
+        request_clients = [
+            await stack.enter_async_context(client(request_limits))
+            for _ in range(REQUEST_POOL_COUNT)
+        ]
+        streams = await stack.enter_async_context(client(stream_limits))
+        yield Upstream(request_clients, streams, server_socket=server_socket)
 
 
 class Upstream:
-    def __init__(self, http, streams, *, server_socket=None):
-        self._http = http
+    def __init__(self, request_clients, streams, *, server_socket=None):
+        self._request_clients = request_clients
         self._streams = streams
         self.server_socket = server_socket
 
@@ -137,8 +140,9 @@ class Upstream:
         headers = {"Accept": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
+        client = self._request_clients[hash(token) % len(self._request_clients)]
         try:
-            response = await self._http.request(
+            response = await client.request(
                 method,
                 f"/v1{path}",
                 headers=headers,

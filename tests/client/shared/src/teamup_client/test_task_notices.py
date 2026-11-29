@@ -126,6 +126,7 @@ def test_transient_oserror_does_not_end_the_reminder_watcher(monkeypatch):
             return False
 
         monkeypatch.setattr("teamup_client._coordinator.drain_task_reminders", drain)
+        monkeypatch.setattr("teamup_client._coordinator.TASK_REMINDER_POLL_INTERVAL", 0.01)
         coordinator = Coordinator.__new__(Coordinator)
         coordinator._upstream = SimpleNamespace(request=None)
         coordinator._notifier = SimpleNamespace(show=None)
@@ -136,5 +137,63 @@ def test_transient_oserror_does_not_end_the_reminder_watcher(monkeypatch):
             timeout=1,
         )
         assert calls == 2
+
+    asyncio.run(scenario())
+
+
+def test_task_reminder_watcher_coalesces_hint_bursts():
+    async def scenario():
+        hints = asyncio.Queue()
+        inbox_reads = asyncio.Queue()
+        reminder_reads = asyncio.Queue()
+        delivered = asyncio.Event()
+        pending = False
+        reminder = {"reminder_id": 1, "room_id": ROOM, "task_id": TASK, "title": "Task"}
+
+        async def request(method, path, token, **kwargs):
+            assert token == "member"
+            if path == "/inbox":
+                inbox_reads.put_nowait(None)
+                return {"events": []}
+            if path == "/room-notices":
+                return {"notices": []}
+            if path == "/task-reminders":
+                reminder_reads.put_nowait(asyncio.get_running_loop().time())
+                return {"reminders": [reminder] if pending else []}
+            assert method == "POST" and path == "/task-reminders/1/claim"
+            return reminder
+
+        async def show(*args):
+            delivered.set()
+
+        async def lines():
+            while True:
+                await hints.get()
+                yield "event: inbox_changed"
+                yield "data: {}"
+                yield ""
+
+        coordinator = Coordinator.__new__(Coordinator)
+        coordinator._notifier = SimpleNamespace(show=show)
+        binding = SimpleNamespace(member_token="member")
+        session = SimpleNamespace(scope="test-binding", inbox_changed=asyncio.Event())
+        watcher = asyncio.create_task(
+            coordinator._drain_with_hints(binding, session, lines(), request)
+        )
+        try:
+            async with asyncio.timeout(3):
+                await inbox_reads.get()
+                initial_read = await reminder_reads.get()
+                for index in range(4):
+                    pending = index == 3
+                    hints.put_nowait(None)
+                    await inbox_reads.get()
+                await delivered.wait()
+                next_read = await reminder_reads.get()
+                assert next_read - initial_read >= 0.9
+                assert reminder_reads.empty()
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
 
     asyncio.run(scenario())

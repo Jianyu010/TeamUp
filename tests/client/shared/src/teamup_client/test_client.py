@@ -1263,17 +1263,21 @@ def test_owner_methods_and_attach_reject_agent_credentials():
     asyncio.run(scenario())
 
 
-def test_upstream_reuses_request_connections_with_many_event_streams(tmp_path):
+def test_upstream_reuses_partitioned_request_connections_with_many_event_streams(tmp_path):
     from teamup_client._config import read_config
     from teamup_client._upstream import connect
 
-    request_ports = []
+    request_ports = {}
+    tokens = [f"test-member-{index}" for index in range(32)]
 
     async def respond(reader, writer):
         try:
             while request := await reader.readline():
-                while (await reader.readline()).strip():
-                    pass
+                authorization = b""
+                while line := (await reader.readline()).strip():
+                    name, _, value = line.partition(b":")
+                    if name.lower() == b"authorization":
+                        authorization = value.strip()
                 if request.split()[1] == b"/v1/events":
                     writer.write(
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
@@ -1282,7 +1286,9 @@ def test_upstream_reuses_request_connections_with_many_event_streams(tmp_path):
                     await writer.drain()
                     await reader.read()
                     return
-                request_ports.append(writer.get_extra_info("peername")[1])
+                request_ports.setdefault(authorization, set()).add(
+                    writer.get_extra_info("peername")[1]
+                )
                 writer.write(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                     b"Content-Length: 2\r\n\r\n{}"
@@ -1298,13 +1304,19 @@ def test_upstream_reuses_request_connections_with_many_event_streams(tmp_path):
             port = listener.sockets[0].getsockname()[1]
             config_path, _ = write_config(tmp_path, f"http://127.0.0.1:{port}")
             upstream = await streams.enter_async_context(connect(read_config(config_path)))
-            for _ in range(50):
-                await streams.enter_async_context(upstream.events("test-token"))
-            for _ in range(3):
+            for index in range(50):
+                await streams.enter_async_context(upstream.events(tokens[index % len(tokens)]))
+            for path in ("/members/me", "/inbox", "/room-notices"):
                 assert await upstream.request("GET", "/version") == {}
+                for token in tokens:
+                    assert await upstream.request("GET", path, token) == {}
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
-    assert len(set(request_ports)) == 1, request_ports
+    expected = {f"Bearer {token}".encode() for token in tokens}
+    assert set(request_ports) == expected | {b""}
+    assert all(len(ports) == 1 for ports in request_ports.values())
+    connections = {port for ports in request_ports.values() for port in ports}
+    assert 1 < len(connections) < len(request_ports)
 
 
 def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindings(
