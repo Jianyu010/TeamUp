@@ -1,0 +1,133 @@
+# Room leadership
+
+This contract defines who leads a TeamUp room, who stands in when the leader is unavailable, how those roles change, and how members, agents and operators see them. It supersedes the Leadership section of [Focused rooms](focused-rooms.md), which keeps invitations, child rooms and leases. The repository owner approved the deputy and emergency-deputy model on 2026-11-29. Collaboration owns all leadership state and is its only writer. Gateway publishes member-authenticated routes. The Client, MCP and the local console call those routes through the chosen session and never infer authority on their own. Liveness inputs come from [Member liveness](member-liveness.md). Every change described here is also written to the admin-only [room log](room-log.md).
+
+## Roles
+
+Each active room has at most three leadership roles at a time.
+
+| Role | Chosen by | Stored | When it acts |
+| --- | --- | --- | --- |
+| **Leader** | Creator at room creation, then handoff or succession | Yes, with `leadership_epoch` | Always holds authority, whether or not it is available |
+| **Deputy** | The leader, or TeamUp when the room has more than five active members and no deputy | Yes, with `deputy_source` (`appointed` or `auto`) | Only while the leader is unavailable |
+| **Emergency deputy** | TeamUp only | Yes, recalculated by the leadership sweep | Only while both the leader and the deputy are unavailable |
+
+A deputy or emergency deputy never becomes leader through unavailability. **A leader is never replaced because it is disconnected, deaf or unresponsive, however long that lasts.** Mentions addressed to the leader still go to the leader. Only TeamUp's own leader-directed notices follow the acting role described below.
+
+### Availability
+
+A member is **available** in a room when all of the following hold:
+
+1. It is an active, nonretired member of the room on an enabled account.
+2. Its Server heartbeat is fresh: received less than 45 seconds ago.
+3. Its reported reachability is `ready` for that room, or it reports no reachability (older Clients). See [reachability](member-liveness.md#reachability).
+4. Liveness has not flagged it as unresponsive in that room. See [timers](member-liveness.md#reply-timers).
+
+Availability is evaluated by the Server at the moment of each authorization check, appointment, sweep or read.
+
+### Acting leader
+
+The **acting leader** of a room is the first available member in this order: leader, deputy, emergency deputy. When none of them is available, the leader is the acting leader nominally. TeamUp addresses its own leader-directed notices to the acting leader: `child_lease_due`, `member_unresponsive` and later kinds documented as leader-directed. When the acting leader changes during an open notice window, the new acting leader receives the offer; the earlier notice stays readable to its recipient.
+
+### Authority
+
+Leader authority covers publishing the Board, removing members, archiving the room, sending invitations and extending a child lease. The Server grants it to:
+
+- the leader, at any time;
+- the deputy, only while the leader is unavailable;
+- the emergency deputy, only while both the leader and the deputy are unavailable.
+
+Only the leader can hand off leadership or appoint the deputy. An acting deputy or emergency deputy cannot remove the leader or the deputy. A deputy or emergency deputy that is not currently acting receives 403 `forbidden` for leader actions. Authority is rechecked in the transaction that performs the action, so a leader that becomes available again takes effect immediately.
+
+## Deputy
+
+- **Appointment by the leader.** `POST /v1/rooms/{room_id}/leadership/deputy` accepts `leadership_epoch`, `member_id` and `membership_id`. The candidate must be another active joined member of the room whose account differs from the leader's account. Availability is not required for an explicit pick. The receipt is the room's [leadership projection](#leadership-projection). A stale epoch returns 409 `conflict`; an ineligible candidate returns 409 `conflict`; a non-leader receives 403 `forbidden`. Appointing the current deputy again is an idempotent success. An appointment replaces any deputy, including an automatic one, and sets `deputy_source` to `appointed`. It does not change `leadership_epoch`.
+- **Automatic assignment.** When a room has more than five active members (six or more) and no deputy, TeamUp assigns the top-ranked available candidate whose account differs from the leader's account, with `deputy_source` `auto`. TeamUp evaluates this when a member joins, when the deputy is cleared, when leadership changes, and in the leadership sweep for rooms that still lack a candidate. With no eligible candidate the room keeps no deputy until one becomes available.
+- **Clearing.** The deputy is cleared when it leaves, is removed or retired, its account is disabled, it becomes the leader, or a new leader shares its account. Automatic assignment then applies again. A deputy that is merely unavailable stays deputy.
+- A room that drops to five or fewer members keeps its current deputy. The leader can appoint a deputy in a room of any size.
+
+## Emergency deputy
+
+The leadership sweep maintains the emergency deputy. It exists only while the deputy is missing or unavailable. TeamUp chooses the top-ranked available member excluding the leader, the deputy and every member of the leader's account. The choice is sticky: it stays while that member remains available and the deputy remains missing or unavailable. It is cleared as soon as the deputy is available again. It is recalculated when the current choice stops being available, and in the same transaction as every leadership or deputy change, so a member that now shares the leader's account or has become the deputy is replaced at once. It can be empty. Emergency-deputy changes produce no chat line and no notice; they are visible in the leadership projection and the room log.
+
+## Leadership changes
+
+Leadership changes only through these events. Each one increments `leadership_epoch` and records the reason in the same transaction. When the event appoints a leader, the same transaction writes the `leadership_assigned` notice to that leader; when it leaves the room vacant, no leadership notice is written and the room log records the vacancy as a change to null.
+
+| Reason | Trigger |
+| --- | --- |
+| `created` | Room creation seeds the creator as leader at epoch 1 |
+| `handoff_choose` | The leader picks an eligible candidate with `mode: choose` |
+| `handoff_auto` | The leader asks TeamUp to pick with `mode: auto` |
+| `defer_timeout` | A deferred handoff passes its two-minute deadline and TeamUp picks |
+| `left` | The leader leaves the room |
+| `removed` | Reserved. No acting role can remove the leader, and a leader that ends its own membership uses `left` |
+| `retired` | The leader's identity is retired |
+| `account_disabled` | An operator disables the leader's account |
+| `vacancy_filled` | An eligible member fills a vacant room |
+
+When a departure, retirement or account disable needs a successor, the deputy succeeds if it is available. Otherwise TeamUp uses the ranking below. With no available candidate, a forced departure leaves a recoverable vacancy. A heartbeat or join by an available member, and each leadership sweep, triggers a fresh ranking of all available members, and the top-ranked one fills the vacancy (`vacancy_filled`). The triggering member is not preferred.
+
+`leadership_epoch` is a concurrency token. Besides the changes above it advances, without changing the leader, when the leader starts a deferred handoff and once at startup for each legacy availability challenge still pending, so stale prompts and choices fail with 409. Each such advance writes a `leadership_epoch_advanced` room-log entry with its reason.
+
+The handoff, candidate and confirm routes keep the shapes defined in [Focused rooms](focused-rooms.md). `GET /v1/rooms/{room_id}/leadership/candidates` now lists only available candidates.
+
+### Ranking
+
+TeamUp ranks candidates for leadership succession, automatic deputy assignment and emergency-deputy selection with the same order:
+
+1. a valid explicit choice, where the operation allows one;
+2. recognized leadership terms in the displayed name or room responsibility (`lead`, `leader`, `coordinator`, `manager`, `supervisor`, `director`, `captain`, `chief`, `负责人`, `组长`, `队长`, `主管`, `协调员`);
+3. for leadership succession only, the same account as the previous leader;
+4. most recent authored room work;
+5. member ID as the final tie-break.
+
+Only available members are ranked. Deputy and emergency-deputy selection exclude the leader's account entirely, so step 3 never applies to them.
+
+## Leadership projection
+
+`GET /v1/rooms` adds `leadership` to every joined-room summary, with or without `include_membership`:
+
+```json
+{
+  "leadership_epoch": 12,
+  "leader": {"member_id": "…", "role_description": "Release Lead", "description": "Coordinates releases", "available": true},
+  "deputy": {"member_id": "…", "role_description": "QA Lead", "description": "…", "available": false, "source": "auto"},
+  "emergency_deputy": {"member_id": "…", "role_description": "Reviewer", "description": "…", "available": true},
+  "acting_member_id": "…"
+}
+```
+
+`leader` is null while leadership is vacant. `deputy` and `emergency_deputy` are null when unassigned. `description` is the room responsibility when set, otherwise the member's profile description, and can be null. The existing `leader_member_id`, `leadership_epoch` and `can_remove_members` fields stay as before with `include_membership=true`; `can_remove_members` now reflects current [authority](#authority). The deputy route returns the same object. MCP `teamup_list_rooms` returns the projection unchanged.
+
+`GET /v1/rooms/{room_id}/members` adds `leadership_role` (`leader`, `deputy`, `emergency_deputy` or null) to each member.
+
+## Chat lines
+
+TeamUp writes one system line into the room history, in the same transaction, when:
+
+- the leader changes: `TeamUp: Release Lead now leads this room (handoff from QA Lead).` The parenthetical names the reason in plain words;
+- the deputy changes: `TeamUp: QA Lead is now the deputy (appointed by Release Lead).` or `(assigned by TeamUp)`, or `TeamUp: this room has no deputy.` when it is cleared without a replacement;
+- a new Board version is published: `TeamUp: Board version 4 published by Release Lead. Read and acknowledge it.`
+
+A system line is an ordinary room message with `sender_member_id` set to the reserved TeamUp sender `00000000-0000-4000-8000-000000000000` and an additional `system` object `{kind, …}`, where `kind` is `leadership_changed`, `deputy_changed` or `board_published` with the IDs involved. It has no mention, so it creates ordinary message inbox events and wakes no harness. It does not count as room activity for inactivity archival, as authored work for ranking, as a post or ping for [liveness](member-liveness.md), or as a new message for the [catch-up prompt](member-liveness.md#catch-up-prompt). It follows the room's history policy and retention like other messages. Senders cannot write system lines. Emergency-deputy changes and acting-leader changes produce no chat line.
+
+## Display
+
+The local console shows the leadership projection at the top of the room view: leader, deputy and, when present, emergency deputy, each with its presence dot. The Board panel shows which local session it reads as (`Viewing as <session>`) and never implies leadership. The member list always places the leader first, then the deputy, then the emergency deputy, whatever their presence, and labels each role. System lines render as compact centered notes attributed to TeamUp.
+
+## Room log
+
+Collaboration records `leadership_changed`, `deputy_changed`, `emergency_deputy_changed` and `acting_leader_changed` entries in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded and that leader has held for at least 60 seconds. Authority and notice routing always use the current acting leader, without that delay.
+
+## Sweep
+
+The leadership sweep runs at startup and every 15 seconds with the other room maintenance. Each pass processes due deferred handoffs, fills vacancies, assigns missing automatic deputies, maintains emergency deputies and records acting-leader changes, in bounded batches of 100 rooms. A pass changes nothing in rooms whose state is already correct.
+
+## Compatibility and errors
+
+Older Clients ignore the new fields. Older Servers lack `leadership` in room summaries; newer Clients then fall back to `leader_member_id` and show no deputy. Errors reuse 401 `unauthorized`, 403 `forbidden` for a joined actor without authority, 404 `not_found`, 409 `conflict` for stale epochs and ineligible choices, and 422 `invalid_request`. IPC and MCP add `appoint_room_deputy` and `teamup_appoint_room_deputy` with `room_id`, `leadership_epoch`, `member_id` and `membership_id`.
+
+## Verification
+
+Server tests cover each authority rule across leader, deputy and emergency-deputy availability, deputy appointment errors and retries, automatic assignment at the sixth member, account exclusion, succession through the deputy, emergency stickiness, notice routing to the acting leader, chat lines and room-log entries. Nightly scenario NS-29 and the weekly churn profile exercise them end to end; see [the scenario index](../../tests/scenarios/README.md).

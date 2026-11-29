@@ -107,6 +107,20 @@ def _linked_room_fields(room: dict) -> dict:
     return {field: room[field] for field in ("parent_room_id", "created_at", "expires_at") if field in room}
 
 
+_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing")
+
+
+def _valid_reachability(value: object) -> bool:
+    """A Server reachability report (member-liveness.md#reachability); null means none."""
+    if not isinstance(value, dict) or set(value) != {"state", "rooms"}:
+        return False
+    rooms = value["rooms"]
+    return value["state"] in _REACHABILITY_STATES and (
+        rooms is None
+        or isinstance(rooms, list) and len(rooms) <= 500 and all(is_uuid(room) for room in rooms)
+    )
+
+
 def _member_with_presence(member: dict, presence: dict[str, dict]) -> dict:
     identifier = member["member_id"]
     return {
@@ -587,6 +601,8 @@ class ConsoleReader:
                     "observed_at": observed_at,
                     "age_ms": age,
                 }
+                if state == "online" and _valid_reachability(reachability := member.get("reachability")):
+                    observation["reachability"] = reachability
                 if include_uptime and state == "online":
                     since = member.get("online_since")
                     duration = member.get("online_for_ms")

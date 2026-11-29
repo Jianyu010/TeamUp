@@ -393,6 +393,25 @@ class _RoomCommand(_SyncRetirement):
         return self
 
 
+class _Reachability(_Body):
+    state: Literal["ready", "disabled", "no_driver", "restricted", "failing"]
+    rooms: Annotated[
+        list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
+        Field(max_length=500, json_schema_extra={"uniqueItems": True}),
+    ] | None
+
+    @field_validator("rooms")
+    @classmethod
+    def distinct_rooms(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("List each room at most once")
+        return value
+
+
+class _Heartbeat(_Body):
+    reachability: _Reachability
+
+
 class _OpenDM(_Body):
     member_id: _Identifier
 
@@ -826,10 +845,11 @@ class Gateway:
         ) -> dict:
             return collaboration.retire_member(token, member_id, **(body.model_dump() if body else {}))
 
-        @app.post("/v1/presence/heartbeat", dependencies=[Depends(_reject_body)])
-        def heartbeat(token: _Bearer) -> dict:
-            collaboration.record_leadership_heartbeat(token)
-            return presence.heartbeat(token)
+        @app.post("/v1/presence/heartbeat", dependencies=[Depends(_optional_object)])
+        def heartbeat(token: _Bearer, body: _Heartbeat | None = None) -> dict:
+            reachability = None if body is None else body.reachability.model_dump()
+            collaboration.record_leadership_heartbeat(token, reachability)
+            return presence.heartbeat(token, reachability)
 
         @app.get("/v1/presence", dependencies=[Depends(_reject_body)])
         def read_presence(token: _Bearer, response: Response) -> dict:

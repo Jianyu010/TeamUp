@@ -3,6 +3,24 @@ const labels = {online: "Online", offline: "Offline", unknown: "Unknown"};
 const heartbeatLifetime = 45_000;
 const expiryTimers = new WeakMap();
 const nameOrder = new Intl.Collator(undefined, {sensitivity: "base"});
+// Tooltips for an online member TeamUp cannot wake (member-liveness.md#display).
+const deafReasons = {
+  disabled: "Online, but wake is turned off for this session",
+  no_driver: "Online, but nothing is attached that TeamUp could wake",
+  restricted: "Online, but wake admits only selected senders",
+  failing: "Online, but the last 3 wake attempts failed",
+};
+const roomExcluded = "Online, but wake is not permitted in this room";
+
+export function deafReason(reachability, roomId) {
+  if (!reachability || typeof reachability !== "object") return null;
+  if (Object.hasOwn(deafReasons, reachability.state)) return deafReasons[reachability.state];
+  if (reachability.state === "ready" && typeof roomId === "string" && Array.isArray(reachability.rooms) &&
+      !reachability.rooms.some((room) => String(room).toLowerCase() === roomId.toLowerCase())) {
+    return roomExcluded;
+  }
+  return null;
+}
 
 function element(tag, text, css) {
   const item = document.createElement(tag);
@@ -13,10 +31,11 @@ function element(tag, text, css) {
 
 function setPresence(badge, state) {
   badge.dataset.presence = state;
+  if (state !== "online") delete badge.dataset.reachability;
   badge.textContent = labels[state];
 }
 
-function presenceBadge(observation, requestedAt) {
+function presenceBadge(observation, requestedAt, roomId) {
   const badge = element("span", "", "presence");
   const observed = Date.parse(observation?.observed_at);
   const age = observation?.age_ms;
@@ -27,9 +46,12 @@ function presenceBadge(observation, requestedAt) {
     if (deadline <= performance.now()) state = "unknown";
     else badge.dataset.deadline = String(deadline);
   }
+  const reason = state === "online" ? deafReason(observation.reachability, roomId) : null;
+  if (reason) badge.dataset.reachability = "deaf";
   if (state !== "unknown") {
     const seconds = Math.floor((age + performance.now() - requestedAt) / 1000);
-    badge.title = "Last heartbeat " + seconds + "s ago at refresh" +
+    badge.title = (state === "online" ? (reason ?? "Online") + " · " : "") +
+      "Last heartbeat " + seconds + "s ago at refresh" +
       (Number.isFinite(observed) ? " · " + new Date(observed).toLocaleString() : "");
   }
   setPresence(badge, state);
@@ -324,7 +346,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     policyChanged();
   }
 
-  function render(result, started) {
+  function render(result, started, roomId) {
     page = result;
     const directory = result.state === "directory_only";
     const ready = result.state === "ready";
@@ -350,7 +372,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
       existing.delete(member.id);
       entry.button.setAttribute("aria-expanded", String(selected === entry.button));
-      entry.badge = presenceBadge(member.presence, started);
+      entry.badge = presenceBadge(member.presence, started, roomId);
       entry.button.dataset.label = names[index].label;
       entry.button.replaceChildren(names[index].view, entry.badge);
       const action = directory ? null : actionFor?.(member);
@@ -397,9 +419,9 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
       const result = await read("/api/room-members", scope);
-      if (request === pending) render(result, started);
+      if (request === pending) render(result, started, scope.room);
     } catch {
-      if (request === pending) render({state: "unavailable", members: []}, started);
+      if (request === pending) render({state: "unavailable", members: []}, started, scope.room);
     } finally {
       if (request === pending) request = null;
     }
