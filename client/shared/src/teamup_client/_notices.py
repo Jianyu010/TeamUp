@@ -84,6 +84,26 @@ class NoticeStore:
                     PRIMARY KEY (binding_scope, event_id)
                 ) WITHOUT ROWID
             """)
+            # Client-generated notices, such as the catch-up prompt, named by an
+            # ordinary inbox event ID that no other local row uses.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS local_notices (
+                    binding_scope TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (binding_scope, event_id)
+                ) WITHOUT ROWID
+            """)
+            # The last time each binding heard from the Server, so a restart can
+            # tell how long the binding was offline.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS binding_contacts (
+                    binding_scope TEXT NOT NULL PRIMARY KEY,
+                    last_contact REAL NOT NULL
+                ) WITHOUT ROWID
+            """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(notices)")}
             for name, definition in _DELIVERY_COLUMNS.items():
                 if name not in columns:
@@ -281,6 +301,32 @@ class NoticeStore:
             )
         return inserted.rowcount == 1
 
+    def record_local_notice(self, scope, notice):
+        with self._db:
+            inserted = self._db.execute(
+                """
+                INSERT INTO local_notices (binding_scope, event_id, kind, payload)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (binding_scope, event_id) DO NOTHING
+                """,
+                (scope, notice["event_id"], notice["kind"], json.dumps(notice)),
+            )
+        return inserted.rowcount == 1
+
+    def last_contact(self, scope):
+        row = self._db.execute(
+            "SELECT last_contact FROM binding_contacts WHERE binding_scope = ?", (scope,)
+        ).fetchone()
+        return row and row[0]
+
+    def save_contact(self, scope, at):
+        with self._db:
+            self._db.execute(
+                "INSERT INTO binding_contacts VALUES (?, ?) ON CONFLICT (binding_scope) "
+                "DO UPDATE SET last_contact = excluded.last_contact",
+                (scope, at),
+            )
+
     def pending_room_notices(self, scope):
         return [
             json.loads(payload)
@@ -323,9 +369,12 @@ class NoticeStore:
                 UNION ALL
                 SELECT event_id, room_id, NULL, NULL, NULL, kind, payload
                 FROM room_control_notices WHERE binding_scope = ? AND event_id > ?
+                UNION ALL
+                SELECT event_id, NULL, NULL, NULL, NULL, kind, payload
+                FROM local_notices WHERE binding_scope = ? AND event_id > ?
             ) ORDER BY event_id LIMIT ?
             """,
-            (scope, after, scope, after, scope, after, scope, after, limit),
+            (scope, after, scope, after, scope, after, scope, after, scope, after, limit),
         )
         rows = []
         for event_id, room_id, dm_id, message_id, sender, kind, payload in cursor:
@@ -369,6 +418,11 @@ class NoticeStore:
             )
             self._db.executemany(
                 "UPDATE room_control_notices SET delivered = 1 "
+                "WHERE binding_scope = ? AND event_id = ?",
+                addresses,
+            )
+            self._db.executemany(
+                "UPDATE local_notices SET delivered = 1 "
                 "WHERE binding_scope = ? AND event_id = ?",
                 addresses,
             )
