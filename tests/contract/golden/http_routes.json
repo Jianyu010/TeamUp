@@ -65,6 +65,7 @@
   "POST /v1/rooms/{room_id}/archive",
   "POST /v1/rooms/{room_id}/board",
   "POST /v1/rooms/{room_id}/board/ack",
+  "POST /v1/rooms/{room_id}/check-in",
   "POST /v1/rooms/{room_id}/children",
   "POST /v1/rooms/{room_id}/invitations",
   "POST /v1/rooms/{room_id}/join",

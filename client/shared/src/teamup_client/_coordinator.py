@@ -166,6 +166,12 @@ OPERATIONS = {
     "confirm_room_leadership": Operation(
         "POST", "/rooms/{room_id}/leadership/confirm", LEADERSHIP
     ),
+    "check_in": Operation(
+        "POST",
+        "/rooms/{room_id}/check-in",
+        {**ROOM, "status": partial(is_string, limit=280)},
+        {"eta": lambda value: value is None or partial(is_string, limit=64)(value)},
+    ),
     "join_room": Operation("POST", "/rooms/{room_id}/join", ROOM, {"client_request_id": MESSAGE_KEY}),
     "leave_room": Operation("POST", "/rooms/{room_id}/leave", ROOM, {"client_request_id": MESSAGE_KEY}),
     "list_room_members": Operation("GET", "/rooms/{room_id}/members", ROOM),

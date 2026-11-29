@@ -32,6 +32,7 @@ from uuid import UUID, uuid4
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError
 
+from . import liveness as _liveness
 from ._room_changes import (
     begin_room_change_group,
     cursor_key,
@@ -49,6 +50,7 @@ from ._room_changes import (
 from ._room_changes import (
     server_generation as _server_generation,
 )
+from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
 
 _LOGGER = logging.getLogger(__name__)
@@ -1546,6 +1548,7 @@ class Collaboration:
         task_stall_after: int | None = None,
         task_reminder_interval: int | None = None,
         clock: Callable[[], datetime] | None = None,
+        liveness: LivenessPolicy | None = None,
     ):
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
@@ -1560,6 +1563,15 @@ class Collaboration:
         self._task_stall_after = task_stall_after
         self._task_reminder_interval = task_reminder_interval
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._liveness = Liveness(
+            liveness or LivenessPolicy(),
+            LivenessHost(
+                presence=self._liveness_presence,
+                alert_recipients=self._liveness_alert_recipients,
+                add_notice=self._liveness_notice,
+                write_log=self._liveness_log,
+            ),
+        )
         self._scan_cursor = ""
         self._db_path = Path(db_path).resolve()
         self._write_lock = Lock()
@@ -1767,6 +1779,11 @@ class Collaboration:
                 """
             )
 
+            if "detail" not in {
+                row["name"] for row in connection.execute("PRAGMA table_info(room_control_notices)")
+            }:
+                connection.execute("ALTER TABLE room_control_notices ADD COLUMN detail TEXT")
+            Liveness.initialize(connection)
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
             # A queued legacy prompt becomes stale when its epoch advances.
@@ -3568,6 +3585,14 @@ class Collaboration:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             now = _utc_micros(self._now_datetime())
+            previous = connection.execute(
+                "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+            ).fetchone()
+            self._liveness.observe_heartbeat(
+                connection, member_id, None if previous is None else previous["observed_at"], now,
+                reachable=self._liveness_reachable(connection, None, member_id),
+                fresh_micros=_HEARTBEAT_MICROS,
+            )
             connection.execute(
                 """
                 INSERT INTO leadership_heartbeats (member_id, observed_at) VALUES (?, ?)
@@ -3989,6 +4014,7 @@ class Collaboration:
             """,
             (member_id, room_id),
         )
+        _liveness.forget_membership(connection, room_id, member_id)
         if not notify:
             return None
         event_id = _next_id(connection, "event_id")
@@ -4246,7 +4272,10 @@ class Collaboration:
             room = _room_member(connection, room_id, member_id)
             if room["archived_at"] is not None:
                 return json.loads(room["archive_roster"])
-            return self._room_roster(connection, room_id, include_membership)
+            members = self._room_roster(connection, room_id, include_membership)
+            if include_membership:
+                self._liveness.roster_fields(connection, room_id, members)
+            return members
 
     @staticmethod
     def _room_roster(
@@ -4688,6 +4717,7 @@ class Collaboration:
         _record_activity(
             connection, room_id, "message", sender, created_at, message_id
         )
+        self._liveness.room_message(connection, room_id, sender, message_id, targets, stamp)
         for recipient in recipients:
             connection.execute(
                 """
@@ -4770,6 +4800,7 @@ class Collaboration:
             message = self._write_dm(
                 connection, dm_id, sender, peer, client_message_id, text
             )
+            self._liveness.activity(connection, sender, _utc_micros(self._now_datetime()))
         self._notify((peer,))
         return message
 
@@ -4858,6 +4889,7 @@ class Collaboration:
             message = self._write_dm(
                 connection, dm_id, sender, member_id, str(uuid4()), text
             )
+            self._liveness.activity(connection, sender, _utc_micros(self._now_datetime()))
             connection.execute(
                 """
                 INSERT INTO room_invitation_requests (
@@ -5147,6 +5179,7 @@ class Collaboration:
                     targets, now_datetime,
                 )
             _add_task_event(connection, task_id, member_id, "created", now)
+            self._liveness.post(connection, room_id, member_id, _utc_micros(now_datetime))
             connection.execute(
                 """
                 INSERT INTO task_retries (
@@ -5275,6 +5308,7 @@ class Collaboration:
                 (now, now, task_id),
             )
             _add_task_event(connection, task_id, member_id, "joined", now)
+            self._liveness.post(connection, room_id, member_id, _utc_micros(_parse_rfc3339(now)))
             joined = _task_row(connection, room_id, task_id)
             if joined is None:
                 raise CollaborationError("not_found")
@@ -5328,6 +5362,7 @@ class Collaboration:
                 (now, now, task_id),
             )
             _add_task_event(connection, task_id, member_id, "progress", now, note)
+            self._liveness.post(connection, room_id, member_id, _utc_micros(_parse_rfc3339(now)))
             connection.execute(
                 """
                 DELETE FROM task_reminders
@@ -5378,6 +5413,7 @@ class Collaboration:
                 (now, now, task_id),
             )
             _add_task_event(connection, task_id, member_id, "finished", now)
+            self._liveness.post(connection, room_id, member_id, _utc_micros(_parse_rfc3339(now)))
             connection.execute(
                 "DELETE FROM task_reminders WHERE task_id = ?", (task_id,)
             )
@@ -5467,6 +5503,8 @@ class Collaboration:
                     continue
                 stalled_since = _rfc3339(stalled_at)
                 for member_id in _task_reminder_recipients(connection, task):
+                    if _liveness.suppresses_reminders(connection, task["room_id"], member_id):
+                        continue
                     previous = connection.execute(
                         """
                         SELECT claimed_at FROM task_reminders
@@ -5823,6 +5861,7 @@ class Collaboration:
         *,
         leadership_epoch: int | None = None,
         expires_at: str | None = None,
+        detail: dict | None = None,
     ) -> int:
         """Record a control notice in the transaction that changed the room."""
         if leadership_epoch is not None or expires_at is not None:
@@ -5840,10 +5879,13 @@ class Collaboration:
         connection.execute(
             """
             INSERT INTO room_control_notices (
-                notice_id, member_id, room_id, kind, text, leadership_epoch, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                notice_id, member_id, room_id, kind, text, leadership_epoch, expires_at, detail
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (notice_id, member_id, room_id, kind, text, leadership_epoch, expires_at),
+            (
+                notice_id, member_id, room_id, kind, text, leadership_epoch, expires_at,
+                None if detail is None else json.dumps(detail),
+            ),
         )
         return notice_id
 
@@ -5860,7 +5902,8 @@ class Collaboration:
             now = _utc_micros(self._now_datetime())
             rows = connection.execute(
                 """
-                SELECT n.notice_id, n.kind, n.room_id, n.text, n.leadership_epoch, n.expires_at
+                SELECT n.notice_id, n.kind, n.room_id, n.text, n.leadership_epoch, n.expires_at,
+                    n.detail
                 FROM room_control_notices AS n
                 JOIN room_members rm ON rm.room_id = n.room_id AND rm.member_id = n.member_id
                 JOIN rooms r ON r.room_id = n.room_id
@@ -5887,12 +5930,16 @@ class Collaboration:
                 """,
                 (member_id, after, now, now, limit),
             )
-            return {
-                "notices": [
-                    {key: value for key, value in dict(row).items() if value is not None}
-                    for row in rows
-                ]
-            }
+            notices = []
+            for row in rows:
+                notice = {
+                    key: value for key, value in dict(row).items()
+                    if value is not None and key != "detail"
+                }
+                if row["detail"] is not None:
+                    notice = {**json.loads(row["detail"]), **notice}
+                notices.append(notice)
+            return {"notices": notices}
 
     def ack_room_notice(self, token: str, notice_id: int) -> dict:
         with self._transaction(write=True) as connection:
@@ -5910,8 +5957,96 @@ class Collaboration:
                 raise CollaborationError("not_found")
         return {"notice_id": notice_id}
 
+    def _liveness_reachable(
+        self, connection: sqlite3.Connection, room_id: str | None, member_id: str
+    ) -> bool:
+        """Reachability hook for Liveness: whether the member's Client can be woken.
+
+        TODO(#161): use the reachability stored beside the leadership heartbeat
+        (``_member_reachable``). Until then every Client counts as reachable, the
+        documented behavior for Clients that send no report.
+        """
+        return True
+
+    def _liveness_presence(
+        self, connection: sqlite3.Connection, room_id: str | None, member_id: str, now: int
+    ) -> _liveness.Presence:
+        """The single availability probe Liveness uses: offline, deaf or available."""
+        heartbeat = connection.execute(
+            "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+        ).fetchone()
+        if (
+            heartbeat is None
+            or now - heartbeat["observed_at"] >= _HEARTBEAT_MICROS
+            or _available_member(connection, member_id) is None
+        ):
+            return "offline"
+        if not self._liveness_reachable(connection, room_id, member_id):
+            return "deaf"
+        return "available"
+
+    @staticmethod
+    def _liveness_alert_recipients(
+        connection: sqlite3.Connection, room_id: str, member_id: str, now: int
+    ) -> list[str]:
+        """Who receives ``member_unresponsive`` about ``member_id`` in the room.
+
+        TODO(#162): return ``_acting_room_leader(connection, room_id, now)`` and,
+        when that is the flagged member, the next acting role.
+        """
+        state = _room_leader(connection, room_id)
+        leader = None if state is None else state["leader_member_id"]
+        if leader is None or leader == member_id or not _active_room_member(connection, room_id, leader):
+            return []
+        return [leader]
+
+    def _liveness_notice(
+        self, connection: sqlite3.Connection, member_id: str, room_id: str, kind: str,
+        text: str, detail: dict,
+    ) -> int:
+        return self._add_room_notice(connection, member_id, room_id, kind, text, detail=detail)
+
+    @staticmethod
+    def _liveness_log(
+        connection: sqlite3.Connection, room_id: str, kind: str, actor: str | None,
+        subject: str | None, detail: dict,
+    ) -> None:
+        """Room-log shim for Liveness entries.
+
+        TODO(#160): write through the room-log helper in this transaction.
+        """
+
+    def check_in(self, token: str, room_id: str, status: object, eta: object = None) -> dict:
+        try:
+            status_text, eta_text = _liveness.validate_check_in(status, eta)
+        except LivenessError as error:
+            raise CollaborationError(error.code) from None
+        with self._transaction(write=True) as connection:
+            member_id = _member(connection, token)["member_id"]
+            membership = _room_member(connection, room_id, member_id, active=True)
+            _require_current_board(membership)
+            try:
+                return self._liveness.check_in(
+                    connection, room_id, member_id, status_text, eta_text,
+                    _utc_micros(self._now_datetime()),
+                )
+            except LivenessError as error:
+                raise CollaborationError(error.code) from None
+
+    def sweep_liveness(self) -> bool:
+        """Advance one bounded page of due liveness records and alerts."""
+        if not self._liveness.policy.enabled:
+            return False
+        with self._transaction(write=True) as connection:
+            result = self._liveness.sweep(connection, _utc_micros(self._now_datetime()))
+        self._notify(result.notified)
+        return result.more_due
+
     def maintain_rooms(self) -> bool:
-        sweeps = (self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership)
+        sweeps = (
+            self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership,
+            self.sweep_liveness,
+        )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
 

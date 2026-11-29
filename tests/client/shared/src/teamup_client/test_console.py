@@ -1316,3 +1316,30 @@ def test_account_check_can_recover_after_transport_closes():
         assert failed.value.code == "unavailable"
 
     asyncio.run(scenario())
+
+
+def test_room_members_pass_liveness_fields_through():
+    async def scenario():
+        upstream = RosterUpstream()
+        liveness = {
+            "stage": "flagged", "since": "2026-11-28T15:45:00Z", "message_id": 6918,
+            "pending_pings": 2, "cause": "no_reply", "quiet_since": "2026-11-28T15:30:00Z",
+            "last_check_in": None,
+        }
+
+        async def request(method, path, token, *, query=None):
+            if path.endswith("/tasks"):
+                return {"tasks": [], "next_after": None}
+            result = await upstream(method, path, token, query=query)
+            if path.endswith(f"/rooms/{ROOM}/members"):
+                for member in result["members"]:
+                    if member["member_id"] == BACKEND:
+                        member["liveness"] = liveness
+            return result
+
+        roster = await ConsoleReader(sessions, request).room_members("primary", ROOM)
+        by_id = {member["id"]: member for member in roster["members"]}
+        assert by_id[BACKEND]["liveness"] == liveness
+        assert all("liveness" not in member for key, member in by_id.items() if key != BACKEND)
+
+    asyncio.run(scenario())

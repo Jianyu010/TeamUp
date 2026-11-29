@@ -220,6 +220,14 @@ class _ExtendRoomLease(_Body):
     ]
 
 
+class _CheckIn(_Body):
+    status: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=280)]
+    eta: (
+        Annotated[str, StringConstraints(strict=True, pattern=f"^{_TIMESTAMP_PATTERN}$")]
+        | None
+    ) = None
+
+
 class _LeadershipEpoch(_Body):
     leadership_epoch: Annotated[int, Field(strict=True, gt=0)]
 
@@ -938,6 +946,12 @@ class Gateway:
             return collaboration.extend_room_lease(
                 token, room_id, body.seconds, body.expected_expires_at
             )
+
+        @app.post(
+            "/v1/rooms/{room_id}/check-in", dependencies=[Depends(_require_utf8)]
+        )
+        def check_in(token: _Bearer, room_id: _Identifier, body: _CheckIn) -> dict:
+            return collaboration.check_in(token, room_id, body.status, body.eta)
 
         @app.get(
             "/v1/rooms/{room_id}/leadership/candidates",

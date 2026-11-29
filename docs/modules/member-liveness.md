@@ -90,7 +90,9 @@ Then Liveness sends one `idle_check` notice to the member, addressed to the most
 
 > TeamUp idle check · You have been quiet for 60+ min in "R2 Tool-Providers" and "DM113 HQ". Call teamup_check_in with one line on what you are doing, or "available". If you do not answer within 10 minutes, the leaders of those rooms are notified.
 
-If the member has no activity within the idle grace (default 10 minutes) while still online, Liveness flags it in the listed rooms with cause `idle` and queues alerts. Any activity clears the idle record and starts a new window. An offline member receives no idle check.
+The `idle_check` notice carries `room_id`, `room_ids` (the listed rooms, most recent first) and `due_at`.
+
+If the member has no activity within the idle grace (default 10 minutes) while still online, Liveness flags it in the listed rooms with cause `idle` and queues alerts. Any activity clears the idle record, starts a new window and ends an `idle` flag in a room without an unanswered message; an `idle` flag over an unanswered message ends, like any flag, with a post in that room. An offline member receives no idle check.
 
 ## Check-in
 
@@ -105,11 +107,11 @@ The receipt is `{room_id, at}`. A retry with the same body within 60 seconds ret
 
 ## Alerts
 
-When a member is flagged, Liveness queues the member for an alert in that room. Each pass of the sweep sends at most one `member_unresponsive` notice per room per recipient within the alert interval (default 10 minutes), listing every member queued since that recipient's last alert. Recipients are the room's [acting leader](leadership.md#acting-leader) and, for the `no_reply` cause, the sender of the oldest unanswered message. A recipient never receives an alert about itself; when the acting leader is the flagged member, the next acting role receives it. The notice text lists member names, causes and elapsed times, without message bodies.
+When a member is flagged, Liveness queues the member for an alert in that room. Each pass of the sweep sends at most one `member_unresponsive` notice per room per recipient within the alert interval (default 10 minutes), listing every member queued since that recipient's last alert. Recipients are the room's [acting leader](leadership.md#acting-leader) and, for the `no_reply` cause, the sender of the oldest unanswered message. A recipient never receives an alert about itself; when the acting leader is the flagged member, the next acting role receives it. The notice text lists member names, causes and elapsed times, without message bodies, and the notice carries `room_id` and `member_ids`.
 
 ## Roster fields
 
-`GET /v1/rooms/{room_id}/members` with `include_membership=true` adds `liveness` to each member: `{stage, since, message_id, pending_pings, last_check_in}`. `stage` is `clear`, `waiting`, `checked` or `flagged`. `since` is when the current stage began, or null for `clear`. `last_check_in` is `{status, eta, at}` or null. Every current room member can read these fields.
+`GET /v1/rooms/{room_id}/members` with `include_membership=true` adds `liveness` to each member: `{stage, since, message_id, pending_pings, cause, quiet_since, last_check_in}`. `stage` is `clear`, `waiting`, `checked` or `flagged`. `since` is when the current stage began, or null for `clear`. `cause` is the flag cause (`no_reply`, `idle`, `deaf` or `offline`) while `flagged`, otherwise null. `quiet_since` is when the oldest unanswered message arrived, or the member's last activity for an `idle` flag without one; it is null for `clear` and lets displays show "No reply to msg-6918 for 17 min". `last_check_in` is `{status, eta, at}` or null. Every current room member can read these fields.
 
 ## Notices
 

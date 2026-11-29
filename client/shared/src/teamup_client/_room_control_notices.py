@@ -12,7 +12,11 @@ _KNOWN_KINDS = frozenset({
     "leadership_assigned",
     "leadership_challenge",
     "leadership_deferred",
+    "liveness_check",
+    "idle_check",
+    "member_unresponsive",
 })
+LIVENESS_KINDS = frozenset({"liveness_check", "idle_check", "member_unresponsive"})
 EPOCH_KINDS = frozenset({"leadership_challenge", "leadership_deferred"})
 LEADER_KINDS = EPOCH_KINDS | {"child_lease_due", "leadership_assigned"}
 OBSOLETE_CODES = ("not_found", "not_registered", "unauthorized", "forbidden", "room_archived")
@@ -22,6 +26,30 @@ _BRIEFED = 50
 def wakes_harness(kind) -> bool:
     """Only a kind with a delivery rule may wake; any other kind stays local."""
     return kind in _KNOWN_KINDS
+
+
+def _uuid_list(value, limit) -> bool:
+    return isinstance(value, list) and len(value) <= limit and all(is_uuid(item) for item in value)
+
+
+_LIVENESS_FIELDS = {
+    "message_id": lambda value: is_integer(value, 1, _MAX_ID),
+    "sender_member_id": is_uuid,
+    "due_at": lambda value: is_string(value, 64),
+    "room_ids": lambda value: _uuid_list(value, 5),
+    "member_ids": lambda value: _uuid_list(value, 500),
+}
+
+
+def _liveness_fields(notice) -> dict:
+    """Keep the metadata of a liveness notice; reject a malformed one."""
+    fields = {}
+    for name, valid in _LIVENESS_FIELDS.items():
+        if name in notice:
+            if not valid(notice[name]):
+                raise unavailable()
+            fields[name] = notice[name]
+    return fields
 
 
 def leadership_notice_is_current(ranking, notice) -> bool:
@@ -126,6 +154,8 @@ async def drain_room_notices(request, token, record) -> bool:
                     if not is_string(notice["expires_at"], 64):
                         raise unavailable()
                     entry["expires_at"] = notice["expires_at"]
+                if kind in LIVENESS_KINDS:
+                    entry.update(_liveness_fields(notice))
             else:
                 entry = {"event_id": after, **{
                     key: value for key, value in notice.items() if key != "notice_id"
