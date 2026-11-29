@@ -32,7 +32,7 @@ The log stores metadata only. It never stores message bodies, Board text, task t
 | `leadership_changed` | new leader or null | `{from, to, reason, leadership_epoch}` with reasons from [Room leadership](leadership.md#leadership-changes) |
 | `deputy_changed` | new deputy or null | `{from, to, source, reason, leadership_epoch}`; `source` is `appointed`, `auto` or `cleared`; `reason` is `appointed`, `auto_assigned`, `left`, `removed`, `retired`, `account_disabled`, `became_leader` or `same_account_as_leader` |
 | `emergency_deputy_changed` | new emergency deputy or null | `{from, to, reason, leadership_epoch}`; `reason` is `deputy_unavailable`, `previous_unavailable`, `deputy_available`, `leadership_changed` or `ineligible` |
-| `acting_leader_changed` | new acting leader | `{from, to, reason, leadership_epoch}`; `reason` is `leader_unavailable`, `leader_available`, `deputy_unavailable`, `deputy_available` or `leadership_changed` |
+| `acting_leader_changed` | new acting leader | `{from, to, reason, leadership_epoch}`; `reason` is `leader_unavailable`, `leader_available`, `deputy_unavailable`, `deputy_available`, `emergency_deputy_unavailable`, `emergency_deputy_available`, `leadership_changed` or `role_changed` (a deputy or emergency deputy was appointed, replaced or cleared) |
 | `leadership_epoch_advanced` | leader | `{reason, leadership_epoch}`; `reason` is `handoff_deferred` or `legacy_challenge_cleared` |
 | `child_created` | creator | `{child_room_id, expires_at}` |
 | `lease_extended` | actor | `{expires_at}` |
@@ -53,7 +53,7 @@ The Admin Console shows a **Room log** panel beside the Timeline. Each row shows
 
 ## Retention
 
-Entries are retained with their room. The room maintenance sweep keeps the newest 10,000 entries of each room and deletes older ones, so a room that churns cannot grow its log without bound. Writers are also damped at the source. The sweep replaces an emergency deputy for unavailability only after it has been unavailable for at least 60 seconds, so the stored state, and therefore its entry, does not flap. The acting leader is derived rather than stored; see the exception below. Liveness writes at most a fixed number of entries per member per timer cycle.
+Entries are retained with their room. The room maintenance sweep keeps the newest 10,000 entries of each room and deletes older ones, so a room that churns cannot grow its log without bound. Writers are also damped at the source. The sweep changes the emergency deputy for availability reasons only after the triggering state has held for at least 60 seconds (see [Room leadership](leadership.md#emergency-deputy)), so availability flapping produces no entries; changes caused by membership or leadership events are immediate and therefore as frequent as those events. The acting leader is derived rather than stored; see the exception below. Liveness writes at most a fixed number of entries per member per timer cycle.
 
 ## Migration
 
