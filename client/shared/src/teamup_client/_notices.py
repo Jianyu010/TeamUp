@@ -301,13 +301,18 @@ class NoticeStore:
             )
         return inserted.rowcount == 1
 
-    def record_local_notice(self, scope, notice):
+    def record_local_notice(self, scope, notice, replace=False):
+        """Insert once; `replace` updates a row this notice explicitly supersedes."""
+        conflict = (
+            "DO UPDATE SET kind = excluded.kind, payload = excluded.payload, delivered = 0"
+            if replace else "DO NOTHING"
+        )
         with self._db:
             inserted = self._db.execute(
-                """
+                f"""
                 INSERT INTO local_notices (binding_scope, event_id, kind, payload)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT (binding_scope, event_id) DO NOTHING
+                ON CONFLICT (binding_scope, event_id) {conflict}
                 """,
                 (scope, notice["event_id"], notice["kind"], json.dumps(notice)),
             )

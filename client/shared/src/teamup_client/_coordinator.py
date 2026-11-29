@@ -1553,7 +1553,7 @@ class Coordinator:
                 if backlog is not None:
                     assert contact is not None
                     if contact.resumed(since, opened, self._clock(), backlog):
-                        session.harness_changed.set()
+                        self._record_catch_up(session)
                     self._save_contact(session)
                     backlog = None
                 if reader.done():
@@ -1923,49 +1923,71 @@ class Coordinator:
             await driver(lease.address, lease.token, wake_text(notice, ranking))
         return False
 
+    def _catch_up_admits(self, session, room_id):
+        # Like a room control notice: no sender, so a senders list excludes it.
+        return self._wake_allowed(session, {"room_id": room_id, "sender_member_id": None})
+
+    def _record_catch_up(self, session):
+        """Record the catch-up notice as soon as the first drain finishes.
+
+        Recording before any mention from the backlog reaches the harness keeps
+        the notice from landing behind a cursor the agent has already advanced.
+        """
+        contact = session.contact
+        pending = contact.pending
+        assert pending is not None
+        rooms = select_rooms(pending.rooms, partial(self._catch_up_admits, session))
+        # Each mention is delivered on its own; an all-mention backlog needs no summary.
+        event_id = max((entry.last_event_id for _, entry in rooms), default=0)
+        if not rooms or not event_id:
+            contact.pending = None
+            return
+        # Names come from the local cache only: no Server round trip on this path.
+        names = {room_id: self._notices.room_name(session.scope, room_id) for room_id, _ in rooms}
+        notice = catch_up_notice(event_id, pending, rooms, names)
+        try:
+            recorded = self._notices.record_local_notice(
+                session.scope, notice, replace=pending.replaces == event_id
+            )
+        except sqlite3.Error:
+            recorded = False
+        if not recorded:
+            contact.pending = None
+            return
+        pending.notice = notice
+        self._notice_output.emit({key: val for key, val in notice.items() if key != "text"})
+        session.harness_changed.set()
+
     async def _deliver_catch_up(self, binding, session):
         """Hand the session at most one catch-up prompt for the latest reconnect."""
         contact = session.contact
         pending = contact.pending
-        if pending is None:
+        if pending is None or pending.notice is None:
             return
         if self._clock() > pending.deadline:
-            # No harness attached in time: the agent reads its rooms when it returns.
+            # No harness attached in time; the notice stays in teamup_notifications.
             contact.pending = None
             return
         lease = self._leases.get(session.identity)
         if lease is None:
             return
         driver = self._drivers.get(lease.kind)
-
-        def admitted(room_id):
-            # Like a room control notice: no sender, so a senders list excludes it.
-            return self._wake_allowed(session, {"room_id": room_id, "sender_member_id": None})
-
-        rooms = select_rooms(pending.rooms, admitted)
-        # Each mention is delivered on its own; an all-mention backlog needs no summary.
-        event_id = max(
-            (entry.last_event_id for room_id, entry in pending.rooms.items() if admitted(room_id)),
-            default=0,
-        )
-        if driver is None or not rooms or not event_id:
+        if driver is None:
             contact.pending = None
             return
         if session.member_id is not None:
             await self._verify_member(session)
-        revision = session.revision
-        names = {
-            room_id: await self._lookup_room_name(binding, session, room_id)
-            for room_id, _ in rooms
-        }
-        self._require_binding(session, revision)
+        self._require_binding(session)
         if contact.pending is not pending or self._leases.get(session.identity) is not lease:
             return
         contact.pending = None
-        notice = catch_up_notice(event_id, pending, rooms, names)
-        if self._notices.record_local_notice(session.scope, notice):
-            self._notice_output.emit({key: val for key, val in notice.items() if key != "text"})
-            await driver(lease.address, lease.token, notice["text"])
+        notice = pending.notice
+        # Settings may have changed since the notice was recorded.
+        if self._clock() > pending.deadline or not all(
+            self._catch_up_admits(session, row["room_id"]) for row in notice["rooms"]
+        ):
+            return
+        await driver(lease.address, lease.token, notice["text"])
 
     def _wake_allowed(self, session: Session, notice):
         identity = session.identity
