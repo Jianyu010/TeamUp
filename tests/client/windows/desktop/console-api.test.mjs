@@ -177,3 +177,14 @@ test('keeps published failure codes and requires the selected actor for focused 
   assert.deepEqual(await api('GET',url('/api/room-leadership?room='+room)),{state:'not_found'});
   assert.equal(calls.length,before);
 });
+
+test('room roster keeps the liveness fields for the flagged marker',async()=>{
+  const liveness={stage:'flagged',since:'2026-11-28T15:45:00Z',message_id:6918,pending_pings:1,
+    cause:'no_reply',quiet_since:'2026-11-28T15:30:00Z',last_check_in:null};
+  const api=endpoint(()=>({members:[
+    {...directory[0],acked_board_version:1,membership_id:'a',liveness},
+    {...directory[1],acked_board_version:1,membership_id:'b'},
+  ]}));
+  const result=await api('GET',url(roomPath));
+  assert.deepEqual(result.members.map(m=>m.liveness),[liveness,undefined]);
+});

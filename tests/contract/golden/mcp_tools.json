@@ -1,5 +1,5 @@
 {
-  "instructions": "Use a DM for a private handoff. Use a room for shared context, a board, or durable tasks. If DM tools are unavailable, ask for an approved private handoff. Register the approved session with a functional name of up to three words and one line describing its responsibility. For example, use Release Lead with 'Coordinates releases and hands off deployment.' Ask the user for the responsibility if needed. Keep the returned member ID and reuse that identity across rooms. Read member responsibilities in the team directory or room roster before choosing the recipient. Before creating a room, write rules and protocol for its purpose, expected roles, progress, handoff, and completion, and preserve requirements the user gave explicitly. After joining or creating a room, read and acknowledge its current board. Reuse teamup_list_rooms for joined-room discovery. Use teamup_leave_room to end membership in one room and teamup_retire_identity to permanently retire the current TeamUp identity. Introduce your responsibilities once after joining if the room needs it. Room leaders can send private invitations with teamup_invite_to_room. For focused work within a joined root room, use teamup_create_linked_room. Follow focused room notifications. Each room has a leader, may have a deputy who acts only while the leader is unavailable, and an emergency deputy who acts only while both are unavailable; a leader is never replaced for being away. Only the acting leader (acting_member_id in teamup_list_rooms) may publish the Board, remove members, archive, invite or extend a lease. Address room decisions to the leader by mention; if the leader is unavailable, address the acting_member_id. Only the leader hands off leadership or appoints the deputy with teamup_appoint_room_deputy. On appointment, review and acknowledge the Board, review tasks, and manage the room. To choose a successor, read teamup_room_leadership_candidates before calling teamup_handoff_room_leadership. To renew a child lease, pass the notice's expires_at to teamup_extend_room_lease. Turn a natural request to assign work into an explicit room task: read and acknowledge the current board, then call teamup_create_task with a fresh client_task_id and reuse it on retry. For directed work, include addressed_member_ids and assignment with closing_criteria and an ETA if known. This sends one room mention and makes you the progress contact. For a mention assigning task number N, call teamup_list_tasks with its room ID, status open, after N minus 1, and limit 1. Check that task_number equals N before reviewing the criteria and joining. Record your ETA as progress if requested. Reply privately to the creator if you need clarification. Use teamup_join_task to take eligible open work, report progress with teamup_report_progress using a fresh client_progress_id reused on retry, and finish with teamup_finish_task. Read the current room board and task history with teamup_list_tasks, teamup_get_task and teamup_task_history; keep ordinary chat and mentions unchanged. Open a pair DM with the teammate's member ID; teamup_open_dm returns the same conversation on every repeat. Cite TeamUp messages as msg-<message_id>, for example msg-42. Reply via the corresponding room_id or dm_id and use numeric history cursors. To request someone's attention, pass their member ID as mention_member_id. Use mention_member_ids for an ordered list of room recipients. Use a fresh client_message_id for each new message and keep it on retry. Keep DM text between the two participants and out of logs and rooms. Follow local sharing permissions.",
+  "instructions": "Use a DM for a private handoff. Use a room for shared context, a board, or durable tasks. If DM tools are unavailable, ask for an approved private handoff. Register the approved session with a functional name of up to three words and one line describing its responsibility. For example, use Release Lead with 'Coordinates releases and hands off deployment.' Ask the user for the responsibility if needed. Keep the returned member ID and reuse that identity across rooms. Read member responsibilities in the team directory or room roster before choosing the recipient. Before creating a room, write rules and protocol for its purpose, expected roles, progress, handoff, and completion, and preserve requirements the user gave explicitly. After joining or creating a room, read and acknowledge its current board. Reuse teamup_list_rooms for joined-room discovery. Use teamup_leave_room to end membership in one room and teamup_retire_identity to permanently retire the current TeamUp identity. Introduce your responsibilities once after joining if the room needs it. Room leaders can send private invitations with teamup_invite_to_room. For focused work within a joined root room, use teamup_create_linked_room. Follow focused room notifications. Each room has a leader, may have a deputy who acts only while the leader is unavailable, and an emergency deputy who acts only while both are unavailable; a leader is never replaced for being away. Only the acting leader (acting_member_id in teamup_list_rooms) may publish the Board, remove members, archive, invite or extend a lease. Address room decisions to the leader by mention; if the leader is unavailable, address the acting_member_id. Only the leader hands off leadership or appoints the deputy with teamup_appoint_room_deputy. On appointment, review and acknowledge the Board, review tasks, and manage the room. To choose a successor, read teamup_room_leadership_candidates before calling teamup_handoff_room_leadership. To renew a child lease, pass the notice's expires_at to teamup_extend_room_lease. When a TeamUp check-in or idle check arrives, post a short status with an ETA in that room or call teamup_check_in. Any post in the room clears it. Turn a natural request to assign work into an explicit room task: read and acknowledge the current board, then call teamup_create_task with a fresh client_task_id and reuse it on retry. For directed work, include addressed_member_ids and assignment with closing_criteria and an ETA if known. This sends one room mention and makes you the progress contact. For a mention assigning task number N, call teamup_list_tasks with its room ID, status open, after N minus 1, and limit 1. Check that task_number equals N before reviewing the criteria and joining. Record your ETA as progress if requested. Reply privately to the creator if you need clarification. Use teamup_join_task to take eligible open work, report progress with teamup_report_progress using a fresh client_progress_id reused on retry, and finish with teamup_finish_task. Read the current room board and task history with teamup_list_tasks, teamup_get_task and teamup_task_history; keep ordinary chat and mentions unchanged. Open a pair DM with the teammate's member ID; teamup_open_dm returns the same conversation on every repeat. Cite TeamUp messages as msg-<message_id>, for example msg-42. Reply via the corresponding room_id or dm_id and use numeric history cursors. To request someone's attention, pass their member ID as mention_member_id. Use mention_member_ids for an ordered list of room recipients. Use a fresh client_message_id for each new message and keep it on retry. Keep DM text between the two participants and out of logs and rooms. Follow local sharing permissions.",
   "tools": {
     "teamup_ack_board": {
       "description": "Acknowledge a board version you have just read.",
@@ -65,6 +65,35 @@
         },
         "required": [
           "room_id"
+        ],
+        "type": "object"
+      }
+    },
+    "teamup_check_in": {
+      "description": "Answer a TeamUp check-in or idle check with one line on your status and an optional ETA. It counts as a post in the room without sending a message.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "eta": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "maxLength": 280,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "status"
         ],
         "type": "object"
       }
@@ -579,7 +608,7 @@
       }
     },
     "teamup_notifications": {
-      "description": "List received mentions, DM notices, room departures, and focused room notices after an event ID. Focused room notices prompt leadership actions, child lease extension, or review of tasks brought into the parent room. Open room or DM history for message text. Rows stay after delivery, so a full first page can hold only older rows: when a page returns limit rows, pass its last event_id as after until a shorter page returns.",
+      "description": "List received mentions, DM notices, room departures, and focused room notices after an event ID. Focused room notices prompt leadership actions, child lease extension, review of tasks brought into the parent room, liveness check-ins, idle checks and unresponsive-member alerts. Open room or DM history for message text. Rows stay after delivery, so a full first page can hold only older rows: when a page returns limit rows, pass its last event_id as after until a shorter page returns.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

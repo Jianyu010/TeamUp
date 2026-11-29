@@ -188,6 +188,13 @@ TOOLS = [
         LEADERSHIP,
     ),
     tool(
+        "check_in",
+        "Answer a TeamUp check-in or idle check with one line on your status and an "
+        "optional ETA. It counts as a post in the room without sending a message.",
+        required=ROOM | {"status": {"type": "string", "minLength": 1, "maxLength": 280}},
+        optional={"eta": {"type": ["string", "null"], "format": "date-time"}},
+    ),
+    tool(
         "join_room",
         "Join a team-visible room. Use a fresh client_request_id for a new intent and keep it on retry.",
         ROOM,
@@ -302,7 +309,8 @@ TOOLS = [
         "notifications",
         "List received mentions, DM notices, room departures, and focused room notices "
         "after an event ID. Focused room notices prompt leadership actions, child lease "
-        "extension, or review of tasks brought into the parent room. Open room or DM "
+        "extension, review of tasks brought into the parent room, liveness check-ins, idle "
+        "checks and unresponsive-member alerts. Open room or DM "
         "history for message text. Rows stay after delivery, "
         "so a full first page can hold only older rows: when a page returns "
         "limit rows, pass its last event_id as after until a shorter page "
@@ -415,6 +423,8 @@ def create_mcp(
             "To choose a successor, read teamup_room_leadership_candidates before "
             "calling teamup_handoff_room_leadership. To renew a child lease, pass "
             "the notice's expires_at to teamup_extend_room_lease. "
+            "When a TeamUp check-in or idle check arrives, post a short status with an "
+            "ETA in that room or call teamup_check_in. Any post in the room clears it. "
             "Turn a natural request to assign work into an explicit room "
             "task: read and acknowledge the current board, then call "
             "teamup_create_task with a fresh client_task_id and reuse it on retry. "

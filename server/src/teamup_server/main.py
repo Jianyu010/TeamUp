@@ -18,6 +18,7 @@ from . import account_cli
 from .collaboration import Collaboration
 from .gateway import Gateway
 from .host_observations import HostObservations
+from .liveness import LivenessPolicy
 from .maintenance import MAINTENANCE_CADENCE, Maintenance
 from .operational_events import OperationalEvents
 from .presence import Presence
@@ -34,6 +35,7 @@ def create_app(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
+    liveness: LivenessPolicy | None = None,
 ) -> FastAPI:
     return _compose(
         db_path,
@@ -42,6 +44,7 @@ def create_app(
         task_reminder_interval=task_reminder_interval,
         leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
+        liveness=liveness,
     ).app
 
 
@@ -53,6 +56,7 @@ def _compose(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
+    liveness: LivenessPolicy | None = None,
 ) -> Gateway:
     collaboration = Collaboration(
         db_path,
@@ -61,6 +65,7 @@ def _compose(
         task_reminder_interval=task_reminder_interval,
         leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
+        liveness=liveness,
     )
     period = (
         min(
@@ -82,6 +87,7 @@ def _compose(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        collaboration.start_liveness()
         with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
             async with gateway_lifespan(app):
                 yield
@@ -162,6 +168,12 @@ def main() -> None:
     parser.add_argument("--tls-key", type=Path)
     parser.add_argument("--task-stall-after", type=_positive_seconds)
     parser.add_argument("--task-reminder-interval", type=_positive_seconds)
+    parser.add_argument("--liveness", action="store_true", help="Enable reply and idle timers")
+    parser.add_argument("--liveness-reply-after", type=_positive_seconds, default=600)
+    parser.add_argument("--liveness-check-grace", type=_positive_seconds, default=300)
+    parser.add_argument("--liveness-idle-after", type=_positive_seconds, default=3600)
+    parser.add_argument("--liveness-idle-grace", type=_positive_seconds, default=600)
+    parser.add_argument("--liveness-alert-interval", type=_positive_seconds, default=600)
     parser.add_argument(
         "--leadership-deaf-grace", type=_positive_seconds,
         help="Seconds a leader may stay online but unwakeable in a room before losing leadership (default 1800)",
@@ -202,6 +214,14 @@ def main() -> None:
             _enrollment_keys(),
             task_stall_after=args.task_stall_after,
             task_reminder_interval=args.task_reminder_interval,
+            liveness=LivenessPolicy(
+                enabled=args.liveness,
+                reply_after=args.liveness_reply_after,
+                check_grace=args.liveness_check_grace,
+                idle_after=args.liveness_idle_after,
+                idle_grace=args.liveness_idle_grace,
+                alert_interval=args.liveness_alert_interval,
+            ),
             leadership_deaf_grace=args.leadership_deaf_grace,
         )
     except ValueError as exc:

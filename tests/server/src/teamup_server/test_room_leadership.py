@@ -725,3 +725,41 @@ def test_child_room_routes_report_deferral_and_lease_conflicts(routes):
     }
     assert post(routes, "sender", f"{path}/archive").json()["archive_reason"] == "goal_reached"
     error(post(routes, "sender", f"{path}/children", json={"name": "Late", "client_request_id": "late"}), 409, "room_archived")
+
+
+def test_expired_deferred_leave_appoints_ends_membership_and_reconciles_roles(team):
+    """Regression for the F20 review claim: the sweep tests the original row's
+    ``leave_after``, so the incumbent leaves and the roles are reconciled."""
+    # Two accounts, so a deputy is eligible both before and after the succession.
+    members = [team.join(f"member{index}", "bob" if index % 2 else "alice") for index in range(6)]
+    leadership = team.db.list_rooms(team.leader)[0]["leadership"]
+    deputy = leadership["deputy"]["member_id"]
+    assert leadership["deputy"]["source"] == "auto"
+    pending = team.handoff(team.candidates()["leadership_epoch"], "defer", leave=True)
+    assert pending["pending"] and not pending["left"]
+    team.now += timedelta(seconds=120)
+    for token in members:
+        team.db.record_leadership_heartbeat(token)
+    team.db.sweep_room_leadership()
+    # The incumbent left in the sweep's transaction.
+    assert team.db.list_rooms(team.leader) == []
+    viewer = members[0]
+    roster = {row["member_id"] for row in team.db.room_members(viewer, team.room)}
+    assert team.id(team.leader) not in roster and len(roster) == 6
+    after = next(
+        room for room in team.db.list_rooms(viewer) if room["room_id"] == team.room
+    )["leadership"]
+    # A remaining member succeeded and the roles were reconciled for the new leader:
+    # the deputy is another member on a different account than the new leader.
+    owners = {team.id(token): index % 2 for index, token in enumerate(members)}
+    leader = after["leader"]["member_id"]
+    assert leader in owners and after["leadership_epoch"] > pending["leadership_epoch"]
+    assert after["deputy"] is not None
+    assert owners[after["deputy"]["member_id"]] != owners[leader]
+    assert deputy in owners
+    with closing(sqlite3.connect(team.path)) as connection:
+        left = connection.execute(
+            "SELECT detail FROM room_log WHERE kind = 'member_left' AND subject_member_id = ?",
+            (team.id(team.leader),),
+        ).fetchall()
+    assert [json.loads(row[0])["reason"] for row in left] == ["handoff_leave"]

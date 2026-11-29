@@ -86,6 +86,47 @@ function scheduleExpiry(list, onExpiry) {
   if (expired) onExpiry?.();
 }
 
+function minutesSince(stamp, now) {
+  const start = Date.parse(stamp);
+  return Number.isFinite(start) ? Math.max(0, Math.floor((now - start) / 60_000)) : null;
+}
+
+export function livenessFlag(liveness, now = Date.now()) {
+  if (liveness?.stage !== "flagged") return null;
+  const minutes = minutesSince(liveness.quiet_since ?? liveness.since, now);
+  const elapsed = minutes === null ? "" : " for " + minutes + " min";
+  // The cause decides the wording: an idle flag can sit over an unanswered message.
+  const idle = liveness.cause === "idle";
+  const message = !idle && Number.isSafeInteger(liveness.message_id) ? "msg-" + liveness.message_id : null;
+  const tip = idle ? "No activity" + elapsed
+    : message ? "No reply to " + message + elapsed : "No reply" + elapsed;
+  const marker = element("span", "!", "liveness-flag");
+  marker.title = tip;
+  marker.setAttribute("aria-label", tip);
+  return marker;
+}
+
+export function checkInLabel(checkIn) {
+  if (typeof checkIn?.status !== "string") return null;
+  const at = Date.parse(checkIn.at);
+  const eta = Date.parse(checkIn.eta);
+  return "Checked in" + (Number.isFinite(at) ? " " + new Date(at).toLocaleTimeString() : "") +
+    ": " + checkIn.status + (Number.isFinite(eta) ? " (ETA " + new Date(eta).toLocaleString() + ")" : "");
+}
+
+function livenessViews(liveness) {
+  const views = [];
+  const flag = livenessFlag(liveness);
+  if (flag) views.push(flag);
+  const label = checkInLabel(liveness?.last_check_in);
+  if (label) {
+    const checkIn = element("small", label, "member-check-in");
+    checkIn.title = label;
+    views.push(checkIn);
+  }
+  return views;
+}
+
 export function memberNames(members, nameTag = "span") {
   const names = members.map(({id, name, role}) => ({id, name: name ?? role}));
   const counts = new Map();
@@ -262,6 +303,10 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     const content = [element("h3", selected.dataset.label)];
     if (member.owner_username) content.push(element("small", "by " + member.owner_username, "member-owner"));
     if (member.description) content.push(element("p", member.description, "member-responsibility"));
+    const flagged = livenessFlag(member.liveness);
+    if (flagged) content.push(element("p", flagged.title, "member-liveness"));
+    const checkIn = checkInLabel(member.liveness?.last_check_in);
+    if (checkIn) content.push(element("p", checkIn, "member-check-in"));
     content.push(element("p", receipt), element("h4", "Recent communication"));
     if (recent) {
       const stamp = Date.parse(recent.created_at);
@@ -404,7 +449,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         tag.dataset.role = entry.role;
         parts.push(tag);
       }
-      entry.button.replaceChildren(...parts, entry.badge);
+      entry.button.replaceChildren(...parts, entry.badge, ...livenessViews(member.liveness));
       const action = directory ? null : actionFor?.(member);
       if (entry.control?.dataset.kind !== action?.kind) {
         entry.control?.remove();

@@ -813,6 +813,8 @@ class ConsoleReader:
             }
             if membership_id := member.get("membership_id"):
                 item["membership_id"] = membership_id
+            if isinstance(liveness := member.get("liveness"), dict):
+                item["liveness"] = liveness
             if member.get("leadership_role") in _LEADERSHIP_ROLES:
                 item["leadership_role"] = member["leadership_role"]
             roster.append(item)
