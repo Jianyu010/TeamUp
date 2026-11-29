@@ -755,3 +755,38 @@ def test_event_id_covers_admitted_rooms_beyond_the_listed_ten(tmp_path):
     assert notice["event_id"] == event_id + 1
     assert len(notice["rooms"]) == MAX_ROOMS
     assert len(h.prompts) == 1
+
+
+def test_failed_replacement_keeps_the_superseded_notice(tmp_path):
+    with open_store(tmp_path / "teamup.sock") as store:
+        first = {"event_id": 5, "kind": "catch_up", "text": "first"}
+        taken = {"event_id": 9, "kind": "catch_up", "text": "taken"}
+        assert store.record_local_notice("scope", first)
+        assert store.record_local_notice("scope", taken)
+        assert not store.record_local_notice("scope", {**taken, "text": "new"}, replaces=5)
+        assert store.page("scope", 0, 10) == [first, taken]
+        assert store.record_local_notice("scope", {**first, "text": "same id"}, replaces=5)
+        assert store.record_local_notice(
+            "scope", {"event_id": 12, "kind": "catch_up", "text": "moved"}, replaces=9
+        )
+        assert [row["text"] for row in store.page("scope", 0, 10)] == ["same id", "moved"]
+
+
+def test_fold_is_decided_at_reconnect_time_not_after_the_drain(tmp_path):
+    async def body(h):
+        await h.reconnect(BACKLOG, at=OFFLINE + 60)
+        # The reconnect opens at the deadline; the drain finishes after it.
+        clock = iter([OFFLINE + 120, OFFLINE + 125])
+        h.console._clock = lambda: next(clock, OFFLINE + 125)
+        await h.reconnect([message(111, ROOM_A, 6950)], at=OFFLINE + 120)
+        h.console._clock = lambda: h.now
+        h.now = OFFLINE + 125
+        h.attach()
+        await h.deliver()
+        return h
+
+    h = scenario(tmp_path, body)
+    [notice] = h.final_notices
+    assert h.prompts == [notice["text"]] == [
+        expected("14:07", (ROOM_A, 6912, 4), (ROOM_B, 6915, 2))
+    ]

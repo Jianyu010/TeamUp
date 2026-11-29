@@ -302,22 +302,34 @@ class NoticeStore:
         return inserted.rowcount == 1
 
     def record_local_notice(self, scope, notice, replaces=None):
-        """Insert once, removing the row `replaces` names in the same transaction."""
+        """Insert once; a recorded notice replaces the row `replaces` names."""
+        event_id, payload = notice["event_id"], json.dumps(notice)
         with self._db:
-            if replaces is not None:
-                self._db.execute(
-                    "DELETE FROM local_notices WHERE binding_scope = ? AND event_id = ?",
-                    (scope, replaces),
+            if replaces == event_id:
+                written = self._db.execute(
+                    "UPDATE local_notices SET kind = ?, payload = ?, delivered = 0 "
+                    "WHERE binding_scope = ? AND event_id = ?",
+                    (notice["kind"], payload, scope, event_id),
                 )
-            inserted = self._db.execute(
+                if written.rowcount == 1:
+                    return True
+            written = self._db.execute(
                 """
                 INSERT INTO local_notices (binding_scope, event_id, kind, payload)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT (binding_scope, event_id) DO NOTHING
                 """,
-                (scope, notice["event_id"], notice["kind"], json.dumps(notice)),
+                (scope, event_id, notice["kind"], payload),
             )
-        return inserted.rowcount == 1
+            if written.rowcount != 1:
+                # Keep the earlier notice when nothing replaces it.
+                return False
+            if replaces is not None and replaces != event_id:
+                self._db.execute(
+                    "DELETE FROM local_notices WHERE binding_scope = ? AND event_id = ?",
+                    (scope, replaces),
+                )
+        return True
 
     def last_contact(self, scope):
         row = self._db.execute(
