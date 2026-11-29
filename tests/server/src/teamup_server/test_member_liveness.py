@@ -1,5 +1,6 @@
 """Member liveness: reply and idle timers, check-ins, alerts and roster fields."""
 
+import json
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -656,3 +657,55 @@ def test_becoming_unreachable_restarts_the_idle_window(live):
     assert live.notices(peer) == []
     live.advance(1800)
     assert len(live.notices(peer, "idle_check")) == 1
+
+
+def log_entries(live, kinds=None):
+    with closing(sqlite3.connect(live.path)) as connection:
+        rows = connection.execute(
+            "SELECT kind, actor_member_id, subject_member_id, detail FROM room_log ORDER BY log_id"
+        ).fetchall()
+    return [row for row in rows if kinds is None or row[0] in kinds]
+
+
+LOG_KINDS = {
+    "check_in_sent", "idle_check_sent", "check_in_answered", "member_flagged",
+    "member_unflagged", "leader_alerted",
+}
+
+
+def test_liveness_writes_metadata_only_room_log_entries(live):
+    peer = live.member("Peer")
+    peer_id, leader_id = live.id(peer), live.id(live.leader)
+    message = live.send(live.leader, "secret body", mention=peer)
+    live.advance(900)
+    live.db.check_in(peer, live.room, "secret status", "2026-11-28T18:00:00Z")
+    entries = [(kind, actor, subject, json.loads(detail)) for kind, actor, subject, detail in
+               log_entries(live, LOG_KINDS)]
+    assert entries == [
+        ("check_in_sent", None, peer_id,
+         {"message_id": message["message_id"], "sender_member_id": leader_id, "pending_pings": 1}),
+        ("member_flagged", None, peer_id, {"cause": "no_reply", "message_id": message["message_id"]}),
+        ("leader_alerted", None, leader_id, {"member_ids": [peer_id]}),
+        ("member_unflagged", peer_id, peer_id, {}),
+        ("check_in_answered", peer_id, peer_id, {"eta": "2026-11-28T18:00:00Z"}),
+    ]
+    assert "secret" not in str(log_entries(live))
+
+
+def test_idle_check_is_logged_in_the_addressed_room(live):
+    peer = idle_ready(live)
+    live.advance(600)
+    [entry] = log_entries(live, {"idle_check_sent"})
+    assert entry[2] == live.id(peer)
+    assert json.loads(entry[3]) == {"room_ids": [live.room]}
+
+
+def test_system_lines_never_arm_or_clear_a_timer(live):
+    peer = live.member("Peer")
+    live.send(live.leader, mention=peer)
+    board = live.db.read_board(live.leader, live.room)
+    live.db.publish_board(live.leader, live.room, board["version"], "New rules", "New protocol")
+    assert live.liveness(peer)["stage"] == "waiting"
+    assert live.liveness(live.leader)["stage"] == "clear"
+    assert live.liveness(peer)["pending_pings"] == 1
+    assert live.rows("room_system_lines") >= 1

@@ -13,6 +13,7 @@
   "GET /v1/console/rooms",
   "GET /v1/console/rooms/{room_id}",
   "GET /v1/console/rooms/{room_id}/load",
+  "GET /v1/console/rooms/{room_id}/log",
   "GET /v1/console/rooms/{room_id}/timeline",
   "GET /v1/console/rooms/{room_id}/transcript",
   "GET /v1/dms/{dm_id}/messages",

@@ -94,6 +94,14 @@ export function messageRow(node, message, {expanded = false, dismissHover = fals
     time.title = date.toLocaleString();
   }
 
+  if (message.system && typeof message.system === "object") {
+    // TeamUp system lines render as a compact centered note attributed to TeamUp.
+    const note = node("article", undefined, "message system-line");
+    const content = node("p", undefined, "system-line-text");
+    content.append(node("strong", "TeamUp", "system-line-sender"), node("span", " · " + String(message.text ?? "").replace(/^TeamUp:\s*/, "")));
+    note.append(content, time);
+    return note;
+  }
   const recipients = message.mentioned_recipients ?? (message.mentioned ? [message.mentioned] : []);
   const sender = message.routing?.sender ?? message.sender;
   const labels = (message.routing?.recipients ?? recipients.slice(0, 2)).join(", ");

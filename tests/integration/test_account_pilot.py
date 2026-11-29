@@ -180,9 +180,15 @@ async def account_exchange(root, port, admin, prefix="test"):
                         },
                     )
                 ).status_code == 401
-            assert (await tool(agent_b, "read_messages", room_id=room_id))[
+            after_disable = (await tool(agent_b, "read_messages", room_id=room_id))[
                 "messages"
-            ] == messages
+            ]
+            # Disabling the leader's account hands the room to B; TeamUp announces
+            # it with a system line that MCP passes through unchanged.
+            assert after_disable[: len(messages)] == messages
+            assert [line["system"]["reason"] for line in after_disable[len(messages):]] == [
+                "account_disabled"
+            ]
     return usernames
 
 

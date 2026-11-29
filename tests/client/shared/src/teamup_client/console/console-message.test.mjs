@@ -113,3 +113,23 @@ test("legacy titles move below compact routing while full recipient labels remai
   assert.equal(details.textContent, "PR review support · AS decisions");
   assert.equal(authoredBody.textContent, "Check #858");
 });
+
+test("TeamUp system lines render as a compact centered note", () => {
+  const row = render({
+    sender: "TeamUp",
+    system: {kind: "leadership_changed"},
+    text: "TeamUp: Release Lead now leads this room (handoff from QA Lead).",
+  });
+  assert.equal(row.tag, "article");
+  assert.equal(row.className, "message system-line");
+  const [content, time] = row.children;
+  const [sender, text] = content.children;
+  assert.equal(sender.textContent, "TeamUp");
+  assert.equal(text.textContent, " · Release Lead now leads this room (handoff from QA Lead).");
+  assert.equal(time.dateTime, "2026-11-26T04:50:00Z");
+});
+
+test("an unknown sender without a system object still renders as a message", () => {
+  const row = render({sender: "00000000", text: "Hello"});
+  assert.equal(row.className, "message");
+});
