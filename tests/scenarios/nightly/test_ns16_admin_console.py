@@ -433,6 +433,7 @@ def test_browser_admin_dated_timestamps_do_not_overlap(admin_workspace):
             )
             for width in (1200, 390):
                 page.set_viewport_size({"width": width, "height": 900})
+                expect(timestamp).to_be_visible()
                 overlap = timestamp.evaluate("""(timestamp) => {
                     const text = document.createRange();
                     text.selectNodeContents(timestamp);
