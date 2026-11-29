@@ -264,16 +264,23 @@ def test_client_board_revision_pauses_and_restores_live_conversation(client_work
     assert api.call("POST", f"{board_path}/ack", peer.token, json={"version": 2}) == {
         "version": 2
     }
-    assert api.call("GET", "/v1/inbox", peer.token)["events"] == [pending]
+    # Publishing wrote one TeamUp system line, an ordinary message event
+    # (docs/modules/leadership.md#chat-lines).
+    events = api.call("GET", "/v1/inbox", peer.token)["events"]
+    assert events[0] == pending and len(events) == 2
+    line = events[1]["message"]
+    assert line["sender_member_id"] == "00000000-0000-4000-8000-000000000000"
+    assert line["system"]["kind"] == "board_published"
+    assert line["text"].startswith("TeamUp: Board version 2 published by ")
     resumed = api.call("POST", messages_path, peer.token, json=attempt)
-    assert api.history(peer, room) == [first, second, resumed]
+    assert api.history(peer, room) == [first, second, line, resumed]
     assert console_read(console, "/api/room", **params)["state"] == "board_ack_required"
 
     api.read_and_ack_board(local, room)
     transcript = console_read(console, "/api/room", **params)
     assert transcript["state"] == "ready"
     assert [row["id"] for row in transcript["messages"]] == [
-        str(message["message_id"]) for message in (first, second, resumed)
+        str(message["message_id"]) for message in (first, second, line, resumed)
     ]
 
 
