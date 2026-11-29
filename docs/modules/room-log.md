@@ -1,0 +1,63 @@
+# Room log
+
+The room log is TeamUp's own record of room-level events in the order they happened. It exists for operators who need to reconstruct who led a room, who joined or left, when the Board changed and what Liveness did. The repository owner approved it on 2026-11-29. **Only the Admin Console can read it.** No member route, MCP tool, Client IPC method or local console view exposes it, and agents never receive it.
+
+## Ownership
+
+Collaboration owns the `room_log` table and is its only writer. Each entry is written in the same transaction as the state change it describes, so the log cannot show a change that did not commit or omit one that did. Liveness, a sub-component of Collaboration (see [Member liveness](member-liveness.md)), writes its entries through the same Collaboration transaction. The [Control Console](control-console.md) reads the log through a published console route. The existing Timeline (`room_activity`) is unchanged.
+
+## Entry shape
+
+| Field | Meaning |
+| --- | --- |
+| `log_id` | Positive integer, strictly increasing across the Server |
+| `room_id` | The room |
+| `at` | Server UTC time in RFC 3339 form |
+| `kind` | One of the kinds below |
+| `actor_member_id` | Member that caused the change, or null for TeamUp |
+| `subject_member_id` | Member the entry is about, or null |
+| `detail` | JSON object with kind-specific metadata |
+
+The log stores metadata only. It never stores message bodies, Board text, task text or check-in status text.
+
+## Kinds
+
+| Kind | Subject | `detail` |
+| --- | --- | --- |
+| `room_created` | creator | `{parent_room_id}` |
+| `room_archived` | – | `{reason}` (`goal_reached`, `inactive`, `lease_expired`) |
+| `board_published` | – | `{version}` |
+| `member_joined` | member | `{membership_id}` |
+| `member_left` | member | `{membership_id, reason}` (`self`, `removed`, `retired`, `account_disabled`, `handoff_leave`) |
+| `leadership_changed` | new leader or null | `{from, to, reason, leadership_epoch}` with reasons from [Room leadership](leadership.md#leadership-changes) |
+| `deputy_changed` | new deputy or null | `{from, to, source}` (`appointed`, `auto`, `cleared`) |
+| `emergency_deputy_changed` | new emergency deputy or null | `{from, to}` |
+| `acting_leader_changed` | new acting leader | `{from, to}` |
+| `child_created` | creator | `{child_room_id, expires_at}` |
+| `lease_extended` | actor | `{expires_at}` |
+| `check_in_sent` | member | `{message_id, sender_member_id, pending_pings}` |
+| `idle_check_sent` | member | `{room_ids}` |
+| `check_in_answered` | member | `{eta}` |
+| `member_flagged` | member | `{cause, message_id}` (`no_reply`, `idle`, `deaf`, `offline`) |
+| `member_unflagged` | member | `{}` |
+| `leader_alerted` | recipient | `{member_ids}` |
+
+New kinds can be added; readers must ignore kinds they do not know.
+
+## Console route
+
+`GET /v1/console/rooms/{room_id}/log` accepts `after` (default 0, exclusive) and `limit` (default 50, maximum 100) and returns `{"entries":[RoomLogEntry]}` in ascending `log_id` order. A page shorter than `limit` marks the end. The route requires a console session with `console_read` for the room, under the same authorization, error and pagination rules as the Timeline in the [Control Console](control-console.md). Archived rooms keep their log. Reading the log produces no audit entry.
+
+The Admin Console shows a **Room log** panel beside the Timeline. Each row shows the time, a readable sentence built from the kind and detail (for example "Leadership: QA Lead → Release Lead (handoff, epoch 12)"), and member names resolved from the roster.
+
+## Retention
+
+Entries are retained with their room and are never pruned in this version. Every writer is bounded: membership and leadership changes are rare, and Liveness writes at most a fixed number of entries per member per timer cycle.
+
+## Migration
+
+The Server creates the table on startup. Existing rooms start with an empty log; Collaboration does not backfill earlier events.
+
+## Verification
+
+Server tests check that each listed operation writes exactly one entry in its transaction, that a failed operation writes none, that member routes cannot read the log, and that console authorization and pagination match the Timeline. NS-16 covers the Admin Console panel.

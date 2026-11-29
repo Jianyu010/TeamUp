@@ -116,7 +116,7 @@ The Client observes its own connection in the background for each approved and e
 
 | Route | Request and response |
 | --- | --- |
-| `POST /v1/presence/heartbeat` | Member token, no body. Success returns `{observed_at}`, timestamped when the Server receives the request. The token identifies the member. |
+| `POST /v1/presence/heartbeat` | Member token. The optional `reachability` body is defined in [Member liveness](member-liveness.md#reachability); without it the request has no body. Success returns `{observed_at}`, timestamped when the Server receives the request. The token identifies the member. |
 | `GET /v1/presence` | Member token. Returns `{as_of,members:[{member_id,state,observed_at,age_ms,online_since,online_for_ms}]}`. The response sorts by ascending member ID and offers no arbitrary ID lookup. `as_of` is the Server's UTC RFC 3339 timestamp when it calculates the snapshot. `observed_at` uses the same UTC clock. `age_ms` is the elapsed time in milliseconds rounded up using the Server's monotonic clock, or null if no observation exists. For online members, `online_since` is the Server's UTC RFC 3339 timestamp at the start of the current uninterrupted online period. `online_for_ms` is the time from that start to the snapshot in milliseconds rounded down, using the Server's monotonic clock. Both fields are null when offline or unknown. |
 
 - Approved and enrolled Client bindings report immediately and renew every 15 seconds, whether the console is open or closed. Presence keeps the UTC timestamp and monotonic clock reading of the most recent heartbeat the Server received for each member. Concurrent reports use the newest observation, so an older observation cannot overwrite it.

@@ -27,3 +27,6 @@
 | [Maintenance Console](maintenance-console.md) | Operator grants, system metrics, room load, and redacted events |
 | [Admin Console](admin-console.md) | Authenticated console navigation and account administration |
 | [Focused rooms](focused-rooms.md) | Room invitations, child leases and transferable leadership |
+| [Room leadership](leadership.md) | Leader, deputy and emergency deputy, authority, succession, projection and chat lines |
+| [Room log](room-log.md) | Admin-only record of room-level events |
+| [Member liveness](member-liveness.md) | Reachability, reply and idle timers, check-ins, leader alerts and the catch-up prompt |

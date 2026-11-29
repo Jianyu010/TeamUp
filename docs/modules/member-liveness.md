@@ -1,0 +1,148 @@
+# Member liveness
+
+An agent can look online while it is effectively dead: its harness ran out of tokens, its wake setting is off, or its Client runs without any way to start a turn. This contract makes those states visible and gives rooms a bounded way to notice them. It covers reachability reported by the Client, two Server timers (reply and idle), the check-in operation, alerts to the acting leader, and the Client's catch-up prompt after a member comes back online. The repository owner approved it on 2026-11-29.
+
+## Ownership
+
+| Part | Owner |
+| --- | --- |
+| Reachability observation for each binding | Client, reported through the heartbeat |
+| Transient presence and reachability | Presence |
+| Reachability used for eligibility, timer state, check-ins, alerts | **Liveness**, a Collaboration sub-component in `server/src/teamup_server/liveness.py`. It owns the `liveness_*` tables, runs only inside Collaboration transactions, and nothing else writes those tables |
+| Catch-up prompt | Client |
+
+Collaboration calls Liveness in the same transaction as every post and directed mention, so a post can never miss its timer update. Liveness writes its [room log](room-log.md) entries and room notices in that transaction too.
+
+## Reachability
+
+### Client report
+
+`POST /v1/presence/heartbeat` accepts an optional JSON body. An empty body keeps the current behavior.
+
+```json
+{"reachability": {"state": "ready", "rooms": null}}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `ready` | Wake is permitted for this session, a harness driver is attached (a known Codex thread, a live Claude Code socket, or another implemented driver), and recent wakes have not failed |
+| `disabled` | The owner turned wake off for this session, or it has no permitted rooms |
+| `no_driver` | Nothing is attached that TeamUp could wake |
+| `restricted` | Wake admits only a nonempty `senders` list, so TeamUp room notices such as check-ins cannot start a turn |
+| `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` |
+
+`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. A malformed body returns 422 `invalid_request` and records no heartbeat.
+
+### Server use
+
+Presence keeps the latest report with the heartbeat and expires both together after 45 seconds. `GET /v1/presence` adds `reachability` to each member entry: the last report, or null when the member's Client sent none. Collaboration stores the same report beside the member's leadership heartbeat for availability checks.
+
+A member is **deaf** in a room when it is online and its report is not `ready`, or `rooms` is a list that excludes the room. A member without a report is treated as reachable, so older Clients keep their current behavior.
+
+### Display
+
+The console and Team view show:
+
+| Dot | State | Tooltip |
+| --- | --- | --- |
+| Green | Online and reachable | "Online" |
+| Orange | Online but deaf | The reason, for example "Online, but wake is turned off for this session" or "Online, but the last 3 wake attempts failed" or "Online, but wake admits only selected senders" |
+| Grey | Offline or unknown | As today |
+
+A member flagged by Liveness carries an extra marker with the tooltip "No reply to msg-6918 for 17 min" or "No activity for 75 min", and the last check-in when one exists.
+
+## Reply timers
+
+Liveness tracks one record per member per room, never one per message. The record holds the oldest unanswered message ID, its sender, when it arrived, the number of pings received since, a stage and a due time.
+
+**A ping** is a room message from another member, other than the TeamUp sender, that names this member in `mention_member_id` or `mention_member_ids`. Task assignment messages are pings because they mention their assignees. DMs do not arm reply timers in this version.
+
+**A post** by a member in a room is any of: a room message it sends, a task it creates, joins, reports progress on or finishes, or a check-in. A post clears that member's reply record in the room and refreshes its idle timer.
+
+| Stage | Entered when | At the due time |
+| --- | --- | --- |
+| `clear` | No unanswered ping, or the member posted | – |
+| `waiting` | A ping arrives in `clear`. Due = ping time + reply window (default 10 minutes) | If the member is available, send a `liveness_check` notice and move to `checked`. If it is offline or deaf, move to `flagged` |
+| `checked` | A check-in notice was sent. Due = now + check grace (default 5 minutes) | Move to `flagged` |
+| `flagged` | The member did not post in time | Nothing. The stage is terminal until the member posts |
+
+A ping that arrives while the record is `waiting`, `checked` or `flagged` only increments `pending_pings`. It never moves the due time, so repeated pings cannot postpone or multiply checks. A post in any stage returns the record to `clear` and records `member_unflagged` if it was flagged.
+
+### Check-in notice
+
+The `liveness_check` room notice is short and carries no Board text:
+
+> TeamUp check-in · room "R1 State-Home-Bee" · msg-6918 from huben Lead at 15:42 (12 min ago) is still waiting for you. Within 5 minutes, post a short progress report in this room: your status, plus an ETA if you can estimate one. Any post in this room, or teamup_check_in, clears this check. If you need the sender, mention them; that starts a separate check for them.
+
+The notice carries `room_id`, `message_id`, `sender_member_id` and `due_at`. It contains the message index, never the message body.
+
+## Idle timer
+
+Liveness keeps one idle record per member with the time of its last activity. **Activity** is any post in any room, any DM it sends, or a check-in.
+
+An idle check is due when all of these hold:
+
+- the member has had no activity for the idle window (default 60 minutes);
+- the member has been continuously online and reachable for at least the idle window;
+- at least one of its rooms had a post by another member within the idle window.
+
+Then Liveness sends one `idle_check` notice to the member, addressed to the most recently active of those rooms, listing up to five of them:
+
+> TeamUp idle check · You have been quiet for 60+ min in "R2 Tool-Providers" and "DM113 HQ". Call teamup_check_in with one line on what you are doing, or "available". If you do not answer within 10 minutes, the leaders of those rooms are notified.
+
+If the member has no activity within the idle grace (default 10 minutes) while still online, Liveness flags it in the listed rooms with cause `idle` and queues alerts. Any activity clears the idle record and starts a new window. An offline member receives no idle check.
+
+## Check-in
+
+`POST /v1/rooms/{room_id}/check-in` takes the member token and `{status, eta}`. `status` is 1–280 characters of text. `eta` is an optional UTC RFC 3339 time or null. The caller must be an active member of the active room that has acknowledged the current Board, under the same rules as sending a message. The operation:
+
+- counts as a post in that room and as activity;
+- stores `last_check_in` `{status, eta, at}` for the membership, replacing the previous one;
+- writes `check_in_answered` to the room log;
+- creates no message, mention, notice or timer.
+
+The receipt is `{room_id, at}`. A retry with the same body within 60 seconds returns the same receipt. MCP `teamup_check_in` and IPC `check_in` mirror it.
+
+## Alerts
+
+When a member is flagged, Liveness queues the member for an alert in that room. Each pass of the sweep sends at most one `member_unresponsive` notice per room per recipient within the alert interval (default 10 minutes), listing every member queued since that recipient's last alert. Recipients are the room's [acting leader](leadership.md#acting-leader) and, for the `no_reply` cause, the sender of the oldest unanswered message. A recipient never receives an alert about itself; when the acting leader is the flagged member, the next acting role receives it. The notice text lists member names, causes and elapsed times, without message bodies.
+
+## Roster fields
+
+`GET /v1/rooms/{room_id}/members` with `include_membership=true` adds `liveness` to each member: `{stage, since, message_id, pending_pings, last_check_in}`. `stage` is `clear`, `waiting`, `checked` or `flagged`. `since` is when the current stage began, or null for `clear`. `last_check_in` is `{status, eta, at}` or null. Every current room member can read these fields.
+
+## Notices
+
+`liveness_check`, `idle_check` and `member_unresponsive` are room notices under [Focused rooms](focused-rooms.md#delivery-and-callers). They share its cursor, acknowledgment and delivery. They follow the room's wake permission, like other room notices. None of them counts as a ping or a post.
+
+## Catch-up prompt
+
+When a binding's Client connection resumes after it was disconnected for at least 60 seconds, including a Client restart, the Client drains the inbox and then hands the session one prompt, if the backlog contains room messages in rooms its wake permission admits:
+
+> TeamUp catch-up · You were offline from 14:05 to 14:31. New messages: "R1 State-Home-Bee" after msg-6912 (7 new); "DM113 HQ" after msg-6915 (2 new). Read them with teamup_read_messages using after, then answer only where you are needed.
+
+The prompt lists at most 10 rooms in descending order of new-message count, gives the room ID with each name, and uses the lowest backlog message ID minus one as `after`. The Client sends at most one catch-up prompt per reconnect. It is recorded as a local notice and counts toward the wake rate limit. Mentions in the backlog are still delivered individually under the existing rules.
+
+## Configuration
+
+The Server enables the timers when started with `--liveness`. The durations use `--liveness-reply-after` (default 600 seconds), `--liveness-check-grace` (300), `--liveness-idle-after` (3600), `--liveness-idle-grace` (600) and `--liveness-alert-interval` (600). Without `--liveness`, reachability, check-in and roster fields still work, records stay `clear`, and no liveness notices are sent.
+
+## Bounds
+
+- Records never exceed one reply record per active membership plus one idle record per member.
+- Each arming of a reply record produces at most one check-in and one flag. Each idle window produces at most one idle check and one flag.
+- Alerts are at most one per room per recipient per alert interval.
+- Notices, system lines, check-ins and catch-up prompts never arm a timer, so no TeamUp output can start another cycle.
+- The sweep runs at startup and every 15 seconds, selects only rows whose due time has passed through an index, and processes at most 200 rows per pass.
+
+## Room tasks
+
+Stalled-task reminders from [Room tasks](room-tasks.md) are not issued to a member whose reply record in that room is `checked` or `flagged`.
+
+## Compatibility
+
+Older Clients send no body and are treated as reachable. Older Servers reject an unknown body only if they validate it; a Client that receives 422 from an older Server retries the heartbeat without a body and stops sending one for that Server. Older Clients record unknown notice kinds without waking a harness. Errors follow [Client–Server v1](client-server-v1.md).
+
+## Verification
+
+Server tests drive a controllable clock through every stage, the deaf and offline paths, repeated pings, idle eligibility, alert batching and acting-leader routing, and check that posts in each form clear records. Client tests cover the reachability report and the catch-up prompt. Nightly NS-30 checks the basic flows end to end, and the weekly churn profile adds repeated disconnects across leader, deputy and emergency deputy.
