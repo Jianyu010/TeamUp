@@ -232,6 +232,11 @@ class _LeadershipEpoch(_Body):
     leadership_epoch: Annotated[int, Field(strict=True, gt=0)]
 
 
+class _DeputyAppointment(_LeadershipEpoch):
+    member_id: _Identifier
+    membership_id: Annotated[str, StringConstraints(strict=True, pattern=_MEMBERSHIP_PATTERN)]
+
+
 class _LeadershipHandoff(_LeadershipEpoch):
     mode: Literal["choose", "auto", "defer"]
     member_id: _Identifier | None = None
@@ -404,7 +409,7 @@ class _RoomCommand(_SyncRetirement):
 class _Reachability(_Body):
     state: Literal["ready", "disabled", "no_driver", "restricted", "failing"]
     rooms: Annotated[
-        list[_Identifier],
+        list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
         Field(max_length=500, json_schema_extra={"uniqueItems": True}),
     ] | None
 
@@ -1003,6 +1008,16 @@ class Gateway:
             return collaboration.handoff_room_leadership(
                 token, room_id, body.leadership_epoch, body.mode,
                 member_id=body.member_id, membership_id=body.membership_id, leave=body.leave,
+            )
+
+        @app.post(
+            "/v1/rooms/{room_id}/leadership/deputy", dependencies=[Depends(_require_utf8)]
+        )
+        def appoint_room_deputy(
+            token: _Bearer, room_id: _Identifier, body: _DeputyAppointment
+        ) -> dict:
+            return collaboration.appoint_room_deputy(
+                token, room_id, body.leadership_epoch, body.member_id, body.membership_id
             )
 
         @app.post(

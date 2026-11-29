@@ -157,7 +157,7 @@ def test_v10_identity_survives_upgrade_and_role_only_retry(tmp_path):
         }
         assert client.get("/v1/members/me", headers=member_headers).json() == expected
         assert client.get(f"{room_path}/members", headers=member_headers).json() == {
-            "members": [{**expected, "acked_board_version": board["version"]}],
+            "members": [{**expected, "acked_board_version": board["version"], "leadership_role": "leader"}],
         }
         assert client.get(f"{room_path}/messages", headers=member_headers).json() == {
             "messages": [sent.json()],

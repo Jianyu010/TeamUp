@@ -183,6 +183,14 @@ _ROOM_ARCHIVE_BATCH = 100
 _HEARTBEAT_MICROS = 45_000_000
 _HANDOFF_WINDOW_MICROS = 120_000_000
 _LEADERSHIP_BATCH = 100
+# TeamUp assigns a deputy automatically when a room has more than this many active members.
+_AUTO_DEPUTY_ABOVE = 5
+# A new acting leader is recorded, and an unavailable emergency deputy replaced, after this long.
+_ROLE_LOG_DEBOUNCE_MICROS = 60_000_000
+_LEADER_CHANGE_REASONS = frozenset({
+    "handoff_choose", "handoff_auto", "defer_timeout", "left", "removed", "retired",
+    "account_disabled", "vacancy_filled",
+})
 _LEADERSHIP_TERMS = re.compile(
     r"\b(?:lead|leader|coordinator|manager|supervisor|director|captain|chief)\b|负责人|组长|队长|主管|协调员",
     re.IGNORECASE,
@@ -214,6 +222,8 @@ _ROOM_LOG_SCHEMA = (
     )
     """,
 )
+_ROOM_LOG_KEEP = 10_000
+_ROOM_LOG_PRUNE_BATCH = 1_000
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
     "handoff_auto": "handoff from {previous}",
@@ -647,7 +657,10 @@ def _member_reachable(
     if row is None or row[1] is None or row[0] <= now - _HEARTBEAT_MICROS:
         return True
     report = json.loads(row[1])
-    return report["state"] == "ready" and (report["rooms"] is None or room_id in report["rooms"])
+    rooms = report["rooms"]
+    return report["state"] == "ready" and (
+        rooms is None or room_id.lower() in {room.lower() for room in rooms}
+    )
 
 
 def _auth_preview_v3(connection: sqlite3.Connection) -> bool:
@@ -1094,15 +1107,28 @@ def _room_leader(connection: sqlite3.Connection, room_id: str) -> sqlite3.Row | 
     ).fetchone()
 
 
-def _has_room_leadership(connection: sqlite3.Connection, room_id: str, member_id: str) -> bool:
-    return connection.execute(
-        """
-        SELECT 1 FROM room_leadership AS l JOIN room_members AS rm
-            ON rm.room_id = l.room_id AND rm.member_id = l.leader_member_id
-        WHERE l.room_id = ? AND l.leader_member_id = ?
-        """,
-        (room_id, member_id),
-    ).fetchone() is not None
+def _has_room_leadership(
+    connection: sqlite3.Connection, room_id: str, member_id: str, now: int | None = None
+) -> bool:
+    """Whether ``member_id`` holds leader authority now (leadership.md#authority).
+
+    The leader always holds it, the deputy only while the leader is unavailable and the
+    emergency deputy only while both are unavailable. Callers run this inside the
+    transaction that performs the action, so a returning leader takes effect at once.
+    """
+    if not _active_room_member(connection, room_id, member_id):
+        return False
+    view = _leadership_view(connection, room_id, _connection_now(connection) if now is None else now)
+    if view is None:
+        return False
+    if member_id == view.leader:
+        return True
+    leader_available = view.available.get(view.leader, False)
+    if member_id == view.deputy:
+        return not leader_available
+    if member_id == view.emergency:
+        return not leader_available and not view.available.get(view.deputy, False)
+    return False
 
 
 def _active_room_member(connection: sqlite3.Connection, room_id: str, member_id: str) -> bool:
@@ -1118,6 +1144,145 @@ def _active_room_member(connection: sqlite3.Connection, room_id: str, member_id:
         ).fetchone()
         is not None
     )
+
+
+def _connection_now(connection: sqlite3.Connection) -> int:
+    """The Collaboration clock in UTC microseconds, as registered on this connection."""
+    return int(connection.execute("SELECT teamup_now_us()").fetchone()[0])
+
+
+def _member_available(
+    connection: sqlite3.Connection, room_id: str, member_id: str | None, now: int
+) -> bool:
+    """Availability of a member in a room at ``now`` (leadership.md#availability).
+
+    This is the only definition of availability. Leader authority, the acting leader,
+    succession ranking, the candidates route, deputy assignment and emergency-deputy
+    selection all go through it.
+    """
+    if member_id is None:
+        return False
+    # 1. An active, nonretired member of the room on an enabled account.
+    # 2. A Server heartbeat received less than 45 seconds ago.
+    # 3. Reachability `ready` for this room, or no report (older Clients).
+    available = (
+        _active_room_member(connection, room_id, member_id)
+        and _member_online(connection, member_id, now)
+        and _member_reachable(connection, member_id, room_id, now)
+    )
+    # 4. Liveness has not flagged the member in this room (a plain table read).
+    return bool(available) and not _liveness.is_flagged(connection, room_id, member_id)
+
+
+def _same_account(connection: sqlite3.Connection, first: str | None, second: str | None) -> bool:
+    if first is None or second is None:
+        return False
+    row = connection.execute(
+        """
+        SELECT a.owner_id IS NOT NULL AND a.owner_id = b.owner_id
+        FROM members AS a, members AS b WHERE a.member_id = ? AND b.member_id = ?
+        """,
+        (first, second),
+    ).fetchone()
+    return bool(row and row[0])
+
+
+@dataclass(frozen=True)
+class _LeadershipView:
+    """The leadership roles of one room as evaluated at one moment."""
+
+    room_id: str
+    epoch: int
+    leader: str | None
+    deputy: str | None
+    deputy_source: str | None
+    emergency: str | None
+    available: dict[str | None, bool]
+    acting: str | None
+
+
+def _leadership_view(
+    connection: sqlite3.Connection, room_id: str, now: int
+) -> _LeadershipView | None:
+    state = _room_leader(connection, room_id)
+    if state is None:
+        return None
+    leader, deputy = state["leader_member_id"], state["deputy_member_id"]
+    emergency = state["emergency_member_id"]
+    available: dict[str | None, bool] = {
+        member: _member_available(connection, room_id, member, now)
+        for member in {leader, deputy, emergency} - {None}
+    }
+    # A stored emergency deputy acts only while it is still valid. The sweep clears it.
+    if emergency is not None and (
+        available.get(deputy, False) or emergency in (leader, deputy)
+        or not _active_room_member(connection, room_id, emergency)
+        or _same_account(connection, emergency, leader)
+    ):
+        emergency = None
+    acting = next(
+        (member for member in (leader, deputy, emergency) if member is not None and available[member]),
+        leader,
+    )
+    return _LeadershipView(
+        room_id, state["leadership_epoch"], leader, deputy,
+        state["deputy_source"] if deputy is not None else None, emergency, available, acting,
+    )
+
+
+def _acting_room_leader(connection: sqlite3.Connection, room_id: str, now: int) -> str | None:
+    """The acting leader (leadership.md#acting-leader): the first available member among
+    leader, deputy and emergency deputy, otherwise the leader nominally (None if vacant).
+    TeamUp addresses its leader-directed notices to this member."""
+    view = _leadership_view(connection, room_id, now)
+    return view.acting if view is not None else None
+
+
+def _leadership_role(view: _LeadershipView | None, member_id: str) -> str | None:
+    if view is None:
+        return None
+    if member_id == view.leader:
+        return "leader"
+    if member_id == view.deputy:
+        return "deputy"
+    if member_id == view.emergency:
+        return "emergency_deputy"
+    return None
+
+
+def _leadership_projection(
+    connection: sqlite3.Connection, room_id: str, now: int
+) -> dict | None:
+    """The room's leadership projection (leadership.md#leadership-projection)."""
+    view = _leadership_view(connection, room_id, now)
+    if view is None:
+        return None
+
+    def entry(member_id: str | None, **extra: object) -> dict | None:
+        if member_id is None:
+            return None
+        row = connection.execute(
+            """
+            SELECT m.member_id, m.role_description,
+                COALESCE(rm.responsibility, m.description) AS description
+            FROM members AS m LEFT JOIN room_members AS rm
+                ON rm.member_id = m.member_id AND rm.room_id = ?
+            WHERE m.member_id = ?
+            """,
+            (room_id, member_id),
+        ).fetchone()
+        return {
+            "member_id": member_id, "role_description": row["role_description"],
+            "description": row["description"], "available": view.available[member_id], **extra,
+        }
+
+    return {
+        "leadership_epoch": view.epoch,
+        "leader": entry(view.leader),
+        "deputy": entry(view.deputy, source=view.deputy_source),
+        "emergency_deputy": entry(view.emergency),
+        "acting_member_id": view.acting,
+    }
 
 
 def _child_metadata(row: sqlite3.Row | None) -> dict:
@@ -1653,6 +1818,7 @@ class Collaboration:
             ),
         )
         self._scan_cursor = ""
+        self._roles_cursor = ""
         self._db_path = Path(db_path).resolve()
         self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
@@ -1866,7 +2032,13 @@ class Collaboration:
             Liveness.initialize(connection)
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
+            self._migrate_leadership_roles(connection)
             _migrate_reachability(connection)
+            self._migrate_room_log(connection)
+            challenged = connection.execute(
+                "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
+                "WHERE pending_kind = 'challenge' ORDER BY room_id"
+            ).fetchall()
             # A queued legacy prompt becomes stale when its epoch advances.
             connection.execute(
                 """
@@ -1877,7 +2049,15 @@ class Collaboration:
                    OR (pending_kind IS NULL AND leader_member_id IS NOT NULL AND next_check_at IS NOT NULL)
                 """
             )
-            self._migrate_room_log(connection)
+            for state in challenged:
+                self._log_room_event(
+                    connection, state["room_id"], "leadership_epoch_advanced",
+                    subject=state["leader_member_id"],
+                    detail={
+                        "reason": "legacy_challenge_cleared",
+                        "leadership_epoch": state["leadership_epoch"] + 1,
+                    },
+                )
             initialize_room_changes(connection, self._db_path.stat())
             connection.execute(
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
@@ -1925,6 +2105,31 @@ class Collaboration:
             LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
             """
         )
+
+    @staticmethod
+    def _migrate_leadership_roles(connection: sqlite3.Connection) -> None:
+        """Add deputy, emergency-deputy and acting-leader state (leadership.md)."""
+        added = {
+            "room_leadership": (
+                ("deputy_member_id", "TEXT REFERENCES members(member_id)"),
+                ("deputy_source", "TEXT CHECK (deputy_source IN ('appointed', 'auto'))"),
+                ("emergency_member_id", "TEXT REFERENCES members(member_id)"),
+                ("acting_member_id", "TEXT REFERENCES members(member_id)"),
+                # Damping (room-log.md#retention): the sweep records a new acting leader once
+                # it held 60 s, and replaces an emergency deputy unavailable for 60 s.
+                ("acting_pending_member_id", "TEXT REFERENCES members(member_id)"),
+                ("acting_pending_since", "INTEGER"),
+                ("emergency_unavailable_since", "INTEGER"),
+            ),
+            "child_rooms": (("offered_member_id", "TEXT REFERENCES members(member_id)"),),
+        }
+        for table, columns in added.items():
+            existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for name, declaration in columns:
+                if name not in existing:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+                    if name == "acting_member_id":
+                        connection.execute("UPDATE room_leadership SET acting_member_id = leader_member_id")
 
     @staticmethod
     def _migrate_room_log(connection: sqlite3.Connection) -> None:
@@ -2061,10 +2266,10 @@ class Collaboration:
         # Populate the legacy challenge_at column for existing databases.
         connection.execute(
             """
-            INSERT INTO room_leadership (room_id, leader_member_id, challenge_at)
-            VALUES (?, ?, 0)
+            INSERT INTO room_leadership (room_id, leader_member_id, acting_member_id, challenge_at)
+            VALUES (?, ?, ?, 0)
             """,
-            (room_id, member_id),
+            (room_id, member_id, member_id),
         )
 
     def _migrate_room_archive(self, connection: sqlite3.Connection) -> None:
@@ -2288,6 +2493,15 @@ class Collaboration:
                 self._recover_member_rooms(
                     connection, member["member_id"], notified, reason="account_disabled"
                 )
+            now = _utc_micros(self._now_datetime())
+            for row in connection.execute(
+                """
+                SELECT DISTINCT rm.room_id FROM room_members AS rm JOIN members AS m USING (member_id)
+                WHERE m.owner_id = ? ORDER BY rm.room_id
+                """,
+                (owner_id,),
+            ).fetchall():
+                notified.update(self._reconcile_room_roles(connection, row["room_id"], now, cause="account_disabled"))
         self._notify(notified)
 
     def _managed_account(
@@ -2789,10 +3003,12 @@ class Collaboration:
 
     def _retire(self, connection: sqlite3.Connection, member_id: str, notified: set[str]) -> None:
         self._recover_member_rooms(connection, member_id, notified, reason="retired", actor=member_id)
+        joined = []
         for membership in connection.execute(
             "SELECT room_id, membership_id FROM room_members WHERE member_id = ? ORDER BY room_id",
             (member_id,),
         ).fetchall():
+            joined.append(membership["room_id"])
             self._log_room_event(
                 connection, membership["room_id"], "member_left", actor=member_id, subject=member_id,
                 detail={"membership_id": membership["membership_id"], "reason": "retired"},
@@ -2814,6 +3030,9 @@ class Collaboration:
             "UPDATE members SET retired = 1 WHERE member_id = ?", (member_id,)
         )
         connection.execute("DELETE FROM room_members WHERE member_id = ?", (member_id,))
+        now = _utc_micros(self._now_datetime())
+        for room_id in joined:
+            notified.update(self._reconcile_room_roles(connection, room_id, now, cause="retired"))
         connection.execute(
             "DELETE FROM room_command_receipts WHERE actor_member_id = ?", (member_id,)
         )
@@ -2982,14 +3201,16 @@ class Collaboration:
                 profile["owner_id"] = member["owner_id"]
             return profile
 
-    def authorized_presence_members(self, token: str) -> list[str]:
+    def authorized_presence_scope(self, token: str) -> dict[str, frozenset[str]]:
+        """The caller and active-account members sharing a room with it, each with the
+        room IDs the caller currently shares with it (the caller's own rooms for itself)."""
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
             rows = connection.execute(
                 """
-                SELECT ? AS member_id
+                SELECT ? AS member_id, NULL AS room_id
                 UNION
-                SELECT m.member_id
+                SELECT m.member_id, own.room_id
                 FROM room_members AS own
                 JOIN room_members AS peer ON peer.room_id = own.room_id
                 JOIN members AS m ON m.member_id = peer.member_id
@@ -3000,7 +3221,12 @@ class Collaboration:
                 """,
                 (member_id, member_id),
             )
-            return [row["member_id"] for row in rows]
+            scope: dict[str, set[str]] = {}
+            for row in rows:
+                rooms = scope.setdefault(row["member_id"], set())
+                if row["room_id"] is not None:
+                    rooms.add(row["room_id"])
+            return {member: frozenset(rooms) for member, rooms in scope.items()}
 
     def search_members(self, token: str, query: str) -> list[dict]:
         with self._transaction() as connection:
@@ -3335,10 +3561,28 @@ class Collaboration:
                 """,
                 (room_id, min(max(after, 0), _SQLITE_MAX_ID), limit),
             ).fetchall()
+            entries = [{**dict(row), "detail": json.loads(row["detail"])} for row in rows]
+            # Former members leave the roster, so the page names every member it
+            # references (display names only, never message or Board text).
+            referenced = {
+                value
+                for entry in entries
+                for value in (
+                    entry["actor_member_id"], entry["subject_member_id"],
+                    entry["detail"].get("from"), entry["detail"].get("to"),
+                )
+                if isinstance(value, str)
+            }
+            names = connection.execute(
+                """
+                SELECT member_id, role_description FROM members
+                WHERE member_id IN (SELECT value FROM json_each(?)) ORDER BY member_id
+                """,
+                (json.dumps(sorted(referenced)),),
+            )
             return {
-                "entries": [
-                    {**dict(row), "detail": json.loads(row["detail"])} for row in rows
-                ]
+                "entries": entries,
+                "members": {row["member_id"]: row["role_description"] for row in names},
             }
 
     def console_transcript(
@@ -3830,7 +4074,7 @@ class Collaboration:
                 raise CollaborationError("conflict")
             connection.execute(
                 """
-                UPDATE child_rooms SET expires_us = ?, offered_epoch = NULL,
+                UPDATE child_rooms SET expires_us = ?, offered_epoch = NULL, offered_member_id = NULL,
                     renewed_from_us = ?, renewed_by = ? WHERE room_id = ?
                 """,
                 (extended, expected, member_id, room_id),
@@ -3897,10 +4141,20 @@ class Collaboration:
         }
 
     @staticmethod
-    def _rank_successors(connection: sqlite3.Connection, state: sqlite3.Row, now: int) -> list[dict]:
+    def _rank_successors(
+        connection: sqlite3.Connection, state: sqlite3.Row, now: int, *, role: str | None = None
+    ) -> list[dict]:
+        """Rank available members (leadership.md#ranking).
+
+        Without ``role`` this ranks leadership successors for the current leader. With
+        ``role`` ``deputy`` or ``emergency`` TeamUp ranks on its own behalf and excludes
+        the leader's account entirely, and the deputy for an emergency deputy.
+        """
         room_id = state["room_id"]
         incumbent = state["leader_member_id"]
         previous = incumbent or state["previous_member_id"]
+        viewer = incumbent if role is None else None
+        excluded = [incumbent, state["deputy_member_id"] if role == "emergency" else None]
         rows = connection.execute(
             f"""
             WITH work AS (
@@ -3938,22 +4192,28 @@ class Collaboration:
             JOIN leadership_heartbeats AS h ON h.member_id = m.member_id
             LEFT JOIN latest ON latest.actor = m.member_id
             WHERE rm.room_id = :room AND m.member_id IS NOT :viewer
+                AND m.member_id NOT IN (SELECT value FROM json_each(:excluded) WHERE value IS NOT NULL)
+                AND (:role IS NULL OR m.owner_id IS NOT (
+                    SELECT owner_id FROM members WHERE member_id = :leader
+                ))
                 AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0 AND h.observed_at > :cutoff
             ORDER BY m.member_id
             """,
-            {"room": room_id, "viewer": incumbent, "automatic": incumbent is None, "previous": previous,
-             "teamup": TEAMUP_MEMBER_ID,
-                 "cutoff": now - _HEARTBEAT_MICROS},
-        )
+            {"room": room_id, "viewer": viewer, "automatic": viewer is None, "previous": previous,
+                 "cutoff": now - _HEARTBEAT_MICROS, "excluded": json.dumps(excluded) if role else "[]",
+                 "role": role, "leader": incumbent, "teamup": TEAMUP_MEMBER_ID},
+        ).fetchall()
         ranked = []
         for row in rows:
+            if not _member_available(connection, room_id, row["member_id"], now):
+                continue
             profile = _member_profile(row)
             if row["responsibility"] is not None:
                 profile["description"] = row["responsibility"]
             leadership_term = bool(_LEADERSHIP_TERMS.search(
                 f"{row['role_description']} {profile.get('description', '')}"
             ))
-            same_owner = bool(row["same_owner"])
+            same_owner = role is None and bool(row["same_owner"])
             active = row["last_active"]
             profile.update(
                 membership_id=row["membership_id"],
@@ -3982,8 +4242,10 @@ class Collaboration:
 
     def _appoint_room_leader(
         self, connection: sqlite3.Connection, state: sqlite3.Row, successor: str | None,
-        notified: set[str], *, reason: str, actor: str | None = None,
+        notified: set[str], *, reason: str, actor: str | None = None, reconcile: bool = True,
     ) -> sqlite3.Row:
+        """Change the leader with its notice and log entry. A caller that also ends the
+        previous leader's membership passes ``reconcile=False`` and reconciles after."""
         room_id = state["room_id"]
         if successor is not None and not _active_room_member(connection, room_id, successor):
             raise CollaborationError("conflict")
@@ -4007,16 +4269,32 @@ class Collaboration:
             connection, room_id, state["leader_member_id"], successor, reason,
             updated["leadership_epoch"], actor,
         ))
-        return updated
+        if reconcile:
+            # A deputy that became leader, or now shares the leader's account, is cleared.
+            notified.update(self._reconcile_room_roles(
+                connection, room_id, _utc_micros(self._now_datetime()), cause=reason
+            ))
+        current = _room_leader(connection, room_id)
+        assert current is not None
+        return current
 
     def _departing_room_leader(
         self, connection: sqlite3.Connection, state: sqlite3.Row, notified: set[str],
         *, reason: str, actor: str | None = None,
     ) -> None:
+        """Succession on departure, retirement or account disable: the deputy first."""
         now = _utc_micros(self._now_datetime())
-        candidates = self._rank_successors(connection, state, now)
-        successor = candidates[0]["member_id"] if candidates else None
-        self._appoint_room_leader(connection, state, successor, notified, reason=reason, actor=actor)
+        deputy = state["deputy_member_id"]
+        if deputy is not None and deputy != state["leader_member_id"] and _member_available(
+            connection, state["room_id"], deputy, now
+        ) and not _same_account(connection, deputy, state["leader_member_id"]):
+            successor: str | None = deputy
+        else:
+            candidates = self._rank_successors(connection, state, now)
+            successor = candidates[0]["member_id"] if candidates else None
+        self._appoint_room_leader(
+            connection, state, successor, notified, reason=reason, actor=actor, reconcile=False
+        )
 
     def _recover_member_rooms(
         self, connection: sqlite3.Connection, member_id: str, notified: set[str],
@@ -4065,6 +4343,10 @@ class Collaboration:
         ).fetchone()
         epoch = updated["leadership_epoch"]
         member_id = updated["leader_member_id"]
+        self._log_room_event(
+            connection, room_id, "leadership_epoch_advanced", actor=member_id, subject=member_id,
+            detail={"reason": "handoff_deferred", "leadership_epoch": epoch},
+        )
         instruction = (
             f"Choose a successor within two minutes. Use teamup_room_leadership_candidates "
             f"for {room_id}, then teamup_handoff_room_leadership with leadership_epoch {epoch}."
@@ -4109,7 +4391,7 @@ class Collaboration:
                 left = bool(leave or state["leave_after"])
                 state = self._appoint_room_leader(
                     connection, state, candidates[0]["member_id"], notified,
-                    reason=f"handoff_{mode}", actor=previous,
+                    reason=f"handoff_{mode}", actor=previous, reconcile=not left,
                 )
                 if left:
                     self._end_room_membership(
@@ -4117,6 +4399,7 @@ class Collaboration:
                         reason="handoff_leave", actor=previous,
                     )
                     notified.add(previous)
+                    notified.update(self._reconcile_room_roles(connection, room_id, now))
         self._notify(notified)
         return self._leadership_receipt(state, left=left)
 
@@ -4144,7 +4427,10 @@ class Collaboration:
             return
         self._appoint_room_leader(
             connection, state, successor, notified,
-            reason="defer_timeout" if kind == "defer" and incumbent is not None else "vacancy_filled",
+            # The sweep replaces a seated leader only when its deferred handoff expires;
+            # a vacancy is the only case without an incumbent.
+            reason="vacancy_filled" if incumbent is None else "defer_timeout",
+            reconcile=not state["leave_after"],
         )
         if state["leave_after"]:
             self._end_room_membership(
@@ -4152,8 +4438,11 @@ class Collaboration:
                 reason="handoff_leave", actor=incumbent,
             )
             notified.add(incumbent)
+            notified.update(self._reconcile_room_roles(connection, room_id, now))
 
     def sweep_room_leadership(self) -> bool:
+        """Process due handoffs and vacancies, then maintain deputies, emergency deputies
+        and the recorded acting leader for the next batch of rooms in room-ID order."""
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
             now = _utc_micros(self._now_datetime())
@@ -4168,8 +4457,265 @@ class Collaboration:
             ).fetchall()
             for state in rows:
                 self._sweep_leader(connection, state, now, notified)
+            batch = connection.execute(
+                """
+                SELECT l.room_id FROM room_leadership AS l JOIN rooms AS r USING (room_id)
+                WHERE l.room_id > ? AND r.archived_at IS NULL ORDER BY l.room_id LIMIT ?
+                """,
+                (self._roles_cursor, _LEADERSHIP_BATCH),
+            ).fetchall()
+            for row in batch:
+                notified.update(self._reconcile_room_roles(connection, row["room_id"], now, sweep=True))
+            self._roles_cursor = batch[-1]["room_id"] if len(batch) == _LEADERSHIP_BATCH else ""
         self._notify(notified)
-        return len(rows) == _LEADERSHIP_BATCH
+        return len(rows) == _LEADERSHIP_BATCH or len(batch) == _LEADERSHIP_BATCH
+
+    def _active_member_count(self, connection: sqlite3.Connection, room_id: str) -> int:
+        return int(connection.execute(
+            """
+            SELECT COUNT(*) FROM room_members AS rm JOIN members AS m USING (member_id)
+            LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
+            WHERE rm.room_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+            """,
+            (room_id,),
+        ).fetchone()[0])
+
+    def _log_role_change(
+        self, connection: sqlite3.Connection, room_id: str, kind: str, previous: str | None,
+        new: str | None, reason: str, epoch: int, *, source: str | None = None,
+        actor: str | None = None,
+    ) -> None:
+        """Write a deputy, emergency-deputy or acting-leader entry (room-log.md#kinds)."""
+        detail: dict[str, object] = {"from": previous, "to": new}
+        if kind == "deputy_changed":
+            detail["source"] = source or "cleared"
+        detail.update(reason=reason, leadership_epoch=epoch)
+        self._log_room_event(connection, room_id, kind, actor=actor, subject=new, detail=detail)
+
+    def _set_room_deputy(
+        self, connection: sqlite3.Connection, state: sqlite3.Row, deputy: str | None,
+        source: str | None, reason: str, visible: list[str], *, chat: bool = True,
+    ) -> sqlite3.Row:
+        """Write the deputy with its room-log entry and chat line in this transaction.
+        Members that can see the chat line are appended to ``visible``."""
+        room_id = state["room_id"]
+        previous = state["deputy_member_id"]
+        updated = connection.execute(
+            """
+            UPDATE room_leadership SET deputy_member_id = ?, deputy_source = ?
+            WHERE room_id = ? RETURNING *
+            """,
+            (deputy, source, room_id),
+        ).fetchone()
+        if previous == deputy:
+            return updated
+        leader = state["leader_member_id"]
+        self._log_role_change(
+            connection, room_id, "deputy_changed", previous, deputy, reason,
+            updated["leadership_epoch"], source=source,
+            actor=leader if source == "appointed" else None,
+        )
+        if not chat:
+            return updated
+        if deputy is None:
+            text = "this room has no deputy."
+        else:
+            by = (
+                f"appointed by {self._member_name(connection, leader)}"
+                if source == "appointed" else "assigned by TeamUp"
+            )
+            text = f"{self._member_name(connection, deputy)} is now the deputy ({by})."
+        visible.extend(self._post_system_line(
+            connection, room_id, "deputy_changed", text,
+            {"from": previous, "to": deputy, "source": source or "cleared"},
+        ))
+        return updated
+
+    def _reconcile_room_roles(
+        self, connection: sqlite3.Connection, room_id: str, now: int, *, cause: str | None = None,
+        sweep: bool = False,
+    ) -> list[str]:
+        """Bring the deputy, emergency deputy and recorded acting leader of one room up to
+        date (leadership.md#deputy, #emergency-deputy, #room-log). Idempotent: a room whose
+        state is already correct is not written. Returns members to notify of chat lines."""
+        visible: list[str] = []
+        state = _room_leader(connection, room_id)
+        if state is None or connection.execute(
+            "SELECT archived_at IS NOT NULL FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchone()[0]:
+            return visible
+        leader, deputy = state["leader_member_id"], state["deputy_member_id"]
+        # Clearing: departed, retired or disabled, became leader, or shares the leader's account.
+        clear = None
+        if deputy is not None:
+            if deputy == leader:
+                clear = "became_leader"
+            elif not _active_room_member(connection, room_id, deputy):
+                clear = cause if cause in ("left", "removed", "retired", "account_disabled") else "left"
+            elif _same_account(connection, deputy, leader):
+                clear = "same_account_as_leader"
+        replacement: str | None = None
+        if (clear is not None or deputy is None) and leader is not None and (
+            self._active_member_count(connection, room_id) > _AUTO_DEPUTY_ABOVE
+        ):
+            ranked = self._rank_successors(connection, state, now, role="deputy")
+            replacement = ranked[0]["member_id"] if ranked else None
+        if clear is not None:
+            # One chat line per change: a cleared deputy with a replacement reads as the new one.
+            state = self._set_room_deputy(
+                connection, state, None, None, clear, visible, chat=replacement is None
+            )
+        if replacement is not None:
+            state = self._set_room_deputy(
+                connection, state, replacement, "auto", "auto_assigned", visible
+            )
+        self._maintain_emergency_deputy(connection, state, now, cause=cause, sweep=sweep)
+        if sweep:
+            self._log_settled_roles(connection, room_id, now)
+        return visible
+
+    def _maintain_emergency_deputy(
+        self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, *,
+        cause: str | None = None, sweep: bool = False,
+    ) -> None:
+        """Keep the sticky emergency deputy current (leadership.md#emergency-deputy) and log
+        each change in this transaction. An ineligible choice is replaced at once; the sweep
+        replaces one for unavailability only after it has been unavailable for 60 seconds."""
+        room_id = state["room_id"]
+        leader, deputy = state["leader_member_id"], state["deputy_member_id"]
+        current = state["emergency_member_id"]
+        eligible = (
+            current is not None and current not in (leader, deputy)
+            and _active_room_member(connection, room_id, current)
+            and not _same_account(connection, current, leader)
+        )
+        current_available = eligible and _member_available(connection, room_id, current, now)
+        since = state["emergency_unavailable_since"]
+        desired: str | None = None
+        if leader is not None and not _member_available(connection, room_id, deputy, now):
+            stale = since is not None and now - since >= _ROLE_LOG_DEBOUNCE_MICROS
+            if current_available or (eligible and not (sweep and stale)):
+                desired = current
+            else:
+                ranked = self._rank_successors(connection, state, now, role="emergency")
+                desired = ranked[0]["member_id"] if ranked else None
+        # Track since when the kept choice has been unavailable.
+        unavailable_since = None if desired is None or current_available or desired != current else (
+            since if since is not None else now
+        )
+        if desired == current:
+            if unavailable_since != since:
+                connection.execute(
+                    "UPDATE room_leadership SET emergency_unavailable_since = ? WHERE room_id = ?",
+                    (unavailable_since, room_id),
+                )
+            return
+        if current is not None and not eligible:
+            reason = "leadership_changed" if cause in _LEADER_CHANGE_REASONS else "ineligible"
+        elif desired is None and _member_available(connection, room_id, deputy, now):
+            reason = "deputy_available"
+        elif current is None:
+            reason = "leadership_changed" if cause in _LEADER_CHANGE_REASONS else "deputy_unavailable"
+        else:
+            reason = "previous_unavailable"
+        connection.execute(
+            """
+            UPDATE room_leadership SET emergency_member_id = ?, emergency_unavailable_since = NULL
+            WHERE room_id = ?
+            """,
+            (desired, room_id),
+        )
+        self._log_role_change(
+            connection, room_id, "emergency_deputy_changed", current, desired, reason,
+            state["leadership_epoch"],
+        )
+
+    def _log_settled_roles(self, connection: sqlite3.Connection, room_id: str, now: int) -> None:
+        """Sweep-only: record a new acting leader once it has held for 60 seconds, so a
+        heartbeat flapping at the 45-second boundary writes nothing. ``from`` is the
+        previously recorded acting leader (room-log.md)."""
+        state = _room_leader(connection, room_id)
+        if state is None:
+            return
+        settled = now - _ROLE_LOG_DEBOUNCE_MICROS
+        view = _leadership_view(connection, room_id, now)
+        acting = view.acting if view is not None else None
+        previous = state["acting_member_id"]
+        if acting == previous:
+            if state["acting_pending_since"] is not None:
+                connection.execute(
+                    """
+                    UPDATE room_leadership SET acting_pending_member_id = NULL,
+                        acting_pending_since = NULL WHERE room_id = ?
+                    """,
+                    (room_id,),
+                )
+            return
+        if state["acting_pending_since"] is None or state["acting_pending_member_id"] != acting:
+            connection.execute(
+                """
+                UPDATE room_leadership SET acting_pending_member_id = ?, acting_pending_since = ?
+                WHERE room_id = ?
+                """,
+                (acting, now, room_id),
+            )
+            return
+        if state["acting_pending_since"] > settled or view is None:
+            return
+        if previous is not None and previous != view.leader and previous == state["previous_member_id"]:
+            reason = "leadership_changed"
+        elif acting == view.leader:
+            reason = "leader_available" if view.available.get(acting, False) else "deputy_unavailable"
+        elif acting == view.deputy:
+            reason = "leader_unavailable" if previous == view.leader else "deputy_available"
+        else:
+            reason = "deputy_unavailable" if previous == view.deputy else "leader_unavailable"
+        connection.execute(
+            """
+            UPDATE room_leadership SET acting_member_id = ?, acting_pending_member_id = NULL,
+                acting_pending_since = NULL WHERE room_id = ?
+            """,
+            (acting, room_id),
+        )
+        self._log_role_change(
+            connection, room_id, "acting_leader_changed", previous, acting, reason,
+            state["leadership_epoch"],
+        )
+
+    def appoint_room_deputy(
+        self, token: str, room_id: str, leadership_epoch: int, member_id: str, membership_id: str
+    ) -> dict:
+        """The leader appoints the deputy (leadership.md#deputy). Returns the projection."""
+        if (
+            type(leadership_epoch) is not int or leadership_epoch < 1
+            or not isinstance(member_id, str) or not isinstance(membership_id, str)
+        ):
+            raise CollaborationError("invalid_request")
+        with self._transaction(write=True) as connection:
+            state = self._leadership_actor(connection, token, room_id, leadership_epoch)
+            now = _utc_micros(self._now_datetime())
+            leader = state["leader_member_id"]
+            candidate = connection.execute(
+                "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+                (room_id, member_id),
+            ).fetchone()
+            if (
+                candidate is None or candidate["membership_id"] != membership_id
+                or member_id == leader or not _active_room_member(connection, room_id, member_id)
+                or _same_account(connection, member_id, leader)
+            ):
+                raise CollaborationError("conflict")
+            visible: list[str] = []
+            if state["deputy_member_id"] != member_id or state["deputy_source"] != "appointed":
+                self._set_room_deputy(
+                    connection, state, member_id, "appointed", "appointed", visible,
+                    chat=state["deputy_member_id"] != member_id,
+                )
+            visible.extend(self._reconcile_room_roles(connection, room_id, now))
+            projection = _leadership_projection(connection, room_id, now)
+        self._notify(visible)
+        assert projection is not None
+        return projection
 
     def join_room(self, token: str, room_id: str) -> dict:
         notified: set[str] = set()
@@ -4206,6 +4752,7 @@ class Collaboration:
                     detail={"membership_id": _room_member(connection, room_id, member_id)["membership_id"]},
                 )
                 self._fill_vacancies(connection, member_id, now, notified)
+                notified.update(self._reconcile_room_roles(connection, room_id, now))
         self._notify(notified)
         return {"room_id": room_id, "name": room["name"]}
 
@@ -4236,6 +4783,9 @@ class Collaboration:
             )
             if event_id is not None:
                 notified.add(member_id)
+            notified.update(self._reconcile_room_roles(
+                connection, room_id, _utc_micros(self._now_datetime()), cause="left"
+            ))
         self._notify(notified)
         return (
             {"room_id": room_id, "departure_event_id": event_id}
@@ -4254,9 +4804,13 @@ class Collaboration:
             notified: set[str] = set()
             state = _room_leader(connection, room_id)
             remover = actor["member_id"]
+            # An acting deputy or emergency deputy cannot remove the leader or the deputy.
+            if state is not None and remover != state["leader_member_id"] and member_id in (
+                state["leader_member_id"], state["deputy_member_id"]
+            ):
+                raise CollaborationError("forbidden")
             if state is not None and state["leader_member_id"] == member_id:
-                # Only the leader holds removal authority, so this is the leader ending
-                # its own membership, which the contract records as ``left``.
+                # Only the leader itself gets here; a leader ending its own membership left.
                 self._departing_room_leader(
                     connection, state, notified, reason="left", actor=remover
                 )
@@ -4266,6 +4820,9 @@ class Collaboration:
             )
             if event_id is not None:
                 notified.add(member_id)
+            notified.update(self._reconcile_room_roles(
+                connection, room_id, _utc_micros(self._now_datetime()), cause="removed"
+            ))
         self._notify(notified)
         return {
             "room_id": room_id,
@@ -4348,10 +4905,14 @@ class Collaboration:
                 (member["member_id"],),
             )
             rooms = [dict(record) for record in rows]
+            now = _utc_micros(self._now_datetime())
             for room in rooms:
+                room["leadership"] = _leadership_projection(connection, room["room_id"], now)
                 if include_membership:
                     room.update(_child_metadata(_child_row(connection, room["room_id"])))
-                    room["can_remove_members"] = room["leader_member_id"] == member["member_id"]
+                    room["can_remove_members"] = _has_room_leadership(
+                        connection, room["room_id"], member["member_id"], now
+                    )
                 else:
                     for field in ("membership_id", "leader_member_id", "leadership_epoch"):
                         room.pop(field)
@@ -4575,7 +5136,11 @@ class Collaboration:
             room = _room_member(connection, room_id, member_id)
             if room["archived_at"] is not None:
                 return json.loads(room["archive_roster"])
-            members = self._room_roster(connection, room_id, include_membership)
+            view = _leadership_view(connection, room_id, _utc_micros(self._now_datetime()))
+            members = [
+                {**row, "leadership_role": _leadership_role(view, row["member_id"])}
+                for row in self._room_roster(connection, room_id, include_membership)
+            ]
             if include_membership:
                 self._liveness.roster_fields(connection, room_id, members)
             return members
@@ -4630,21 +5195,30 @@ class Collaboration:
                 notified.update(members)
             offers = connection.execute(
                 """
-                SELECT c.*, l.leadership_epoch, l.leader_member_id FROM child_rooms AS c
+                SELECT c.*, l.leadership_epoch FROM child_rooms AS c
                 JOIN rooms AS r USING (room_id) JOIN room_leadership AS l USING (room_id)
                 WHERE c.expires_us > ? AND c.expires_us <= ? AND r.archived_at IS NULL
-                    AND l.leader_member_id IS NOT NULL AND c.offered_epoch IS NOT l.leadership_epoch
                 ORDER BY c.expires_us, c.room_id LIMIT ?
                 """,
                 (now_us, now_us + _CHILD_NOTICE_US, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
+            offered = 0
             for offer in offers:
-                leader, room_id = offer["leader_member_id"], offer["room_id"]
+                room_id = offer["room_id"]
+                # The offer goes to the live acting leader (leadership.md#acting-leader).
+                leader = _acting_room_leader(connection, room_id, now_us)
+                if (offer["offered_epoch"], offer["offered_member_id"]) == (
+                    offer["leadership_epoch"], leader
+                ):
+                    continue
+                offered += 1
                 expires = _child_metadata(offer)["expires_at"]
                 connection.execute(
-                    "UPDATE child_rooms SET offered_epoch = ? WHERE room_id = ?",
-                    (offer["leadership_epoch"], room_id),
+                    "UPDATE child_rooms SET offered_epoch = ?, offered_member_id = ? WHERE room_id = ?",
+                    (offer["leadership_epoch"], leader, room_id),
                 )
+                if leader is None:
+                    continue
                 prior_offer = connection.execute(
                     """
                     SELECT 1 FROM room_control_notices
@@ -4662,7 +5236,7 @@ class Collaboration:
                     )
                     notified.add(leader)
         self._notify(notified)
-        return max(len(expired), len(offers)) == _ROOM_ARCHIVE_BATCH
+        return len(expired) == _ROOM_ARCHIVE_BATCH or offered == _ROOM_ARCHIVE_BATCH
 
     def _roll_up_child_tasks(
         self, connection: sqlite3.Connection, child: sqlite3.Row, now: str
@@ -5375,9 +5949,9 @@ class Collaboration:
             )
             needle = query.casefold()
             rows = connection.execute(
-                """
+                f"""
                 SELECT m.message_id, m.sender_member_id, m.created_at, m.text AS body,
-                    instr(teamup_casefold(m.text), ?) AS hit
+                    {_SYSTEM_LINE}, instr(teamup_casefold(m.text), ?) AS hit
                 FROM messages AS m
                 WHERE m.room_id = ? AND m.message_id > ?
                     AND instr(teamup_casefold(m.text), ?) > 0
@@ -5393,6 +5967,7 @@ class Collaboration:
                         "sender_member_id": row["sender_member_id"],
                         "created_at": row["created_at"],
                         "snippet": _snippet(row["body"], needle, row["hit"]),
+                        **_system_metadata(row),
                     }
                     for row in rows
                 ],
@@ -6231,9 +6806,10 @@ class Collaboration:
                     AND r.archived_at IS NULL
                     AND (
                         n.leadership_epoch IS NULL
+                        OR n.kind = 'child_lease_due'
                         OR (
                             l.leader_member_id = n.member_id
-                            AND (l.leadership_epoch = n.leadership_epoch OR n.kind = 'child_lease_due')
+                            AND l.leadership_epoch = n.leadership_epoch
                             AND (
                                 n.kind NOT IN ('leadership_challenge', 'leadership_deferred')
                                 OR l.deadline > ?
@@ -6306,14 +6882,18 @@ class Collaboration:
     ) -> list[str]:
         """Who receives ``member_unresponsive`` about ``member_id`` in the room.
 
-        TODO(#162): return ``_acting_room_leader(connection, room_id, now)`` and,
-        when that is the flagged member, the next acting role.
+        The acting leader; a flagged member is unavailable, so it acts only nominally
+        when no role is available, and then the next role in acting order receives it.
         """
-        state = _room_leader(connection, room_id)
-        leader = None if state is None else state["leader_member_id"]
-        if leader is None or leader == member_id or not _active_room_member(connection, room_id, leader):
+        view = _leadership_view(connection, room_id, now)
+        if view is None:
             return []
-        return [leader]
+        if view.acting is not None and view.acting != member_id:
+            return [view.acting]
+        for role in (view.leader, view.deputy, view.emergency):
+            if role is not None and role != member_id and _active_room_member(connection, room_id, role):
+                return [role]
+        return []
 
     def _liveness_notice(
         self, connection: sqlite3.Connection, member_id: str, room_id: str, kind: str,
@@ -6355,12 +6935,47 @@ class Collaboration:
         return result.more_due
 
     def maintain_rooms(self) -> bool:
+        # Leadership runs first so lease offers reach the current acting leader.
         sweeps = (
-            self.sweep_child_rooms, self.archive_inactive_rooms, self.sweep_room_leadership,
-            self.sweep_liveness,
+            self.sweep_room_leadership, self.sweep_child_rooms, self.archive_inactive_rooms,
+            self.prune_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
+
+    def prune_room_log(self) -> bool:
+        """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
+
+        Returns whether older entries remain due after this pass.
+        """
+        with self._transaction(write=True) as connection:
+            budget = _ROOM_LOG_PRUNE_BATCH
+            rooms = connection.execute(
+                """
+                SELECT room_id FROM room_log GROUP BY room_id HAVING COUNT(*) > ?
+                ORDER BY room_id LIMIT ?
+                """,
+                (_ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
+            ).fetchall()
+            for room in rooms:
+                if budget <= 0:
+                    return True
+                # The oldest kept entry of the room; everything older is due.
+                floor = connection.execute(
+                    "SELECT log_id FROM room_log WHERE room_id = ? ORDER BY log_id DESC LIMIT 1 OFFSET ?",
+                    (room["room_id"], _ROOM_LOG_KEEP - 1),
+                ).fetchone()["log_id"]
+                deleted = connection.execute(
+                    """
+                    DELETE FROM room_log WHERE log_id IN (
+                        SELECT log_id FROM room_log WHERE room_id = ? AND log_id < ?
+                        ORDER BY log_id LIMIT ?
+                    )
+                    """,
+                    (room["room_id"], floor, budget),
+                ).rowcount
+                budget -= deleted
+            return budget <= 0 or len(rooms) == _ROOM_LOG_PRUNE_BATCH
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:

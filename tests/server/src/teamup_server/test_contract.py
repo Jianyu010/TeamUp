@@ -355,6 +355,17 @@ def test_new_database_is_private_to_its_owner(tmp_path):
 
 def test_list_rooms_returns_membership_scoped_room_metadata(team):
     error(team.get("/v1/rooms"), 401, "unauthorized")
+    leader = member(team, "sender")
+    leadership = {
+        "leadership_epoch": 1,
+        "leader": {
+            "member_id": leader, "role_description": "sender",
+            "description": "Coordinates assigned work.", "available": False,
+        },
+        "deputy": None,
+        "emergency_deputy": None,
+        "acting_member_id": leader,
+    }
 
     def summary(room_id, name, **fields):
         return {
@@ -363,6 +374,7 @@ def test_list_rooms_returns_membership_scoped_room_metadata(team):
             "acked_board_version": None,
             "current_board_version": 1,
             "latest_message_id": None,
+            "leadership": leadership,
             **fields,
         }
 

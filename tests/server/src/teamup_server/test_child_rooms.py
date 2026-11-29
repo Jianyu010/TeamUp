@@ -310,7 +310,8 @@ def test_only_the_current_lease_offer_is_delivered(tmp_path):
         member_id=successor["member_id"], membership_id=successor["membership_id"],
     )
     service.sweep_child_rooms()
-    assert service.room_notices(token("sender"))["notices"] == []
+    # The earlier offer stays readable to its recipient; the new leader receives its own.
+    assert [n["kind"] for n in service.room_notices(token("sender"))["notices"]] == ["child_lease_due"]
     assigned, offer = service.room_notices(token("target"))["notices"]
     assert (assigned["kind"], assigned["leadership_epoch"]) == (
         "leadership_assigned", receipt["leadership_epoch"]

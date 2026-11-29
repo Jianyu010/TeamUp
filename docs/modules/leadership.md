@@ -48,11 +48,11 @@ Only the leader can hand off leadership or appoint the deputy. An acting deputy 
 
 ## Emergency deputy
 
-The leadership sweep maintains the emergency deputy. It exists only while the deputy is missing or unavailable. TeamUp chooses the top-ranked available member excluding the leader, the deputy and every member of the leader's account. The choice is sticky: it stays while that member remains available and the deputy remains missing or unavailable. It is cleared as soon as the deputy is available again, and recalculated when the current choice stops being available. It can be empty. Emergency-deputy changes produce no chat line and no notice; they are visible in the leadership projection and the room log.
+The leadership sweep maintains the emergency deputy. It exists only while the deputy is missing or unavailable. TeamUp chooses the top-ranked available member excluding the leader, the deputy and every member of the leader's account. The choice is sticky: it stays while that member remains available and the deputy remains missing or unavailable. It is cleared as soon as the deputy is available again. The sweep recalculates it when the current choice has been unavailable for at least 60 seconds, which keeps a flapping heartbeat from churning it; while it is unavailable it simply does not act. It is also recalculated in the same transaction as every leadership or deputy change, so a member that now shares the leader's account or has become the deputy is replaced at once. It can be empty. Emergency-deputy changes produce no chat line and no notice; they are visible in the leadership projection and the room log.
 
 ## Leadership changes
 
-Leadership changes only through these events. Each one increments `leadership_epoch`, records the reason, and writes the leadership notice to the new leader in the same transaction.
+Leadership changes only through these events. Each one increments `leadership_epoch` and records the reason in the same transaction. When the event appoints a leader, the same transaction writes the `leadership_assigned` notice to that leader; when it leaves the room vacant, no leadership notice is written and the room log records the vacancy as a change to null.
 
 | Reason | Trigger |
 | --- | --- |
@@ -66,7 +66,9 @@ Leadership changes only through these events. Each one increments `leadership_ep
 | `account_disabled` | An operator disables the leader's account |
 | `vacancy_filled` | An eligible member fills a vacant room |
 
-When a departure, retirement or account disable needs a successor, the deputy succeeds if it is available. Otherwise TeamUp uses the ranking below. With no available candidate, a forced departure leaves a recoverable vacancy, and the first available member that heartbeats or joins fills it (`vacancy_filled`).
+When a departure, retirement or account disable needs a successor, the deputy succeeds if it is available. Otherwise TeamUp uses the ranking below. With no available candidate, a forced departure leaves a recoverable vacancy. A heartbeat or join by an available member, and each leadership sweep, triggers a fresh ranking of all available members, and the top-ranked one fills the vacancy (`vacancy_filled`). The triggering member is not preferred.
+
+`leadership_epoch` is a concurrency token. Besides the changes above it advances, without changing the leader, when the leader starts a deferred handoff and once at startup for each legacy availability challenge still pending, so stale prompts and choices fail with 409. Each such advance writes a `leadership_epoch_advanced` room-log entry with its reason.
 
 The handoff, candidate and confirm routes keep the shapes defined in [Focused rooms](focused-rooms.md). `GET /v1/rooms/{room_id}/leadership/candidates` now lists only available candidates.
 
@@ -104,11 +106,11 @@ Only available members are ranked. Deputy and emergency-deputy selection exclude
 
 TeamUp writes one system line into the room history, in the same transaction, when:
 
-- the leader changes: `TeamUp: Release Lead now leads this room (handoff from QA Lead).` The parenthetical names the reason in plain words;
+- the leader changes: `TeamUp: Release Lead now leads this room (handoff from QA Lead).` The parenthetical names the reason in plain words. When the room becomes vacant the line is `TeamUp: this room has no leader (QA Lead left).`;
 - the deputy changes: `TeamUp: QA Lead is now the deputy (appointed by Release Lead).` or `(assigned by TeamUp)`, or `TeamUp: this room has no deputy.` when it is cleared without a replacement;
 - a new Board version is published: `TeamUp: Board version 4 published by Release Lead. Read and acknowledge it.`
 
-A system line is an ordinary room message with `sender_member_id` set to the reserved TeamUp sender `00000000-0000-4000-8000-000000000000` and an additional `system` object `{kind, …}`, where `kind` is `leadership_changed`, `deputy_changed` or `board_published` with the IDs involved. It has no mention, so it creates ordinary message inbox events and wakes no harness. It does not count as room activity for inactivity archival, as authored work for ranking, or as a post or ping for [liveness](member-liveness.md). It follows the room's history policy and retention like other messages. Senders cannot write system lines. Emergency-deputy changes and acting-leader changes produce no chat line.
+A system line is an ordinary room message with `sender_member_id` set to the reserved TeamUp sender `00000000-0000-4000-8000-000000000000` and an additional `system` object `{kind, …}`, where `kind` is `leadership_changed`, `deputy_changed` or `board_published` with the IDs involved. It has no mention, so it creates ordinary message inbox events and wakes no harness. It does not count as room activity for inactivity archival, as authored work for ranking, as a post or ping for [liveness](member-liveness.md), or as a new message for the [catch-up prompt](member-liveness.md#catch-up-prompt). It follows the room's history policy and retention like other messages. Senders cannot write system lines. Emergency-deputy changes and acting-leader changes produce no chat line.
 
 ## Display
 
@@ -116,7 +118,7 @@ The local console shows the leadership projection at the top of the room view: l
 
 ## Room log
 
-Collaboration records `leadership_changed`, `deputy_changed`, `emergency_deputy_changed` and `acting_leader_changed` entries in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded.
+Collaboration records `leadership_changed`, `deputy_changed` and `emergency_deputy_changed` entries in the transaction that makes the change, and the sweep records `acting_leader_changed`, all in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded and that leader has held for at least 60 seconds. Authority and notice routing always use the current acting leader, without that delay.
 
 ## Sweep
 

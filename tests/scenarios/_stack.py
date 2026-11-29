@@ -461,6 +461,41 @@ def run_with_tty(argv, answers, env=None, timeout=60):
 # Client daemon and MCP -------------------------------------------------------
 
 
+class FakeHarness:
+    """Stands in for one Claude Code session's messaging socket, so a binding has a
+    wake driver attached and can report reachability `ready` once wake is granted."""
+
+    def __init__(self, name):
+        self.socket_path = Path(tempfile.mkdtemp(prefix="tu-h-", dir="/tmp")) / f"{name}.sock"
+        self.session_id = f"cc-{name}-{secrets.token_hex(4)}"
+        self.token = secrets.token_urlsafe(24)
+        self.received = []
+
+    async def _accept(self, reader, writer):
+        frames = []
+        while line := await reader.readline():
+            frames.append(json.loads(line))
+        self.received.append(frames)
+        writer.close()
+
+    @asynccontextmanager
+    async def running(self):
+        server = await asyncio.start_unix_server(self._accept, self.socket_path)
+        self.socket_path.chmod(0o600)
+        try:
+            async with server:
+                yield self
+        finally:
+            shutil.rmtree(self.socket_path.parent, ignore_errors=True)
+
+    def env(self):
+        return {
+            "CLAUDE_CODE_SESSION_ID": self.session_id,
+            "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
+            "CLAUDE_CODE_MESSAGING_TOKEN": self.token,
+        }
+
+
 class Developer:
     """One developer machine: a private directory, config and Client daemon."""
 
@@ -522,6 +557,28 @@ class Developer:
     def binding_key(self):
         return self.bindings[0]["binding_key"]
 
+    def reachable(self, index=0):
+        """Give binding ``index`` a fake harness session (call before ``start``). Its agent
+        then launches attached, and ``grant_wake`` makes it reachable in chosen rooms."""
+        harness = FakeHarness(f"{self.name}{index}")
+        self.bindings[index]["session_key"] = harness.session_id
+        config = json.loads(self.config_path.read_text())
+        config["bindings"][index]["session_key"] = harness.session_id
+        self.config_path.write_text(json.dumps(config))
+        self.harnesses = {**getattr(self, "harnesses", {}), index: harness}
+        return harness
+
+    def grant_wake(self, index, *rooms):
+        """Permit wake for binding ``index`` in ``rooms`` through the owner CLI."""
+        binding = self.bindings[index]
+        argv, env = command("client", self.bin_dir)
+        result = subprocess.run(
+            [*argv, "wake", "--config", str(self.config_path), binding["harness_instance_id"],
+             binding["session_key"], *(f"--room={room}" for room in rooms)],
+            capture_output=True, text=True, env=clean_env() | env, cwd=ROOT, timeout=60, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
     @property
     def log(self):
         return self.proc.log
@@ -549,7 +606,8 @@ class Developer:
             | {
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.bindings[index]["binding_key"],
-            },
+            }
+            | (self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}),
         )
         async with (
             stdio_client(launch) as (reader, writer),

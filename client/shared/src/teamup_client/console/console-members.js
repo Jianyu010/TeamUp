@@ -11,6 +11,13 @@ const deafReasons = {
   failing: "Online, but the last 3 wake attempts failed",
 };
 const roomExcluded = "Online, but wake is not permitted in this room";
+// Leadership roles pin to the top of the member list in this order (leadership.md#display).
+export const leadershipLabels = {leader: "Leader", deputy: "Deputy", emergency_deputy: "Emergency deputy"};
+const leadershipOrder = {leader: 0, deputy: 1, emergency_deputy: 2};
+
+export function leadershipRank(role) {
+  return Object.hasOwn(leadershipOrder, role) ? leadershipOrder[role] : 3;
+}
 
 export function deafReason(reachability, roomId) {
   if (!reachability || typeof reachability !== "object") return null;
@@ -243,7 +250,7 @@ function actionIcon(kind) {
   return icon;
 }
 
-export function roomMembers({read, subject, chat, policyChanged, namesChanged, actionFor}) {
+export function roomMembers({read, subject, chat, policyChanged, namesChanged, actionFor, detailActionFor}) {
   const rail = get("roster");
   const panel = get("member-detail");
   let page = null;
@@ -317,6 +324,20 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
       content.push(list);
     } else content.push(element("p", Array.isArray(member.tasks) ? "No active tasks." : "Task details unavailable."));
+    const extra = detailActionFor?.(member);
+    if (extra) {
+      const control = element("button", extra.label, "member-detail-action");
+      control.type = "button";
+      control.onclick = async () => {
+        control.disabled = true;
+        try {
+          await extra.run();
+        } finally {
+          control.disabled = false;
+        }
+      };
+      content.push(control);
+    }
     panel.replaceChildren(...content);
     if (!panel.matches(":popover-open")) panel.showPopover();
     position(keepPinnedVisible);
@@ -354,12 +375,14 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
     }
 
-    const ordered = rows.map(({row, badge}) => ({
+    const ordered = rows.map(({row, badge, role}) => ({
       row,
+      pin: leadershipRank(role),
       online: Number(badge.dataset.presence === "online"),
       activity: recentCommunication.get(row.dataset.member)?.index ?? -1,
     }));
-    ordered.sort((a, b) => b.online - a.online || b.activity - a.activity);
+    // Leader, deputy and emergency deputy stay first whatever their presence.
+    ordered.sort((a, b) => a.pin - b.pin || b.online - a.online || b.activity - a.activity);
     const focused = document.activeElement;
     let next = null;
     let moved = false;
@@ -416,7 +439,14 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       entry.button.setAttribute("aria-expanded", String(selected === entry.button));
       entry.badge = presenceBadge(member.presence, started, roomId);
       entry.button.dataset.label = names[index].label;
-      entry.button.replaceChildren(names[index].view, entry.badge, ...livenessViews(member.liveness));
+      entry.role = Object.hasOwn(leadershipLabels, member.leadership_role) ? member.leadership_role : null;
+      const parts = [names[index].view];
+      if (entry.role) {
+        const tag = element("span", leadershipLabels[entry.role], "leadership-role");
+        tag.dataset.role = entry.role;
+        parts.push(tag);
+      }
+      entry.button.replaceChildren(...parts, entry.badge, ...livenessViews(member.liveness));
       const action = directory ? null : actionFor?.(member);
       if (entry.control?.dataset.kind !== action?.kind) {
         entry.control?.remove();

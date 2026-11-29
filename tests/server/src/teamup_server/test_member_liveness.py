@@ -709,3 +709,59 @@ def test_system_lines_never_arm_or_clear_a_timer(live):
     assert live.liveness(live.leader)["stage"] == "clear"
     assert live.liveness(peer)["pending_pings"] == 1
     assert live.rows("room_system_lines") >= 1
+
+
+def appoint(live, token):
+    member_id = live.id(token)
+    row = next(
+        item for item in live.db.room_members(live.leader, live.room, include_membership=True)
+        if item["member_id"] == member_id
+    )
+    epoch = live.db.room_leadership_candidates(live.leader, live.room)["leadership_epoch"]
+    return live.db.appoint_room_deputy(live.leader, live.room, epoch, member_id, row["membership_id"])
+
+
+def leadership(live):
+    rooms = live.db.list_rooms(live.leader)
+    return next(room for room in rooms if room["room_id"] == live.room)["leadership"]
+
+
+def test_flagged_leader_alerts_go_to_the_acting_deputy(live):
+    deputy, asker = live.member("Deputy"), live.member("Asker", "alice")
+    appoint(live, deputy)
+    live.send(asker, mention=live.leader)
+    live.advance(900)
+    assert live.liveness(live.leader)["stage"] == "flagged"
+    assert leadership(live)["leader"]["available"] is False
+    assert live.notices(live.leader, "member_unresponsive") == []
+    for token in (deputy, asker):
+        [alert] = live.notices(token, "member_unresponsive")
+        assert alert["member_ids"] == [live.id(live.leader)]
+    live.send(live.leader)
+    assert leadership(live)["leader"]["available"] is True
+
+
+def test_alerts_follow_the_acting_leader_while_the_leader_is_offline(live):
+    deputy, peer = live.member("Deputy"), live.member("Peer")
+    appoint(live, deputy)
+    live.send(deputy, mention=peer)
+    live.offline(live.leader)
+    live.offline(peer)
+    live.advance(600)
+    assert live.liveness(peer)["cause"] == "offline"
+    assert live.notices(live.leader, "member_unresponsive") == []
+    [alert] = live.notices(deputy, "member_unresponsive")
+    assert alert["member_ids"] == [live.id(peer)]
+
+
+def test_a_flagged_nominal_leader_routes_to_the_next_role(live):
+    deputy = live.member("Deputy")
+    appoint(live, deputy)
+    live.send(deputy, mention=live.leader)
+    live.offline(deputy)
+    live.offline(live.leader)
+    live.advance(600)
+    assert live.liveness(live.leader)["cause"] == "offline"
+    # Nobody is available, so the flagged leader acts nominally; the deputy is next.
+    assert live.notices(live.leader, "member_unresponsive") == []
+    assert len(live.notices(deputy, "member_unresponsive")) == 1

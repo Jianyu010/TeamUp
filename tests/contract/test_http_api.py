@@ -21,6 +21,7 @@ DOCS = (
     "docs/modules/maintenance-console.md",
     "docs/modules/admin-console.md",
     "docs/modules/focused-rooms.md",
+    "docs/modules/leadership.md",
     "docs/modules/room-sync.md",
     "docs/modules/member-liveness.md",
 )

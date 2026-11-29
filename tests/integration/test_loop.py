@@ -139,6 +139,29 @@ class Developer:
             await session.initialize()
             yield session
 
+    def reachable(self):
+        """Attach a fake Claude Code session so this binding reports reachability `ready`
+        once wake is granted (leadership.md#availability). Call before the daemon starts
+        and launch the agent with ``harness.env()``."""
+        from test_wake import FakeClaudeCode
+
+        harness = FakeClaudeCode(self.config_path.parent, "harness")
+        config = json.loads(self.config_path.read_text())
+        config["bindings"][0]["session_key"] = harness.session_id
+        self.config_path.write_text(json.dumps(config))
+        self.harness = harness
+        return harness
+
+    def grant_wake(self, *rooms):
+        """Permit wake in ``rooms`` for the reachable session, through the owner CLI."""
+        result = subprocess.run(
+            [sys.executable, "-m", "teamup_client.main", "wake", "--config", str(self.config_path),
+             "desktop", self.harness.session_id, *(f"--room={room}" for room in rooms)],
+            cwd=ROOT, env=os.environ | {"PYTHONPATH": str(ROOT / "client/shared/src")},
+            capture_output=True, text=True, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
     def desktop_notices(self):
         if not self.desktop.exists():
             return []
@@ -158,6 +181,12 @@ class Developer:
             return None
 
         return wait_for(find, child)
+
+
+
+def without_leadership(listed):
+    """Room summaries without the leadership projection, which tests check separately."""
+    return [{k: v for k, v in row.items() if k != "leadership"} for row in listed["rooms"]]
 
 
 async def tool(agent, operation, error=None, **arguments):
@@ -255,7 +284,9 @@ async def run_exchange(root, port):
                         error="board_ack_required",
                         room_id=room_id,
                     )
-                    assert (await tool(agent_b, "list_rooms"))["rooms"] == [
+                    listed = (await tool(agent_b, "list_rooms"))["rooms"]
+                    # teamup_list_rooms passes the leadership projection through unchanged.
+                    assert [{k: v for k, v in row.items() if k != "leadership"} for row in listed] == [
                         {
                             "room_id": room_id,
                             "name": "API compatibility",
@@ -264,6 +295,9 @@ async def run_exchange(root, port):
                             "latest_message_id": None,
                         }
                     ]
+                    assert set(listed[0]["leadership"]) == {
+                        "leadership_epoch", "leader", "deputy", "emergency_deputy", "acting_member_id",
+                    }
                     board = await tool(agent_b, "get_board", room_id=room_id)
                     assert board["rules"] == "Share test data"
                     await tool(
@@ -329,7 +363,7 @@ async def run_exchange(root, port):
                         "Frontend is ready.",
                         "Can you review the response shape?",
                     ]
-                    assert (await tool(agent_b, "list_rooms"))["rooms"] == [
+                    assert without_leadership(await tool(agent_b, "list_rooms")) == [
                         {
                             "room_id": room_id,
                             "name": "API compatibility",
@@ -350,7 +384,7 @@ async def run_exchange(root, port):
                     }
                 ),
             )
-            assert (await tool(agent_a, "list_rooms"))["rooms"] == [
+            assert without_leadership(await tool(agent_a, "list_rooms")) == [
                 {
                     "room_id": room_id,
                     "name": "API compatibility",
@@ -529,6 +563,8 @@ def test_dm_mcp_exchange_notices_and_recovery():
 async def run_focused_room_exchange(root, port):
     alice = Developer(root, "alice", port)
     bob = Developer(root, "bob", port)
+    # The successor must be available, so its session is genuinely wakeable.
+    harness = bob.reachable()
     keys = json.dumps({"alice": alice.enrollment_key, "bob": bob.enrollment_key})
     with (
         process(
@@ -542,7 +578,7 @@ async def run_focused_room_exchange(root, port):
         bob.daemon(),
     ):
         wait_for(lambda: tcp_is_ready(port), server)
-        async with alice.agent() as leader, bob.agent() as peer:
+        async with harness.running(), alice.agent() as leader, bob.agent(harness.env()) as peer:
             await tool(leader, "register", name="Build Lead",
                        description="Coordinates the build and team handoffs.")
             bob_member = await tool(peer, "register", name="Test Lead",
@@ -561,6 +597,7 @@ async def run_focused_room_exchange(root, port):
             dm = (await tool(peer, "read_dm", dm_id=receipt["dm_id"]))["messages"]
             assert len(dm) == 1 and parent_id in dm[0]["text"]
             await tool(peer, "join_room", room_id=parent_id)
+            bob.grant_wake(parent_id)
 
             create_child = {
                 "parent_room_id": parent_id,

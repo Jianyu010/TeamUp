@@ -166,6 +166,11 @@ OPERATIONS = {
         {**LEADERSHIP, "mode": lambda value: value in HANDOFF_MODES},
         {"member_id": is_uuid, "membership_id": _membership_id, "leave": lambda value: type(value) is bool},
     ),
+    "appoint_room_deputy": Operation(
+        "POST",
+        "/rooms/{room_id}/leadership/deputy",
+        {**LEADERSHIP, "member_id": is_uuid, "membership_id": _membership_id},
+    ),
     "confirm_room_leadership": Operation(
         "POST", "/rooms/{room_id}/leadership/confirm", LEADERSHIP
     ),
@@ -1922,11 +1927,23 @@ class Coordinator:
                 return True
             guarded = notice["kind"] in LEADER_KINDS
             ranking = None
+            acting = None
             if guarded:
                 try:
                     ranking = await self._upstream.request(
                         "GET", f"/rooms/{room_id}/leadership/candidates", binding.member_token
                     )
+                except ClientError as exc:
+                    if exc.code not in OBSOLETE_CODES:
+                        return True
+                except OSError:
+                    return True
+            if ranking is None and notice["kind"] == "child_lease_due":
+                # Lease offers go to the acting leader (leadership.md#acting-leader), which
+                # may be a deputy that cannot read candidates. Newer Servers project it on
+                # the joined-room summary.
+                try:
+                    acting = await self._acting_member(binding, room_id)
                 except ClientError as exc:
                     if exc.code not in OBSOLETE_CODES:
                         return True
@@ -1940,13 +1957,28 @@ class Coordinator:
                 continue
             if "expires_at" in notice and room.get("expires_at") != notice["expires_at"]:
                 continue
-            if guarded and not leadership_notice_is_current(ranking, notice):
+            if acting is not None:
+                if acting != session.member_id:
+                    continue
+            elif guarded and not leadership_notice_is_current(ranking, notice):
                 continue
             submitted = await driver(lease.address, lease.token, wake_text(notice, ranking))
             self._record_wake_outcome(
                 session, "unknown" if submitted is None else "submitted" if submitted else "failed"
             )
         return False
+
+    async def _acting_member(self, binding, room_id):
+        """The acting leader from the room's leadership projection, or None when the
+        Server is older and projects no leadership."""
+        page = await self._upstream.request("GET", "/rooms", binding.member_token)
+        rooms = page.get("rooms") if isinstance(page, dict) else None
+        for summary in rooms if isinstance(rooms, list) else ():
+            if isinstance(summary, dict) and summary.get("room_id") == room_id:
+                leadership = summary.get("leadership")
+                if isinstance(leadership, dict) and is_uuid(leadership.get("acting_member_id")):
+                    return leadership["acting_member_id"]
+        return None
 
     def _wake_allowed(self, session: Session, notice):
         identity = session.identity
