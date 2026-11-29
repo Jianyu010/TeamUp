@@ -864,3 +864,21 @@ def test_accounts_and_ci_are_opened_inside_the_authorized_console():
         assert.equal(callsFor(loginPath).length, 1);
         """
     )
+
+
+def test_room_log_panel_sits_beside_the_timeline_and_clears_with_room_state(html, js):
+    timeline_panel = html.split('id="panelTimeline"')[1].split("</section>\n          <section")[0]
+    for element_id in ("roomLogTitle", "roomLogStatus", "roomLogList", "roomLogMore"):
+        assert f'id="{element_id}"' in timeline_panel
+    assert ">Room log<" in timeline_panel
+    assert '"/log?"' in function_source(js, "loadRoomLog")
+    assert "log_id" in function_source(js, "loadRoomLog")
+    clearing = function_source(js, "clearRoomPanes")
+    assert "els.roomLogList.replaceChildren()" in clearing
+    assert 'els.roomLogStatus.textContent = ""' in clearing
+    assert "els.roomLogMore.hidden = true" in clearing
+    sentence = function_source(js, "roomLogSentence")
+    assert '"Leadership: "' in sentence and "epoch" in sentence
+    # Names come from the roster; unknown kinds still render.
+    assert "room.members" in function_source(js, "memberName")
+    assert "default:" in sentence
