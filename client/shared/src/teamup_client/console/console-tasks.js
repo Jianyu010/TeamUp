@@ -141,7 +141,7 @@ export function taskPanel(context) {
     lanes.replaceChildren();
     signature = "";
     status.textContent = "";
-    refresh({force: true});
+    return refresh({force: true});
   }
 
   function render(items, sessions, actor) {

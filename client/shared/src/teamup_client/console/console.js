@@ -365,8 +365,8 @@ function renderRoomView() {
 }
 
 function refreshRoomView() {
-  if (state.roomView === "tasks") tasks.refresh();
-  if (state.roomView === "focus") focused.refresh();
+  if (state.roomView === "tasks") return tasks.refresh();
+  if (state.roomView === "focus") return focused.refresh();
 }
 
 function setRoomView(view) {
@@ -822,7 +822,7 @@ function clearCachedViews() {
   renderChat();
 }
 
-function showConnection(snapshot) {
+function showConnection(snapshot, {clear = true} = {}) {
   clearTimeout(offlineExpiry);
   const phase = snapshot?.connection ?? null;
   const wasReadOnly = readOnly();
@@ -854,7 +854,7 @@ function showConnection(snapshot) {
       }, Math.max(0, expires * 1000 - Date.now()));
     }
   }
-  if (wasReadOnly !== readOnly() || (readOnly() && !snapshot.offline_expires_at)) {
+  if (clear && (wasReadOnly !== readOnly() || (readOnly() && !snapshot.offline_expires_at))) {
     clearCachedViews();
   }
 }
@@ -878,6 +878,8 @@ async function refreshVersions() {
 }
 
 function applyWorkspace(snapshot) {
+  let chatRead;
+  let taskRead;
   const changed = JSON.stringify(snapshot) !== JSON.stringify(state.workspace);
   const oldReader = state.reader;
   const oldMember = sessionFor(oldReader)?.member_id;
@@ -898,7 +900,7 @@ function applyWorkspace(snapshot) {
     const oldActor = state.actor;
     selectRoomSubjects(active);
     if (oldReader && !state.reader) tasks.reset();
-    else if (state.actor !== oldActor) tasks.changeActor();
+    else if (state.actor !== oldActor) taskRead = tasks.changeActor();
     const board = active.memberships.find((item) => item.session === state.reader);
     const scopeChanged = state.reader !== oldReader || sessionFor(state.reader)?.member_id !== oldMember ||
       board?.membership_id !== oldBoard?.membership_id;
@@ -909,7 +911,7 @@ function applyWorkspace(snapshot) {
       members.reset({preserveNames: !scopeChanged});
       renderChat();
     }
-    if (!state.roomRead) refreshRoom();
+    if (!state.roomRead) chatRead = refreshRoom();
     members.refresh();
   }
   if (changed) {
@@ -919,7 +921,9 @@ function applyWorkspace(snapshot) {
   if (state.page === "team") refreshTeam();
   if (state.page === "room") {
     boardPanel.refresh();
-    refreshRoomView();
+    const paneRead = refreshRoomView();
+    if (state.roomView === "chats") return chatRead;
+    return taskRead ?? paneRead;
   }
 }
 
@@ -1084,9 +1088,15 @@ async function refresh() {
   try {
     const snapshot = await read("/api/workspace");
     if (request === workspaceRequest) {
-      showConnection(snapshot);
+      const finishingUpdate = readOnly() && snapshot.connection === "live";
+      showConnection(finishingUpdate ? {connection: "updating"} : snapshot);
       displayWorkspace();
-      applyWorkspace(snapshot);
+      const visibleRead = applyWorkspace(snapshot);
+      if (finishingUpdate) {
+        await visibleRead;
+        if (request !== workspaceRequest) return;
+        showConnection(snapshot, {clear: false});
+      }
       if (!readOnly()) void refreshAdminEntry(request);
     }
   } catch (error) {
