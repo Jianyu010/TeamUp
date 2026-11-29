@@ -2444,7 +2444,7 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
                 {},
                 {"kind": "codex", "id": static_thread},
             )
-            # Replacing a persisted lease with a connection-bound lease clears the stored row.
+            # A session cannot silently change its harness kind while replacing a lease.
             migrated_id = (BINDINGS[1]["harness_instance_id"], BINDINGS[1]["session_key"])
             await first.execute(
                 BINDINGS[1]["binding_key"],
@@ -2453,17 +2453,19 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
                 {"kind": "codex", "id": static_thread},
             )
             assert migrated_id in store.session_leases()
-            first._set_lease(
-                migrated_id,
-                Lease("claude-code", "/tmp/claude.sock", "secret-token"),
-            )
+            with pytest.raises(ClientError) as changed:
+                first._set_lease(
+                    migrated_id,
+                    Lease("claude-code", "/tmp/claude.sock", "secret-token"),
+                )
+            assert changed.value.code == "unauthorized"
             assert store.session_leases() == {
                 (install["harness_instance_id"], approved_thread): ("codex", approved_thread),
                 (install["harness_instance_id"], pending_thread): ("codex", pending_thread),
                 (BINDINGS[0]["harness_instance_id"], BINDINGS[0]["session_key"]): (
-                    "codex",
-                    static_thread,
+                    "codex", static_thread,
                 ),
+                migrated_id: ("codex", static_thread),
             }
 
         # Simulate a Client restart with a fresh Coordinator on the same store.
