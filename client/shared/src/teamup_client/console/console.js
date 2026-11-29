@@ -5,7 +5,8 @@ import {roomCommandError, taskPanel} from "/console-tasks.js";
 import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
 import {
-  focusedRoomPanel, hasRoomAuthority, isRoomLeader, leadershipDialog, leadershipRole, renderLeadershipHeader,
+  deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader, leadershipDialog, leadershipRole,
+  renderLeadershipHeader,
 } from "/console-focused-rooms.mjs";
 
 const get = (id) => document.getElementById(id);
@@ -219,10 +220,8 @@ async function appointDeputy(room, session, member) {
       member_id: member.id,
       membership_id: member.membership_id,
     }});
-    status.textContent = result.state === "ready" ? member.role + " is now the deputy."
-      : result.state === "conflict"
-        ? "TeamUp could not appoint " + member.role + ". The deputy must use another account and still be in the room."
-        : roomCommandError(result.state) ?? "TeamUp could not appoint the deputy.";
+    status.textContent = deputyAppointmentMessage(result.state, member.role)
+      ?? roomCommandError(result.state) ?? "TeamUp could not appoint the deputy.";
   } catch {
     status.textContent = "TeamUp could not confirm the deputy appointment.";
   }

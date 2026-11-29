@@ -466,7 +466,8 @@ class FakeHarness:
     wake driver attached and can report reachability `ready` once wake is granted."""
 
     def __init__(self, name):
-        self.socket_path = Path(tempfile.mkdtemp(prefix="tu-h-", dir="/tmp")) / f"{name}.sock"
+        self.name = name
+        self.socket_path = None  # Created by running(), which also removes it.
         self.session_id = f"cc-{name}-{secrets.token_hex(4)}"
         self.token = secrets.token_urlsafe(24)
         self.received = []
@@ -480,15 +481,15 @@ class FakeHarness:
 
     @asynccontextmanager
     async def running(self):
-        server = await asyncio.start_unix_server(self._accept, self.socket_path)
-        self.socket_path.chmod(0o600)
-        try:
+        with tempfile.TemporaryDirectory(prefix="tu-h-", dir="/tmp") as directory:
+            self.socket_path = Path(directory) / f"{self.name}.sock"
+            server = await asyncio.start_unix_server(self._accept, self.socket_path)
+            self.socket_path.chmod(0o600)
             async with server:
                 yield self
-        finally:
-            shutil.rmtree(self.socket_path.parent, ignore_errors=True)
 
     def env(self):
+        assert self.socket_path is not None, "enter running() before launching the agent"
         return {
             "CLAUDE_CODE_SESSION_ID": self.session_id,
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),

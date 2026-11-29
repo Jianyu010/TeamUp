@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  hasRoomAuthority, isRoomLeader, leadershipRole, renderLeadershipHeader,
+  deputyAppointmentMessage, hasRoomAuthority, isRoomLeader, leadershipRole, renderLeadershipHeader,
 } from "../../../../../../client/shared/src/teamup_client/console/console-focused-rooms.mjs";
 import {leadershipRank, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
 import {roomBoard} from "../../../../../../client/shared/src/teamup_client/console/console-board.js";
@@ -174,4 +174,13 @@ test("the Board status names the session it is viewed as and never implies leade
   const status = get("board-status").textContent;
   assert.match(status, /Viewing as Reviewer/);
   assert.doesNotMatch(status, /lead/i);
+});
+
+test("a deputy appointment conflict names no single cause and asks for a retry after reload", () => {
+  assert.equal(deputyAppointmentMessage("ready", "QA"), "QA is now the deputy.");
+  const conflict = deputyAppointmentMessage("conflict", "QA");
+  assert.match(conflict, /Leadership changed/);
+  assert.match(conflict, /reloaded; try again/);
+  assert.doesNotMatch(conflict, /account/);
+  assert.equal(deputyAppointmentMessage("forbidden", "QA"), null);
 });

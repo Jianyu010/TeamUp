@@ -95,6 +95,16 @@ export function hasRoomAuthority(room, session, membership) {
   }
 }
 
+// The status line after "Make deputy". The Server answers 409 for a stale epoch as well as
+// for an ineligible candidate, so a conflict names neither and the room is reloaded.
+export function deputyAppointmentMessage(state, name) {
+  if (state === "ready") return name + " is now the deputy.";
+  if (state === "conflict") {
+    return "Leadership changed or " + name + " can no longer be deputy. The room was reloaded; try again.";
+  }
+  return null;
+}
+
 const leadershipTitles = [
   ["leader", "Leader"], ["deputy", "Deputy"], ["emergency_deputy", "Emergency deputy"],
 ];
