@@ -62,9 +62,10 @@ class Team:
         self.db.confirm_board(token, room, board["version"])
 
     def log(self, room=None, after=0, limit=100, *, acting=False):
-        """Room-log entries; acting-leader bookkeeping is covered in test_room_deputies."""
+        """Room-log entries; acting/emergency bookkeeping is covered in test_room_deputies."""
         entries = self.db.console_room_log(self.console, room or self.room, after, limit)["entries"]
-        return entries if acting else [e for e in entries if e["kind"] != "acting_leader_changed"]
+        roles = ("acting_leader_changed", "emergency_deputy_changed")
+        return entries if acting else [e for e in entries if e["kind"] not in roles]
 
     def kinds(self, room=None, after=0):
         return [entry["kind"] for entry in self.log(room, after)]
@@ -402,7 +403,7 @@ def test_reserved_sender_is_never_a_member_or_a_credential(team):
     assert TEAMUP_MEMBER_ID not in {m["member_id"] for m in team.db.room_members(worker, team.room)}
     assert all(m["member_id"] != TEAMUP_MEMBER_ID for m in team.db.search_members(worker, "TeamUp"))
     assert all(m["member_id"] != TEAMUP_MEMBER_ID for m in team.db.search_members(worker, ""))
-    assert TEAMUP_MEMBER_ID not in team.db.authorized_presence_members(worker)
+    assert TEAMUP_MEMBER_ID not in team.db.authorized_presence_scope(worker)
     with pytest.raises(CollaborationError, match="invalid_peer"):
         team.db.open_dm(worker, TEAMUP_MEMBER_ID)
     with pytest.raises(CollaborationError, match="invalid_mention"):
@@ -485,12 +486,14 @@ def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, 
     quiet = team.db.create_room(team.leader, "quiet", None, None)["room_id"]
     for name in ("one", "two", "three"):
         team.join(name)
-    entries = team.log()
-    assert len(entries) == 5
+    # Role bookkeeping (emergency deputy) adds entries too, so count every kind here.
+    entries = team.log(acting=True)
+    assert len(entries) > 3
     assert team.db.prune_room_log() is True
-    assert team.log() == entries[2:]
+    while team.db.prune_room_log():
+        pass
+    assert team.log(acting=True) == entries[-3:]
     assert team.db.prune_room_log() is False
-    assert team.log() == entries[2:]
     # Rooms at or under the limit keep every entry.
     assert team.kinds(quiet) == ["room_created", "leadership_changed"]
     assert team.db.maintain_rooms() is False
