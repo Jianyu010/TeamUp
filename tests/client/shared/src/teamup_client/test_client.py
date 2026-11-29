@@ -2469,6 +2469,10 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
             }
             store.set_session_lease("removed-install", "orphan", "codex", static_thread)
 
+        # Simulate an upgrade whose dynamic rows predate persisted harness kinds.
+        with open_store(socket) as store, store._db:
+            store._db.execute("UPDATE sessions SET harness = NULL")
+
         # Simulate a Client restart with a fresh Coordinator on the same store.
         with open_store(socket) as store:
             restarted = make_coordinator(store)
@@ -2497,6 +2501,9 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
                 for item in (await restarted.execute(owner, "sessions", {}))["sessions"]
             }
             assert report[approved_id]["attached"] == "codex"
+            assert report[approved_id]["harness"] == "codex"
+            assert report[approved_id]["wake_capable"] is True
+            assert store.session(*approved_id)["harness"] == "codex"
             assert report[pending_id]["attached"] == "codex"
             assert report[static_id]["attached"] == "codex"
             assert report[rejected_id]["attached"] is None
