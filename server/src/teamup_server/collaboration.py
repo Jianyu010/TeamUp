@@ -187,10 +187,7 @@ _LEADERSHIP_BATCH = 100
 _AUTO_DEPUTY_ABOVE = 5
 # A new acting leader is recorded, and an unavailable emergency deputy replaced, after this long.
 _ROLE_LOG_DEBOUNCE_MICROS = 60_000_000
-_LEADER_CHANGE_REASONS = frozenset({
-    "handoff_choose", "handoff_auto", "defer_timeout", "left", "removed", "retired",
-    "account_disabled", "vacancy_filled",
-})
+_LEADER_DEAF_GRACE_SECONDS = 30 * 60
 _LEADERSHIP_TERMS = re.compile(
     r"\b(?:lead|leader|coordinator|manager|supervisor|director|captain|chief)\b|负责人|组长|队长|主管|协调员",
     re.IGNORECASE,
@@ -224,15 +221,17 @@ _ROOM_LOG_SCHEMA = (
 )
 _ROOM_LOG_KEEP = 10_000
 _ROOM_LOG_PRUNE_BATCH = 1_000
+_ROOM_LOG_PRUNE_INTERVAL = timedelta(minutes=10)
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
     "handoff_auto": "handoff from {previous}",
     "defer_timeout": "chosen by TeamUp after {previous}'s handoff deadline passed",
-    "left": "{previous} left the room",
+    "left": "{previous} left",
     "removed": "{previous} was removed",
     "retired": "{previous} was retired",
     "account_disabled": "{previous}'s account was disabled",
     "vacancy_filled": "the room had no leader",
+    "leader_unreachable": "{previous} could not be woken for {grace} min",
 }
 
 _DM_EVENT_MESSAGE = (
@@ -1112,23 +1111,17 @@ def _has_room_leadership(
 ) -> bool:
     """Whether ``member_id`` holds leader authority now (leadership.md#authority).
 
-    The leader always holds it, the deputy only while the leader is unavailable and the
-    emergency deputy only while both are unavailable. Callers run this inside the
-    transaction that performs the action, so a returning leader takes effect at once.
+    Only the acting leader holds it: the leader if available, else the deputy if
+    available, else the emergency deputy, else the leader nominally. Callers run this
+    inside the transaction that performs the action, so a change of acting leader takes
+    effect at once. Handoff and deputy appointment are leader-only and do not use this.
     """
     if not _active_room_member(connection, room_id, member_id):
         return False
-    view = _leadership_view(connection, room_id, _connection_now(connection) if now is None else now)
-    if view is None:
-        return False
-    if member_id == view.leader:
-        return True
-    leader_available = view.available.get(view.leader, False)
-    if member_id == view.deputy:
-        return not leader_available
-    if member_id == view.emergency:
-        return not leader_available and not view.available.get(view.deputy, False)
-    return False
+    acting = _acting_room_leader(
+        connection, room_id, _connection_now(connection) if now is None else now
+    )
+    return acting is not None and member_id == acting
 
 
 def _active_room_member(connection: sqlite3.Connection, room_id: str, member_id: str) -> bool:
@@ -1213,9 +1206,10 @@ def _leadership_view(
         member: _member_available(connection, room_id, member, now)
         for member in {leader, deputy, emergency} - {None}
     }
-    # A stored emergency deputy acts only while it is still valid. The sweep clears it.
+    # A stored emergency deputy counts only while it is still eligible. It acts only while
+    # the leader and deputy are unavailable, so it may stay stored during a sweep hold.
     if emergency is not None and (
-        available.get(deputy, False) or emergency in (leader, deputy)
+        emergency in (leader, deputy)
         or not _active_room_member(connection, room_id, emergency)
         or _same_account(connection, emergency, leader)
     ):
@@ -1792,6 +1786,7 @@ class Collaboration:
         *,
         task_stall_after: int | None = None,
         task_reminder_interval: int | None = None,
+        leadership_deaf_grace: int | None = None,
         clock: Callable[[], datetime] | None = None,
         liveness: LivenessPolicy | None = None,
     ):
@@ -1819,6 +1814,10 @@ class Collaboration:
         )
         self._scan_cursor = ""
         self._roles_cursor = ""
+        # A leader online but unwakeable in a room this long loses leadership (leadership.md).
+        self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
+        self._room_log_cursor = ""
+        self._room_log_prune_due: datetime | None = None
         self._db_path = Path(db_path).resolve()
         self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
@@ -2119,7 +2118,16 @@ class Collaboration:
                 # it held 60 s, and replaces an emergency deputy unavailable for 60 s.
                 ("acting_pending_member_id", "TEXT REFERENCES members(member_id)"),
                 ("acting_pending_since", "INTEGER"),
+                ("acting_was_available", "INTEGER NOT NULL DEFAULT 1"),
                 ("emergency_unavailable_since", "INTEGER"),
+                # Since when the deputy has been missing/unavailable (no emergency deputy yet)
+                # or available again (emergency deputy still set), for the 60 s sweep hold.
+                ("emergency_hold_since", "INTEGER"),
+                # The leadership epoch the emergency deputy was last evaluated at; a newer
+                # epoch means a leadership change, which recalculates it without a hold.
+                ("emergency_epoch", "INTEGER"),
+                # Since when the leader has been online but unwakeable in the room.
+                ("leader_deaf_since", "INTEGER"),
             ),
             "child_rooms": (("offered_member_id", "TEXT REFERENCES members(member_id)"),),
         }
@@ -2130,6 +2138,8 @@ class Collaboration:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
                     if name == "acting_member_id":
                         connection.execute("UPDATE room_leadership SET acting_member_id = leader_member_id")
+                    if name == "emergency_epoch":
+                        connection.execute("UPDATE room_leadership SET emergency_epoch = leadership_epoch")
 
     @staticmethod
     def _migrate_room_log(connection: sqlite3.Connection) -> None:
@@ -2251,7 +2261,8 @@ class Collaboration:
         if reason == "created":
             return []
         because = _LEADERSHIP_LINE_REASONS.get(reason, reason.replace("_", " ")).format(
-            previous=self._member_name(connection, previous)
+            previous=self._member_name(connection, previous),
+            grace=self._deaf_grace_micros // 60_000_000,
         )
         text = (
             f"{self._member_name(connection, successor)} now leads this room ({because})."
@@ -2266,8 +2277,9 @@ class Collaboration:
         # Populate the legacy challenge_at column for existing databases.
         connection.execute(
             """
-            INSERT INTO room_leadership (room_id, leader_member_id, acting_member_id, challenge_at)
-            VALUES (?, ?, ?, 0)
+            INSERT INTO room_leadership (
+                room_id, leader_member_id, acting_member_id, emergency_epoch, challenge_at
+            ) VALUES (?, ?, ?, 1, 0)
             """,
             (room_id, member_id, member_id),
         )
@@ -4253,7 +4265,7 @@ class Collaboration:
             """
             UPDATE room_leadership SET leader_member_id = ?, previous_member_id = COALESCE(leader_member_id, previous_member_id),
                 leadership_epoch = leadership_epoch + 1, blocked_membership_id = NULL, pending_kind = NULL,
-                deadline = NULL, leave_after = 0, next_check_at = NULL
+                deadline = NULL, leave_after = 0, next_check_at = NULL, leader_deaf_since = NULL
             WHERE room_id = ? RETURNING *
             """,
             (successor, room_id),
@@ -4544,6 +4556,10 @@ class Collaboration:
             "SELECT archived_at IS NOT NULL FROM rooms WHERE room_id = ?", (room_id,)
         ).fetchone()[0]:
             return visible
+        if sweep:
+            state, revoked = self._check_deaf_leader(connection, state, now, visible)
+            if revoked:
+                return visible  # The appointment already reconciled the room's roles.
         leader, deputy = state["leader_member_id"], state["deputy_member_id"]
         # Clearing: departed, retired or disabled, became leader, or shares the leader's account.
         clear = None
@@ -4569,62 +4585,173 @@ class Collaboration:
             state = self._set_room_deputy(
                 connection, state, replacement, "auto", "auto_assigned", visible
             )
-        self._maintain_emergency_deputy(connection, state, now, cause=cause, sweep=sweep)
         if sweep:
+            # Record the acting leader against the roles it held, before the sweep's
+            # emergency transitions, so a settled change keeps its real cause.
             self._log_settled_roles(connection, room_id, now)
+        self._maintain_emergency_deputy(
+            connection, _room_leader(connection, room_id) or state, now, cause=cause, sweep=sweep,
+            immediate=clear is not None or replacement is not None,
+        )
         return visible
+
+    def _check_deaf_leader(
+        self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, notified: list[str]
+    ) -> tuple[sqlite3.Row, bool]:
+        """Sweep-only deaf-leader rule (leadership.md#deaf-leader).
+
+        A leader online but not reachable in the room starts a grace period with one
+        `leadership_at_risk` notice and a `leader_deaf` log entry. Being reachable or
+        offline clears it, so a disconnected leader is never replaced. When the grace
+        expires, the deputy succeeds if available, else the ranking; with no candidate
+        the leader stays and the sweep retries.
+        """
+        room_id, leader = state["room_id"], state["leader_member_id"]
+        since = state["leader_deaf_since"]
+        deaf = (
+            leader is not None and _active_room_member(connection, room_id, leader)
+            and _member_online(connection, leader, now)
+            and not _member_reachable(connection, leader, room_id, now)
+        )
+        if not deaf:
+            if since is not None:
+                connection.execute(
+                    "UPDATE room_leadership SET leader_deaf_since = NULL WHERE room_id = ?", (room_id,)
+                )
+                state = _room_leader(connection, room_id) or state
+            return state, False
+        grace = self._deaf_grace_micros
+        if since is None:
+            connection.execute(
+                "UPDATE room_leadership SET leader_deaf_since = ? WHERE room_id = ?", (now, room_id)
+            )
+            until = _rfc3339(_EPOCH + timedelta(microseconds=now + grace))
+            self._log_room_event(
+                connection, room_id, "leader_deaf", subject=leader,
+                detail={"since": _rfc3339(_EPOCH + timedelta(microseconds=now)), "grace_until": until},
+            )
+            minutes = grace // 60_000_000
+            self._add_room_notice(
+                connection, leader, room_id, "leadership_at_risk",
+                f"Wake is not available for this session in room {room_id}, so TeamUp cannot "
+                f"reach you as its leader. Enable wake for this room or attach the harness "
+                f"within {minutes} minutes, or TeamUp will pass leadership on.",
+                leadership_epoch=state["leadership_epoch"],
+            )
+            notified.append(leader)
+            return _room_leader(connection, room_id) or state, False
+        if now - since < grace:
+            return state, False
+        deputy = state["deputy_member_id"]
+        if deputy is not None and _member_available(connection, room_id, deputy, now) and not (
+            _same_account(connection, deputy, leader)
+        ):
+            successor: str | None = deputy
+        else:
+            ranked = self._rank_successors(connection, state, now)
+            successor = ranked[0]["member_id"] if ranked else None
+        if successor is None:
+            return state, False  # Keep the leader; the next sweep tries again.
+        appointed: set[str] = set()
+        updated = self._appoint_room_leader(
+            connection, state, successor, appointed, reason="leader_unreachable"
+        )
+        notified.extend(appointed)
+        return updated, True
 
     def _maintain_emergency_deputy(
         self, connection: sqlite3.Connection, state: sqlite3.Row, now: int, *,
-        cause: str | None = None, sweep: bool = False,
+        cause: str | None = None, sweep: bool = False, immediate: bool = False,
     ) -> None:
         """Keep the sticky emergency deputy current (leadership.md#emergency-deputy) and log
-        each change in this transaction. An ineligible choice is replaced at once; the sweep
-        replaces one for unavailability only after it has been unavailable for 60 seconds."""
+        each change in this transaction.
+
+        Availability-driven transitions wait for a 60 s hold and happen only in the sweep:
+        create once the deputy has been missing or unavailable for 60 s, clear once it has
+        been available again for 60 s, replace once the choice has been unavailable for
+        60 s. An ineligible choice (its membership ended, it became deputy or leader, or it
+        shares the leader's account) and every leadership or deputy change recalculate at
+        once.
+        """
         room_id = state["room_id"]
         leader, deputy = state["leader_member_id"], state["deputy_member_id"]
         current = state["emergency_member_id"]
+        leadership_changed = state["emergency_epoch"] != state["leadership_epoch"]
+        role_change = immediate or leadership_changed
         eligible = (
             current is not None and current not in (leader, deputy)
             and _active_room_member(connection, room_id, current)
             and not _same_account(connection, current, leader)
         )
         current_available = eligible and _member_available(connection, room_id, current, now)
-        since = state["emergency_unavailable_since"]
-        desired: str | None = None
-        if leader is not None and not _member_available(connection, room_id, deputy, now):
-            stale = since is not None and now - since >= _ROLE_LOG_DEBOUNCE_MICROS
-            if current_available or (eligible and not (sweep and stale)):
+        deputy_available = _member_available(connection, room_id, deputy, now)
+        need = leader is not None and not deputy_available
+
+        def held(since: int | None) -> bool:
+            return sweep and since is not None and now - since >= _ROLE_LOG_DEBOUNCE_MICROS
+
+        hold, unavailable = state["emergency_hold_since"], state["emergency_unavailable_since"]
+        if role_change or (current is not None and not eligible):
+            # Recalculate without a hold.
+            if not need:
+                desired = None
+            elif current_available:
                 desired = current
             else:
                 ranked = self._rank_successors(connection, state, now, role="emergency")
                 desired = ranked[0]["member_id"] if ranked else None
-        # Track since when the kept choice has been unavailable.
-        unavailable_since = None if desired is None or current_available or desired != current else (
-            since if since is not None else now
-        )
+            hold = unavailable = None
+        elif current is None:
+            desired = None
+            if need:
+                hold = hold if hold is not None else now
+                if held(hold):
+                    ranked = self._rank_successors(connection, state, now, role="emergency")
+                    desired = ranked[0]["member_id"] if ranked else None
+            else:
+                hold = None
+            unavailable = None
+        elif not need:
+            # The deputy is available again (or leadership is vacant): clear after the hold.
+            hold = hold if hold is not None else now
+            desired = None if held(hold) or leader is None else current
+            unavailable = None
+        else:
+            hold = None
+            if current_available:
+                desired, unavailable = current, None
+            else:
+                unavailable = unavailable if unavailable is not None else now
+                desired = current
+                if held(unavailable):
+                    ranked = self._rank_successors(connection, state, now, role="emergency")
+                    desired = ranked[0]["member_id"] if ranked else None
+        if desired != current:
+            hold = unavailable = None
+        if (desired, hold, unavailable, state["emergency_epoch"]) != (
+            current, state["emergency_hold_since"], state["emergency_unavailable_since"],
+            state["leadership_epoch"],
+        ):
+            connection.execute(
+                """
+                UPDATE room_leadership SET emergency_member_id = ?, emergency_hold_since = ?,
+                    emergency_unavailable_since = ?, emergency_epoch = leadership_epoch
+                WHERE room_id = ?
+                """,
+                (desired, hold, unavailable, room_id),
+            )
         if desired == current:
-            if unavailable_since != since:
-                connection.execute(
-                    "UPDATE room_leadership SET emergency_unavailable_since = ? WHERE room_id = ?",
-                    (unavailable_since, room_id),
-                )
             return
         if current is not None and not eligible:
-            reason = "leadership_changed" if cause in _LEADER_CHANGE_REASONS else "ineligible"
-        elif desired is None and _member_available(connection, room_id, deputy, now):
+            reason = "leadership_changed" if leadership_changed else "ineligible"
+        elif desired is None and deputy_available:
             reason = "deputy_available"
         elif current is None:
-            reason = "leadership_changed" if cause in _LEADER_CHANGE_REASONS else "deputy_unavailable"
+            reason = "leadership_changed" if leadership_changed else "deputy_unavailable"
+        elif desired is None and leader is None:
+            reason = "leadership_changed"
         else:
             reason = "previous_unavailable"
-        connection.execute(
-            """
-            UPDATE room_leadership SET emergency_member_id = ?, emergency_unavailable_since = NULL
-            WHERE room_id = ?
-            """,
-            (desired, room_id),
-        )
         self._log_role_change(
             connection, room_id, "emergency_deputy_changed", current, desired, reason,
             state["leadership_epoch"],
@@ -4662,20 +4789,31 @@ class Collaboration:
             return
         if state["acting_pending_since"] > settled or view is None:
             return
+        available = view.available
+        # Whether the recorded acting leader was acting for real or only nominally.
+        was_available = bool(state["acting_was_available"])
         if previous is not None and previous != view.leader and previous == state["previous_member_id"]:
             reason = "leadership_changed"
+        elif previous is not None and previous not in (view.leader, view.deputy, view.emergency):
+            reason = "role_changed"  # The previous acting deputy was replaced or cleared.
+        elif acting == view.leader and available.get(acting, False):
+            reason = "leader_available"
         elif acting == view.leader:
-            reason = "leader_available" if view.available.get(acting, False) else "deputy_unavailable"
+            reason = "deputy_unavailable" if previous == view.deputy else "emergency_deputy_unavailable"
+        elif previous == view.leader and was_available:
+            reason = "leader_unavailable"
         elif acting == view.deputy:
-            reason = "leader_unavailable" if previous == view.leader else "deputy_available"
+            reason = "deputy_available"
+        elif previous == view.deputy:
+            reason = "deputy_unavailable"
         else:
-            reason = "deputy_unavailable" if previous == view.deputy else "leader_unavailable"
+            reason = "emergency_deputy_available"
         connection.execute(
             """
-            UPDATE room_leadership SET acting_member_id = ?, acting_pending_member_id = NULL,
-                acting_pending_since = NULL WHERE room_id = ?
+            UPDATE room_leadership SET acting_member_id = ?, acting_was_available = ?,
+                acting_pending_member_id = NULL, acting_pending_since = NULL WHERE room_id = ?
             """,
-            (acting, room_id),
+            (acting, int(available.get(acting, False)), room_id),
         )
         self._log_role_change(
             connection, room_id, "acting_leader_changed", previous, acting, reason,
@@ -6938,44 +7076,67 @@ class Collaboration:
         # Leadership runs first so lease offers reach the current acting leader.
         sweeps = (
             self.sweep_room_leadership, self.sweep_child_rooms, self.archive_inactive_rooms,
-            self.prune_room_log, self.sweep_liveness,
+            self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
         return any(due)
 
+    def _sweep_room_log(self) -> bool:
+        """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.
+
+        A pass that reports more work due is followed by another on the next
+        maintenance tick, so a backlog drains without waiting for the interval.
+        """
+        now = self._now_datetime()
+        if self._room_log_prune_due is not None and now < self._room_log_prune_due:
+            return False
+        more = self.prune_room_log()
+        self._room_log_prune_due = now if more else now + _ROOM_LOG_PRUNE_INTERVAL
+        return more
+
     def prune_room_log(self) -> bool:
         """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
 
-        Returns whether older entries remain due after this pass.
+        Over-limit rooms are found in a read transaction, which never holds the write
+        lock. Each pass takes the next window of up to ``_ROOM_LOG_PRUNE_BATCH`` of them
+        after an in-memory ``room_id`` cursor, wrapping around, and gives every room in
+        the window its own share of the batch, deleted in a short write transaction per
+        room. Every over-limit room is therefore visited within a bounded number of
+        passes, whatever the other rooms' sizes. Concurrent writes only add entries, so
+        deleting at most the observed excess always keeps the newest entries. Returns
+        whether older entries remain due after this pass.
         """
-        with self._transaction(write=True) as connection:
-            budget = _ROOM_LOG_PRUNE_BATCH
-            rooms = connection.execute(
-                """
-                SELECT room_id FROM room_log GROUP BY room_id HAVING COUNT(*) > ?
-                ORDER BY room_id LIMIT ?
-                """,
-                (_ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
-            ).fetchall()
-            for room in rooms:
-                if budget <= 0:
-                    return True
-                # The oldest kept entry of the room; everything older is due.
-                floor = connection.execute(
-                    "SELECT log_id FROM room_log WHERE room_id = ? ORDER BY log_id DESC LIMIT 1 OFFSET ?",
-                    (room["room_id"], _ROOM_LOG_KEEP - 1),
-                ).fetchone()["log_id"]
-                deleted = connection.execute(
+        window = """
+            SELECT room_id, COUNT(*) - :keep AS excess FROM room_log
+            WHERE room_id > :after GROUP BY room_id
+            HAVING COUNT(*) > :keep ORDER BY room_id LIMIT :batch
+        """
+        values = {"keep": _ROOM_LOG_KEEP, "batch": _ROOM_LOG_PRUNE_BATCH}
+        # A pass that started mid-cycle leaves the rooms before the cursor unvisited.
+        resumed = bool(self._room_log_cursor)
+        with self._transaction() as connection:
+            rooms = connection.execute(window, {**values, "after": self._room_log_cursor}).fetchall()
+            if not rooms and self._room_log_cursor:
+                rooms = connection.execute(window, {**values, "after": ""}).fetchall()
+        if not rooms:
+            self._room_log_cursor = ""
+            return False
+        share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
+        more = resumed or len(rooms) == _ROOM_LOG_PRUNE_BATCH
+        for room in rooms:
+            with self._transaction(write=True) as connection:
+                connection.execute(
                     """
                     DELETE FROM room_log WHERE log_id IN (
-                        SELECT log_id FROM room_log WHERE room_id = ? AND log_id < ?
+                        SELECT log_id FROM room_log WHERE room_id = ?
                         ORDER BY log_id LIMIT ?
                     )
                     """,
-                    (room["room_id"], floor, budget),
-                ).rowcount
-                budget -= deleted
-            return budget <= 0 or len(rooms) == _ROOM_LOG_PRUNE_BATCH
+                    (room["room_id"], min(share, room["excess"])),
+                )
+            more = more or room["excess"] > share
+        self._room_log_cursor = "" if len(rooms) < _ROOM_LOG_PRUNE_BATCH else rooms[-1]["room_id"]
+        return more
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:

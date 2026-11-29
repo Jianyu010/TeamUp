@@ -10,6 +10,7 @@ _KNOWN_KINDS = frozenset({
     "child_lease_due",
     "child_tasks_rolled_up",
     "leadership_assigned",
+    "leadership_at_risk",
     "leadership_challenge",
     "leadership_deferred",
     "liveness_check",
@@ -17,7 +18,8 @@ _KNOWN_KINDS = frozenset({
     "member_unresponsive",
 })
 LIVENESS_KINDS = frozenset({"liveness_check", "idle_check", "member_unresponsive"})
-EPOCH_KINDS = frozenset({"leadership_challenge", "leadership_deferred"})
+# Notices that are only current for the leadership epoch they were written at.
+EPOCH_KINDS = frozenset({"leadership_at_risk", "leadership_challenge", "leadership_deferred"})
 LEADER_KINDS = EPOCH_KINDS | {"child_lease_due", "leadership_assigned"}
 OBSOLETE_CODES = ("not_found", "not_registered", "unauthorized", "forbidden", "room_archived")
 _BRIEFED = 50

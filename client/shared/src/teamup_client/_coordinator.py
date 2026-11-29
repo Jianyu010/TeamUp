@@ -1933,6 +1933,8 @@ class Coordinator:
         self._require_binding(session)
         scope = session.scope
         lease = self._leases.get(session.identity)
+        # One acting-leader lookup per room per delivery pass.
+        acting_by_room: dict[str, str | None] = {}
         for notice in self._notices.pending_room_notices(scope):
             event_id = notice["event_id"]
             room_id = notice["room_id"]
@@ -1979,7 +1981,9 @@ class Coordinator:
                 # may be a deputy that cannot read candidates. Newer Servers project it on
                 # the joined-room summary.
                 try:
-                    acting = await self._acting_member(binding, room_id)
+                    if room_id not in acting_by_room:
+                        acting_by_room[room_id] = await self._acting_member(binding, room_id)
+                    acting = acting_by_room[room_id]
                 except ClientError as exc:
                     if exc.code not in OBSOLETE_CODES:
                         return True

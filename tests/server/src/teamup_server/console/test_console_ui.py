@@ -884,3 +884,21 @@ def test_room_log_panel_sits_beside_the_timeline_and_clears_with_room_state(html
     assert "roomLog.names" in function_source(js, "memberName")
     assert "payload.members" in function_source(js, "loadRoomLog")
     assert "default:" in sentence
+
+
+def test_stale_room_log_response_never_leaves_the_pane_loading(js):
+    load = function_source(js, "loadRoomLog")
+    after_request = load.split("await api(")[1]
+    settle = after_request.index("pane.loading = false")
+    guard = after_request.index("epoch !== state.epoch")
+    assert settle < guard, "A stale response must clear the loading flag before returning"
+    # Only the loading flag blocks a retry, so a settled pane reloads on the next visit.
+    ensure = function_source(js, "ensureTimelineLoaded")
+    assert "log.loading" in ensure and "loadRoomLog(" in ensure
+
+
+def test_admin_system_lines_show_the_teamup_label_once(js):
+    row = function_source(js, "messageRow")
+    system = row.split("system-line")[1].split("return li;")[0]
+    assert '"TeamUp"' in system
+    assert ".replace(/^TeamUp:\\s*/, \"\")" in system

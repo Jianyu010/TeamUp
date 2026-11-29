@@ -100,7 +100,7 @@ class Contact:
         rooms = backlog.rooms
         replaces = None
         earlier = self.pending
-        if earlier is not None and now > earlier.deadline:
+        if earlier is not None and opened > earlier.deadline:
             # Its grace period ended: the expired prompt is dropped, not folded in.
             earlier = self.pending = None
         if earlier is not None:
