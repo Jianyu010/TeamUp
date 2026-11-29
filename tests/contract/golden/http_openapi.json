@@ -104,6 +104,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "include_session_status",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Session Status",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,

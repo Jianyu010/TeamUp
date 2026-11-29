@@ -6,15 +6,15 @@ const recordLimit = 8192;
 const unavailable = () => new Error("Could not access the macOS Keychain.");
 
 function credentialRecord(value) {
-  if (!value || !["username", "password", "scope"].every(
-    (key) => typeof value[key] === "string" && value[key].length > 0
-  )) {
+  if (!value || typeof value.scope !== "string" || !value.scope) throw unavailable();
+  const { username, password, scope, offlineGrant } = value;
+  const hasPassword = typeof username === "string" && username && typeof password === "string" && password;
+  if (!hasPassword && (username !== undefined || password !== undefined || offlineGrant === undefined)) {
     throw unavailable();
   }
-  const { username, password, scope, offlineGrant } = value;
   if (offlineGrant !== undefined &&
       (typeof offlineGrant !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(offlineGrant))) throw unavailable();
-  return { username, password, scope, ...(offlineGrant === undefined ? {} : {offlineGrant}) };
+  return { scope, ...(hasPassword ? {username, password} : {}), ...(offlineGrant === undefined ? {} : {offlineGrant}) };
 }
 
 function accountFor(profilePath) {

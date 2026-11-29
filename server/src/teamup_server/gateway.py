@@ -38,6 +38,8 @@ from .presence import Presence
 _ERRORS = {
     "invalid_request": (422, "The request is invalid."),
     "unauthorized": (401, "The credential is missing or invalid."),
+    "session_expired": (401, "The account session expired."),
+    "session_revoked": (401, "The account session was revoked."),
     "forbidden": (403, "The authenticated account lacks the required authorization."),
     "not_found": (404, "The resource was not found."),
     "board_read_required": (409, "Read the current board version first."),
@@ -536,7 +538,10 @@ class Gateway:
             request: Request, exc: CollaborationError
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
-            return _error(exc.code)
+            response = _error(exc.code)
+            if request.url.path == "/v1/auth/capabilities":
+                _no_store(response)
+            return response
 
         @app.exception_handler(RequestValidationError)
         async def validation_error(
@@ -581,10 +586,15 @@ class Gateway:
 
         @app.get("/v1/auth/capabilities", dependencies=[Depends(_reject_body)])
         def account_capabilities(
-            token: _Bearer, response: Response, include_owner: bool = False
+            token: _Bearer,
+            response: Response,
+            include_owner: bool = False,
+            include_session_status: bool = False,
         ) -> dict:
             _no_store(response)
-            return collaboration.account_capabilities(token, include_owner=include_owner)
+            return collaboration.account_capabilities(
+                token, include_owner=include_owner, include_session_status=include_session_status
+            )
 
         @app.get("/v1/console/capabilities", dependencies=[Depends(_reject_body)])
         def console_capabilities(token: _Bearer, response: Response) -> dict:

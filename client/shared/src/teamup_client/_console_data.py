@@ -149,7 +149,9 @@ class ConsoleSession:
 
 
 class SessionLifecycle(Protocol):
-    async def verify_console_account(self) -> str | None: ...
+    async def verify_console_account(self, *, include_session_status: bool = False) -> str | None: ...
+
+    def console_bindings_pending(self) -> bool: ...
 
     async def console_admin_session(self) -> dict: ...
 
@@ -202,10 +204,10 @@ class ConsoleReader:
             None if installed_version == "0.0.0+unknown" else installed_version
         )
 
-    async def verify_console_account(self) -> str | None:
+    async def verify_console_account(self, *, include_session_status: bool = False) -> str | None:
         if self._lifecycle is None:
             return None
-        return await self._lifecycle.verify_console_account()
+        return await self._lifecycle.verify_console_account(include_session_status=include_session_status)
 
     async def access(self, *, private: bool = False) -> dict:
         if self._lifecycle is None:
@@ -354,7 +356,9 @@ class ConsoleReader:
             pass
         return None, []
 
-    async def workspace(self, *, directory_deadline: float | None = None) -> dict:
+    async def workspace(
+        self, *, directory_deadline: float | None = None, require_confirmed_bindings: bool = False,
+    ) -> dict:
         reports = await asyncio.gather(
             *(self._describe(item) for item in self._sessions())
         )
@@ -432,6 +436,8 @@ class ConsoleReader:
             )
             for (membership, _), active in zip(work, observations, strict=True):
                 membership["active_task"] = active
+        if require_confirmed_bindings and self._lifecycle and self._lifecycle.console_bindings_pending():
+            raise ClientError("unavailable", "Previously active bindings are still reconnecting")
         approved = {
             reference.id
             for reference, _, _ in reports

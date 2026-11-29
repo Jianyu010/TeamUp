@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 
 from tests.scenarios._desktop_offline import (
+    OFFLINE_SECONDS,
     WORKSPACE,
     grant_header,
     live,
@@ -22,7 +23,6 @@ from tests.scenarios._stack import (
     command,
     new_secret,
     run_with_tty,
-    wait_for,
 )
 
 
@@ -43,7 +43,7 @@ def test_interrupted_renewal_does_not_extend_cached_pages(offline_stack):
             db.execute("UPDATE admission SET issued = ?", (value,))
 
     deadline = int(time.time()) + 45
-    issue_time(deadline - 3600)
+    issue_time(deadline - OFFLINE_SECONDS)
     stack.relay.online.clear()
     with console_listener(stack.first_reader, desktop=True) as (console, _):
         cached = read(console, WORKSPACE, grant)
@@ -54,17 +54,18 @@ def test_interrupted_renewal_does_not_extend_cached_pages(offline_stack):
         updating = read(console, WORKSPACE, grant)
         assert (updating["connection"], updating["offline_expires_at"]) == ("updating", deadline)
         assert read(console, "/api/room", grant, session=actor, room=room)["messages"]
-        issue_time(int(time.time()) - 3600)
+        issue_time(int(time.time()) - OFFLINE_SECONDS)
         assert console.get("/api/room", params={"session": actor, "room": room},
                            headers=grant_header(grant)).status_code == 409
         assert console.get("/api/tasks", params={"room": room},
                            headers=grant_header(grant)).status_code == 409
+        expired = console.get(WORKSPACE, headers=grant_header(grant))
+        assert expired.status_code == 409
+        assert expired.json() == {"state": "sign_in_required", "reason": "offline_expired"}
         stack.relay.online.set()
-        wait_for(
-            lambda: (response := console.get(WORKSPACE, headers=grant_header(grant))).is_success
-            and response.json().get("connection") == "live",
-            what="authorized Workspace after interrupted renewal",
-        )
+        renewed = sign_in(console, stack, grant, automatic=False)["offline_grant"]
+        assert renewed != grant
+        live(console, renewed)
 
 
 @pytest.mark.scenario("NS-24A", "A CLI account switch invalidates the former desktop cache")
@@ -146,7 +147,7 @@ def test_late_account_check_cannot_dispatch_write(offline_stack):
             account_cli(stack.relay.upstream, "disable", stack.account)
             denied = console.get(WORKSPACE, headers=grant_header(grant))
             assert denied.status_code == 409
-            assert denied.json() == {"state": "sign_in_required", "reauthenticate": True}
+            assert denied.json() == {"state": "sign_in_required", "reason": "session_revoked"}
             paused.release.set()
             response = write.result(timeout=8)
             assert response.status_code == 409 and response.json() == {"state": "offline"}

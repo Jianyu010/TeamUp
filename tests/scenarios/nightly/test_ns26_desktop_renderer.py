@@ -135,8 +135,12 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         match url.path:
             case "/api/workspace":
                 workspace_requests.append(phase)
+                if phase == "offline_expired":
+                    route.fulfill(status=409, json={"state": "sign_in_required", "reason": phase})
+                    return
                 respond(route, {
-                    "connection": phase, "sessions": [member], "directory_available": True,
+                    "connection": "connecting" if phase == "renewing" else phase,
+                    "reauthenticate": phase == "renewing", "sessions": [member], "directory_available": True,
                     "rooms": [{"id": ROOM, "name": "Saved room", "memberships": [membership]}],
                     **({"last_synced_at": 100, "offline_expires_at": int(time.time()) + 120}
                        if phase != "live" else {}),
@@ -199,6 +203,15 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         expect(page.locator("#more-tasks")).to_be_hidden()
         expect(page.locator("#task-lanes")).to_contain_text("Saved task")
 
+        phase = "renewing"
+        renew = page.locator("#offline-sign-in")
+        expect(renew).to_be_visible()
+        expect(page.locator("#task-lanes")).to_contain_text("Saved task")
+        renew.click()
+        expect(page.locator("#sign-in")).to_be_visible()
+        page.get_by_role("button", name="Back to Workspace").click()
+        expect(page.locator("#task-lanes")).to_contain_text("Saved task")
+
         phase = "live"
         expect(connection).to_have_text("Updating")
         for _ in range(30):
@@ -216,3 +229,12 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
             respond(route, {"state": "ready", "tasks": [{**task, "title": "Current task"}], "next_after": None})
         expect(connection).to_have_text("Live")
         expect(page.locator("#task-lanes")).to_contain_text("Current task")
+
+        phase = "offline_expired"
+        dialog = page.get_by_role("dialog", name="Offline access expired")
+        expect(dialog).to_be_visible(timeout=8000)
+        expect(dialog).to_contain_text("72 hours")
+        expect(page.locator("#stage")).to_be_hidden()
+        dialog.get_by_role("button", name="OK").click()
+        expect(page.locator("#sign-in")).to_be_visible()
+        expect(dialog).to_be_hidden()

@@ -31,7 +31,8 @@ function createDesktopLogin(keychain, profile) {
       const saved = await keychain.get(profile);
       if (saved?.scope !== state.remember_scope || cancellation.aborted) return;
       current.grant = current.supported ? saved.offlineGrant : undefined;
-      if (state.state !== "sign_in_required") return;
+      current.needsCredentials = Boolean(current.grant && !saved.password);
+      if (state.state !== "sign_in_required" || !saved.password) return;
       const credentials = {
         username: saved.username,
         password: saved.password,
@@ -47,9 +48,11 @@ function createDesktopLogin(keychain, profile) {
         if (result.result.state === "profile_unavailable") {
           current.grant = undefined;
         } else if (result.status === 401 && result.result.state === "wrong_credentials") {
-          current.grant = undefined;
+          current.needsCredentials = Boolean(current.grant);
           await run(async () => {
-            if (!cancellation.aborted) await keychain.forget(profile);
+            if (cancellation.aborted) return;
+            if (current.grant) await keychain.put(profile, {scope: saved.scope, offlineGrant: current.grant});
+            else await keychain.forget(profile);
           });
         } else if (result.result.state === "ready" && grantPattern.test(result.result.offline_grant ?? "")) {
           const grant = result.result.offline_grant;
@@ -74,6 +77,7 @@ function createDesktopLogin(keychain, profile) {
     if (lastEndpoint && lastEndpoint !== endpoint) entry(lastEndpoint).controller?.abort();
     lastEndpoint = endpoint;
     const current = entry(endpoint);
+    if (current.terminal) return;
     if (current.restoring) return current.restoring;
     const controller = new AbortController();
     current.controller = controller;
@@ -93,19 +97,30 @@ function createDesktopLogin(keychain, profile) {
     },
     workspace(endpoint, status, snapshot) {
       const current = entry(endpoint);
-      if (snapshot.connection === "live") current.online = true;
-      if (snapshot.connection === "connecting" && current.retryUnavailable &&
-          snapshot.offline_expires_at * 1000 > Date.now() && !current.restoring) {
+      const signInRequired = status === 409 && snapshot.state === "sign_in_required";
+      if (signInRequired && ["offline_expired", "session_revoked"].includes(snapshot.reason)) {
+        current.terminal = true;
+        current.controller?.abort();
+        current.grant = undefined;
+        return null;
+      }
+      if (snapshot.connection === "live") {
+        current.online = true;
+        current.renewalRequested = false;
+        current.needsCredentials = false;
+      }
+      const renewal = snapshot.reauthenticate === true && (status === 200 || current.online);
+      const retry = snapshot.connection === "connecting" && current.retryUnavailable &&
+        snapshot.offline_expires_at * 1000 > Date.now();
+      if (renewal && !current.renewalRequested) {
+        current.renewalRequested = true;
+        if (signInRequired) current.grant = undefined; // Older Clients clear revoked grants.
+        void restore(endpoint);
+      } else if (retry && !current.restoring) {
         void restore(endpoint);
       }
-      if (status === 409 && snapshot.state === "sign_in_required") {
-        if (current.online && snapshot.reauthenticate === true) {
-          current.online = false;
-          current.grant = undefined;
-          void restore(endpoint);
-        }
-        if (current.restoring) return {rooms: [], sessions: [], connection: "connecting"};
-      }
+      if (signInRequired && current.restoring) return {rooms: [], sessions: [], connection: "connecting"};
+      if (snapshot.connection === "connecting" && current.needsCredentials) return {...snapshot, reauthenticate: true};
       return null;
     },
     async status(endpoint, signal) {
@@ -129,6 +144,8 @@ function createDesktopLogin(keychain, profile) {
         const {state, authenticated_scope, offline_grant} = result;
         const view = {state};
         if (state === "ready" && Object.hasOwn(result, "authenticated_scope")) {
+          current.terminal = false;
+          current.needsCredentials = false;
           current.grant = undefined;
           try {
             if (remember) {

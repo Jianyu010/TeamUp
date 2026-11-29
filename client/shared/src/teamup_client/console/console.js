@@ -73,8 +73,11 @@ async function read(path, params, action) {
     throw new Error("connection_changed");
   }
   if (!response.ok && !action) {
-    if (response.status === 409 && (await response.json()).state === "sign_in_required") {
-      throw new Error("sign_in_required");
+    if (response.status === 409) {
+      const result = await response.json();
+      if (result.state === "sign_in_required") {
+        throw new Error(result.state, {cause: result.reason});
+      }
     }
     throw new Error(response.status === 401 ? "access" : "connection");
   }
@@ -832,7 +835,8 @@ function showConnection(snapshot, {clear = true} = {}) {
   desktopPhase = phase;
   document.documentElement.dataset.connection = phase ?? "";
   const hint = get("cached-view-status");
-  hint.hidden = !readOnly();
+  get("cached-view").hidden = !readOnly() || choosingSignIn;
+  get("offline-sign-in").hidden = !readOnly() || snapshot.reauthenticate !== true;
   get("connection").dataset.phase = phase ?? "";
   if (phase) {
     setConnection({connecting: "Connecting", updating: "Updating", live: "Live"}[phase], phase === "live");
@@ -989,24 +993,46 @@ const loginMessages = {
   unavailable: "TeamUp could not complete sign-in. Check the Server connection and try again.",
 };
 
-function displaySignIn() {
+const signOutMessages = {
+  offline_expired: {
+    title: "Offline access expired",
+    message: "TeamUp signed you out after 72 hours without a successful server check. Reconnect and sign in again.",
+  },
+  session_revoked: {
+    title: "Session revoked",
+    message: "The TeamUp Server revoked your session and signed you out. Sign in again to continue.",
+  },
+};
+let choosingSignIn = false;
+let signOutReason;
+
+function displaySignIn(reason) {
   closeSessionMenu();
   const opening = signIn.hidden;
   signIn.hidden = false;
   stage.hidden = true;
   get("client-nav").hidden = true;
   get("versions").hidden = true;
+  get("cached-view").hidden = true;
+  get("back-to-workspace").hidden = !choosingSignIn;
   clearTimeout(versionsTimer);
-  setConnection("Sign-in required", false);
+  if (!choosingSignIn) setConnection("Sign-in required", false);
   if (opening) {
     loadRememberOption();
     get("retire-dialog").close();
     get("sign-in-username").focus();
   }
+  if (Object.hasOwn(signOutMessages, reason) && signOutReason !== reason) {
+    signOutReason = reason;
+    const {title, message} = signOutMessages[reason];
+    get("sign-out-title").textContent = title;
+    get("sign-out-message").textContent = message;
+    get("sign-out-dialog").showModal();
+  }
 }
 
 function displayWorkspace() {
-  if (!stage.hidden) return;
+  if (!stage.hidden || choosingSignIn) return;
   signIn.hidden = true;
   signInPassword.value = "";
   get("sign-in-status").textContent = "";
@@ -1016,6 +1042,16 @@ function displayWorkspace() {
   loadWakeSettings();
   refreshVersions();
 }
+
+get("offline-sign-in").addEventListener("click", () => {
+  choosingSignIn = true;
+  displaySignIn();
+});
+get("back-to-workspace").addEventListener("click", () => {
+  choosingSignIn = false;
+  get("cached-view").hidden = !readOnly();
+  displayWorkspace();
+});
 
 get("sign-in-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1042,6 +1078,8 @@ get("sign-in-form").addEventListener("submit", async (event) => {
       };
       showPreferenceStatus(keychainMessage[result.keychain] ?? "");
       rememberLogin.checked = false;
+      choosingSignIn = false;
+      signOutReason = undefined;
       await refresh();
     } else if (Object.hasOwn(loginMessages, result.state)) {
       status.textContent = loginMessages[result.state];
@@ -1085,12 +1123,14 @@ adminEntry.addEventListener("click", async (event) => {
 
 async function refresh() {
   clearTimeout(workspaceTimer);
+  if (signOutReason) return;
   const request = ++workspaceRequest;
   let expire = false;
   try {
     const snapshot = await read("/api/workspace");
     if (request === workspaceRequest) {
       const finishingUpdate = readOnly() && snapshot.connection === "live";
+      if (snapshot.connection === "live") choosingSignIn = false;
       showConnection(finishingUpdate ? {connection: "updating"} : snapshot);
       displayWorkspace();
       const visibleRead = applyWorkspace(snapshot);
@@ -1116,7 +1156,8 @@ async function refresh() {
       state.room = null;
       state.focused = null;
       show("workspace");
-      displaySignIn();
+      choosingSignIn = false;
+      displaySignIn(error.cause);
       return;
     }
     expire = error.message === "access";
@@ -1133,7 +1174,7 @@ async function refresh() {
     state.room = null;
     show("workspace");
   } finally {
-    if (!expire && request === workspaceRequest) {
+    if (!expire && !signOutReason && request === workspaceRequest) {
       workspaceTimer = setTimeout(refresh, readOnly() ? 1000 : refreshInterval);
     }
   }

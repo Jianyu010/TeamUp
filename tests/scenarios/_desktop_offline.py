@@ -5,15 +5,17 @@ from contextlib import closing
 
 from tests.scenarios._room_sync import console_session_id, transcript
 from tests.scenarios._scenario_browser import account_cli, console_listener
+from tests.scenarios._stack import wait_for
 
 WORKSPACE = "/api/workspace"
+OFFLINE_SECONDS = 72 * 60 * 60
 
 
 def grant_header(grant):
     return {"X-TeamUp-Offline-Grant": grant}
 
 
-def sign_in(console, stack, grant=None, *, expected=200):
+def sign_in(console, stack, grant=None, *, expected=200, automatic=True):
     status = console.get("/api/login").json()
     headers = {"Origin": str(console.base_url).rstrip("/")}
     if grant is not None:
@@ -24,7 +26,7 @@ def sign_in(console, stack, grant=None, *, expected=200):
         json={
             "username": stack.account,
             "password": stack.password,
-            "remember_scope": status["remember_scope"],
+            **({"remember_scope": status["remember_scope"]} if automatic else {}),
             "remember_offline": True,
         },
     )
@@ -103,16 +105,19 @@ def expiry_and_revocation(stack):
     grant, actor, room, first = populate(stack)
     cache = stack.first_reader.socket_path.with_suffix(".sock.console.sqlite3")
     with closing(sqlite3.connect(cache)) as db, db:
-        db.execute("UPDATE admission SET issued = issued - 3601")
+        db.execute("UPDATE admission SET issued = issued - ?", (OFFLINE_SECONDS + 1,))
     stack.relay.online.clear()
     try:
         with console_listener(stack.first_reader, desktop=True) as (console, _):
-            assert console.get(WORKSPACE, headers=grant_header(grant)).status_code == 409
+            expired = console.get(WORKSPACE, headers=grant_header(grant))
+            assert expired.status_code == 409
+            assert expired.json() == {"state": "sign_in_required", "reason": "offline_expired"}
             assert console.get("/api/room", params={"session": actor, "room": room},
                                headers=grant_header(grant)).status_code == 409
             newest = stack.api.send(stack.writer, room, "Committed after offline expiry")
             stack.relay.online.set()
-            refreshed = sign_in(console, stack, grant)["offline_grant"]
+            assert sign_in(console, stack, grant, expected=409)["reason"] == "offline_expired"
+            refreshed = sign_in(console, stack, grant, automatic=False)["offline_grant"]
             assert refreshed != grant
             live(console, refreshed)
             current = read(console, "/api/room", refreshed, session=actor, room=room)
@@ -123,9 +128,11 @@ def expiry_and_revocation(stack):
             # Expire the disposable Server's issued account sessions while its process runs.
             with closing(sqlite3.connect(stack.relay.upstream.db)) as db, db:
                 db.execute("UPDATE account_sessions SET expires_at = 1")
-            assert console.get(WORKSPACE, headers=grant_header(refreshed)).status_code == 409
+            reconnecting = read(console, WORKSPACE, refreshed)
+            assert reconnecting["connection"] == "connecting" and reconnecting["reauthenticate"]
+            assert reconnecting["rooms"][0]["id"] == room
             renewed = sign_in(console, stack, refreshed)["offline_grant"]
-            assert renewed != refreshed
+            assert renewed == refreshed
             live(console, renewed)
             read(console, "/api/tasks", renewed, room=room, status="open")
 
@@ -134,8 +141,12 @@ def expiry_and_revocation(stack):
             assert read(console, WORKSPACE, renewed)["connection"] == "connecting"
             account_cli(stack.relay.upstream, "disable", stack.account)
             stack.relay.online.set()
-            assert sign_in(console, stack, renewed, expected=401)["state"] == "wrong_credentials"
-            assert console.get(WORKSPACE, headers=grant_header(renewed)).status_code == 409
+            wait_for(
+                lambda: console.get(WORKSPACE, headers=grant_header(renewed)).json().get("reason")
+                == "session_revoked",
+                what="cold Workspace receives explicit session revocation",
+            )
+            assert sign_in(console, stack, renewed, expected=409)["reason"] == "session_revoked"
             assert console.get("/api/tasks", params={"room": room},
                                headers=grant_header(renewed)).status_code == 409
     finally:

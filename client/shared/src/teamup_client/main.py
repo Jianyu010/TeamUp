@@ -38,7 +38,7 @@ from ._room_commands import RoomCommands
 from ._room_store import open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import register_session
-from ._upstream import connect
+from ._upstream import connect, console_account_owner
 from .ipc import ClientError, call
 
 
@@ -100,20 +100,41 @@ async def _serve(path, *, console=False, desktop=False):
                 if offline_cache is not None:
                     offline_cache.bind_profile(config.account_token)
 
+                async def verify_saved_account():
+                    async with connect(config) as upstream:
+                        await console_account_owner(
+                            upstream.request, config.account_token, include_session_status=True,
+                        )
+
                 async def sign_in(username, password, remember_scope):
                     profile = read_locked_profile(path, config.socket_path)
                     if remember_scope is not None and profile[0].remember_scope != remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
                     async with connect(profile[0]) as upstream:
-                        updated = await sign_in_profile(
-                            path, profile, upstream.login, username, password
-                        )
+                        if offline_cache is not None:
+                            async with AsyncExitStack() as replacement:
+                                reader = owner = None
+
+                                async def prepare(updated):
+                                    nonlocal reader, owner
+                                    owner = await console_account_owner(
+                                        upstream.request, updated.account_token, include_session_status=True,
+                                    )
+                                    await activation.aclose()
+                                    reader = await _activate_client(
+                                        replacement, updated, open_desktop, signed_in_console=True,
+                                    )
+
+                                updated = await sign_in_profile(
+                                    path, profile, upstream.login, username, password, prepare=prepare,
+                                )
+                                activation.push_async_exit(replacement.pop_all())
+                                return reader, updated.remember_scope, updated.account_token, owner
+                        updated = await sign_in_profile(path, profile, upstream.login, username, password)
                     await activation.aclose()
                     reader = await _activate_client(
                         activation, updated, open_desktop, signed_in_console=True,
                     )
-                    if offline_cache is not None:
-                        return reader, updated.remember_scope, updated.account_token
                     return reader, updated.remember_scope
 
                 needs_login = console and config.enrollment_key is None
@@ -124,6 +145,7 @@ async def _serve(path, *, console=False, desktop=False):
                     endpoint = await open_desktop(
                         str(path), reader, sign_in=sign_in if needs_login else None,
                         remember_scope=config.remember_scope, offline_cache=offline_cache,
+                        verify_saved_account=verify_saved_account if config.account_token else None,
                     )
                     print(endpoint, flush=True)
                     await stop.wait()
