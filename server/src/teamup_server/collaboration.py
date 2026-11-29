@@ -6242,36 +6242,34 @@ class Collaboration:
     def prune_room_log(self) -> bool:
         """Keep the newest ``_ROOM_LOG_KEEP`` entries of each room, in bounded batches.
 
-        Returns whether older entries remain due after this pass.
+        The rooms with the largest logs go first, and each selected room gets its own
+        share of the batch, so one busy room cannot starve the others. Returns whether
+        older entries remain due after this pass.
         """
         with self._transaction(write=True) as connection:
-            budget = _ROOM_LOG_PRUNE_BATCH
             rooms = connection.execute(
                 """
-                SELECT room_id FROM room_log GROUP BY room_id HAVING COUNT(*) > ?
-                ORDER BY room_id LIMIT ?
+                SELECT room_id, COUNT(*) - ? AS excess FROM room_log GROUP BY room_id
+                HAVING COUNT(*) > ? ORDER BY COUNT(*) DESC, room_id LIMIT ?
                 """,
-                (_ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
+                (_ROOM_LOG_KEEP, _ROOM_LOG_KEEP, _ROOM_LOG_PRUNE_BATCH),
             ).fetchall()
+            if not rooms:
+                return False
+            share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
+            more = len(rooms) == _ROOM_LOG_PRUNE_BATCH
             for room in rooms:
-                if budget <= 0:
-                    return True
-                # The oldest kept entry of the room; everything older is due.
-                floor = connection.execute(
-                    "SELECT log_id FROM room_log WHERE room_id = ? ORDER BY log_id DESC LIMIT 1 OFFSET ?",
-                    (room["room_id"], _ROOM_LOG_KEEP - 1),
-                ).fetchone()["log_id"]
-                deleted = connection.execute(
+                connection.execute(
                     """
                     DELETE FROM room_log WHERE log_id IN (
-                        SELECT log_id FROM room_log WHERE room_id = ? AND log_id < ?
+                        SELECT log_id FROM room_log WHERE room_id = ?
                         ORDER BY log_id LIMIT ?
                     )
                     """,
-                    (room["room_id"], floor, budget),
-                ).rowcount
-                budget -= deleted
-            return budget <= 0 or len(rooms) == _ROOM_LOG_PRUNE_BATCH
+                    (room["room_id"], min(share, room["excess"])),
+                )
+                more = more or room["excess"] > share
+            return more
 
     @staticmethod
     def _run_sweep(sweep: Callable[[], bool]) -> bool:
