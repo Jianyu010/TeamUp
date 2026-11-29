@@ -92,12 +92,13 @@ function roomWith({leader = true, deputy = false, emergency = null} = {}) {
 const session = (member_id) => ({id: member_id + "-session", label: member_id, member_id});
 const membership = {session: "s"};
 
-test("authority follows the projection: leader always, deputy and emergency only while acting", () => {
+test("authority belongs only to the projection's acting leader", () => {
   const cases = [
     [{leader: true, deputy: true, emergency: null}, ["lead"]],
-    [{leader: false, deputy: true, emergency: null}, ["lead", "dep"]],
-    [{leader: false, deputy: false, emergency: true}, ["lead", "dep", "emer"]],
+    [{leader: false, deputy: true, emergency: null}, ["dep"]],
+    [{leader: false, deputy: false, emergency: true}, ["emer"]],
     [{leader: true, deputy: false, emergency: true}, ["lead"]],
+    [{leader: false, deputy: false, emergency: false}, ["lead"]],
   ];
   for (const [roles, holders] of cases) {
     const room = roomWith(roles);

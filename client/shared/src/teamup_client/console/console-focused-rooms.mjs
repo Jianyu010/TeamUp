@@ -80,19 +80,14 @@ export function leadershipRole(room, memberId) {
   return null;
 }
 
-// Whether this session currently holds leader authority (leadership.md#authority). The
-// Server rechecks every write; this only decides which controls the console offers.
+// Whether this session currently holds leader authority (leadership.md#authority): only
+// the acting leader does. The Server rechecks every write; this only decides which
+// controls the console offers.
 export function hasRoomAuthority(room, session, membership) {
   if (!session || !membership) return false;
   const lead = room?.leadership;
   if (!lead || typeof lead !== "object") return isRoomLeader(room, session, membership);
-  const leaderAway = lead.leader?.available !== true;
-  switch (leadershipRole(room, session.member_id)) {
-    case "leader": return true;
-    case "deputy": return leaderAway;
-    case "emergency_deputy": return leaderAway && lead.deputy?.available !== true;
-    default: return false;
-  }
+  return Boolean(lead.acting_member_id) && lead.acting_member_id === session.member_id;
 }
 
 // The status line after "Make deputy". The Server answers 409 for a stale epoch as well as
@@ -422,7 +417,7 @@ export function focusedRoomPanel(context) {
     if (child) renderLease(room, leads);
     create.disabled = busy;
     inviteForm.hidden = !leads;
-    inviteHint.textContent = leads ? "" : "Only the room leader, or an acting deputy, can send invitations.";
+    inviteHint.textContent = leads ? "" : "Only the current acting leader can send invitations.";
     if (leads) renderInvite(room);
     invite.disabled = busy || !leads || !inviteMember.value;
     if (rows) renderChildren();
@@ -446,7 +441,7 @@ export function focusedRoomPanel(context) {
     leaseHint.textContent = retrying
       ? "An earlier extension is unconfirmed. Retry repeats the same request."
       : !leads
-        ? "The room leader, or an acting deputy, can renew the lease in the last 15 minutes."
+        ? "The current acting leader can renew the lease in the last 15 minutes."
         : renewal === "due"
           ? "Renewal is open until the lease expires."
           : renewal === "expired"

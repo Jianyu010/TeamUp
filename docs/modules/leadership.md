@@ -31,13 +31,9 @@ The **acting leader** of a room is the first available member in this order: lea
 
 ### Authority
 
-Leader authority covers publishing the Board, removing members, archiving the room, sending invitations and extending a child lease. The Server grants it to:
+Leader authority covers publishing the Board, removing members, archiving the room, sending invitations and extending a child lease. The Server grants it only to the [acting leader](#acting-leader): the leader while it is available, otherwise the deputy while it is available, otherwise the emergency deputy, otherwise the leader nominally. Any other member, including an unavailable deputy and an unavailable leader while another role acts, receives 403 `forbidden` for leader actions. `can_remove_members` and the console's leader controls follow the same rule.
 
-- the leader, at any time;
-- the deputy, only while the leader is unavailable;
-- the emergency deputy, only while both the leader and the deputy are unavailable.
-
-Only the leader can hand off leadership or appoint the deputy. An acting deputy or emergency deputy cannot remove the leader or the deputy. A deputy or emergency deputy that is not currently acting receives 403 `forbidden` for leader actions. Authority is rechecked in the transaction that performs the action, so a leader that becomes available again takes effect immediately.
+Handoff and deputy appointment are about leadership itself, so they stay with the leader whether or not it is acting; a returning leader can always use them. An acting deputy or emergency deputy cannot remove the leader or the deputy. Authority is rechecked in the transaction that performs the action, so a change of acting leader, such as a leader that becomes available again, takes effect immediately.
 
 ## Deputy
 

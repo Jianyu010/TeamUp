@@ -128,9 +128,9 @@ function roomLeader(room) {
     isRoomLeader(room, sessionFor(item.session), item))) ?? null;
 }
 
-// The local session that currently holds leader authority, preferring the leader itself.
+// The local session that currently holds leader authority: only the acting leader.
 function roomAuthority(room) {
-  return roomLeader(room) ?? (room && readyMemberships(room).find((item) =>
+  return (room && readyMemberships(room).find((item) =>
     hasRoomAuthority(room, sessionFor(item.session), item))) ?? null;
 }
 

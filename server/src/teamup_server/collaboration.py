@@ -1107,23 +1107,17 @@ def _has_room_leadership(
 ) -> bool:
     """Whether ``member_id`` holds leader authority now (leadership.md#authority).
 
-    The leader always holds it, the deputy only while the leader is unavailable and the
-    emergency deputy only while both are unavailable. Callers run this inside the
-    transaction that performs the action, so a returning leader takes effect at once.
+    Only the acting leader holds it: the leader if available, else the deputy if
+    available, else the emergency deputy, else the leader nominally. Callers run this
+    inside the transaction that performs the action, so a change of acting leader takes
+    effect at once. Handoff and deputy appointment are leader-only and do not use this.
     """
     if not _active_room_member(connection, room_id, member_id):
         return False
-    view = _leadership_view(connection, room_id, _connection_now(connection) if now is None else now)
-    if view is None:
-        return False
-    if member_id == view.leader:
-        return True
-    leader_available = view.available.get(view.leader, False)
-    if member_id == view.deputy:
-        return not leader_available
-    if member_id == view.emergency:
-        return not leader_available and not view.available.get(view.deputy, False)
-    return False
+    acting = _acting_room_leader(
+        connection, room_id, _connection_now(connection) if now is None else now
+    )
+    return acting is not None and member_id == acting
 
 
 def _active_room_member(connection: sqlite3.Connection, room_id: str, member_id: str) -> bool:

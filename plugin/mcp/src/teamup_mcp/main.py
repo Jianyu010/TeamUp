@@ -113,8 +113,8 @@ TOOLS = [
     ),
     tool(
         "archive_room",
-        "Mark a room's goal reached and archive it. Requires leader authority: the leader, "
-        "or the acting deputy or emergency deputy while the leader is unavailable. "
+        "Mark a room's goal reached and archive it. Requires leader authority, which only "
+        "the room's current acting leader (acting_member_id in teamup_list_rooms) holds. "
         "Close active child rooms first.",
         ROOM,
     ),
@@ -142,13 +142,13 @@ TOOLS = [
     tool(
         "invite_to_room",
         "Send a private DM inviting a teammate to join and acknowledge the room Board. "
-        "Requires leader authority (leader, or an acting deputy). Use a fresh "
+        "Requires leader authority (the current acting leader). Use a fresh "
         "client_request_id and reuse it on retry.",
         ROOM | {"member_id": UUID, "client_request_id": RETRY},
     ),
     tool(
         "extend_room_lease",
-        "Extend a child room lease in the last 15 minutes as its leader or acting deputy. "
+        "Extend a child room lease in the last 15 minutes as its current acting leader. "
         "Use the current expires_at from the room notice or room details as expected_expires_at.",
         ROOM | {
             "seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
@@ -208,7 +208,7 @@ TOOLS = [
     ),
     tool(
         "remove_room_member",
-        "Remove a member with leader authority. An acting deputy cannot remove the leader "
+        "Remove a member as the current acting leader. An acting deputy cannot remove the leader "
         "or the deputy. "
         "Use the target's membership ID from the roster. Reuse it on retry.",
         ROOM | {"member_id": UUID, "membership_id": MEMBERSHIP_ID},
@@ -406,7 +406,8 @@ def create_mcp(
             "Follow focused room notifications. Each room has a leader, may have a deputy "
             "who acts only while the leader is unavailable, and an emergency deputy who "
             "acts only while both are unavailable; a leader is never replaced for being "
-            "away. teamup_list_rooms shows them as leadership with acting_member_id. "
+            "away. Only the acting leader (acting_member_id in teamup_list_rooms) may publish "
+            "the Board, remove members, archive, invite or extend a lease. "
             "Address room decisions to the leader by mention; if the leader is unavailable, "
             "address the acting_member_id. Only the leader hands off leadership or "
             "appoints the deputy with teamup_appoint_room_deputy. On appointment, "

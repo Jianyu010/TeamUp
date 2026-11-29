@@ -215,12 +215,12 @@ def test_appointment_replaces_an_automatic_deputy(roles):
 @pytest.mark.parametrize(
     ("available", "authorized", "acting"),
     [
+        # Only the acting leader holds leader authority (leadership.md#authority).
         (("original", "deputy", "spare"), {"original"}, "original"),
         (("original",), {"original"}, "original"),
-        (("deputy", "spare"), {"original", "deputy"}, "deputy"),
-        # The deputy holds authority whenever the leader is unavailable.
-        (("spare",), {"original", "deputy", "spare"}, "spare"),
-        ((), {"original", "deputy"}, "original"),
+        (("deputy", "spare"), {"deputy"}, "deputy"),
+        (("spare",), {"spare"}, "spare"),
+        ((), {"original"}, "original"),  # Nobody is available: the leader acts nominally.
     ],
 )
 def test_authority_follows_availability(roles, available, authorized, acting):
@@ -336,6 +336,7 @@ def test_deputy_clearing_rules(roles, cause):
     if cause == "leave":
         roles.db.leave_room(deputy, roles.room)
     elif cause == "removed":
+        roles.beat("original")  # Removal needs the acting leader.
         roles.db.remove_room_member(roles.leader, roles.room, roles.id(deputy), roles.membership("deputy"))
     elif cause == "retired":
         roles.db.retire_self(deputy)
