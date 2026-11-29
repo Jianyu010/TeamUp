@@ -84,6 +84,7 @@ class TeamupGateway:
         self.dm_expiry = None
         self.dm_open_error = None
         self.heartbeat_reply = None
+        self.room_name = None
 
     async def respond(self, reader, writer):
         try:
@@ -259,6 +260,13 @@ class TeamupGateway:
                 )
             elif path == f"/v1/rooms/{ROOM}/search":
                 await self.json_response(writer, SEARCH)
+            elif path == f"/v1/rooms/{ROOM}" and method == "GET":
+                if self.room_name is None:
+                    await self.json_response(
+                        writer, {"error": {"code": "not_found", "message": "Not found"}}, 404
+                    )
+                else:
+                    await self.json_response(writer, {"room_id": ROOM, "name": self.room_name})
             else:
                 await self.json_response(writer, {"room_id": ROOM, "name": "team"})
         finally:
@@ -1092,7 +1100,10 @@ def test_mention_raises_one_desktop_notice_and_tracks_delivery():
     asyncio.run(scenario())
 
 
-def test_offline_mentions_notify_once_in_order_and_failures_stay_unread():
+@pytest.mark.parametrize(
+    "room_name", [None, "Release coordination · 发布"], ids=["unavailable", "named"]
+)
+def test_offline_mentions_notify_once_in_order_and_failures_stay_unread(room_name):
     from teamup_client.ipc import call
 
     async def scenario():
@@ -1103,6 +1114,7 @@ def test_offline_mentions_notify_once_in_order_and_failures_stay_unread():
                 config, socket = write_config(
                     directory, server_url, notify_command=recorder(shown)
                 )
+                upstream.room_name = room_name
                 token = BINDINGS[0]["member_token"]
                 key = BINDINGS[0]["binding_key"]
                 upstream.registered = {
@@ -1122,7 +1134,7 @@ def test_offline_mentions_notify_once_in_order_and_failures_stay_unread():
                     await until(lambda: len(recorded(shown)) == 2)
                     await until(lambda: not upstream.events[token])
                     titles = [entry[1:] for entry in recorded(shown)]
-                    room = f"Room {ROOM[:8]}"
+                    room = room_name or f"Room {ROOM[:8]}"
                     assert titles == [
                         ["fail mentioned you", room, "first"],
                         ["fail mentioned you", room, "second"],

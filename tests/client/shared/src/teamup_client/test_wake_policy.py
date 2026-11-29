@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from teamup_client._config import Binding, owner_key
 from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._notices import open_store
@@ -183,6 +184,7 @@ def test_handoff_rechecks_changed_wake_permission_after_server_read(tmp_path):
             notices.remember_members(
                 session.scope, [{"member_id": SENDER, "role_description": "Teammate"}]
             )
+            notices.remember_room(session.scope, ROOM, "Release coordination")
             notices.record(session.scope, NOTICE)
             console._set_lease(IDENTITY, Lease("codex", "thread"))
             handoff = asyncio.create_task(console._hand_off(BINDING, session, NOTICE))
@@ -199,15 +201,24 @@ def test_handoff_rechecks_changed_wake_permission_after_server_read(tmp_path):
     asyncio.run(scenario(tmp_path / "teamup.sock"))
 
 
-def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path):
+@pytest.mark.parametrize(
+    "room_name", ["Release coordination · 发布", None], ids=["named", "unavailable"]
+)
+def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room_name):
     async def scenario():
         complete = asyncio.Event()
         seen = []
+        room_reads = []
 
         class Server:
-            async def request(self, method, path, token, *, query):
+            async def request(self, method, path, token, *, query=None):
                 if path == "/members/me":
                     return await member_profile(method, path, token, query=query)
+                if path == f"/rooms/{ROOM}":
+                    assert (method, token) == ("GET", BINDING.member_token)
+                    room_reads.append(path)
+                    await asyncio.sleep(0)  # Let both mention workers request the name.
+                    return {"room_id": ROOM, "name": room_name}
                 message_id = query["after"] + 1
                 return {
                     "messages": [
@@ -245,11 +256,18 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path):
             console._set_lease(IDENTITY, Lease("codex", "thread"))
             worker = asyncio.create_task(console._deliver(BINDING, session))
             try:
+                expected_name = room_name or f"Room {ROOM[:8]}"
+                _, subtitle, _ = await console._describe(
+                    BINDING, session, {**NOTICE, "preview": "Mention 1"}
+                )
+                assert subtitle == expected_name
                 await asyncio.wait_for(complete.wait(), timeout=5)
                 assert notices.undecided(session.scope) == []
                 assert all(
                     f"wake-{index}" in prompt for index, prompt in enumerate(seen, 1)
                 )
+                assert all(f"Room: {expected_name} (room_id {ROOM})" in prompt for prompt in seen)
+                assert len(room_reads) == 1
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
