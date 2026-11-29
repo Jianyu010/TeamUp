@@ -717,6 +717,8 @@ function openRoom(id, preferred = state.focused) {
   if (!room) return;
   tasks.reset();
   state.room = id;
+  // A deputy appointment result belongs to the room it was made in.
+  get("leadership-action-status").textContent = "";
   state.reader = null;
   state.actor = null;
   selectRoomSubjects(room, preferred);

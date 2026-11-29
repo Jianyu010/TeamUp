@@ -731,9 +731,13 @@ def test_emergency_deputy_is_replaced_in_the_same_transaction_as_a_role_change(r
         ).fetchone()[0])
     assert detail["from"] == helper
     reason = detail["reason"]
-    # … or now shares the leader's account, and is replaced without waiting for a sweep.
-    assert stored != helper
-    assert reason == ("ineligible" if change == "appointed_deputy" else "leadership_changed")
+    # … or now shares the leader's account, and is recalculated without waiting for a sweep.
+    if change == "appointed_deputy":
+        # The new deputy is available, so no emergency deputy is needed at all.
+        assert (stored, reason) == (None, "ineligible")
+    else:
+        # The deputy is still away, so the next available candidate replaces it.
+        assert (stored, reason) == (roles.id(roles.tokens["other"]), "leadership_changed")
 
 
 def _log(roles, kind):
