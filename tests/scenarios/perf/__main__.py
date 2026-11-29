@@ -13,6 +13,7 @@ def benchmark_registry(profile):
     from tests.scenarios.perf.desktop_offline import DESKTOP_OFFLINE_BENCHMARKS
     from tests.scenarios.perf.focused_rooms import FOCUSED_BENCHMARKS
     from tests.scenarios.perf.focused_session_churn import CHURN_BENCHMARKS
+    from tests.scenarios.perf.leadership_churn import LEADERSHIP_BENCHMARKS
     from tests.scenarios.perf.pressure import PRESSURE_BENCHMARKS
     from tests.scenarios.perf.recovery import ARCHIVE_BENCHMARKS
     from tests.scenarios.perf.room_sync import ROOM_SYNC_BENCHMARKS
@@ -27,6 +28,7 @@ def benchmark_registry(profile):
         | CONSOLE_BENCHMARKS
         | FOCUSED_BENCHMARKS
         | SESSION_PING_BENCHMARKS
+        | LEADERSHIP_BENCHMARKS
     )
     if profile == "weekly":
         return dict(sorted((scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS).items()))
