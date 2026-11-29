@@ -544,3 +544,37 @@ def test_deputy_route(tmp_path):
         }
         assert roles[target] == "deputy" and roles[member(client, "sender")] == "leader"
         assert get(client, "sender", "/rooms").json()["rooms"][0]["leadership"] == receipt
+
+
+def test_role_changes_write_room_log_entries_with_contract_reasons(roles, monkeypatch):
+    import teamup_server.collaboration as collaboration
+
+    entries = []
+
+    def record(connection, room_id, kind, **detail):
+        entries.append((kind, detail["reason"], detail.get("source")))
+
+    monkeypatch.setattr(collaboration, "_record_room_log", record)
+    roles.beat("original")
+    roles.add("deputy")
+    roles.add("spare")
+    roles.appoint("deputy")
+    assert entries[-1] == ("deputy_changed", "appointed", "appointed")
+    roles.tick("spare")
+    roles.db.sweep_room_leadership()
+    assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries
+    assert ("acting_leader_changed", "leader_unavailable", None) in entries
+    roles.beat("deputy")
+    roles.db.sweep_room_leadership()
+    assert ("emergency_deputy_changed", "deputy_available", None) in entries
+    assert ("acting_leader_changed", "deputy_available", None) in entries
+    roles.beat("original")
+    roles.db.sweep_room_leadership()
+    assert entries[-1] == ("acting_leader_changed", "leader_available", None)
+    count = len(entries)
+    roles.db.sweep_room_leadership()
+    assert len(entries) == count  # A correct room writes nothing.
+    roles.db.leave_room(roles.leader, roles.room)
+    assert ("leadership_changed", "left", None) in entries[count:]
+    assert ("deputy_changed", "became_leader", "cleared") in entries[count:]
+    assert ("acting_leader_changed", "leadership_changed", None) in entries[count:]

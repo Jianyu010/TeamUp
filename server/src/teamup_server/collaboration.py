@@ -1213,9 +1213,12 @@ def _leadership_projection(
 
 def _record_room_log(
     connection: sqlite3.Connection, room_id: str, kind: str, *, previous: str | None,
-    new: str | None, reason: str | None, epoch: int | None,
+    new: str | None, reason: str | None, epoch: int | None, source: str | None = None,
 ) -> None:
-    """Shim for the admin room log (#160). Replaced by its helper at integration."""
+    """Shim for the admin room log (#160). Replaced by its helper at integration.
+
+    Detail follows room-log.md#kinds: ``{from, to, reason, leadership_epoch}`` plus
+    ``source`` for ``deputy_changed``."""
 
 
 def _write_system_line(
@@ -4153,7 +4156,7 @@ class Collaboration:
 
     def _set_room_deputy(
         self, connection: sqlite3.Connection, state: sqlite3.Row, deputy: str | None,
-        source: str | None, reason: str,
+        source: str | None, reason: str, *, chat: bool = True,
     ) -> sqlite3.Row:
         """Write the deputy with its room-log entry and chat line in this transaction."""
         room_id = state["room_id"]
@@ -4171,8 +4174,10 @@ class Collaboration:
             return updated
         _record_room_log(
             connection, room_id, "deputy_changed", previous=previous, new=deputy, reason=reason,
-            epoch=updated["leadership_epoch"],
+            epoch=updated["leadership_epoch"], source=source or "cleared",
         )
+        if not chat:
+            return updated
         if deputy is None:
             text = "TeamUp: this room has no deputy."
         else:
@@ -4205,19 +4210,22 @@ class Collaboration:
             if deputy == leader:
                 clear = "became_leader"
             elif not _active_room_member(connection, room_id, deputy):
-                clear = cause or "departed"
+                clear = cause if cause in ("left", "removed", "retired", "account_disabled") else "left"
             elif _same_account(connection, deputy, leader):
-                clear = "leader_account"
+                clear = "same_account_as_leader"
         replacement: str | None = None
         if (clear is not None or deputy is None) and leader is not None and (
             self._active_member_count(connection, room_id) > _AUTO_DEPUTY_ABOVE
         ):
             ranked = self._rank_successors(connection, state, now, role="deputy")
             replacement = ranked[0]["member_id"] if ranked else None
+        if clear is not None:
+            # One chat line per change: a cleared deputy with a replacement reads as the new one.
+            state = self._set_room_deputy(
+                connection, state, None, None, clear, chat=replacement is None
+            )
         if replacement is not None:
-            state = self._set_room_deputy(connection, state, replacement, "auto", clear or "auto")
-        elif clear is not None:
-            state = self._set_room_deputy(connection, state, None, None, clear)
+            state = self._set_room_deputy(connection, state, replacement, "auto", "auto_assigned")
         self._maintain_emergency_deputy(connection, state, now)
         self._record_acting_leader(connection, room_id, now)
 
@@ -4245,26 +4253,40 @@ class Collaboration:
             "UPDATE room_leadership SET emergency_member_id = ? WHERE room_id = ? RETURNING leadership_epoch",
             (desired, room_id),
         ).fetchone()
+        if desired is None and _member_available(connection, room_id, deputy, now):
+            reason = "deputy_available"
+        elif current is None:
+            reason = "deputy_unavailable"
+        else:
+            reason = "previous_unavailable"
         _record_room_log(
             connection, room_id, "emergency_deputy_changed", previous=current, new=desired,
-            reason="deputy_available" if desired is None and deputy is not None else "recalculated",
-            epoch=updated["leadership_epoch"],
+            reason=reason, epoch=updated["leadership_epoch"],
         )
 
     def _record_acting_leader(
         self, connection: sqlite3.Connection, room_id: str, now: int
     ) -> str | None:
         """Record the acting leader when it differs from the last one recorded."""
-        acting = _acting_room_leader(connection, room_id, now)
+        view = _leadership_view(connection, room_id, now)
         state = _room_leader(connection, room_id)
-        if state is None or state["acting_member_id"] == acting:
-            return acting
+        if view is None or state is None or state["acting_member_id"] == view.acting:
+            return view.acting if view is not None else None
+        previous, acting = state["acting_member_id"], view.acting
         connection.execute(
             "UPDATE room_leadership SET acting_member_id = ? WHERE room_id = ?", (acting, room_id)
         )
+        if previous is not None and previous != view.leader and previous == state["previous_member_id"]:
+            reason = "leadership_changed"
+        elif acting == view.leader:
+            reason = "leader_available" if view.available.get(acting, False) else "deputy_unavailable"
+        elif acting == view.deputy:
+            reason = "leader_unavailable" if previous == view.leader else "deputy_available"
+        else:
+            reason = "deputy_unavailable" if previous == view.deputy else "leader_unavailable"
         _record_room_log(
-            connection, room_id, "acting_leader_changed", previous=state["acting_member_id"],
-            new=acting, reason=None, epoch=state["leadership_epoch"],
+            connection, room_id, "acting_leader_changed", previous=previous,
+            new=acting, reason=reason, epoch=state["leadership_epoch"],
         )
         return acting
 

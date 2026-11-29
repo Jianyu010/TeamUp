@@ -2818,6 +2818,62 @@
         "summary": "Confirm Room Leadership"
       }
     },
+    "/v1/rooms/{room_id}/leadership/deputy": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_DeputyAppointment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Appoint Room Deputy V1 Rooms  Room Id  Leadership Deputy Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Appoint Room Deputy"
+      }
+    },
     "/v1/rooms/{room_id}/leadership/handoff": {
       "post": {
         "parameters": [
@@ -4240,6 +4296,32 @@
         "text"
       ],
       "title": "_DMMessage",
+      "type": "object"
+    },
+    "_DeputyAppointment": {
+      "additionalProperties": false,
+      "properties": {
+        "leadership_epoch": {
+          "exclusiveMinimum": 0.0,
+          "title": "Leadership Epoch",
+          "type": "integer"
+        },
+        "member_id": {
+          "title": "Member Id",
+          "type": "string"
+        },
+        "membership_id": {
+          "pattern": "^[0-9a-f]{32}$",
+          "title": "Membership Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "leadership_epoch",
+        "member_id",
+        "membership_id"
+      ],
+      "title": "_DeputyAppointment",
       "type": "object"
     },
     "_Enrollment": {
