@@ -22,7 +22,8 @@ export function roomBoard({get, request, roomCommandError}) {
   function render() {
     const version = Math.max(viewer?.current ?? 0, board?.version ?? 0);
     const acknowledgment = viewer?.acknowledged === version ? "Acknowledged" : "Acknowledgment needed";
-    const scope = viewer && sessions.length > 1 ? viewer.label + " · " : "";
+    // Name the local session the Board is read as; it never implies leadership.
+    const scope = viewer ? "Viewing as " + viewer.label + " · " : "";
     get("board-status").textContent = viewer ? "Version " + version + " · " + scope + acknowledgment : "";
     const current = board?.version === version ? board : null;
     get("board-rules").textContent = current?.rules ?? "";

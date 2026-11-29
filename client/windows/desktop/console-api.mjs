@@ -9,7 +9,7 @@ const failureStates=new Set(['unauthorized','wrong_credentials','rate_limited','
   'not_registered','forbidden','not_found','board_ack_required','conflict','member_retired',
   'membership_changed','room_archived','room_has_live_children','invalid_peer','invalid_request','unavailable']);
 const roomFields=['history_policy','parent_room_id','created_at','expires_at','archived_at','archive_reason',
-  'leader_member_id','leadership_epoch'];
+  'leader_member_id','leadership_epoch','leadership'];
 const membershipId=/^[0-9a-f]{32}$/;
 const timestamp=/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/;
 const text=(value,limit)=>typeof value==='string'&&value.trim().length>0&&value.length<=limit;
@@ -27,6 +27,9 @@ const focusedTools={
       &&optionalText(body.protocol,8000)&&['since_joining','retained'].includes(body.history_policy??'since_joining')},
   '/api/room-invitations':{write:'teamup_invite_to_room',keys:['member_id','client_request_id'],valid:body=>
     uuid.test(body.member_id)&&text(body.client_request_id,128)},
+  '/api/room-deputy':{write:'teamup_appoint_room_deputy',keys:['leadership_epoch','member_id','membership_id'],valid:body=>
+    Number.isSafeInteger(body.leadership_epoch)&&body.leadership_epoch>=1&&uuid.test(body.member_id)
+    &&membershipId.test(body.membership_id)},
   '/api/room-lease':{write:'teamup_extend_room_lease',keys:['seconds','expected_expires_at'],valid:body=>
     Number.isInteger(body.seconds)&&body.seconds>=1&&body.seconds<=3600
     &&typeof body.expected_expires_at==='string'&&timestamp.test(body.expected_expires_at)},
@@ -55,7 +58,9 @@ const cursor=(value,fallback)=>{
 const boardState=room=>({current:room.current_board_version,acknowledged:room.acked_board_version});
 function memberView(member) {
   return {id:member.member_id,role:member.role_description,name:member.name||member.display_name,
-    owner_username:member.owner_username,description:member.description,presence:{state:'unknown',observed_at:null,age_ms:null}};
+    owner_username:member.owner_username,description:member.description,
+    ...(member.leadership_role?{leadership_role:member.leadership_role}:{}),
+    presence:{state:'unknown',observed_at:null,age_ms:null}};
 }
 function messageView(message, members) {
   const recipients=message.mention_member_ids??(message.mention_member_id?[message.mention_member_id]:[]);

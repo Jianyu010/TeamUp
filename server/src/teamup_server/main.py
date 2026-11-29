@@ -32,6 +32,7 @@ def create_app(
     *,
     task_stall_after: int | None = None,
     task_reminder_interval: int | None = None,
+    leadership_deaf_grace: int | None = None,
     clock=None,
 ) -> FastAPI:
     return _compose(
@@ -39,6 +40,7 @@ def create_app(
         enrollment_keys or {},
         task_stall_after=task_stall_after,
         task_reminder_interval=task_reminder_interval,
+        leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
     ).app
 
@@ -49,6 +51,7 @@ def _compose(
     *,
     task_stall_after: int | None = None,
     task_reminder_interval: int | None = None,
+    leadership_deaf_grace: int | None = None,
     clock=None,
 ) -> Gateway:
     collaboration = Collaboration(
@@ -56,6 +59,7 @@ def _compose(
         enrollment_keys,
         task_stall_after=task_stall_after,
         task_reminder_interval=task_reminder_interval,
+        leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
     )
     period = (
@@ -158,6 +162,10 @@ def main() -> None:
     parser.add_argument("--tls-key", type=Path)
     parser.add_argument("--task-stall-after", type=_positive_seconds)
     parser.add_argument("--task-reminder-interval", type=_positive_seconds)
+    parser.add_argument(
+        "--leadership-deaf-grace", type=_positive_seconds,
+        help="Seconds a leader may stay online but unwakeable in a room before losing leadership (default 1800)",
+    )
     parser.add_argument("--room-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     parser.add_argument("--dm-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     args = parser.parse_args()
@@ -194,6 +202,7 @@ def main() -> None:
             _enrollment_keys(),
             task_stall_after=args.task_stall_after,
             task_reminder_interval=args.task_reminder_interval,
+            leadership_deaf_grace=args.leadership_deaf_grace,
         )
     except ValueError as exc:
         parser.error(str(exc))

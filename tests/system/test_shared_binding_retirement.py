@@ -390,9 +390,13 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
 
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
     developer, password = developer
+    # Each successor must be available, so both sessions are genuinely wakeable.
+    harnesses = [developer.reachable(index) for index in (0, 1)]
 
     async def exercise():
         async with (
+            harnesses[0].running(),
+            harnesses[1].running(),
             console_client(developer, password) as console,
             developer.agent() as creator,
             developer.agent(index=1) as sibling,
@@ -411,6 +415,8 @@ def test_transferred_leadership_controls_console_and_mcp_room_actions(developer)
             )
             room = (await tool(creator, "create_room", name="Moderation"))["room_id"]
             await tool(sibling, "join_room", room_id=room)
+            for index in (0, 1):
+                developer.grant_wake(index, room)
             snapshot = (await console.get("/api/workspace")).json()
             bindings = {session["member_id"]: session["id"] for session in snapshot["sessions"]}
             owner_session = bindings[owner["member_id"]]

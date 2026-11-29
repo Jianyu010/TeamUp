@@ -249,6 +249,41 @@ def test_current_leader_receives_lease_offer_after_epoch_changes(tmp_path):
     assert submitted == [f"TeamUp room {ROOM}: {kind} instructions"]
 
 
+DEPUTY = RANKING["candidates"][0]["member_id"]
+
+
+def leadership_rooms(acting):
+    return {"rooms": [{"room_id": ROOM, "leadership": {"leadership_epoch": 3, "acting_member_id": acting}}]}
+
+
+@pytest.mark.parametrize(("acting", "wakes"), [(DEPUTY, True), (RANKING["candidates"][1]["member_id"], False)])
+def test_acting_deputy_receives_a_lease_offer_it_cannot_read_candidates_for(tmp_path, acting, wakes):
+    kind, fields = LEASE
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({DETAIL: LEASED, CANDIDATES: forbidden, "/rooms": leadership_rooms(acting)})
+    waiting, submitted, pending, _ = deliver(tmp_path, server, [control(kind, **fields)])
+    assert (waiting, pending, server.reads) == (False, [], [DETAIL, CANDIDATES, "/rooms"])
+    assert submitted == ([f"TeamUp room {ROOM}: {kind} instructions"] if wakes else [])
+
+
+def test_acting_leader_is_read_once_per_room_per_delivery_pass(tmp_path):
+    kind, fields = LEASE
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({DETAIL: LEASED, CANDIDATES: forbidden, "/rooms": leadership_rooms(DEPUTY)})
+    notices = [control(kind, event_id, **fields) for event_id in (1, 2)]
+    _, submitted, pending, _ = deliver(tmp_path, server, notices)
+    assert (len(submitted), pending) == (2, [])
+    assert server.reads.count("/rooms") == 1
+
+
+def test_lease_offer_without_a_projection_is_skipped_on_an_older_server(tmp_path):
+    kind, fields = LEASE
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({DETAIL: LEASED, CANDIDATES: forbidden, "/rooms": {"rooms": [{"room_id": ROOM}]}})
+    _, submitted, pending, _ = deliver(tmp_path, server, [control(kind, **fields)])
+    assert (submitted, pending) == ([], [])
+
+
 @pytest.mark.parametrize(
     "notice, room, candidates",
     [
@@ -329,3 +364,13 @@ def test_lease_replaced_during_candidate_read_submits_nothing(tmp_path):
             assert store.pending_room_notices(session.scope) == [notice]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("epoch", "wakes"), [(3, True), (2, False)])
+def test_leadership_at_risk_is_recorded_and_wakes_only_for_the_current_epoch(tmp_path, epoch, wakes):
+    notice = control("leadership_at_risk", leadership_epoch=epoch)
+    assert wakes_harness("leadership_at_risk")
+    server = Server({DETAIL: ACTIVE, CANDIDATES: RANKING})
+    waiting, submitted, pending, stored = deliver(tmp_path, server, [notice])
+    assert (waiting, pending, stored) == (False, [], [notice])
+    assert submitted == ([f"TeamUp room {ROOM}: leadership_at_risk instructions"] if wakes else [])

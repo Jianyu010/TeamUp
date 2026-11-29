@@ -76,6 +76,7 @@
       <section class="detail scroll-frame" id="detail" aria-label="Room details" inert>
         <div class="room-main">
           <section class="billboard" aria-label="Room information">
+            <div id="room-leadership" class="room-leadership" aria-label="Room leadership" hidden></div>
             <div class="board-heading">
               <h2 id="room-heading" hidden></h2>
               <h2 id="board-title" hidden>
@@ -93,6 +94,7 @@
               <span id="copy-status" class="sr-only" role="status"></span>
             </div>
             <button type="button" id="archive-room" hidden>Mark goal reached</button>
+            <p class="muted" id="leadership-action-status" role="status"></p>
             <p class="muted" id="room-preview" hidden></p>
             <section id="board-panel" aria-labelledby="board-title" tabindex="0" hidden>
               <div class="session-picker" id="board-session-label" hidden>

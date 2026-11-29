@@ -391,7 +391,7 @@ test("an open lease, an expired lease and a non-leader cannot renew", async (t) 
     memberships: [{session: leader.id, acknowledged: 1, current: 1}]})});
   await member.api.refresh();
   assert.equal(member.get("focus-extend-form").hidden, true);
-  assert.match(member.text("focus-lease-hint"), /The current room leader can renew/);
+  assert.match(member.text("focus-lease-hint"), /The current acting leader can renew/);
   assert.equal(member.requests.length, 0);
 });
 
@@ -442,7 +442,7 @@ test("members who do not lead the room cannot send invitations", async (t) => {
   assert.equal(view.get("focus-invite-form").hidden, true);
   await view.get("focus-invite-form").submit();
   assert.deepEqual(view.writes(), []);
-  assert.match(view.text("focus-invite-hint"), /Only the current room leader/);
+  assert.match(view.text("focus-invite-hint"), /Only the current acting leader/);
   assert.equal(view.requests.some(({path}) => path === "/api/team"), false);
 });
 

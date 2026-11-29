@@ -134,6 +134,37 @@ def _valid_reachability(value: object) -> bool:
     )
 
 
+_LEADERSHIP_ROLES = ("leader", "deputy", "emergency_deputy")
+
+
+def _leadership_projection(value) -> dict | None:
+    """Keep a well-formed Server leadership projection (leadership.md); drop anything else."""
+    if not isinstance(value, dict) or not is_integer(value.get("leadership_epoch"), 1):
+        return None
+
+    def holder(entry, *, source=False):
+        if not isinstance(entry, dict) or not is_uuid(entry.get("member_id")):
+            return None
+        kept = {
+            "member_id": entry["member_id"],
+            "role_description": entry.get("role_description") if is_string(entry.get("role_description"), 200) else None,
+            "description": entry.get("description") if is_string(entry.get("description"), 8000) else None,
+            "available": entry.get("available") is True,
+        }
+        if source and entry.get("source") in ("appointed", "auto"):
+            kept["source"] = entry["source"]
+        return kept
+
+    acting = value.get("acting_member_id")
+    return {
+        "leadership_epoch": value["leadership_epoch"],
+        "leader": holder(value.get("leader")),
+        "deputy": holder(value.get("deputy"), source=True),
+        "emergency_deputy": holder(value.get("emergency_deputy")),
+        "acting_member_id": acting if is_uuid(acting) else None,
+    }
+
+
 def _member_with_presence(member: dict, presence: dict[str, dict]) -> dict:
     identifier = member["member_id"]
     return {
@@ -414,6 +445,11 @@ class ConsoleReader:
                 if type(epoch) is int and epoch >= shared.get("leadership_epoch", 0):
                     shared["leadership_epoch"] = epoch
                     shared["leader_member_id"] = room.get("leader_member_id")
+                projection = _leadership_projection(room.get("leadership"))
+                if projection is not None and projection["leadership_epoch"] >= shared.get(
+                    "leadership", {}
+                ).get("leadership_epoch", 0):
+                    shared["leadership"] = projection
                 if room.get("can_remove_members") is True:
                     permissions = {"can_remove_members": True}
                 else:
@@ -777,6 +813,8 @@ class ConsoleReader:
             }
             if membership_id := member.get("membership_id"):
                 item["membership_id"] = membership_id
+            if member.get("leadership_role") in _LEADERSHIP_ROLES:
+                item["leadership_role"] = member["leadership_role"]
             roster.append(item)
         return {
             "state": "ready",

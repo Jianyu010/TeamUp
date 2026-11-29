@@ -41,6 +41,8 @@ async def ranked_candidates(session, room, expected):
 
 async def exercise_focused_room(creator, supervisor, reviewer):
     async with AsyncExitStack() as stack:
+        for dev in (supervisor, reviewer):
+            await stack.enter_async_context(dev.harnesses[0].running())
         owner, lead, peer = [
             await stack.enter_async_context(dev.agent())
             for dev in (creator, supervisor, reviewer)
@@ -110,6 +112,9 @@ async def exercise_focused_room(creator, supervisor, reviewer):
             await tool(agent, "join_room", room_id=room)
         for agent in (owner, lead, peer):
             await acknowledge(agent, room)
+        # Only reachable members are available successors (leadership.md#availability).
+        for dev in (supervisor, reviewer):
+            dev.grant_wake(0, room)
 
         work = await tool(
             owner,
@@ -178,7 +183,14 @@ async def exercise_focused_room(creator, supervisor, reviewer):
 
 
 def test_invite_handoff_and_child_close_over_stdio(ws):
-    _, developers = deploy(ws, names=("creator", "lead", "reviewer"), notify=False)
+    server, developers = deploy(
+        ws, names=("creator", "lead", "reviewer"), notify=False, start=False
+    )
+    for dev in developers[1:]:
+        dev.reachable()
+    server.start()
+    for dev in developers:
+        dev.start()
     asyncio.run(asyncio.wait_for(exercise_focused_room(*developers), 65))
 
 
@@ -190,6 +202,7 @@ FOCUSED_TOOLS = {
     "teamup_room_leadership_candidates": {"room_id"},
     "teamup_handoff_room_leadership": {"room_id", "leadership_epoch", "mode"},
     "teamup_confirm_room_leadership": {"room_id", "leadership_epoch"},
+    "teamup_appoint_room_deputy": {"room_id", "leadership_epoch", "member_id", "membership_id"},
 }
 
 

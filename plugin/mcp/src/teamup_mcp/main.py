@@ -103,7 +103,8 @@ TOOLS = [
     tool(
         "list_rooms",
         "List rooms this member created or joined, with the acknowledged and "
-        "current board versions and the latest message ID.",
+        "current board versions, the latest message ID and the leadership projection: "
+        "leader, deputy, emergency deputy, their availability and acting_member_id.",
     ),
     tool(
         "list_archived_rooms",
@@ -112,7 +113,8 @@ TOOLS = [
     ),
     tool(
         "archive_room",
-        "Mark a room's goal reached and archive it. Requires the current room leader. "
+        "Mark a room's goal reached and archive it. Requires leader authority, which only "
+        "the room's current acting leader (acting_member_id in teamup_list_rooms) holds. "
         "Close active child rooms first.",
         ROOM,
     ),
@@ -140,12 +142,13 @@ TOOLS = [
     tool(
         "invite_to_room",
         "Send a private DM inviting a teammate to join and acknowledge the room Board. "
-        "Requires the current room leader. Use a fresh client_request_id and reuse it on retry.",
+        "Requires leader authority (the current acting leader). Use a fresh "
+        "client_request_id and reuse it on retry.",
         ROOM | {"member_id": UUID, "client_request_id": RETRY},
     ),
     tool(
         "extend_room_lease",
-        "Extend a child room lease as its current leader in the last 15 minutes. "
+        "Extend a child room lease in the last 15 minutes as its current acting leader. "
         "Use the current expires_at from the room notice or room details as expected_expires_at.",
         ROOM | {
             "seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
@@ -172,9 +175,16 @@ TOOLS = [
         },
     ),
     tool(
+        "appoint_room_deputy",
+        "As the room leader, appoint the deputy who acts while you are unavailable. "
+        "Pass the current leadership_epoch and the member's IDs from the roster. "
+        "The deputy must use a different account. Returns the leadership projection.",
+        LEADERSHIP | {"member_id": UUID, "membership_id": MEMBERSHIP_ID},
+    ),
+    tool(
         "confirm_room_leadership",
-        "Answer a current leadership challenge as the bound room leader. "
-        "Use the leadership_epoch from the room notice.",
+        "Compatibility only: answer a leadership challenge from an older TeamUp server. "
+        "Current servers never send challenges.",
         LEADERSHIP,
     ),
     tool(
@@ -198,7 +208,8 @@ TOOLS = [
     ),
     tool(
         "remove_room_member",
-        "Remove a member as the current room leader. "
+        "Remove a member as the current acting leader. An acting deputy cannot remove the leader "
+        "or the deputy. "
         "Use the target's membership ID from the roster. Reuse it on retry.",
         ROOM | {"member_id": UUID, "membership_id": MEMBERSHIP_ID},
     ),
@@ -392,8 +403,14 @@ def create_mcp(
             "once after joining if the room needs it. "
             "Room leaders can send private invitations with teamup_invite_to_room. "
             "For focused work within a joined root room, use teamup_create_linked_room. "
-            "Follow focused room notifications. Answer a leadership challenge using "
-            "teamup_confirm_room_leadership with the notice epoch. On appointment, "
+            "Follow focused room notifications. Each room has a leader, may have a deputy "
+            "who acts only while the leader is unavailable, and an emergency deputy who "
+            "acts only while both are unavailable; a leader is never replaced for being "
+            "away. Only the acting leader (acting_member_id in teamup_list_rooms) may publish "
+            "the Board, remove members, archive, invite or extend a lease. "
+            "Address room decisions to the leader by mention; if the leader is unavailable, "
+            "address the acting_member_id. Only the leader hands off leadership or "
+            "appoints the deputy with teamup_appoint_room_deputy. On appointment, "
             "review and acknowledge the Board, review tasks, and manage the room. "
             "To choose a successor, read teamup_room_leadership_candidates before "
             "calling teamup_handoff_room_leadership. To renew a child lease, pass "

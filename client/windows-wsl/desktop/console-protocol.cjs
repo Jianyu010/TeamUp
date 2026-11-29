@@ -26,7 +26,7 @@ const reads = new Set([
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
-  "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-lease",
+  "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-lease", "/api/room-deputy",
 ]);
 const requestLimit = 128 * 1024;
 const headers = {

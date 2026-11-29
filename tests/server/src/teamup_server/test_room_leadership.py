@@ -341,12 +341,18 @@ def test_all_rooms_keep_their_leader_through_disconnect_and_restart(team):
     team.db.sweep_room_leadership()
     team.restart()
     for room_id in rooms:
-        assert team.db.view_board(team.leader, room_id)["can_edit"]
-        assert not team.db.view_board(peer, room_id)["can_edit"]
+        # The available peer stands in as emergency deputy and is the only acting leader;
+        # the away leader keeps leadership but not leader authority.
+        assert not team.db.view_board(team.leader, room_id)["can_edit"]
+        assert team.db.view_board(peer, room_id)["can_edit"]
+        summary = next(r for r in team.db.list_rooms(peer) if r["room_id"] == room_id)
+        assert summary["leadership"]["leader"]["member_id"] == team.id(team.leader)
+        assert summary["leadership"]["emergency_deputy"]["member_id"] == team.id(peer)
     assert team.db.room_notices(peer)["notices"] == []
     team.db.record_leadership_heartbeat(team.leader)
     for room_id in rooms:
         assert team.db.view_board(team.leader, room_id)["can_edit"]
+        assert not team.db.view_board(peer, room_id)["can_edit"]
 
 
 def test_vacancy_recovers_on_the_join_or_heartbeat_that_restores_eligibility(team):

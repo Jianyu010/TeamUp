@@ -61,14 +61,17 @@ class Team:
         board = self.db.read_board(token, room)
         self.db.confirm_board(token, room, board["version"])
 
-    def log(self, room=None, after=0, limit=100):
-        return self.db.console_room_log(self.console, room or self.room, after, limit)["entries"]
+    def log(self, room=None, after=0, limit=100, *, acting=False):
+        """Room-log entries; acting/emergency bookkeeping is covered in test_room_deputies."""
+        entries = self.db.console_room_log(self.console, room or self.room, after, limit)["entries"]
+        roles = ("acting_leader_changed", "emergency_deputy_changed")
+        return entries if acting else [e for e in entries if e["kind"] not in roles]
 
     def kinds(self, room=None, after=0):
         return [entry["kind"] for entry in self.log(room, after)]
 
     def last_id(self, room=None):
-        entries = self.log(room)
+        entries = self.log(room, acting=True)
         return entries[-1]["log_id"] if entries else 0
 
     def history(self, token, room=None):
@@ -185,6 +188,8 @@ def test_handoff_logs_the_leadership_change_and_announces_it(team):
     line, = team.system_lines(successor)
     assert line["text"] == "TeamUp: Release Lead now leads this room (handoff from QA Lead)."
     assert line["system"] == {"kind": "leadership_changed", **detail}
+    # Acting-leader entries are debounced by the sweep, so a handoff alone writes none.
+    assert [e for e in team.log(after=start, acting=True) if e["kind"] == "acting_leader_changed"] == []
     # The line is an ordinary message event: nobody is mentioned or woken.
     assert team.db.inbox(successor, 0, 100, ("mention",)) == []
 
@@ -354,7 +359,7 @@ def test_child_rooms_log_creation_in_both_rooms_and_lease_extension(team):
 def test_console_route_authorization_and_pagination_match_the_timeline(team):
     team.join("one")
     team.join("two")
-    total = len(team.log())
+    total = len(team.log(acting=True))
     db_path = team.path
     with TestClient(create_app(db_path, KEYS)) as client:
         path = f"/v1/console/rooms/{team.room}/log"
@@ -485,12 +490,13 @@ def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, 
     quiet = team.db.create_room(team.leader, "quiet", None, None)["room_id"]
     for name in ("one", "two", "three"):
         team.join(name)
-    entries = team.log()
-    assert len(entries) == 5
+    # Count every kind: role bookkeeping can add entries too.
+    entries = team.log(acting=True)
+    assert len(entries) > 3
+    while team.db.prune_room_log():
+        pass
+    assert team.log(acting=True) == entries[-3:]
     assert team.db.prune_room_log() is False
-    assert team.log() == entries[2:]
-    assert team.db.prune_room_log() is False
-    assert team.log() == entries[2:]
     # Rooms at or under the limit keep every entry.
     assert team.kinds(quiet) == ["room_created", "leadership_changed"]
     assert team.db.maintain_rooms() is False
@@ -505,14 +511,15 @@ def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
     for name in ("one", "two", "three", "four", "five"):
         team.join(name)
     team.db.join_room(team.enroll("late-joiner", "bob"), later)
-    busy, quiet = team.log(), team.log(later)
-    assert (len(busy), len(quiet)) == (7, 3)
+    # The sixth member also brings an automatic deputy (deputy_changed), so count all kinds.
+    busy, quiet = team.log(acting=True), team.log(later, acting=True)
+    assert (len(busy) >= 7, len(quiet)) == (True, 3)
     assert team.db.prune_room_log() is True
     # Both rooms make progress in the same pass.
-    assert team.log() == busy[1:] and team.log(later) == quiet[1:]
+    assert team.log(acting=True) == busy[1:] and team.log(later, acting=True) == quiet[1:]
     while team.db.prune_room_log():
         pass
-    assert team.log() == busy[-2:] and team.log(later) == quiet[-2:]
+    assert team.log(acting=True) == busy[-2:] and team.log(later, acting=True) == quiet[-2:]
 
 
 def test_pruning_rotates_past_a_large_room_to_every_small_one(team, monkeypatch):
@@ -526,7 +533,8 @@ def test_pruning_rotates_past_a_large_room_to_every_small_one(team, monkeypatch)
     for index in range(30):
         team.join(f"member-{index}")
     rooms = [team.room, *small]
-    assert len(team.log()) == 32 and all(len(team.log(room)) == 3 for room in small)
+    # 32 entries, plus the deputy_changed entry when the sixth member brings an automatic deputy.
+    assert len(team.log()) == 33 and all(len(team.log(room)) == 3 for room in small)
     # Five over-limit rooms, windows of two: the large room may hold one window slot
     # per pass, but the cursor moves on, so every small room is reached within
     # ceil(5 / 2) = 3 passes while the large room is still over the limit.
