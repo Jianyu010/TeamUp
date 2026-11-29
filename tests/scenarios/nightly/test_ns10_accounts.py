@@ -197,11 +197,12 @@ def test_account_login_and_disable(ws):
     async def after():
         async with dev.agent() as a:
             response = await a.call_tool("teamup_create_room", {"name": "after"})
-            # The Client may say unauthorized or that the binding is no longer registered.
+            # Revocation can surface before or after the Client invalidates its binding.
             assert response.isError
             assert response.content[0].text.split(":")[0] in (
                 "unauthorized",
                 "not_registered",
+                "member_identity_changed",
             )
 
     asyncio.run(asyncio.wait_for(after(), 30))

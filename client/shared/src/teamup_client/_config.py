@@ -1,10 +1,12 @@
 import base64
+import fcntl
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import ssl
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -256,6 +258,19 @@ def owner_key(config):
         return None
     digest = hmac.new(secret.encode(), b"teamup-owner-v1", hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+def canonical_profile_path(path):
+    """Get the private profile's canonical path without following its final entry."""
+    if sys.platform != "darwin":
+        return path.parent.resolve() / path.name
+    try:
+        with os.fdopen(private_file(path), "rb") as source:
+            # Darwin returns the stored spelling on a case-insensitive volume.
+            raw = fcntl.fcntl(source.fileno(), fcntl.F_GETPATH, bytes(1024))
+    except (OSError, LocalError):
+        raise ConfigError("Could not resolve a private JSON configuration file") from None
+    return Path(os.fsdecode(raw.partition(b"\0")[0]))
 
 
 def read_config(path):

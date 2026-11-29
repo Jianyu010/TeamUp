@@ -595,6 +595,36 @@ class _DesktopListener(ThreadingUnixStreamServer):
 
 
 @asynccontextmanager
+async def desktop_console(profile):
+    """Manage the single desktop listener for the lifetime of this Client."""
+    lock = asyncio.Lock()
+    endpoint = None
+    closing = False
+    async with AsyncExitStack() as listeners:
+        async def open_console(requested_profile, reader, *, sign_in=None, remember_scope=None):
+            nonlocal endpoint
+            if requested_profile != profile:
+                raise ClientError("invalid_request", "The running Client uses a different profile")
+            async with lock:
+                if closing:
+                    raise ClientError("unavailable", "The Client is shutting down")
+                if endpoint is None:
+                    try:
+                        endpoint = await listeners.enter_async_context(serve_console(
+                            reader, sign_in=sign_in, desktop=True, remember_scope=remember_scope,
+                        ))
+                    except OSError:
+                        raise ClientError("unavailable", "Could not open the desktop Console") from None
+                return endpoint
+
+        try:
+            yield open_console
+        finally:
+            async with lock:
+                closing = True
+
+
+@asynccontextmanager
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None
 ):

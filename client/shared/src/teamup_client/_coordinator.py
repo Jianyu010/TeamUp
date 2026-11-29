@@ -328,6 +328,7 @@ class Coordinator:
     def __init__(
         self, config, upstream, notices, notice_output, notifier, drivers, *,
         signed_in_console=False,
+        open_console=None,
     ):
         self._server_url = config.server_url
         self._signed_in_console = signed_in_console and config.account_token is not None
@@ -343,6 +344,7 @@ class Coordinator:
         self._state_profile = self._server_url if server_socket is None else self._server_profile
         self._room_commands = None
         self._room_invalidator = None
+        self._open_console = open_console
         self._upstream = upstream
         self._notices = notices
         self._notice_output = notice_output
@@ -769,9 +771,22 @@ class Coordinator:
     # Calls ------------------------------------------------------------------
 
     async def execute(self, key, method, params, session_ref=None):
-        if self._owner_key is not None and secrets.compare_digest(
+        is_owner = self._owner_key is not None and secrets.compare_digest(
             key.encode(), self._owner_key.encode()
-        ):
+        )
+        if method == "console_open":
+            if not is_owner:
+                raise ClientError("unauthorized", "Console attachment requires the Client owner")
+            if (
+                session_ref is not None
+                or set(params) != {"profile"}
+                or not isinstance(params["profile"], str)
+            ):
+                raise ClientError("invalid_request", "Invalid Console attachment parameters")
+            if self._open_console is None:
+                raise ClientError("unavailable", "The desktop Console is unavailable")
+            return {"endpoint": await self._open_console(params["profile"])}
+        if is_owner:
             return await self._owner(method, params)
         operation = OPERATIONS.get(method)
         if operation is None or not _valid(operation, params):

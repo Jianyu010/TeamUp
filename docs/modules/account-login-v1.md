@@ -41,7 +41,7 @@ Account deactivation and token checks use the same SQLite authorization state. O
 
 ## Client startup configuration
 
-Open TeamUp.app or run `teamup-client serve --config PATH --console` and open the console in a browser to enter your TeamUp username and password. The Client authenticates through the existing enrollment-purpose login API and saves the credential before starting local IPC. The desktop launcher reuses a running Client with the same configuration. See the [local console sign-in contract](client-console.md#sign-in-to-the-client).
+Open TeamUp.app or run `teamup-client serve --config PATH --console` and open the console in a browser to enter your TeamUp username and password. The Client authenticates through the existing enrollment-purpose login API and saves the credential before starting local IPC. TeamUp.app can also attach to a running Client for the same profile and use its active session. See the [local console sign-in contract](client-console.md#sign-in-to-the-client).
 
 `teamup-client login --config PATH --username USERNAME` prompts for the password in the local terminal without echoing it. The command uses the existing Server URL and TLS trust settings, then atomically writes `account_token` to the local configuration with mode 0600. The success output omits the token. The initial configuration can omit credentials. If login fails or the configuration file changes while the command is waiting, the command preserves the file and prompts the user to retry. Stop any Client using the same configuration before logging in and restart it after login succeeds. The Client configuration accepts either `account_token` or the legacy `enrollment_key`.
 

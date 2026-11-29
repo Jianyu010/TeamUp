@@ -102,30 +102,34 @@ def live_socket(path):
 
 def server_endpoint(path):
     with suppress(FileNotFoundError, UnicodeError):
-        value = read_private(path, 256).decode().strip()
-        lines = value.splitlines()
-        if not 1 <= len(lines) <= 2:
-            return None
-        match = LOCAL_URL.fullmatch(lines[0])
-        if not match or not 0 < int(match[1]) <= 65535:
-            return None
-        if len(lines) == 2:
-            if not LOGIN_SOCKET.fullmatch(lines[1]):
-                return None
-            login = Path(lines[1])
-            directory = login.parent.lstat()
-            entry = login.lstat()
-            if (
-                not stat.S_ISDIR(directory.st_mode)
-                or not stat.S_ISSOCK(entry.st_mode)
-                or any(
-                    info.st_uid != os.getuid() or info.st_mode & 0o077
-                    for info in (directory, entry)
-                )
-            ):
-                return None
-        return value
+        return validated_endpoint(read_private(path, 256))
     return None
+
+
+def validated_endpoint(raw):
+    value = raw.decode().strip()
+    lines = value.splitlines()
+    if not 1 <= len(lines) <= 2:
+        return None
+    match = LOCAL_URL.fullmatch(lines[0])
+    if not match or not 0 < int(match[1]) <= 65535:
+        return None
+    if len(lines) == 2:
+        if not LOGIN_SOCKET.fullmatch(lines[1]):
+            return None
+        login = Path(lines[1])
+        directory = login.parent.lstat()
+        entry = login.lstat()
+        if (
+            not stat.S_ISDIR(directory.st_mode)
+            or not stat.S_ISSOCK(entry.st_mode)
+            or any(
+                info.st_uid != os.getuid() or info.st_mode & 0o077
+                for info in (directory, entry)
+            )
+        ):
+            return None
+    return value
 
 
 def console_state(endpoint):
@@ -169,6 +173,32 @@ def running_pid(pid):
         return True
     except OSError:
         return False
+
+
+def attach_console(client, config, socket_path, running):
+    unavailable = "The running TeamUp Client could not provide a Console for the selected profile."
+    try:
+        result = subprocess.run(
+            [str(client), "console-endpoint", "--config", str(config)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=18, check=False,
+            cwd=config.parent,
+        )
+        if result.returncode == 3 or (
+            result.returncode == 2 and b"invalid choice: 'console-endpoint'" in result.stderr
+        ):
+            raise LaunchError("The running TeamUp Client needs an upgrade before the Console can attach.")
+        if result.returncode != 0:
+            raise LaunchError(unavailable)
+        value = validated_endpoint(result.stdout)
+        if (
+            value and "\n" in value
+            and console_state(value) == "ready"
+            and live_socket(socket_path) == running
+        ):
+            return value
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        pass
+    raise LaunchError(unavailable)
 
 
 def ensure_console(config, client, state_dir):
@@ -218,10 +248,8 @@ def ensure_console(config, client, state_dir):
                 if status == "ready" and record.get("socket") is None:
                     record_endpoint(running, record["pid"])
                     return value
-        if live_socket(socket_path):
-            raise LaunchError(
-                "This TeamUp Client is already running outside the launcher or its Console is unavailable."
-            )
+        if running := live_socket(socket_path):
+            return attach_console(client, config, socket_path, running)
 
         if not client.is_file() or not os.access(client, os.X_OK):
             raise LaunchError(
