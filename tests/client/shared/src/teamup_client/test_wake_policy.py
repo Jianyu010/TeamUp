@@ -341,3 +341,45 @@ def test_unidentified_or_unconfigured_harness_cannot_enable_wake(tmp_path):
             })
 
     asyncio.run(scenario())
+
+
+def test_install_path_identifies_restored_session_before_persisting(tmp_path):
+    async def scenario():
+        install = SimpleNamespace(
+            binding_key="install", harness_instance_id="codex@mac", auto_approve=False,
+        )
+        dynamic = SimpleNamespace(
+            server_url="http://127.0.0.1:8000", enrollment_key="enrollment-key",
+            account_token=None, bindings=(), installs=(install,),
+        )
+        with open_store(tmp_path / "legacy-install.sock") as notices:
+            notices.add_session("codex@mac", "session", "dynamic-token", "approved")
+            console = Coordinator(dynamic, None, notices, None, None, DRIVERS)
+            session = console._sessions[IDENTITY]
+            assert session.kind is None
+            await console.execute(
+                "install", "notifications", {}, {"id": "session", "kind": "codex"},
+            )
+            assert session.kind == "codex"
+            assert notices.session(*IDENTITY)["harness"] == "codex"
+
+    asyncio.run(scenario())
+
+
+def test_declared_codex_binding_accepts_thread_uuid_case_changes(tmp_path):
+    async def scenario():
+        thread = "00000000-0000-4000-8000-0000000000aa"
+        binding = Binding("binding", "member-token", "codex@mac", thread, harness="codex")
+        static = SimpleNamespace(
+            server_url="http://127.0.0.1:8000", enrollment_key="enrollment-key",
+            account_token=None, bindings=(binding,), installs=(),
+        )
+        with open_store(tmp_path / "case.sock") as notices:
+            console = Coordinator(static, None, notices, None, None, DRIVERS)
+            await console.execute(
+                "binding", "notifications", {},
+                {"id": thread.upper(), "kind": "codex"},
+            )
+            assert console._sessions[(binding.harness_instance_id, thread)].kind == "codex"
+
+    asyncio.run(scenario())

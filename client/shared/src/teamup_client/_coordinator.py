@@ -692,11 +692,19 @@ class Coordinator:
     def _identity(self, key, session_ref):
         if identity := self._static.get(key):
             binding = self._static_bindings[key]
+            declared_mismatch = False
+            if session_ref is not None and binding.harness is not None:
+                expected_id = identity[1]
+                actual_id = session_ref["id"]
+                if binding.harness == "codex":
+                    expected_id, actual_id = expected_id.lower(), actual_id.lower()
+                declared_mismatch = (
+                    session_ref["kind"] != binding.harness or actual_id != expected_id
+                )
             if session_ref is not None and (
                 session_ref["kind"] == "claude-code"
                 and session_ref["id"] != identity[1]
-                or binding.harness is not None
-                and (session_ref["kind"], session_ref["id"]) != (binding.harness, identity[1])
+                or declared_mismatch
             ):
                 raise ClientError(
                     "unauthorized",
@@ -740,6 +748,8 @@ class Coordinator:
                     # Resumable harnesses are addressed by ID with no live connection.
                     self._set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
             return self._sessions[identity]
+        # Validate and update a restored in-memory session before writing its kind.
+        self._identify(identity, session_ref["kind"])
         row = self._notices.session(*identity)
         if row is not None and row["harness"] not in (None, session_ref["kind"]):
             raise ClientError("unauthorized", "The session harness kind has changed")
