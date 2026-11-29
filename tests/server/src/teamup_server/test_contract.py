@@ -739,6 +739,74 @@ def test_inbox_is_durable_and_filters_unconfirmed_rooms_before_paging(tmp_path):
         assert revealed[0]["message"] == blocked
 
 
+def test_inbox_message_batch_authorizes_each_event_and_commits_deliveries_once(tmp_path):
+    db_path = tmp_path / "inbox.sqlite3"
+    with api(db_path) as client:
+        for label in ("sender", "target", "reader"):
+            assert enroll(client, label).status_code == 200
+        ready, blocked = room(client), room(client)
+        for path in (ready, blocked):
+            confirm(client, "sender", path)
+            join(client, "target", path)
+            confirm(client, "target", path)
+        join(client, "reader", ready)
+        confirm(client, "reader", ready)
+        first = send(client, ready, "first").json()
+        second = send(client, ready, "second").json()
+        send(client, ready, "mention", target=member(client, "target"))
+        send(client, blocked, "waiting")
+
+        def inbox(label):
+            return get(client, label, "/inbox").json()["events"]
+
+        all_events = inbox("target")
+        first_id, second_id, mention_id, stale_id = (
+            item["event_id"] for item in all_events
+        )
+        other_member = inbox("reader")[0]["event_id"]
+
+        def batch(ids, label="target"):
+            return post(client, label, "/inbox/ack", json={"event_ids": ids})
+
+        for ids in (
+            [], [first_id, first_id], [False], [str(first_id)], [1.0], [0],
+            list(range(1, 102)),
+        ):
+            error(batch(ids), 422, "invalid_request")
+        error(batch([first_id], "unknown"), 401, "unauthorized")
+        for forbidden in (mention_id, other_member, 2**62, 2**63):
+            error(batch([first_id, forbidden]), 404, "not_found")
+            assert inbox("target") == all_events
+
+        updated = post(
+            client, "sender", f"{blocked}/board",
+            json={"version": 1, "rules": "Updated", "protocol": "Review"},
+        )
+        assert updated.status_code == 200
+        error(batch([first_id, stale_id]), 409, "board_ack_required")
+        assert inbox("target") == all_events[:3]
+
+        requested = [second_id, first_id]
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            requests = [workers.submit(batch, requested) for _ in range(2)]
+            for request in requests:
+                response = request.result()
+                assert response.status_code == 200
+                assert response.json() == {"event_ids": requested}
+        assert inbox("target") == [all_events[2]]
+        assert post(client, "target", f"/inbox/{first_id}/ack").json() == {
+            "event_id": first_id
+        }
+        assert get(client, "target", f"{ready}/messages").json()["messages"][:2] == [
+            first, second
+        ]
+
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(
+            "SELECT message_id FROM room_activity WHERE kind = 'delivery' ORDER BY activity_id"
+        ).fetchall() == [(second["message_id"],), (first["message_id"],)]
+
+
 def test_query_rejects_invalid_utf8(team):
     error(get(team, "sender", "/members?q=%FF"), 422, "invalid_request")
 

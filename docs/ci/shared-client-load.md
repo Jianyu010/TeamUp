@@ -29,6 +29,20 @@ Use `--out PATH` to save distinct results for each run. The default is `$TEAMUP_
 
 To investigate the single-room case, set `SESSIONS_PER_ROOM` to `50` in a disposable checkout and run the weekly command. This generates 49 inbox events per ping, including 48 ordinary room deliveries. Earlier single-room trials showed SQLite write contention and request timeouts. [Single-room follow-up](https://github.com/Jianyu010/TeamUp/issues/146)
 
+### Single-room verification on 2026-11-29
+
+The Client batches contiguous ordinary acknowledgments for the Server to authorize and commit together. It still sends individual acknowledgments for mentions, DMs, and departures. The Client uses individual acknowledgments on a Server without the batch route. [Inbox API](../modules/client-server-v1.md)
+
+Each rerun used 50 sessions in one room with the original weekly deadlines and 500 ms notice polling. The MacBook used the batch changes at `8621a11`. The hp-laptop used that revision together with the short-request pool and reminder changes at `9a6b9ed`. Both configurations passed the exactly-once and liveness checks at all three volumes. [Client retry fix](https://github.com/Jianyu010/TeamUp/pull/152)
+
+| Total pings | hp-laptop batch | hp-laptop p95 delivery | hp-laptop retries | MacBook batch | MacBook p95 delivery | MacBook retries |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 65.6 s | 11.6 s | 0 | 115.2 s | 20.6 s | 49 |
+| 750 | 97.6 s | 11.7 s | 0 | 174.9 s | 20.9 s | 110 |
+| 1,000 | 137.6 s | 13.6 s | 0 | 212.1 s | 20.1 s | 88 |
+
+On the hp-laptop, the `906d413` baseline reached the 300-second deadline at 433 send receipts and 122 notices for 500 pings. The batch changes alone reached the same deadline at 285 receipts and 312 notices during a separate, busier trial. The hp-laptop pass above uses both fixes. [Single-room issue](https://github.com/Jianyu010/TeamUp/issues/146)
+
 ## Observed results on 2026-11-29
 
 The MacBook ran macOS arm64 with 12 logical CPUs, 96 GiB RAM, and Python 3.12.13. The hp-laptop ran Linux x86_64 with 16 logical CPUs, 30.3 GiB RAM, and Python 3.12.14. Both ran the real Client and Server on loopback. Times run from the first send until all intended sessions have read their notices.

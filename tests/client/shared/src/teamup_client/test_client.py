@@ -75,6 +75,7 @@ class TeamupGateway:
         self.events = {}
         self.ack_failures = Counter()
         self.expired_acks = set()
+        self.batch_ack_reply = None
         self.streams = {}
         self.account_valid = True
         self.dm_enabled = True
@@ -191,6 +192,13 @@ class TeamupGateway:
                     if event_id > after
                 ][:limit]
                 await self.json_response(writer, {"events": events})
+            elif path == "/v1/inbox/ack" and method == "POST":
+                if self.batch_ack_reply is None:
+                    await self.json_response(
+                        writer, {"error": {"code": "not_found", "message": "Not found"}}, 404
+                    )
+                else:
+                    await self.batch_ack_reply(writer, token, body["event_ids"])
             elif path.startswith("/v1/inbox/"):
                 event_id = int(path.split("/")[-2])
                 if event_id in self.expired_acks:
@@ -1968,6 +1976,90 @@ def test_old_server_leaves_normal_inbox_available(ignores_unknown_kinds):
                             }
                         ]
                     }
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["batch", "old", "board_changed", "invalid_receipt"])
+def test_inbox_drains_ordinary_runs_before_processing_mentions(mode):
+    from teamup_client.ipc import call
+
+    async def scenario():
+        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+            async with gateway() as (upstream, server_url):
+                config, socket = write_config(Path(name), server_url)
+                token = BINDINGS[0]["member_token"]
+                key = BINDINGS[0]["binding_key"]
+                upstream.registered[token] = {
+                    "member_id": MEMBERS[0], "role_description": "dev"
+                }
+                upstream.events[token] = {
+                    event_id: {
+                        **mention_event(event_id, event_id),
+                        "kind": "mention" if event_id == 4 else "message",
+                    }
+                    for event_id in range(2, 7)
+                }
+                first_batch = asyncio.Event()
+                unblock = asyncio.Event()
+
+                async def acknowledge(writer, recipient, event_ids):
+                    assert recipient == token
+                    if event_ids == [2, 3] and mode == "batch":
+                        first_batch.set()
+                        await unblock.wait()
+                    if mode == "board_changed":
+                        await upstream.json_response(
+                            writer,
+                            {"error": {"code": "board_ack_required", "message": "New Board"}},
+                            409,
+                        )
+                        return
+                    if mode == "invalid_receipt" and not first_batch.is_set():
+                        first_batch.set()
+                        await upstream.json_response(writer, {"event_ids": [event_ids[0]]})
+                        return
+                    for event_id in event_ids:
+                        upstream.events[token].pop(event_id)
+                    await upstream.json_response(writer, {"event_ids": event_ids})
+
+                if mode != "old":
+                    upstream.batch_ack_reply = acknowledge
+                async with daemon(config, socket):
+                    if mode == "batch":
+                        try:
+                            await until(
+                                lambda: first_batch.is_set() or not upstream.events[token]
+                            )
+                            assert first_batch.is_set()
+                            assert await call(socket, key, "notifications", {}) == {
+                                "notifications": []
+                            }
+                        finally:
+                            unblock.set()
+                    await until(lambda: not upstream.events[token])
+                    events = [
+                        (path, body) for method, path, _, _, body in upstream.calls
+                        if method == "POST" and path.startswith("/v1/inbox/")
+                    ]
+                    early = ("/v1/inbox/ack", {"event_ids": [2, 3]})
+                    late = ("/v1/inbox/ack", {"event_ids": [5, 6]})
+                    expected = [early]
+                    fallback = mode in ("old", "board_changed")
+                    if fallback:
+                        expected.extend(
+                            (f"/v1/inbox/{event_id}/ack", None) for event_id in (2, 3)
+                        )
+                    if mode == "invalid_receipt":
+                        expected.append(early)
+                    expected.extend([("/v1/inbox/4/ack", None), late])
+                    if fallback:
+                        expected.extend(
+                            (f"/v1/inbox/{event_id}/ack", None) for event_id in (5, 6)
+                        )
+                    assert events == expected
+                    notices = await call(socket, key, "notifications", {})
+                    assert [notice["event_id"] for notice in notices["notifications"]] == [4]
 
     asyncio.run(scenario())
 

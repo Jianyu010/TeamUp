@@ -265,6 +265,13 @@ class _Message(_Body):
     ] = Field(default_factory=list)
 
 
+class _InboxMessageAcknowledgment(_Body):
+    event_ids: Annotated[
+        list[Annotated[int, Field(strict=True, gt=0)]],
+        Field(min_length=1, max_length=100, json_schema_extra={"uniqueItems": True}),
+    ]
+
+
 class _TaskAssignment(_Body):
     closing_criteria: _LongText
     eta: _ShortText | None = None
@@ -1209,6 +1216,13 @@ class Gateway:
             return {
                 "events": collaboration.inbox(token, after, limit, _event_kinds(kinds))
             }
+
+        @app.post("/v1/inbox/ack", dependencies=[Depends(_require_utf8)])
+        def acknowledge_room_messages(
+            token: _Bearer, body: _InboxMessageAcknowledgment
+        ) -> _InboxMessageAcknowledgment:
+            collaboration.acknowledge_room_messages(token, body.event_ids)
+            return body
 
         @app.post("/v1/inbox/{event_id}/ack", dependencies=[Depends(_reject_body)])
         def acknowledge_event(

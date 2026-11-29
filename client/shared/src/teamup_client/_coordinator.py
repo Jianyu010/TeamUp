@@ -1622,6 +1622,7 @@ class Coordinator:
             events = page.get("events")
             if not isinstance(events, list) or len(events) > limit:
                 raise unavailable()
+            ordinary = []
             for event in events:
                 if (
                     not isinstance(event, dict)
@@ -1630,6 +1631,12 @@ class Coordinator:
                 ):
                     raise unavailable()
                 event_id = event["event_id"]
+                after = event_id
+                if event["kind"] == "message":
+                    ordinary.append(event_id)
+                    continue
+                await self._ack_room_messages(token, request, ordinary)
+                ordinary = []
                 if event["kind"] == "room_left":
                     room_id = event.get("room_id")
                     if not is_uuid(room_id):
@@ -1650,17 +1657,41 @@ class Coordinator:
                         self._notice_output.emit(notice)
                         session.notices_changed.set()
                         session.harness_changed.set()
-                try:
-                    await request(
-                        "POST", f"/inbox/{event_id}/ack", token
-                    )
-                except ClientError as exc:
-                    # An expired event is already gone; keep draining the rest.
-                    if exc.code != "not_found":
-                        raise
-                after = event_id
+                await self._ack_inbox_event(token, request, event_id)
+            await self._ack_room_messages(token, request, ordinary)
             if len(events) < limit:
                 return
+
+    async def _ack_room_messages(self, token, request, event_ids):
+        if len(event_ids) > 1:
+            try:
+                receipt = await request(
+                    "POST", "/inbox/ack", token, body={"event_ids": event_ids}
+                )
+            except ClientError as exc:
+                if exc.code not in ("not_found", "board_ack_required"):
+                    raise
+            else:
+                acknowledged = receipt.get("event_ids")
+                if (
+                    receipt.keys() != {"event_ids"}
+                    or not isinstance(acknowledged, list)
+                    or any(type(event_id) is not int for event_id in acknowledged)
+                    or acknowledged != event_ids
+                ):
+                    raise unavailable()
+                return
+        for event_id in event_ids:
+            await self._ack_inbox_event(token, request, event_id)
+
+    @staticmethod
+    async def _ack_inbox_event(token, request, event_id):
+        try:
+            await request("POST", f"/inbox/{event_id}/ack", token)
+        except ClientError as exc:
+            # An expired event is already gone; keep draining the rest.
+            if exc.code != "not_found":
+                raise
 
     def _record_departure(self, scope, event_id, room_id):
         if not self._notices.record_departure(scope, event_id, room_id):
