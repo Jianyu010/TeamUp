@@ -1758,8 +1758,18 @@ class Coordinator:
                     role = self._notices.member_role(scope, sender)
             except (ClientError, OSError, OverflowError, TimeoutError):
                 pass
-        room = self._notices.room_name(scope, notice["room_id"])
-        return role or "A teammate", room or f"Room {notice['room_id'][:8]}"
+        room_id = notice["room_id"]
+        room_name = self._notices.room_name(scope, room_id)
+        if room_name is None:
+            with suppress(ClientError, OSError, OverflowError, TimeoutError):
+                async with asyncio.timeout(LOOKUP_TIMEOUT):
+                    detail = await self._upstream.request(
+                        "GET", f"/rooms/{room_id}", binding.member_token
+                    )
+                if detail.get("room_id") == room_id:
+                    self._remember_room(scope, detail)
+                    room_name = self._notices.room_name(scope, room_id)
+        return role or "A teammate", room_name or f"Room {room_id[:8]}"
 
     async def _deliver(self, binding, session):
         """Hand allowed mentions to the attached session, one at a time, in order."""

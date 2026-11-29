@@ -183,6 +183,7 @@ def test_handoff_rechecks_changed_wake_permission_after_server_read(tmp_path):
             notices.remember_members(
                 session.scope, [{"member_id": SENDER, "role_description": "Teammate"}]
             )
+            notices.remember_room(session.scope, ROOM, "Release coordination")
             notices.record(session.scope, NOTICE)
             console._set_lease(IDENTITY, Lease("codex", "thread"))
             handoff = asyncio.create_task(console._hand_off(BINDING, session, NOTICE))
@@ -203,11 +204,17 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path):
     async def scenario():
         complete = asyncio.Event()
         seen = []
+        room_reads = []
+        room_name = "Release coordination · 发布"
 
         class Server:
-            async def request(self, method, path, token, *, query):
+            async def request(self, method, path, token, *, query=None):
                 if path == "/members/me":
                     return await member_profile(method, path, token, query=query)
+                if path == f"/rooms/{ROOM}":
+                    assert (method, token) == ("GET", BINDING.member_token)
+                    room_reads.append(path)
+                    return {"room_id": ROOM, "name": room_name}
                 message_id = query["after"] + 1
                 return {
                     "messages": [
@@ -250,6 +257,8 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path):
                 assert all(
                     f"wake-{index}" in prompt for index, prompt in enumerate(seen, 1)
                 )
+                assert all(f"Room: {room_name} (room_id {ROOM})" in prompt for prompt in seen)
+                assert len(room_reads) == 1
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
