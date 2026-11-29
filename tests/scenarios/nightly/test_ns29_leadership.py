@@ -9,6 +9,7 @@ MCP session whose own reachability report drives the deputy's availability.
 
 import asyncio
 import itertools
+import math
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -81,8 +82,9 @@ def test_projection_over_http_and_mcp(ws):
         await crew.beat(leader, reviewer)
         room = await crew.open_room(leader, "Release", [reviewer])
         other = await crew.open_room(leader, "Elsewhere")
-        await asyncio.to_thread(developer.start)
         async with AsyncExitStack() as stack:
+            await asyncio.to_thread(developer.start)
+            stack.callback(developer.stop)  # Also on failure or cancellation.
             await stack.enter_async_context(harness.running())
             agent = await stack.enter_async_context(developer.agent())
             registered = await tool(
@@ -200,7 +202,6 @@ def test_projection_over_http_and_mcp(ws):
             await crew.beat(leader, reachability=READY)
             assert await crew.acting(leader, room) == leader.member_id
             assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
-        developer.stop()
 
     run(ws, steps, ("lead", "review"), before=before, timeout=150)
 
@@ -628,8 +629,9 @@ def test_deaf_leader_revocation(ws):
         deaf = {"state": "ready", "rooms": [wakeable["room_id"]]}
 
         async def hold(minutes, online, *, leader_report=None):
-            """Pass ``minutes`` in 40-second heartbeats, sweeping every 5 minutes."""
-            for step in range(1, int(minutes * 60 / 40) + 1):
+            """Pass at least ``minutes`` in 40-second heartbeats, sweeping every
+            8 steps (5 min 20 s) and at the end."""
+            for step in range(1, math.ceil(minutes * 60 / 40) + 1):
                 crew.clock.now += timedelta(seconds=40)
                 await crew.beat(*online)
                 if leader_report is not None:
@@ -695,7 +697,7 @@ def test_deaf_leader_revocation(ws):
         online = [deputy, manager, engineer]
         await hold(29, online, leader_report=deaf)
         assert await leaders() == [leader.member_id] * 4
-        await hold(1.5, online, leader_report=deaf)
+        await hold(2, online, leader_report=deaf)  # 31 min 20 s into the grace
         projections = {
             room["room_id"]: await crew.leadership(
                 engineer if room is not lonely else backup, room

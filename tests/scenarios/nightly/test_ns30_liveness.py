@@ -408,8 +408,12 @@ def test_offline_deaf_and_batching(ws):
         first = await crew.post(
             t.sender, room, "Two questions.", mentions=[t.target, t.peer]
         )
+        # Five minutes in, the ops member (offline from now on) is pinged too.
+        crew.clock.now = start + timedelta(minutes=5)
+        await crew.beat(t.leader, t.sender)
+        late = await crew.post(t.sender, room, "Ops, please confirm.", mentions=[extra])
         crew.clock.now = start + REPLY
-        await crew.beat(t.leader, t.sender, extra)
+        await crew.beat(t.leader, t.sender)
         await crew.beat(t.peer, reachability={"state": "no_driver", "rooms": None})
         await crew.sweep()
         assert await crew.notices(t.target, "liveness_check") == []
@@ -432,10 +436,8 @@ def test_offline_deaf_and_batching(ws):
             await crew.notices(t.sender, "member_unresponsive") == []
         )  # Not no_reply.
 
-        # A third member pinged 5 minutes in is flagged 5 minutes after the first
-        # alert: the leader hears about it only when the alert interval has passed.
-        crew.clock.now = start + timedelta(minutes=5)  # The ops member is offline now.
-        late = await crew.post(t.sender, room, "Ops, please confirm.", mentions=[extra])
+        # The ops member is flagged 5 minutes after the first alert: the leader
+        # hears about it only when the alert interval has passed.
         await at(crew, start + timedelta(minutes=15), t.leader, t.sender)
         assert (await crew.liveness(t.leader, room, extra))["cause"] == "offline"
         assert len(await crew.notices(t.leader, "member_unresponsive")) == 1
@@ -511,6 +513,7 @@ def test_catch_up_prompt_after_outage(ws):
 
         async def session(stack):
             await asyncio.to_thread(developer.start)
+            stack.callback(developer.stop)  # Also on failure or cancellation.
             return await stack.enter_async_context(developer.agent())
 
         async with harness.running():

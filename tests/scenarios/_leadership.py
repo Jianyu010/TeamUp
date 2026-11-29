@@ -142,20 +142,20 @@ class Crew:
         return self._admin
 
     async def sweep(self, *available):
-        """Run the startup sweep now and wait for it to settle. Heartbeats are stored,
-        so availability survives the restart."""
-        await self.server.restart()
-        await self.quiesce()
+        """Heartbeat ``available``, run the startup sweep and wait for it to settle.
+        Heartbeats are stored, so availability survives the restart."""
         if available:
             await self.beat(*available)
+        await self.server.restart()
+        await self.quiesce()
 
-    async def quiesce(self, *, interval=0.1, quiet=3, timeout=30):
+    async def quiesce(self, *, interval=0.1, quiet=5, timeout=30):
         """Wait until the maintenance passes started by a restart have finished.
 
         The startup pass runs on the Server's maintenance thread and repeats at once
         while work remains due. Every observable effect of the leadership and
         liveness sweeps writes a room-log entry in its transaction, so the passes
-        have finished once the watched rooms' logs stop growing.
+        have finished once the watched rooms' logs stop growing for half a second.
         """
         token = (await self.admin()).console
         cursors = {}

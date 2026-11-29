@@ -75,6 +75,7 @@ class Room:
     deputy: str | None = None
     epoch: int = 1
     revoked: bool = False  # leadership passed on for a deaf leader
+    former: list = field(default_factory=list)  # leaders deposed while deaf
     pings: dict = field(
         default_factory=lambda: defaultdict(set)
     )  # member_id -> message IDs
@@ -309,6 +310,8 @@ class Churn:
         }
         plain = next(m for m in state.members[3:] if m.member_id not in expect)
         expect[plain.member_id] = False
+        for former in state.former:  # A deposed leader keeps no authority.
+            expect.setdefault(former.member_id, False)
         for member_id, allowed in expect.items():
             board = await self.timed(
                 "board_view_latency",
@@ -318,6 +321,20 @@ class Churn:
             )
             if board["can_edit"] != allowed:
                 self.violate(f"{where}: can_edit={board['can_edit']} for {member_id}")
+
+    async def flap_observed(self, stale):
+        """The leaders' availability flips exactly at the 45-second bound."""
+        views = await self.each(
+            self.crew.leadership(s.members[3], s.room) for s in self.rooms
+        )
+        for state, view in zip(self.rooms, views, strict=True):
+            if view["leader"]["available"] == stale:
+                self.violate(
+                    f"flap {state.names[0][0]}: leader available="
+                    f"{view['leader']['available']} with a stale={stale} heartbeat"
+                )
+            else:
+                self.counts["flaps_stale" if stale else "flaps_fresh"] += 1
 
     async def hold(self, online):
         """Pass the 60-second hold in two fresh 31-second steps, then sweep."""
@@ -429,13 +446,17 @@ class Churn:
             self.engineers(s, round_ + 1)[0].member_id for s in self.rooms
         }
         steady = [m for m in everyone if m.member_id not in flappers]
-        for step in range(6):
-            stale = step % 2 == 0
-            await self.advance(23 if stale else 22, steady)
-            if not stale:
-                await self.beat([m for m in everyone if m.member_id in flappers])
+        flapping = [m for m in everyone if m.member_id in flappers]
+        await self.beat(flapping)
+        # Each gap is the age of the flappers' last heartbeat when the sweep and the
+        # check run, just under or just over the 45-second bound; then they beat.
+        for step, gap in enumerate((44, 46, 44, 46, 46, 44)):
+            await self.advance(22, steady)
+            await self.advance(gap - 22, steady)
             await self.sweep()
-            await self.check(f"r{round_} flap {step}")
+            await self.check(f"r{round_} flap {step} ({gap} s)")
+            await self.flap_observed(gap > 45)
+            await self.beat(flapping)
 
         # Mass simultaneous outage, held past the damping window.
         await self.advance(46)
@@ -513,6 +534,7 @@ class Churn:
                 self.violate(f"deaf {state.names[0][0]}: leadership is {view}")
                 continue
             self.counts["deaf_leader_revocations"] += 1
+            state.former.append(state.leader)
             state.leader, state.epoch, state.revoked = state.by_id(successor), 2, True
             new_deputy = (view["deputy"] or {}).get("member_id")
             if (
@@ -680,6 +702,8 @@ async def leadership_churn(ws, quick, profile):
     for name in (
         "emergency_created",
         "emergency_replaced",
+        "flaps_stale",
+        "flaps_fresh",
         "log_emergency_created",
         "log_emergency_replaced",
     ):
