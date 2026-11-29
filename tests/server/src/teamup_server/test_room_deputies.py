@@ -229,7 +229,7 @@ def test_authority_follows_availability(roles, available, authorized, acting):
     roles.add("bystander", beat=False)
     roles.appoint("deputy")
     roles.tick(*available)
-    roles.db.sweep_room_leadership()
+    roles.settle(*available)
     for name in ("original", "deputy", "spare", "bystander"):
         assert roles.can_edit(name) is (name in authorized), name
     projection = roles.leadership()
@@ -252,7 +252,7 @@ def test_acting_roles_cannot_hand_off_appoint_or_remove_the_leader_or_deputy(rol
     roles.add("member")
     roles.appoint("deputy")
     roles.tick("deputy", "spare", "member")
-    roles.db.sweep_room_leadership()
+    roles.settle("deputy", "spare", "member")
     assert roles.can_edit("deputy")
     deputy = roles.tokens["deputy"]
     with pytest.raises(CollaborationError, match="forbidden"):
@@ -271,7 +271,7 @@ def test_acting_roles_cannot_hand_off_appoint_or_remove_the_leader_or_deputy(rol
     assert roles.db.publish_board(deputy, roles.room, 1, "rules", "protocol")["version"] == 2
     # With the deputy also away, the emergency deputy acts but cannot remove the deputy.
     roles.tick("spare")
-    roles.db.sweep_room_leadership()
+    roles.settle("spare")
     assert roles.leadership()["emergency_deputy"]["member_id"] == roles.id(roles.tokens["spare"])
     with pytest.raises(CollaborationError, match="forbidden"):
         roles.db.remove_room_member(
@@ -354,7 +354,7 @@ def test_an_unavailable_deputy_stays_deputy(roles):
     roles.add("deputy")
     roles.appoint("deputy")
     roles.tick("original")
-    roles.db.sweep_room_leadership()
+    roles.settle("original")
     deputy = roles.leadership()["deputy"]
     assert deputy["member_id"] == roles.id(roles.tokens["deputy"]) and deputy["available"] is False
 
@@ -366,7 +366,7 @@ def test_emergency_deputy_is_sticky_and_recalculated(roles):
     roles.add("Chief Lead", beat=False)
     roles.appoint("deputy")
     roles.tick("helper", "sibling Lead")
-    roles.db.sweep_room_leadership()
+    roles.settle("helper", "sibling Lead")
     helper, chief = roles.id(roles.tokens["helper"]), roles.id(roles.tokens["Chief Lead"])
     assert roles.role_ids()[2] == helper
     # A higher-ranked member becoming available does not displace the sticky choice.
@@ -388,10 +388,12 @@ def test_emergency_deputy_is_sticky_and_recalculated(roles):
     roles.db.sweep_room_leadership()
     assert roles.role_ids()[2] == chief
     assert roles.leadership()["acting_member_id"] == chief
-    # It is cleared as soon as the deputy is available again, without a sweep.
+    # Once the deputy is back it acts at once; the emergency deputy is cleared after 60 s.
     roles.beat("deputy")
-    assert roles.role_ids()[2] is None
+    assert roles.leadership()["acting_member_id"] == roles.id(roles.tokens["deputy"])
     roles.db.sweep_room_leadership()
+    assert roles.role_ids()[2] == chief
+    roles.settle("deputy", "Chief Lead")
     with closing(sqlite3.connect(roles.path)) as connection:
         stored = connection.execute(
             "SELECT emergency_member_id FROM room_leadership WHERE room_id = ?", (roles.room,)
@@ -402,7 +404,7 @@ def test_emergency_deputy_is_sticky_and_recalculated(roles):
 def test_emergency_deputy_exists_without_any_deputy(roles):
     roles.add("helper")
     roles.tick("helper")
-    roles.db.sweep_room_leadership()
+    roles.settle("helper")
     assert roles.role_ids() == (roles.id(roles.leader), None, roles.id(roles.tokens["helper"]))
     assert roles.can_edit("helper")
     assert roles.leadership()["acting_member_id"] == roles.id(roles.tokens["helper"])
@@ -431,6 +433,7 @@ def test_acting_leader_changes_are_recorded_by_the_sweep_after_60_seconds(roles)
             ).fetchone()[0]
 
     helper = roles.id(roles.tokens["helper"])
+    roles.settle("original", "helper")  # The deputy is missing, so helper becomes emergency.
     assert recorded() == roles.id(roles.leader)
     roles.tick("helper")
     roles.db.sweep_room_leadership()
@@ -614,13 +617,12 @@ def test_role_changes_write_room_log_entries_with_contract_reasons(roles):
     roles.beat("original")
     roles.add("deputy")
     roles.add("spare")
+    roles.settle("original", "deputy", "spare")  # An emergency deputy after a 60 s hold.
     roles.appoint("deputy")
-    # The appointee was the emergency deputy, so it is replaced in the same transaction.
-    assert entries()[-2:] == [
-        ("deputy_changed", "appointed", "appointed"), ("emergency_deputy_changed", "ineligible", None),
-    ]
+    assert ("deputy_changed", "appointed", "appointed") in entries()
     roles.tick("spare")
-    roles.settle("spare")
+    roles.settle("spare")  # The emergency deputy appears after a 60 s hold …
+    roles.settle("spare")  # … and the sweep records it as acting leader 60 s later.
     assert ("emergency_deputy_changed", "deputy_unavailable", None) in entries()
     assert ("acting_leader_changed", "leader_unavailable", None) in entries()
     roles.beat("deputy")
@@ -663,7 +665,7 @@ def test_deputy_changes_post_system_lines(roles):
     ]
     # Emergency-deputy and acting-leader changes write no chat line.
     roles.tick("helper")
-    roles.db.sweep_room_leadership()
+    roles.settle("helper")
     kinds = {
         m.get("system", {}).get("kind")
         for m in roles.db.history(roles.leader, roles.room, 0, 50)["messages"]
@@ -676,10 +678,17 @@ def test_a_deaf_member_is_not_available(roles):
     roles.add("spare")
     roles.appoint("deputy")
     roles.tick("spare")
+    for _ in range(3):
+        roles.db.record_leadership_heartbeat(
+            roles.tokens["deputy"], reachability={"state": "disabled", "rooms": None}
+        )
+        roles.beat("spare")
+        roles.db.sweep_room_leadership()
+        roles.now += timedelta(seconds=31)
+    roles.beat("spare")
     roles.db.record_leadership_heartbeat(
         roles.tokens["deputy"], reachability={"state": "disabled", "rooms": None}
     )
-    roles.db.sweep_room_leadership()
     projection = roles.leadership()
     assert projection["deputy"]["available"] is False
     assert projection["emergency_deputy"]["member_id"] == roles.id(roles.tokens["spare"])
@@ -690,22 +699,25 @@ def test_a_deaf_member_is_not_available(roles):
     )
     roles.db.sweep_room_leadership()
     assert roles.leadership()["acting_member_id"] == roles.id(roles.tokens["deputy"])
+    # The emergency deputy stays stored (not acting) until the deputy has been back 60 s.
+    assert roles.leadership()["emergency_deputy"]["member_id"] == roles.id(roles.tokens["spare"])
+    roles.settle("spare", "deputy")
     assert roles.leadership()["emergency_deputy"] is None
 
 
 @pytest.mark.parametrize("change", ["appointed_deputy", "leader_account"])
 def test_emergency_deputy_is_replaced_in_the_same_transaction_as_a_role_change(roles, change):
     roles.add("deputy", beat=False)
-    roles.add("helper", "helper-account")
+    roles.add("Helper Lead", "helper-account")  # Ranked first for emergency deputy.
     roles.add("sibling", "helper-account")
     roles.add("other")
-    roles.tick("helper", "other", "sibling")
-    roles.db.sweep_room_leadership()
-    helper = roles.id(roles.tokens["helper"])
+    roles.tick("Helper Lead", "other", "sibling")
+    roles.settle("Helper Lead", "other", "sibling")
+    helper = roles.id(roles.tokens["Helper Lead"])
     assert roles.role_ids()[2] == helper
     if change == "appointed_deputy":
         roles.beat("original")
-        roles.appoint("helper")  # The emergency deputy becomes the deputy …
+        roles.appoint("Helper Lead")  # The emergency deputy becomes the deputy …
     else:
         row = next(r for r in roles.candidates()["candidates"] if r["member_id"] == roles.id(roles.tokens["sibling"]))
         roles.handoff(1, "choose", member_id=row["member_id"], membership_id=row["membership_id"])
@@ -719,6 +731,76 @@ def test_emergency_deputy_is_replaced_in_the_same_transaction_as_a_role_change(r
         ).fetchone()[0])
     assert detail["from"] == helper
     reason = detail["reason"]
-    # … or now shares the leader's account, and is replaced without waiting for a sweep.
-    assert stored != helper
-    assert reason == ("ineligible" if change == "appointed_deputy" else "leadership_changed")
+    # … or now shares the leader's account, and is recalculated without waiting for a sweep.
+    if change == "appointed_deputy":
+        # The new deputy is available, so no emergency deputy is needed at all.
+        assert (stored, reason) == (None, "ineligible")
+    else:
+        # The deputy is still away, so the next available candidate replaces it.
+        assert (stored, reason) == (roles.id(roles.tokens["other"]), "leadership_changed")
+
+
+def _log(roles, kind):
+    with closing(sqlite3.connect(roles.path)) as connection:
+        rows = connection.execute(
+            "SELECT detail FROM room_log WHERE room_id = ? AND kind = ? ORDER BY log_id", (roles.room, kind)
+        ).fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
+def test_emergency_deputy_transitions_wait_for_a_60_second_hold(roles):
+    roles.add("deputy")
+    roles.add("helper")
+    roles.appoint("deputy")
+    roles.tick("helper")  # Leader and deputy are now unavailable.
+    roles.db.sweep_room_leadership()
+    assert roles.role_ids()[2] is None  # Create only after the deputy has been away 60 s.
+    roles.now += timedelta(seconds=59)
+    roles.beat("helper")
+    roles.db.sweep_room_leadership()
+    assert roles.role_ids()[2] is None
+    roles.now += timedelta(seconds=2)
+    roles.beat("helper")
+    roles.db.sweep_room_leadership()
+    helper = roles.id(roles.tokens["helper"])
+    assert roles.role_ids()[2] == helper
+    assert _log(roles, "emergency_deputy_changed")[-1]["reason"] == "deputy_unavailable"
+    # A deputy that flaps back for less than 60 s does not clear it.
+    roles.beat("deputy", "helper")
+    roles.db.sweep_room_leadership()
+    roles.tick("helper")
+    roles.db.sweep_room_leadership()
+    assert roles.role_ids()[2] == helper
+    # Its membership ending recalculates at once, without a hold.
+    roles.db.leave_room(roles.tokens["helper"], roles.room)
+    assert roles.role_ids()[2] is None
+    assert _log(roles, "emergency_deputy_changed")[-1]["reason"] == "ineligible"
+
+
+def test_acting_leader_reasons_cover_emergency_and_role_changes(roles):
+    roles.add("helper")
+    roles.add("deputy")
+    roles.settle("original", "helper", "deputy")
+    # No deputy yet: helper is emergency deputy. Everyone leaves but the emergency deputy.
+    assert roles.role_ids()[2] is not None
+    emergency = roles.role_ids()[2]
+    name = next(n for n, t in roles.tokens.items() if roles.id(t) == emergency)
+    roles.tick(name)
+    roles.settle(name)
+    assert _log(roles, "acting_leader_changed")[-1]["reason"] == "leader_unavailable"
+    # The emergency deputy drops out too: the leader acts nominally.
+    roles.tick()
+    roles.settle()
+    assert _log(roles, "acting_leader_changed")[-1]["reason"] == "emergency_deputy_unavailable"
+    # It comes back while the leader is still away.
+    roles.beat(name)
+    roles.settle(name)  # Recreated after the hold …
+    roles.settle(name)  # … and recorded as acting 60 s later.
+    assert _log(roles, "acting_leader_changed")[-1]["reason"] == "emergency_deputy_available"
+    # The leader appoints a deputy; the acting emergency deputy loses its role.
+    other = "deputy" if name == "helper" else "helper"
+    roles.beat("original", other, name)
+    roles.appoint(other)
+    roles.tick(other)
+    roles.settle(other)
+    assert _log(roles, "acting_leader_changed")[-1]["reason"] in {"role_changed", "deputy_available"}
