@@ -5,6 +5,7 @@ import threading
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingUnixStreamServer
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -23,7 +24,7 @@ COMMANDS = "/v1/room-commands"
 class LoopbackRelay:
     """Keep Client HTTP online while deterministically withholding all SSE hints."""
 
-    def __init__(self, upstream):
+    def __init__(self, upstream, socket_path=None):
         self.upstream = upstream
         self.client = httpx.Client(base_url=upstream.url, timeout=8, trust_env=False)
         self.online = threading.Event()
@@ -51,11 +52,19 @@ class LoopbackRelay:
 
             do_POST = do_GET
 
-        self.listener = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.socket_path = socket_path
+        if socket_path is None:
+            self.listener = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        else:
+            self.listener = ThreadingUnixStreamServer(str(socket_path), Handler)
+            self.listener.daemon_threads = True
+            socket_path.chmod(0o600)
         self.thread = threading.Thread(target=self.listener.serve_forever, daemon=True)
 
     @property
     def url(self):
+        if self.socket_path is not None:
+            return "http://127.0.0.1:8765"
         return f"http://127.0.0.1:{self.listener.server_port}"
 
     @property
@@ -72,6 +81,8 @@ class LoopbackRelay:
         self.listener.server_close()
         self.thread.join()
         self.client.close()
+        if self.socket_path is not None:
+            self.socket_path.unlink(missing_ok=True)
 
     def calls(self, path, method="GET"):
         with self._lock:
@@ -264,6 +275,10 @@ class RoomSyncStack:
             credentials=False,
             notify=False,
         )
+        if self.relay.socket_path is not None:
+            config = json.loads(developer.config_path.read_text())
+            config["server_socket"] = str(self.relay.socket_path)
+            developer.config_path.write_text(json.dumps(config))
         if same_binding:
             # A fresh profile starts from the published binding configuration only.
             developer.bindings[:] = [self.binding.copy()]
@@ -288,13 +303,14 @@ class RoomSyncStack:
 
 
 @contextmanager
-def room_sync_stack(ws, bin_dir=None):
+def room_sync_stack(ws, bin_dir=None, *, desktop=False):
     password, key = new_secret(), new_secret()
     server = Server(ws, {"writer": key}, bin_dir=bin_dir)
     account_cli(server, "create", RoomSyncStack.account, password=password)
     server.start()
+    socket = ws.path("relay.sock") if desktop else None
     with (
-        LoopbackRelay(server) as relay,
+        LoopbackRelay(server, socket) as relay,
         closing(Api(server.url, trust_env=False)) as api,
     ):
         yield RoomSyncStack(ws, relay, api, key, password)

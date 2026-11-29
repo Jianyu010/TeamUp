@@ -1,4 +1,4 @@
-import {messageRow, readTranscript, sameBoard} from "/console-history.mjs";
+import {messageRow, readSavedTranscript, readTranscript, sameBoard} from "/console-history.mjs";
 import {roomBoard} from "/console-board.js";
 import {memberNames, roomMembers, renderSessionChoices, renderTeam} from "/console-members.js";
 import {roomCommandError, taskPanel} from "/console-tasks.js";
@@ -31,6 +31,10 @@ const state = {
 };
 const refreshInterval = 5000;
 const desktop = location.protocol === "teamup:";
+let desktopPhase = null;
+let connectionRevision = 0;
+let offlineExpiry;
+const readOnly = () => desktopPhase === "connecting" || desktopPhase === "updating";
 let key;
 if (!desktop) {
   key = window.location.hash.slice(1);
@@ -49,6 +53,8 @@ function node(tag, text, className) {
 }
 
 async function read(path, params, action) {
+  if (action && readOnly() && path !== "/api/login") return {state: "unavailable"};
+  const revision = connectionRevision;
   const url = new URL(path, location.href);
   for (const [name, value] of Object.entries(params || {})) {
     if (value !== null && value !== undefined) url.searchParams.set(name, value);
@@ -63,6 +69,9 @@ async function read(path, params, action) {
     cache: "no-store",
     signal: AbortSignal.timeout(action?.timeout ?? 21000),
   });
+  if (path !== "/api/workspace" && path !== "/api/login" && revision !== connectionRevision) {
+    throw new Error("connection_changed");
+  }
   if (!response.ok && !action) {
     if (response.status === 409 && (await response.json()).state === "sign_in_required") {
       throw new Error("sign_in_required");
@@ -117,6 +126,7 @@ const boardPanel = roomBoard({get, request: read, roomCommandError});
 
 const tasks = taskPanel({
   request: read,
+  readOnly,
   room: () => state.room,
   actor: () => sessionFor(state.actor),
   sessions: () => state.workspace.sessions,
@@ -735,7 +745,8 @@ async function refreshRoom(before) {
     session === state.reader && state.page === "room";
   state.roomRead = {request};
   try {
-    const {page, reset} = await readTranscript(previous, before, async (cursor) => {
+    const loadTranscript = readOnly() ? readSavedTranscript : readTranscript;
+    const {page, reset} = await loadTranscript(previous, before, async (cursor) => {
       const result = await read("/api/room", {session, room, ...cursor});
       if (!valid()) throw new Error("Room read superseded");
       return result;
@@ -796,6 +807,58 @@ function setConnection(message, live) {
   get("connection").dataset.live = String(live);
 }
 
+function clearCachedViews() {
+  state.requestNumber++;
+  state.roomRead = null;
+  state.chat = null;
+  state.teamNumber++;
+  get("team-list").replaceChildren();
+  get("retired-history").close();
+  get("room-archive-dialog").close();
+  boardPanel.setRoom(null, [], null);
+  members.reset();
+  tasks.reset();
+  focused.reset();
+  renderChat();
+}
+
+function showConnection(snapshot) {
+  clearTimeout(offlineExpiry);
+  const phase = snapshot?.connection ?? null;
+  const wasReadOnly = readOnly();
+  if (desktopPhase !== phase) connectionRevision++;
+  desktopPhase = phase;
+  document.documentElement.dataset.connection = phase ?? "";
+  const hint = get("cached-view-status");
+  hint.hidden = !readOnly();
+  get("connection").dataset.phase = phase ?? "";
+  if (phase) {
+    setConnection({connecting: "Connecting", updating: "Updating", live: "Live"}[phase], phase === "live");
+  }
+  if (readOnly()) {
+    closeSessionMenu();
+    showAdminEntry();
+    const updated = snapshot.last_synced_at;
+    hint.textContent = updated
+      ? "Read-only · Last synced " + new Date(updated * 1000).toLocaleString()
+      : "Waiting for the server…";
+    const expires = snapshot.offline_expires_at;
+    if (expires) {
+      offlineExpiry = setTimeout(() => {
+        connectionRevision++;
+        clearCachedViews();
+        state.workspace = {sessions: [], rooms: []};
+        show("workspace");
+        hint.textContent = "Saved access expired. Waiting for the server…";
+        void refresh();
+      }, Math.max(0, expires * 1000 - Date.now()));
+    }
+  }
+  if (wasReadOnly !== readOnly() || (readOnly() && !snapshot.offline_expires_at)) {
+    clearCachedViews();
+  }
+}
+
 let versionsTimer;
 
 async function refreshVersions() {
@@ -823,8 +886,10 @@ function applyWorkspace(snapshot) {
   leadership.observe(snapshot);
   if (!sessionFor(state.focused)) state.focused = null;
   const active = activeRoom();
-  setConnection(snapshot.sessions.some((session) => session.state === "ready") ? "Live" : "Client ready",
-    snapshot.sessions.some((session) => session.state === "ready"));
+  if (!snapshot.connection) {
+    setConnection(snapshot.sessions.some((session) => session.state === "ready") ? "Live" : "Client ready",
+      snapshot.sessions.some((session) => session.state === "ready"));
+  }
   if (state.page === "room" && !active) {
     state.chat = null;
     state.room = null;
@@ -1019,15 +1084,17 @@ async function refresh() {
   try {
     const snapshot = await read("/api/workspace");
     if (request === workspaceRequest) {
+      showConnection(snapshot);
       displayWorkspace();
       applyWorkspace(snapshot);
-      void refreshAdminEntry(request);
+      if (!readOnly()) void refreshAdminEntry(request);
     }
   } catch (error) {
     if (request !== workspaceRequest) return;
     showAdminEntry();
-    if (desktop) void refreshAdminEntry(request);
     if (error.message === "sign_in_required") {
+      showConnection(null);
+      clearCachedViews();
       state.workspace = {sessions: [], rooms: []};
       state.chat = null;
       state.room = null;
@@ -1037,13 +1104,22 @@ async function refresh() {
       return;
     }
     expire = error.message === "access";
-    setConnection(expire ? "Open a fresh console link" : "Reconnecting…", false);
+    if (desktop && !expire) {
+      if (error.message === "connection" && readOnly()) return;
+      showConnection({connection: "connecting"});
+      displayWorkspace();
+    } else {
+      showConnection(null);
+      setConnection(expire ? "Open a fresh console link" : "Reconnecting…", false);
+    }
     state.workspace = {sessions:[], rooms:[]};
     state.chat = null;
     state.room = null;
     show("workspace");
   } finally {
-    if (!expire && request === workspaceRequest) workspaceTimer = setTimeout(refresh, refreshInterval);
+    if (!expire && request === workspaceRequest) {
+      workspaceTimer = setTimeout(refresh, readOnly() ? 1000 : refreshInterval);
+    }
   }
 }
 
@@ -1203,6 +1279,7 @@ window.addEventListener("keydown", (event) => {
   }
 });
 if (desktop || key) {
+  if (desktop) showConnection({connection: "connecting"});
   refresh();
 } else {
   setConnection("Open the URL printed by TeamUp Client", false);

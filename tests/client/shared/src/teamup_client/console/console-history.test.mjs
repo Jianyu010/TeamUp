@@ -136,3 +136,21 @@ test("continuous traffic does not prevent an older page from being checked again
   ({page} = await readTranscript(page, null, fetchPage));
   assert.equal(page.messages[0].sender, "Renamed");
 });
+
+test("saved chats never use live revalidation and retain pages when the cache ends", async () => {
+  const history = await import("../../../../../../client/shared/src/teamup_client/console/console-history.mjs");
+  const board = {current: 1, acknowledged: 1};
+  const page = {state: "ready", messages: [{id: "30"}], older: "30", board};
+  const saved = await history.readSavedTranscript(null, undefined, async (cursor) => {
+    assert.deepEqual(cursor, {});
+    return page;
+  });
+  await history.readSavedTranscript(saved.page, undefined, () => assert.fail("No live probe offline"));
+  const older = await history.readSavedTranscript(saved.page, "30", async (cursor) => {
+    assert.deepEqual(cursor, {before: "30"});
+    return {state: "ready", messages: [{id: "20"}], older: "20", board};
+  });
+  const missing = await history.readSavedTranscript(older.page, "20", async () => ({state: "unavailable"}));
+  assert.deepEqual(missing.page.messages.map(({id}) => id), ["20", "30"]);
+  assert.equal(missing.page.older, null);
+});

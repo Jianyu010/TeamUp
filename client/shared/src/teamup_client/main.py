@@ -23,6 +23,7 @@ from ._config import (
     read_locked_profile,
 )
 from ._console import desktop_console, serve_console
+from ._console_cache import open_console_cache
 from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
@@ -90,6 +91,14 @@ async def _serve(path, *, console=False, desktop=False):
         path = canonical_profile_path(path)
         with locked_config(path, remove_stale_socket=True) as (config, _, _):
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
+                activation = await runtime.enter_async_context(AsyncExitStack())
+                offline_cache = (
+                    runtime.enter_context(open_console_cache(config.socket_path))
+                    if desktop and config.enrollment_key is None and config.remember_scope is not None
+                    else None
+                )
+                if offline_cache is not None:
+                    offline_cache.bind_profile(config.account_token)
 
                 async def sign_in(username, password, remember_scope):
                     profile = read_locked_profile(path, config.socket_path)
@@ -99,17 +108,22 @@ async def _serve(path, *, console=False, desktop=False):
                         updated = await sign_in_profile(
                             path, profile, upstream.login, username, password
                         )
+                    await activation.aclose()
                     reader = await _activate_client(
-                        runtime, updated, open_desktop, signed_in_console=True,
+                        activation, updated, open_desktop, signed_in_console=True,
                     )
+                    if offline_cache is not None:
+                        return reader, updated.remember_scope, updated.account_token
                     return reader, updated.remember_scope
 
                 needs_login = console and config.enrollment_key is None
-                reader = None if needs_login else await _activate_client(runtime, config, open_desktop)
+                reader = None if needs_login else await _activate_client(
+                    activation, config, open_desktop,
+                )
                 if desktop:
                     endpoint = await open_desktop(
                         str(path), reader, sign_in=sign_in if needs_login else None,
-                        remember_scope=config.remember_scope,
+                        remember_scope=config.remember_scope, offline_cache=offline_cache,
                     )
                     print(endpoint, flush=True)
                     await stop.wait()

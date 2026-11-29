@@ -99,6 +99,11 @@ export function taskPanel(context) {
         const result = await context.request("/api/tasks", {room, status: view, after: next});
         if (request !== sequence || room !== context.room()) return;
         if (result.state !== "ready") {
+          if (context.readOnly?.() && index > 0) {
+            pages = index;
+            next = null;
+            break;
+          }
           problem = result.state;
           break;
         }

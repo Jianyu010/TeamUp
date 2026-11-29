@@ -52,7 +52,7 @@ function parseConsoleEndpoint(value) {
   return { port, token: match[2], ...(loginSocket ? { loginSocket } : {}) };
 }
 
-async function forward(request, target, { port, token, loginSocket }, privateSocket = false) {
+async function forward(request, target, { port, token, loginSocket }, privateSocket = false, grant) {
   const usesLoginSocket = privateSocket || (request.method === "POST" && target.pathname === "/api/login");
   if (usesLoginSocket && !loginSocket) return failure(503, "unavailable");
   const clientHeaders = {
@@ -60,6 +60,7 @@ async function forward(request, target, { port, token, loginSocket }, privateSoc
     Authorization: `Bearer ${token}`,
     Origin: `http://127.0.0.1:${port}`,
   };
+  if (usesLoginSocket && grant) clientHeaders["X-TeamUp-Offline-Grant"] = grant;
   let body;
   if (request.method === "POST") {
     body = Buffer.from(await request.arrayBuffer());
@@ -96,7 +97,7 @@ async function forward(request, target, { port, token, loginSocket }, privateSoc
   });
 }
 
-async function requestPrivateLogin(endpoint, credentials, signal) {
+async function requestPrivateLogin(endpoint, credentials, signal, grant) {
   const target = new URL("/api/login", CONSOLE_URL);
   const request = new Request(target, {
     method: credentials === undefined ? "GET" : "POST",
@@ -104,8 +105,15 @@ async function requestPrivateLogin(endpoint, credentials, signal) {
     body: credentials === undefined ? undefined : JSON.stringify(credentials),
     signal,
   });
-  const response = await forward(request, target, endpoint, true);
+  const response = await forward(request, target, endpoint, true, grant);
   return {status: response.status, result: await response.json()};
+}
+
+async function requestPrivateForget(endpoint, grant) {
+  const target = new URL("/api/offline-forget", CONSOLE_URL);
+  const response = await forward(new Request(target, {method: "POST"}), target, endpoint, true, grant);
+  await response.body?.cancel();
+  if (!response.ok && response.status !== 404) throw new Error("Could not remove the Client's offline access.");
 }
 
 async function signIn(request, endpoint, desktopLogin) {
@@ -219,7 +227,13 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
           return Response.json(result, {status, headers});
         }
       }
-      const response = await forward(request, target, endpoint);
+      const privateRead = Boolean(desktopLogin && endpoint.loginSocket);
+      const response = await forward(request, target, endpoint, privateRead, desktopLogin?.grant(endpoint));
+      if (privateRead && target.pathname === "/api/workspace" && [200, 409].includes(response.status)) {
+        const snapshot = await response.json();
+        const waiting = desktopLogin.workspace(endpoint, response.status, snapshot);
+        return Response.json(waiting ?? snapshot, {status: waiting ? 200 : response.status, headers});
+      }
       if (refreshesEndpoint && (response.status === 401 || response.status === 502)) {
         resetEndpoint(pending);
         await response.body?.cancel();
@@ -234,4 +248,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget };

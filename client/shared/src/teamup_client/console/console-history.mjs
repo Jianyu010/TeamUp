@@ -70,6 +70,20 @@ export async function readTranscript(previous, before, fetchPage) {
   return {page, reset: false};
 }
 
+export async function readSavedTranscript(previous, before, fetchPage) {
+  if (!before && previous?.state === "ready") return {page: previous, reset: false};
+  const page = await fetchPage(before ? {before} : {});
+  if (!before || previous?.state !== "ready") return {page, reset: true};
+  if (page.state !== "ready" || !sameBoard(previous.board, page.board)) {
+    return {page: {...previous, older: null}, reset: false};
+  }
+  const messages = new Map([...page.messages, ...previous.messages].map((item) => [item.id, item]));
+  return {
+    page: {...previous, older: page.older, messages: [...messages.values()].sort((a, b) => compareIds(a.id, b.id))},
+    reset: false,
+  };
+}
+
 export function messageRow(node, message, {expanded = false, dismissHover = false, dismissFocus = false} = {}) {
   const date = message.created_at ? new Date(message.created_at) : null;
   const knownTime = date && !Number.isNaN(date.getTime());

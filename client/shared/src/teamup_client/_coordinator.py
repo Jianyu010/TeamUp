@@ -456,21 +456,26 @@ class Coordinator:
             return None
         async with self._account_verification:
             if not self._account_verified:
-                try:
-                    capabilities = await self._upstream.request(
-                        "GET", "/auth/capabilities", self._account_token,
-                        query={"include_owner": "true"}, member_auth=False,
-                    )
-                except ClientError as exc:
-                    if exc.code != "not_found":
-                        raise
-                    capabilities = {}
-                owner_id = capabilities.get("owner_id")
-                if "owner_id" in capabilities and not is_string(owner_id, 256):
-                    raise unavailable()
-                self._account_owner = owner_id
+                self._account_owner = await self.verify_console_account()
                 self._account_verified = True
         return self._account_owner
+
+    async def verify_console_account(self):
+        if not self._signed_in_console:
+            return None
+        try:
+            capabilities = await self._upstream.request(
+                "GET", "/auth/capabilities", self._account_token,
+                query={"include_owner": "true"}, member_auth=False,
+            )
+        except ClientError as exc:
+            if exc.code != "not_found":
+                raise
+            return None
+        owner_id = capabilities.get("owner_id")
+        if "owner_id" in capabilities and not is_string(owner_id, 256):
+            raise unavailable()
+        return owner_id
 
     async def verify_console_bindings(self):
         """Populate the first workspace with bindings checked at sign-in."""

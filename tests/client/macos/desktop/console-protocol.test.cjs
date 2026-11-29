@@ -401,3 +401,54 @@ test("opens only the current operator's configured console and forwards no rende
   assert.deepEqual(await (await handle(consoleRequest("/api/access"))).json(), {});
   assert.deepEqual(visibility, [true, true, true, false, false]);
 });
+
+test("cached Workspace is available while saved sign-in waits for the tunnel", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const scope = "b".repeat(64);
+  const grant = "c".repeat(43);
+  let answerLogin;
+  let announceLogin;
+  const loginStarted = new Promise((resolve) => { announceLogin = resolve; });
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const loginSocket = join(directory, "login.sock");
+  const server = http.createServer(async (request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/api/workspace") {
+      assert.equal(request.headers["x-teamup-offline-grant"], grant);
+      response.end(JSON.stringify({connection: "connecting", rooms: [], sessions: []}));
+    } else if (request.method === "GET") {
+      response.end(JSON.stringify({state: "sign_in_required", remember_scope: scope, offline_supported: true}));
+    } else {
+      const body = [];
+      for await (const chunk of request) body.push(chunk);
+      const credentials = JSON.parse(Buffer.concat(body));
+      assert.equal(request.headers["x-teamup-offline-grant"], grant);
+      assert.equal(credentials.remember_offline, true);
+      answerLogin = () => response.end(JSON.stringify({state: "ready", offline_grant: grant}));
+      announceLogin();
+    }
+  });
+  server.listen(loginSocket);
+  await once(server, "listening");
+  t.after(async () => {
+    answerLogin?.();
+    server.closeAllConnections();
+    server.close();
+    await rm(directory, {recursive: true});
+  });
+  const endpoint = {port: 1234, token, loginSocket};
+  const credentials = {username: "alice", password: "fixture", scope, offlineGrant: grant};
+  const login = createDesktopLogin({get: async () => credentials}, "/profile.json");
+  const handle = createConsoleHandler(assets, () => endpoint, undefined, login);
+  const restoring = login.restore(endpoint);
+  await Promise.race([loginStarted, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error("No automatic sign-in request")), 1_000);
+    timer.unref();
+  })]);
+  const response = await handle(consoleRequest("/api/workspace", {
+    headers: {"X-TeamUp-Offline-Grant": "renderer-supplied"},
+  }));
+  assert.deepEqual(await response.json(), {connection: "connecting", rooms: [], sessions: []});
+  answerLogin();
+  await restoring;
+});

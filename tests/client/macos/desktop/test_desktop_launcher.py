@@ -254,7 +254,7 @@ def test_desktop_launcher_reuses_pending_and_active_session(login_server, monkey
                 return int(headers.split(b" ", 2)[1]), json.loads(document)
 
             assert private_login() == (200, {
-                "state": "sign_in_required", "remember_scope": scope
+                "state": "sign_in_required", "remember_scope": scope, "offline_supported": True,
             })
             credentials = {"username": "alice", "password": "desktop test password"}
             original = profile.read_bytes()
