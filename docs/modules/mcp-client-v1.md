@@ -46,6 +46,8 @@ The MCP initialization instructions and bundled collaboration skill tell Agents 
 
 Each call uses one connection and sends one newline-terminated UTF-8 JSON request. The request is `{"version":1,"binding_key":"...","method":"...","params":{}}`, with an optional `session` object `{"id":"...","kind":"claude-code"|"codex"}`. The `id` must be nonempty and at most 128 characters long. The response is `{"result":{}}` or `{"error":{"code":"...","message":"..."}}`, terminated by a newline. The Client then closes the connection. A request can be at most 128 KiB, and the receiving client accepts responses up to 16 MiB each. IPC accepts no fields that can override the binding identity. The Python wrapper in `teamup_client.ipc` exposes the async function `call(socket_path, binding_key, method, params, session=None)`, the async context manager `attach(socket_path, binding_key, session, address, token)`, and the `ClientError` exception with `code` and `message`.
 
+The Client owner can use `console_open` with the owner credential to attach the macOS app to an active Client. The [Console attachment contract](client-console.md#attachment-to-an-active-client) defines its profile check, result, and failure behavior. The MCP plugin does not expose this method to agents.
+
 | MCP tool | IPC method | Parameters (pass `{}` when empty) | Result |
 | --- | --- | --- | --- |
 | `teamup_register` | `register` | `name`, `description` (legacy calls that recover an existing binding can pass `role_description`) | Member. Registers with an approved binding and is safe to retry. See [member profiles](member-profiles.md). |

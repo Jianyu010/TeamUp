@@ -2,7 +2,7 @@
 
 For Windows, see [the Windows launcher over MCP](../../windows/desktop/README.md).
 
-TeamUp.app opens a single desktop window for the local Client console. It can use an existing profile and reuse a Client started by the TeamUp launcher. Sign in once and select **Remember me on this Mac** to use Keychain on future launches over HTTPS or a [private SSH forward](../../../docs/modules/team-pilot.md#connect-and-install-the-client). **TeamUp → Forget Saved Credentials** removes the saved sign-in. A signed-in console enables wake for approved sessions by default. Change it in Workspace.
+TeamUp.app opens a single desktop window for the local Client console. It can attach to an active Client for the same profile, including one started with plain `teamup-client serve`. A Client version predating attachment needs to be upgraded and started once before it can accept attachment requests. Sign in once and select **Remember me on this Mac** to use Keychain on future launches over HTTPS or a [private SSH forward](../../../docs/modules/team-pilot.md#connect-and-install-the-client). **TeamUp → Forget Saved Credentials** removes the saved sign-in. Signing in through the Console enables wake for approved sessions by default. Change it in Workspace.
 
 ## Build and open
 
@@ -35,3 +35,5 @@ The development app honors `TEAMUP_DESKTOP_STATE_DIR` for a separate launcher st
 Open **TeamUp → About TeamUp** and verify the full build version, including `.devN` on a development build. When the Client was installed from the same build, the **Client** footer should show the same version.
 
 Open TeamUp.app twice and confirm the existing window comes forward. In a profile with approved sessions, open a joined room and check its transcript and Tasks tab. Close and reopen the window to verify it can reconnect to the same running Client. The [console contract](../../../docs/modules/client-console.md) describes the API and session authorization.
+
+With a separate test profile, start `teamup-client serve --config PATH` in a terminal and record its PID. Open the development app using the same profile. Confirm that Workspace opens, the Client retains its original PID, and the terminal Client continues running after the window closes.

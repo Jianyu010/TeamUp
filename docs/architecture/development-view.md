@@ -33,7 +33,7 @@ TeamUp/
 | Directory | Modules and boundaries |
 | --- | --- |
 | `server/src/teamup_server/` | `gateway`, `collaboration`, and `presence` each expose a public interface. Application tables and migrations belong to `collaboration`. The server startup entry point is the composition root. |
-| `client/shared/src/teamup_client/` | Shared Client runtime. Session coordination, local IPC, Server API access, harness drivers, and notifications have separate responsibilities. The Client entry point is the composition root and exposes a local protocol for CLI and MCP callers. |
+| `client/shared/src/teamup_client/` | Shared Client runtime. Session coordination, local IPC, Server API access, harness drivers, and notifications have separate responsibilities. The Client entry point is the composition root and exposes a local protocol for CLI and MCP callers. The running Client also owns the desktop Console listener. The macOS launcher requests it through the owner-only local IPC interface. |
 | `client/macos/desktop/` | macOS Electron console. It packages the shared static UI and accesses the local Client through the [Client console interface](../modules/client-console.md). |
 | `plugin/mcp/src/teamup_mcp/` | MCP entry point, tool names and schemas, and call translation. It uses the Client's public IPC wrapper to reach the local service. |
 | `plugin/skills/` | Each workflow has a directory containing a `SKILL.md`. The corresponding code owners maintain tool schemas and authorization logic. |

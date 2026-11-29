@@ -23,6 +23,7 @@ def _request(payload):
         and isinstance(request["binding_key"], str)
         and isinstance(request["method"], str)
         and isinstance(request["params"], dict)
+        and (request["method"] != "console_open" or "session" not in request)
     ):
         raise ValueError
     return (

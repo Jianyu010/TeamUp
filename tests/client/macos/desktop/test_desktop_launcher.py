@@ -1,4 +1,7 @@
+import asyncio
+import base64
 import hashlib
+import hmac
 import json
 import os
 import runpy
@@ -7,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -17,6 +21,7 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import pytest
+from teamup_client.ipc import ClientError, call
 
 LAUNCHER = Path(__file__).resolve().parents[4] / "client/macos/desktop/launch.py"
 
@@ -60,6 +65,90 @@ def login_server():
             finally:
                 server.shutdown()
                 thread.join()
+
+
+@pytest.mark.parametrize("alternate_spelling", [False, True])
+def test_desktop_launcher_attaches_to_headless_client(login_server, alternate_spelling):
+    server_url, server_socket = login_server
+    account = secrets.token_urlsafe(32)
+    agent = secrets.token_urlsafe(32)
+    digest = hmac.digest(account.encode(), b"teamup-owner-v1", "sha256")
+    owner = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    client = Path(sys.executable).with_name("teamup-client")
+    with TemporaryDirectory(prefix="tu-headless-", dir="/tmp") as temp:
+        root = Path(temp).resolve()
+        profile = root / "client.json"
+        other = root / "other.json"
+        client_socket = root / "client.sock"
+        for path in (profile, other):
+            path.write_text(json.dumps({
+                "server_url": server_url,
+                "server_socket": str(server_socket),
+                "socket_path": str(client_socket),
+                "account_token": account,
+                "bindings": [],
+                "installs": [{"binding_key": agent, "harness_instance_id": "test"}],
+            }))
+            path.chmod(0o600)
+        headless_profile = profile.with_name("Client.json") if alternate_spelling else profile
+        if not headless_profile.exists():
+            pytest.skip("The test volume is case-sensitive")
+
+        def launch(path, state):
+            return subprocess.run(
+                [sys.executable, "-I", str(LAUNCHER), "--client", str(client),
+                 "--config", str(path), "--state-dir", str(state)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+
+        with subprocess.Popen(
+            [str(client), "serve", "--config", str(headless_profile)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        ) as headless:
+            try:
+                deadline = monotonic() + 5
+                while not client_socket.is_socket() and headless.poll() is None and monotonic() < deadline:
+                    sleep(0.05)
+                original = client_socket.stat()
+                params = {"profile": str(profile)}
+                assert asyncio.run(call(client_socket, owner, "sessions", {})) == {"sessions": []}
+                with pytest.raises(ClientError) as denied:
+                    asyncio.run(call(client_socket, agent, "console_open", params))
+                assert denied.value.code == "unauthorized"
+                with pytest.raises(ClientError, match="uses a different profile") as mismatch:
+                    asyncio.run(call(client_socket, owner, "console_open", {"profile": str(other)}))
+                assert mismatch.value.code == "invalid_request"
+                wrong = launch(other, root / "wrong-state")
+                assert wrong.returncode == 1
+                assert wrong.stdout == ""
+
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    first_launch = workers.submit(launch, profile, root / "state-a")
+                    second_launch = workers.submit(launch, profile, root / "state-b")
+                    first, second = first_launch.result(), second_launch.result()
+                assert first.returncode == second.returncode == 0, (first.stderr, second.stderr)
+                assert first.stdout == second.stdout
+                address, private_socket = first.stdout.strip().splitlines()
+                assert Path(private_socket).is_socket()
+                url = urlsplit(address)
+                connection = HTTPConnection(url.hostname, url.port, timeout=3)
+                try:
+                    connection.request(
+                        "GET", "/api/login", headers={"Authorization": f"Bearer {url.fragment}"},
+                    )
+                    response = connection.getresponse()
+                    assert response.status == 200
+                    assert json.loads(response.read()) == {"state": "ready"}
+                finally:
+                    connection.close()
+                assert asyncio.run(call(client_socket, owner, "sessions", {})) == {"sessions": []}
+                assert headless.poll() is None
+                assert os.path.samestat(original, client_socket.stat())
+                assert not list(root.glob("state-*/*/client.pid"))
+            finally:
+                headless.terminate()
+                headless.wait(timeout=5)
+        assert not Path(private_socket).exists()
 
 
 def test_desktop_launcher_reuses_pending_and_active_session(login_server, monkeypatch):

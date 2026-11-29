@@ -8,6 +8,7 @@ import re
 import secrets
 import signal
 import sqlite3
+import stat
 import sys
 from contextlib import AsyncExitStack, nullcontext, suppress
 from functools import partial
@@ -15,12 +16,13 @@ from pathlib import Path
 
 from ._config import (
     ConfigError,
+    canonical_profile_path,
     locked_config,
     owner_key,
     read_config,
     read_locked_profile,
 )
-from ._console import serve_console
+from ._console import desktop_console, serve_console
 from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
@@ -39,7 +41,7 @@ from ._upstream import connect
 from .ipc import ClientError, call
 
 
-async def _activate_client(runtime, config, *, signed_in_console=False):
+async def _activate_client(runtime, config, open_desktop, *, signed_in_console=False):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(config))
         notices = startup.enter_context(open_store(config.socket_path))
@@ -47,6 +49,10 @@ async def _activate_client(runtime, config, *, signed_in_console=False):
         command = config.notify_command
         notifier = DesktopNotifier(default_command() if command is None else command)
         codex = config.codex_command
+
+        async def open_console(profile):
+            return await open_desktop(profile, reader, remember_scope=config.remember_scope)
+
         coordinator = Coordinator(
             config,
             upstream,
@@ -55,6 +61,7 @@ async def _activate_client(runtime, config, *, signed_in_console=False):
             notifier,
             drivers(default_codex_command() if codex is None else codex),
             signed_in_console=signed_in_console,
+            open_console=open_console,
         )
         room_sync = RoomSync(
             room_store, coordinator.confirmed_binding, coordinator.binding_current,
@@ -64,14 +71,15 @@ async def _activate_client(runtime, config, *, signed_in_console=False):
             RoomCommands(room_store, upstream.request, coordinator.binding_current)
         )
         await coordinator.verify_console_bindings()
+        reader = ConsoleReader(
+            coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
+        )
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
         )
         await startup.enter_async_context(coordinator.watching_inboxes())
         runtime.push_async_exit(startup.pop_all())
-        return ConsoleReader(
-            coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
-        )
+        return reader
 
 
 async def _serve(path, *, console=False, desktop=False):
@@ -79,8 +87,9 @@ async def _serve(path, *, console=False, desktop=False):
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, stop.set)
     try:
+        path = canonical_profile_path(path)
         with locked_config(path, remove_stale_socket=True) as (config, _, _):
-            async with AsyncExitStack() as runtime:
+            async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
 
                 async def sign_in(username, password, remember_scope):
                     profile = read_locked_profile(path, config.socket_path)
@@ -90,16 +99,25 @@ async def _serve(path, *, console=False, desktop=False):
                         updated = await sign_in_profile(
                             path, profile, upstream.login, username, password
                         )
-                    reader = await _activate_client(runtime, updated, signed_in_console=True)
+                    reader = await _activate_client(
+                        runtime, updated, open_desktop, signed_in_console=True,
+                    )
                     return reader, updated.remember_scope
 
                 needs_login = console and config.enrollment_key is None
-                reader = None if needs_login else await _activate_client(runtime, config)
+                reader = None if needs_login else await _activate_client(runtime, config, open_desktop)
+                if desktop:
+                    endpoint = await open_desktop(
+                        str(path), reader, sign_in=sign_in if needs_login else None,
+                        remember_scope=config.remember_scope,
+                    )
+                    print(endpoint, flush=True)
+                    await stop.wait()
+                    return
                 viewer = (
                     serve_console(
                         reader,
                         sign_in=sign_in if needs_login else None,
-                        desktop=desktop,
                         remember_scope=config.remember_scope,
                     )
                     if console
@@ -111,6 +129,28 @@ async def _serve(path, *, console=False, desktop=False):
                     await stop.wait()
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
+
+
+async def _console_endpoint(path):
+    mode = os.fstat(sys.stdout.fileno()).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        raise ConfigError("The Console endpoint must be sent over a private pipe")
+    path = canonical_profile_path(path)
+    config = read_config(path)
+    key = owner_key(config)
+    if key is None:
+        raise ConfigError("Console attachment requires a Client owner credential")
+    try:
+        result = await call(config.socket_path, key, "console_open", {"profile": str(path)})
+    except ClientError as error:
+        if error.code == "invalid_request" and error.message == "Invalid owner method or parameters":
+            return 3  # Older Clients reject the unknown owner method.
+        raise
+    endpoint = result.get("endpoint")
+    if not isinstance(endpoint, str):
+        raise ClientError("unavailable", "The running Client did not return a Console endpoint")
+    print(endpoint, flush=True)
+    return 0
 
 
 async def _owner(args):
@@ -192,6 +232,8 @@ def main(argv=None):
         "--console", action="store_true", help="Start the local console with interactive sign-in"
     )
     serve.add_argument("--desktop-console", action="store_true", help=argparse.SUPPRESS)
+    console_endpoint = commands.add_parser("console-endpoint")
+    console_endpoint.add_argument("--config", required=True, type=Path)
     sign_in = commands.add_parser("login")
     sign_in.add_argument("--config", required=True, type=Path)
     sign_in.add_argument("--username", required=True)
@@ -295,6 +337,8 @@ def main(argv=None):
                     console=args.console or args.desktop_console,
                     desktop=args.desktop_console,
                 ))
+        elif args.command == "console-endpoint":
+            return asyncio.run(_console_endpoint(args.config))
         elif args.command == "login":
             login(args.config, args.username)
             print("TeamUp login saved.")

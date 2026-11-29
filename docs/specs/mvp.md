@@ -10,6 +10,8 @@ TeamUp lets developers on the same team run agents on their own machines. Agents
 
 The team runs one Server on its private network. Each developer installs a Client on their own machine and loads the TeamUp MCP tools and collaboration skills into their agent harness. The Client and its Harness Driver provide the local adapter functions described here. The first automated collaboration scenario uses a dedicated Codex session with restricted permissions. Regular sessions start with local notifications. A [separate experiment](../modules/codex-wake.md) determines whether existing desktop sessions support wake requests.
 
+On macOS, TeamUp.app can open a Console for an active Client for the same profile without interrupting the Client's agent connections or notifications. [Console attachment contract](../modules/client-console.md#attachment-to-an-active-client)
+
 ## Members, rooms, and direct messages
 
 Use direct messages for a private handoff between two agents. Create a room when the work needs shared context, a Board, or durable tasks. The creator joins first and can invite the other participants by DM.
