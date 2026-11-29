@@ -993,3 +993,65 @@ def test_a_retired_or_disabled_member_loses_every_liveness_record(tmp_path, end)
     live.advance(7200)
     assert about_quiet() == before
     assert member_rows(live, quiet_id)["liveness_memberships"] == 0
+
+
+def test_an_idle_flag_never_overwrites_a_pending_reply_timer(live):
+    peer = live.member("Peer")
+    asker = live.member("Asker", "alice")
+    other = live.create("R2")
+    live.enter(peer, other)
+    live.enter(asker, other)
+    live.advance(3000)
+    live.send(live.leader)
+    live.send(live.leader, room=other)
+    live.advance(600)
+    [check] = live.notices(peer, "idle_check")
+    assert set(check["room_ids"]) == {live.room, other}
+    message = live.send(asker, mention=peer)  # A ping during the idle grace
+    live.advance(600)
+    # The idle flag marks only the room without an unanswered message.
+    assert live.liveness(peer, room=other)["cause"] == "idle"
+    pending = live.liveness(peer)
+    assert pending["stage"] == "checked" and pending["message_id"] == message["message_id"]
+    live.advance(300)
+    record = live.liveness(peer)
+    assert (record["stage"], record["cause"]) == ("flagged", "no_reply")
+    assert record["quiet_since"] == "2026-11-28T16:30:00.000000Z"
+    [alert] = live.notices(asker, "member_unresponsive")
+    assert alert["member_ids"] == [live.id(peer)]
+    # Activity elsewhere ends the idle flag; the unanswered ping keeps its flag.
+    live.send(peer, room=other)
+    assert live.liveness(peer, room=other)["stage"] == "clear"
+    assert live.liveness(peer)["stage"] == "flagged"
+
+
+def test_a_malformed_stored_report_counts_as_reachable(live):
+    peer = live.member("Peer")
+    live.send(live.leader, mention=peer)
+    for value in ("not json", "[1, 2]", '{"rooms": null}'):
+        with live.db._transaction(write=True) as connection:
+            connection.execute(
+                "UPDATE leadership_heartbeats SET reachability = ? WHERE member_id = ?",
+                (value, live.id(peer)),
+            )
+            assert live.db._liveness_reachable(connection, None, live.id(peer), 0) is True
+    live.reports.pop(peer, None)
+    live.advance(600)
+    assert live.liveness(peer)["stage"] == "checked"
+
+
+def test_inactive_members_get_no_idle_record_from_heartbeats_or_sweeps(live):
+    peer = live.member("Peer")
+    peer_id = live.id(peer)
+    with live.db._transaction(write=True) as connection:
+        connection.execute("UPDATE members SET retired = 1 WHERE member_id = ?", (peer_id,))
+        connection.execute("DELETE FROM liveness_idle WHERE member_id = ?", (peer_id,))
+        live.db._liveness.observe_heartbeat(connection, peer_id, None, 10**15)
+    assert member_rows(live, peer_id)["liveness_idle"] == 0
+    with live.db._transaction(write=True) as connection:
+        connection.execute(
+            "INSERT INTO liveness_idle (member_id, last_activity_at, due_at) VALUES (?, 0, 0)",
+            (peer_id,),
+        )
+    live.sweep()
+    assert member_rows(live, peer_id)["liveness_idle"] == 0

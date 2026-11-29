@@ -137,6 +137,15 @@ class NoticeStore:
                 ) WITHOUT ROWID
             """)
             db.execute("""
+                CREATE TABLE IF NOT EXISTS session_leases (
+                    harness_instance_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS console_wake_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
@@ -233,6 +242,10 @@ class NoticeStore:
             )
             self._db.execute(
                 "DELETE FROM wake_permissions WHERE harness_instance_id = ? AND session_key = ?",
+                identity,
+            )
+            self._db.execute(
+                "DELETE FROM session_leases WHERE harness_instance_id = ? AND session_key = ?",
                 identity,
             )
             self._db.execute(
@@ -582,6 +595,28 @@ class NoticeStore:
             (harness_instance_id, session_key),
         ).fetchone()
         return row and {"rooms": json.loads(row[0]), "senders": json.loads(row[1])}
+
+    def set_session_lease(self, harness_instance_id, session_key, kind, address):
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO session_leases VALUES (?, ?, ?, ?)",
+                (harness_instance_id, session_key, kind, address),
+            )
+
+    def delete_session_lease(self, harness_instance_id, session_key):
+        with self._db:
+            self._db.execute(
+                "DELETE FROM session_leases WHERE harness_instance_id = ? AND session_key = ?",
+                (harness_instance_id, session_key),
+            )
+
+    def session_leases(self):
+        return {
+            (row[0], row[1]): (row[2], row[3])
+            for row in self._db.execute(
+                "SELECT harness_instance_id, session_key, kind, address FROM session_leases"
+            )
+        }
 
     def abandon_unsettled(self, scope):
         """An attempt that never settled has an unknown result: do not repeat it."""

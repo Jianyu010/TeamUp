@@ -7008,7 +7008,12 @@ class Collaboration:
         ).fetchone()
         if row is None or row["reachability"] is None or row["observed_at"] <= now - _HEARTBEAT_MICROS:
             return True
-        return bool(json.loads(row["reachability"])["state"] == "ready")
+        try:
+            report = json.loads(row["reachability"])
+        except ValueError:
+            return True
+        # The gateway validates reports; anything else counts as no report.
+        return not isinstance(report, dict) or report.get("state", "ready") == "ready"
 
     def _liveness_presence(
         self, connection: sqlite3.Connection, room_id: str | None, member_id: str, now: int

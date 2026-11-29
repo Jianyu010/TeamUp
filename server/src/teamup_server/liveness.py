@@ -480,7 +480,7 @@ class Liveness:
         ``previous_seen`` is the heartbeat observed before this one. A gap of at
         least ``fresh_micros`` or an unreachable report restarts the window.
         """
-        if not self.policy.enabled:
+        if not self.policy.enabled or not _member_active(connection, member_id):
             return
         record = connection.execute(
             "SELECT * FROM liveness_idle WHERE member_id = ?", (member_id,)
@@ -581,7 +581,7 @@ class Liveness:
             quiet_since = None
             if not clear and row is not None:
                 quiet_since = row["pinged_at"]
-                if row["cause"] == "idle" and row["message_id"] is None:
+                if row["cause"] == "idle":
                     idle = connection.execute(
                         "SELECT last_activity_at FROM liveness_idle WHERE member_id = ?",
                         (row["member_id"],),
@@ -791,6 +791,9 @@ class Liveness:
 
     def _idle_due(self, connection: Connection, record: Any, now: int, result: SweepResult) -> None:
         member_id = record["member_id"]
+        if not _member_active(connection, member_id):
+            forget_member(connection, member_id)
+            return
         idle_after = self.policy.idle_after * _MICROS
         presence = self._host.presence(connection, None, member_id, now)
         # An idle check needs an online, reachable member; the flag after a sent check
@@ -827,9 +830,11 @@ class Liveness:
             rooms = json.loads(record["room_ids"] or "[]")
             for room_id in rooms:
                 reply = self._record(connection, room_id, member_id)
+                # A room with an unanswered message keeps its reply timer: the idle
+                # flag only marks rooms whose reply record is clear.
                 if (
                     reply is None
-                    or reply["stage"] == "flagged"
+                    or reply["stage"] != "clear"
                     or not self._room_active(connection, room_id, now)
                 ):
                     continue
