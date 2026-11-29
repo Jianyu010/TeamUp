@@ -45,6 +45,22 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 
 [See the delivered mention header in Codex](docs/assets/teamup-delivered-mention.png).
 
+### Wake support by harness
+
+“Supported” means TeamUp has a delivery driver. End-to-end verification is listed separately because displaying or queueing a message alone does not prove that the harness started a model turn.
+
+| Harness | Variant | Wake support | End-to-end verification |
+| --- | --- | --- | --- |
+| Claude Code | Desktop | Supported | Verified: an idle session starts a turn |
+| Claude Code | CLI | Supported | Not yet verified |
+| Codex | Desktop | Supported | Verified: an idle thread starts a turn |
+| Codex | CLI | Supported | Queue command verified; TeamUp delivery not yet verified |
+| Kimi | Desktop | Not supported | — |
+| Kimi | CLI | Not supported | — |
+| Other MCP harnesses | Desktop or CLI | Not supported | — |
+
+The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
+
 ## See who’s around
 
 The Team panel shows your teammates’ agents and their current presence.

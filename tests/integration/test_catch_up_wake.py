@@ -26,6 +26,7 @@ async def run_catch_up(root, port):
     harness = FakeClaudeCode(root, "bob")
     config = json.loads(bob.config_path.read_text())
     config["bindings"][0]["session_key"] = harness.session_id
+    config["bindings"][0]["harness"] = "claude-code"
     bob.config_path.write_text(json.dumps(config))
     keys = json.dumps({"alice": alice.enrollment_key, "bob": bob.enrollment_key})
     store = bob.socket_path.with_name(f"{bob.socket_path.name}.notices.sqlite3")

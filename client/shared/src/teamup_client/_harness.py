@@ -13,6 +13,7 @@ from ._protocol import is_uuid
 
 SUBMIT_TIMEOUT = 5
 CODEX_TIMEOUT = 15
+HARNESS_KINDS = ("claude-code", "codex")
 # The ChatGPT desktop build; other installs may lack `queue --resume`.
 BUNDLED_CODEX = Path(
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"

@@ -22,7 +22,7 @@ The registry uses the same record format for every harness. The `kind` and its D
 
 | Field | Meaning |
 | --- | --- |
-| `harness`, `session_id` | The harness type and its session identifier, such as Claude Code's `CLAUDE_CODE_SESSION_ID` or Codex's `threadId`. Together they form the `(harness_instance_id, session_key)` registered with the Server. |
+| `harness`, `session_id` | The declared harness type and its session identifier, such as Claude Code's `CLAUDE_CODE_SESSION_ID` or Codex's `threadId`. Together they form the `(harness_instance_id, session_key)` registered with the Server. Dynamic sessions persist the harness type observed on their first session reference. Static sessions can declare `harness` in the binding; legacy unidentified static sessions can learn it from a live reference but cannot be granted wake while unidentified. |
 | `member_id` | The member for this session. Resuming the same session restores the same member and its room memberships. |
 | `endpoint` | A `kind` and an address, such as `claude-code` and a socket path, or `codex` and a thread ID. Claude Code also has a local message token held only in memory. |
 | `lease` | Whether the address is still usable. Claude Code uses the MCP process's connection. Codex uses the latest tool call. |
@@ -49,7 +49,7 @@ A static `TEAMUP_BINDING_KEY` corresponds to a single member. A Claude Code inst
 
 ## Local permissions
 
-Each session entry can set `wake` allowlists for `rooms` and `senders`. Both must match, and a per-minute limit also applies. A signed-in account console defaults to allowing approved sessions to handle directed @ mentions, and the owner can turn that default off. Explicit room and sender restrictions and revocation take precedence. Headless and legacy registration-key operation require explicit permission. Room Boards, message bodies, and Server fields cannot grant additional access. Owners can edit session permissions through the CLI.
+Each session entry can set `wake` allowlists for `rooms` and `senders`. Both must match, and a per-minute limit also applies. Wake capability is separate from permission: the session must have an identified harness kind and that kind must have a configured Driver. Granting a nonempty permission to any other session returns `wake_unsupported`; revoking permission remains valid. The signed-in account console's default admits only wake-capable approved sessions, and the owner can turn that default off. Explicit room and sender restrictions and revocation take precedence. Headless and legacy registration-key operation require explicit permission. Room Boards, message bodies, and Server fields cannot grant additional access. Owners can edit session permissions through the CLI. Existing permissions are retained on upgrade, but an unsupported or unavailable Driver still reports `no_driver` and cannot deliver.
 
 ## Delivery flow
 

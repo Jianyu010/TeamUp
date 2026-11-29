@@ -13,7 +13,7 @@ from teamup_client.ipc import ClientError
 
 MEMBER = "00000000-0000-4000-8000-000000000001"
 REPLACEMENT = "00000000-0000-4000-8000-000000000002"
-BINDING = Binding("binding", "member-token", "codex@mac", "session")
+BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 PARAMS = {"name": "Agent", "description": "Tests a stable binding"}
 
 

@@ -19,7 +19,7 @@ from teamup_client._config import Binding, owner_key
 from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._notices import open_store
 
-BINDING = Binding("binding", "member-token", "codex@mac", "session")
+BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
 MEMBER = "00000000-0000-4000-8000-0000000000aa"
 SENDER = "00000000-0000-4000-8000-0000000000bb"
@@ -398,13 +398,14 @@ def test_no_harness_within_the_grace_period_sends_nothing(tmp_path):
 
 def test_harness_without_a_driver_sends_nothing(tmp_path):
     async def body(h):
-        h.console._set_lease(IDENTITY, Lease("unknown-kind", "address"))
+        h.console._drivers.pop("codex")
+        h.attach()
         await h.reconnect(BACKLOG, at=OFFLINE + 90)
         await h.deliver()
         return h
 
     h = scenario(tmp_path, body)
-    assert h.prompts == [] and [row["kind"] for row in h.final_notices] == ["catch_up"]
+    assert h.prompts == [] and h.final_notices == []
 
 
 def test_notice_is_recorded_and_mentions_stay_individual(tmp_path):

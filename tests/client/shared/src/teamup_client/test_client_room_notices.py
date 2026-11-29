@@ -13,7 +13,7 @@ from teamup_client._notices import NoticeStore, open_store
 from teamup_client._room_control_notices import drain_room_notices, wakes_harness
 from teamup_client.ipc import ClientError
 
-BINDING = Binding("binding", "member-token", "codex@mac", "session")
+BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
 ROOM = "00000000-0000-4000-8000-000000000001"
 DETAIL, CANDIDATES = f"/rooms/{ROOM}", f"/rooms/{ROOM}/leadership/candidates"
@@ -345,7 +345,7 @@ def test_lease_replaced_during_candidate_read_submits_nothing(tmp_path):
         class Replaced(Server):
             async def request(self, method, path, token, *, query=None):
                 if path == CANDIDATES:
-                    console._set_lease(IDENTITY, Lease("claude-code", "/other/socket", "t"))
+                    console._set_lease(IDENTITY, Lease("codex", "other-thread"))
                 return await super().request(method, path, token, query=query)
 
         server = Replaced({DETAIL: ACTIVE, CANDIDATES: RANKING})
