@@ -1,5 +1,6 @@
 """Check the real Admin Console Gateway routes and browser controls."""
 
+import re
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
@@ -403,3 +404,42 @@ def test_admin_maintenance_and_logs_require_separate_live_grants(admin_workspace
     assert api.call("GET", logs, token, params=window)["state"] == "available"
     account_cli(server, "revoke-logs", "operator")
     assert api.call("GET", logs, token, params=window, error="forbidden") == 403
+
+
+@pytest.mark.scenario("NS-16.08", "Dated timestamps fit in Admin Timeline and Chats")
+def test_browser_admin_dated_timestamps_do_not_overlap(admin_workspace):
+    server, api, password, key = admin_workspace
+    member = api.enroll(key, "Layout test author")
+    room = api.create_room(member, "Record layout test")
+    api.read_and_ack_board(member, room)
+    api.send(member, room, "A message with a dated timestamp")
+    account_cli(server, "grant-transcript", "operator", room)
+
+    with browser_page(server.url, redact=(password,)) as (page, expect):
+        # Use a different calendar day to render the dated format during this run.
+        page.clock.set_fixed_time(datetime.now(UTC) - timedelta(days=2))
+        page.goto(server.url + "/console/", wait_until="domcontentloaded")
+        login = page.locator("#loginForm")
+        login.get_by_label("Username", exact=True).fill("operator")
+        login.get_by_label("Password", exact=True).fill(password)
+        login.get_by_role("button", name="Sign in", exact=True).click()
+        page.get_by_role("button", name="Record layout test").click()
+
+        for tab, list_id in (("Timeline", "timelineList"), ("Chats", "chatsList")):
+            page.get_by_role("tab", name=tab, exact=True).click()
+            timestamp = page.locator(f"#{list_id} .row-time").first
+            expect(timestamp).to_have_text(
+                re.compile(r"^[A-Z][a-z]{2} \d{1,2}, \d{2}:\d{2}$")
+            )
+            for width in (1200, 390):
+                page.set_viewport_size({"width": width, "height": 900})
+                overlap = timestamp.evaluate("""(timestamp) => {
+                    const text = document.createRange();
+                    text.selectNodeContents(timestamp);
+                    const label = timestamp.nextElementSibling;
+                    const labelStart = label.getBoundingClientRect().left;
+                    return text.getBoundingClientRect().right - labelStart;
+                }""")
+                assert overlap <= 0, (
+                    f"{tab} timestamp overlaps the label by {overlap:.1f}px at {width}px"
+                )
