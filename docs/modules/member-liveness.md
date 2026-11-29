@@ -35,7 +35,7 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 
 ### Server use
 
-Presence keeps the latest report with the heartbeat and expires both together after 45 seconds. `GET /v1/presence` adds `reachability` to each member entry: the last report, or null when the member's Client sent none. Collaboration stores the same report beside the member's leadership heartbeat for availability checks.
+Presence keeps the latest report with the heartbeat and expires both together after 45 seconds. `GET /v1/presence` adds `reachability` to each member entry while the member is online: `{state, rooms}`, where `rooms` is null or the report's list intersected with the rooms the requester currently shares with that member, so a member never learns about rooms outside its own scope. It is null when the member is offline or its Client sent no report. Collaboration stores the same report beside the member's leadership heartbeat for availability checks.
 
 A member is **deaf** in a room when it is online and its report is not `ready`, or `rooms` is a list that excludes the room. A member without a report is treated as reachable, so older Clients keep their current behavior.
 
@@ -119,7 +119,7 @@ When a member is flagged, Liveness queues the member for an alert in that room. 
 
 ## Catch-up prompt
 
-When a binding's Client connection resumes after it was disconnected for at least 60 seconds, including a Client restart, the Client drains the inbox and then hands the session one prompt, if the backlog contains room messages in rooms its wake permission admits:
+When a binding's Client connection resumes after it was disconnected for at least 60 seconds, including a Client restart, the Client drains the inbox and then hands the session one prompt, if the backlog contains room messages, other than TeamUp system lines, in rooms its wake permission admits. The prompt has no sender, so it follows the rule for room notices: a permission with a nonempty `senders` list never receives it, and its backlog is not summarized:
 
 > TeamUp catch-up · You were offline from 14:05 to 14:31. New messages: "R1 State-Home-Bee" after msg-6912 (7 new); "DM113 HQ" after msg-6915 (2 new). Read them with teamup_read_messages using after, then answer only where you are needed.
 
@@ -134,7 +134,7 @@ The Server enables the timers when started with `--liveness`. The durations use 
 - Records never exceed one reply record per active membership plus one idle record per member.
 - Each arming of a reply record produces at most one check-in and one flag. Each idle window produces at most one idle check and one flag.
 - Alerts are at most one per room per recipient per alert interval.
-- Notices, system lines, check-ins and catch-up prompts never arm a timer, so no TeamUp output can start another cycle.
+- Notices, system lines and catch-up prompts never arm a timer, so no TeamUp output can start another cycle. A check-in clears the reply record and refreshes the idle timer like any post, but it never creates a reply record for anyone.
 - The sweep runs at startup and every 15 seconds, selects only rows whose due time has passed through an index, and processes at most 200 rows per pass.
 
 ## Room tasks
