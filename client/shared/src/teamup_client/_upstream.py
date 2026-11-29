@@ -6,7 +6,7 @@ from typing import Protocol
 import httpx
 
 from ._local import LocalError, private_forward_socket
-from ._protocol import decode_json, is_integer, is_secret
+from ._protocol import decode_json, is_integer, is_secret, is_string
 from .ipc import ClientError
 
 
@@ -57,6 +57,24 @@ def _status_error(response, *, member_auth):
     except (KeyError, TypeError, ValueError, RecursionError):
         pass
     return unavailable()
+
+
+async def console_account_owner(request, token, *, include_session_status=False):
+    query = {"include_owner": "true"}
+    if include_session_status:
+        query["include_session_status"] = "true"
+    try:
+        capabilities = await request(
+            "GET", "/auth/capabilities", token, query=query, member_auth=False,
+        )
+    except ClientError as error:
+        if error.code != "not_found":
+            raise
+        return None
+    owner = capabilities.get("owner_id")
+    if "owner_id" in capabilities and not is_string(owner, 256):
+        raise unavailable()
+    return owner
 
 
 REQUEST_POOL_COUNT = 8
@@ -150,6 +168,10 @@ class Upstream:
                 json=body,
             )
         except httpx.HTTPError:
+            raise unavailable() from None
+        except RuntimeError:
+            if not client.is_closed:
+                raise
             raise unavailable() from None
         if response.status_code == 404 and method == "GET" and path == "/version":
             return {}  # Older Servers have no build metadata endpoint.

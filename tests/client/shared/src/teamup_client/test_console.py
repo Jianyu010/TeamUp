@@ -1304,3 +1304,15 @@ def test_focused_room_workspace_preserves_joined_leadership_and_lease_metadata()
         assert result["rooms"][0]["leadership_epoch"] == 7
 
     asyncio.run(scenario())
+
+
+def test_account_check_can_recover_after_transport_closes():
+    async def scenario():
+        client = httpx.AsyncClient(base_url="http://127.0.0.1:1", trust_env=False)
+        await client.aclose()
+        transport = ServerTransport([client], client)
+        with pytest.raises(ClientError) as failed:
+            await transport.request("GET", "/auth/capabilities", "fixture", member_auth=False)
+        assert failed.value.code == "unavailable"
+
+    asyncio.run(scenario())

@@ -26,6 +26,7 @@ from .ipc import ClientError
 
 CONSOLE_REQUEST_SECONDS = 18
 CONSOLE_LOGIN_SECONDS = 15
+ACCOUNT_CHECK_SECONDS = 4
 WORKSPACE_RESPONSE_RESERVE_SECONDS = 0.5
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -57,7 +58,7 @@ CSP = (
 
 
 class ConsoleSession:
-    def __init__(self, reader, sign_in, remember_scope, offline_cache=None):
+    def __init__(self, reader, sign_in, remember_scope, offline_cache=None, *, verify_saved_account=None):
         self.reader = reader
         self.remember_scope = remember_scope
         self._sign_in = sign_in
@@ -68,18 +69,56 @@ class ConsoleSession:
         self._account = None
         self._scopes = None
         self._view_revision = 0
-        self._renew_offline = False
         self._needs_reauthentication = False
+        self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
         self._sync = None
+        self._verify_saved_account = verify_saved_account
+        self._saved_account_check = None
+        self._writes = set()
 
     def status(self):
-        return {"state": "ready" if self.reader is not None else "sign_in_required"}
+        ready = self.reader is not None and not self._needs_reauthentication
+        return {"state": "ready" if ready else "sign_in_required"}
+
+    def _signed_out(self):
+        result = {"state": "sign_in_required"}
+        if self._sign_out_reason:
+            result["reason"] = self._sign_out_reason
+        return result
+
+    def _reset_workspace_refresh(self):
+        task, self._sync = self._sync, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    def _end_session(self, reason):
+        self._reset_workspace_refresh()
+        self.reader = None
+        self.connection = "connecting"
+        self._needs_reauthentication = False
+        self._sign_out_reason = reason
+        self._view_revision += 1
+        for task in self._writes:
+            task.cancel()
+        if reason is not None:
+            self.cache.record_sign_out(self.remember_scope, reason)
+        else:
+            self.cache.forget()
+
+    def _end_if_offline_expired(self, grant):
+        if (self.cache and not self._sign_out_reason and self.connection != "live"
+                and self.cache.expired(grant, self.remember_scope)):
+            self._end_session("offline_expired")
 
     async def login(
         self, username, password, *, private=False, remember_scope=None,
         remember_offline=False, grant=None,
     ):
         async with self._lock:
+            if remember_scope is not None:
+                self._end_if_offline_expired(grant)
+                if self._sign_out_reason:
+                    return self._signed_out()
             if self.reader is not None and (not self.cache or self.connection != "connecting"):
                 return self.status()
             if self._sign_in is None:
@@ -92,16 +131,20 @@ class ConsoleSession:
             self._login_task = asyncio.current_task()
             try:
                 async with asyncio.timeout(CONSOLE_LOGIN_SECONDS):
+                    if remember_scope is not None and self.reader is None and self._verify_saved_account:
+                        await asyncio.shield(self._probe_saved_account())
+                        if self._sign_out_reason:
+                            return self._signed_out()
                     authenticated = await self._sign_in(username, password, remember_scope)
                     if self.cache is None:
                         reader, authenticated_scope = authenticated
                     else:
-                        reader, authenticated_scope, profile_credential = authenticated
-                        owner = await reader.verify_console_account()
+                        reader, authenticated_scope, profile_credential, owner = authenticated
             except ClientError as error:
+                if error.code == "session_revoked" and self.cache:
+                    self._end_session("session_revoked")
+                    return self._signed_out()
                 if error.code in {"unauthorized", "invalid_request"}:
-                    if self.cache and remember_scope is not None and grant is not None:
-                        self.cache.forget(grant)
                     return {"state": "wrong_credentials"}
                 if error.code == "rate_limited":
                     return {"state": "rate_limited"}
@@ -114,78 +157,105 @@ class ConsoleSession:
                 return {"state": "unavailable"}
             finally:
                 self._login_task = None
+            if remember_scope is not None:
+                self._end_if_offline_expired(grant)
+                if self._sign_out_reason:
+                    return self._signed_out()
+            self._reset_workspace_refresh()
             self.reader = reader
+            self._needs_reauthentication = False
+            self._sign_out_reason = None
             result = self.status()
             if self.cache:
                 self._account = owner
-                self._needs_reauthentication = False
-                self._renew_offline = False
                 self.connection = "updating"
                 self._view_revision += 1
                 if private and remember_offline and owner and authenticated_scope == self.remember_scope:
                     result["offline_grant"] = self.cache.issue(
                         authenticated_scope, owner, grant, profile_credential=profile_credential,
                     )
-                    self._renew_offline = True
                 else:
                     self.cache.forget()
+                self.cache.clear_sign_out()
             if private:
                 result["authenticated_scope"] = authenticated_scope
             return result
 
     def _cached_view(self, path, query, grant):
         admission = self.cache.admission(grant, self.remember_scope)
-        if admission is None:
-            if path == "/api/workspace" and self.reader is not None and self.connection == "updating":
-                return {"rooms": [], "sessions": [], "connection": "updating"}
-            return {
-                "state": "sign_in_required",
-                **({"reauthenticate": True} if path == "/api/workspace" and self._needs_reauthentication else {}),
-            }
-        result = self.cache.view(grant, self.remember_scope, path, query)
-        if path == "/api/workspace":
-            return {
-                **(result or {"rooms": [], "sessions": []}),
-                "connection": self.connection,
-                "last_synced_at": self.cache.last_synced_at(),
-                "offline_expires_at": admission[1],
-            }
-        return result or {"state": "unavailable"}
+        if path != "/api/workspace":
+            if admission is None:
+                return {"state": "sign_in_required"}
+            return self.cache.view(grant, self.remember_scope, path, query) or {"state": "unavailable"}
+        self._end_if_offline_expired(grant)
+        if self._sign_out_reason:
+            return self._signed_out()
+        if admission is None and self.reader is None:
+            return {"state": "sign_in_required"}
+        result = self.cache.view(grant, self.remember_scope, path, query) if admission else None
+        snapshot = {
+            **(result or {"rooms": [], "sessions": []}),
+            "connection": self.connection,
+        }
+        if admission is not None:
+            snapshot.update(last_synced_at=self.cache.last_synced_at(), offline_expires_at=admission[1])
+        if self._needs_reauthentication:
+            snapshot["reauthenticate"] = True
+        return snapshot
+
+    def _probe_saved_account(self):
+        if self._saved_account_check is None or self._saved_account_check.done():
+            self._saved_account_check = asyncio.create_task(self._check_saved_account())
+        return self._saved_account_check
+
+    async def _check_saved_account(self):
+        try:
+            async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
+                await self._verify_saved_account()
+        except ClientError as error:
+            if self.reader is None and self._sign_out_reason is None and error.code == "session_revoked":
+                self._end_session("session_revoked")
+        except OSError:
+            pass
 
     async def _check_account(self, reader):
         try:
-            async with asyncio.timeout(4):
-                owner = await reader.verify_console_account()
-            if reader is not self.reader:
-                return False
-            if owner != self._account:
-                raise ClientError("unauthorized", "Console account changed")
-        except ClientError as error:
+            async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
+                owner = await reader.verify_console_account(include_session_status=True)
+            if owner is None and self._account is not None:
+                raise ClientError("unavailable", "The Server did not confirm the account")
+        except (ClientError, OSError) as error:
             if reader is self.reader:
-                self.connection = "connecting"
-                self._view_revision += 1
-                if error.code in {"unauthorized", "forbidden"}:
-                    self.reader = None
-                    self._needs_reauthentication = True
-                    self.cache.forget()
+                if isinstance(error, ClientError) and error.code == "session_revoked":
+                    self._end_session("session_revoked")
+                else:
+                    self.connection = "connecting"
+                    self._view_revision += 1
+                    if isinstance(error, ClientError) and error.code in {"session_expired", "unauthorized", "forbidden"}:
+                        self._needs_reauthentication = True
             return False
-        except (TimeoutError, OSError):
-            if reader is self.reader:
-                self.connection = "connecting"
-                self._view_revision += 1
+        if reader is not self.reader:
             return False
+        if owner != self._account:
+            self._end_session(None)
+            return False
+        self._needs_reauthentication = False
         return True
 
     async def _refresh_desktop_workspace(self, reader):
         if not await self._check_account(reader):
             return None
         revision = self._view_revision
-        snapshot = await reader.workspace(
-            directory_deadline=asyncio.get_running_loop().time() + 10
-        )
+        try:
+            snapshot = await reader.workspace(
+                directory_deadline=asyncio.get_running_loop().time() + 10,
+                require_confirmed_bindings=True,
+            )
+        except (ClientError, OSError):
+            snapshot = None
         if reader is not self.reader or revision != self._view_revision:
             return None
-        if any(item["state"] == "unavailable" for item in snapshot["sessions"]):
+        if snapshot is None or any(item["state"] == "unavailable" for item in snapshot["sessions"]):
             self.connection = "connecting"
             self._view_revision += 1
             return None
@@ -198,15 +268,20 @@ class ConsoleSession:
         if reset:
             self._view_revision += 1
         self._scopes = scopes
-        self.cache.commit_workspace(snapshot, reset=reset, renew=self._renew_offline)
-        self._renew_offline = False
+        self.cache.commit_workspace(snapshot, reset=reset, owner=self._account, scope=self.remember_scope)
         self.connection = "live"
-        return {**snapshot, "connection": "live"}
+        return {**snapshot, "connection": "live"}, self._view_revision
 
     async def desktop_workspace(self, grant):
+        self._end_if_offline_expired(grant)
+        if self._sign_out_reason:
+            return self._signed_out()
         reader = self.reader
         if reader is None:
-            return self._cached_view("/api/workspace", "", grant)
+            snapshot = self._cached_view("/api/workspace", "", grant)
+            if self._verify_saved_account and "offline_expires_at" in snapshot:
+                self._probe_saved_account()
+            return snapshot
         if self._sync is None:
             if self.connection == "updating":
                 snapshot = self._cached_view("/api/workspace", "", grant)
@@ -220,11 +295,19 @@ class ConsoleSession:
             self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader))
         task = self._sync
         try:
-            snapshot = await asyncio.shield(task)
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled() or self._sync is task:
+                raise
+            result = None
         finally:
             if task.done() and self._sync is task:
                 self._sync = None
-        return snapshot or self._cached_view("/api/workspace", "", grant)
+        if result is not None and reader is self.reader and self.connection == "live":
+            snapshot, revision = result
+            if revision == self._view_revision:
+                return snapshot
+        return self._cached_view("/api/workspace", "", grant)
 
     async def desktop_read(self, reader, path, query, grant, operation):
         if self.connection != "live" or reader is None or reader is not self.reader:
@@ -242,6 +325,10 @@ class ConsoleSession:
         if self._view_revision != revision:
             return {"state": "unavailable"}
         if path in OFFLINE_VIEWS:
+            if snapshot.get("state") == "unavailable":
+                self.connection = "connecting"
+                self._view_revision += 1
+                return self._cached_view(path, query, grant)
             if snapshot.get("state") == "ready":
                 self.cache.save(path, query, snapshot)
             else:
@@ -262,7 +349,16 @@ class ConsoleSession:
                 self.connection == "live" and reader is self.reader
                 and await self._check_account(reader) and self.connection == "live"
             ):
-                return await operation
+                task = asyncio.create_task(operation)
+                self._writes.add(task)
+                try:
+                    return await task
+                except asyncio.CancelledError:
+                    if reader is not self.reader:
+                        return {"state": "unavailable"}
+                    raise
+                finally:
+                    self._writes.discard(task)
             return {"state": "offline"}
         finally:
             operation.close()
@@ -274,9 +370,10 @@ class ConsoleSession:
 
     async def close(self):
         self._sign_in = None
-        if self._sync is not None:
-            self._sync.cancel()
-            await asyncio.gather(self._sync, return_exceptions=True)
+        background = [task for task in (self._sync, self._saved_account_check, *self._writes) if task is not None]
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         if self._login_task is not None:
             task = self._login_task
             task.cancel()
@@ -623,6 +720,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ready": 200,
                     "offline": 409,
+                    "sign_in_required": 409,
                     "unauthorized": 401,
                     "wrong_credentials": 401,
                     "rate_limited": 429,
@@ -808,6 +906,7 @@ async def desktop_console(profile):
     async with AsyncExitStack() as listeners:
         async def open_console(
             requested_profile, reader, *, sign_in=None, remember_scope=None, offline_cache=None,
+            verify_saved_account=None,
         ):
             nonlocal endpoint
             if requested_profile != profile:
@@ -819,7 +918,7 @@ async def desktop_console(profile):
                     try:
                         endpoint = await listeners.enter_async_context(serve_console(
                             reader, sign_in=sign_in, desktop=True, remember_scope=remember_scope,
-                            offline_cache=offline_cache,
+                            offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -834,11 +933,14 @@ async def desktop_console(profile):
 
 @asynccontextmanager
 async def serve_console(
-    reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None, offline_cache=None
+    reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
+    offline_cache=None, verify_saved_account=None,
 ):
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
-    session = ConsoleSession(reader, sign_in, remember_scope, offline_cache)
+    session = ConsoleSession(
+        reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
+    )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
     )

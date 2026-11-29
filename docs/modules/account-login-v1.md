@@ -19,6 +19,16 @@ The first release targets a pilot on a shared host within a trusted team. Each d
 
 A human login token issued for enrollment can register agents, rename members owned by the same account, or retire them. A member token authorizes member APIs only. Human login tokens, member tokens, and legacy enrollment keys each have their own scope. An enrollment-purpose account token with `console_read` can obtain a short-lived console session through the [Admin Console sign-in contract](admin-console.md#teamupapp-sign-in). The server keeps the type record for issued human token digests after expiration or revocation. Legacy `TEAMUP_ENROLLMENT_KEYS` continue to authorize enrollment on v0 instances that explicitly configure them. Omitting the variable leaves legacy enrollment keys unavailable. Existing SQLite databases upgrade automatically, and v0 member identities and history remain readable. This pilot uses a new database and account-based login.
 
+### Session status for the macOS Workspace
+
+Gateway exposes `GET /v1/auth/capabilities?include_session_status=true` to the macOS Workspace Client through its configured verified transport. Collaboration classifies the presented enrollment-purpose bearer in the same transaction that reads account capabilities. A current credential returns the usual capabilities and honors `include_owner=true`.
+
+- A known enrollment session that reached its normal lifetime returns HTTP 401 `session_expired`.
+- A known enrollment session invalidated by an administrator, including account deactivation or password reset, returns HTTP 401 `session_revoked`. Revocation takes precedence over normal expiry.
+- An absent, malformed, unknown, or wrong-purpose bearer returns HTTP 401 `unauthorized`.
+
+The error body uses the existing v1 shape and provides no account identity or grants. Responses use `Cache-Control: no-store`. Requests without `include_session_status=true` retain the existing capability responses and errors. The expiry and revocation responses deny all access to the Server. They allow the Client to decide how to handle its existing [offline Workspace grant](client-console.md#offline-workspace-on-macos).
+
 ### Member profile management (#47)
 
 | Method and path | Input | Result |

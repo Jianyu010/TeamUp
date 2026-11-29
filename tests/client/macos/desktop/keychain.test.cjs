@@ -127,3 +127,13 @@ test("Keychain re-encrypts a credential after the OS rotates its key", async (t)
   assert.deepEqual(await keychain.get(profile), credentials);
   assert.notDeepEqual(await readFile(item), previous);
 });
+
+
+test("Keychain stores an offline grant without keeping a rejected password", async (t) => {
+  const {directory, keychain} = await fakeKeychain(t);
+  const profile = join(directory, "profile.json");
+  const record = {scope: "synthetic-server-scope", offlineGrant: "a".repeat(43)};
+  await keychain.put(profile, record);
+  assert.deepEqual(await keychain.get(profile), record);
+  await assert.rejects(keychain.put(profile, {...record, username: "partial"}));
+});

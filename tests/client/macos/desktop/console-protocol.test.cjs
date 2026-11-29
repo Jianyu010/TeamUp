@@ -408,6 +408,8 @@ test("cached Workspace is available while saved sign-in waits for the tunnel", a
   const grant = "c".repeat(43);
   let answerLogin;
   let announceLogin;
+  let workspaceStatus = 200;
+  let workspaceSnapshot = {connection: "connecting", rooms: [], sessions: []};
   const loginStarted = new Promise((resolve) => { announceLogin = resolve; });
   const directory = await mkdtemp("/tmp/teamup-console-");
   const loginSocket = join(directory, "login.sock");
@@ -415,7 +417,8 @@ test("cached Workspace is available while saved sign-in waits for the tunnel", a
     response.setHeader("Content-Type", "application/json");
     if (request.url === "/api/workspace") {
       assert.equal(request.headers["x-teamup-offline-grant"], grant);
-      response.end(JSON.stringify({connection: "connecting", rooms: [], sessions: []}));
+      response.writeHead(workspaceStatus);
+      response.end(JSON.stringify(workspaceSnapshot));
     } else if (request.method === "GET") {
       response.end(JSON.stringify({state: "sign_in_required", remember_scope: scope, offline_supported: true}));
     } else {
@@ -449,6 +452,72 @@ test("cached Workspace is available while saved sign-in waits for the tunnel", a
     headers: {"X-TeamUp-Offline-Grant": "renderer-supplied"},
   }));
   assert.deepEqual(await response.json(), {connection: "connecting", rooms: [], sessions: []});
+  workspaceStatus = 409;
+  workspaceSnapshot = {state: "sign_in_required", reason: "offline_expired"};
+  const expired = await handle(consoleRequest("/api/workspace"));
+  assert.equal(expired.status, 409);
+  assert.deepEqual(await expired.json(), workspaceSnapshot);
   answerLogin();
   await restoring;
+});
+
+
+test("a rejected renewal keeps the scoped offline grant across app restarts", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const scope = "b".repeat(64);
+  const grant = "c".repeat(43);
+  let saved = {username: "alice", password: "fixture", scope, offlineGrant: grant};
+  let state = "ready";
+  let attempts = 0;
+  let resolveSaved;
+  const rewritten = new Promise((resolve) => { resolveSaved = resolve; });
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const loginSocket = join(directory, "login.sock");
+  const server = http.createServer(async (request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/api/workspace") {
+      assert.equal(request.headers["x-teamup-offline-grant"], grant);
+      response.end(JSON.stringify({
+        connection: "connecting", reauthenticate: true,
+        offline_expires_at: Math.floor(Date.now() / 1000) + 60,
+        rooms: [{id: "cached-room"}], sessions: [],
+      }));
+    } else if (request.method === "GET") {
+      response.end(JSON.stringify({state, remember_scope: scope, offline_supported: true}));
+    } else {
+      for await (const _chunk of request) { /* Drain the fixture request. */ }
+      attempts++;
+      response.writeHead(401);
+      response.end(JSON.stringify({state: "wrong_credentials"}));
+    }
+  });
+  server.listen(loginSocket);
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await rm(directory, {recursive: true});
+  });
+  const keychain = {
+    get: async () => saved,
+    put: async (_profile, record) => { saved = record; resolveSaved(); },
+    forget: async () => { saved = null; },
+  };
+  const endpoint = {port: 1234, token, loginSocket};
+  const login = createDesktopLogin(keychain, "/profile.json");
+  const handle = createConsoleHandler(assets, () => endpoint, undefined, login);
+  await login.restore(endpoint);
+  state = "sign_in_required";
+  const response = await handle(consoleRequest("/api/workspace"));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).rooms, [{id: "cached-room"}]);
+  await Promise.race([rewritten, new Promise((_, reject) => {
+    const deadline = setTimeout(() => reject(new Error("Saved renewal did not preserve the grant")), 1000);
+    deadline.unref();
+  })]);
+  assert.deepEqual(saved, {scope, offlineGrant: grant});
+  const reopened = createDesktopLogin(keychain, "/profile.json");
+  await reopened.restore(endpoint);
+  assert.equal(reopened.grant(endpoint), grant);
+  assert.equal(attempts, 1);
 });

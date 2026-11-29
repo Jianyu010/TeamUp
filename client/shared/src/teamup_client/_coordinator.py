@@ -23,7 +23,7 @@ from ._room_control_notices import (
     wakes_harness,
 )
 from ._task_notices import drain_task_reminders
-from ._upstream import unavailable
+from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 
 ROLE = partial(is_string, limit=200)
@@ -464,22 +464,12 @@ class Coordinator:
                 self._account_verified = True
         return self._account_owner
 
-    async def verify_console_account(self):
+    async def verify_console_account(self, *, include_session_status=False):
         if not self._signed_in_console:
             return None
-        try:
-            capabilities = await self._upstream.request(
-                "GET", "/auth/capabilities", self._account_token,
-                query={"include_owner": "true"}, member_auth=False,
-            )
-        except ClientError as exc:
-            if exc.code != "not_found":
-                raise
-            return None
-        owner_id = capabilities.get("owner_id")
-        if "owner_id" in capabilities and not is_string(owner_id, 256):
-            raise unavailable()
-        return owner_id
+        return await console_account_owner(
+            self._upstream.request, self._account_token, include_session_status=include_session_status,
+        )
 
     async def verify_console_bindings(self):
         """Populate the first workspace with bindings checked at sign-in."""
@@ -1319,6 +1309,13 @@ class Coordinator:
             for session in self._sessions.values():
                 session.harness_changed.set()
         return {"state": "ready", "enabled": enabled}
+
+    def console_bindings_pending(self) -> bool:
+        return any(
+            session.member_id is not None and not session.identity_ready.is_set()
+            and not session.inconsistent and not self._suspended(session)
+            for session in self._sessions.values()
+        )
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
         """Expose approved sessions to the Client-owned read projection."""

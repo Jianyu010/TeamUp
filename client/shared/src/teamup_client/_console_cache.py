@@ -10,7 +10,7 @@ from hashlib import sha256
 
 from ._local import private_directory, private_file
 
-GRANT_SECONDS = 3600
+GRANT_SECONDS = 72 * 60 * 60
 MAX_PAGES = 32
 MAX_PAGE_BYTES = 512 * 1024
 OFFLINE_VIEWS = frozenset(("/api/workspace", "/api/room", "/api/tasks", "/api/task-events"))
@@ -39,6 +39,10 @@ def open_console_cache(socket_path, *, clock=time.time):
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 fingerprint TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sign_out (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                scope TEXT NOT NULL, reason TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS views (
                 path TEXT NOT NULL, query TEXT NOT NULL, content TEXT NOT NULL,
                 viewed INTEGER NOT NULL, UNIQUE (path, query)
@@ -52,11 +56,18 @@ class ConsoleCache:
         self._db = db
         self._clock = clock
 
-    def admission(self, grant, scope):
-        row = self._db.execute(
+    def _matching_grant(self, grant, scope):
+        return self._db.execute(
             "SELECT owner, issued FROM admission WHERE digest = ? AND scope = ?",
             (_digest(grant), scope),
         ).fetchone()
+
+    def expired(self, grant, scope):
+        row = self._matching_grant(grant, scope)
+        return row is not None and self._clock() >= row[1] + GRANT_SECONDS
+
+    def admission(self, grant, scope):
+        row = self._matching_grant(grant, scope)
         if row is not None:
             owner, issued = row
             if issued <= self._clock() < issued + GRANT_SECONDS:
@@ -91,13 +102,30 @@ class ConsoleCache:
                 self._db.execute("DELETE FROM views")
             self._set_profile(credential)
 
-    def commit_workspace(self, value, *, reset, renew):
+    def commit_workspace(self, value, *, reset, owner, scope):
+        now = int(self._clock())
         with self._db:
             if reset:
                 self._db.execute("DELETE FROM views")
-            if renew:
-                self._db.execute("UPDATE admission SET issued = ?", (int(self._clock()),))
+            self._db.execute(
+                "UPDATE admission SET issued = ? WHERE owner = ? AND scope = ? AND issued <= ?",
+                (now, owner, scope, now),
+            )
             self._save("/api/workspace", "", value)
+
+    def record_sign_out(self, scope, reason):
+        with self._db:
+            self._db.execute("DELETE FROM admission")
+            self._db.execute("DELETE FROM views")
+            self._db.execute("INSERT OR REPLACE INTO sign_out VALUES (1, ?, ?)", (scope, reason))
+
+    def sign_out_reason(self, scope):
+        row = self._db.execute("SELECT reason FROM sign_out WHERE scope = ?", (scope,)).fetchone()
+        return row[0] if row else None
+
+    def clear_sign_out(self):
+        with self._db:
+            self._db.execute("DELETE FROM sign_out")
 
     def forget(self, grant=None):
         with self._db:

@@ -36,6 +36,40 @@ def test_admin_capabilities_follow_current_grants_and_session_purpose(tmp_path):
         )
 
 
+def test_account_session_status_distinguishes_expiry_from_revocation(tmp_path, monkeypatch):
+    db = tmp_path / "teamup.db"
+    clock = 1_800_000_000
+    monkeypatch.setattr("teamup_server.collaboration.time", lambda: clock)
+    owner = Collaboration(db, {})
+    owner.create_account("alice", PASSWORD)
+    with TestClient(create_app(db)) as client:
+        enrollment = auth(login(client, "alice", PASSWORD).json()["access_token"])
+        console = auth(owner.login("alice", PASSWORD, "console")["access_token"])
+        path = "/v1/auth/capabilities"
+        query = {"include_owner": "true", "include_session_status": "true"}
+        live = client.get(path, params=query, headers=enrollment)
+        assert live.status_code == 200 and live.json()["owner_id"]
+        clock += 8 * 60 * 60
+        expired = client.get(path, params=query, headers=enrollment)
+        assert expired.status_code == 401
+        assert expired.json()["error"]["code"] == "session_expired"
+        assert expired.headers["cache-control"] == "no-store"
+        assert client.get(path, headers=enrollment).json()["error"]["code"] == "unauthorized"
+
+        owner.reset_account_password("alice", NEW_PASSWORD)
+        revoked = client.get(path, params=query, headers=enrollment)
+        assert revoked.status_code == 401
+        assert revoked.json()["error"]["code"] == "session_revoked"
+        assert revoked.headers["cache-control"] == "no-store"
+        renewed = auth(login(client, "alice", NEW_PASSWORD).json()["access_token"])
+        owner.disable_account("alice")
+        assert client.get(path, params=query, headers=renewed).json()["error"]["code"] == "session_revoked"
+        for headers in ({}, console, auth(credential("agent"))):
+            rejected = client.get(path, params=query, headers=headers)
+            assert rejected.status_code == 401
+            assert rejected.json()["error"]["code"] == "unauthorized"
+
+
 def test_account_admin_manages_standard_credentials_and_keeps_own_grant(tmp_path):
     db = tmp_path / "teamup.db"
     owner = Collaboration(db, {})

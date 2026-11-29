@@ -2134,9 +2134,16 @@ class Collaboration:
                 )
             return {"accounts": accounts}
 
-    def account_capabilities(self, token: str, *, include_owner: bool = False) -> dict:
+    def account_capabilities(
+        self, token: str, *, include_owner: bool = False, include_session_status: bool = False
+    ) -> dict:
         with self._transaction() as connection:
-            owner_id = self._enrollment_owner(connection, token, allow_legacy=False)
+            session = self._enrollment_session(
+                connection, _credential_digest(token), include_session_status=include_session_status
+            )
+            if session is None:
+                raise CollaborationError("unauthorized")
+            owner_id = session["owner_id"]
             console_read = connection.execute(
                 "SELECT 1 FROM operator_grants WHERE owner_id = ? AND scope = 'console_read'",
                 (owner_id,),
@@ -2387,7 +2394,7 @@ class Collaboration:
 
     @staticmethod
     def _enrollment_session(
-        connection: sqlite3.Connection, digest: bytes | None
+        connection: sqlite3.Connection, digest: bytes | None, *, include_session_status: bool = False
     ) -> sqlite3.Row | None:
         session = connection.execute(
             """
@@ -2397,12 +2404,14 @@ class Collaboration:
             """,
             (digest,),
         ).fetchone()
-        if session is not None and (
-            session["disabled"]
-            or session["expires_at"] <= int(time())
-            or session["purpose"] != "enrollment"
-        ):
+        if session is None:
+            return None
+        if session["purpose"] != "enrollment":
             raise CollaborationError("unauthorized")
+        if session["disabled"] or session["expires_at"] == 0:
+            raise CollaborationError("session_revoked" if include_session_status else "unauthorized")
+        if session["expires_at"] <= int(time()):
+            raise CollaborationError("session_expired" if include_session_status else "unauthorized")
         return session
 
     def _enrollment_owner(

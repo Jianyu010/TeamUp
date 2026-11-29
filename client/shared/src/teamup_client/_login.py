@@ -12,13 +12,16 @@ from ._config import (
 from ._upstream import connect
 
 
-async def sign_in_profile(path, profile, authenticate, username, password):
+async def sign_in_profile(path, profile, authenticate, username, password, *, prepare=None):
     """Authenticate and update the profile while its process holds the lock."""
     config, data, contents = profile
     verify_config_unchanged(path, contents)
     token = await authenticate(username, password)
+    updated = replace(config, account_token=token, enrollment_key=None)
+    if prepare is not None:
+        await prepare(updated)
     save_account_token(path, config, data, contents, token)
-    return replace(config, account_token=token, enrollment_key=None)
+    return updated
 
 
 async def _terminal_login(path, profile, username, password):

@@ -22,7 +22,10 @@
       </div>
     </header>
 
-    <p id="cached-view-status" class="cached-view-status" hidden></p>
+    <p id="cached-view" class="cached-view-status" hidden>
+      <span id="cached-view-status"></span>
+      <button id="offline-sign-in" type="button" hidden>Sign in</button>
+    </p>
 
     <section id="sign-in" class="sign-in" aria-labelledby="sign-in-title" hidden>
       <form id="sign-in-form">
@@ -32,6 +35,7 @@
         <label id="remember-login-label" class="checkbox-label" hidden><input id="remember-login" type="checkbox"> Remember me on this Mac</label>
         <p class="muted">Room mentions can wake approved sessions that have no saved wake rule. Change the default in Workspace.</p>
         <button id="sign-in-submit" type="submit">Sign in</button>
+        <button id="back-to-workspace" type="button" hidden>Back to Workspace</button>
         <p id="sign-in-status" role="status"></p>
       </form>
     </section>
@@ -233,6 +237,11 @@
   <div id="session-menu" role="group" aria-label="Session actions" hidden>
     <button type="button" id="retire-identity">Retire identity…</button>
   </div>
+  <dialog id="sign-out-dialog" aria-labelledby="sign-out-title" aria-describedby="sign-out-message" class="session-dialog">
+    <h2 id="sign-out-title"></h2>
+    <p id="sign-out-message"></p>
+    <form method="dialog" class="session-dialog-actions"><button type="submit" autofocus>OK</button></form>
+  </dialog>
   <dialog id="retire-dialog" aria-labelledby="retire-title" aria-describedby="retire-description" class="session-dialog">
     <h2 id="retire-title">Retire this identity?</h2>
     <p id="retire-description"></p>
