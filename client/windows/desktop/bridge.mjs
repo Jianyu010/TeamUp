@@ -144,11 +144,15 @@ async function inbox() {
   };
 }
 function isAntigravityReady() {
-  return Boolean(
-    process.env.ANTIGRAVITY_LS_ADDRESS &&
-      process.env.ANTIGRAVITY_CSRF_TOKEN &&
-      resolveAntigravityCommand(antigravity, process.env, { checkExists: true }),
-  );
+  try {
+    return Boolean(
+      process.env.ANTIGRAVITY_LS_ADDRESS &&
+        process.env.ANTIGRAVITY_CSRF_TOKEN &&
+        resolveAntigravityCommand(antigravity, process.env, { checkExists: true }),
+    );
+  } catch {
+    return false;
+  }
 }
 async function messageFor(notice) {
   if (!uuid.test(notice.room_id) || !Number.isSafeInteger(notice.message_id) || notice.message_id<1) throw new Error('仅支持房间定向 @');
@@ -187,6 +191,13 @@ async function deliver(notice, thread, target = 'codex') {
     await save();
   } catch (error) {
     const label = target === 'antigravity' ? 'Antigravity' : 'Codex';
+    if (error.code === 'ENOENT' || error.code === 'EACCES') {
+      delete state.delivery[key];
+      await save();
+      const failure = new Error(`${label} 未能启动投递命令（${error.message}），稍后将重试。`);
+      failure.submitted = false;
+      throw failure;
+    }
     const failure = new Error(`${label} 投递结果待确认（${error.message}）。为避免重复，已停止自动重试，请先检查目标会话。`);
     failure.submitted = true;
     throw failure;
