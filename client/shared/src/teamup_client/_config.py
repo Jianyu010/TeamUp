@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 if sys.platform != "win32":
     import fcntl
 
+from ._connection import SSHSettings
 from ._harness import HARNESS_KINDS
 from ._local import LocalError, lock_endpoint, private_file
 from ._protocol import decode_json, is_secret, is_string, is_uuid
@@ -59,12 +60,15 @@ class ClientConfig:
     console_port: int = 0
     antigravity_command: tuple[str, ...] | None = None
     dsh_state: str | None = None
+    managed_ssh: SSHSettings | None = None
 
     @property
     def remember_scope(self) -> str | None:
         if self.server_socket is None and not self.server_url.startswith("https://"):
             return None
         transport = f"{self.server_url}\0{self.server_socket or ''}"
+        if self.managed_ssh is not None:
+            transport += f"\0{self.managed_ssh.host}\0{self.managed_ssh.remote_port}"
         return hashlib.sha256(transport.encode()).hexdigest()
 
 
@@ -117,6 +121,7 @@ def _read(path):
     optional = {
         "ca_file",
         "server_socket",
+        "managed_ssh",
         "account_token",
         "enrollment_key",
         "notify_command",
@@ -149,6 +154,21 @@ def _parse(path, data):
         server_socket = _socket_path(data["server_socket"], "server_socket")
         if not server_url.startswith("http://") or server_socket == socket_path:
             raise ConfigError("server_socket requires a distinct socket and a loopback HTTP origin")
+    managed_ssh = None
+    if "managed_ssh" in data:
+        try:
+            managed_ssh = SSHSettings.parse(data["managed_ssh"])
+        except ValueError as error:
+            raise ConfigError(str(error)) from None
+        if server_socket is None:
+            raise ConfigError("Managed SSH requires a private Server socket")
+        try:
+            server_socket = server_socket.parent.resolve() / server_socket.name
+            canonical_client_socket = socket_path.parent.resolve() / socket_path.name
+        except (OSError, RuntimeError):
+            raise ConfigError("Managed SSH socket paths could not be resolved") from None
+        if server_socket == canonical_client_socket:
+            raise ConfigError("Managed SSH requires a distinct Server socket")
     enrollment_key = data.get("enrollment_key")
     account_token = data.get("account_token")
     if "account_token" in data and "enrollment_key" in data:
@@ -268,7 +288,38 @@ def _parse(path, data):
         console_port,
         antigravity_command,
         dsh_state,
+        managed_ssh,
     )
+
+
+def managed_profile(path, host, port):
+    try:
+        settings = SSHSettings.parse({"host": host, "remote_port": port})
+    except ValueError as error:
+        raise ConfigError(str(error)) from None
+    canonical_path = path.parent.resolve() / path.name
+    digest = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()[:16]
+    directory = canonical_path.parent / f".teamup-{digest}"
+    socket_path = directory / "client.sock"
+    if len(os.fsencode(socket_path)) >= 104 or ":" in str(directory):
+        raise ConfigError("Choose a shorter TeamUp profile path without colons")
+    return {
+        "server_url": f"http://127.0.0.1:{settings.remote_port}",
+        "socket_path": str(socket_path),
+        "server_socket": str(directory / "server.sock"),
+        "bindings": [],
+        "managed_ssh": {"host": settings.host, "remote_port": settings.remote_port},
+    }
+
+
+def create_managed_profile(path, host, port):
+    """Publish a new profile without replacing an existing one."""
+    data = managed_profile(path, host, port)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        _write_config(path, data, create=True)
+    except FileExistsError:
+        raise ConfigError("The selected TeamUp profile already exists") from None
 
 
 def _argv(data, name):
@@ -352,6 +403,10 @@ def save_account_token(path, config, data, contents, token):
         raise ConfigError("Account token conflicts with an existing binding secret")
     updated = {key: value for key, value in data.items() if key != "enrollment_key"}
     updated["account_token"] = token
+    _write_config(path, updated, previous=contents)
+
+
+def _write_config(path, data, *, previous=None, create=False):
     temporary = None
     try:
         with NamedTemporaryFile(
@@ -364,13 +419,17 @@ def save_account_token(path, config, data, contents, token):
             temporary = Path(target.name)
             if hasattr(os, "fchmod"):
                 os.fchmod(target.fileno(), 0o600)
-            json.dump(updated, target, indent=2)
+            json.dump(data, target, indent=2)
             target.write("\n")
             target.flush()
             os.fsync(target.fileno())
-        verify_config_unchanged(path, contents)
-        temporary.replace(path)
-        temporary = None
+        if create:
+            os.link(temporary, path)
+        else:
+            verify_config_unchanged(path, previous)
+            temporary.replace(path)
+    except FileExistsError:
+        raise
     except OSError:
         raise ConfigError("Could not save the private Client configuration") from None
     finally:

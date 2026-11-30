@@ -54,6 +54,9 @@ let savedChatRequest;
 let topScroll = 0;
 let olderRetry = false;
 let desktopPhase = null;
+let managedConnection;
+let connectionUnsupported = false;
+let changingConnection = false;
 let connectionRevision = 0;
 let offlineExpiry;
 const readOnly = () => desktopPhase === "connecting" || desktopPhase === "updating";
@@ -1292,7 +1295,8 @@ function clearCachedViews() {
 
 function showConnection(snapshot, {clear = true} = {}) {
   clearTimeout(offlineExpiry);
-  const phase = snapshot?.connection ?? null;
+  const disconnected = managedConnection?.state === "disconnected";
+  const phase = disconnected ? "connecting" : snapshot?.connection ?? null;
   const wasReadOnly = readOnly();
   if (desktopPhase !== phase) {
     connectionRevision++;
@@ -1304,19 +1308,20 @@ function showConnection(snapshot, {clear = true} = {}) {
   document.documentElement.dataset.connection = phase ?? "";
   const hint = get("cached-view-status");
   get("cached-view").hidden = !readOnly() || choosingSignIn;
-  get("offline-sign-in").hidden = !readOnly() || snapshot.reauthenticate !== true;
-  get("connection").dataset.phase = phase ?? "";
+  get("offline-sign-in").hidden = !readOnly() || disconnected || snapshot?.reauthenticate !== true;
+  get("connection").dataset.phase = disconnected ? "disconnected" : phase ?? "";
   if (phase) {
-    setConnection({connecting: "Connecting", updating: "Updating", live: "Live"}[phase], phase === "live");
+    setConnection(disconnected ? "Disconnected" :
+      {connecting: "Connecting", updating: "Updating", live: "Live"}[phase], phase === "live");
   }
   if (readOnly()) {
     closeSessionMenu();
     showAdminEntry();
-    const updated = snapshot.last_synced_at;
+    const updated = snapshot?.last_synced_at;
     hint.textContent = updated
       ? "Read-only · Last synced " + new Date(updated * 1000).toLocaleString()
-      : "Waiting for the server…";
-    const expires = snapshot.offline_expires_at;
+      : disconnected ? "Read-only · Disconnected" : "Waiting for the server…";
+    const expires = snapshot?.offline_expires_at;
     if (expires) {
       offlineExpiry = setTimeout(() => {
         connectionRevision++;
@@ -1329,7 +1334,7 @@ function showConnection(snapshot, {clear = true} = {}) {
     }
   }
   if (clear && readOnly()) {
-    if (snapshot.offline_expires_at * 1000 > Date.now()) {
+    if (snapshot?.offline_expires_at * 1000 > Date.now()) {
       if (!wasReadOnly) {
         members.markStale({preservePresence: warmRooms()});
         state.teamNumber++;
@@ -1504,7 +1509,9 @@ function displaySignIn(reason) {
   get("cached-view").hidden = true;
   get("back-to-workspace").hidden = !choosingSignIn;
   clearTimeout(versionsTimer);
-  if (!choosingSignIn) setConnection("Sign-in required", false);
+  if (!choosingSignIn && managedConnection?.state !== "disconnected") {
+    setConnection("Sign-in required", false);
+  }
   if (opening) {
     loadRememberOption();
     get("retire-dialog").close();
@@ -1619,12 +1626,113 @@ function visiblePane() {
   return JSON.stringify([state.page, state.room, state.roomView, state.reader, state.actor, state.focusActor]);
 }
 
+const connectionMessages = {
+  host_verification_failed: "OpenSSH could not verify the host key. Check the verified host key with your team operator.",
+  authentication_failed: "OpenSSH could not sign in. Check the SSH user and available key or SSH agent.",
+  ssh_unavailable: "OpenSSH could not reach the host. Check the SSH host or alias and try again.",
+  server_unavailable: "SSH connected, but TeamUp Server did not respond. Check the Server port with your team operator.",
+  socket_conflict: "The private TeamUp forward is already in use. Check the local Client and try again.",
+  transport_unavailable: "TeamUp could not start the private SSH forward. Check the Client runtime and try again.",
+};
+
+async function connectionRequest(path, body) {
+  const response = await fetch(new URL(path, location.href), {
+    method: body ? "POST" : "GET",
+    headers: body ? {"Content-Type": "application/json"} : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(body ? 45000 : 6500),
+  });
+  if (response.status === 404 && !body) return {state: "unmanaged"};
+  if (!response.ok) throw new Error("connection");
+  return response.json();
+}
+
+function renderManagedConnection(snapshot) {
+  managedConnection = snapshot;
+  connectionUnsupported = snapshot.state === "unmanaged";
+  const setup = get("ssh-setup");
+  const needsSetup = snapshot.state === "setup_required";
+  const openingSetup = needsSetup && setup.hidden;
+  setup.hidden = !needsSetup;
+  const managed = ["ready", "connecting", "disconnected"].includes(snapshot.state);
+  get("connection-disconnect").hidden = !managed || snapshot.intent !== "connected";
+  get("connection-reconnect").hidden = !managed || snapshot.intent !== "disconnected";
+  const message = connectionMessages[snapshot.error] ?? "";
+  if (needsSetup) {
+    if (!changingConnection) get("ssh-setup-status").textContent = message;
+    signIn.hidden = true;
+    get("cached-view").hidden = true;
+    setConnection("Setup required", false);
+    if (openingSetup) get("ssh-host").focus();
+  }
+  const error = get("connection-error");
+  error.textContent = needsSetup ? "" : message;
+  error.hidden = !error.textContent;
+  if (snapshot.state === "disconnected") {
+    showConnection({...state.workspace, connection: "connecting"});
+  }
+}
+
+get("ssh-setup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (changingConnection) return;
+  changingConnection = true;
+  const submit = get("ssh-connect");
+  const status = get("ssh-setup-status");
+  submit.disabled = true;
+  status.textContent = "Verifying SSH connection…";
+  try {
+    const snapshot = await connectionRequest("/api/connection/setup", {
+      host: get("ssh-host").value.trim(),
+      remote_port: get("ssh-port").valueAsNumber,
+    });
+    renderManagedConnection(snapshot);
+    status.textContent = connectionMessages[snapshot.error] ?? "";
+  } catch {
+    status.textContent = "TeamUp could not complete setup. Check the SSH settings and try again.";
+  } finally {
+    submit.disabled = false;
+    changingConnection = false;
+    if (managedConnection?.state !== "setup_required") void refresh();
+  }
+});
+
+async function changeConnection(intent) {
+  if (changingConnection) return;
+  changingConnection = true;
+  workspaceRequest++;
+  clearTimeout(workspaceTimer);
+  const button = get(intent === "connected" ? "connection-reconnect" : "connection-disconnect");
+  button.disabled = true;
+  try {
+    renderManagedConnection(await connectionRequest("/api/connection", {intent}));
+  } catch {
+    const error = get("connection-error");
+    error.textContent = "TeamUp could not change the connection. Try again.";
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
+    changingConnection = false;
+    await refresh();
+  }
+}
+
+get("connection-disconnect").addEventListener("click", () => changeConnection("disconnected"));
+get("connection-reconnect").addEventListener("click", () => changeConnection("connected"));
+
 async function refresh({poll = false} = {}) {
   clearTimeout(workspaceTimer);
-  if (signOutReason) return;
+  if (changingConnection) return;
   const request = ++workspaceRequest;
   let expire = false;
   try {
+    if (desktop && !connectionUnsupported) {
+      const status = await connectionRequest("/api/connection").catch(() => null);
+      if (request !== workspaceRequest) return;
+      if (status) renderManagedConnection(status);
+      if (managedConnection?.state === "setup_required") return;
+    }
+    if (signOutReason) return;
     const params = poll && state.workspace.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
@@ -1659,6 +1767,11 @@ async function refresh({poll = false} = {}) {
     if (request !== workspaceRequest) return;
     showAdminEntry();
     if (error.message === "sign_in_required") {
+      if (!error.cause && ["connecting", "disconnected"].includes(managedConnection?.state)) {
+        signIn.hidden = true;
+        showConnection({connection: "connecting"});
+        return;
+      }
       showConnection(null);
       clearCachedViews();
       state.workspace = {sessions: [], rooms: []};
@@ -1689,7 +1802,8 @@ async function refresh({poll = false} = {}) {
     state.room = null;
     show("workspace");
   } finally {
-    if (!expire && !signOutReason && request === workspaceRequest) {
+    if (!expire && !signOutReason && request === workspaceRequest
+        && managedConnection?.state !== "setup_required") {
       scheduleWorkspacePoll(readOnly() ? 1000 : refreshInterval);
     }
   }

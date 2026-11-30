@@ -67,7 +67,7 @@ def write_private(path, content):
         stream.flush()
 
 
-def configured_socket(config):
+def configured_profile(config):
     try:
         raw = json.loads(read_private(config, 128 * 1024))
         path = Path(raw["socket_path"])
@@ -77,7 +77,7 @@ def configured_socket(config):
         ) from error
     if not path.is_absolute():
         raise LaunchError("The Client configuration must name an absolute socket path.")
-    return path.parent.resolve() / path.name
+    return path.parent.resolve() / path.name, "managed_ssh" in raw
 
 
 def live_socket(path):
@@ -201,11 +201,22 @@ def attach_console(client, config, socket_path, running):
     raise LaunchError(unavailable)
 
 
-def ensure_console(config, client, state_dir):
-    socket_path = configured_socket(config)
-    private_directory(state_dir)
-    key = hashlib.sha256(os.fsencode(socket_path)).hexdigest()[:24]
-    profile_dir = state_dir / key
+def ensure_console(config, client, state_dir, *, ssh_provider=None):
+    config = config.parent.resolve() / config.name
+    socket_path, managed = configured_profile(config)
+    if managed:
+        if ssh_provider is None or not ssh_provider.is_file():
+            raise LaunchError("The TeamUp SSH provider is missing. Update TeamUp.app.")
+        private_directory(socket_path.parent)
+        profile_dir = socket_path.with_name(socket_path.name + ".desktop")
+        if sys.platform == "darwin":
+            with private_file(config) as stream:
+                raw_path = fcntl.fcntl(stream.fileno(), fcntl.F_GETPATH, bytes(1024))
+                config = Path(os.fsdecode(raw_path.partition(b"\0")[0]))
+    else:
+        private_directory(state_dir)
+        key = hashlib.sha256(os.fsencode(socket_path)).hexdigest()[:24]
+        profile_dir = state_dir / key
     private_directory(profile_dir)
     metadata = profile_dir / "endpoint.json"
     pidfile = profile_dir / "client.pid"
@@ -265,8 +276,11 @@ def ensure_console(config, client, state_dir):
             ):
                 output.truncate(0)
                 log.truncate(0)
+                command = [str(client), "serve", "--config", str(config), flag]
+                if managed:
+                    command.extend(["--ssh-provider", str(ssh_provider)])
                 return subprocess.Popen(
-                    [str(client), "serve", "--config", str(config), flag],
+                    command,
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=log,
@@ -275,7 +289,8 @@ def ensure_console(config, client, state_dir):
                 )
 
         write_private(metadata, b"")
-        for flag in ("--desktop-console", "--console"):
+        flags = ("--desktop-console",) if managed else ("--desktop-console", "--console")
+        for flag in flags:
             process = start_client(flag)
             try:
                 write_private(pidfile, str(process.pid).encode())
@@ -309,11 +324,38 @@ def ensure_console(config, client, state_dir):
         raise LaunchError(f"The TeamUp Client could not start. See {log_file}.")
 
 
+def ensure_desktop(config, client, state_dir, ssh_provider, setup):
+    if ssh_provider is not None and not os.path.lexists(config):
+        if setup is not None:
+            host, port = setup
+            try:
+                result = subprocess.run(
+                    [str(client), "connection-setup", "--config", str(config),
+                     "--ssh-provider", str(ssh_provider), "--host=" + host, "--remote-port=" + port],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=26,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise LaunchError("TeamUp could not verify the SSH connection in time.") from None
+            if not os.path.lexists(config):
+                if result.returncode == 0 and result.stdout.strip():
+                    return result.stdout.strip()
+                raise LaunchError(
+                    result.stderr.strip() if result.returncode == 1 and result.stderr.strip()
+                    else "Update the TeamUp Client runtime to set up a managed SSH connection."
+                )
+        if not os.path.lexists(config):
+            return json.dumps({"state": "setup_required", "intent": "disconnected"})
+    return ensure_console(config, client, state_dir, ssh_provider=ssh_provider)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--ssh-provider", type=Path)
+    parser.add_argument("--connection-setup", nargs=2, metavar=("HOST", "PORT"))
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -323,10 +365,13 @@ def main():
                 "The Console URL must be handed to the launcher over a private pipe."
             )
         path = args.config.expanduser().absolute()
-        value = ensure_console(
+        path = path.parent.resolve() / path.name
+        value = ensure_desktop(
             path,
             args.client.expanduser().absolute(),
             args.state_dir.expanduser().absolute(),
+            args.ssh_provider,
+            args.connection_setup,
         )
         print(value, flush=True)
     except LaunchError as error:

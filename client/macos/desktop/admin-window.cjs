@@ -190,7 +190,7 @@ function createAdminWindow(BrowserWindow, adminSession, issueSession) {
     return current === view ? result : {status: 403, payload: null};
   }
 
-  return {open, signIn};
+  return {open, signIn, close: () => current?.window.destroy()};
 }
 
 module.exports = {allowsAdminRequest, createAdminWindow};

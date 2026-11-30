@@ -3,7 +3,10 @@ const { execFile } = require("node:child_process");
 const { userInfo } = require("node:os");
 const { join, resolve } = require("node:path");
 const { promisify } = require("node:util");
-const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession } = require("./console-protocol.cjs");
+const {
+  CONSOLE_URL, connectionView, createConsoleHandler, parseConsoleEndpoint, readAdminAccess,
+  requestAdminSession, requestPrivateConnection,
+} = require("./console-protocol.cjs");
 
 const {createAdminWindow} = require("./admin-window.cjs");
 const {createDesktopLogin} = require("./console-login.cjs");
@@ -22,6 +25,9 @@ const assetDirectory = app.isPackaged
   ? join(__dirname, "console")
   : join(__dirname, "../../shared/src/teamup_client/console");
 const launcher = join(app.isPackaged ? process.resourcesPath : __dirname, "launch.py");
+const sshProvider = app.isPackaged
+  ? join(process.resourcesPath, "ssh.py")
+  : join(__dirname, "connection/ssh.py");
 const keychainHelper = join(app.isPackaged ? process.resourcesPath : join(__dirname, "dist"), "teamup-keychain");
 const desktopLogin = createDesktopLogin(createKeychain(keychainHelper, safeStorage), profile);
 
@@ -35,21 +41,45 @@ let window;
 let opening;
 let consoleSession;
 let adminWindow;
+let connectionStatus;
+let connectionAction;
+let setupPending;
 
-async function prepareConsole() {
+function publishConnection(endpoint, status) {
+  connectionStatus = status;
+  const managed = ["ready", "connecting", "disconnected"].includes(status.state);
+  const disconnect = Menu.getApplicationMenu()?.getMenuItemById("connection-disconnect");
+  const reconnect = Menu.getApplicationMenu()?.getMenuItemById("connection-reconnect");
+  if (disconnect) disconnect.enabled = managed && status.intent === "connected";
+  if (reconnect) reconnect.enabled = managed && status.intent === "disconnected";
+  if (managed) desktopLogin.setPaused(endpoint, status.intent === "disconnected");
+  return status;
+}
+
+async function prepareConsole(settings) {
   let stdout;
   try {
     ({ stdout } = await exec(join(runtime, "python"), [
       "-I", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
-      "--state-dir", stateDirectory,
-    ], { timeout: 35000, maxBuffer: 4096 }));
+      "--state-dir", stateDirectory, "--ssh-provider", sshProvider,
+      ...(settings ? ["--connection-setup", settings.host, String(settings.remote_port)] : []),
+    ], { timeout: 42000, maxBuffer: 4096 }));
   } catch (error) {
     const detail = error.code === 1
       ? error.stderr.trim()
       : "Check the installed TeamUp Client runtime and try opening TeamUp again.";
     throw new Error(detail || "TeamUp could not start the local Client console.");
   }
+  if (stdout.trimStart().startsWith("{")) {
+    const status = connectionView(JSON.parse(stdout));
+    if (status.state !== "setup_required") throw new Error("TeamUp could not read the setup result.");
+    const endpoint = {setupStatus: status};
+    publishConnection(endpoint, status);
+    return endpoint;
+  }
   const endpoint = parseConsoleEndpoint(stdout);
+  const status = await requestPrivateConnection(endpoint).catch(() => null);
+  if (status) publishConnection(endpoint, status);
   void desktopLogin.restore(endpoint);
   return endpoint;
 }
@@ -65,6 +95,59 @@ function getEndpoint() {
     pending.catch(() => resetEndpoint(pending));
   }
   return endpointPromise;
+}
+
+async function readConnection(endpoint) {
+  if (endpoint.setupStatus) return endpoint.setupStatus;
+  if (connectionAction) return connectionAction;
+  const status = await requestPrivateConnection(endpoint);
+  return connectionAction || publishConnection(endpoint, status);
+}
+
+function setupConnection(settings) {
+  if (setupPending) return setupPending;
+  setupPending = (async () => {
+    const before = await getEndpoint();
+    if (!before.setupStatus) return readConnection(before);
+    const endpoint = await prepareConsole(settings);
+    endpointPromise = Promise.resolve(endpoint);
+    return readConnection(endpoint);
+  })().finally(() => { setupPending = null; });
+  return setupPending;
+}
+
+function setConnectionIntent(intent) {
+  const previous = connectionAction ?? Promise.resolve();
+  const pending = previous.catch(() => {}).then(async () => {
+    const endpoint = await getEndpoint();
+    if (endpoint.setupStatus || !endpoint.loginSocket) return {state: "unmanaged"};
+    if (intent === "disconnected") {
+      showAdminMenu(false);
+      adminWindow.close();
+    }
+    try {
+      const status = await requestPrivateConnection(endpoint, intent);
+      return publishConnection(endpoint, status);
+    } catch (error) {
+      // The client may have saved intent even if the response was interrupted.
+      const status = await requestPrivateConnection(endpoint).catch(() => null);
+      if (status?.intent !== intent) throw error;
+      const confirmed = intent === "disconnected"
+        ? await requestPrivateConnection(endpoint, intent) : status;
+      return publishConnection(endpoint, confirmed);
+    }
+  });
+  connectionAction = pending;
+  pending.finally(() => {
+    if (connectionAction === pending) connectionAction = null;
+  }).catch(() => {});
+  return pending;
+}
+
+function connectionMenuAction(intent) {
+  void setConnectionIntent(intent).catch(() => {
+    dialog.showErrorBox("Could not change TeamUp connection", "Check the connection and try again.");
+  });
 }
 
 async function openConsole() {
@@ -127,6 +210,9 @@ function showAdminMenu(visible) {
 
 async function openAdmin(access) {
   try {
+    if (connectionAction || connectionStatus?.intent === "disconnected") {
+      throw new Error("The TeamUp connection is unavailable.");
+    }
     await adminWindow.open(access);
   } catch (error) {
     dialog.showErrorBox("Could not open Admin", "Check the configured Server and its connection, then try again.");
@@ -166,6 +252,10 @@ if (!app.requestSingleInstanceLock()) {
       "teamup", createConsoleHandler(assetDirectory, getEndpoint, resetEndpoint, desktopLogin, {
         show: showAdminMenu,
         open: openAdmin,
+      }, {
+        status: readConnection,
+        setIntent: setConnectionIntent,
+        setup: setupConnection,
       }),
     );
     if (process.platform === "darwin") {
@@ -200,6 +290,12 @@ if (!app.requestSingleInstanceLock()) {
           {role: "zoomOut"},
           {type: "separator"},
           {role: "togglefullscreen"},
+        ]},
+        {label: "Connection", submenu: [
+          {id: "connection-disconnect", label: "Disconnect", enabled: false,
+            click: () => connectionMenuAction("disconnected")},
+          {id: "connection-reconnect", label: "Reconnect", enabled: false,
+            click: () => connectionMenuAction("connected")},
         ]},
         {role: "windowMenu"},
       ]));

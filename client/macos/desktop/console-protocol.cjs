@@ -97,6 +97,71 @@ async function forward(request, target, { port, token, loginSocket }, privateSoc
   });
 }
 
+const connectionErrors = new Set([
+  "host_verification_failed", "authentication_failed", "ssh_unavailable",
+  "server_unavailable", "socket_conflict", "transport_unavailable",
+]);
+
+function connectionView(document) {
+  const {state, intent, error} = document ?? {};
+  if ((intent === "connected" && ["ready", "connecting"].includes(state)) ||
+      (intent === "disconnected" && ["disconnected", "setup_required"].includes(state))) {
+    return {state, intent, ...(connectionErrors.has(error) ? {error} : {})};
+  }
+  throw new Error("TeamUp did not receive valid connection status.");
+}
+
+async function requestPrivateConnection(endpoint, intent) {
+  if (!endpoint.loginSocket) return {state: "unmanaged"};
+  const target = new URL("/api/connection", CONSOLE_URL);
+  const request = new Request(target, intent === undefined ? undefined : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({intent}),
+  });
+  const response = await forward(request, target, endpoint, true);
+  if ([404, 409].includes(response.status) && intent === undefined) {
+    await response.body?.cancel();
+    return {state: "unmanaged"};
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("TeamUp could not update or read the connection.");
+  }
+  const result = await response.json();
+  if (intent === undefined && result.state === "not_found") return {state: "unmanaged"};
+  return connectionView(result);
+}
+
+async function connectionRequest(request, target, getEndpoint, connection) {
+  if (request.method === "GET") {
+    return Response.json(await connection.status(await getEndpoint()), {headers});
+  }
+  if (request.headers.get("Content-Type") !== "application/json") {
+    return failure(400, "invalid_request");
+  }
+  const bytes = await request.arrayBuffer();
+  if (bytes.byteLength > 1024) return failure(413, "invalid_request");
+  let body;
+  try {
+    body = JSON.parse(Buffer.from(bytes));
+  } catch {
+    return failure(400, "invalid_request");
+  }
+  const keys = Object.keys(body ?? {});
+  if (target.pathname === "/api/connection/setup") {
+    const {host, remote_port} = body ?? {};
+    if (keys.length !== 2 || typeof host !== "string" || host.length > 255 ||
+        !/^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(host) ||
+        !Number.isInteger(remote_port) || remote_port < 1 || remote_port > 65535) {
+      return failure(400, "invalid_request");
+    }
+    return Response.json(await connection.setup({host, remote_port}), {headers});
+  }
+  if (keys.length !== 1 || !["connected", "disconnected"].includes(body?.intent)) {
+    return failure(400, "invalid_request");
+  }
+  return Response.json(await connection.setIntent(body.intent), {headers});
+}
+
 async function requestPrivateLogin(endpoint, credentials, signal, grant) {
   const target = new URL("/api/login", CONSOLE_URL);
   const request = new Request(target, {
@@ -180,7 +245,7 @@ async function requestAdminSession(endpoint, {url, serverSocket}) {
   }
 }
 
-function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, desktopLogin, admin) {
+function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, desktopLogin, admin, connection) {
   return async (request) => {
     const target = new URL(request.url);
     if (target.protocol !== "teamup:" || target.host !== "console" || target.username || target.password) {
@@ -193,6 +258,18 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
         headers: { ...headers, "Content-Type": contentType },
       });
     }
+    const managesConnection = connection && !target.search && (
+      (["GET", "POST"].includes(request.method) && target.pathname === "/api/connection") ||
+      (request.method === "POST" && target.pathname === "/api/connection/setup")
+    );
+    if (managesConnection) {
+      if (request.initiatorOrigin !== CONSOLE_ORIGIN) return failure(403, "forbidden");
+      try {
+        return await connectionRequest(request, target, getEndpoint, connection);
+      } catch {
+        return failure(503, "unavailable");
+      }
+    }
     const opensAdmin = admin && request.method === "POST" && target.pathname === "/api/open-admin" && !target.search;
     const isRead = request.method === "GET" && reads.has(target.pathname);
     const isAction = request.method === "POST" &&
@@ -204,7 +281,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
     const refreshesEndpoint = target.pathname === "/api/workspace" || target.pathname === "/api/versions";
     try {
       const endpoint = await pending;
-      if (!endpoint) return failure(503, "unavailable");
+      if (!endpoint || endpoint.setupStatus) return failure(503, "unavailable");
       if (admin && (target.pathname === "/api/access" || opensAdmin)) {
         if (target.search || (opensAdmin && request.body)) return failure(400, "invalid_request");
         const access = await readAdminAccess(endpoint, request.signal);
@@ -249,4 +326,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView };

@@ -358,6 +358,7 @@ class Coordinator:
         self, config, upstream, notices, notice_output, notifier, drivers, *,
         signed_in_console=False,
         open_console=None,
+        transport_ready=None,
     ):
         self._server_url = config.server_url
         self._signed_in_console = signed_in_console and config.account_token is not None
@@ -369,13 +370,17 @@ class Coordinator:
         self._owner_key = owner_key(config)
         server_socket = getattr(config, "server_socket", None)
         profile = f"{self._server_url}\0{server_socket or ''}"
-        self._server_profile = hashlib.sha256(profile.encode()).hexdigest()
+        self._server_profile = (
+            config.remember_scope if getattr(config, "managed_ssh", None) is not None
+            else hashlib.sha256(profile.encode()).hexdigest()
+        )
         self._state_profile = self._server_url if server_socket is None else self._server_profile
         self._room_commands = None
         self._room_invalidator = None
         self._console_room_hints = set()
         self._open_console = open_console
         self._upstream = upstream
+        self._transport_ready = transport_ready
         self._notices = notices
         self._notice_output = notice_output
         self._notifier = notifier
@@ -2026,6 +2031,10 @@ class Coordinator:
             session.room_name_retry_at[room_id] = failed_at + ROOM_NAME_RETRY_DELAY
             return None
 
+    def _require_delivery_transport(self):
+        if self._transport_ready is not None and not self._transport_ready():
+            raise unavailable()
+
     async def _deliver(self, binding, session):
         """Hand allowed mentions to the attached session, one at a time, in order."""
         scope = session.scope
@@ -2039,6 +2048,7 @@ class Coordinator:
                     blocked = False
                     for notice in pending:
                         self._require_binding(session)
+                        self._require_delivery_transport()
                         if not self._wake_allowed(session, notice):
                             state = "not_allowed"
                         elif blocked or self._leases.get(session.identity) is None:
@@ -2125,6 +2135,7 @@ class Coordinator:
                 except OSError:
                     return True
             self._require_binding(session, revision)
+            self._require_delivery_transport()
             if self._leases.get(session.identity) is not lease:
                 return True
             self._notices.mark_room_notice_attempted(scope, event_id)
@@ -2236,6 +2247,7 @@ class Coordinator:
         self._require_binding(session)
         if contact.pending is not pending or self._leases.get(session.identity) is not lease:
             return
+        self._require_delivery_transport()
         contact.pending = None
         notice = pending.notice
         # Settings may have changed since the notice was recorded.
@@ -2307,6 +2319,7 @@ class Coordinator:
             and isinstance(board.get("protocol"), str)
         ):
             return "failed"
+        self._require_delivery_transport()
         if not self._wake_allowed(session, notice):
             return "not_allowed"
         if self._leases.get(session.identity) is not lease:

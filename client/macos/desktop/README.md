@@ -4,6 +4,8 @@ For Windows, see [the Windows launcher over MCP](../../windows/desktop/README.md
 
 TeamUp.app opens a single desktop window for the local Client console. It can attach to an active Client for the same profile, including one started with plain `teamup-client serve`. A Client version predating attachment needs to be upgraded and started once before it can accept attachment requests. Sign in once and select **Remember me on this Mac** to use Keychain on future launches over HTTPS or a [private SSH forward](../../../docs/modules/team-pilot.md#connect-and-install-the-client). **TeamUp → Forget Saved Credentials** removes the saved sign-in. Signing in through the Console enables wake for approved sessions by default. Change it in Workspace.
 
+When the Client runtime is installed and there is no profile, enter the SSH host or alias and TeamUp Server port in the app. The default port is 8765 on the SSH host's loopback interface. Your team operator provides SSH access and the host key for OpenSSH to verify. TeamUp opens sign-in after checking the SSH forward. **Connection → Disconnect** closes the managed forward and pauses Server activity while the local Client remains available. **Connection → Reconnect** resumes the same profile. Existing configured profiles keep their own transport.
+
 ## Build and open
 
 On macOS 13 or newer, install Node.js 22.12 or newer, Python 3, and Xcode Command Line Tools. Run these commands from the repository root.
