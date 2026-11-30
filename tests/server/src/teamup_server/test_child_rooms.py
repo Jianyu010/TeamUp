@@ -6,6 +6,7 @@ from datetime import timedelta
 from threading import Barrier
 
 import pytest
+from teamup_server import collaboration as collaboration_module
 from teamup_server.collaboration import (
     _ROOM_ARCHIVE_BATCH,
     Collaboration,
@@ -336,14 +337,16 @@ def test_every_due_lease_offer_is_written_across_a_batch_backlog(tmp_path):
     clock = Clock()
     service = collaboration(tmp_path, clock)
     members, parent = team(service)
-    count = _ROOM_ARCHIVE_BATCH + 50
+    count = 2 * _ROOM_ARCHIVE_BATCH + 50
     rooms = [
         child(service, parent, key=f"bulk-{index}")["room_id"] for index in range(count)
     ]
     clock.advance(5 * 3600 - 900)
-    # One full batch is written per pass; the sweep reports the remaining backlog.
-    assert service.sweep_child_rooms() is True
-    assert service.sweep_child_rooms() is False
+    # Two full pages, then the remainder; every pass reports that more offers are due.
+    passes = []
+    while service.sweep_child_rooms():
+        passes.append(True)
+    assert len(passes) == 2
     leader = members["sender"]["member_id"]
     acting = {
         room["room_id"]: room["leadership"]["acting_member_id"]
@@ -353,6 +356,65 @@ def test_every_due_lease_offer_is_written_across_a_batch_backlog(tmp_path):
     offers = Counter(
         notice["room_id"]
         for notice in service.room_notices(token("sender"), 0, count + 1)["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(rooms)
+
+
+def test_due_offer_pages_resume_without_rescanning(tmp_path, monkeypatch):
+    """A page that still looks due after resolution must not pin the sweep to it."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    count = 2 * _ROOM_ARCHIVE_BATCH + 50
+    rooms = [
+        child(service, parent, key=f"page-{index}")["room_id"] for index in range(count)
+    ]
+    clock.advance(5 * 3600 - 900)
+    resolved = []
+
+    # A different member than the recorded acting leader keeps every page matching, so a
+    # cursor that reset each pass would resolve the same first page forever.
+    def resolving(connection, room_id, now):
+        resolved.append(room_id)
+        return members["target"]["member_id"]
+
+    monkeypatch.setattr(collaboration_module, "_acting_room_leader", resolving)
+    page_sizes = []
+    more = True
+    while more:
+        before = len(resolved)
+        more = service.sweep_child_rooms()
+        page_sizes.append(len(resolved) - before)
+    assert page_sizes == [_ROOM_ARCHIVE_BATCH, _ROOM_ARCHIVE_BATCH, 50]
+    assert Counter(resolved) == Counter(rooms)
+
+
+def test_a_settled_offer_window_resolves_no_acting_leader(tmp_path, monkeypatch):
+    """Once every due room is offered, the sweep reads no acting leader at all."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    _, parent = team(service)
+    rooms = [child(service, parent, key=f"settled-{index}")["room_id"] for index in range(5)]
+    clock.advance(5 * 3600 - 900)
+    resolved = []
+    real = collaboration_module._acting_room_leader
+
+    def counting(connection, room_id, now):
+        resolved.append(room_id)
+        return real(connection, room_id, now)
+
+    monkeypatch.setattr(collaboration_module, "_acting_room_leader", counting)
+    while service.sweep_child_rooms():
+        pass
+    assert Counter(resolved) == Counter(rooms)
+    resolved.clear()
+    for _ in range(3):
+        assert service.sweep_child_rooms() is False
+    assert resolved == []
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(token("sender"), 0, len(rooms) + 1)["notices"]
         if notice["kind"] == "child_lease_due"
     )
     assert offers == Counter(rooms)
