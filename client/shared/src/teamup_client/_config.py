@@ -58,6 +58,7 @@ class ClientConfig:
     server_socket: Path | None = None
     console_port: int = 0
     antigravity_command: tuple[str, ...] | None = None
+    dsh_state: str | None = None
 
     @property
     def remember_scope(self) -> str | None:
@@ -123,6 +124,7 @@ def _read(path):
         "antigravity_command",
         "kimi_state",
         "console_port",
+        "dsh_state",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -244,6 +246,13 @@ def _parse(path, data):
     console_port = data.get("console_port", 0)
     if type(console_port) is not int or (console_port != 0 and not (1024 <= console_port <= 65535)):
         raise ConfigError("console_port must be 0 or an integer between 1024 and 65535")
+    dsh_state = data.get("dsh_state")
+    if dsh_state is not None and (
+        not is_string(dsh_state, require_content=False)
+        or "\0" in dsh_state
+        or dsh_state and not Path(dsh_state).is_absolute()
+    ):
+        raise ConfigError("dsh_state must be an absolute path or an empty string")
     return ClientConfig(
         server_url,
         socket_path,
@@ -258,6 +267,7 @@ def _parse(path, data):
         server_socket,
         console_port,
         antigravity_command,
+        dsh_state,
     )
 
 

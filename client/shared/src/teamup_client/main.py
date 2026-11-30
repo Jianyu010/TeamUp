@@ -31,6 +31,7 @@ from ._desktop import DesktopNotifier, default_command
 from ._harness import (
     default_antigravity_command,
     default_codex_command,
+    default_dsh_state,
     default_kimi_state,
     drivers,
 )
@@ -57,6 +58,7 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
         codex = config.codex_command
         kimi = config.kimi_state
         antigravity = config.antigravity_command
+        dsh = config.dsh_state
 
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
@@ -71,6 +73,7 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
                 default_codex_command() if codex is None else codex,
                 default_kimi_state() if kimi is None else kimi,
                 default_antigravity_command() if antigravity is None else antigravity,
+                default_dsh_state() if dsh is None else dsh,
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,
