@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {deafReason, renderTeam, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
+import {clearTeam, deafReason, renderTeam, roomMembers, teamRendered, toggleInactiveTeam} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
 
 class Element {
   dataset = {};
@@ -62,6 +62,19 @@ class Element {
   removeAttribute(attribute) {
     delete this[attribute];
   }
+}
+
+function teamPage(t) {
+  const elements = new Map(["team-list", "team-inactive", "team-inactive-heading", "team-inactive-toggle"]
+    .map((id) => [id, new Element()]));
+  globalThis.document = {getElementById: (id) => elements.get(id), createElement: () => new Element()};
+  t.after(() => { delete globalThis.document; });
+  return {
+    list: elements.get("team-list"),
+    inactive: elements.get("team-inactive"),
+    heading: elements.get("team-inactive-heading"),
+    toggle: elements.get("team-inactive-toggle"),
+  };
 }
 
 function member(id, state, age_ms = 0) {
@@ -236,13 +249,8 @@ test("the roster renders icon actions only on eligible rows", async (t) => {
   assert.deepEqual(called, ["mine"]);
 });
 
-test("Team ranks Online first, sorts names, and clears uptime at local expiry", (t) => {
-  const list = new Element();
-  globalThis.document = {
-    getElementById: () => list,
-    createElement: () => new Element(),
-  };
-  t.after(() => { delete globalThis.document; });
+test("Team lists Online members by name, collapses the rest, and clears uptime at local expiry", (t) => {
+  const {list, inactive, heading, toggle} = teamPage(t);
   let now = 0;
   t.mock.method(performance, "now", () => now);
   t.mock.timers.enable({apis: ["setTimeout"]});
@@ -261,7 +269,7 @@ test("Team ranks Online first, sorts names, and clears uptime at local expiry", 
     online("room", "Room", 3_999_999), online("days", "Days", 262_800_000),
     online("old", "Old Server", undefined), member("AAA", "unknown"),
   ];
-  const values = () => list.children.map(({children}) => [
+  const values = () => [...list.children, ...inactive.children].map(({children}) => [
     children[0].children[0].children[0].textContent,
     children[3]?.children[0]?.dateTime ?? children[3]?.textContent,
     children[4]?.textContent,
@@ -272,12 +280,30 @@ test("Team ranks Online first, sorts names, and clears uptime at local expiry", 
     ["Old Server", "—", "—"], ["Room", onlineSince, "1h 6m"],
     ["Zed", onlineSince, "59s"], ["AAA", "—", "—"], ["alfa", "—", "—"],
   ]);
+  const names = (group) => group.children.map(({children}) => children[0].children[0].children[0].textContent);
+  assert.deepEqual(names(inactive), ["AAA", "alfa"]);
+  assert.equal(toggle.textContent, "Inactive members (2)");
+  assert.deepEqual([heading.hidden, inactive.hidden, toggle["aria-expanded"]], [false, true, "false"]);
+  toggleInactiveTeam();
+  assert.deepEqual([inactive.hidden, toggle["aria-expanded"]], [false, "true"]);
   now += 1_000;
   t.mock.timers.tick(1_000);
+  assert.deepEqual(names(inactive), ["AAA", "alfa", "Beta"]);
   assert.deepEqual(values().at(-1), ["Beta", "—", "—"]);
+  assert.equal(toggle.textContent, "Inactive members (3)");
+  assert.equal(inactive.hidden, false);
+  toggleInactiveTeam();
+  assert.equal(inactive.hidden, true);
   renderTeam({members: [...members.filter(({id}) => id !== "beta"),
     online("beta", "Beta", 62_000)]}, now);
   assert.deepEqual(values()[0], ["Beta", onlineSince, "1m 2s"]);
+  assert.equal(toggle.textContent, "Inactive members (2)");
+  renderTeam({members: [online("zed", "Zed", 1_000)]}, now);
+  assert.deepEqual([names(list), heading.hidden, inactive.hidden], [["Zed"], true, true]);
+  renderTeam({members: [member("alfa", "offline")]}, now);
+  assert.deepEqual([names(list), names(inactive), heading.hidden, teamRendered()], [[], ["alfa"], false, true]);
+  clearTeam();
+  assert.deepEqual([names(inactive), heading.hidden, teamRendered()], [[], true, false]);
 });
 
 const reasons = {
@@ -339,9 +365,7 @@ test("room roster shows orange for online but deaf members and keeps them online
 });
 
 test("Team view marks deaf members from their reported state", (t) => {
-  const list = new Element();
-  globalThis.document = {getElementById: () => list, createElement: () => new Element()};
-  t.after(() => { delete globalThis.document; });
+  const {list} = teamPage(t);
   t.mock.method(performance, "now", () => 0);
   t.mock.timers.enable({apis: ["setTimeout"]});
   renderTeam({members: [

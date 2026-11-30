@@ -1,6 +1,7 @@
 import {messageRow, readSavedTranscript, readTranscript, sameBoard} from "/console-history.mjs";
 import {roomBoard} from "/console-board.js";
-import {memberNames, roomMembers, renderSessionChoices, renderTeam} from "/console-members.js";
+import {clearTeam, memberNames, roomMembers, renderSessionChoices, renderTeam, teamRendered,
+  toggleInactiveTeam} from "/console-members.js";
 import {roomCommandError, taskPanel} from "/console-tasks.js";
 import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
@@ -657,7 +658,7 @@ function show(page) {
   if (page !== "team") {
     state.teamNumber++;
     state.teamPending = false;
-    get("team-list").replaceChildren();
+    clearTeam();
   }
   state.page = page;
   stage.dataset.page = page;
@@ -827,16 +828,16 @@ async function refreshTeam() {
   const changed = actor?.id !== state.teamReader || actor?.member_id !== state.teamMember;
   if (!changed && state.teamPending) return;
   const request = ++state.teamNumber;
-  if (changed) get("team-list").replaceChildren();
+  if (changed) clearTeam();
   state.teamReader = actor?.id;
   state.teamMember = actor?.member_id;
   state.teamPending = Boolean(actor);
   if (!actor) {
-    get("team-list").replaceChildren();
+    clearTeam();
     get("team-status").textContent = "An approved, registered session can view the team.";
     return;
   }
-  if (!get("team-list").children.length) get("team-status").textContent = "Reading team members…";
+  if (!teamRendered()) get("team-status").textContent = "Reading team members…";
   try {
     const started = performance.now();
     const result = await read("/api/team", {session: actor.id});
@@ -847,7 +848,7 @@ async function refreshTeam() {
     renderTeam(result, started);
   } catch {
     if (request === state.teamNumber) {
-      get("team-list").replaceChildren();
+      clearTeam();
       get("team-status").textContent = "Team is temporarily unavailable.";
     }
   } finally {
@@ -865,7 +866,7 @@ function clearCachedViews() {
   state.roomRead = null;
   state.chat = null;
   state.teamNumber++;
-  get("team-list").replaceChildren();
+  clearTeam();
   get("retired-history").close();
   get("room-archive-dialog").close();
   boardPanel.setRoom(null, [], null);
@@ -1255,6 +1256,7 @@ async function copyId() {
 
 get("workspace-nav").addEventListener("click", () => show("workspace"));
 get("team-nav").addEventListener("click", () => show("team"));
+get("team-inactive-toggle").addEventListener("click", toggleInactiveTeam);
 get("archive-room").addEventListener("click", markGoalReached);
 get("open-room-archive").addEventListener("click", openRoomArchive);
 archiveSession.addEventListener("change", () => loadArchiveRooms());
