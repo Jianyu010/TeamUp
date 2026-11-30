@@ -11,7 +11,7 @@
 5. Select **Server Dashboard** to check system health, traffic, latency, and room load. Select a room in **Room load** to see its metrics. With log access, choose a window of up to one hour and select **Load events**.
 6. Select **CI Dashboards** to see repository activity and CI results. Select **Sign out** when you're finished.
 
-The Server checks your grants on each request. The Client's Admin entry appears for accounts with console access. Server Dashboard and Accounts require their own grants. If the Client's TeamUp session has expired, restart the local Client and sign in again. A private SSH socket also carries the in-app Admin window's Server traffic. Keep a TCP forward running if you use the standalone console in a browser.
+The Server checks your grants on each request. The Client's Admin entry appears for accounts with console access. Health, logs, deployment, and account management require their respective grants. If the Client's TeamUp session has expired, restart the local Client and sign in again. A private SSH socket also carries the in-app Admin window's Server traffic. Keep a TCP forward running if you use the standalone console in a browser.
 
 ## Create an account
 
@@ -26,3 +26,12 @@ The Server checks your grants on each request. The Client's Admin entry appears 
 - Select **Disable** and confirm the username. Disabling is permanent and ends both human and Agent access. Existing room history still shows that account's members.
 
 The Server's local account owner can bootstrap console and account-management grants. Once the grants are in place, the steps above run entirely in the Admin Console. [Admin Console permissions](../modules/admin-console.md#accounts)
+
+## Update the Server
+
+1. Open **Server Dashboard** and find **Server updates**. Compare the running version with the eligible final and development releases. **NEW** appears when a newer release is available.
+2. With deployment permission, choose a target release and select **Review update**. Check the target version and read what will happen during maintenance.
+3. Select **Confirm update** to start. The deployment prepares a recovery snapshot and posts a maintenance notice before restarting. Connected Clients briefly disconnect.
+4. Keep the Dashboard open to see the outcome when the Server reconnects. If you need to sign in again, return to **Server updates** to see the latest outcome and the running version.
+
+Deployment requires its own grant and a configured deployment runner. [Server update permissions](../modules/admin-console.md#server-updates)

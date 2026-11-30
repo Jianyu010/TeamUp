@@ -23,11 +23,13 @@ def test_admin_capabilities_follow_current_grants_and_session_purpose(tmp_path):
         assert client.get("/v1/console/capabilities", headers=console).json() == {
             "maintenance": False,
             "accounts": False,
+            "server_updates": False,
         }
         owner.set_maintenance_grant("alice", "logs_read", True)
         assert client.get("/v1/console/capabilities", headers=console).json() == {
             "maintenance": True,
             "accounts": False,
+            "server_updates": False,
         }
         owner.revoke_console_read("alice")
         assert client.get(path, headers=enrollment).json() == {"admin": False}
@@ -218,3 +220,41 @@ def test_admin_session_uses_current_enrollment_account_and_expires_with_it(
         clock = source["expires_at"]
         assert client.post(path, headers=enrollment).status_code == 401
         assert client.get("/v1/console/rooms", headers=console).status_code == 401
+
+
+def test_server_deploy_grant_is_explicit_persistent_and_protects_operator(tmp_path):
+    from teamup_server import account_cli
+
+    db = tmp_path / "teamup.db"
+    owner = Collaboration(db, {})
+    for username in ("deploy-user", "account-admin"):
+        owner.create_account(username, PASSWORD)
+    owner.grant_console_read("account-admin")
+    owner.set_account_admin("account-admin", granted=True)
+
+    def grant(command):
+        args = account_cli.parser().parse_args(["--db", str(db), command, "deploy-user"])
+        account_cli.run(args, Collaboration(db, {}))
+
+    grant("grant-server-deploy")
+    grant("grant-server-deploy")
+    with TestClient(create_app(db)) as client:
+        admin = auth(console_token(client, "account-admin", PASSWORD))
+        deploy = auth(console_token(client, "deploy-user", PASSWORD))
+        capabilities = "/v1/console/capabilities"
+        accounts = "/v1/console/accounts"
+        assert client.get(capabilities, headers=deploy).status_code == 403
+        assert client.post(accounts + "/deploy-user/disable", headers=admin).status_code == 403
+        assert client.post(
+            accounts + "/deploy-user/password", headers=admin, json={"password": NEW_PASSWORD}
+        ).status_code == 403
+        owner.grant_console_read("deploy-user")
+        assert client.get(capabilities, headers=deploy).json() == {
+            "maintenance": False, "accounts": False, "server_updates": True
+        }
+        assert client.get(accounts, headers=deploy).status_code == 403
+        assert client.get("/v1/console/maintenance/health", headers=deploy).status_code == 403
+
+        grant("revoke-server-deploy")
+        grant("revoke-server-deploy")
+        assert client.get(capabilities, headers=deploy).json()["server_updates"] is False

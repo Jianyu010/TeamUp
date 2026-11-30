@@ -103,65 +103,87 @@
         </article>
       </section>
     </section>
-    <section class="maintenance-view" id="maintenanceView" aria-labelledby="maintenanceTitle" hidden>
-      <section aria-labelledby="maintenanceTitle">
+    <section class="maintenance-view" id="maintenanceView" aria-label="Server Dashboard" hidden>
+      <section class="maintenance-panel" id="serverUpdateView" aria-labelledby="serverUpdateTitle" hidden>
         <div class="maintenance-heading">
-          <h2 id="maintenanceTitle">System health</h2>
-          <p class="pane-status" id="maintenanceHealthStatus" role="status"></p>
+          <h2 id="serverUpdateTitle">Server updates</h2>
+          <span class="sample-state fresh" id="serverUpdateNew" hidden>NEW</span>
         </div>
-        <div class="health-sources" id="maintenanceSources"></div>
-        <details class="maintenance-panel maintenance-traffic" id="maintenanceTrafficPanel" hidden>
-          <summary>Request traffic and latency</summary>
-          <p class="footnote">Totals and mean handler times since the Gateway started.</p>
-          <div class="traffic-tables" id="maintenanceTraffic"></div>
-        </details>
-      </section>
-      <section class="maintenance-panel" aria-labelledby="maintenanceRoomTitle">
-        <h2 id="maintenanceRoomTitle">Room load</h2>
-        <label class="field-label" for="maintenanceRoomSelect">Team room</label>
-        <select class="field room-load-select" id="maintenanceRoomSelect" disabled></select>
-        <p class="pane-status" id="maintenanceRoomStatus" role="status"></p>
-        <div id="maintenanceRoomMetrics"></div>
-      </section>
-      <section class="maintenance-panel" aria-labelledby="maintenanceEventsTitle">
-        <h2 id="maintenanceEventsTitle">Redacted events</h2>
-        <form class="maintenance-events-form" id="maintenanceEventsForm" novalidate>
-          <div>
-            <label class="field-label" for="maintenanceSince">Since (UTC)</label>
-            <input class="field" id="maintenanceSince" type="datetime-local" step="1" required>
+        <p>Running version <strong id="serverUpdateVersion"></strong></p>
+        <ul id="serverUpdateReleases" aria-label="Eligible Server releases"></ul>
+        <div id="serverUpdateActions" hidden>
+          <label class="field-label" for="serverUpdateTarget">Target release</label>
+          <select class="field room-load-select" id="serverUpdateTarget"></select>
+          <button type="button" id="serverUpdateReview">Review update</button>
+          <div id="serverUpdateConfirmation" hidden>
+            <p id="serverUpdateImpact"></p>
+            <button class="primary" type="button" id="serverUpdateConfirm" aria-describedby="serverUpdateImpact">Confirm update</button>
+            <button type="button" id="serverUpdateCancel">Cancel</button>
           </div>
-          <div>
-            <label class="field-label" for="maintenanceUntil">Until (UTC)</label>
-            <input class="field" id="maintenanceUntil" type="datetime-local" step="1" required>
-          </div>
-          <div>
-            <label class="field-label" for="maintenanceComponent">Component</label>
-            <select class="field" id="maintenanceComponent">
-              <option value="">All components</option>
-              <option value="host">Host</option>
-              <option value="gateway">Gateway</option>
-              <option value="collaboration">Collaboration</option>
-            </select>
-          </div>
-          <button class="primary" type="submit" id="maintenanceEventsSubmit" aria-describedby="maintenanceEventsNote">Load events</button>
-        </form>
-        <p class="footnote" id="maintenanceEventsNote">Choose a window of up to one hour. Successful queries are audited.</p>
-        <p class="pane-status" id="maintenanceEventsStatus" role="status"></p>
-        <div class="table-wrap" id="maintenanceEventsTable" hidden>
-          <table class="maintenance-table" aria-label="Redacted events">
-            <thead>
-              <tr>
-                <th scope="col">Time (UTC)</th>
-                <th scope="col">Component</th>
-                <th scope="col">Severity</th>
-                <th scope="col">Event</th>
-                <th scope="col">Request</th>
-              </tr>
-            </thead>
-            <tbody id="maintenanceEventsBody"></tbody>
-          </table>
         </div>
+        <p class="pane-status" id="serverUpdateStatus" role="status"></p>
+        <button type="button" id="serverUpdateRetry" hidden>Retry submission</button>
       </section>
+      <div class="maintenance-view" id="maintenanceObservations">
+        <section aria-labelledby="maintenanceTitle">
+          <div class="maintenance-heading">
+            <h2 id="maintenanceTitle">System health</h2>
+            <p class="pane-status" id="maintenanceHealthStatus" role="status"></p>
+          </div>
+          <div class="health-sources" id="maintenanceSources"></div>
+          <details class="maintenance-panel maintenance-traffic" id="maintenanceTrafficPanel" hidden>
+            <summary>Request traffic and latency</summary>
+            <p class="footnote">Totals and mean handler times since the Gateway started.</p>
+            <div class="traffic-tables" id="maintenanceTraffic"></div>
+          </details>
+        </section>
+        <section class="maintenance-panel" aria-labelledby="maintenanceRoomTitle">
+          <h2 id="maintenanceRoomTitle">Room load</h2>
+          <label class="field-label" for="maintenanceRoomSelect">Team room</label>
+          <select class="field room-load-select" id="maintenanceRoomSelect" disabled></select>
+          <p class="pane-status" id="maintenanceRoomStatus" role="status"></p>
+          <div id="maintenanceRoomMetrics"></div>
+        </section>
+        <section class="maintenance-panel" aria-labelledby="maintenanceEventsTitle">
+          <h2 id="maintenanceEventsTitle">Redacted events</h2>
+          <form class="maintenance-events-form" id="maintenanceEventsForm" novalidate>
+            <div>
+              <label class="field-label" for="maintenanceSince">Since (UTC)</label>
+              <input class="field" id="maintenanceSince" type="datetime-local" step="1" required>
+            </div>
+            <div>
+              <label class="field-label" for="maintenanceUntil">Until (UTC)</label>
+              <input class="field" id="maintenanceUntil" type="datetime-local" step="1" required>
+            </div>
+            <div>
+              <label class="field-label" for="maintenanceComponent">Component</label>
+              <select class="field" id="maintenanceComponent">
+                <option value="">All components</option>
+                <option value="host">Host</option>
+                <option value="gateway">Gateway</option>
+                <option value="collaboration">Collaboration</option>
+              </select>
+            </div>
+            <button class="primary" type="submit" id="maintenanceEventsSubmit" aria-describedby="maintenanceEventsNote">Load events</button>
+          </form>
+          <p class="footnote" id="maintenanceEventsNote">Choose a window of up to one hour. Successful queries are audited.</p>
+          <p class="pane-status" id="maintenanceEventsStatus" role="status"></p>
+          <div class="table-wrap" id="maintenanceEventsTable" hidden>
+            <table class="maintenance-table" aria-label="Redacted events">
+              <thead>
+                <tr>
+                  <th scope="col">Time (UTC)</th>
+                  <th scope="col">Component</th>
+                  <th scope="col">Severity</th>
+                  <th scope="col">Event</th>
+                  <th scope="col">Request</th>
+                </tr>
+              </thead>
+              <tbody id="maintenanceEventsBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     </section>
     <section id="ciView" aria-label="CI Dashboards" hidden></section>
     <section class="accounts-view" id="accountsView" aria-label="Accounts" hidden>
@@ -195,6 +217,7 @@
 </div>
 <script src="/console/maintenance.js" defer></script>
 <script src="/console/accounts.js" defer></script>
+<script src="/console/server-updates.js" defer></script>
 <script src="/console/console.js" defer></script>
 </body>
 </html>

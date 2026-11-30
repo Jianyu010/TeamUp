@@ -34,6 +34,7 @@ const state = {
   session: null,
   expiryTimer: null,
   view: null,
+  maintenanceAllowed: false,
   rooms: [],
   roomsPane: { loading: false, denied: false, error: "" },
   room: null,
@@ -51,6 +52,8 @@ const els = {
   loginSubmit: document.getElementById("loginSubmit"),
   mainView: document.getElementById("mainView"),
   maintenanceView: document.getElementById("maintenanceView"),
+  maintenanceObservations: document.getElementById("maintenanceObservations"),
+  serverUpdateView: document.getElementById("serverUpdateView"),
   consoleViews: document.getElementById("consoleViews"),
   roomsViewButton: document.getElementById("roomsViewButton"),
   maintenanceViewButton: document.getElementById("maintenanceViewButton"),
@@ -99,6 +102,9 @@ const accounts = createAccountsView({
     setTopStatus("Account access changed.");
   },
 });
+
+const serverUpdates = typeof createServerUpdatesView === "function" ?
+  createServerUpdatesView({api, element, sessionExpired, basePath: CONSOLE_BASE}) : null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -288,6 +294,9 @@ function showLogin(message) {
   state.roomsPane = { loading: false, denied: false, error: "" };
   clearRoomPanes();
   maintenance.close();
+  state.maintenanceAllowed = false;
+  serverUpdates?.close();
+  els.serverUpdateView.hidden = true;
   accounts.close();
   els.accountsView.hidden = true;
   els.accountsViewButton.hidden = true;
@@ -309,7 +318,10 @@ function showLogin(message) {
 
 function showConsole(capabilities) {
   els.pageTitle.textContent = "Admin";
-  els.maintenanceViewButton.hidden = !capabilities.maintenance;
+  state.maintenanceAllowed = capabilities.maintenance === true;
+  const dashboardAllowed = state.maintenanceAllowed || serverUpdates !== null;
+  els.maintenanceViewButton.hidden = !dashboardAllowed;
+  els.maintenanceObservations.hidden = !state.maintenanceAllowed;
   els.accountsViewButton.hidden = !capabilities.accounts;
   els.loginView.hidden = true;
   els.consoleViews.hidden = false;
@@ -324,7 +336,7 @@ function showConsole(capabilities) {
       state.session.username +
       (ends ? " · session ends " + ends : "")
   );
-  const initial = capabilities.maintenance ? ENTRY_VIEW : "rooms";
+  const initial = dashboardAllowed ? ENTRY_VIEW : "rooms";
   selectView(initial);
   if (initial === "maintenance") {
     els.maintenanceViewButton.focus();
@@ -349,13 +361,17 @@ function selectView(view) {
   els.maintenanceViewButton.setAttribute("aria-current", String(showMaintenance));
   els.accountsViewButton.setAttribute("aria-current", String(view === "accounts"));
   els.ciViewButton.setAttribute("aria-current", String(view === "ci"));
-  if (showMaintenance) maintenance.open();
+  const showObservations = showMaintenance && state.maintenanceAllowed;
+  if (showObservations) maintenance.open();
   else maintenance.close();
+  els.serverUpdateView.hidden = !showMaintenance || !serverUpdates;
+  if (showMaintenance) void serverUpdates?.open();
+  else serverUpdates?.close({keepReceipt: true});
   if (view === "accounts") void accounts.refresh();
   else accounts.close();
   if (view === "ci") loadCiDashboard();
   else els.ciView.replaceChildren();
-  if (view === "rooms" || showMaintenance) loadRoomsList(epoch);
+  if (view === "rooms" || showObservations) loadRoomsList(epoch);
 }
 
 function loadCiDashboard() {
@@ -582,8 +598,11 @@ function refreshAll() {
     return;
   }
   if (state.view === "maintenance") {
-    maintenance.refresh();
-    if (!state.roomsPane.loading && state.session) loadRoomsList(state.epoch);
+    void serverUpdates?.refresh();
+    if (state.maintenanceAllowed) {
+      maintenance.refresh();
+      if (!state.roomsPane.loading && state.session) loadRoomsList(state.epoch);
+    }
     return;
   }
   const epoch = newEpoch();

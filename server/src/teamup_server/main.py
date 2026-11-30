@@ -15,6 +15,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from . import account_cli
+from .admin_updates import ServerUpdateSocket
 from .collaboration import Collaboration
 from .gateway import Gateway
 from .host_observations import HostObservations
@@ -78,6 +79,7 @@ def _compose(
         if task_stall_after is not None and task_reminder_interval is not None
         else None
     )
+    runner_socket = os.environ.get("TEAMUP_SERVER_UPDATE_SOCKET")
     gateway = Gateway(
         collaboration,
         Presence(collaboration),
@@ -85,6 +87,7 @@ def _compose(
         host=HostObservations(Path(db_path).resolve().parent),
         event_log=OperationalEvents(),
         maintenance_notice=MaintenanceNotices(db_path, clock=clock).current,
+        server_update_runner=ServerUpdateSocket(Path(runner_socket)) if runner_socket else None,
     )
     gateway_lifespan = gateway.app.router.lifespan_context
 

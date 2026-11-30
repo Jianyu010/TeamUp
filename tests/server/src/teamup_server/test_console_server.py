@@ -539,6 +539,7 @@ def test_console_static_assets_serve_exact_bundled_files(tmp_path):
             ("/console/console.css", "console.css", "text/css; charset=utf-8"),
             ("/console/console.js", "console.js", "text/javascript; charset=utf-8"),
             ("/console/accounts.js", "accounts.js", "text/javascript; charset=utf-8"),
+            ("/console/server-updates.js", "server-updates.js", "text/javascript; charset=utf-8"),
             (
                 "/console/maintenance.js",
                 "maintenance.js",
@@ -560,6 +561,7 @@ def test_console_static_assets_serve_exact_bundled_files(tmp_path):
         assert 'href="/console/console.css"' in html
         assert 'src="/console/console.js"' in html
         assert 'src="/console/maintenance.js"' in html
+        assert 'src="/console/server-updates.js"' in html
 
         for path in (
             "/console",
@@ -583,7 +585,7 @@ def test_console_static_package_ships_in_built_wheel(tmp_path):
     (wheel,) = builder.build(directory=str(tmp_path), versions=["standard"])
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
-    for name in ("index.html", "console.css", "console.js", "maintenance.js", "accounts.js"):
+    for name in ("index.html", "console.css", "console.js", "maintenance.js", "accounts.js", "server-updates.js"):
         assert f"teamup_server/console/{name}" in names
 
 

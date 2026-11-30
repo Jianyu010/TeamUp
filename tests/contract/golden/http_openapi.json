@@ -75,6 +75,21 @@
         "summary": "Maintenance Script"
       }
     },
+    "/console/server-updates.js": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Server Updates Script"
+      }
+    },
     "/dashboard/": {
       "get": {
         "responses": {
@@ -903,6 +918,101 @@
           }
         },
         "summary": "Console Transcript"
+      }
+    },
+    "/v1/console/server-updates": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "job_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Job Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Server Updates"
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmittedUpdate"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Server Update"
       }
     },
     "/v1/dms": {
@@ -4421,6 +4531,195 @@
     }
   },
   "schemas": {
+    "AvailableRelease": {
+      "properties": {
+        "channel": {
+          "enum": [
+            "final",
+            "development"
+          ],
+          "title": "Channel",
+          "type": "string"
+        },
+        "release_id": {
+          "title": "Release Id",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "channel",
+        "release_id"
+      ],
+      "title": "AvailableRelease",
+      "type": "object"
+    },
+    "SubmittedUpdate": {
+      "properties": {
+        "job": {
+          "$ref": "#/components/schemas/UpdateJob"
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "title": "SubmittedUpdate",
+      "type": "object"
+    },
+    "UpdateJob": {
+      "properties": {
+        "failure": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Failure"
+        },
+        "job_id": {
+          "title": "Job Id",
+          "type": "string"
+        },
+        "observed_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Observed Version"
+        },
+        "previous_version": {
+          "title": "Previous Version",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "staging",
+            "planned",
+            "restarting",
+            "completed",
+            "failed",
+            "rolled_back",
+            "rollback_failed"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "version",
+        "state",
+        "previous_version",
+        "observed_version",
+        "failure"
+      ],
+      "title": "UpdateJob",
+      "type": "object"
+    },
+    "UpdateRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_version": {
+          "maxLength": 64,
+          "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:\\.dev[1-9][0-9]*)?$",
+          "title": "Expected Version",
+          "type": "string"
+        },
+        "job_id": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "title": "Job Id",
+          "type": "string"
+        },
+        "release_id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Release Id",
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 64,
+          "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:\\.dev[1-9][0-9]*)?$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "release_id",
+        "expected_version",
+        "job_id"
+      ],
+      "title": "UpdateRequest",
+      "type": "object"
+    },
+    "UpdateStatus": {
+      "properties": {
+        "availability": {
+          "enum": [
+            "available",
+            "unavailable"
+          ],
+          "title": "Availability",
+          "type": "string"
+        },
+        "can_deploy": {
+          "title": "Can Deploy",
+          "type": "boolean"
+        },
+        "job": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/UpdateJob"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "releases": {
+          "items": {
+            "$ref": "#/components/schemas/AvailableRelease"
+          },
+          "title": "Releases",
+          "type": "array"
+        },
+        "running_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Running Version"
+        }
+      },
+      "required": [
+        "running_version",
+        "availability",
+        "can_deploy",
+        "releases",
+        "job"
+      ],
+      "title": "UpdateStatus",
+      "type": "object"
+    },
     "_BuildVersion": {
       "properties": {
         "version": {

@@ -28,6 +28,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.types import Send
 
+from . import admin_updates
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
 from .gateway_observations import ERROR_CODE_KEY, GatewayObservations, GatewayTraffic
 from .host_observations import HOST_METRIC_NAMES, HostObservations
@@ -47,6 +48,7 @@ _ERRORS = {
     "board_read_required": (409, "Read the current board version first."),
     "board_ack_required": (409, "Confirm the current board version first."),
     "conflict": (409, "The request conflicts with the existing state."),
+    "update_unavailable": (503, "The Server update runner is unavailable."),
     "member_retired": (409, "This member's binding has been retired."),
     "room_archived": (409, "This room is archived."),
     "room_has_live_children": (409, "Close the active child rooms first."),
@@ -529,6 +531,7 @@ class Gateway:
         host: HostObservations | None = None,
         event_log: OperationalEvents | None = None,
         maintenance_notice: Callable[[], Notice | None] | None = None,
+        server_update_runner: admin_updates.ServerUpdateSocket | None = None,
     ):
         self._stopping = False
         self._streams: set[asyncio.Event] = set()
@@ -578,7 +581,9 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
             response = _error(exc.code)
-            if request.url.path in {"/v1/auth/capabilities", "/v1/maintenance-notice"}:
+            if request.url.path in {
+                "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH,
+            }:
                 _no_store(response)
             return response
 
@@ -587,7 +592,19 @@ class Gateway:
             request: Request, _: RequestValidationError
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = "invalid_request"
-            return _error("invalid_request")
+            response = _error("invalid_request")
+            if request.url.path == admin_updates.PATH:
+                _no_store(response)
+            return response
+
+        @app.exception_handler(admin_updates.UpdateError)
+        async def server_update_error(
+            request: Request, exc: admin_updates.UpdateError
+        ) -> JSONResponse:
+            request.scope[ERROR_CODE_KEY] = exc.code
+            response = _error(exc.code)
+            _no_store(response)
+            return response
 
         @app.exception_handler(HTTPException)
         async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
@@ -595,9 +612,12 @@ class Gateway:
                 request.scope[ERROR_CODE_KEY] = "not_found"
                 return _error("not_found")
             request.scope[ERROR_CODE_KEY] = "invalid_request"
-            return _error(
+            response = _error(
                 "invalid_request", status_code=405 if exc.status_code == 405 else None
             )
+            if request.url.path == admin_updates.PATH:
+                _no_store(response)
+            return response
 
         try:
             installed_version = version("teamup-server")
@@ -605,6 +625,12 @@ class Gateway:
             installed_version = None
         build_version = (
             None if installed_version == "0.0.0+unknown" else installed_version
+        )
+
+        admin_updates.register(
+            app, bearer=_bearer, authorize=collaboration.authorize_server_updates,
+            reject_body=_reject_body, require_utf8=_require_utf8,
+            running_version=build_version, runner=server_update_runner,
         )
 
         @app.get("/v1/version")
@@ -804,6 +830,10 @@ class Gateway:
         @app.get("/console/accounts.js")
         def accounts_script() -> FileResponse:
             return _console_asset("accounts.js", "text/javascript; charset=utf-8")
+
+        @app.get("/console/server-updates.js")
+        def server_updates_script() -> FileResponse:
+            return _console_asset("server-updates.js", "text/javascript; charset=utf-8")
 
         @app.get("/console/maintenance.js")
         def maintenance_script() -> FileResponse:

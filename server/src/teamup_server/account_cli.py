@@ -9,6 +9,7 @@ from warnings import catch_warnings, simplefilter
 from .collaboration import Collaboration, CollaborationError
 
 _ACCOUNT_ADMIN_GRANTS = {"grant-account-admin": True, "revoke-account-admin": False}
+_SERVER_DEPLOY_GRANTS = {"grant-server-deploy": True, "revoke-server-deploy": False}
 
 _MAINTENANCE_GRANTS = {
     "grant-maintenance": ("maintenance_read", True),
@@ -32,6 +33,7 @@ def parser() -> argparse.ArgumentParser:
         "revoke-console",
         *_MAINTENANCE_GRANTS,
         *_ACCOUNT_ADMIN_GRANTS,
+        *_SERVER_DEPLOY_GRANTS,
     ):
         commands.add_parser(name).add_argument("username")
     for name in ("grant-transcript", "revoke-transcript"):
@@ -77,6 +79,10 @@ def run(args: argparse.Namespace, collaboration: Collaboration) -> None:
             collaboration.set_account_admin(
                 args.username, granted=_ACCOUNT_ADMIN_GRANTS[args.command]
             )
+        elif args.command in _SERVER_DEPLOY_GRANTS:
+            collaboration.set_server_deploy(
+                args.username, granted=_SERVER_DEPLOY_GRANTS[args.command]
+            )
         elif args.command in _MAINTENANCE_GRANTS:
             scope, granted = _MAINTENANCE_GRANTS[args.command]
             collaboration.set_maintenance_grant(args.username, scope, granted)
@@ -100,7 +106,7 @@ def _failure_message(command: str, code: str) -> str:
         return (
             "Account already exists." if command == "create" else "Account is disabled."
         )
-    if command in _MAINTENANCE_GRANTS or command in _ACCOUNT_ADMIN_GRANTS:
+    if command in _MAINTENANCE_GRANTS | _ACCOUNT_ADMIN_GRANTS | _SERVER_DEPLOY_GRANTS:
         return (
             "Use a username of 3–64 lowercase ASCII characters starting with a letter "
             "(letters, digits, _ and -)."

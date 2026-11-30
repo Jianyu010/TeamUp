@@ -33,6 +33,7 @@ EXPECTED_FILES = {
     "console.js",
     "maintenance.js",
     "accounts.js",
+    "server-updates.js",
 }
 
 STORAGE_APIS = ("localStorage", "sessionStorage", "indexedDB", "document.cookie")
@@ -82,7 +83,7 @@ def js():
 
 @pytest.fixture(scope="module")
 def scripts(js):
-    return "\n".join((js, read("maintenance.js"), read("accounts.js")))
+    return "\n".join((js, read("maintenance.js"), read("accounts.js"), read("server-updates.js")))
 
 
 def test_console_static_file_set():
@@ -115,6 +116,7 @@ def test_html_same_origin_resources_only(html):
     ] == [
         "/console/maintenance.js",
         "/console/accounts.js",
+        "/console/server-updates.js",
         "/console/console.js",
     ]
     assert all(re.search(r"\bdefer\b", script) for script in scripts)
@@ -200,7 +202,7 @@ def test_js_fetch_targets_and_methods(scripts):
     assert '"/v1/auth/login"' in scripts
     assert '"/v1/console"' in scripts or '"/v1/console/"' in scripts
     assert "/v1/members" not in scripts
-    assert scripts.count('"POST"') == 2
+    assert scripts.count('"POST"') == 3
     assert "https://fetch" not in scripts
     literal_paths = set(re.findall(r'["\'](/v1/[a-z0-9/_${}.-]*)["\']', scripts))
     assert literal_paths <= {"/v1/auth/login", "/v1/console"}
@@ -538,12 +540,16 @@ function queryEvents() {
 """
 
 
-def run_console_browser(scenario, entry="/dashboard/"):
+def console_node():
     node = shutil.which("node")
     if node is None:
         pytest.skip(
             "Node.js is required for the console's browser lifecycle regressions"
         )
+    return node
+
+
+def run_console_browser(scenario, entry="/dashboard/"):
     script = (
         CONSOLE_BROWSER
         + "\n(async () => {\n"
@@ -551,7 +557,7 @@ def run_console_browser(scenario, entry="/dashboard/"):
         + "\n})().catch((error) => { console.error(error); process.exitCode = 1; });"
     )
     result = subprocess.run(
-        [node, "-e", script, str(CONSOLE_DIR), entry],
+        [console_node(), "-e", script, str(CONSOLE_DIR), entry],
         check=False,
         capture_output=True,
         text=True,
@@ -841,6 +847,29 @@ def test_sign_in_without_operator_access_keeps_every_admin_surface_hidden():
     )
 
 
+def test_console_reader_sees_releases_without_health_or_deployment_controls():
+    run_console_browser(
+        """
+        handlers[base + "/capabilities"] = () => response(200, {
+          maintenance: false, accounts: false, server_updates: false,
+        });
+        handlers[base + "/server-updates"] = () => response(200, {
+          running_version: "0.3.2", availability: "available", can_deploy: false,
+          releases: [{version: "0.3.3.dev1", release_id: "id", channel: "development"}],
+          job: null,
+        });
+        await signIn();
+        assert.equal(el("maintenanceViewButton").hidden, false);
+        assert.equal(el("maintenanceObservations").hidden, true);
+        assert.equal(el("serverUpdateView").hidden, false);
+        assert.equal(el("serverUpdateActions").hidden, true);
+        assert.equal(el("serverUpdateVersion").textContent, "0.3.2");
+        assert.match(el("serverUpdateReleases").textContent, /0.3.3.dev1/);
+        assert.equal(callsFor(healthPath).length, 0);
+        """
+    )
+
+
 def test_accounts_and_ci_are_opened_inside_the_authorized_console():
     run_console_browser(
         """
@@ -849,7 +878,7 @@ def test_accounts_and_ci_are_opened_inside_the_authorized_console():
           {username: "operator", disabled: false, can_reset_password: true, can_disable: false},
         ]});
         await signIn();
-        assert.equal(el("maintenanceViewButton").hidden, true);
+        assert.equal(el("maintenanceViewButton").hidden, false);
         assert.equal(el("accountsViewButton").hidden, false);
         await el("accountsViewButton").emit("click");
         await settle();
@@ -902,3 +931,14 @@ def test_admin_system_lines_show_the_teamup_label_once(js):
     system = row.split("system-line")[1].split("return li;")[0]
     assert '"TeamUp"' in system
     assert ".replace(/^TeamUp:\\s*/, \"\")" in system
+
+
+def test_server_update_view_confirmation_and_reconnect():
+    result = subprocess.run(
+        [console_node(), "--test", str(Path(__file__).with_name("server-updates.test.cjs"))],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

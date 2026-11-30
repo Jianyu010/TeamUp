@@ -1982,6 +1982,13 @@ class Collaboration:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS server_deploy_grants (
+                    owner_id TEXT PRIMARY KEY REFERENCES accounts (owner_id)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS room_invitation_requests (
                     sender_member_id TEXT NOT NULL REFERENCES members(member_id),
                     client_request_id TEXT NOT NULL,
@@ -2552,6 +2559,36 @@ class Collaboration:
             is not None
         )
 
+    def set_server_deploy(self, username: str, *, granted: bool) -> None:
+        _validate_username(username)
+        with self._transaction(write=True) as connection:
+            owner_id = self._account(connection, username)["owner_id"]
+            if granted:
+                connection.execute(
+                    "INSERT INTO server_deploy_grants (owner_id) VALUES (?) ON CONFLICT DO NOTHING",
+                    (owner_id,),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM server_deploy_grants WHERE owner_id = ?", (owner_id,)
+                )
+
+    @staticmethod
+    def _is_server_deployer(connection: sqlite3.Connection, owner_id: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM server_deploy_grants WHERE owner_id = ?", (owner_id,)
+        ).fetchone() is not None
+
+    def authorize_server_updates(self, token: str, require_deploy: bool) -> bool:
+        """Check the live console session and return its deployment grant."""
+        with self._transaction() as connection:
+            owner_id = self._console_operator(connection, token)
+            self._require_grant(connection, owner_id, "console_read")
+            granted = self._is_server_deployer(connection, owner_id)
+            if require_deploy and not granted:
+                self._deny_console("forbidden", "missing_grant")
+            return granted
+
     @staticmethod
     def _is_operator(connection: sqlite3.Connection, owner_id: str) -> bool:
         return (
@@ -2560,9 +2597,10 @@ class Collaboration:
             SELECT 1 FROM operator_grants WHERE owner_id = ?
             UNION ALL SELECT 1 FROM operator_maintenance_grants WHERE owner_id = ?
             UNION ALL SELECT 1 FROM account_admin_grants WHERE owner_id = ?
+            UNION ALL SELECT 1 FROM server_deploy_grants WHERE owner_id = ?
             LIMIT 1
             """,
-                (owner_id, owner_id, owner_id),
+            (owner_id, owner_id, owner_id, owner_id),
             ).fetchone()
             is not None
         )
@@ -2621,6 +2659,7 @@ class Collaboration:
             return {
                 "maintenance": maintenance is not None,
                 "accounts": self._is_account_admin(connection, owner_id),
+                "server_updates": self._is_server_deployer(connection, owner_id),
             }
 
     def grant_console_read(self, username: str) -> None:

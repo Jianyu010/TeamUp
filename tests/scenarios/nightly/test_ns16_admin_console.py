@@ -91,10 +91,12 @@ def test_admin_entry_checks_live_grants_and_credential_purpose(ws, admin_workspa
         assert api.call("GET", CAPABILITIES, fresh_console) == {
             "maintenance": False,
             "accounts": False,
+            "server_updates": False,
         }
         assert api.call("GET", CAPABILITIES, operator(api, operator_password)) == {
             "maintenance": False,
             "accounts": True,
+            "server_updates": False,
         }
         account_cli(server, "revoke-console", "reader")
         assert console.get("/api/access").json() == {}
