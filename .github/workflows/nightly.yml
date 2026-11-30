@@ -13,12 +13,20 @@ on:
         description: Cut a patch release when the night is green
         type: boolean
         default: true
+      deployment_e2e:
+        description: Run the macOS Client and Linux Server deployment lanes during rollout
+        type: boolean
+        default: false
 
 concurrency:
   group: suites # nightly and weekly never share the suite runner: perf numbers stay clean
   cancel-in-progress: false
 
 permissions: {}
+
+env:
+  # Enable scheduled runs when the deployment components are present on main.
+  TEAMUP_DEPLOYMENT_E2E: ${{ vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true }}
 
 jobs:
   suites:
@@ -126,9 +134,91 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
+  macos:
+    name: 4 · Nightly macOS Client
+    if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: macos-15
+      TEAMUP_SCENARIOS: nightly_macos
+      TEAMUP_TEST_DISPOSABLE_MAC: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build the package from the tested commit
+        run: |
+          set -euo pipefail
+          python3 -m pip install uv==0.11.14
+          uv sync --frozen --all-packages
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          npm --prefix client/macos/desktop ci
+          npm --prefix client/macos/desktop run package:mac
+          mkdir "$RUNNER_TEMP/teamup-package"
+          cp client/macos/desktop/dist/TeamUp-*-macos-*.zip{,.sha256} "$RUNNER_TEMP/teamup-package/"
+          echo "TEAMUP_NIGHTLY_MAC_PACKAGE_DIR=$RUNNER_TEMP/teamup-package" >> "$GITHUB_ENV"
+      - name: Test the installed app, SSH session and disconnected release discovery
+        run: uv run --no-sync pytest -q tests/scenarios/nightly_macos -p no:cacheprovider
+      - name: Keep macOS verdicts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-macos-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_macos/scenarios.json
+          retention-days: 90
+          if-no-files-found: error
+
+  linux-updates:
+    name: 4 · Nightly Linux Server update
+    if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: ubuntu-24.04
+      TEAMUP_SCENARIOS: nightly_linux_updates
+      TEAMUP_REQUIRE_BROWSER: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare the isolated Server and browser test environment
+        run: |
+          set -euo pipefail
+          python3 -m pip install uv==0.11.14
+          uv sync --frozen --all-packages
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Test Admin deployment, maintenance notice, restart and rollback
+        run: uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates -p no:cacheprovider
+      - name: Keep Linux update verdicts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-linux-updates-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_linux_updates/scenarios.json
+          retention-days: 90
+          if-no-files-found: error
+
   report:
     name: 4 · Nightly Report
-    needs: [suites]
+    needs: [suites, macos, linux-updates]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, utility] # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
@@ -172,17 +262,35 @@ jobs:
         with:
           name: nightly-${{ github.sha }}-${{ github.run_attempt }}
           path: incoming/
+      - name: Download macOS verdicts
+        if: ${{ env.TEAMUP_DEPLOYMENT_E2E == 'true' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: nightly-macos-${{ github.sha }}-${{ github.run_attempt }}
+          path: incoming/nightly_macos/
+      - name: Download Linux update verdicts
+        if: ${{ env.TEAMUP_DEPLOYMENT_E2E == 'true' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: nightly-linux-updates-${{ github.sha }}-${{ github.run_attempt }}
+          path: incoming/nightly_linux_updates/
       - name: Publish and judge
         id: judge
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TEAMUP_SHA: ${{ github.sha }}
+          BASE_CONCLUSION: ${{ needs.suites.result }}
+          MACOS_CONCLUSION: ${{ needs.macos.result }}
+          LINUX_UPDATE_CONCLUSION: ${{ needs.linux-updates.result }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -uo pipefail
-          # The suite's JSON is data: re-read here by main's code, never executed. A missing file
-          # becomes an `error` scenario, so a crashed suite is red, not silent.
-          python3 -E -s -m scripts.ci.results merge --suite nightly --out summary.json incoming/nightly/summary.json
+          set -euo pipefail
+          # Re-read runner JSON as data and require each enabled lane's success and evidence.
+          python3 -E -s -m scripts.ci.nightly --incoming incoming --out summary.json \
+            --sha "$TEAMUP_SHA" --deployment-enabled "$TEAMUP_DEPLOYMENT_E2E" \
+            --base "$BASE_CONCLUSION" --macos "$MACOS_CONCLUSION" --linux-updates "$LINUX_UPDATE_CONCLUSION"
           python3 -E -s -m scripts.ci.results publish --kind nightly summary.json \
             || echo "::warning::could not publish the results to ci-data"
           python3 -E -s -m scripts.ci.results sync-site dashboards/site \
@@ -192,7 +300,7 @@ jobs:
             python3 -E -s -m scripts.ci.freeze clear --source nightly --url "$URL"
           else
             echo "green=false" >> "$GITHUB_OUTPUT"
-            reason=$(grep '^::error::' status.txt | sed 's/^::error:://' | head -8)
+            reason=$(grep '^::error::' status.txt | sed 's/^::error:://' | head -8 || true)
             python3 -E -s -m scripts.ci.freeze set --source nightly --url "$URL" \
               --reason "Nightly on \`${TEAMUP_SHA:0:7}\` is red: ${reason:-the suite did not report}"
             exit 1
