@@ -48,11 +48,13 @@ Deliberately left off: the liveness timers (`--liveness`). Check-in notices need
 
 ## Pilot redeployment and liveness activation on 2026-11-30
 
-Observed on the pilot host at 08:50–09:00 UTC.
+Read from the pilot host between 08:50 and 09:00 UTC. The 08:36 figures in step 1 come from the unit state and the directory timestamps, not from watching the deploy.
+
+Order of events: the earlier `0.3.2.dev25` deployment happened at about 02:31 UTC (10:31 Asia/Shanghai). Its snapshot directory `pre-dev25-20261130T103142Z` carries the host's local time despite the `Z` suffix; the directory's modification time is 10:31 CST. The dev32 directory name below is true UTC (modified 16:36 CST).
 
 1. The pilot runs `caf893f` as `0.3.2.dev32` from `releases/caf893fd1cbc`; the unit restarted at 08:36:53 UTC. The pre-deploy snapshot is `maintenance-backups/pre-dev32-20261130T083618Z/teamup-before.sqlite3`, and `previous-release` points at `releases/29dc187bb042` for rollback. `/v1/version` reports `0.3.2.dev32`.
 2. This release includes #193 (child-lease offers beyond the first sweep batch). The deployed `collaboration.py` carries the SQL-side offer filter. The fix could not be observed on live data: the pilot has one child room and it is archived, and the defect needs more than 100 due children. The weekly NP-16 profile is the check.
-3. The liveness timers were enabled at 08:56:17 UTC on the owner's instruction, with default durations, through the systemd drop-in `/etc/systemd/system/teamup-pilot.service.d/liveness.conf`, which appends `--liveness` to `ExecStart`. The listener answered 1.77 s after the restart. Within four minutes the Server tracked 28 idle records and 2 memberships in `waiting`, with no alerts and no errors in the journal.
+3. The liveness timers were enabled on the owner's instruction, with default durations, through the systemd drop-in `/etc/systemd/system/teamup-pilot.service.d/liveness.conf`, which appends `--liveness` to `ExecStart`. This needed a second restart of the unit, at 08:56:17 UTC; the timers were off between 08:36:53 and then. The listener answered 1.77 s after that restart. Within four minutes the Server tracked 28 idle records and 2 memberships in `waiting`, with no alerts and no errors in the journal.
 4. To turn the timers off again: remove the drop-in, then `sudo systemctl daemon-reload && sudo systemctl restart teamup-pilot.service`.
 
 Client readiness was not measured before activation. A Client that predates `liveness_check`/`idle_check` cannot show its agent the check-in notice, so such members can be flagged; watch `room_log` for `check_in_sent` and `member_flagged`. Deaf-leader revocation still needs Clients that report reachability.
