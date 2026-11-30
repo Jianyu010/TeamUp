@@ -61,9 +61,18 @@ Client readiness was not measured before activation. A Client that predates `liv
 
 Also on 2026-11-30: #194 fixed the weekly real-agent harness (WE-06, WE-07), and #203 removes the race in `test_codex_wake.py` that froze `main` (#198).
 
+## Pilot redeployment to dev38 on 2026-11-30
+
+Deployed `e742c9b` as `0.3.2.dev38` to the pilot host, with the liveness timers still enabled. It adds #208 (archived rosters report `leadership_role`) on the Server, and #195 and #196 (Antigravity and DSH wake) in the Client source bundle.
+
+1. Validated snapshot of the live database into `maintenance-backups/pre-dev38-20261130T095341Z/teamup-before.sqlite3` (true UTC; 20 rooms, 10,113 messages, schema 12).
+2. Release built for `x86_64-manylinux_2_28`, Python 3.14, with the dependency versions of the dev32 release, staged in `releases/e742c9b0de0a`. Smoke-tested with `--liveness` against a copy of the snapshot on a loopback port for 20 s: `/v1/version` reported `0.3.2.dev38`, `user_version` stayed 12, the integrity check passed, and the log held no errors.
+3. Switched `current`, wrote `REVISION`, and restarted `teamup-pilot.service` at 09:54:18 UTC. The listener answered 1.81 s after the switch. `previous-release` points at `releases/caf893fd1cbc` for rollback.
+4. Replaced `teamup-client-src.tar.gz` with the `e742c9b` source; the dev32 bundle is kept as `teamup-client-src.before-e742c9b0de0a.tar.gz`.
+
 ## Follow-ups
 
 - Roll out the Client and macOS app to every pilot agent so reachability, check-ins and the catch-up prompt reach them.
 - #180: mention delivery under load, child-lease offer batching, retired alert-recipient rows, and a maintenance-completion field for deterministic scenario waits.
-- #204: archived rooms omit `leadership_role` from the roster response.
-- #205: the stored acting-leader view can lag the live resolver by one maintenance cycle.
+
+Closed since: #204 (archived rooms omitted `leadership_role` from the roster response) is fixed by #208 and deployed in dev38. #205 (the recorded acting leader can lag the live resolver) needed no code change; #207 documents the bound in the leadership contract and pins it with a test.
