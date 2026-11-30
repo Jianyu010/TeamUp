@@ -988,3 +988,66 @@ def test_the_recorded_acting_leader_tracks_whether_it_really_acts(roles):
     roles.tick("deputy")  # The leader drops out while the deputy is available.
     roles.settle("deputy")
     assert _log(roles, "acting_leader_changed")[-1]["reason"] == "leader_unavailable"
+
+
+def test_stored_acting_leader_lag_never_reaches_authority(roles):
+    """Issue #205: the recorded acting leader lags the live resolver by up to one sweep
+    (leadership.md#recorded-and-live-acting-leader). Every authorization, projection and
+    notice-routing path must follow the live acting leader before the next sweep."""
+    roles.add("deputy")
+    roles.add("member")
+    roles.add("other")
+    roles.appoint("deputy")
+    leader, deputy = roles.id(roles.leader), roles.id(roles.tokens["deputy"])
+    member = roles.id(roles.tokens["member"])
+
+    def recorded():
+        with closing(sqlite3.connect(roles.path)) as connection:
+            return connection.execute(
+                "SELECT COALESCE(acting_pending_member_id, acting_member_id) FROM room_leadership"
+                " WHERE room_id = ?", (roles.room,)
+            ).fetchone()[0]
+
+    def live(expected, stale):
+        assert recorded() == stale  # No sweep has run since the change.
+        assert roles.leadership()["acting_member_id"] == expected
+        for name, member_id in (("original", leader), ("deputy", deputy)):
+            token = roles.tokens[name]
+            acting = member_id == expected
+            assert roles.can_edit(name) is acting, name
+            summary = roles.db.list_rooms(token, include_membership=True)[0]
+            assert summary["can_remove_members"] is acting, name
+        roles_by_id = {m["member_id"]: m["leadership_role"] for m in roles.db.room_members(roles.leader, roles.room)}
+        assert (roles_by_id[leader], roles_by_id[deputy]) == ("leader", "deputy")
+        with closing(roles.db._connect()) as connection:
+            now = _utc_micros(roles.now)
+            assert _acting_room_leader(connection, roles.room, now) == expected
+            assert roles.db._liveness_alert_recipients(connection, roles.room, member, now) == [expected]
+
+    def forbidden(name):
+        token = roles.tokens[name]
+        version = roles.db.view_board(token, roles.room)["version"]
+        with pytest.raises(CollaborationError, match="forbidden"):
+            roles.db.publish_board(token, roles.room, version, "rules", "protocol")
+        with pytest.raises(CollaborationError, match="forbidden"):
+            roles.db.remove_room_member(token, roles.room, roles.id(roles.tokens["other"]), roles.membership("other"))
+        with pytest.raises(CollaborationError, match="forbidden"):
+            roles.db.archive_room(token, roles.room)
+
+    roles.settle("original", "deputy", "member", "other")
+    assert recorded() == leader
+    # The leader goes stale; the record still names it, but the deputy acts at once.
+    roles.tick("deputy", "member", "other")
+    live(deputy, stale=leader)
+    forbidden("original")
+    version = roles.db.view_board(roles.tokens["deputy"], roles.room)["version"]
+    assert roles.db.publish_board(roles.tokens["deputy"], roles.room, version, "rules", "protocol")
+    # Once the sweep records the deputy, the leader returns: the record now names the
+    # deputy, but authority is back with the leader before any sweep.
+    roles.settle("deputy", "member", "other")
+    assert recorded() == deputy
+    roles.beat("original")
+    live(leader, stale=deputy)
+    forbidden("deputy")
+    version = roles.db.view_board(roles.leader, roles.room)["version"]
+    assert roles.db.publish_board(roles.leader, roles.room, version, "rules", "protocol")
