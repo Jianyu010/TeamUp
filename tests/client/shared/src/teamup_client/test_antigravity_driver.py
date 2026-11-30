@@ -19,6 +19,23 @@ def test_default_antigravity_command_discovery(tmp_path):
         environ={"ANTIGRAVITY_AGENTAPI_EXE": str(fake_ls)},
     ) == (str(fake_ls), "agentapi")
 
+    direct_agentapi = tmp_path / "agentapi.exe"
+    direct_agentapi.write_text("stub", encoding="utf-8")
+    assert default_antigravity_command(
+        platform="win32",
+        environ={"ANTIGRAVITY_AGENTAPI_EXE": str(direct_agentapi)},
+    ) == (str(direct_agentapi),)
+
+    batch_shim = tmp_path / "agentapi.bat"
+    batch_shim.write_text("@echo off\n", encoding="utf-8")
+    assert (
+        default_antigravity_command(
+            platform="win32",
+            environ={"ANTIGRAVITY_AGENTAPI_EXE": str(batch_shim)},
+        )
+        == ()
+    )
+
     assert default_antigravity_command(
         platform="win32",
         environ={"LOCALAPPDATA": str(tmp_path)},

@@ -15,6 +15,9 @@ export function resolveAntigravityCommand(
     if (!pathWin32.isAbsolute(profileExe)) {
       throw new Error('antigravityExe 必须是绝对路径');
     }
+    if (/\.(?:bat|cmd)$/i.test(profileExe)) {
+      throw new Error('不支持 .bat/.cmd 包装脚本，请直接指定 language_server.exe 或可执行文件');
+    }
     if (checkExists && !existsSync(profileExe)) {
       return null;
     }
@@ -23,7 +26,12 @@ export function resolveAntigravityCommand(
     return { command: profileExe, prefixArgs: prefix };
   }
   const envExe = env.ANTIGRAVITY_AGENTAPI_EXE;
-  if (typeof envExe === 'string' && envExe && pathWin32.isAbsolute(envExe)) {
+  if (
+    typeof envExe === 'string' &&
+    envExe &&
+    pathWin32.isAbsolute(envExe) &&
+    !/\.(?:bat|cmd)$/i.test(envExe)
+  ) {
     if (!checkExists || existsSync(envExe)) {
       const base = pathWin32.basename(envExe).toLowerCase();
       const prefix = base === 'language_server.exe' || base === 'language_server' ? ['agentapi'] : [];
@@ -70,10 +78,7 @@ export async function submitToAntigravity(
     conversationId,
     text,
   ];
-  const isBatch = /\.(?:bat|cmd)$/i.test(resolved.command);
-  const cmd = isBatch ? 'cmd.exe' : resolved.command;
-  const cmdArgs = isBatch ? ['/c', resolved.command, ...args] : args;
-  return runner(cmd, cmdArgs, {
+  return runner(resolved.command, args, {
     windowsHide: true,
     timeout,
     maxBuffer: 128 * 1024,

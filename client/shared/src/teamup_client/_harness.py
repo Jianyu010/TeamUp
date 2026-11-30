@@ -203,7 +203,11 @@ def default_antigravity_command(platform=sys.platform, environ=None):
     env = os.environ if environ is None else environ
     exe = env.get("ANTIGRAVITY_AGENTAPI_EXE")
     if exe and Path(exe).is_file():
-        return (exe, "agentapi")
+        if platform == "win32" and exe.lower().endswith((".bat", ".cmd")):
+            return ()
+        if Path(exe).name.lower() in {"language_server.exe", "language_server"}:
+            return (exe, "agentapi")
+        return (exe,)
     if platform == "win32" and env.get("LOCALAPPDATA"):
         bundled_ls = (
             Path(env["LOCALAPPDATA"])
@@ -212,12 +216,12 @@ def default_antigravity_command(platform=sys.platform, environ=None):
         if bundled_ls.is_file():
             return (str(bundled_ls), "agentapi")
     found = shutil.which("agentapi")
-    if found:
+    if found and not (platform == "win32" and found.lower().endswith((".bat", ".cmd"))):
         return (found,)
-    name = "agentapi.bat" if platform == "win32" else "agentapi"
-    bundled = Path.home() / ".gemini/antigravity/bin" / name
-    if bundled.is_file() and (platform == "win32" or os.access(bundled, os.X_OK)):
-        return (str(bundled),)
+    if platform != "win32":
+        bundled = Path.home() / ".gemini/antigravity/bin/agentapi"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return (str(bundled),)
     return ()
 
 
@@ -229,17 +233,16 @@ async def submit_antigravity(command, address, token, text):
     """
     if not command or not is_uuid(address):
         return False
+    if sys.platform == "win32" and str(command[0]).lower().endswith((".bat", ".cmd")):
+        return False
     extra = (
         {"creationflags": subprocess.CREATE_NO_WINDOW}
         if sys.platform == "win32"
         else {}
     )
-    argv = list(command)
-    if sys.platform == "win32" and argv[0].lower().endswith((".bat", ".cmd")):
-        argv = ["cmd.exe", "/c", *argv]
     try:
         process = await asyncio.create_subprocess_exec(
-            *argv,
+            *command,
             "send-message",
             "--title=TeamUp mention",
             address,

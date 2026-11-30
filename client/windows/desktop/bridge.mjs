@@ -162,6 +162,10 @@ async function deliver(notice, thread, target = 'codex') {
   if (!['codex', 'antigravity'].includes(target)) throw new Error('不支持的目标客户端');
   if (!uuid.test(thread)) throw new Error(target === 'antigravity' ? '请选择明确的 Antigravity 会话' : '请选择明确的 Codex 会话');
   if (!Number.isSafeInteger(notice.event_id) || notice.event_id<1) throw new Error('通知 ID 无效');
+  if (target === 'antigravity' && !isAntigravityReady()) {
+    throw new Error('Antigravity Sidecar 未就绪（缺少 LS 地址、CSRF Token 或可执行文件）');
+  }
+  if (target === 'codex' && !codex) throw new Error('找不到 Codex 桌面版命令');
   const key=target === 'codex' ? (notice.event_id+':'+thread) : (notice.event_id+':antigravity:'+thread);
   if (state.delivery[key]==='待确认') throw new Error(`上一笔 ${target === 'antigravity' ? 'Antigravity' : 'Codex'} 投递结果待确认，请检查目标会话`);
   if (state.delivery[key]) return state.delivery[key];
@@ -183,13 +187,16 @@ async function deliver(notice, thread, target = 'codex') {
     await save();
   } catch (error) {
     const label = target === 'antigravity' ? 'Antigravity' : 'Codex';
-    throw new Error(`${label} 投递结果待确认（${error.message}）。为避免重复，已停止自动重试，请先检查目标会话。`);
+    const failure = new Error(`${label} 投递结果待确认（${error.message}）。为避免重复，已停止自动重试，请先检查目标会话。`);
+    failure.submitted = true;
+    throw failure;
   }
   return state.delivery[key];
 }
 async function processNotices() {
-  if (!state.rule) return;
+  if (!state.rule) return '';
   const [{notifications}]=await mcp([['teamup_notifications',{after:state.cursor,limit:100}]]);
+  let deliveryError = '';
   for (const notice of notifications) {
     if (!Number.isSafeInteger(notice.event_id)||notice.event_id<=state.cursor) continue;
     const rule=state.rule;
@@ -198,12 +205,14 @@ async function processNotices() {
       try {
         await deliver(notice, rule.thread, rule.target ?? 'codex');
       } catch (error) {
-        lastError = error.message;
+        if (!error.submitted) throw error;
+        deliveryError = error.message;
       }
     }
     state.cursor=notice.event_id;
     await save();
   }
+  return deliveryError;
 }
 async function body(req, limit=8192) {
   const chunks=[];
@@ -292,6 +301,9 @@ const app=createServer(async (req,res) => {
 });
 app.listen(port,'127.0.0.1',()=>console.log(`http://127.0.0.1:${app.address().port}/#${token}`));
 const interval=setInterval(()=> {
-  if (state.rule) serial(processNotices).then(()=>{lastError='';},error=>{lastError=error.message;});
+  if (state.rule) serial(processNotices).then(
+    (deliveryError)=>{lastError=deliveryError||'';},
+    (error)=>{lastError=error.message;},
+  );
 },pollIntervalMs);
 interval.unref();

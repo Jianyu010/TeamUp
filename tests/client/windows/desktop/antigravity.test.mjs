@@ -59,30 +59,20 @@ test('submitToAntigravity passes exact send-message argv and hides window', asyn
   assert.equal(calls[0].opts.windowsHide, true);
 });
 
-test('submitToAntigravity wraps .bat/.cmd shims with cmd.exe /c', async () => {
-  const calls = [];
-  const fakeRunner = async (cmd, args, opts) => {
-    calls.push({ cmd, args, opts });
-    return { stdout: '{}', stderr: '' };
-  };
-  await submitToAntigravity(VALID_ID, 'hello batch', {
-    env: {
-      ANTIGRAVITY_AGENTAPI_EXE: 'C:\\Tools\\agentapi.bat',
-      ANTIGRAVITY_LS_ADDRESS: 'localhost:2480',
-      ANTIGRAVITY_CSRF_TOKEN: 'example-csrf-value',
-    },
-    runner: fakeRunner,
-  });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].cmd, 'cmd.exe');
-  assert.deepEqual(calls[0].args, [
-    '/c',
-    'C:\\Tools\\agentapi.bat',
-    'send-message',
-    '--title=TeamUp mention',
-    VALID_ID,
-    'hello batch',
-  ]);
+test('submitToAntigravity rejects .bat/.cmd shims to avoid cmd.exe shell parsing', async () => {
+  await assert.rejects(
+    submitToAntigravity(VALID_ID, 'hello & whoami', {
+      exe: 'C:\\Tools\\agentapi.bat',
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: 'localhost:2480',
+        ANTIGRAVITY_CSRF_TOKEN: 'example-csrf-value',
+      },
+      runner: async () => {
+        throw new Error('should not run');
+      },
+    }),
+    /不支持 \.bat\/\.cmd 包装脚本/,
+  );
 });
 
 test('submitToAntigravity rejects non-UUID conversation ID', async () => {
