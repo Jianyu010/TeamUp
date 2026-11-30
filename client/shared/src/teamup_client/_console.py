@@ -13,9 +13,13 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
-from socketserver import ThreadingUnixStreamServer
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlencode, urlsplit
+
+try:
+    from socketserver import ThreadingUnixStreamServer
+except ImportError:  # pragma: no cover - Windows lacks AF_UNIX stream server in socketserver
+    ThreadingUnixStreamServer = None  # type: ignore[assignment,misc]
 
 from ._config import ConfigError
 from ._console_cache import OFFLINE_VIEWS
@@ -902,8 +906,12 @@ async def _running_listener(server):
             await asyncio.to_thread(thread.join)
 
 
-class _DesktopListener(ThreadingUnixStreamServer):
-    daemon_threads = True
+if ThreadingUnixStreamServer is not None:
+
+    class _DesktopListener(ThreadingUnixStreamServer):
+        daemon_threads = True
+else:
+    _DesktopListener = None  # type: ignore[assignment,misc]
 
 
 @asynccontextmanager
@@ -943,7 +951,7 @@ async def desktop_console(profile):
 @asynccontextmanager
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
-    offline_cache=None, verify_saved_account=None,
+    offline_cache=None, verify_saved_account=None, port: int = 0,
 ):
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
@@ -954,11 +962,13 @@ async def serve_console(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
     )
     async with AsyncExitStack() as listeners:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
         await listeners.enter_async_context(_running_listener(server))
         host = f"127.0.0.1:{server.server_port}"
         endpoint = f"http://{host}/#{token}"
         if desktop:
+            if _DesktopListener is None:
+                raise OSError("Desktop Unix login socket is not supported on Windows")
             # Keep the path within the Unix socket address limit on macOS.
             directory = listeners.enter_context(
                 TemporaryDirectory(prefix="teamup-console-", dir="/tmp")

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from os import PathLike
 from pathlib import Path
 
-from ._local import LocalError, private_directory, private_socket, same_user
+from ._local import LocalError, open_endpoint
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
 
@@ -42,13 +42,9 @@ def _encode(socket_path, binding_key, method, params, session):
 
 
 async def _exchange(path, request):
-    private_directory(path.parent)
-    private_socket(path)
     async with asyncio.timeout(15):
-        reader, writer = await asyncio.open_unix_connection(path, limit=RESPONSE_LIMIT)
+        reader, writer = await open_endpoint(path, limit=RESPONSE_LIMIT)
         try:
-            if not same_user(writer.get_extra_info("socket")):
-                raise LocalError("Unexpected socket peer")
             writer.write(request)
             await writer.drain()
             response = await reader.readline()

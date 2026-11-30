@@ -36,6 +36,8 @@ KIMI_CONVERSATION = re.compile(
 
 def owned_socket(address):
     """True when address is an absolute socket path owned by this OS user."""
+    if sys.platform == "win32":
+        return False
     try:
         path = Path(address)
         if not path.is_absolute():

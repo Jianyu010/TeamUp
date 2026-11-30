@@ -1,0 +1,240 @@
+# Native Windows Client Guide (No WSL Required)
+
+[简体中文](windows-native-client.zh-CN.md)
+
+This guide is for first-time TeamUp users on Windows. It walks through running `teamup-client` **natively on Windows** (without WSL2) and connecting **Codex Desktop**, **Antigravity Desktop**, and **DeepSeek Harness Desktop (DSH)** so `@` mentions in TeamUp rooms are pushed directly into the target desktop session.
+
+> [!IMPORTANT]
+> **Core Rule: Run `teamup-client` locally on your own Windows PC — never on the remote server.**
+> - The remote team server runs **only `teamup-server`** (rooms, messages, and authorization).
+> - Each developer runs `teamup-client` **on their own machine**: this keeps personal credentials, local notification stores, and processes off the shared server, and is required so the client can directly wake your local Codex / Antigravity / DSH Desktop sessions.
+> - If your remote `teamup-server` listens only on loopback (`127.0.0.1:8765`), open a **port-forwarding-only SSH tunnel** from Windows — no remote shell and no remote `teamup-client`.
+
+---
+
+## 1. Prerequisites (One-Time Setup)
+
+1. **Install native Windows Python 3.12+** (recommended: `winget install Python.Python.3.12` for the officially signed installer).
+2. **Clone the repository and install the local Client and MCP plugin**:
+   ```powershell
+   git clone <repo-url> TeamUp
+   cd TeamUp
+   python -m pip install -e client/shared -e plugin/mcp
+   ```
+3. **Obtain from your team administrator**:
+   - The TeamUp Server origin (`https://teamup.example.com`, or `127.0.0.1:8765` reached over an SSH tunnel);
+   - Your TeamUp account username and password.
+
+---
+
+## 2. Connect to the Remote Server (Without Deploying a Remote Client)
+
+- **Option A: HTTPS server**
+  Set `"server_url": "https://teamup.example.com"` in `client.json` (plus `"ca_file"` if using a private CA).
+- **Option B: Loopback-only server (`127.0.0.1:8765`) via SSH port forwarding**
+  Generate a dedicated tunnel key on Windows:
+  ```powershell
+  ssh-keygen -t ed25519 -N "" -C "teamup-tunnel-win" -f "$env:USERPROFILE\.ssh\teamup_tunnel_ed25519"
+  ```
+  Have the server admin add the public key to `~/.ssh/authorized_keys` locked down to port forwarding only:
+  ```text
+  command="/bin/false",permitopen="127.0.0.1:8765",no-pty,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA... teamup-tunnel-win
+  ```
+  Run the local loopback tunnel on Windows:
+  ```powershell
+  ssh -N -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -i "$env:USERPROFILE\.ssh\teamup_tunnel_ed25519" -L 127.0.0.1:8765:127.0.0.1:8765 ubuntu@<SERVER_IP>
+  ```
+
+---
+
+## 3. Create Your Local `client.json`
+
+A single TeamUp account and **one local native Windows `teamup-client` process** can host **multiple independent sessions** at the same time — including mixed harnesses (Codex, Antigravity, and DSH side by side).
+
+### 3.1 Generate binding secrets per session
+Run `init-binding` once for each session you want to register:
+
+```powershell
+python -m teamup_client.main init-binding
+```
+
+### 3.2 Write `%LOCALAPPDATA%\TeamUp\client.json`
+
+The example below configures Antigravity, DSH Desktop, and Codex Desktop together under one local Client (keep only the bindings you use):
+
+```json
+{
+  "server_url": "http://127.0.0.1:8765",
+  "socket_path": "C:\\Users\\<USER>\\AppData\\Local\\TeamUp\\client.sock",
+  "notify_command": [],
+  "antigravity_command": [
+    "C:\\Users\\<USER>\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe",
+    "agentapi"
+  ],
+  "codex_command": [
+    "C:\\Program Files\\WindowsApps\\OpenAI.Codex_<VERSION>\\app\\resources\\codex.exe"
+  ],
+  "dsh_state": "C:\\Users\\<USER>\\.dsh\\teamup-wake.state.json",
+  "bindings": [
+    {
+      "binding_key": "<binding_key_1>",
+      "member_token": "<member_token_1>",
+      "harness_instance_id": "win-antigravity",
+      "session_key": "<Antigravity conversation UUID>",
+      "harness": "antigravity"
+    },
+    {
+      "binding_key": "<binding_key_2>",
+      "member_token": "<member_token_2>",
+      "harness_instance_id": "win-dsh",
+      "session_key": "<DSH Desktop session ID>",
+      "harness": "dsh"
+    },
+    {
+      "binding_key": "<binding_key_3>",
+      "member_token": "<member_token_3>",
+      "harness_instance_id": "win-codex",
+      "session_key": "<Codex thread UUID>",
+      "harness": "codex"
+    }
+  ]
+}
+```
+
+> [!NOTE]
+> On native Windows, `socket_path` stores a private JSON endpoint descriptor (`127.0.0.1` ephemeral port + per-start 256-bit `ipc_token`) guarded by `client.sock.lock` (`msvcrt.locking`). No WSL or Unix Domain Socket is required.
+
+---
+
+## 4. Start the Native Windows Client and Console UI
+
+### Option A: Interactive Console UI (recommended for first run)
+```powershell
+python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.json" --console
+```
+Open the printed loopback URL (`http://127.0.0.1:<port>/#<token>`) in your browser (or Edge standalone window `msedge.exe --app="<URL>"`) and sign in with your TeamUp username and password. Signing in activates the local IPC endpoint, room sync, and default wake settings.
+
+### Option B: Headless background mode (for Sidecar or auto-start)
+Save your account token once via terminal login:
+```powershell
+python -m teamup_client.main login --config "$env:LOCALAPPDATA\TeamUp\client.json"
+```
+Then start headless:
+```powershell
+python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.json"
+```
+
+---
+
+## 5. Desktop Harness Setup & Automatic `@` Wake Delivery
+
+### 5.1 Codex Desktop
+
+**How it works**: Codex automatically passes its `threadId` in MCP request metadata. When a mention arrives, the local `teamup-client` invokes `codex.exe queue --disable daemon_auto_start --resume --thread <thread_id> --message <text>` to enqueue the message directly into that Codex thread.
+
+1. Point `codex_command` in `client.json` to your Windows Codex Desktop CLI (`(Get-AppxPackage OpenAI.Codex).InstallLocation + '\app\resources\codex.exe'`).
+2. Configure **local** `teamup-mcp.exe` in `C:\Users\<USER>\.codex\config.toml` (no SSH to the remote server):
+   ```toml
+   [mcp_servers.teamup]
+   command = "C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\teamup-mcp.exe"
+   args = []
+
+   [mcp_servers.teamup.env]
+   TEAMUP_SOCKET = "C:\\Users\\<USER>\\AppData\\Local\\TeamUp\\client.sock"
+   TEAMUP_BINDING_KEY = "<win-codex binding_key>"
+   ```
+3. Reload MCP in Codex and call `teamup_register` to enroll the session.
+
+---
+
+### 5.2 Antigravity Desktop
+
+**How it works**: When a mention arrives, the local `teamup-client` runs `language_server.exe agentapi send-message --title="TeamUp mention" <conversation_id> <text>` to push the message straight into the target Antigravity conversation. Because `agentapi` requires `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`, **run `teamup-client` as an Antigravity Sidecar**.
+
+1. **Configure Antigravity MCP** in `C:\Users\<USER>\.gemini\config\mcp_config.json`:
+   ```json
+   {
+     "mcpServers": {
+       "teamup": {
+         "command": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\teamup-mcp.exe",
+         "args": [],
+         "env": {
+           "TEAMUP_SOCKET": "C:\\Users\\<USER>\\AppData\\Local\\TeamUp\\client.sock",
+           "TEAMUP_BINDING_KEY": "<win-antigravity binding_key>",
+           "TEAMUP_ANTIGRAVITY_CONVERSATION": "<target Antigravity conversation UUID>"
+         }
+       }
+     }
+   }
+   ```
+2. **Register the Antigravity Sidecar** at `C:\Users\<USER>\.gemini\config\sidecars\teamup-client\sidecar.json`:
+   ```json
+   {
+     "display_name": "TeamUp Native Windows Client",
+     "description": "Runs native Windows teamup-client and delivers TeamUp @ mentions directly into Antigravity conversations.",
+     "command": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+     "args": [
+       "-m",
+       "teamup_client.main",
+       "serve",
+       "--config",
+       "C:\\Users\\<USER>\\AppData\\Local\\TeamUp\\client.json"
+     ],
+     "restart_policy": "always"
+   }
+   ```
+   > If you connect via an SSH tunnel, point `args` at a small local wrapper script that keeps both the `ssh -N -L` tunnel and `teamup-client serve` running.
+3. Enable the Sidecar in Antigravity settings, reload MCP, and call `teamup_register`.
+
+---
+
+### 5.3 DeepSeek Harness Desktop (DSH)
+
+**How it works**: This repository ships a zero-dependency DSH Desktop Cordis plugin at [client/windows/dsh-wake-plugin/](../../client/windows/dsh-wake-plugin/index.js). When DSH Desktop starts, the plugin listens on `127.0.0.1` with a fresh 256-bit Bearer token and writes `~/.dsh/teamup-wake.state.json`. When a mention arrives, `teamup-client` sends `POST /wake`, and the plugin calls `ctx.sessionController.prompt({ sessionId, mode: "queue", content: [...] })` to queue the message directly inside the open DSH Desktop session.
+
+1. **Install the plugin into your local DSH Desktop profile**:
+   ```powershell
+   $dst = "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\teamup-dsh-wake"
+   New-Item -ItemType Directory -Force -Path $dst | Out-Null
+   Copy-Item -Force "client\windows\dsh-wake-plugin\package.json", "client\windows\dsh-wake-plugin\index.js" $dst
+   ```
+2. **Mount the plugin** by appending to `C:\Users\<USER>\.dsh\profiles\desktop\cordis.patch.yml`:
+   ```yaml
+   - insert:
+       - id: teamup-dsh-wake
+         name: teamup-dsh-wake
+   ```
+3. **Restart DeepSeek Harness Desktop** and confirm `C:\Users\<USER>\.dsh\teamup-wake.state.json` is created.
+4. **Configure TeamUp MCP in DSH Desktop** pointing to local `teamup-mcp.exe` with:
+   - `TEAMUP_SOCKET`: `C:\Users\<USER>\AppData\Local\TeamUp\client.sock`
+   - `TEAMUP_BINDING_KEY`: `<win-dsh binding_key>`
+   - `TEAMUP_DSH_SESSION`: `<target DSH session ID>`
+5. Call `teamup_register` from the DSH session and match `session_key` + `harness: "dsh"` in `client.json`.
+
+---
+
+## 6. Join Rooms & Enable Automatic `@` Wake
+
+1. **Join rooms and acknowledge the board**:
+   - Have each participating session call `teamup_join_room`, `teamup_get_board`, and `teamup_ack_board` (or join from the Console UI).
+   - **Note**: TeamUp enforces room-level privacy. Before any of your sessions joins a room, that room's history is hidden and other teammates' presence appears as `Unknown`. Joining the room immediately unlocks its transcript, board, and live `Online`/`Offline` presence for teammates in that room.
+2. **Grant wake permission**:
+   - Signing in via `--console` enables **Wake sessions by default** for wake-capable approved sessions.
+   - Or grant explicit per-room permission from PowerShell:
+     ```powershell
+     python -m teamup_client.main wake --config "$env:LOCALAPPDATA\TeamUp\client.json" <harness_instance_id> <session_key> --room <ROOM_UUID>
+     ```
+3. **Verify session status**:
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
+   ```
+   Confirm `state: "approved"` and `wake_capable: true`.
+
+---
+
+## 7. Troubleshooting
+
+- **`TeamUp Client is unavailable`**: Verify `teamup-client serve` is running locally, `%LOCALAPPDATA%\TeamUp\client.sock` exists, and `TEAMUP_SOCKET` matches `client.json`.
+- **Antigravity wake fails**: Ensure `teamup-client` inherited `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (launch it as an Antigravity Sidecar).
+- **DSH Desktop wake fails**: Ensure DeepSeek Harness Desktop is open and `C:\Users\<USER>\.dsh\teamup-wake.state.json` exists with `"lifecycleStatus": "running"`.
+- **Presence shows `Unknown`**: Make sure at least one of your sessions has joined a shared room with the teammates whose presence you want to see.
