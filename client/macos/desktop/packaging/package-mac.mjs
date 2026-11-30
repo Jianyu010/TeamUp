@@ -45,6 +45,7 @@ try {
   await Promise.all([
     ...["main.cjs", "admin-window.cjs", "admin-preload.cjs", "console-protocol.cjs", "console-login.cjs", "keychain.cjs"].map((name) =>
       copyFile(join(desktop, name), join(source, name))),
+    cp(join(desktop, "updates"), join(source, "updates"), {recursive: true}),
     writeFile(join(source, "package.json"), JSON.stringify({...manifest, teamupVersion})),
     cp(join(desktop, "../../shared/src/teamup_client/console"), join(source, "console"), {
       recursive: true,

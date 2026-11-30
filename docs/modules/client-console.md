@@ -30,6 +30,23 @@ See the [approved design](../superpowers/specs/2026-11-30-managed-ssh-connection
 
 The [macOS Client package](macos-client-package.md) ships the matching Client runtime and local MCP command, using the same profile and attachment paths.
 
+### Desktop Client updates on macOS
+
+The packaged TeamUp app checks for macOS Client releases when its Console opens and every 15 minutes while the window remains open. This check works before sign-in and when the TeamUp Server is unavailable. The selected channel is a preference for the current macOS user on this Mac. **Stable** is the default and shows eligible final releases. **Preview** also considers published development builds and offers whichever eligible release is newest. Closing the update dialog leaves the **NEW** badge visible while an update is eligible.
+
+The Electron main process owns the preference, release selection, and external URL actions. It uses the app's packaged build version and process architecture to select a strictly newer Client archive. The release check reads the CI [release feed](../ci/contract.md#release-feed) through an isolated nonpersistent HTTPS session with credentials omitted and redirects refused. Feed access is independent of the active Client profile, Server transport, and desktop login state. On an invalid or unavailable feed, the Console can still change channels and the release offer clears.
+
+The main process provides these operations to the sandboxed macOS Console origin before resolving its Local Client endpoint.
+
+| Request | Result |
+| --- | --- |
+| `GET /api/desktop-updates` | Returns `state` (`ready` or `unavailable`), `channel` (`stable` or `preview`), `installed_version` (version or null), and `update` (`{"version":"…"}` or null). |
+| `POST /api/desktop-updates/channel` | Saves `{"channel":"stable"}` or `{"channel":"preview"}` and returns the same result for the selected channel. |
+| `POST /api/desktop-updates/download` | Accepts `{"version":"…"}` and opens the active offer's approved Client archive URL in the user's browser. |
+| `POST /api/desktop-updates/notes` | Accepts `{"version":"…"}` and opens the active offer's approved GitHub release page. |
+
+Requests use exact paths with no query or fragment. Each POST requires JSON with only the documented field. The download and notes operations return `{"state":"opened"}` on success, or HTTP 409 `stale_update` when the specified version is no longer offered. A preference write or browser launch failure returns HTTP 503 `unavailable`. The renderer never supplies or receives the external destination. Main validates the GitHub repository, versioned release path, and matching Client archive name before offering an update. The **Download update** action hands off to the browser for manual installation.
+
 ## Windows desktop app (WSL2)
 
 On Windows x64 the Electron window runs on Windows and the Client runs in WSL2. Its desktop code, installer and packaging live in `client/windows-wsl/desktop/`, with tests mirrored under `tests/client/windows-wsl/desktop/`, as requested by the [desktop owner](https://github.com/Jianyu010/TeamUp/pull/53#issuecomment-7180173760). `client/windows/` is reserved for a native Windows Client. The Windows package uses the shared Python Client's console renderer and existing console API; it does not extend their authorization or operation contracts. See the [Windows build and launch instructions](../../client/windows-wsl/desktop/README.md).

@@ -10,6 +10,7 @@ import {clearTeam, memberNames, roomMembers, renderSessionChoices, renderTeam, t
 import {roomCommandError, taskPanel} from "/console-tasks.js";
 import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
+import {startDesktopUpdates} from "/console-updates.mjs";
 import {
   deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
   leadershipDialog, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
@@ -2026,6 +2027,8 @@ window.addEventListener("keydown", (event) => {
     show("workspace");
   }
 });
+if (desktop) startDesktopUpdates();
+
 if (desktop || key) {
   if (desktop) showConnection({connection: "connecting"});
   refresh();

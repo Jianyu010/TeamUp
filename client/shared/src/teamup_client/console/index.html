@@ -11,7 +11,10 @@
 <body>
   <main class="console" aria-label="TeamUp Client Console">
     <header class="chrome">
-      <h1><img alt="" width="34" height="34" src="/jet-pair.png">TeamUp</h1>
+      <div class="chrome-identity">
+        <h1><img alt="" width="34" height="34" src="/jet-pair.png">TeamUp</h1>
+        <button id="desktop-updates" type="button" aria-haspopup="dialog" hidden>Updates</button>
+      </div>
       <nav id="client-nav" aria-label="Client navigation" hidden>
         <button type="button" id="workspace-nav" aria-pressed="true">Workspace</button>
         <button type="button" id="team-nav" aria-pressed="false">Team</button>
@@ -269,6 +272,22 @@
     <div class="session-dialog-actions">
       <button id="dismiss-maintenance-notice" type="button" autofocus>Dismiss</button>
     </div>
+  </dialog>
+  <dialog id="update-dialog" class="session-dialog" aria-labelledby="update-title" aria-describedby="update-summary">
+    <h2 id="update-title">TeamUp updates</h2>
+    <p id="update-summary"></p>
+    <label class="update-preference">Update channel
+      <select id="update-channel">
+        <option value="stable">Stable</option>
+        <option value="preview">Preview</option>
+      </select>
+    </label>
+    <p id="update-status" role="status"></p>
+    <form method="dialog" class="session-dialog-actions">
+      <button id="update-close" type="submit" autofocus>Close</button>
+      <button id="update-notes" type="button" hidden>Release notes</button>
+      <button id="update-download" type="button" hidden>Download update</button>
+    </form>
   </dialog>
   <dialog id="sign-out-dialog" aria-labelledby="sign-out-title" aria-describedby="sign-out-message" class="session-dialog">
     <h2 id="sign-out-title"></h2>

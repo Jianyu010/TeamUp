@@ -42,6 +42,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   display: flex; gap: 16px; align-items: center; padding: 10px 16px;
   border-bottom: 1px solid var(--edge); background: linear-gradient(180deg,#293032,#202628);
 }
+.chrome-identity { display: flex; align-items: center; gap: 6px; }
+#desktop-updates { padding: 3px 6px; font-size: 12px; }
+#desktop-updates[data-available="true"] { background: #a92b39; color: white; font-weight: 700; }
+#desktop-updates[data-available="true"]:hover { background: #c03343; }
+.update-preference { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 .chrome h1 { display: flex; align-items: center; gap: 7px; font-size: 20px; letter-spacing: -.045em; }
 .chrome h1 img { display: block; flex: 0 0 auto; }
 .chrome nav { display: flex; gap: 4px; }
