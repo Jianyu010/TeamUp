@@ -14,6 +14,10 @@ TeamUp.app opens one Electron window for the local profile ([#41](https://github
 
 The desktop app ships the Client's console assets and serves them inside the sandboxed window at `teamup://console/`. Its main process gets the loopback address and launch credential from the launcher over a private pipe. It holds that credential and forwards the console's named workspace, room, team, task, and focused-room requests to the Client listener. The same Client session checks and Server authorization apply to both desktop and browser requests. See the [desktop build and launch instructions](../../client/macos/desktop/README.md).
 
+### Proposed managed SSH connection
+
+The [managed SSH proposal](../superpowers/specs/2026-11-30-managed-ssh-connection-design.md) records the planned ownership and connection lifecycle for review in #216.
+
 ## Windows desktop app (WSL2)
 
 On Windows x64 the Electron window runs on Windows and the Client runs in WSL2. Its desktop code, installer and packaging live in `client/windows-wsl/desktop/`, with tests mirrored under `tests/client/windows-wsl/desktop/`, as requested by the [desktop owner](https://github.com/Jianyu010/TeamUp/pull/53#issuecomment-7180173760). `client/windows/` is reserved for a native Windows Client. The Windows package uses the shared Python Client's console renderer and existing console API; it does not extend their authorization or operation contracts. See the [Windows build and launch instructions](../../client/windows-wsl/desktop/README.md).
