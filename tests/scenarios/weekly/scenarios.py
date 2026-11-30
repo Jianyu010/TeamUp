@@ -2,6 +2,7 @@
 
 import asyncio
 import itertools
+import json
 import random
 import re
 from dataclasses import dataclass
@@ -210,7 +211,7 @@ async def we03(options) -> str:
         await run.phase(("B", tasks.join_room(room, "Frontend is here.")))
         b_dev = stack.developers["B"]
         quiet = len(b_dev.notices())
-        b_dev.stop_client()
+        await b_dev.stop_client()
         await run.phase(
             (
                 "A",
@@ -315,7 +316,7 @@ async def we04(options) -> str:
                 raise Failure("B could not establish a version 1 baseline")
             since_first_board = {**scope, "cursor": baseline.json()["next_cursor"]}
 
-            b.stop_client()
+            await b.stop_client()
             published = await api.post(
                 "room-commands",
                 headers=a_auth,
@@ -615,17 +616,32 @@ async def we06(options) -> str:
             raise Failure(f"{recipient} did not receive the assignment mention")
 
         await asyncio.gather(*(await_assignment_notice(name) for name in ("B", "C")))
+        task_references = (
+            opened["task_id"],
+            title,
+            opened["description"],
+            f"Task #{opened['task_number']}",
+        )
+
+        def refers_to_assignment(notice: dict) -> bool:
+            """Whether a notice is the assignment or carries the new task.
+
+            Unrelated room notices, such as the leader's `leadership_at_risk`,
+            are legitimate; anything naming the task, its message or a task
+            notice kind would leak the private assignment to A or D.
+            """
+            if notice.get("room_id") != room:
+                return False
+            if notice.get("message_id") == alert["message_id"]:
+                return True
+            if notice.get("kind") == "child_tasks_rolled_up":
+                return True
+            serialized = json.dumps(notice, ensure_ascii=False)
+            return any(value and value in serialized for value in task_references)
+
         for name in ("A", "D"):
-            # Only the assignees may see the assignment. Other notices are legitimate:
-            # the room leader is told when its session cannot be woken
-            # (`leadership_at_risk`), and task/liveness notices carry their own room.
             notices = (await run.read(name, "notifications"))["notifications"]
-            if stray := [
-                notice
-                for notice in notices
-                if notice.get("room_id") == room
-                and notice.get("message_id") == alert["message_id"]
-            ]:
+            if stray := [notice for notice in notices if refers_to_assignment(notice)]:
                 raise Failure(
                     f"{name} received a notification for another member's assignment: "
                     f"{stray}"
@@ -732,7 +748,7 @@ async def we07(options) -> str:
 
         # Both sessions are wakeable in the focused room, as a normal harness pair
         # would be: succession ranks only members the Server can reach.
-        run.reachable(parent, child)
+        await run.reachable(parent, child)
         await run.eventually(successor, "a fresh heartbeat from B")
         handed = await run.turn("A", tasks.hand_over(child))
         [receipt] = handed.output_of("teamup_handoff_room_leadership")
@@ -818,6 +834,19 @@ async def we07(options) -> str:
             raise Failure(
                 f"The new leader did not close the room or froze its source wrongly: "
                 f"{frozen}, {archived}. Errors: {run.turn_errors()}"
+            )
+        # A wake frame that carries a mention would start an agent turn in a real
+        # harness. Scheduled room notices (B's leadership assignment, A's roll-up)
+        # are control deliveries the agent reads for itself; they start no turn.
+        unexpected = [
+            (name, wake)
+            for name, dev in run.stack.developers.items()
+            for wake in dev.wakes()
+            if wake["kind"] != "notice"
+        ]
+        if unexpected:
+            raise Failure(
+                f"A wake that would start a focused-room turn reached the harness: {unexpected}"
             )
         if any(turn.kind == "wake" for turn in run.turns):
             raise Failure("A focused-room turn was started by a wake")

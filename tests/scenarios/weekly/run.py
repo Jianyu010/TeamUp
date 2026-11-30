@@ -57,7 +57,7 @@ class Run:
     async def __aexit__(self, *exc):
         self.elapsed = time.time() - self.started
         self.options["collector"][self.id] = self
-        self.stack.stop()
+        await self.stack.stop()
 
     # --- turns ----------------------------------------------------------------
 
@@ -141,7 +141,7 @@ class Run:
             raise Failure(f"{name} read failed: {result}")
         return not failed
 
-    def reachable(self, *rooms: str, names: list[str] | None = None) -> None:
+    async def reachable(self, *rooms: str, names: list[str] | None = None) -> None:
         """Make these sessions wakeable in these rooms.
 
         The orchestrator plays the wake itself, but the Server only treats a
@@ -151,7 +151,7 @@ class Run:
         succession and leader authority see a normal, wakeable team.
         """
         for name in names or list(self.specs):
-            self.stack.developers[name].grant_wake(*rooms)
+            await self.stack.developers[name].grant_wake(*rooms)
 
     # --- the wake ---------------------------------------------------------------
 
