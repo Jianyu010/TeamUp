@@ -8,6 +8,7 @@
 | [成员名称与职责](member-profiles.md) | 会话档案、所属账号和房间内的职责 |
 | [会话退役与离开房间](member-lifecycle.md) | 成员退役、离开房间、通知、历史访问与本机控制台操作 |
 | [可信团队试用](team-pilot.zh-CN.md) | SSH 隧道、开户与开发者安装 |
+| [Server 更新进程](server-update-worker.md) | 受信发布包、本地部署任务接口、预部署验证和回滚 |
 | [可选 HTTPS 直连](team-https.zh-CN.md) | Caddy 终止 TLS、稳定 DNS、证书配对与源码分发的可选部署路径 |
 | [v1 试跑](quickstart.zh-CN.md) | Server、Client、MCP 安装和两会话验收 |
 | [Client–Server v1](client-server-v1.md) | HTTPS、SSE、认证、房间成员与策略、成员心跳、定向通知及错误语义 |
