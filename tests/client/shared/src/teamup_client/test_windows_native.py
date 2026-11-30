@@ -189,11 +189,13 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
             time.sleep(0.05)
 
         socket_path = tmp_path / "client.sock"
+        console_port = _free_port()
         sender_key, sender_token = _secret(), _secret()
         config_data = {
             "server_url": f"http://127.0.0.1:{port}",
             "socket_path": str(socket_path),
             "enrollment_key": enrollment_key,
+            "console_port": console_port,
             "notify_command": [],
             "bindings": [
                 {
@@ -227,7 +229,7 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
         try:
             assert daemon.stdout is not None
             console_url = daemon.stdout.readline().strip()
-            assert console_url.startswith("http://127.0.0.1:") and "/#" in console_url
+            assert console_url.startswith(f"http://127.0.0.1:{console_port}/#")
 
             member = asyncio.run(
                 call(

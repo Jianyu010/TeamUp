@@ -169,6 +169,7 @@ async def _serve(path, *, console=False, desktop=False):
                         reader,
                         sign_in=sign_in if needs_login else None,
                         remember_scope=config.remember_scope,
+                        port=config.console_port,
                     )
                     if console
                     else nullcontext()
