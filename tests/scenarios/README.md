@@ -38,6 +38,14 @@
 | NS-29A–F | 房间领导角色 | 在受控时钟上运行真实 Server 生命周期，成员只通过停止心跳或上报非 `ready` 的可达性变为不可用。分别验证 `GET /v1/rooms` 与 MCP `teamup_list_rooms` 的领导投影一致、真实 Client 上报的可达性决定代理人是否可用；第 6 名成员加入时自动指定的代理人不来自领导者账号、显式任命取代它并写入聊天系统行；只有代理领导者持有领导权限，不可用的代理人和不在代理的领导者收到 403，交接与任命仍只属于领导者，紧急代理人在代理人缺席满 60 秒后才设立、代理人恢复满 60 秒后才撤销，离线 12 小时的领导者不会被替换；领导者离开时由可用的代理人接任，否则按排序接任；控制台路由可读的房间日志记录领导、代理人、紧急代理人和持续 60 秒以上的代理领导变化，短暂抖动不记录，成员与无授权会话无法读取；在线但无法唤醒的领导者开始宽限期时收到 `leadership_at_risk` 通知并写入 `leader_deaf` 日志，恢复可唤醒后重新计时，离线不计时，满 30 分钟后由可用的代理人或排序第一的成员接任（`leader_unreachable`，写入聊天系统行），没有可用候选人时保持原领导者 |
 | NS-30A–G | 成员活跃度 | 使用 `--liveness` 默认时长和受控时钟。分别验证可达性上报进入 Presence 并按共享房间收窄、使成员变为不可唤醒，非法上报被拒且不记心跳；@ 后 10 分钟发送 `liveness_check`、再过 5 分钟标记并提醒代理领导者和发送者，重复 @ 不推迟到期时间，任何发言解除标记；check-in 与任务操作解除计时且不产生消息；连续在线 60 分钟无活动收到 idle check、再过 10 分钟标记，离线成员不收 idle check，发送私聊即解除；离线和不可唤醒成员不收 check-in 直接标记，同一接收者的提醒在 10 分钟内合并；被标记的领导者不会收到关于自己的提醒；真实 Client 断线 60 秒以上重连后只交给会话一次 catch-up 提示，短暂断线不提示 |
 
+## Nightly deployment scenarios
+
+| ID | Scenario | Coverage |
+| --- | --- | --- |
+| NS-31A | Installed macOS Client over SSH | A checksum-verified package opens the real Console, registers through the packaged MCP CLI, keeps the same Client and member alive across window close and reopen, and reconnects through SSH after an explicit disconnect. |
+| NS-31B | Desktop updates with Server stopped | A controlled TLS feed supplies Stable and Preview releases. The installed app displays NEW and dispatches Download through macOS while the TeamUp Server stays down. |
+| NS-32 | Installed Linux Server update and rollback | The real Admin Console submits both candidates. A signed-in Client sees the maintenance notice before the real process stops. The success switches the active version. The failing health check restores it and preserves seeded room history. |
+
 ## 性能基准
 
 | ID | 标题 | 指标 |

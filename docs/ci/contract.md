@@ -10,6 +10,8 @@ tests/scenarios/
   conftest.py             # Collects tests only for suites selected by TEAMUP_SCENARIOS and writes summary.json
   _stack.py               # Shared fixture that starts the Server, Client daemon, and MCP stdio session
   nightly/test_*.py       # Model-free functional scenarios (NS-xx)
+  nightly_macos/          # Installed macOS app, managed SSH, and release discovery
+  nightly_linux_updates/  # Installed Linux Server, maintenance notice, and deployment rollback
   perf/                   # Model-free performance benchmarks (NP-xx), python -m tests.scenarios.perf
   weekly/                 # Scenarios with real agents (WE-xx), python -m tests.scenarios.weekly
 scripts/ci/               # Gate, merge, release, results publishing, and repo statistics (standard library only)
@@ -32,6 +34,21 @@ Run all commands from the repository root. Set up the Python environment with `u
 The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes and defaults to `results`. The `conftest.py` file writes `results/nightly/scenarios.json`. The workflow then runs `scripts/ci/results.py merge` to produce `results/nightly/summary.json`.
 
 The nightly report attempts to publish the summary and sets the merge freeze when the verdict is red. The report then fails the GitHub Actions run so its conclusion reflects the suite verdict.
+
+### Deployment scenarios
+
+Nightly can also run the model-free deployment lanes on disposable hosted macOS and Linux runners. Each runner uses the tested commit and builds its candidate locally before any release is published. The macOS lane installs a packaged Client on a clean user profile and uses an isolated SSH server and controlled HTTPS release feed. The Linux lane uses a synthetic database, real Server wheel bundles, the Admin Console and the deployment worker. The test owns the runtime processes, data, and keys. Neither lane receives deployment credentials or uses a production deployment.
+
+| Lane | Result part | Required scenarios |
+| --- | --- | --- |
+| macOS Client deployment | `nightly_macos/scenarios.json` | `NS-31A`, `NS-31B` |
+| Linux Server deployment | `nightly_linux_updates/scenarios.json` | `NS-32` |
+
+While the deployment components are landing, a Nightly dispatch can opt in using `deployment_e2e`, or the `TEAMUP_NIGHTLY_DEPLOYMENT_E2E` repository variable can enable the lanes for scheduled runs. The report lists an explicit skip when rollout is disabled. Once enabled, each lane must finish successfully and produce its result part for the tested commit. The report treats a missing artifact, missing or duplicate required scenario ID, skipped required scenario, or unsuccessful job as an error. The deployment results use schema 1 and keep their lane names in the `suite` field. The published summary remains a single `nightly` result.
+
+To reproduce the macOS job, build `npm --prefix client/macos/desktop run package:mac` after `npm --prefix client/macos/desktop ci`. On a disposable macOS account with no existing TeamUp or SSH profile, set `TEAMUP_TEST_DISPOSABLE_MAC=1`, point `TEAMUP_NIGHTLY_MAC_PACKAGE_DIR` at the package and its checksum, and run `TEAMUP_SCENARIOS=nightly_macos uv run --no-sync pytest -q tests/scenarios/nightly_macos`. The app runs with the production packaging fuses and a loopback-only renderer debug port. Only its release feed is redirected to the generated TLS endpoint. The Download check observes the app's real macOS open request succeeding. It does not retrieve or install a second package.
+
+To reproduce the Linux job, use Linux with Python 3.12, `uv`, Playwright 1.65.2, and Chromium's headless shell. Set `TEAMUP_SHA` to the tested commit and run `TEAMUP_SCENARIOS=nightly_linux_updates TEAMUP_REQUIRE_BROWSER=1 uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates`. The package CLI creates local candidate artifacts from the repository's wheel code and locked dependencies. The bad candidate starts with an intentionally unreachable health port so the production worker exercises rollback after activation. Both reproduction commands require `TEAMUP_SHA`.
 
 ## Check granularity and load profiles
 
