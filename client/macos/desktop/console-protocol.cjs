@@ -3,6 +3,7 @@ const http = require("node:http");
 const { join } = require("node:path");
 const { Readable } = require("node:stream");
 const { setTimeout: wait } = require("node:timers/promises");
+const { updateOperation, updateResponse } = require("./updates/console-routes.cjs");
 
 const CONSOLE_ORIGIN = "teamup://console";
 const CONSOLE_URL = CONSOLE_ORIGIN + "/";
@@ -11,6 +12,7 @@ const assets = new Map([
   ["/console.css", ["console.css", "text/css; charset=utf-8"]],
   ["/console.js", ["console.js", "text/javascript; charset=utf-8"]],
   ["/console-maintenance-notice.mjs", ["console-maintenance-notice.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
   ["/console-members.js", ["console-members.js", "text/javascript; charset=utf-8"]],
@@ -295,7 +297,7 @@ async function requestAdminSession(endpoint, {url, serverSocket}) {
   }
 }
 
-function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, desktopLogin, admin, connection) {
+function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, desktopLogin, admin, connection, updates) {
   return async (request) => {
     const target = new URL(request.url);
     if (target.protocol !== "teamup:" || target.host !== "console" || target.username || target.password) {
@@ -324,15 +326,32 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
     const isRead = request.method === "GET" && reads.has(target.pathname);
     const isAction = request.method === "POST" &&
       (actions.has(target.pathname) || taskAction.test(target.pathname));
-    if (!isRead && !isAction && !opensAdmin) return failure(404, "not_found");
+    const update = updates && updateOperation(request.method, target.pathname);
+    if (!isRead && !isAction && !opensAdmin && !update) return failure(404, "not_found");
     if (request.initiatorOrigin !== CONSOLE_ORIGIN) return failure(403, "forbidden");
 
-    const pending = getEndpoint();
-    const refreshesEndpoint = target.pathname === "/api/workspace" || target.pathname === "/api/versions";
+    if (update) {
+      if (request.url !== CONSOLE_ORIGIN + target.pathname) return failure(400, "invalid_request");
+      return updateResponse(updates, update, request, headers);
+    }
+
+    const isWorkspace = target.pathname === "/api/workspace";
+    const checksAdmin = admin && (target.pathname === "/api/access" || opensAdmin);
+    const refreshesEndpoint = isWorkspace || target.pathname === "/api/versions";
+    let pending;
+    let endpoint;
     try {
-      const endpoint = await pending;
+      pending = getEndpoint();
+      endpoint = await pending;
+    } catch {
+      if (checksAdmin) admin.show(false);
+      if (refreshesEndpoint) resetEndpoint(pending);
+      return failure(503, isWorkspace ? "client_startup_failed" : "unavailable");
+    }
+
+    try {
       if (!endpoint || endpoint.setupStatus) return failure(503, "unavailable");
-      if (admin && (target.pathname === "/api/access" || opensAdmin)) {
+      if (checksAdmin) {
         if (target.search || (opensAdmin && request.body)) return failure(400, "invalid_request");
         const access = await readAdminAccess(endpoint, request.signal);
         admin.show(Boolean(access));
@@ -369,7 +388,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
       }
       return response;
     } catch {
-      if (admin && (target.pathname === "/api/access" || opensAdmin)) admin.show(false);
+      if (checksAdmin) admin.show(false);
       if (refreshesEndpoint) resetEndpoint(pending);
       return failure(503, "unavailable");
     }

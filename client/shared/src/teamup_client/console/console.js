@@ -10,6 +10,7 @@ import {clearTeam, memberNames, roomMembers, renderSessionChoices, renderTeam, t
 import {roomCommandError, taskPanel} from "/console-tasks.js";
 import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
+import {startDesktopUpdates} from "/console-updates.mjs";
 import {
   deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
   leadershipDialog, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
@@ -121,6 +122,10 @@ async function read(path, params, action) {
     throw new Error("connection_changed");
   }
   if (!response.ok && !action) {
+    if (desktop && path === "/api/workspace" && response.status === 503 &&
+        result.state === "client_startup_failed") {
+      throw new Error(result.state);
+    }
     if (response.status === 409 && result.state === "sign_in_required") {
       throw new Error(result.state, {cause: result.reason});
     }
@@ -1640,6 +1645,9 @@ get("sign-in-form").addEventListener("submit", async (event) => {
   }
 });
 
+const clientStartup = get("client-startup");
+get("client-startup-retry").addEventListener("click", () => void refresh());
+
 let workspaceRequest = 0;
 let workspaceTimer;
 
@@ -1709,6 +1717,7 @@ function renderManagedConnection(snapshot) {
   get("connection-reconnect").hidden = !managed || snapshot.intent !== "disconnected";
   const message = connectionMessages[snapshot.error] ?? "";
   if (needsSetup) {
+    clientStartup.hidden = true;
     if (!changingConnection) get("ssh-setup-status").textContent = message;
     signIn.hidden = true;
     get("cached-view").hidden = true;
@@ -1772,7 +1781,7 @@ get("connection-reconnect").addEventListener("click", () => changeConnection("co
 
 async function refresh({poll = false} = {}) {
   clearTimeout(workspaceTimer);
-  if (changingConnection) return;
+  if (changingConnection || (!clientStartup.hidden && document.hidden)) return;
   const request = ++workspaceRequest;
   let expire = false;
   try {
@@ -1786,6 +1795,7 @@ async function refresh({poll = false} = {}) {
     const params = poll && state.workspace.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
+      clientStartup.hidden = true;
       const finishingUpdate = readOnly() && snapshot.connection === "live";
       if (snapshot.connection === "live") choosingSignIn = false;
       showConnection(finishingUpdate ? {...snapshot, connection: "updating"} : snapshot);
@@ -1817,12 +1827,21 @@ async function refresh({poll = false} = {}) {
     if (request !== workspaceRequest) return;
     browserWorkspaceAvailable = false;
     showAdminEntry();
+    if (error.message === "client_startup_failed") {
+      showConnection({...state.workspace, connection: "connecting"});
+      get("cached-view").hidden = true;
+      setConnection("Client unavailable", false);
+      clientStartup.hidden = false;
+      return;
+    }
     if (error.message === "sign_in_required") {
+      clientStartup.hidden = true;
       if (!error.cause && ["connecting", "disconnected"].includes(managedConnection?.state)) {
         signIn.hidden = true;
         showConnection({connection: "connecting"});
         return;
       }
+
       showConnection(null);
       clearCachedViews();
       state.workspace = {sessions: [], rooms: []};
@@ -1856,7 +1875,7 @@ async function refresh({poll = false} = {}) {
   } finally {
     if (!expire && !signOutReason && request === workspaceRequest
         && managedConnection?.state !== "setup_required") {
-      scheduleWorkspacePoll(readOnly() ? 1000 : refreshInterval);
+      scheduleWorkspacePoll(clientStartup.hidden && readOnly() ? 1000 : refreshInterval);
     }
   }
 }
@@ -1935,7 +1954,7 @@ for (const type of ["pointerdown", "click", "focusin"]) {
 }
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (!stage.hidden && state.workspace.workspace_poll_supported) refresh();
+  if (!clientStartup.hidden || (!stage.hidden && state.workspace.workspace_poll_supported)) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;
@@ -2026,6 +2045,8 @@ window.addEventListener("keydown", (event) => {
     show("workspace");
   }
 });
+if (desktop) startDesktopUpdates();
+
 if (desktop || key) {
   if (desktop) showConnection({connection: "connecting"});
   refresh();

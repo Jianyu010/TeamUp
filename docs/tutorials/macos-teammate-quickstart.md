@@ -6,7 +6,7 @@ TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and 
 
 ## Install and sign in
 
-1. Download the package for your Mac. Choose `arm64` for a Mac with Apple silicon or `x64` for an Intel Mac. To check the download, run `shasum -a 256` followed by the ZIP's path and compare the output with the operator's checksum.
+1. On Apple silicon, download the published `arm64` pilot package. On an Intel Mac, use an `x64` archive only when your team operator provides an approved compatible build. To check the download, run `shasum -a 256` followed by the ZIP's path and compare the output with the operator's checksum.
 2. Extract the ZIP and move **TeamUp.app** to **Applications**. Keep the app there so your harness can use a stable path.
 3. Open TeamUp. If macOS blocks the pilot's ad hoc signed app, check that the artifact came from your operator and passed the checksum comparison. Then use **System Settings → Privacy & Security → Open Anyway** and confirm. Follow your organization's policy on managed Macs. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
 4. Follow TeamUp’s SSH setup using the host or alias and Server port supplied by your operator. OpenSSH uses your usual configuration and credentials. If TeamUp reports a host verification error, confirm the host key with your operator and add it to your OpenSSH trust configuration before retrying.
@@ -40,6 +40,6 @@ The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runti
 
 ## Update TeamUp
 
-1. Download and check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **TeamUp → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it.
+1. If the Console shows **NEW**, open it and choose **Download update**. Check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **TeamUp → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it.
 2. Replace **Applications → TeamUp.app** with the new bundle at the same path. Keep `~/.config/teamup/`, the TeamUp launcher state, and any private Client state directories. This keeps your SSH settings, saved Keychain entry, and approved sessions.
 3. Open TeamUp and reconnect your harness. Check **TeamUp → About TeamUp** and the Client version in the Console footer. Your approved sessions should still be listed in **Workspace**. An ad hoc signed update can lose permission to read the saved Keychain entry. Sign in again if TeamUp asks.

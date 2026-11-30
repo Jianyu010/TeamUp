@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, safeStorage, session } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, safeStorage, session, shell } = require("electron");
 const { execFile } = require("node:child_process");
 const { userInfo } = require("node:os");
 const { join, resolve } = require("node:path");
@@ -11,6 +11,7 @@ const {
 const {createAdminWindow} = require("./admin-window.cjs");
 const {createDesktopLogin} = require("./console-login.cjs");
 const {createKeychain} = require("./keychain.cjs");
+const {createUpdateService} = require("./updates/update-service.cjs");
 
 const exec = promisify(execFile);
 const home = userInfo().homedir;
@@ -185,7 +186,9 @@ async function openConsole() {
   consoleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
   consoleWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   consoleWindow.once("ready-to-show", () => consoleWindow.show());
-  await Promise.all([consoleWindow.loadURL(CONSOLE_URL), preparing]);
+  const loading = consoleWindow.loadURL(CONSOLE_URL);
+  if (app.isPackaged) await loading;
+  else await Promise.all([loading, preparing]);
 }
 
 function showConsole() {
@@ -295,6 +298,15 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("teamup:admin-sign-in", (event) => adminWindow.signIn(event));
     consoleSession.setPermissionCheckHandler(() => false);
     consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    const installedVersion = require("./package.json").teamupVersion;
+    const releases = session.fromPartition("teamup-release-feed", {cache: false});
+    const updates = app.isPackaged && process.platform === "darwin" ? createUpdateService({
+      installedVersion,
+      architecture: process.arch,
+      preferencePath: join(app.getPath("userData"), "update-channel.json"),
+      fetchFeed: (url, options) => releases.fetch(url, options),
+      openExternal: (url) => shell.openExternal(url),
+    }) : undefined;
     consoleSession.protocol.handle(
       "teamup", createConsoleHandler(assetDirectory, getEndpoint, resetEndpoint, desktopLogin, {
         show: showAdminMenu,
@@ -303,12 +315,12 @@ if (!app.requestSingleInstanceLock()) {
         status: readConnection,
         setIntent: setConnectionIntent,
         setup: setupConnection,
-      }),
+      }, updates),
     );
     if (process.platform === "darwin") {
       if (app.isPackaged) {
         app.setAboutPanelOptions({
-          applicationVersion: require("./package.json").teamupVersion,
+          applicationVersion: installedVersion,
           version: "",
         });
       }
