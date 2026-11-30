@@ -84,7 +84,10 @@ class DesktopBridge:
         self.console = console
         self.grant = grant
         self.previews = {}
+        self.preview_sizes = {}
+        self.retained_bytes = []
         self.requests = Counter()
+        self.older_requests = Counter()
         self.evictions = 0
         self.hold_older = False
         self.older_response = None
@@ -95,6 +98,8 @@ class DesktopBridge:
         request = route.request
         query = parse_qs(url.query)
         self.requests[url.path] += 1
+        if url.path == "/api/room" and "before" in query:
+            self.older_requests[query["room"][0]] += 1
         response = self.console.request(
             request.method,
             url.path,
@@ -121,13 +126,18 @@ class DesktopBridge:
                 retained = {scope["room"] for scope in body["scopes"]}
                 invalidated = {scope["room"] for scope in body.get("invalidated", [])}
                 self.evictions += len(self.previews.keys() - retained - invalidated)
-                self.previews = {
-                    room: value
-                    for room, value in self.previews.items()
-                    if room in retained
-                }
-                self.previews.update(
-                    {preview["room"]: preview for preview in body["previews"]}
+                if body["reset"]:
+                    self.previews.clear()
+                    self.preview_sizes.clear()
+                for room in self.previews.keys() - retained:
+                    del self.previews[room]
+                    del self.preview_sizes[room]
+                for preview in body["previews"]:
+                    room = preview["room"]
+                    self.previews[room] = preview
+                    self.preview_sizes[room] = len(json.dumps(preview))
+                self.retained_bytes.append(
+                    sum(self.preview_sizes.values()) + len(json.dumps(body["scopes"]))
                 )
 
         def finish():
@@ -266,7 +276,7 @@ def _page_older(page, stack, bridge, room, samples, *, scroll=False):
         return sum("before" in call.query for call in stack.relay.calls(path))
 
     before = server_pages()
-    requests = bridge.requests["/api/room"]
+    requests = bridge.older_requests[room]
 
     bridge.hold_older = True
     started = time.perf_counter()
@@ -296,7 +306,7 @@ def _page_older(page, stack, bridge, room, samples, *, scroll=False):
     assert "limit=20" in capture.value.url
     network_pages = server_pages() - before
     assert network_pages in {0, 1}, f"Older cursor fetched {network_pages} Server pages"
-    assert bridge.requests["/api/room"] == requests + 1, (
+    assert bridge.older_requests[room] == requests + 1, (
         "More than one private page request"
     )
     samples["older_server_miss" if network_pages else "older_sqlite_hit"].append(
@@ -596,13 +606,6 @@ def _exercise(ws, quick, profile, benchmark, mode):
                         assert rooms[room] in str(
                             bridge.previews[room]["chat"]["messages"]
                         )
-                    retained_bytes = sum(
-                        len(json.dumps(view)) for view in bridge.previews.values()
-                    )
-                    samples["client_preview_payload_bytes"].append(retained_bytes)
-                    assert retained_bytes <= 8 * 1024 * 1024, (
-                        "Client retained preview payloads exceeded 8 MiB"
-                    )
                     first = _switch(page, room_ids[0], first=True)
                     samples["warm_switch_to_frame"].append(first["milliseconds"])
                     page.evaluate("window.roomPressure.start()")
@@ -708,6 +711,12 @@ def _exercise(ws, quick, profile, benchmark, mode):
                         if page.locator("#room-id").input_value() != room:
                             _switch(page, room)
                         _verify_room(page, stack, room)
+                    samples["client_preview_payload_bytes"].extend(
+                        bridge.retained_bytes
+                    )
+                    assert max(bridge.retained_bytes) <= 8 * 1024 * 1024, (
+                        f"Retained preview payload exceeded 8 MiB ({max(bridge.retained_bytes)} bytes)"
+                    )
                     visible = page.evaluate("window.roomPressure.read()")
                     assert not visible["blankFrames"], (
                         f"Unexpected all-Unknown frames: {visible['blankFrames']}"

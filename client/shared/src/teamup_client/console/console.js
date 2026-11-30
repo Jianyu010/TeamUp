@@ -1,6 +1,7 @@
 import {
   OlderTranscriptRead, RoomViewCache, mergeRecentTranscript, messageRow, readSavedTranscript,
-  readTranscript, roomViewKey, sameBoard, transcriptAnchor, transcriptAnchorTop, roomViewBytes, trimTranscript,
+  readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard, transcriptAnchor,
+  transcriptAnchorTop, roomViewBytes, trimTranscript,
 } from "/console-history.mjs";
 import {roomBoard} from "/console-board.js";
 import {clearTeam, memberNames, roomMembers, renderSessionChoices, renderTeam, teamRendered,
@@ -37,6 +38,7 @@ const state = {
   connected: false,
 };
 const refreshInterval = 5000;
+const transcriptCatchUpDelay = 250;
 const desktop = location.protocol === "teamup:";
 const warmRooms = () => desktop && state.workspace.room_previews_supported === true;
 const roomViews = new RoomViewCache();
@@ -48,6 +50,7 @@ let roomViewGeneration = 0;
 let expandedExpiry;
 let expandedChat = false;
 let recentNeedsRead = false;
+let pendingRecentChat = null;
 let activePreviewChat = false;
 let activePreviewRoster = false;
 let savedChatRequest;
@@ -195,6 +198,7 @@ function invalidatePreview(key) {
   if (key === currentViewKey()) {
     expandedChat = false;
     recentNeedsRead = false;
+    pendingRecentChat = null;
     activePreviewChat = false;
     activePreviewRoster = false;
     savedChatRequest = null;
@@ -210,6 +214,7 @@ function clearRoomViews() {
   clearTimeout(expandedExpiry);
   expandedChat = false;
   recentNeedsRead = false;
+  pendingRecentChat = null;
   activePreviewChat = false;
   activePreviewRoster = false;
   savedChatRequest = null;
@@ -237,6 +242,7 @@ function leaveRoomChat() {
   state.roomRead = null;
   expandedChat = false;
   recentNeedsRead = false;
+  pendingRecentChat = null;
   activePreviewChat = false;
   activePreviewRoster = false;
   savedChatRequest = null;
@@ -248,12 +254,13 @@ function applyRoomPreview(preview, {paint = true} = {}) {
   activePreviewRoster = Boolean(preview?.members);
   if (!preview) return;
   if (preview.chat) {
-    const next = mergeRecentTranscript(state.chat, preview.chat);
-    recentNeedsRead = next === null;
-    if (!recentNeedsRead && next !== state.chat) {
-      const previous = state.chat;
-      state.chat = next;
-      if (paint && JSON.stringify(next) !== JSON.stringify(previous)) renderChat({reset: !previous});
+    const previous = state.chat;
+    const {page, pending} = reconcileRecentTranscript(previous, preview.chat);
+    pendingRecentChat = pending;
+    recentNeedsRead = Boolean(pending);
+    if (page !== previous) {
+      state.chat = page;
+      if (paint && JSON.stringify(page) !== JSON.stringify(previous)) renderChat({reset: !previous});
     }
   }
   if (preview.members) members.publish(preview.members, preview.started, {lastLoaded: readOnly()});
@@ -324,7 +331,7 @@ async function refreshRoomPreviews() {
     } else if (state.page === "room" && !invalidated.has(key)) {
       if (reset || reauthorized) renderRoomHeader();
       refreshRoomRoster();
-      if (!state.roomRead && (reset || recentNeedsRead)) void refreshRoomView();
+      if (!state.roomRead && (reset || (incoming !== oldPreview && recentNeedsRead))) void refreshRoomView();
     }
   } catch (error) {
     if (error.message === "sign_in_required" || error.message === "access") scheduleWorkspacePoll(0);
@@ -1056,14 +1063,18 @@ function renderChat(options = {}) {
   const prior = page.scrollTop;
   const priorHeight = page.scrollHeight;
   const nearEnd = priorHeight - prior - page.clientHeight < 30;
-  const rosterBytes = warmRooms() ? roomViewBytes(members.current()) : 0;
-  const chatBudget = Math.max(0, roomViews.budget - rosterBytes);
+  const otherBytes = warmRooms() ? roomViewBytes(members.current()) + roomViewBytes(pendingRecentChat) : 0;
+  const chatBudget = Math.max(0, roomViews.budget - otherBytes);
   if (warmRooms() && roomViewBytes(state.chat) > chatBudget) {
     const visible = Array.from(get("messages").children)
       .filter((row) => row.offsetTop < prior + page.clientHeight && row.offsetTop + row.offsetHeight > prior)
       .map((row) => row.dataset.message);
     if (!nearEnd) anchor ??= currentChatAnchor();
     state.chat = trimTranscript(state.chat, visible, chatBudget);
+    if (state.chat.newer && pendingRecentChat) {
+      pendingRecentChat = null;
+      recentNeedsRead = false;
+    }
   }
   const chat = state.chat;
   renderOlderControl();
@@ -1091,7 +1102,7 @@ function renderChat(options = {}) {
   else if (options.reset || nearEnd) page.scrollTop = page.scrollHeight;
   else page.scrollTop = prior;
   topScroll = page.scrollTop;
-  if (warmRooms()) roomViews.trim(currentViewKey(), roomViewBytes(chat) + rosterBytes);
+  if (warmRooms()) roomViews.trim(currentViewKey(), roomViewBytes(chat) + otherBytes);
 }
 
 async function loadRoomHistory({newer = false} = {}) {
@@ -1209,14 +1220,28 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     const key = warmRooms() ? currentViewKey() : null;
     if (key && page.state !== "ready") invalidatePreview(key);
     if (key && page.state === "ready" && deniedPreviews.delete(key)) renderRoomHeader();
-    const next = key && current !== previous && page.state === "ready"
+    const loaded = key && current !== previous && page.state === "ready"
       ? mergeRecentTranscript(current, page) ?? current : page;
-    recentNeedsRead = false;
+    const recent = key && loaded.state === "ready" && sameBoard(loaded.board, pendingRecentChat?.board)
+      ? pendingRecentChat : null;
+    const {page: next, pending, advanced} = readOnly()
+      ? {page: loaded, pending: recent, advanced: false}
+      : reconcileRecentTranscript(loaded, recent, previous);
+    pendingRecentChat = pending;
+    recentNeedsRead = Boolean(pending);
     state.chat = next;
     if (JSON.stringify(current) !== JSON.stringify(next)) {
       renderChat({prepend: Boolean(before) && !reset, reset});
     } else {
       renderChatStatus();
+    }
+    if (advanced && !state.chat.newer) {
+      setTimeout(() => {
+        if (valid() && state.roomView === "chats" && !readOnly() && recentNeedsRead &&
+            !state.roomRead && !state.chat?.newer) {
+          void refreshRoomView();
+        }
+      }, transcriptCatchUpDelay);
     }
     return true;
   } catch (error) {
@@ -1398,6 +1423,7 @@ function applyWorkspace(snapshot, {revalidate = false} = {}) {
       state.roomRead = null;
       expandedChat = false;
       recentNeedsRead = false;
+      pendingRecentChat = null;
       activePreviewChat = false;
       activePreviewRoster = false;
       savedChatRequest = null;

@@ -261,6 +261,15 @@ export function mergeRecentTranscript(previous, recent) {
     ...(previous.history_truncated ? {history_truncated: true} : {})};
 }
 
+export function reconcileRecentTranscript(page, recent, previous) {
+  const merged = recent ? mergeRecentTranscript(page, recent) : page;
+  const pending = merged === null ? recent : null;
+  const latest = page?.messages?.at(-1)?.id;
+  const prior = previous?.messages?.at(-1)?.id;
+  return {page: merged ?? page, pending,
+    advanced: Boolean(pending && latest && prior && compareIds(latest, prior) > 0)};
+}
+
 export class OlderTranscriptRead {
   #request = null;
 

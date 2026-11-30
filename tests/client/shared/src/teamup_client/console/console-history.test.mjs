@@ -310,7 +310,10 @@ test("active pressure keeps the visible rows and exposes cursors for both clippe
   assert.ok(ids.includes("4") && ids.includes("5"));
   assert.equal(trimmed.older, ids[0]);
   assert.equal(trimmed.newer, ids.at(-1));
-  assert.equal(history.mergeRecentTranscript(trimmed, readyPage([9, 10], "9")), trimmed);
+  const recent = readyPage([9, 10], "9");
+  assert.equal(history.mergeRecentTranscript(trimmed, recent), trimmed);
+  assert.deepEqual(history.reconcileRecentTranscript(trimmed, recent, readyPage([1, 2, 3])),
+    {page: trimmed, pending: null, advanced: false});
 });
 
 test("the same history flight can restore a clipped newer edge", async () => {
@@ -343,4 +346,37 @@ test("older rows from a different expiration watermark cannot join the visible t
     ...readyPage([20, 24, 28], "20"), expired_through_message_id: "32",
   }));
   assert.deepEqual(await historyRead.start("31", () => current), {page: current, retry: true, refresh: true});
+});
+
+test("catch-up keeps an unchanged recent preview pending until bounded pages overlap it", async () => {
+  const ids = (first, last) => Array.from({length: last - first + 1}, (_, index) => first + index);
+  const recent = readyPage(ids(61, 80), "61");
+  const calls = [];
+  async function fetchPage({after}) {
+    calls.push(after);
+    const start = Number(after) + 1;
+    const end = Math.min(Number(after) + 20, 80);
+    return {...readyPage(ids(start, end)), more_recent: end < 80};
+  }
+
+  let current = readyPage(ids(1, 20));
+  let {pending} = history.reconcileRecentTranscript(current, recent);
+  assert.equal(pending, recent);
+  for (const end of [40, 60, 80]) {
+    const {page: next} = await readTranscript(current, undefined, fetchPage);
+    const outcome = history.reconcileRecentTranscript(next, pending, current);
+    assert.deepEqual(outcome.page.messages.map(({id}) => id), ids(1, end).map(String));
+    assert.equal(outcome.pending, end === 80 ? null : recent);
+    assert.equal(outcome.advanced, end < 80);
+    ({page: current, pending} = outcome);
+  }
+  assert.deepEqual(calls, ["0", "20", "0", "40", "20", "60"]);
+});
+
+test("catch-up leaves the gap pending without requesting an immediate retry if the latest ID did not advance", () => {
+  const current = readyPage([1, 2, 3]);
+  const read = readyPage([1, 2, 3]);
+  const recent = readyPage([10, 11], "10");
+  const result = history.reconcileRecentTranscript(read, recent, current);
+  assert.deepEqual(result, {page: read, pending: recent, advanced: false});
 });
