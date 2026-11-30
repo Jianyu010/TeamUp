@@ -42,7 +42,7 @@ def _write_config(tmp_path: Path, socket_path: Path, *, enrollment_key=None, acc
                 "binding_key": _secret(),
                 "member_token": _secret(),
                 "harness_instance_id": "win-codex",
-                "session_key": "856326d7-7d0e-49b4-bf74-91dc565da917",
+                "session_key": "00000000-0000-4000-8000-000000000001",
                 "harness": "codex",
             }
         ],
@@ -86,7 +86,7 @@ def test_ipc_roundtrip_and_attach(tmp_path):
         tmp_path.chmod(0o700)
     coordinator = _FakeCoordinator()
     binding_key = _secret()
-    session = {"id": "856326d7-7d0e-49b4-bf74-91dc565da917", "kind": "codex"}
+    session = {"id": "00000000-0000-4000-8000-000000000001", "kind": "codex"}
 
     async def scenario():
         with lock_endpoint(socket_path, remove_stale_socket=True):
