@@ -1,6 +1,6 @@
 import { extractFile, listPackage } from "@electron/asar";
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +9,23 @@ import { promisify } from "node:util";
 import { artifactName, verifyRuntime } from "./runtime.mjs";
 
 const exec = promisify(execFile);
+
+export function validatePayload(resources, app) {
+  const requiredResources = [
+    "app.asar", "launch.py", "teamup-keychain", "runtime/build.json",
+    "runtime/bin/python", "runtime/bin/teamup-client", "runtime/bin/teamup-mcp",
+    "runtime/skills/teamup-collaboration/SKILL.md",
+  ];
+  const requiredApp = ["/main.cjs", "/package.json", "/console/index.html"];
+  const missing = requiredResources.find((file) => !resources.includes(file)) ??
+    requiredApp.find((file) => !app.includes(file));
+  if (missing) throw new Error(`The macOS archive is missing ${missing}.`);
+  if ([...resources, ...app].some((name) =>
+    /(?:^|\/)(?:teamup-server|teamup_server|teamup-pilot|deploy|Caddyfile)(?:\/|$)/.test(name)
+  )) {
+    throw new Error("The macOS archive contains TeamUp Server or provisioning files.");
+  }
+}
 
 export async function verifyApp(app) {
   await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
@@ -20,15 +37,7 @@ export async function verifyApp(app) {
   const runtime = join(resources, "runtime");
   const build = await verifyRuntime(runtime, { version: manifest.teamupVersion, architecture });
 
-  const names = [...await readdir(resources, { recursive: true }), ...listPackage(asar)];
-  if (names.some((name) => /^(teamup-server|teamup_server|teamup-pilot|Caddyfile)$/.test(basename(name)))) {
-    throw new Error("The macOS archive contains TeamUp Server or provisioning files.");
-  }
-  await Promise.all([
-    access(join(resources, "launch.py")),
-    access(join(resources, "teamup-keychain")),
-    access(join(runtime, "skills", "teamup-collaboration", "SKILL.md")),
-  ]);
+  validatePayload(await readdir(resources, { recursive: true }), listPackage(asar));
   return build;
 }
 

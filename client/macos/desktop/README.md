@@ -8,7 +8,11 @@ When the Client runtime is installed and there is no profile, enter the SSH host
 
 ## Build and open
 
-On macOS 13 or newer, install Node.js 22.12 or newer, Python 3, and Xcode Command Line Tools. Run these commands from the repository root.
+Use the [teammate quickstart](../../../docs/tutorials/macos-teammate-quickstart.md)
+to install a ready-built package and sign in to a pilot.
+
+To build on a Mac, install Node.js 22.12 or newer, uv 0.11.14 or newer, and Xcode Command Line Tools.
+From the repository root, run:
 
 ```sh
 npm --prefix client/macos/desktop ci
@@ -16,9 +20,17 @@ npm --prefix client/macos/desktop test
 npm --prefix client/macos/desktop run package:mac
 ```
 
-The build uses the same version source as the Client package. Build both from the same tagged Git history or the same stamped source export.
+Build from tagged Git history or a source export with a `TEAMUP-VERSION` stamp.
+The build creates a signed `TeamUp-<version>-macos-<arch>.zip` and a matching
+`.zip.sha256` file under `client/macos/desktop/dist/`. It includes Electron, the
+console UI, Python, the Client, and local MCP. The installed app uses the
+existing `~/.config/teamup/client.json` profile location.
 
-The build prints the path to `TeamUp.app`, signed ad hoc for local installation. Copy the bundle to your Applications folder and open it from Finder or the Dock. It includes Electron and the console UI. Startup uses `~/.config/teamup/client.json` and the `python` and `teamup-client` executables in `~/.local/share/teamup/clients/current/.venv/bin`. See [Client setup](../../../docs/modules/quickstart.md#start-the-client) for the private profile format.
+Verify a built archive by passing its path to:
+
+```sh
+node client/macos/desktop/packaging/verify-package.mjs PATH_TO_PACKAGE.zip
+```
 
 For development, build the Keychain helper and use the workspace's environment with a private test profile.
 
@@ -30,12 +42,25 @@ TEAMUP_DESKTOP_CONFIG="/absolute/path/to/client.json" \
 npm --prefix client/macos/desktop start
 ```
 
-The development app honors `TEAMUP_DESKTOP_STATE_DIR` for a separate launcher state directory. The packaged app uses the current OS user’s standard profile, installed runtime, and state directory. Startup logs are stored in a private profile directory under `~/Library/Application Support/TeamUp Launcher` by default.
+The development app honors `TEAMUP_DESKTOP_STATE_DIR` for a separate launcher state directory. The packaged app uses the current OS user’s standard profile and state directory, and the runtime in the app bundle. Startup logs are stored in a private profile directory under `~/Library/Application Support/TeamUp Launcher` by default.
 
 ## Verify
 
-Open **TeamUp → About TeamUp** and verify the full build version, including `.devN` on a development build. When the Client was installed from the same build, the **Client** footer should show the same version.
+Open **TeamUp → About TeamUp** and verify the full build version, including `.devN` on a development build. The **Client** footer should show the same version when TeamUp starts its bundled Client.
 
 Open TeamUp.app twice and confirm the existing window comes forward. In a profile with approved sessions, open a joined room and check its transcript and Tasks tab. Close and reopen the window to verify it can reconnect to the same running Client. The [console contract](../../../docs/modules/client-console.md) describes the API and session authorization.
 
 With a separate test profile, start `teamup-client serve --config PATH` in a terminal and record its PID. Open the development app using the same profile. Confirm that Workspace opens, the Client retains its original PID, and the terminal Client continues running after the window closes.
+
+
+After a workspace setup with `uv sync --locked --all-packages`, the automated
+macOS package system check signs into a disposable pilot through
+an SSH forward, approves a model-free MCP session, and checks its member
+identity after replacing the app at the same path. Pass absolute paths to the
+current and previous signed ZIPs to test a version upgrade.
+
+```sh
+TEAMUP_MACOS_PACKAGE="/absolute/path/to/current.zip" \
+TEAMUP_MACOS_PREVIOUS_PACKAGE="/absolute/path/to/previous.zip" \
+uv run --no-sync pytest -q tests/system/test_macos_client_package.py
+```

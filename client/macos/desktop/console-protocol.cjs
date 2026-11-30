@@ -1,7 +1,8 @@
-const { readFile } = require("node:fs/promises");
+const { lstat, readFile } = require("node:fs/promises");
 const http = require("node:http");
 const { join } = require("node:path");
 const { Readable } = require("node:stream");
+const { setTimeout: wait } = require("node:timers/promises");
 
 const CONSOLE_ORIGIN = "teamup://console";
 const CONSOLE_URL = CONSOLE_ORIGIN + "/";
@@ -161,6 +162,28 @@ async function connectionRequest(request, target, getEndpoint, connection) {
     return failure(400, "invalid_request");
   }
   return Response.json(await connection.setIntent(body.intent), {headers});
+}
+
+async function requestUpdateStop(endpoint) {
+  if (!endpoint?.loginSocket) return false;
+  const target = new URL("/api/connection/stop-for-update", CONSOLE_URL);
+  const response = await forward(new Request(target, {method: "POST"}), target, endpoint, true);
+  const result = await response.json();
+  if (response.status === 404) return false;
+  if (!response.ok || result.state !== "stopping") {
+    throw new Error("The Client could not prepare for the update.");
+  }
+  const deadline = performance.now() + 10000;
+  while (performance.now() < deadline) {
+    try {
+      await lstat(endpoint.loginSocket);
+    } catch (error) {
+      if (error.code === "ENOENT") return true;
+      throw error;
+    }
+    await wait(100);
+  }
+  throw new Error("The Client did not stop before the update deadline.");
 }
 
 async function requestPrivateLogin(endpoint, credentials, signal, grant) {
@@ -327,4 +350,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView, requestUpdateStop };

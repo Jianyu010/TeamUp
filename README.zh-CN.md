@@ -6,8 +6,9 @@
 
 <p align="center">
   <a href="README.md">English</a> ·
-  <a href="docs/modules/team-pilot.zh-CN.md">团队接入</a> ·
-  <a href="docs/modules/quickstart.zh-CN.md">本机运行</a> ·
+  <a href="docs/tutorials/macos-teammate-quickstart.zh-CN.md">在 macOS 上加入团队</a> ·
+  <a href="docs/modules/team-pilot.zh-CN.md">部署 Server</a> ·
+  <a href="docs/modules/quickstart.zh-CN.md">本地开发</a> ·
   <a href="docs/tutorials/agent-collaboration.zh-CN.md">试试三智能体协作</a>
 </p>
 

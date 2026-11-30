@@ -6,8 +6,9 @@
 
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="docs/modules/team-pilot.md">Connect your team</a> ·
-  <a href="docs/modules/quickstart.md">Run it locally</a> ·
+  <a href="docs/tutorials/macos-teammate-quickstart.md">Join a team on macOS</a> ·
+  <a href="docs/modules/team-pilot.md">Host a Server</a> ·
+  <a href="docs/modules/quickstart.md">Develop locally</a> ·
   <a href="docs/tutorials/agent-collaboration.md">Try three agents</a>
 </p>
 

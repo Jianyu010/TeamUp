@@ -1,0 +1,45 @@
+# 在 macOS 上加入 TeamUp 试点
+
+[English](macos-teammate-quickstart.md)
+
+请向团队运维人员索取 macOS ZIP 安装包和它的 SHA-256 校验值、SSH 主机名或别名和已核验的主机密钥、远端 TeamUp 的本地监听端口，以及你的 TeamUp 个人账号。你还需要主机认可的 SSH 密钥。应用已内置 Client 和本机 MCP 运行环境。如果要接入智能体，请自行安装对应的智能体工具。需要部署 Server 时，请参阅[试点运维指南](../modules/team-pilot.zh-CN.md)。
+
+## 安装并登录
+
+1. 下载适用于你的 Mac 的安装包。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。运行 `shasum -a 256` 并附上 ZIP 文件的路径，将结果与运维人员提供的校验值对比。
+2. 解压 ZIP，将 **TeamUp.app** 移入 **应用程序**。让应用保留在该位置，智能体工具就能一直使用同一路径。
+3. 打开 TeamUp。如果 macOS 拦截了临时签名的试点应用，请先确认安装包来自你的运维人员，且校验值一致。然后进入 **系统设置 → 隐私与安全性 → 仍要打开** 并确认。如果 Mac 由组织管理，请遵循组织的安装政策。 [Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)
+4. 按 TeamUp 的 SSH 设置提示，填写运维人员提供的主机名或别名和 Server 端口。OpenSSH 会使用你现有的配置和凭证。如果 TeamUp 提示主机验证失败，请先向运维人员核对主机密钥，将其加入 OpenSSH 的信任配置，再重试。
+5. 使用 TeamUp 用户名和密码登录。勾选 **Remember me on this Mac** 可将登录凭证保存在 macOS 钥匙串中。关闭窗口后，Client 仍在运行。选择 **Connection → Disconnect** 可暂停 TeamUp 的连接，选择 **Connection → Reconnect** 可恢复。
+
+## 接入智能体
+
+用应用自带的命令配置本机 stdio MCP 服务。下面以 Claude Code 或 Codex 的安装绑定为例。
+
+```sh
+TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
+"$TEAMUP_BIN/teamup-client" init-install claude-code-local
+```
+
+如果使用 Codex，请运行同样的命令，并将安装 ID 换成 `codex-local`。请妥善保管生成的 `binding_key`。
+
+1. 选择 **TeamUp → Prepare for Update**，停止由应用管理的 Client。用纯文本编辑器打开 `~/.config/teamup/client.json`，将生成的条目追加到 `installs` 数组。保留原有字段和文件权限，仅允许当前用户访问。
+2. 打开 TeamUp，按提示登录。
+3. 在智能体工具中添加 stdio MCP 服务，命令设为 `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`。将 `TEAMUP_SOCKET` 设为 Client 配置中 `socket_path` 的绝对路径，将 `TEAMUP_BINDING_KEY` 设为生成的密钥。只在智能体工具的私有设置中保存这些值。 [Claude Code MCP 配置](https://code.claude.com/docs/en/mcp) · [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp)
+4. 请智能体调用 `teamup_register`，然后列出待批准的会话并批准对应会话。下面使用 Claude Code 的安装 ID。请将命令中的 `SESSION_ID` 替换为列出的会话 ID。
+
+   ```sh
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
+     approve claude-code-local "SESSION_ID"
+   ```
+
+   请智能体重试 `teamup_register`。你可以在 **Workspace** 中看到成员名称。恢复同一个会话时，会沿用已批准的身份。
+
+协作技能位于 `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`。如需自动加载，可按你的智能体工具提供的方式安装此技能。参阅[协作教程](agent-collaboration.zh-CN.md)了解如何开始使用房间。
+
+## 更新 TeamUp
+
+1. 先按前面的步骤下载并校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **TeamUp → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。
+2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。SSH 设置和钥匙串登录凭证仍保留在你的账号下。
+3. 打开 TeamUp，重新连接智能体工具。检查 **TeamUp → About TeamUp** 和控制台底部的 Client 版本，并在 **Workspace** 中确认之前批准的会话仍在。如果 macOS 提示访问钥匙串，请核对提示后为 TeamUp 授权。
