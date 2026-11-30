@@ -1,11 +1,17 @@
 import sqlite3
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
 from threading import Barrier
 
 import pytest
-from teamup_server.collaboration import Collaboration, CollaborationError
+from teamup_server import collaboration as collaboration_module
+from teamup_server.collaboration import (
+    _ROOM_ARCHIVE_BATCH,
+    Collaboration,
+    CollaborationError,
+)
 from test_task_tracer import Clock, collaboration, enroll, stamp, team, token
 
 
@@ -309,6 +315,9 @@ def test_only_the_current_lease_offer_is_delivered(tmp_path):
         token("sender"), room, ranking["leadership_epoch"], "choose",
         member_id=successor["member_id"], membership_id=successor["membership_id"],
     )
+    # Production runs the leadership sweep before the offer sweep in one maintenance
+    # cycle; it records the new leader as the acting leader the offer sweep may use.
+    service.sweep_room_leadership()
     service.sweep_child_rooms()
     # The earlier offer stays readable to its recipient; the new leader receives its own.
     assert [n["kind"] for n in service.room_notices(token("sender"))["notices"]] == ["child_lease_due"]
@@ -324,6 +333,212 @@ def test_only_the_current_lease_offer_is_delivered(tmp_path):
     clock.advance(900)
     service.sweep_child_rooms()
     assert service.room_notices(token("target"))["notices"] == []
+
+
+def test_every_due_lease_offer_is_written_across_a_batch_backlog(tmp_path):
+    """A batch of offers already sent to the acting leader must not hide later rooms."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    count = 2 * _ROOM_ARCHIVE_BATCH + 50
+    rooms = [
+        child(service, parent, key=f"bulk-{index}")["room_id"] for index in range(count)
+    ]
+    clock.advance(5 * 3600 - 900)
+    # Two full pages, then the remainder; every pass reports that more offers are due.
+    passes = []
+    while service.sweep_child_rooms():
+        passes.append(True)
+    assert len(passes) == 2
+    leader = members["sender"]["member_id"]
+    acting = {
+        room["room_id"]: room["leadership"]["acting_member_id"]
+        for room in service.list_rooms(token("sender"))
+    }
+    assert all(acting[room] == leader for room in rooms)
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(token("sender"), 0, count + 1)["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(rooms)
+
+
+def test_a_lagging_acting_record_defers_the_offer_to_the_next_cycle(tmp_path):
+    """Recorded roles that lag the live resolver must not receive a stale offer."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    linked = child(service, parent)
+    room = linked["room_id"]
+    enter(service, "target", room)
+    epoch = next(
+        row for row in service.list_rooms(token("sender"), include_membership=True)
+        if row["room_id"] == room
+    )["leadership_epoch"]
+    membership = next(
+        row for row in service.list_rooms(token("target"), include_membership=True)
+        if row["room_id"] == room
+    )["membership_id"]
+    service.appoint_room_deputy(
+        token("sender"), room, epoch, members["target"]["member_id"], membership,
+    )
+    clock.advance(5 * 3600 - 900)
+    service.record_leadership_heartbeat(token("target"))
+    # The leader is offline and the deputy is online, so the deputy is the live acting
+    # leader. The recorded roles still name the leader, so this pass offers to nobody.
+    service.sweep_child_rooms()
+    assert all(
+        notice["kind"] != "child_lease_due"
+        for label in ("sender", "target")
+        for notice in service.room_notices(token(label))["notices"]
+    )
+    # The leadership sweep records the deputy for the next cycle, which then offers.
+    service.sweep_room_leadership()
+    service.sweep_child_rooms()
+    offers = [
+        notice for notice in service.room_notices(token("target"))["notices"]
+        if notice["kind"] == "child_lease_due"
+    ]
+    assert [notice["expires_at"] for notice in offers] == [linked["expires_at"]]
+    assert all(
+        notice["kind"] != "child_lease_due"
+        for notice in service.room_notices(token("sender"))["notices"]
+    )
+
+
+def test_a_deferred_page_ends_the_drain_without_spinning(tmp_path):
+    """A full page whose live acting leaders are unrecorded must end the drain."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    rooms = [
+        child(service, parent, key=f"lag-{index}")["room_id"]
+        for index in range(_ROOM_ARCHIVE_BATCH)
+    ]
+    for room in rooms:
+        enter(service, "target", room)
+    epochs = {
+        row["room_id"]: row["leadership_epoch"]
+        for row in service.list_rooms(token("sender"), include_membership=True)
+    }
+    memberships = {
+        row["room_id"]: row["membership_id"]
+        for row in service.list_rooms(token("target"), include_membership=True)
+    }
+    for room in rooms:
+        service.appoint_room_deputy(
+            token("sender"), room, epochs[room], members["target"]["member_id"],
+            memberships[room],
+        )
+    clock.advance(5 * 3600 - 900)
+    service.record_leadership_heartbeat(token("target"))
+    # The recorded acting leader is still each offline leader, so the whole page defers.
+    assert service.sweep_child_rooms() is False
+    assert all(
+        notice["kind"] != "child_lease_due"
+        for label in ("sender", "target")
+        for notice in service.room_notices(token(label))["notices"]
+    )
+    # The next maintenance cycle records every deputy; the page then offers them all.
+    while service.sweep_room_leadership():
+        pass
+    assert service.sweep_child_rooms() is True
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(
+            token("target"), 0, _ROOM_ARCHIVE_BATCH + 1
+        )["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(rooms)
+    assert service.sweep_child_rooms() is False
+
+
+def test_one_deferred_row_in_a_full_page_keeps_the_drain_going(tmp_path):
+    """A full page with at least one written offer continues the drain."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    lagging = child(service, parent, key="lagging")["room_id"]
+    enter(service, "target", lagging)
+    epoch = next(
+        row for row in service.list_rooms(token("sender"), include_membership=True)
+        if row["room_id"] == lagging
+    )["leadership_epoch"]
+    membership = next(
+        row for row in service.list_rooms(token("target"), include_membership=True)
+        if row["room_id"] == lagging
+    )["membership_id"]
+    service.appoint_room_deputy(
+        token("sender"), lagging, epoch, members["target"]["member_id"], membership,
+    )
+    # The lagging child expires one second earlier than the rest, so it is the first row
+    # of the first offer page and is deferred on every pass.
+    clock.advance(1)
+    plain = [
+        child(service, parent, key=f"drain-{index}")["room_id"]
+        for index in range(2 * _ROOM_ARCHIVE_BATCH + 49)
+    ]
+    clock.advance(5 * 3600 - 900)
+    service.record_leadership_heartbeat(token("target"))
+    passes = 0
+    while service.sweep_child_rooms():
+        passes += 1
+        assert passes < 10
+    # Two full pages carried one written offer each; the last page was not full.
+    assert passes == 2
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(token("sender"), 0, len(plain) + 1)["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(plain)
+    assert all(
+        notice["room_id"] != lagging
+        for label in ("sender", "target")
+        for notice in service.room_notices(token(label))["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    # The next maintenance cycle records the deputy and offers the deferred room then.
+    while service.sweep_room_leadership():
+        pass
+    service.sweep_child_rooms()
+    deferred = [
+        notice for notice in service.room_notices(token("target"))["notices"]
+        if notice["kind"] == "child_lease_due"
+    ]
+    assert [notice["room_id"] for notice in deferred] == [lagging]
+
+
+def test_a_settled_offer_window_resolves_no_acting_leader(tmp_path, monkeypatch):
+    """Once every due room is offered, the sweep reads no acting leader at all."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    _, parent = team(service)
+    rooms = [child(service, parent, key=f"settled-{index}")["room_id"] for index in range(5)]
+    clock.advance(5 * 3600 - 900)
+    resolved = []
+    real = collaboration_module._acting_room_leader
+
+    def counting(connection, room_id, now):
+        resolved.append(room_id)
+        return real(connection, room_id, now)
+
+    monkeypatch.setattr(collaboration_module, "_acting_room_leader", counting)
+    while service.sweep_child_rooms():
+        pass
+    assert Counter(resolved) == Counter(rooms)
+    resolved.clear()
+    for _ in range(3):
+        assert service.sweep_child_rooms() is False
+    assert resolved == []
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(token("sender"), 0, len(rooms) + 1)["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(rooms)
 
 
 def test_console_room_detail_reports_child_metadata(tmp_path):

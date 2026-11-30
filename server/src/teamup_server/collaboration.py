@@ -5337,30 +5337,49 @@ class Collaboration:
             for row in expired:
                 _, members = self._archive_room(connection, row["room_id"], _rfc3339(now), "lease_expired")
                 notified.update(members)
+            # A due room needs an offer when its recorded offer belongs to another
+            # leadership epoch, or when it went to a member that is no longer the acting
+            # leader the leadership sweep last observed (leadership.md#acting-leader).
+            # Already-offered rows are filtered here, so each pass reads the next due page
+            # and a settled window reads nothing. Over-selection by these stored columns is
+            # harmless: a row the live resolver disagrees with is skipped below. Under-
+            # selection is bounded by one maintenance cycle, because the leadership sweep
+            # refreshes acting_pending_member_id for every room it visits, in room order,
+            # and it runs before this sweep in the same cycle.
             offers = connection.execute(
                 """
-                SELECT c.*, l.leadership_epoch FROM child_rooms AS c
+                SELECT c.*, l.leadership_epoch,
+                    COALESCE(
+                        l.acting_pending_member_id, l.acting_member_id, l.leader_member_id
+                    ) AS stored_acting_member_id
+                FROM child_rooms AS c
                 JOIN rooms AS r USING (room_id) JOIN room_leadership AS l USING (room_id)
                 WHERE c.expires_us > ? AND c.expires_us <= ? AND r.archived_at IS NULL
+                    AND (
+                        c.offered_epoch IS NOT l.leadership_epoch
+                        OR c.offered_member_id IS NOT COALESCE(
+                            l.acting_pending_member_id, l.acting_member_id, l.leader_member_id
+                        )
+                    )
                 ORDER BY c.expires_us, c.room_id LIMIT ?
                 """,
                 (now_us, now_us + _CHILD_NOTICE_US, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
-            offered = 0
+            written = 0
             for offer in offers:
                 room_id = offer["room_id"]
-                # The offer goes to the live acting leader (leadership.md#acting-leader).
+                # Never address an offer to a member the recorded roles disagree with. The
+                # row stays due and the next cycle, after the leadership sweep records the
+                # live acting leader, offers it to that member instead.
                 leader = _acting_room_leader(connection, room_id, now_us)
-                if (offer["offered_epoch"], offer["offered_member_id"]) == (
-                    offer["leadership_epoch"], leader
-                ):
+                if leader != offer["stored_acting_member_id"]:
                     continue
-                offered += 1
                 expires = _child_metadata(offer)["expires_at"]
                 connection.execute(
                     "UPDATE child_rooms SET offered_epoch = ?, offered_member_id = ? WHERE room_id = ?",
                     (offer["leadership_epoch"], leader, room_id),
                 )
+                written += 1
                 if leader is None:
                     continue
                 prior_offer = connection.execute(
@@ -5380,7 +5399,13 @@ class Collaboration:
                     )
                     notified.add(leader)
         self._notify(notified)
-        return len(expired) == _ROOM_ARCHIVE_BATCH or offered == _ROOM_ARCHIVE_BATCH
+        # A full page is progress only when it recorded at least one offer: written rows
+        # drop out of the predicate, so the next pass reads further into the window. A full
+        # page that recorded nothing would re-read itself, so it ends the drain and the
+        # next maintenance cycle retries it after the leadership sweep records the roles.
+        return len(expired) == _ROOM_ARCHIVE_BATCH or (
+            len(offers) == _ROOM_ARCHIVE_BATCH and written > 0
+        )
 
     def _roll_up_child_tasks(
         self, connection: sqlite3.Connection, child: sqlite3.Row, now: str
