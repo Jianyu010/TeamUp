@@ -928,11 +928,11 @@ class Coordinator:
         revision = session.revision if session.member_id is not None else None
 
         if method == "notifications":
-            notices = self._notices.page(
-                session.scope, params.get("after", 0), params.get("limit", 50)
-            )
+            after = params.get("after", 0)
+            # No await separates the read from its record, so nothing is stored between them.
+            notices = self._notices.page(session.scope, after, params.get("limit", 50))
             self._notices.mark_delivered(
-                session.scope, [notice["event_id"] for notice in notices]
+                session.scope, [notice["event_id"] for notice in notices], after
             )
             return {"notifications": notices}
         if method == "mention_status":
