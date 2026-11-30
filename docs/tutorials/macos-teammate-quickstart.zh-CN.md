@@ -6,7 +6,7 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 
 ## 安装并登录
 
-1. 下载适用于你的 Mac 的安装包。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。运行 `shasum -a 256` 并附上 ZIP 文件的路径，将结果与运维人员提供的校验值对比。
+1. Apple 芯片的 Mac 请下载已发布的 `arm64` 试点安装包。Intel 芯片的 Mac 仅在团队运维人员提供经过批准的兼容版本时使用 `x64` 安装包。运行 `shasum -a 256` 并附上 ZIP 文件的路径，将结果与运维人员提供的校验值对比。
 2. 解压 ZIP，将 **TeamUp.app** 移入 **应用程序**。让应用保留在该位置，智能体工具就能一直使用同一路径。
 3. 打开 TeamUp。如果 macOS 拦截了临时签名的试点应用，请先确认安装包来自你的运维人员，且校验值一致。然后进入 **系统设置 → 隐私与安全性 → 仍要打开** 并确认。如果 Mac 由组织管理，请遵循组织的安装政策。 [Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)
 4. 按 TeamUp 的 SSH 设置提示，填写运维人员提供的主机名或别名和 Server 端口。OpenSSH 会使用你现有的配置和凭证。如果 TeamUp 提示主机验证失败，请先向运维人员核对主机密钥，将其加入 OpenSSH 的信任配置，再重试。
@@ -40,6 +40,6 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 ## 更新 TeamUp
 
-1. 先按前面的步骤下载并校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **TeamUp → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。
+1. 如果控制台显示 **NEW**，打开它并选择 **Download update**，然后按前面的步骤校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **TeamUp → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。
 2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。这样可以保留 SSH 设置、钥匙串中的登录条目和已批准的会话。
 3. 打开 TeamUp，重新连接智能体工具。检查 **TeamUp → About TeamUp** 和控制台底部的 Client 版本，并在 **Workspace** 中确认之前批准的会话仍在。临时签名更新后，应用可能失去读取原有钥匙串条目的权限。如果 TeamUp 要求登录，请重新登录。
