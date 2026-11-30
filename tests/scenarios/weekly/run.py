@@ -9,6 +9,7 @@ The real Claude Code and Codex wake drivers are therefore NOT exercised here.
 
 import asyncio
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from .agents import OpencodeAgent, ScriptedAgent, Scrubber, Spec, Turn, write_transcript
@@ -43,21 +44,23 @@ class Run:
     async def __aenter__(self):
         try:
             await self.stack.start()
+            self.scrub = Scrubber(self.stack.secrets)
+            for name, spec in self.specs.items():
+                dev = self.stack.developers[name]
+                if self.options["dry_run"]:
+                    self.agents[name] = ScriptedAgent(spec, dev)
+                else:
+                    self.agents[name] = OpencodeAgent(
+                        spec, dev, self.stack.root, self.options
+                    )
+            self.started = time.time()
+            return self
         except BaseException:
-            # __aexit__ does not run when __aenter__ raises; release the stack here.
-            await self.stack.stop()
+            # __aexit__ does not run when __aenter__ raises, so every step after
+            # start() must release the Server, Client daemons and temp directory.
+            with suppress(Exception):
+                await self.stack.stop()
             raise
-        self.scrub = Scrubber(self.stack.secrets)
-        for name, spec in self.specs.items():
-            dev = self.stack.developers[name]
-            if self.options["dry_run"]:
-                self.agents[name] = ScriptedAgent(spec, dev)
-            else:
-                self.agents[name] = OpencodeAgent(
-                    spec, dev, self.stack.root, self.options
-                )
-        self.started = time.time()
-        return self
 
     async def __aexit__(self, *exc):
         self.elapsed = time.time() - self.started

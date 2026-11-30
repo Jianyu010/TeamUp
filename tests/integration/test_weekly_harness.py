@@ -1,7 +1,15 @@
-"""Unit checks for the weekly harness judgments; no Server, Client or model runs."""
+"""Unit checks for the weekly harness judgments; no model calls and no agents."""
 
+import asyncio
 import json
+import shutil
+from contextlib import suppress
 
+import pytest
+
+from tests.scenarios.weekly import run as run_module
+from tests.scenarios.weekly.agents import Spec
+from tests.scenarios.weekly.run import Run
 from tests.scenarios.weekly.scenarios import notice_refers_to_task
 from tests.scenarios.weekly.stack import _decode_frame
 
@@ -102,3 +110,38 @@ def test_driver_frames_are_classified():
     assert _decode_frame(frame("something else"))["kind"] == "other"
     assert _decode_frame(json.dumps({"type": "auth", "token": "t"}).encode()) is None
     assert _decode_frame(b"not json") is None
+
+
+def test_aenter_failure_after_start_releases_the_stack(tmp_path, monkeypatch):
+    options = {
+        "dry_run": True,
+        "max_turns": 4,
+        "max_seconds": 60,
+        "settle": 1,
+        "transcripts": str(tmp_path / "transcripts"),
+        "model": "unused",
+        "base_url": "unused",
+        "turn_timeout": 10,
+        "collector": {},
+    }
+    scenario = Run("WE-TEST", [Spec("A", "Backend")], options)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("agent construction failed")
+
+    monkeypatch.setattr(run_module, "ScriptedAgent", explode)
+    try:
+        with pytest.raises(RuntimeError, match="agent construction failed"):
+            asyncio.run(scenario.__aenter__())
+        assert scenario.stack.server.child is None
+        [developer] = scenario.stack.developers.values()
+        assert developer.client.child is None
+        assert developer.attachment is None
+        assert developer.endpoint.server is None
+        assert not developer.socket_path.exists()
+        assert not scenario.stack.root.exists()
+    finally:
+        # Never leak a daemon or temp directory if the assertion above fails.
+        with suppress(Exception):
+            asyncio.run(scenario.stack.stop())
+        shutil.rmtree(scenario.stack.root, ignore_errors=True)
