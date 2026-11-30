@@ -61,6 +61,8 @@ class ReleaseFixture:
         *,
         missing_wheel: bool = False,
         invalid_wheel: bool = False,
+        server_command: str | None = "teamup_server.main:main",
+        dependency: tuple[str, str] | None = None,
         missing_client_file: bool = False,
         missing_commit: bool = False,
         **manifest_overrides: str,
@@ -153,6 +155,10 @@ class ReleaseFixture:
                             f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: teamup-server\nVersion: {version}\n\n".encode(),
                             f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
                         }
+                        if server_command is not None:
+                            files[f"{dist}/entry_points.txt"] = (
+                                f"[console_scripts]\nteamup-server = {server_command}\n".encode()
+                            )
                         record = f"{dist}/RECORD"
                         with zipfile.ZipFile(wheel, "w") as dist_archive:
                             for name, data in files.items():
@@ -165,6 +171,19 @@ class ReleaseFixture:
                     member = tarfile.TarInfo(f"wheelhouse/{wheel_name}")
                     member.size = len(wheel.getvalue())
                     archive.addfile(member, wheel)
+                if dependency:
+                    filename_in_bundle, declared_tag = dependency
+                    dependency_wheel = io.BytesIO()
+                    path = "dep-1.0.dist-info/WHEEL"
+                    with zipfile.ZipFile(dependency_wheel, "w") as dep_archive:
+                        dep_archive.writestr(
+                            path,
+                            f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {declared_tag}\n\n",
+                        )
+                    metadata = dependency_wheel.getvalue()
+                    member = tarfile.TarInfo(f"wheelhouse/{filename_in_bundle}")
+                    member.size = len(metadata)
+                    archive.addfile(member, io.BytesIO(metadata))
         payload = package.getvalue()
         sha256 = hashlib.sha256(payload).hexdigest()
         url = f"{RELEASES}/download/{tag}/{filename}"
@@ -538,3 +557,74 @@ def test_queued_pages_build_without_updated_public_bytes_times_out(
     assert releases.pages_head == previous
     assert releases.build_requests == 1
     assert "did not serve the current feed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("server_command", [None, "teamup_server.main:other"])
+def test_server_wheel_must_declare_the_correct_console_script(releases, server_command):
+    previous = releases.release("1.2.2", "server", "x86_64")
+    assert main(previous) == 0
+    head = releases.head
+    candidate = releases.release(
+        "1.2.3", "server", "x86_64", server_command=server_command
+    )
+    assert main(candidate) == 1
+    assert releases.head == head
+
+
+@pytest.mark.parametrize(
+    ("filename_tag", "declared_tag"),
+    [
+        ("cp313-cp313-manylinux_2_28_x86_64", "cp313-cp313-manylinux_2_28_x86_64"),
+        ("cp314-cp314t-manylinux_2_28_x86_64", "cp314-cp314t-manylinux_2_28_x86_64"),
+        ("cp314-cp314-manylinux_2_28_aarch64", "cp314-cp314-manylinux_2_28_aarch64"),
+        ("cp314-cp314-win_amd64", "cp314-cp314-win_amd64"),
+        ("cp314-cp314-musllinux_1_2_x86_64", "cp314-cp314-musllinux_1_2_x86_64"),
+        ("cp314-cp314-manylinux_2_28_x86_64", "cp313-cp313-manylinux_2_28_x86_64"),
+    ],
+)
+def test_incompatible_dependency_wheel_does_not_replace_prior_server_offer(
+    releases, filename_tag, declared_tag
+):
+    assert main(releases.release("1.2.2", "server", "x86_64")) == 0
+    head = releases.head
+    package = releases.release(
+        "1.2.3",
+        "server",
+        "x86_64",
+        dependency=(f"dep-1.0-{filename_tag}.whl", declared_tag),
+    )
+    assert main(package) == 1
+    assert releases.head == head
+    assert releases.get_feed()["channels"]["stable"]["server"][0]["version"] == "1.2.2"
+
+
+@pytest.mark.parametrize(
+    ("architecture", "filename_tag", "declared_tag"),
+    [
+        (
+            "x86_64",
+            "cp314-cp314-manylinux_2_28_x86_64",
+            "cp314-cp314-manylinux_2_28_x86_64",
+        ),
+        (
+            "arm64",
+            "cp39-abi3-manylinux_2_28_aarch64",
+            "cp39-abi3-manylinux_2_28_aarch64",
+        ),
+        ("arm64", "py2.py3-none-any", "py3-none-any"),
+    ],
+)
+def test_publishes_server_dependencies_for_the_pilot_target(
+    releases, architecture, filename_tag, declared_tag
+):
+    package = releases.release(
+        "1.2.3",
+        "server",
+        architecture,
+        dependency=(f"dep-1.0-{filename_tag}.whl", declared_tag),
+    )
+    assert main(package) == 0
+    assert (
+        releases.get_feed()["channels"]["stable"]["server"][0]["architecture"]
+        == architecture
+    )

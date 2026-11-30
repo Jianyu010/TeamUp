@@ -10,8 +10,8 @@ from scripts.ci.gate import BudgetSpent, GitHub
 from scripts.ci.release_feed.catalog import FEED_PATH, FeedError
 from scripts.ci.results import DataBranch
 
-PAGES_WAIT_SECONDS = 240
-PAGES_POLL_SECONDS = 5
+PAGES_WAIT_SECONDS = 15 * 60
+PAGES_POLL_SECONDS = 10
 
 
 def _public_matches(url: str, expected: bytes, timeout: float) -> bool:
@@ -60,11 +60,14 @@ def ensure_public_feed(gh: GitHub, branch: DataBranch) -> None:
                 continue
             if not build_requested:
                 try:
-                    gh.call("POST", "/pages/builds")
+                    build = gh.call("POST", "/pages/builds")
                 except urllib.error.HTTPError as exc:
                     raise FeedError(
                         f"ci-data updated, but Pages build request failed (HTTP {exc.code})"
                     ) from exc
+                print(
+                    f"release feed: GitHub Pages build requested ({build.get('status', 'unknown')})"
+                )
                 build_requested = True
                 continue
             if (remaining := deadline - time.monotonic()) > 0:

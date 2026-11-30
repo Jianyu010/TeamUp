@@ -30,7 +30,7 @@ jobs:
     name: Publish verified release asset
     if: ${{ github.repository == 'Jianyu010/TeamUp' && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, utility]
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write # read releases and update the ci-data branch
       pages: write # request deployment when the public feed lags ci-data
