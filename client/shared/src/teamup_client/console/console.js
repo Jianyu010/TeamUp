@@ -59,33 +59,47 @@ function node(tag, text, className) {
 async function read(path, params, action) {
   if (action && readOnly() && path !== "/api/login") return {state: "unavailable"};
   const revision = connectionRevision;
+  const scope = action ? null : roomReadScope(path, params);
   const url = new URL(path, location.href);
   for (const [name, value] of Object.entries(params || {})) {
     if (value !== null && value !== undefined) url.searchParams.set(name, value);
   }
-  const response = await fetch(url, {
-    method: action ? "POST" : "GET",
-    headers: {
-      ...(key ? {Authorization: "Bearer " + key} : {}),
-      ...(action?.body ? {"Content-Type": "application/json"} : {}),
-    },
-    body: action?.body ? JSON.stringify(action.body) : undefined,
-    cache: "no-store",
-    signal: AbortSignal.timeout(action?.timeout ?? 21000),
-  });
-  if (path !== "/api/workspace" && path !== "/api/login" && revision !== connectionRevision) {
+  let response;
+  let result;
+  try {
+    response = await fetch(url, {
+      method: action ? "POST" : "GET",
+      headers: {
+        ...(key ? {Authorization: "Bearer " + key} : {}),
+        ...(action?.body ? {"Content-Type": "application/json"} : {}),
+      },
+      body: action?.body ? JSON.stringify(action.body) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(action?.timeout ?? 21000),
+    });
+    result = await response.json();
+  } catch {
+    throw new Error("connection");
+  }
+  const changedConnection = revision !== connectionRevision;
+  const deniedRoom = response.ok && scope !== null && scope === roomReadScope(path, params)
+    && (lostRoomStates.has(result.state) || result.state === "board_ack_required");
+  if (path !== "/api/workspace" && path !== "/api/login" && changedConnection && !deniedRoom) {
     throw new Error("connection_changed");
   }
   if (!response.ok && !action) {
-    if (response.status === 409) {
-      const result = await response.json();
-      if (result.state === "sign_in_required") {
-        throw new Error(result.state, {cause: result.reason});
-      }
+    if (response.status === 409 && result.state === "sign_in_required") {
+      throw new Error(result.state, {cause: result.reason});
     }
-    throw new Error(response.status === 401 ? "access" : "connection");
+    if (response.status === 401 || response.status === 403) throw new Error("access");
+    throw new Error(response.status >= 500 ? "connection" : "request");
   }
-  return await response.json();
+  if (!action && result.cached === true && desktopPhase === "live") {
+    showConnection({...state.workspace, connection: "connecting"});
+    scheduleWorkspacePoll(1000);
+  }
+  if (deniedRoom) clearDeniedRoom(path, result.state, changedConnection);
+  return result;
 }
 
 function activeRoom() {
@@ -106,6 +120,12 @@ function readyMemberships(room) {
 
 function acknowledged(item) {
   return item.current === item.acknowledged;
+}
+
+function taskReadScope(room) {
+  if (!room) return "";
+  return JSON.stringify(readyMemberships(room).filter(acknowledged).map((join) =>
+    [join.session, sessionFor(join.session).member_id, join.membership_id, join.current]));
 }
 
 function preferredSession(memberships, preferred) {
@@ -135,7 +155,7 @@ function roomAuthority(room) {
     hasRoomAuthority(room, sessionFor(item.session), item))) ?? null;
 }
 
-const boardPanel = roomBoard({get, request: read, roomCommandError});
+const boardPanel = roomBoard({get, request: read, roomCommandError, readOnly});
 
 const tasks = taskPanel({
   request: read,
@@ -403,9 +423,10 @@ function renderRoomView() {
   get("chat-scroll").hidden = !joined || view !== "chats";
 }
 
-function refreshRoomView() {
-  if (state.roomView === "tasks") return tasks.refresh();
+function refreshRoomView({revalidate = false} = {}) {
+  if (state.roomView === "tasks") return tasks.refresh({force: revalidate, revalidate});
   if (state.roomView === "focus") return focused.refresh();
+  if (!state.roomRead || revalidate) return refreshRoom(undefined, {revalidate});
 }
 
 function setRoomView(view) {
@@ -732,8 +753,7 @@ function openRoom(id, preferred = state.focused) {
   renderChat();
   refreshRoomView();
   get("back").focus({preventScroll:true});
-  refreshRoom();
-  members.refresh();
+  if (!readOnly()) members.refresh();
 }
 
 const messagesForState = {
@@ -755,6 +775,12 @@ function renderHistoryBoundary() {
     ? boundary + (chat.history_truncated ? " Some earlier messages have expired." : "") : "";
 }
 
+function renderChatStatus() {
+  const chat = state.chat;
+  get("chat-status").textContent = !chat ? "Reading room messages…"
+    : messagesForState[chat.state] || (chat.messages?.length ? "" : "No messages in this session’s history.");
+}
+
 function renderChat(options = {}) {
   const chat = state.chat;
   const page = get("chat-scroll");
@@ -762,8 +788,7 @@ function renderChat(options = {}) {
   const priorHeight = page.scrollHeight;
   const nearEnd = priorHeight - prior - page.clientHeight < 30;
   get("older").hidden = !chat?.older;
-  get("chat-status").textContent = !chat ? "Reading room messages…"
-    : messagesForState[chat.state] || (chat.messages?.length ? "" : "No messages in this session’s history.");
+  renderChatStatus();
   renderHistoryBoundary();
   members.chatChanged();
   const list = get("messages");
@@ -787,7 +812,42 @@ function renderChat(options = {}) {
   else page.scrollTop = prior;
 }
 
-async function refreshRoom(before) {
+const lostRoomStates = new Set([
+  "not_found", "unauthorized", "forbidden", "not_registered", "membership_changed",
+  "member_identity_changed", "member_retired", "room_archived",
+]);
+
+function roomReadScope(path, params) {
+  if (!state.room || params?.room !== state.room) return null;
+  const room = activeRoom();
+  if (!room) return null;
+  if (path === "/api/tasks") return taskReadScope(room);
+  if (!["/api/room", "/api/room-members", "/api/room-board"].includes(path)
+      || params.session !== state.reader) return null;
+  const membership = room.memberships.find((item) => item.session === params.session);
+  return JSON.stringify([state.room, params.session, sessionFor(params.session)?.member_id,
+    membership?.membership_id, membership?.current, membership?.acknowledged]);
+}
+
+function clearDeniedRoom(path, stateCode, changedConnection) {
+  if (path === "/api/tasks") {
+    if (changedConnection) tasks.reset();
+    return;
+  }
+  if (path !== "/api/room" || changedConnection) {
+    state.requestNumber++;
+    state.roomRead = null;
+    state.chat = {state: stateCode, messages: []};
+    renderChat();
+  }
+  tasks.reset();
+  if (stateCode === "board_ack_required") return;
+  if (path !== "/api/room-members" || changedConnection) members.reset();
+  if (path !== "/api/room-board") boardPanel.setRoom(null, [], null);
+  focused.reset();
+}
+
+async function refreshRoom(before, {revalidate = false} = {}) {
   if (state.page !== "room" || !state.reader) return;
   const request = ++state.requestNumber;
   const session = state.reader;
@@ -795,25 +855,37 @@ async function refreshRoom(before) {
   const previous = state.chat;
   const valid = () => request === state.requestNumber && room === state.room &&
     session === state.reader && state.page === "room";
+  function unavailable() {
+    if (previous?.state === "ready") {
+      get("chat-status").textContent = "Showing last loaded messages · Refresh delayed";
+    } else {
+      state.chat = {state: "unavailable", messages: []};
+      renderChat();
+    }
+    return false;
+  }
   state.roomRead = {request};
   try {
-    const loadTranscript = readOnly() ? readSavedTranscript : readTranscript;
+    const loadTranscript = readOnly() && !revalidate ? readSavedTranscript : readTranscript;
     const {page, reset} = await loadTranscript(previous, before, async (cursor) => {
       const result = await read("/api/room", {session, room, ...cursor});
       if (!valid()) throw new Error("Room read superseded");
-      return result;
+      return revalidate && result.cached ? {state: "unavailable"} : result;
     });
     if (!valid()) return false;
+    if (page.state === "unavailable") return unavailable();
     state.chat = page;
     if (JSON.stringify(previous) !== JSON.stringify(page)) {
       renderChat({prepend: Boolean(before) && !reset, reset});
+    } else {
+      renderChatStatus();
     }
-    return page.state !== "unavailable";
-  } catch {
-    if (valid()) {
-      state.chat = {state:"unavailable", messages:[]};
-      renderChat();
-    }
+    return true;
+  } catch (error) {
+    if (!valid()) return false;
+    if (error.message === "connection" || error.message === "connection_changed") return unavailable();
+    state.chat = {state: "unauthorized", messages: []};
+    renderChat();
     return false;
   } finally {
     if (state.roomRead?.request === request) state.roomRead = null;
@@ -880,7 +952,11 @@ function showConnection(snapshot, {clear = true} = {}) {
   clearTimeout(offlineExpiry);
   const phase = snapshot?.connection ?? null;
   const wasReadOnly = readOnly();
-  if (desktopPhase !== phase) connectionRevision++;
+  if (desktopPhase !== phase) {
+    connectionRevision++;
+    state.requestNumber++;
+    state.roomRead = null;
+  }
   desktopPhase = phase;
   document.documentElement.dataset.connection = phase ?? "";
   const hint = get("cached-view-status");
@@ -909,8 +985,17 @@ function showConnection(snapshot, {clear = true} = {}) {
       }, Math.max(0, expires * 1000 - Date.now()));
     }
   }
-  if (clear && (wasReadOnly !== readOnly() || (readOnly() && !snapshot.offline_expires_at))) {
-    clearCachedViews();
+  if (clear && readOnly()) {
+    if (snapshot.offline_expires_at * 1000 > Date.now()) {
+      if (!wasReadOnly) {
+        members.markStale();
+        state.teamNumber++;
+        state.teamPending = false;
+        clearTeam();
+      }
+    } else {
+      clearCachedViews();
+    }
   }
 }
 
@@ -932,13 +1017,14 @@ async function refreshVersions() {
   if (!stage.hidden) versionsTimer = setTimeout(refreshVersions, refreshInterval);
 }
 
-function applyWorkspace(snapshot) {
-  let chatRead;
+function applyWorkspace(snapshot, {revalidate = false} = {}) {
   let taskRead;
   const changed = JSON.stringify(snapshot) !== JSON.stringify(state.workspace);
   const oldReader = state.reader;
   const oldMember = sessionFor(oldReader)?.member_id;
-  const oldBoard = activeRoom()?.memberships.find((item) => item.session === oldReader);
+  const previousRoom = activeRoom();
+  const oldBoard = previousRoom?.memberships.find((item) => item.session === oldReader);
+  const previousTaskScope = taskReadScope(previousRoom);
   state.workspace = snapshot;
   leadership.observe(snapshot);
   if (!sessionFor(state.focused)) state.focused = null;
@@ -948,14 +1034,10 @@ function applyWorkspace(snapshot) {
       snapshot.sessions.some((session) => session.state === "ready"));
   }
   if (state.page === "room" && !active) {
-    state.chat = null;
-    state.room = null;
     show("workspace");
   } else if (state.page === "room") {
     const oldActor = state.actor;
     selectRoomSubjects(active);
-    if (oldReader && !state.reader) tasks.reset();
-    else if (state.actor !== oldActor) taskRead = tasks.changeActor();
     const board = active.memberships.find((item) => item.session === state.reader);
     const scopeChanged = state.reader !== oldReader || sessionFor(state.reader)?.member_id !== oldMember ||
       board?.membership_id !== oldBoard?.membership_id;
@@ -963,22 +1045,26 @@ function applyWorkspace(snapshot) {
       state.requestNumber++;
       state.chat = null;
       state.roomRead = null;
+      tasks.reset();
       members.reset({preserveNames: !scopeChanged});
       renderChat();
+    } else if (previousTaskScope !== taskReadScope(active)) {
+      tasks.reset();
+    } else if (state.actor !== oldActor) {
+      taskRead = tasks.changeActor({revalidate});
     }
-    if (!state.roomRead) chatRead = refreshRoom();
-    members.refresh();
   }
   if (changed) {
     renderWorkspace();
     if (state.page === "room") renderRoomHeader();
   }
-  if (state.page === "team") refreshTeam();
+  if (state.page === "team" && !readOnly()) refreshTeam();
   if (state.page === "room") {
-    boardPanel.refresh();
-    const paneRead = refreshRoomView();
-    if (state.roomView === "chats") return chatRead;
-    return taskRead ?? paneRead;
+    if (!readOnly()) {
+      members.refresh();
+      boardPanel.refresh();
+    }
+    return taskRead ?? refreshRoomView({revalidate});
   }
 }
 
@@ -1146,6 +1232,11 @@ get("sign-in-form").addEventListener("submit", async (event) => {
 let workspaceRequest = 0;
 let workspaceTimer;
 
+function scheduleWorkspacePoll(delay) {
+  clearTimeout(workspaceTimer);
+  workspaceTimer = setTimeout(() => refresh({poll: true}), delay);
+}
+
 const adminEntry = get("admin-entry");
 
 function showAdminEntry(url) {
@@ -1170,27 +1261,40 @@ adminEntry.addEventListener("click", async (event) => {
   } catch {}
 });
 
-async function refresh() {
+function visiblePane() {
+  return JSON.stringify([state.page, state.room, state.roomView, state.reader, state.actor, state.focusActor]);
+}
+
+async function refresh({poll = false} = {}) {
   clearTimeout(workspaceTimer);
   if (signOutReason) return;
   const request = ++workspaceRequest;
   let expire = false;
   try {
-    const snapshot = await read("/api/workspace");
+    const params = poll && state.workspace.workspace_poll_supported ? {poll: "1"} : undefined;
+    const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
       const finishingUpdate = readOnly() && snapshot.connection === "live";
       if (snapshot.connection === "live") choosingSignIn = false;
-      showConnection(finishingUpdate ? {connection: "updating"} : snapshot);
+      showConnection(finishingUpdate ? {...snapshot, connection: "updating"} : snapshot);
       displayWorkspace();
-      const visibleRead = applyWorkspace(snapshot);
+      const visibleRead = applyWorkspace(snapshot, {revalidate: finishingUpdate});
       if (finishingUpdate) {
+        const pane = visiblePane();
+        const requiresFreshRead = state.page === "room" && state.reader && state.roomView !== "focus";
         const current = await visibleRead;
         if (request !== workspaceRequest) return;
-        if (current === false) {
-          showConnection({connection: "connecting"});
+        if (visiblePane() !== pane || current === false || (requiresFreshRead && current !== true)) {
+          showConnection({...snapshot, connection: "connecting"});
           return;
         }
         showConnection(snapshot, {clear: false});
+        if (state.page === "room") {
+          members.refresh();
+          boardPanel.refresh();
+        } else if (state.page === "team") {
+          refreshTeam();
+        }
       }
       if (!readOnly()) void refreshAdminEntry(request);
     }
@@ -1212,6 +1316,10 @@ async function refresh() {
     expire = error.message === "access";
     if (desktop && !expire) {
       if (error.message === "connection" && readOnly()) return;
+      if (error.message === "connection" && state.workspace.offline_expires_at * 1000 > Date.now()) {
+        showConnection({...state.workspace, connection: "connecting"});
+        return;
+      }
       showConnection({connection: "connecting"});
       displayWorkspace();
     } else {
@@ -1224,7 +1332,7 @@ async function refresh() {
     show("workspace");
   } finally {
     if (!expire && !signOutReason && request === workspaceRequest) {
-      workspaceTimer = setTimeout(refresh, readOnly() ? 1000 : refreshInterval);
+      scheduleWorkspacePoll(readOnly() ? 1000 : refreshInterval);
     }
   }
 }
@@ -1302,6 +1410,9 @@ for (const type of ["pointerdown", "click", "focusin"]) {
   }, true);
 }
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
+window.addEventListener("focus", () => {
+  if (!stage.hidden && state.workspace.workspace_poll_supported) refresh();
+});
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;
 get("rooms").addEventListener("click", (event) => {

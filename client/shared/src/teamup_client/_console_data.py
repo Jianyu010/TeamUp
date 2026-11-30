@@ -211,6 +211,8 @@ class SessionLifecycle(Protocol):
 
     def console_bindings_pending(self) -> bool: ...
 
+    def console_workspace_revision(self) -> int: ...
+
     async def console_admin_session(self) -> dict: ...
 
     async def console_access(self, *, private: bool = False) -> dict: ...
@@ -261,6 +263,9 @@ class ConsoleReader:
         self._version = (
             None if installed_version == "0.0.0+unknown" else installed_version
         )
+
+    def workspace_revision(self) -> int:
+        return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
 
     async def verify_console_account(self, *, include_session_status: bool = False) -> str | None:
         if self._lifecycle is None:

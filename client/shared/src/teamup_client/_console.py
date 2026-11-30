@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 try:
@@ -31,6 +32,12 @@ from .ipc import ClientError
 CONSOLE_REQUEST_SECONDS = 18
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
+WORKSPACE_INVENTORY_SECONDS = 30
+ROOM_SCOPE_READS = OFFLINE_VIEWS | {"/api/room-members", "/api/room-board"}
+ROOM_READ_DENIALS = frozenset({
+    "unauthorized", "not_found", "board_ack_required", "membership_changed",
+    "room_archived", "member_identity_changed", "member_retired", "not_registered", "forbidden",
+})
 WORKSPACE_RESPONSE_RESERVE_SECONDS = 0.5
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -74,9 +81,11 @@ class ConsoleSession:
         self._account = None
         self._scopes = None
         self._view_revision = 0
+        self._scope_revision = 0
         self._needs_reauthentication = False
         self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
         self._sync = None
+        self._inventory = None
         self._verify_saved_account = verify_saved_account
         self._saved_account_check = None
         self._writes = set()
@@ -92,6 +101,8 @@ class ConsoleSession:
         return result
 
     def _reset_workspace_refresh(self):
+        self._inventory = None
+        self._scope_revision += 1
         task, self._sync = self._sync, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -186,27 +197,32 @@ class ConsoleSession:
                 result["authenticated_scope"] = authenticated_scope
             return result
 
-    def _cached_view(self, path, query, grant):
-        admission = self.cache.admission(grant, self.remember_scope)
-        if path != "/api/workspace":
-            if admission is None:
-                return {"state": "sign_in_required"}
-            return self.cache.view(grant, self.remember_scope, path, query) or {"state": "unavailable"}
-        self._end_if_offline_expired(grant)
-        if self._sign_out_reason:
-            return self._signed_out()
-        if admission is None and self.reader is None:
-            return {"state": "sign_in_required"}
-        result = self.cache.view(grant, self.remember_scope, path, query) if admission else None
+    def _workspace_response(self, result, admission):
         snapshot = {
             **(result or {"rooms": [], "sessions": []}),
             "connection": self.connection,
+            "workspace_poll_supported": True,
         }
         if admission is not None:
             snapshot.update(last_synced_at=self.cache.last_synced_at(), offline_expires_at=admission[1])
         if self._needs_reauthentication:
             snapshot["reauthenticate"] = True
         return snapshot
+
+    def _cached_view(self, path, query, grant):
+        admission = self.cache.admission(grant, self.remember_scope)
+        if path != "/api/workspace":
+            if admission is None:
+                return {"state": "sign_in_required"}
+            result = self.cache.view(grant, self.remember_scope, path, query)
+            return {**result, "cached": True} if result is not None else {"state": "unavailable"}
+        self._end_if_offline_expired(grant)
+        if self._sign_out_reason:
+            return self._signed_out()
+        if admission is None and self.reader is None:
+            return {"state": "sign_in_required"}
+        result = self.cache.view(grant, self.remember_scope, path, query) if admission else None
+        return self._workspace_response(result, admission)
 
     def _probe_saved_account(self):
         if self._saved_account_check is None or self._saved_account_check.done():
@@ -247,9 +263,14 @@ class ConsoleSession:
         self._needs_reauthentication = False
         return True
 
-    async def _refresh_desktop_workspace(self, reader):
+    async def _refresh_desktop_workspace(self, reader, *, poll):
         if not await self._check_account(reader):
             return None
+        workspace_revision = reader.workspace_revision()
+        if poll and self.connection == "live" and self._inventory is not None:
+            snapshot, deadline, observed_revision = self._inventory
+            if workspace_revision == observed_revision and monotonic() < deadline:
+                return snapshot, self._view_revision, workspace_revision, True
         revision = self._view_revision
         try:
             snapshot = await reader.workspace(
@@ -258,7 +279,8 @@ class ConsoleSession:
             )
         except (ClientError, OSError):
             snapshot = None
-        if reader is not self.reader or revision != self._view_revision:
+        if (reader is not self.reader or revision != self._view_revision
+                or workspace_revision != reader.workspace_revision()):
             return None
         if snapshot is None or any(item["state"] == "unavailable" for item in snapshot["sessions"]):
             self.connection = "connecting"
@@ -272,12 +294,14 @@ class ConsoleSession:
         reset = self.connection != "live" or self._scopes != scopes
         if reset:
             self._view_revision += 1
+            self._scope_revision += 1
         self._scopes = scopes
         self.cache.commit_workspace(snapshot, reset=reset, owner=self._account, scope=self.remember_scope)
         self.connection = "live"
-        return {**snapshot, "connection": "live"}, self._view_revision
+        self._inventory = snapshot, monotonic() + WORKSPACE_INVENTORY_SECONDS, workspace_revision
+        return snapshot, self._view_revision, workspace_revision, False
 
-    async def desktop_workspace(self, grant):
+    async def desktop_workspace(self, grant, *, poll=False):
         self._end_if_offline_expired(grant)
         if self._sign_out_reason:
             return self._signed_out()
@@ -287,31 +311,38 @@ class ConsoleSession:
             if self._verify_saved_account and "offline_expires_at" in snapshot:
                 self._probe_saved_account()
             return snapshot
-        if self._sync is None:
-            if self.connection == "updating":
-                snapshot = self._cached_view("/api/workspace", "", grant)
-                self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader))
-                return snapshot
-            if self.connection == "connecting":
+        while reader is self.reader:
+            if self._sync is None and self.connection == "connecting":
                 if not await self._check_account(reader):
-                    return self._cached_view("/api/workspace", "", grant)
-                self.connection = "updating"
-                return await self.desktop_workspace(grant)
-            self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader))
-        task = self._sync
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if not task.cancelled() or self._sync is task:
-                raise
-            result = None
-        finally:
-            if task.done() and self._sync is task:
-                self._sync = None
-        if result is not None and reader is self.reader and self.connection == "live":
-            snapshot, revision = result
-            if revision == self._view_revision:
-                return snapshot
+                    break
+                if self.connection == "connecting":
+                    self.connection = "updating"
+            if self._sync is None:
+                if self.connection == "updating":
+                    snapshot = self._cached_view("/api/workspace", "", grant)
+                    self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader, poll=False))
+                    return snapshot
+                self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader, poll=poll))
+            task = self._sync
+            try:
+                result = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled() or self._sync is task:
+                    raise
+                result = None
+            finally:
+                if task.done() and self._sync is task:
+                    self._sync = None
+            if reader is not self.reader or self.connection != "live":
+                break
+            if result is None:
+                continue
+            snapshot, revision, workspace_revision, reused = result
+            if (revision == self._view_revision and workspace_revision == reader.workspace_revision()
+                    and (poll or not reused)):
+                return self._workspace_response(
+                    snapshot, self.cache.admission(grant, self.remember_scope),
+                )
         return self._cached_view("/api/workspace", "", grant)
 
     async def desktop_read(self, reader, path, query, grant, operation):
@@ -322,30 +353,32 @@ class ConsoleSession:
         if operation is None:
             return {"state": "not_found"}
         revision = self._view_revision
+        scope_revision = self._scope_revision
         snapshot = await operation
         if self.reader is not reader:
             return {"state": "sign_in_required"}
+        state = snapshot.get("state")
+        if (path in ROOM_SCOPE_READS and state in ROOM_READ_DENIALS
+                and scope_revision == self._scope_revision):
+            room = parse_qs(query).get("room", [None])[0]
+            if room is not None:
+                self._inventory = None
+                self._view_revision += 1
+                self.cache.discard(path, query, room=room)
+                return snapshot
         if self.connection != "live":
             return self._cached_view(path, query, grant)
         if self._view_revision != revision:
             return {"state": "unavailable"}
         if path in OFFLINE_VIEWS:
-            if snapshot.get("state") == "unavailable":
+            if state == "unavailable":
                 self.connection = "connecting"
                 self._view_revision += 1
                 return self._cached_view(path, query, grant)
-            if snapshot.get("state") == "ready":
+            if state == "ready":
                 self.cache.save(path, query, snapshot)
             else:
-                denied = snapshot.get("state") in {
-                    "unauthorized", "not_found", "board_ack_required", "membership_changed",
-                    "room_archived", "member_identity_changed", "member_retired",
-                    "not_registered", "forbidden",
-                }
-                room = parse_qs(query).get("room", [None])[0] if denied else None
-                if room is not None:
-                    self._view_revision += 1
-                self.cache.discard(path, query, room=room)
+                self.cache.discard(path, query)
         return snapshot
 
     async def desktop_write(self, reader, operation):
@@ -357,7 +390,12 @@ class ConsoleSession:
                 task = asyncio.create_task(operation)
                 self._writes.add(task)
                 try:
-                    return await task
+                    result = await task
+                    if reader is self.reader and result.get("state") == "ready":
+                        self._inventory = None
+                        self._view_revision += 1
+                        self._scope_revision += 1
+                    return result
                 except asyncio.CancelledError:
                     if reader is not self.reader:
                         return {"state": "unavailable"}
@@ -465,8 +503,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 params = self._params(target.query)
                 grant = self.headers.get("X-TeamUp-Offline-Grant")
-                if target.path == "/api/workspace" and not params:
-                    self._run(self._session.desktop_workspace(grant), desktop=True)
+                if target.path == "/api/workspace":
+                    if params and params != {"poll": "1"}:
+                        raise ValueError
+                    self._run(self._session.desktop_workspace(grant, poll=bool(params)), desktop=True)
                     return
                 operation = self._operation(target.path, target.query) if self._reader is not None else None
             except (ValueError, KeyError):

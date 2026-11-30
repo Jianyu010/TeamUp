@@ -501,8 +501,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 :root:is([data-connection="connecting"], [data-connection="updating"]) :is(
   #team-nav, #open-room-archive, #retired-sessions, #focus-tab, #archive-room,
-  #wake-settings, #board-publish, .task-actions, .task-expanded label
+  #wake-settings, #board-publish, #board-edit, .task-actions, .task-expanded label
 ) { display: none; }
+#task-lanes[data-stale] :is(.task-actions, .task-expanded label) { display: none; }
 
 /* Room leadership header and roster role labels (leadership.md#display). */
 .room-leadership { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 8px; font-size: 12px; }

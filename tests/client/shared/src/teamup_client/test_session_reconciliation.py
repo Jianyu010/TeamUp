@@ -385,3 +385,81 @@ def test_binding_revocation_blocks_queued_work_even_after_reapproval(tmp_path, r
             assert store.reconnect_queue(scope, 10) == []
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("code", ["not_registered", "unavailable"])
+def test_automatic_binding_backoff_preserves_explicit_registration(tmp_path, monkeypatch, code):
+    async def scenario():
+        attempts = []
+        waiting = asyncio.Event()
+        streaming = asyncio.Event()
+        real_timeout = asyncio.timeout
+
+        class DelayedServer(Server):
+            reject = True
+
+            async def request(self, method, path, token, **kwargs):
+                if path == "/members/me" and self.reject:
+                    raise ClientError(code, "Member check failed")
+                return await super().request(method, path, token, **kwargs)
+
+            @asynccontextmanager
+            async def events(self, token):
+                streaming.set()
+                await asyncio.Future()
+                yield
+
+        server = DelayedServer(MEMBER)
+        with open_store(tmp_path / "teamup.sock") as notices:
+            coordinator = Coordinator(config(), server, notices, None, None, {})
+            session = coordinator._sessions[BINDING.harness_instance_id, BINDING.session_key]
+
+            @asynccontextmanager
+            async def observe_timeout(seconds):
+                if asyncio.current_task() is watcher:
+                    attempts.append(seconds)
+                    if len(attempts) < 7:
+                        raise TimeoutError
+                    waiting.set()
+                async with real_timeout(seconds):
+                    yield
+
+            monkeypatch.setattr(asyncio, "timeout", observe_timeout)
+            watcher = asyncio.create_task(coordinator._watch(BINDING, session))
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                if code == "not_registered":
+                    assert attempts[0] == 5
+                    assert all(40 <= delay <= 60 for delay in attempts[-2:])
+                else:
+                    assert attempts == [0.25, 0.5, 1, 2, 4, 5, 5]
+                server.reject = False
+                assert (await coordinator.execute(BINDING.binding_key, "register", PARAMS))[
+                    "member_id"
+                ] == MEMBER
+                await asyncio.wait_for(streaming.wait(), 1)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_local_join_invalidates_the_console_inventory_revision(tmp_path):
+    room_id = "00000000-0000-4000-8000-000000000010"
+
+    class RoomServer(Server):
+        async def request(self, method, path, token, **options):
+            if path == f"/rooms/{room_id}/join":
+                return {"room_id": room_id, "name": "Room"}
+            return await super().request(method, path, token, **options)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            coordinator = Coordinator(config(), RoomServer(MEMBER), notices, None, None, {})
+            await coordinator.execute(BINDING.binding_key, "register", PARAMS)
+            before = coordinator.console_workspace_revision()
+            await coordinator.execute(BINDING.binding_key, "join_room", {"room_id": room_id})
+            assert coordinator.console_workspace_revision() != before
+
+    asyncio.run(scenario())

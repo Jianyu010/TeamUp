@@ -287,6 +287,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   const rail = get("roster");
   const panel = get("member-detail");
   let page = null;
+  let stale = false;
   let request = null;
   let selected = null;
   let pinned = false;
@@ -333,9 +334,9 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     const content = [element("h3", selected.dataset.label)];
     if (member.owner_username) content.push(element("small", "by " + member.owner_username, "member-owner"));
     if (member.description) content.push(element("p", member.description, "member-responsibility"));
-    const flagged = livenessFlag(member.liveness);
+    const flagged = stale ? null : livenessFlag(member.liveness);
     if (flagged) content.push(element("p", flagged.title, "member-liveness"));
-    const checkIn = checkInLabel(member.liveness?.last_check_in);
+    const checkIn = stale ? null : checkInLabel(member.liveness?.last_check_in);
     if (checkIn) content.push(element("p", checkIn, "member-check-in"));
     content.push(element("p", receipt), element("h4", "Recent communication"));
     if (recent) {
@@ -357,7 +358,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
       content.push(list);
     } else content.push(element("p", Array.isArray(member.tasks) ? "No active tasks." : "Task details unavailable."));
-    const extra = detailActionFor?.(member);
+    const extra = stale ? null : detailActionFor?.(member);
     if (extra) {
       const control = element("button", extra.label, "member-detail-action");
       control.type = "button";
@@ -433,6 +434,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   function reset({preserveNames = false} = {}) {
     close();
     page = null;
+    stale = false;
     request = null;
     rows = [];
     recentCommunication.clear();
@@ -444,14 +446,16 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     policyChanged();
   }
 
-  function render(result, started, roomId) {
+  function render(result, started, roomId, {lastLoaded = false} = {}) {
     page = result;
+    stale = lastLoaded;
     const directory = result.state === "directory_only";
     const ready = result.state === "ready";
     get("roster-title").textContent = directory ? "Team directory (" + result.members.length + ")"
       : ready ? "Members (" + result.members.length + ")" : "Members";
     get("roster-status").textContent = directory ? "This connection does not expose room membership."
       : !ready ? "Room members unavailable."
+      : stale ? "Last loaded roster · Refresh delayed"
       : !result.members.length ? "No room members." : "";
     const existing = new Map(rows.map((entry) => [entry.row.dataset.member, entry]));
     const members = result.members || [];
@@ -470,7 +474,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
       existing.delete(member.id);
       entry.button.setAttribute("aria-expanded", String(selected === entry.button));
-      entry.badge = presenceBadge(member.presence, started, roomId);
+      entry.badge = presenceBadge(stale ? null : member.presence, started, roomId);
       entry.button.dataset.label = names[index].label;
       entry.role = Object.hasOwn(leadershipLabels, member.leadership_role) ? member.leadership_role : null;
       const parts = [names[index].view];
@@ -479,8 +483,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         tag.dataset.role = entry.role;
         parts.push(tag);
       }
-      entry.button.replaceChildren(...parts, entry.badge, ...livenessViews(member.liveness));
-      const action = directory ? null : actionFor?.(member);
+      entry.button.replaceChildren(...parts, entry.badge, ...livenessViews(stale ? null : member.liveness));
+      const action = directory || stale ? null : actionFor?.(member);
       if (entry.control?.dataset.kind !== action?.kind) {
         entry.control?.remove();
         entry.control = null;
@@ -515,6 +519,18 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     policyChanged();
   }
 
+  function retain(scope) {
+    if (page?.state !== "ready") return false;
+    if (!stale) render(page, performance.now(), scope.room, {lastLoaded: true});
+    return true;
+  }
+
+  function markStale() {
+    request = null;
+    const scope = subject();
+    if (scope) retain(scope);
+  }
+
   async function refresh() {
     const scope = subject();
     if (!scope || request) return;
@@ -524,9 +540,13 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
       const result = await read("/api/room-members", scope);
-      if (request === pending) render(result, started, scope.room);
-    } catch {
-      if (request === pending) render({state: "unavailable", members: []}, started, scope.room);
+      if (request !== pending || (result.state === "unavailable" && retain(scope))) return;
+      render(result, started, scope.room);
+    } catch (error) {
+      const delayed = error.message === "connection" || error.message === "connection_changed";
+      if (request === pending && !(delayed && retain(scope))) {
+        render({state: "unavailable", members: []}, started, scope.room);
+      }
     } finally {
       if (request === pending) request = null;
     }
@@ -565,5 +585,5 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   });
   rail.addEventListener("scroll", () => position(), {passive: true});
   window.addEventListener("resize", () => position());
-  return {refresh, reset, chatChanged: reorder, historyPolicy: () => page?.history_policy};
+  return {refresh, reset, markStale, chatChanged: reorder, historyPolicy: () => page?.history_policy};
 }

@@ -61,6 +61,9 @@ def test_desktop_serves_saved_views_then_revalidates(tmp_path):
     class Reader:
         revoked = False
 
+        def workspace_revision(self):
+            return 0
+
         async def verify_console_account(self, *, include_session_status=False):
             if self.revoked:
                 raise ClientError("session_revoked", "Revoked")
@@ -107,6 +110,10 @@ def test_desktop_serves_saved_views_then_revalidates(tmp_path):
                     assert (await desktop.get(workspace, headers=local)).json()["connection"] == "updating"
                     live = (await desktop.get(workspace, headers=local)).json()
                     assert live["connection"] == "live" and live["fresh"]
+                    assert live["workspace_poll_supported"] is True
+                    poll = await desktop.get(workspace, params={"poll": "1"}, headers=local)
+                    assert poll.status_code == 200 and poll.json()["connection"] == "live"
+                    assert (await browser.get(workspace, params={"poll": "1"})).status_code == 404
                     reader.revoked = True
                     assert (await desktop.get(workspace, headers=local)).status_code == 409
                     assert cache.admission(grant, scope) is None
@@ -133,6 +140,9 @@ def test_renewal_keeps_previous_deadline_until_workspace_cutover(tmp_path):
 def test_workspace_cutover_rejects_delayed_task_page(tmp_path):
     class Reader:
         joined = True
+
+        def workspace_revision(self):
+            return 0
 
         async def verify_console_account(self, *, include_session_status=False):
             return "alice"
@@ -176,6 +186,10 @@ def test_workspace_cutover_rejects_delayed_task_page(tmp_path):
 class WorkspaceReader:
     account_error = None
     owner = "alice"
+    local_revision = 0
+
+    def workspace_revision(self):
+        return self.local_revision
 
     async def verify_console_account(self, *, include_session_status=False):
         if self.account_error:
@@ -335,10 +349,12 @@ def test_failed_live_read_preserves_the_cached_page(tmp_path):
             assert await console.desktop_read(reader, "/api/tasks", "room=one", grant, page(saved)) == saved
             assert await console.desktop_read(
                 reader, "/api/tasks", "room=one", grant, page({"state": "unavailable"}),
-            ) == saved
+            ) == {**saved, "cached": True}
             reader.account_error = "unavailable"
             assert (await console.desktop_workspace(grant))["connection"] == "connecting"
-            assert await console.desktop_read(reader, "/api/tasks", "room=one", grant, None) == saved
+            assert await console.desktop_read(reader, "/api/tasks", "room=one", grant, None) == {
+                **saved, "cached": True,
+            }
 
     asyncio.run(scenario())
 
@@ -468,5 +484,211 @@ def test_reconnect_waits_for_previously_known_bindings_before_replacing_cache(tm
             reader.pending = False
             assert (await console.desktop_workspace(grant))["connection"] == "updating"
             assert (await console.desktop_workspace(grant))["connection"] == "live"
+
+    asyncio.run(scenario())
+
+
+def test_desktop_poll_checks_account_without_rereading_recent_inventory(tmp_path, monkeypatch):
+    from teamup_client import _console
+
+    async def scenario():
+        now = [1000]
+        elapsed = [0.0]
+        monkeypatch.setattr(_console, "monotonic", lambda: elapsed[0], raising=False)
+
+        class Reader(WorkspaceReader):
+            checks = 0
+            inventories = 0
+
+            async def verify_console_account(self, *, include_session_status=False):
+                self.checks += 1
+                assert include_session_status
+                return await super().verify_console_account(include_session_status=True)
+
+            async def workspace(self, **options):
+                self.inventories += 1
+                snapshot = await super().workspace(**options)
+                return {**snapshot, "inventory": self.inventories}
+
+        reader = Reader()
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: now[0]) as cache:
+            console, grant = await open_workspace(cache, reader)
+            initial_checks = reader.checks
+            for seconds in (5, 10, 29):
+                now[0] = 1000 + seconds
+                elapsed[0] = float(seconds)
+                snapshot = await console.desktop_workspace(grant, poll=True)
+                assert snapshot["inventory"] == 1
+                assert snapshot["offline_expires_at"] == 1000 + OFFLINE_SECONDS
+            assert reader.checks == initial_checks + 3
+            assert reader.inventories == 1
+
+            now[0] = 1030
+            elapsed[0] = 30
+            assert (await console.desktop_workspace(grant, poll=True))["inventory"] == 2
+            assert (await console.desktop_workspace(grant))["inventory"] == 3
+            reader.local_revision += 1
+            assert (await console.desktop_workspace(grant, poll=True))["inventory"] == 4
+
+            reader.account_error = "session_revoked"
+            assert await console.desktop_workspace(grant, poll=True) == {
+                "state": "sign_in_required", "reason": "session_revoked",
+            }
+            assert cache.admission(grant, "scope") is None
+
+    asyncio.run(scenario())
+
+
+def test_room_denial_invalidates_saved_pages_and_scheduled_inventory(tmp_path):
+    async def scenario():
+        class Reader(WorkspaceReader):
+            inventories = 0
+
+            async def workspace(self, **options):
+                self.inventories += 1
+                return await super().workspace(**options)
+
+        reader = Reader()
+        query = "room=one&session=reader"
+        chat = {"state": "ready", "messages": ["saved"]}
+        denied = {"state": "not_found", "members": []}
+
+        async def page(result):
+            return result
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: 1000) as cache:
+            console, grant = await open_workspace(cache, reader)
+            assert await console.desktop_read(reader, "/api/room", query, grant, page(chat)) == chat
+            assert await console.desktop_read(
+                reader, "/api/room-members", query, grant, page(denied),
+            ) == denied
+            assert cache.view(grant, "scope", "/api/room", query) is None
+            assert reader.inventories == 1
+            assert (await console.desktop_workspace(grant, poll=True))["connection"] == "live"
+            assert reader.inventories == 2
+
+    asyncio.run(scenario())
+
+
+def test_explicit_workspace_refresh_after_coalescing_with_an_account_poll(tmp_path):
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class Reader(WorkspaceReader):
+            inventories = 0
+            delay = False
+
+            async def verify_console_account(self, *, include_session_status=False):
+                if self.delay:
+                    self.delay = False
+                    started.set()
+                    await release.wait()
+                return self.owner
+
+            async def workspace(self, **options):
+                self.inventories += 1
+                return {**await super().workspace(**options), "inventory": self.inventories}
+
+        reader = Reader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_workspace(cache, reader)
+            reader.delay = True
+            poll = asyncio.create_task(console.desktop_workspace(grant, poll=True))
+            await started.wait()
+            explicit = asyncio.create_task(console.desktop_workspace(grant))
+            await asyncio.sleep(0)
+            release.set()
+            assert (await poll)["inventory"] == 1
+            assert (await explicit)["inventory"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_workspace_retries_inventory_that_overlapped_a_successful_write(tmp_path):
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class Reader(WorkspaceReader):
+            hold = False
+            room_name = "before"
+
+            async def workspace(self, **options):
+                name = self.room_name
+                if self.hold:
+                    self.hold = False
+                    started.set()
+                    await release.wait()
+                return {"rooms": [{"id": name, "memberships": []}], "sessions": []}
+
+            async def rename_room(self):
+                self.room_name = "after"
+                return {"state": "ready"}
+
+        reader = Reader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_workspace(cache, reader)
+            reader.hold = True
+            initial = asyncio.create_task(console.desktop_workspace(grant))
+            await started.wait()
+            assert await console.desktop_write(reader, reader.rename_room()) == {"state": "ready"}
+            explicit = asyncio.create_task(console.desktop_workspace(grant))
+            await asyncio.sleep(0)
+            release.set()
+            assert (await initial)["rooms"][0]["id"] == "after"
+            assert (await explicit)["rooms"][0]["id"] == "after"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("changed_scope", [False, True])
+def test_roster_denial_after_a_transport_failure_is_applied_only_in_its_original_scope(
+    tmp_path, changed_scope,
+):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        class Reader(WorkspaceReader):
+            membership_id = "before"
+
+            async def workspace(self, **options):
+                snapshot = await super().workspace(**options)
+                snapshot["rooms"][0]["memberships"] = [
+                    {"session": "reader", "membership_id": self.membership_id},
+                ]
+                return snapshot
+
+        reader = Reader()
+        query = "room=one&session=reader"
+        saved = {"state": "ready", "messages": ["saved"]}
+        denied = {"state": "not_found", "members": []}
+
+        async def page(result):
+            return result
+
+        async def roster():
+            entered.set()
+            await release.wait()
+            return denied
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: 1000) as cache:
+            console, grant = await open_workspace(cache, reader)
+            await console.desktop_read(reader, "/api/room", query, grant, page(saved))
+            delayed = asyncio.create_task(console.desktop_read(reader, "/api/room-members", query, grant, roster()))
+            await entered.wait()
+            await console.desktop_read(reader, "/api/tasks", query, grant, page({"state": "unavailable"}))
+            if changed_scope:
+                reader.membership_id = "after"
+                assert (await console.desktop_workspace(grant))["connection"] == "updating"
+                assert (await console.desktop_workspace(grant))["connection"] == "live"
+                await console.desktop_read(reader, "/api/room", query, grant, page(saved))
+            release.set()
+            if changed_scope:
+                assert await delayed == {"state": "unavailable"}
+                assert cache.view(grant, "scope", "/api/room", query) == saved
+            else:
+                assert await delayed == denied
+                assert cache.view(grant, "scope", "/api/room", query) is None
 
     asyncio.run(scenario())

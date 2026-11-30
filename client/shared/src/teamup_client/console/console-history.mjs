@@ -74,8 +74,10 @@ export async function readSavedTranscript(previous, before, fetchPage) {
   if (!before && previous?.state === "ready") return {page: previous, reset: false};
   const page = await fetchPage(before ? {before} : {});
   if (!before || previous?.state !== "ready") return {page, reset: true};
-  if (page.state !== "ready" || !sameBoard(previous.board, page.board)) {
-    return {page: {...previous, older: null}, reset: false};
+  if (page.state === "unavailable") return {page: {...previous, older: null}, reset: false};
+  if (page.state !== "ready") return {page, reset: true};
+  if (!sameBoard(previous.board, page.board)) {
+    return {page: {state: "membership_changed", messages: []}, reset: true};
   }
   const messages = new Map([...page.messages, ...previous.messages].map((item) => [item.id, item]));
   return {
