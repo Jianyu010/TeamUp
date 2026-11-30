@@ -4,7 +4,7 @@ const { mkdtemp, rm } = require("node:fs/promises");
 const http = require("node:http");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
-const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint } = require("../../../../client/macos/desktop/console-protocol.cjs");
+const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, requestPrivateConnection } = require("../../../../client/macos/desktop/console-protocol.cjs");
 
 const assets = resolve(__dirname, "../../../../client/shared/src/teamup_client/console");
 const origin = "teamup://console";
@@ -520,4 +520,58 @@ test("a rejected renewal keeps the scoped offline grant across app restarts", as
   await reopened.restore(endpoint);
   assert.equal(reopened.grant(endpoint), grant);
   assert.equal(attempts, 1);
+});
+
+test("connection actions require the console origin and forward only named validated data", async () => {
+  const endpoint = { setupRequired: true };
+  const requests = [];
+  const handle = createConsoleHandler(assets, () => endpoint, undefined, undefined, undefined, {
+    status: async (attached) => {
+      assert.equal(attached, endpoint);
+      return {state: "setup_required", intent: "disconnected"};
+    },
+    setIntent: async (value) => { requests.push(value); return {state: "disconnected", intent: value}; },
+    setup: async (settings) => { requests.push(settings); return {state: "connecting", intent: "connected"}; },
+  });
+  const setup = (body, initiator) => handle(consoleRequest("/api/connection/setup", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  }, initiator));
+  assert.deepEqual(await (await handle(consoleRequest("/api/connection"))).json(),
+    {state: "setup_required", intent: "disconnected"});
+  assert.equal((await setup({host: "team", remote_port: 8765}, "https://elsewhere.test")).status, 403);
+  assert.equal((await setup({host: "team", remote_port: 8765, socket: "/tmp/other"})).status, 400);
+  assert.equal((await setup({host: "-oBad", remote_port: 8765})).status, 400);
+  assert.equal((await setup({host: "team", remote_port: 8765})).status, 200);
+  assert.equal((await handle(consoleRequest("/api/connection?profile=other"))).status, 404);
+  assert.deepEqual(requests, [{host: "team", remote_port: 8765}]);
+});
+
+test("legacy Client stays unmanaged and connection status omits private transport details", async (t) => {
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const loginSocket = join(directory, "login.sock");
+  const endpoint = {port: 8765, token, loginSocket};
+  let legacy = true;
+  const listener = http.createServer((request, response) => {
+    assert.equal(request.url, "/api/connection");
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    assert.equal(request.headers.origin, "http://127.0.0.1:8765");
+    response.writeHead(legacy ? 409 : 200, {"Content-Type": "application/json"});
+    response.end(JSON.stringify(legacy ? {state: "sign_in_required"} : {
+      state: "connecting",
+      intent: "connected",
+      error: "sanitized by the bridge",
+      pid: 42,
+      socket: "/tmp/private.sock",
+    }));
+  });
+  listener.listen(loginSocket);
+  await once(listener, "listening");
+  t.after(async () => {
+    listener.close();
+    await rm(directory, {recursive: true});
+  });
+
+  assert.deepEqual(await requestPrivateConnection(endpoint), {state: "unmanaged"});
+  legacy = false;
+  assert.deepEqual(await requestPrivateConnection(endpoint), {state: "connecting", intent: "connected"});
 });

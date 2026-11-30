@@ -32,7 +32,7 @@ function createDesktopLogin(keychain, profile) {
       if (saved?.scope !== state.remember_scope || cancellation.aborted) return;
       current.grant = current.supported ? saved.offlineGrant : undefined;
       current.needsCredentials = Boolean(current.grant && !saved.password);
-      if (state.state !== "sign_in_required" || !saved.password) return;
+      if (current.paused || state.state !== "sign_in_required" || !saved.password) return;
       const credentials = {
         username: saved.username,
         password: saved.password,
@@ -92,6 +92,15 @@ function createDesktopLogin(keychain, profile) {
 
   return {
     restore,
+    setPaused(endpoint, paused) {
+      const current = entry(endpoint);
+      if (Boolean(current.paused) === paused) return;
+      current.paused = paused;
+      const previous = current.restoring;
+      current.controller?.abort();
+      if (previous) void previous.then(() => restore(endpoint));
+      else void restore(endpoint);
+    },
     grant(endpoint) {
       return entry(endpoint).grant;
     },
@@ -112,6 +121,7 @@ function createDesktopLogin(keychain, profile) {
       const renewal = snapshot.reauthenticate === true && (status === 200 || current.online);
       const retry = snapshot.connection === "connecting" && current.retryUnavailable &&
         snapshot.offline_expires_at * 1000 > Date.now();
+      if (current.paused) return null;
       if (renewal && !current.renewalRequested) {
         current.renewalRequested = true;
         if (signInRequired) current.grant = undefined; // Older Clients clear revoked grants.

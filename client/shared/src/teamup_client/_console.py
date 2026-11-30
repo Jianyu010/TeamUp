@@ -70,7 +70,7 @@ CSP = (
 
 
 class ConsoleSession:
-    def __init__(self, reader, sign_in, remember_scope, offline_cache=None, *, verify_saved_account=None):
+    def __init__(self, reader, sign_in, remember_scope, offline_cache=None, *, verify_saved_account=None, managed_connection=None):
         self.reader = reader
         self.remember_scope = remember_scope
         self._sign_in = sign_in
@@ -89,6 +89,10 @@ class ConsoleSession:
         self._verify_saved_account = verify_saved_account
         self._saved_account_check = None
         self._writes = set()
+        self.managed_connection = managed_connection
+
+    async def connection_status(self):
+        return self.managed_connection.status()
 
     def status(self):
         ready = self.reader is not None and not self._needs_reauthentication
@@ -491,6 +495,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"state": "unauthorized"})
             return
+        if target.path == "/api/connection" and not target.query:
+            if self._loopback_host is None or self._session.managed_connection is None:
+                self._json(404, {"state": "not_found"})
+            else:
+                self._run(self._session.connection_status())
+            return
         if target.path == "/api/login" and not target.query:
             status = self._session.status()
             if self._loopback_host is not None:
@@ -538,6 +548,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             target = urlsplit(self.path)
+            if target.path == "/api/connection" and not target.query:
+                connection = self._session.managed_connection
+                if self._loopback_host is None or connection is None:
+                    self._json(404, {"state": "not_found"})
+                    return
+                action = self._action_body(required=True)
+                if set(action) != {"intent"} or action["intent"] not in ("connected", "disconnected"):
+                    raise ValueError
+                self._run(connection.set_intent(action["intent"]))
+                return
             if target.path == "/api/login":
                 if target.query:
                     raise ValueError
@@ -963,7 +983,7 @@ async def desktop_console(profile):
     async with AsyncExitStack() as listeners:
         async def open_console(
             requested_profile, reader, *, sign_in=None, remember_scope=None, offline_cache=None,
-            verify_saved_account=None,
+            verify_saved_account=None, managed_connection=None,
         ):
             nonlocal endpoint
             if requested_profile != profile:
@@ -976,6 +996,7 @@ async def desktop_console(profile):
                         endpoint = await listeners.enter_async_context(serve_console(
                             reader, sign_in=sign_in, desktop=True, remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
+                            managed_connection=managed_connection,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -991,12 +1012,13 @@ async def desktop_console(profile):
 @asynccontextmanager
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
-    offline_cache=None, verify_saved_account=None, port: int = 0,
+    offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
 ):
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
     session = ConsoleSession(
         reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
+        managed_connection=managed_connection,
     )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()

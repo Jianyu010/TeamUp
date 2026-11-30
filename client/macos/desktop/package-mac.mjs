@@ -62,7 +62,7 @@ try {
       [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
       [FuseV1Options.OnlyLoadAppFromAsar]: true,
     })],
-    extraResource: [join(desktop, "launch.py"), keychain],
+    extraResource: [join(desktop, "launch.py"), join(desktop, "connection/ssh.py"), keychain],
     icon,
     osxSign: {
       identity: "-",
