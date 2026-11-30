@@ -41,23 +41,30 @@ class Run:
         self.transcripts = Path(options["transcripts"])
 
     async def __aenter__(self):
-        await self.stack.start()
-        self.scrub = Scrubber(self.stack.secrets)
-        for name, spec in self.specs.items():
-            dev = self.stack.developers[name]
-            if self.options["dry_run"]:
-                self.agents[name] = ScriptedAgent(spec, dev)
-            else:
-                self.agents[name] = OpencodeAgent(
-                    spec, dev, self.stack.root, self.options
-                )
-        self.started = time.time()
-        return self
+        try:
+            await self.stack.start()
+            self.scrub = Scrubber(self.stack.secrets)
+            for name, spec in self.specs.items():
+                dev = self.stack.developers[name]
+                if self.options["dry_run"]:
+                    self.agents[name] = ScriptedAgent(spec, dev)
+                else:
+                    self.agents[name] = OpencodeAgent(
+                        spec, dev, self.stack.root, self.options
+                    )
+            self.started = time.time()
+            return self
+        except BaseException:
+            # __aexit__ does not run when __aenter__ raises, so every step after
+            # start() must release the Server, Client daemons and temp directory.
+            # Stack.stop is best effort and does not mask this error.
+            await self.stack.stop()
+            raise
 
     async def __aexit__(self, *exc):
         self.elapsed = time.time() - self.started
         self.options["collector"][self.id] = self
-        self.stack.stop()
+        await self.stack.stop()
 
     # --- turns ----------------------------------------------------------------
 
@@ -140,6 +147,18 @@ class Run:
         if failed and "board_ack_required" not in result:
             raise Failure(f"{name} read failed: {result}")
         return not failed
+
+    async def reachable(self, *rooms: str, names: list[str] | None = None) -> None:
+        """Make these sessions wakeable in these rooms.
+
+        The orchestrator plays the wake itself, but the Server only treats a
+        member as available when its Client reports reachability `ready`
+        (member-liveness.md#reachability). The harness holds a stand-in harness
+        lease and grants wake for the rooms the scenario works in, so leadership
+        succession and leader authority see a normal, wakeable team.
+        """
+        for name in names or list(self.specs):
+            await self.stack.developers[name].grant_wake(*rooms)
 
     # --- the wake ---------------------------------------------------------------
 

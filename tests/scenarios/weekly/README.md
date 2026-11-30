@@ -40,6 +40,8 @@ TeamUp Client 只有 Claude Code 和 Codex 两种唤醒 driver，没有 opencode
 
 DM 通知只保存在 Client 本地，不会自动启动 Agent。WE-01 在问句和回复分别写入 DM 后显式启动 B 和 A 的下一轮。WE-06 先通过 MCP 确认两名被指派者收到定向通知，再由编排器启动 Tester 并在测试记录写入后启动 Reviewer。两人通过通知中的房间消息找到任务编号。
 
+Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算作“可用”，领导权继任与候选人只从可用成员中产生。编排器既然代行唤醒，就同样代替 harness 连接：每个 Client 持有一个替代 Claude Code 的本地消息端点，场景再通过 Client 的 `wake` 所有者命令为相关房间授予 wake。替代端点记录每个唤醒帧，区分提及唤醒和房间通知投递：WE-07 在 Verifier 加入子房间后为父、子房间授予 wake，因此 Server 看到的是一个可唤醒的正常团队；端点只应收到 `leadership_assigned`、`child_tasks_rolled_up` 这类 Agent 自己会去读的定时通知，任何会真正启动一轮的提及唤醒都会判失败。真正的轮次仍由编排器从桌面通知启动。其他场景不授予 wake，成员保持 `disabled`，leader 可能收到 `leadership_at_risk` 房间通知；WE-06 因此只断言 A、D 没有收到与该任务有关的通知（任务消息、任务 ID/标题/描述或任务类通知），而不是“没有任何通知”。
+
 聚焦房间通知（例如 `leadership_assigned`）和邀请私聊一样不产生桌面通知，因此同样不会触发唤醒。WE-07 不使用唤醒轮：编排器在邀请发出后显式启动 Verifier，在领导权交接后再次显式启动它。两个轮次里 Agent 都先调用 `teamup_notifications` 找到自己的私聊或房间通知，再按通知内容行动。通过条件包含“没有任何一轮是唤醒轮”。
 
 ## 判定与指标

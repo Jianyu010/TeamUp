@@ -16,11 +16,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from teamup_client.ipc import ClientError, attach
 
 ROOT = Path(__file__).resolve().parents[3]
 # Stands in for osascript: records each desktop notice instead of showing it.
@@ -102,6 +103,73 @@ class Daemon:
         return "\n".join(self.log.read_text(errors="replace").splitlines()[-lines:])
 
 
+class WakeEndpoint:
+    """A stand-in Claude Code messaging socket for one weekly session.
+
+    The weekly orchestrator plays the wake itself, through the desktop-notice
+    recorder and an explicit opencode turn, so it also stands in for the harness
+    connection. A live driver endpoint is what lets the Server see the session as
+    wakeable once the owner grants wake (docs/modules/member-liveness.md#reachability).
+    Every wake the Client submits is recorded so a scenario can prove that the
+    harness started no turn on its own; the frames themselves are not acted on.
+    """
+
+    MENTION = "[TeamUp mention"
+    NOTICE = "TeamUp room "
+
+    def __init__(self, directory: Path):
+        self.socket_path = directory / "wake.sock"
+        self.session_id = f"weekly-{secrets.token_hex(8)}"
+        self.token = secrets.token_urlsafe(24)
+        self.server: asyncio.AbstractServer | None = None
+        self.wakes: list[dict] = []
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_unix_server(self._accept, self.socket_path)
+        self.socket_path.chmod(0o600)
+
+    async def stop(self) -> None:
+        if self.server is None:
+            return
+        self.server.close()
+        await self.server.wait_closed()
+        self.server = None
+        self.socket_path.unlink(missing_ok=True)
+
+    async def _accept(self, reader, writer) -> None:
+        try:
+            while line := await reader.readline():
+                frame = _decode_frame(line)
+                if frame is not None:
+                    self.wakes.append(frame)
+        except OSError:
+            pass
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+
+def _decode_frame(line: bytes) -> dict | None:
+    """Classify one driver frame: a mention would start a turn, a room notice would not."""
+    try:
+        payload = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        # A valid-JSON non-object is not a driver frame we understand; record it so a
+        # scenario can see it instead of silently dropping later lines on the socket.
+        return {"kind": "other", "text": line.decode(errors="replace")[:400]}
+    message = payload.get("message")
+    text = message.get("content") if isinstance(message, dict) else None
+    if payload.get("type") != "user" or not isinstance(text, str):
+        return None
+    kind = "mention" if text.startswith(WakeEndpoint.MENTION) else (
+        "notice" if text.startswith(WakeEndpoint.NOTICE) else "other"
+    )
+    return {"kind": kind, "text": text}
+
+
 class Developer:
     """One agent's private Client: config, socket, binding key, notice recorder."""
 
@@ -115,6 +183,9 @@ class Developer:
         self.enrollment_key = secrets.token_urlsafe(32)
         self.binding_key = secrets.token_urlsafe(32)
         self.member_token = secrets.token_urlsafe(32)
+        self.endpoint = WakeEndpoint(directory)
+        self.attachment: asyncio.Task | None = None
+        self.attached = asyncio.Event()
         self.config_path.touch(mode=0o600)
         self.config_path.write_text(
             json.dumps(
@@ -131,7 +202,7 @@ class Developer:
                     "bindings": [
                         {
                             "harness_instance_id": "weekly",
-                            "session_key": name,
+                            "session_key": self.endpoint.session_id,
                             "binding_key": self.binding_key,
                             "member_token": self.member_token,
                         }
@@ -152,13 +223,111 @@ class Developer:
 
     async def start_client(self) -> None:
         child = self.client.start()
+        try:
+            await wait_until(
+                self.socket_path.is_socket, f"{self.name} client socket", child=child
+            )
+            await self.hold_attachment()
+        except BaseException:
+            # No Run.__aexit__ runs when Stack.start fails: clean up here.
+            await self.stop_client()
+            raise
+
+    async def stop_client(self) -> None:
+        self.socket_path.unlink(missing_ok=True)
+        self.attached.clear()
+        if self.attachment is not None:
+            self.attachment.cancel()
+            await asyncio.gather(self.attachment, return_exceptions=True)
+            self.attachment = None
+        await asyncio.to_thread(self.client.stop)
+        await self.endpoint.stop()
+
+    async def hold_attachment(self) -> None:
+        """Hold a live harness lease so the Client can report reachability.
+
+        The lease makes the session wake-capable; it stays disabled until
+        ``grant_wake`` permits a room. Reconnecting mirrors a harness that
+        outlives a Client restart.
+        """
+        if self.attachment is not None:
+            self.attachment.cancel()
+            await asyncio.gather(self.attachment, return_exceptions=True)
+            self.attachment = None
+        if self.endpoint.server is None:
+            await self.endpoint.start()
+        self.attached.clear()
+        self.attachment = asyncio.create_task(self._hold_attachment())
         await wait_until(
-            self.socket_path.is_socket, f"{self.name} client socket", child=child
+            self.attached.is_set, f"{self.name} harness attachment", timeout=30
         )
 
-    def stop_client(self) -> None:
-        self.client.stop()
-        self.socket_path.unlink(missing_ok=True)
+    async def _hold_attachment(self) -> None:
+        session = {"id": self.endpoint.session_id, "kind": "claude-code"}
+        delay = 0.25
+        while True:
+            try:
+                async with attach(
+                    self.socket_path,
+                    self.binding_key,
+                    session,
+                    str(self.endpoint.socket_path),
+                    self.endpoint.token,
+                ) as closed:
+                    delay = 0.25
+                    self.attached.set()
+                    await closed.wait()
+            except (ClientError, OSError):
+                self.attached.clear()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5)
+
+    def wakes(self) -> list[dict]:
+        """Wake frames the Client handed to the stand-in harness for this session."""
+        return list(self.endpoint.wakes)
+
+    async def grant_wake(self, *room_ids: str) -> None:
+        """Permit this session to be woken in these rooms (the Client owner CLI).
+
+        Reachability stays `disabled` until a room is permitted, so the Server
+        only ranks this member as available in the rooms the scenario works in.
+        """
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [
+                    sys.executable,
+                    "-m",
+                    "teamup_client.main",
+                    "wake",
+                    "--config",
+                    str(self.config_path),
+                    "weekly",
+                    self.endpoint.session_id,
+                    *(f"--room={room}" for room in room_ids),
+                ],
+                capture_output=True,
+                check=False,
+                text=True,
+                env=os.environ
+                | {
+                    "PYTHONPATH": os.pathsep.join(
+                        [
+                            str(ROOT / "client/shared/src"),
+                            os.environ.get("PYTHONPATH", ""),
+                        ]
+                    ).strip(os.pathsep)
+                },
+                cwd=ROOT,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            raise StackError(f"Granting wake to {self.name} timed out") from None
+        if result.returncode != 0:
+            raise StackError(
+                f"Could not grant wake to {self.name}: "
+                f"{result.stderr.strip()[-400:] or result.stdout.strip()[-400:]}"
+            )
 
     def notices(self) -> list[list]:
         """Desktop notices the Client has handed to the recorder, oldest first."""
@@ -233,8 +402,19 @@ class Stack:
         for dev in self.developers.values():
             await dev.start_client()
 
-    def stop(self) -> None:
-        for dev in self.developers.values():
-            dev.stop_client()
-        self.server.stop()
-        shutil.rmtree(self.root, ignore_errors=True)
+    async def stop(self) -> None:
+        """Release everything, best effort.
+
+        No step may skip the ones after it, and this call never raises: it also
+        runs while a startup error unwinds, and that error must stay the one the
+        caller sees.
+        """
+        try:
+            await asyncio.gather(
+                *(dev.stop_client() for dev in self.developers.values()),
+                return_exceptions=True,
+            )
+        finally:
+            with suppress(Exception):
+                await asyncio.to_thread(self.server.stop)
+            shutil.rmtree(self.root, ignore_errors=True)

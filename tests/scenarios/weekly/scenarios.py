@@ -44,6 +44,58 @@ def roster_text(messages, names):
     )
 
 
+def _notice_strings(value) -> list[str]:
+    """Every string one notification carries, including nested keys and values."""
+    found: list[str] = []
+
+    def walk(item):
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict):
+            for key, nested in item.items():
+                walk(key)
+                walk(nested)
+        elif isinstance(item, (list, tuple)):
+            for nested in item:
+                walk(nested)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            found.append(str(item))
+
+    walk(value)
+    return found
+
+
+def notice_refers_to_task(
+    notice: object, *, room_id: str, message_id: int, references, task_number: int
+) -> bool:
+    """Whether one notification refers to the private task assigned in WE-06.
+
+    A and D must not see the task. A task notice kind, the assignment's message,
+    the task ID/title/description or its number is a leak. The notice need not
+    carry a top-level ``room_id``: matching is case-insensitive over the
+    notice's own string keys and values, so a room named only in text, a
+    multi-line description or a quoted title still matches. A bare task number
+    is scoped to this room, because task numbers restart per room.
+    """
+    if not isinstance(notice, dict):
+        return False
+    kind = str(notice.get("kind") or "").casefold()
+    if "task" in kind:
+        return True
+    if notice.get("message_id") == message_id:
+        return True
+    haystack = " ".join(_notice_strings(notice)).casefold()
+    if any(
+        reference and str(reference).casefold() in haystack for reference in references
+    ):
+        return True
+    declared = notice.get("room_id")
+    same_room = not isinstance(declared, str) or declared.casefold() == room_id.casefold()
+    return same_room and re.search(
+        rf"\btask(?:_number)?\s*#?\s*{task_number}(?!\d)", haystack
+    ) is not None
+
+
 # --- WE-01 ------------------------------------------------------------------
 
 
@@ -210,7 +262,7 @@ async def we03(options) -> str:
         await run.phase(("B", tasks.join_room(room, "Frontend is here.")))
         b_dev = stack.developers["B"]
         quiet = len(b_dev.notices())
-        b_dev.stop_client()
+        await b_dev.stop_client()
         await run.phase(
             (
                 "A",
@@ -315,7 +367,7 @@ async def we04(options) -> str:
                 raise Failure("B could not establish a version 1 baseline")
             since_first_board = {**scope, "cursor": baseline.json()["next_cursor"]}
 
-            b.stop_client()
+            await b.stop_client()
             published = await api.post(
                 "room-commands",
                 headers=a_auth,
@@ -615,10 +667,23 @@ async def we06(options) -> str:
             raise Failure(f"{recipient} did not receive the assignment mention")
 
         await asyncio.gather(*(await_assignment_notice(name) for name in ("B", "C")))
+        task_references = (opened["task_id"], title, opened["description"])
         for name in ("A", "D"):
-            if (await run.read(name, "notifications"))["notifications"]:
+            notices = (await run.read(name, "notifications"))["notifications"]
+            if stray := [
+                notice
+                for notice in notices
+                if notice_refers_to_task(
+                    notice,
+                    room_id=room,
+                    message_id=alert["message_id"],
+                    references=task_references,
+                    task_number=opened["task_number"],
+                )
+            ]:
                 raise Failure(
-                    f"{name} received a notification for another member's assignment"
+                    f"{name} received a notification for another member's assignment: "
+                    f"{stray}"
                 )
 
         await run.turn("B", tasks.record_release_check(room), kind="wake")
@@ -720,6 +785,9 @@ async def we07(options) -> str:
             ranking = await run.read("A", "room_leadership_candidates", room_id=child)
             return [row["member_id"] for row in ranking["candidates"]] == [b_id]
 
+        # Both sessions are wakeable in the focused room, as a normal harness pair
+        # would be: succession ranks only members the Server can reach.
+        await run.reachable(parent, child)
         await run.eventually(successor, "a fresh heartbeat from B")
         handed = await run.turn("A", tasks.hand_over(child))
         [receipt] = handed.output_of("teamup_handoff_room_leadership")
@@ -805,6 +873,19 @@ async def we07(options) -> str:
             raise Failure(
                 f"The new leader did not close the room or froze its source wrongly: "
                 f"{frozen}, {archived}. Errors: {run.turn_errors()}"
+            )
+        # A wake frame that carries a mention would start an agent turn in a real
+        # harness. Scheduled room notices (B's leadership assignment, A's roll-up)
+        # are control deliveries the agent reads for itself; they start no turn.
+        unexpected = [
+            (name, wake)
+            for name, dev in run.stack.developers.items()
+            for wake in dev.wakes()
+            if wake["kind"] != "notice"
+        ]
+        if unexpected:
+            raise Failure(
+                f"A wake that would start a focused-room turn reached the harness: {unexpected}"
             )
         if any(turn.kind == "wake" for turn in run.turns):
             raise Failure("A focused-room turn was started by a wake")
