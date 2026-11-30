@@ -374,3 +374,48 @@ def test_leadership_at_risk_is_recorded_and_wakes_only_for_the_current_epoch(tmp
     waiting, submitted, pending, stored = deliver(tmp_path, server, [notice])
     assert (waiting, pending, stored) == (False, [], [notice])
     assert submitted == ([f"TeamUp room {ROOM}: leadership_at_risk instructions"] if wakes else [])
+
+
+def test_notice_recorded_behind_a_returned_event_is_returned_once(tmp_path):
+    room_id, sender = str(uuid4()), str(uuid4())
+    at_risk = {"event_id": 10, "kind": "leadership_at_risk", "room_id": room_id, "text": "t"}
+    mention = {"event_id": 7, "room_id": room_id, "message_id": 3, "sender_member_id": sender}
+    dm = {"event_id": 8, "kind": "dm", "dm_id": str(uuid4()), "message_id": 4,
+          "sender_member_id": sender}
+    catch_up = {"event_id": 5, "kind": "catch_up", "text": "c"}
+
+    with closing(sqlite3.connect(tmp_path / "notices.sqlite3")) as connection:
+        store = NoticeStore(connection)
+
+        # Nothing has been read yet, so arrival order does not matter.
+        assert store.record_room_notice("unread", at_risk)
+        assert store.record("unread", mention)
+        assert [row["event_id"] for row in store.page("unread", 0, 25)] == [7, 10]
+        assert store.page("unread", 10, 25) == []
+
+        # The room notice request returns first and the reader moves past it.
+        assert store.record_room_notice("s", at_risk)
+        assert store.page("s", 0, 25) == [at_risk]
+        store.mark_delivered("s", [10])
+
+        # The slower inbox drain then records earlier events.
+        assert store.record("s", mention)
+        assert store.record("s", dm)
+        assert store.record_departure("s", 6, room_id)
+        assert store.record_local_notice("s", catch_up)
+        assert not store.record("s", mention)
+        late = store.page("s", 10, 25)
+        assert [row["event_id"] for row in late] == [5, 6, 7, 8]
+        assert late[2] == mention
+        assert store.page("s", 10, 25, late=False) == []
+        assert store.page("other", 10, 25) == []
+
+        # A notice ahead of the reader arrives through the cursor as before.
+        assert store.record("s", {**mention, "event_id": 12, "message_id": 5})
+        assert [row["event_id"] for row in store.page("s", 10, 2)] == [5, 6]
+        store.mark_delivered("s", [5, 6])
+        assert [row["event_id"] for row in store.page("s", 10, 25)] == [7, 8, 12]
+        store.mark_delivered("s", [7, 8, 12])
+        assert store.page("s", 12, 25) == []
+        assert [row["event_id"] for row in store.page("s", 0, 25)] == [5, 6, 7, 8, 10, 12]
+        assert store.unread("s") == 0

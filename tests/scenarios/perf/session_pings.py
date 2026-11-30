@@ -100,10 +100,8 @@ async def _traffic(
         )["notifications"]
         observed_at = time.perf_counter()
         for notice in page:
-            assert notice["event_id"] > cursors[index], (
-                "notification cursor did not advance"
-            )
-            cursors[index] = notice["event_id"]
+            # A notice recorded behind the cursor is returned once, out of order.
+            cursors[index] = max(cursors[index], notice["event_id"])
             if "kind" in notice:
                 continue
             message_id = notice["message_id"]

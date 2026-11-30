@@ -82,7 +82,7 @@ The Client owner can use `console_open` with the owner credential to attach the 
 | `teamup_open_dm` | `open_dm` | `member_id` | DM |
 | `teamup_send_dm` | `send_dm` | `dm_id`, `client_message_id`, `text` | DM Message |
 | `teamup_read_dm` | `read_dm` | `dm_id`, optional `after`, `limit` | `{"messages":[DM Message]}`, with optional expiry metadata |
-| `teamup_notifications` | `notifications` | Optional `after`, `limit` | `{"notifications":[Notice]}`, in ascending `event_id` order using a shared, stateless pagination cursor. Returned `mention`, `room_left` and room control notifications are marked as delivered. |
+| `teamup_notifications` | `notifications` | Optional `after`, `limit` | `{"notifications":[Notice]}`, in ascending `event_id` order using a shared pagination cursor. A page can also hold [late notices](#late-notices) from behind the cursor. Returned `mention`, `room_left` and room control notifications are marked as delivered. |
 | None (MCP plugin calls this on startup) | `attach` | `address`, `token` | `{"attached":true}`. The connection stays open, as described below. |
 | None (internal to the MCP plugin) | `mention_status` | `{}` | `{"unread_mentions":0}`, the count of undelivered `mention` notifications for this binding. It adds `unread_room_notices` when undelivered room control notices exist. |
 
@@ -103,6 +103,14 @@ When an automatic inbox watcher gets a definitive rejection of its member creden
 Typed `dm` notifications are available only in the local notification store and through `notifications` queries. They do not trigger desktop notifications or wake delivery, have no delivery state, and do not count toward `mention_status`. They do not change local session approval or permissions. The existing four-field `mention` output and the delivery states below apply only to room mentions.
 
 `notifications` uses a stateless cursor shared by all notification types. Delivered `mention` rows and `dm` rows without a delivery state stay in the store after they are read or delivered. Both use the same cursor space ordered by ascending `event_id`, so the default first page of 50 may contain only old notifications. To check for new notices, keep paging whenever the response contains exactly `limit` rows. Use the last row's `event_id` as `after` in the next request and stop when a page contains fewer than `limit` rows. This reliably finds new `mention` and `dm` notices without other local state. Earlier notices remain available through the same cursor. `after` and `limit` use the values and validation described above, with the same parameters and ordering.
+
+### Late notices
+
+The Client reads mentions, DMs and departures from the inbox and reads room control notices from a separate route. Both draw `event_id` from one Server sequence, but the two requests finish independently, so a notice can be stored after the Client has already returned a notice with a higher `event_id`. A caller that keeps its cursor between calls would otherwise never see it.
+
+For each binding, the Client remembers the highest `event_id` that `notifications` has returned. A notice stored at or below that value is a late notice. The next `notifications` call returns every late notice together with the rows after `after`, in ascending `event_id` order and within `limit`, whatever `after` is. A late notice is returned this way once. It then remains available through the cursor like any other row.
+
+Callers that keep a cursor continue from the highest `event_id` they have seen, which can be higher than the last row of a page that holds late notices. Continuing from a lower value loses nothing and can repeat rows already read. A binding that has never called `notifications` has no late notices, so earlier rows are not replayed. The archived view of a retired session pages by cursor alone.
 
 ### Desktop notifications and delivery state
 
