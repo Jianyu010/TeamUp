@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from threading import Event
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from tests.scenarios import _results, _stack
 from tests.scenarios._desktop_offline import grant_header, sign_in
@@ -37,12 +37,15 @@ BROWSER_OBSERVER = """() => {
   const dead = new Map();
   const longTasks = [];
   const blankFrames = new Set();
+  const nonLiveFrames = new Set();
   let watch = false;
   const clock = () => performance.timeOrigin + performance.now();
   new PerformanceObserver(list => longTasks.push(...list.getEntries().map(task => task.duration)))
     .observe({type: "longtask", buffered: true});
   function capture() {
     const room = document.querySelector("#room-id").value;
+    const connection = document.querySelector("#connection").textContent;
+    if (watch && connection !== "Live") nonLiveFrames.add(connection);
     const messages = document.querySelectorAll("#messages .message-title");
     for (const title of messages) {
       const key = title.textContent;
@@ -64,7 +67,7 @@ BROWSER_OBSERVER = """() => {
     scheduled = true;
     requestAnimationFrame(() => {scheduled = false; capture();});
   });
-  for (const id of ["messages", "roster", "room-id"]) {
+  for (const id of ["messages", "roster", "room-id", "connection"]) {
     observer.observe(document.getElementById(id), {subtree: true, childList: true, attributes: true});
   }
   window.roomPressure = {
@@ -72,7 +75,7 @@ BROWSER_OBSERVER = """() => {
     stop: () => {watch = false;},
     startPresenceSample: () => dead.clear(),
     read: () => ({shown: Object.fromEntries(shown), dead: Object.fromEntries(dead),
-      longTasks, blankFrames: [...blankFrames]}),
+      longTasks, blankFrames: [...blankFrames], nonLiveFrames: [...nonLiveFrames]}),
   };
 }"""
 
@@ -91,6 +94,8 @@ class DesktopBridge:
         self.evictions = 0
         self.hold_older = False
         self.older_response = None
+        self.older_view = None
+        self.older_status = None
         self.workspace_state = None
         self.preview_state = None
 
@@ -152,6 +157,8 @@ class DesktopBridge:
                 "A second older request started while the first was held"
             )
             self.older_response = finish
+            self.older_view = response.json()
+            self.older_status = response.status_code
         else:
             finish()
 
@@ -270,28 +277,15 @@ def _switch(page, room, *, first=False):
     return painted
 
 
-def _page_older(page, stack, bridge, room, samples, *, scroll=False):
-    first = page.locator("#messages .message-title").first.text_content()
-    if not page.locator("#older").is_visible():
-        return
-    scroller = page.locator("#chat-scroll")
-    if scroll:
-        scroller.hover()
-    path = f"/v1/rooms/{room}/messages"
-
-    def server_pages():
-        return sum("before" in call.query for call in stack.relay.calls(path))
-
-    before = server_pages()
-    requests = bridge.older_requests[room]
-
+def _read_older(page, bridge, *, scroll):
     bridge.hold_older = True
-    started = time.perf_counter()
+    bridge.older_view = None
     try:
         with page.expect_request(
             lambda req: "/api/room?" in req.url and "before=" in req.url
         ) as capture:
             if scroll:
+                page.locator("#chat-scroll").hover()
                 page.mouse.wheel(0, -1000000)
             else:
                 page.locator("#older").evaluate("button => button.click()")
@@ -301,29 +295,126 @@ def _page_older(page, stack, bridge, room, samples, *, scroll=False):
             message="Older response did not arrive",
         )
         anchor = message_anchor(page)
+        rows = _visible_ids(page)
     finally:
         bridge.hold_older = False
         if bridge.older_response is not None:
             bridge.older_response()
             bridge.older_response = None
-    page.wait_for_function(
-        """previous => document.querySelector("#messages .message-title")?.textContent !== previous""",
-        arg=first,
+    query = parse_qs(urlsplit(capture.value.url).query)
+    assert query["limit"] == ["20"]
+    return query["before"][0], anchor, rows, bridge.older_view
+
+
+def _visible_ids(page):
+    return set(
+        page.locator("#messages > [data-message]").evaluate_all(
+            "rows => rows.map(row => row.dataset.message)"
+        )
     )
-    assert "limit=20" in capture.value.url
-    network_pages = server_pages() - before
-    assert network_pages in {0, 1}, f"Older cursor fetched {network_pages} Server pages"
-    assert bridge.older_requests[room] == requests + 1, (
-        "More than one private page request"
+
+
+def _same_anchor(page, anchor):
+    assert anchor is not None
+    current = message_anchor(page, anchor[0])
+    assert current is not None and abs(current[1] - anchor[1]) <= 2, (
+        f"History moved {anchor!r} to {current!r}"
     )
+
+
+def _page_older(page, stack, bridge, room, samples, *, scroll=False):
+    if not page.locator("#older").is_visible():
+        return
+    path = f"/v1/rooms/{room}"
+
+    def server_pages():
+        return [
+            call
+            for call in stack.relay.calls(f"{path}/messages")
+            if "before" in call.query
+        ]
+
+    def details(view, cursor):
+        history = [
+            (call.query.get("before"), call.status) for call in server_pages()[-3:]
+        ]
+        sync = [call.status for call in stack.relay.calls(f"{path}/sync")[-3:]]
+        return (
+            f"Room {room} older cursor {cursor}: HTTP {bridge.older_status}, {view['state']}, "
+            f"cached={view.get('cached', False)}, {page.locator('#connection').text_content()}, "
+            f"workspace {bridge.workspace_state}, history (cursor, status) {history}, sync {sync}"
+        )
+
+    original_cursor = None
+    started = time.perf_counter()
+    for attempt in range(3):
+        network_before = len(server_pages())
+        console_before = bridge.older_requests[room]
+        cursor, anchor, rows, view = _read_older(
+            page, bridge, scroll=scroll and attempt == 0
+        )
+        assert view is not None
+        original_cursor = original_cursor or cursor
+        assert cursor == original_cursor, (
+            f"Retry replaced cursor {original_cursor} with {cursor}"
+        )
+        network_pages = sum(
+            call.query["before"] == cursor and call.query.get("limit") == "20"
+            for call in server_pages()[network_before:]
+        )
+        assert network_pages in {0, 1}, (
+            f"One older read fetched {network_pages} Server pages"
+        )
+        assert bridge.older_requests[room] == console_before + 1, (
+            "Duplicate private older request"
+        )
+        if view["state"] == "ready":
+            break
+        assert view["state"] == "unavailable" and attempt < 2, details(view, cursor)
+        _browser_until(
+            page,
+            lambda: (
+                page.locator("#connection").text_content() != "Live"
+                or "temporarily unavailable"
+                in page.locator("#older-error").text_content()
+            ),
+            timeout=8,
+            message=lambda view=view, cursor=cursor: details(view, cursor),
+        )
+        assert page.locator("#connection").text_content() == "Live", details(
+            view, cursor
+        )
+        assert rows <= _visible_ids(page), (
+            f"Unavailable older page discarded current messages in {room}"
+        )
+        _same_anchor(page, anchor)
+        samples["older_retry_attempt"].append(ms(time.perf_counter() - started))
+
+    if view["messages"]:
+        returned = {message["id"] for message in view["messages"]}
+        assert all(int(identifier) < int(cursor) for identifier in returned), details(
+            view, cursor
+        )
+        _browser_until(
+            page,
+            lambda: returned <= _visible_ids(page),
+            timeout=8,
+            message=lambda: (
+                f"Returned page did not render {returned - _visible_ids(page)}. {details(view, cursor)}"
+            ),
+        )
+    else:
+        assert view["older"] is None, "Empty history returned a continuation"
+        _browser_until(
+            page,
+            lambda: not page.locator("#older").is_visible(),
+            timeout=8,
+            message=f"Room {room} kept the older control at exhaustion",
+        )
     samples["older_server_miss" if network_pages else "older_sqlite_hit"].append(
         ms(time.perf_counter() - started)
     )
-    assert anchor is not None
-    row, offset = message_anchor(page, anchor[0])
-    assert row == anchor[0] and abs(offset - anchor[1]) <= 2, (
-        f"History moved {anchor!r} to {(row, offset)!r}"
-    )
+    _same_anchor(page, anchor)
 
 
 def _authorized_messages(api, member, room):
@@ -725,6 +816,10 @@ def _exercise(ws, quick, profile, benchmark, mode):
                         f"Retained preview payload exceeded 8 MiB ({max(bridge.retained_bytes)} bytes)"
                     )
                     visible = page.evaluate("window.roomPressure.read()")
+                    assert not visible["nonLiveFrames"], (
+                        f"Healthy workload left Live: {visible['nonLiveFrames']}"
+                    )
+                    counts["older_page_retries"] = len(samples["older_retry_attempt"])
                     assert not visible["blankFrames"], (
                         f"Unexpected all-Unknown frames: {visible['blankFrames']}"
                     )
