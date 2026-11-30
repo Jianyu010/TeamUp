@@ -4,10 +4,11 @@
 <body><main>
   <header><div><p class="context">TEAMUP · WINDOWS</p><h1>TeamUp 收件箱</h1></div><div class="actions"><button id="workspace">返回工作台</button><button id="refresh">刷新通知</button></div></header>
   <p id="status" role="status">正在连接 TeamUp…</p>
-  <section><h2>投递到 Codex</h2>
-    <label>目标会话 <input id="thread" placeholder="Codex 会话 UUID" autocomplete="off" spellcheck="false"></label>
+  <section><h2>投递到智能体会话</h2>
+    <label>目标客户端 <select id="target"><option value="codex">Codex</option><option value="antigravity">Antigravity</option></select></label>
+    <label>目标会话 <input id="thread" placeholder="Codex 或 Antigravity 会话 UUID" autocomplete="off" spellcheck="false"></label>
     <details><summary>自动投递设置</summary>
-      <p>开启后，将指定房间和发送人的新 @ 排入目标会话。此页面的本地进程需要保持运行。</p>
+      <p>开启后，将指定房间和发送人的新 @ 推送到目标会话。Antigravity 模式需作为 Antigravity Sidecar 运行。</p>
       <div class="selectors"><label>房间 <select id="room"></select></label><label>发送人 <select id="sender"></select></label></div>
       <button id="enable">启用自动投递</button> <button id="disable">关闭自动投递</button>
     </details>

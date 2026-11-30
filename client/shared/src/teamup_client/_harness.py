@@ -4,7 +4,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 from contextlib import suppress
 from functools import partial
@@ -17,7 +19,8 @@ from ._protocol import is_uuid
 
 SUBMIT_TIMEOUT = 5
 CODEX_TIMEOUT = 15
-HARNESS_KINDS = ("claude-code", "codex", "kimi")
+ANTIGRAVITY_TIMEOUT = 15
+HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity")
 # The ChatGPT desktop build; other installs may lack `queue --resume`.
 BUNDLED_CODEX = Path(
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
@@ -196,7 +199,68 @@ async def submit_kimi(state_path, address, token, text):
     return None if sent else False
 
 
-def drivers(codex_command, kimi_state=""):
+def default_antigravity_command(platform=sys.platform, environ=None):
+    env = os.environ if environ is None else environ
+    exe = env.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if exe and Path(exe).is_file():
+        return (exe, "agentapi")
+    if platform == "win32" and env.get("LOCALAPPDATA"):
+        bundled_ls = (
+            Path(env["LOCALAPPDATA"])
+            / "Programs/antigravity/resources/bin/language_server.exe"
+        )
+        if bundled_ls.is_file():
+            return (str(bundled_ls), "agentapi")
+    found = shutil.which("agentapi")
+    if found:
+        return (found,)
+    name = "agentapi.bat" if platform == "win32" else "agentapi"
+    bundled = Path.home() / ".gemini/antigravity/bin" / name
+    if bundled.is_file() and (platform == "win32" or os.access(bundled, os.X_OK)):
+        return (str(bundled),)
+    return ()
+
+
+async def submit_antigravity(command, address, token, text):
+    """Send one user message into an existing Antigravity Desktop conversation.
+
+    Returns True when agentapi accepted it, False when it failed, and None when
+    it timed out and the result is unknown.
+    """
+    if not command or not is_uuid(address):
+        return False
+    extra = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32"
+        else {}
+    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            "send-message",
+            "--title=TeamUp mention",
+            address,
+            text,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            **extra,
+        )
+    except (OSError, ValueError):
+        return False
+    try:
+        async with asyncio.timeout(ANTIGRAVITY_TIMEOUT):
+            return await process.wait() == 0
+    except TimeoutError:
+        return None
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+def drivers(codex_command, kimi_state="", antigravity_command=()):
     """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
     available = {"claude-code": submit_claude_code}
     if codex_command:
@@ -209,6 +273,8 @@ def drivers(codex_command, kimi_state=""):
             pass
         else:
             available["kimi"] = partial(submit_kimi, kimi_state)
+    if antigravity_command:
+        available["antigravity"] = partial(submit_antigravity, tuple(antigravity_command))
     return available
 
 
