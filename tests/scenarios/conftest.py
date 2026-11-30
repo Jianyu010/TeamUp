@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 _HERE = Path(__file__).resolve().parent
-_SUITES = ("nightly", "perf", "weekly")
+_SUITES = ("nightly", "nightly_macos", "nightly_linux_updates", "perf", "weekly")
 _ENABLED = {
     name.strip()
     for name in os.environ.get("TEAMUP_SCENARIOS", "").split(",")

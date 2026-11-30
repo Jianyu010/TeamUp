@@ -108,9 +108,9 @@ Typed `dm` notifications are available only in the local notification store and 
 
 The Client reads mentions, DMs and departures from the inbox and reads room control notices from a separate route. Both draw `event_id` from one Server sequence, but the two requests finish independently, so a notice can be stored after the Client has already returned a notice with a higher `event_id`. A caller that keeps its cursor between calls would otherwise never see it.
 
-For each binding, the Client remembers the highest `event_id` that `notifications` has returned. A notice stored at or below that value is a late notice. The next `notifications` call returns every late notice together with the rows after `after`, in ascending `event_id` order and within `limit`, whatever `after` is. A late notice is returned this way once. It then remains available through the cursor like any other row.
+For each binding, the Client remembers the highest `event_id` that `notifications` has returned or been given as `after`. A notice stored at or below that value is a late notice. The next `notifications` call returns every late notice together with the rows after `after`, in ascending `event_id` order and within `limit`, whatever `after` is. A late notice is returned this way once. It then remains available through the cursor like any other row.
 
-Callers that keep a cursor continue from the highest `event_id` they have seen, which can be higher than the last row of a page that holds late notices. Continuing from a lower value loses nothing and can repeat rows already read. A binding that has never called `notifications` has no late notices, so earlier rows are not replayed. The archived view of a retired session pages by cursor alone.
+Callers that keep a cursor continue from the highest `event_id` they have seen, which can be higher than the last row of a page that holds late notices. Continuing from a lower value loses nothing and can repeat rows already read. A binding that has never called `notifications` has no late notices, so earlier rows are not replayed. A caller that resumes with a cursor from before the Client tracked reads is covered from its first call. The archived view of a retired session pages by cursor alone.
 
 ### Desktop notifications and delivery state
 

@@ -1,0 +1,18 @@
+{
+  "socket": "/var/lib/teamup/server-update/update.sock",
+  "state_dir": "/var/lib/teamup/server-update",
+  "install_root": "/var/lib/teamup/server-install",
+  "database": "/var/lib/teamup/teamup.sqlite3",
+  "health_url": "http://127.0.0.1:8765/v1/version",
+  "python": "/usr/local/bin/python3.14",
+  "uv": "/usr/local/bin/uv",
+  "catalog": "https://jianyu010.github.io/TeamUp/releases/v1.json",
+  "stop_command": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "teamup-server.service"],
+  "start_command": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "teamup-server.service"],
+  "notice_command": ["/usr/local/libexec/teamup-notice/.venv/bin/teamup-server"],
+  "smoke_args": [],
+  "notice_lead_seconds": 30,
+  "notice_window_seconds": 900,
+  "health_timeout_seconds": 20,
+  "command_timeout_seconds": 120
+}

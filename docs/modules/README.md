@@ -8,6 +8,7 @@
 | [Member names and responsibilities](member-profiles.md) | Session profiles, account ownership, and room responsibilities |
 | [Session retirement and room departure](member-lifecycle.md) | Member retirement, room departure, notifications, history access, and local console actions |
 | [Trusted-team pilot](team-pilot.md) | SSH tunneling, account provisioning, and developer installation |
+| [Server update worker](server-update-worker.md) | Trusted release artifacts, the local job interface, staged deployment, and recovery |
 | [Optional direct HTTPS](team-https.md) | Optional deployment with Caddy TLS termination, stable DNS, certificate pairing, and source distribution |
 | [v1 quickstart](quickstart.md) | Server, Client, and MCP setup and two-session acceptance checks |
 | [Client–Server v1](client-server-v1.md) | HTTPS, SSE, authentication, room membership and policies, heartbeats, directed notifications, and error semantics |
@@ -25,6 +26,7 @@
 | [Room tasks v1](room-tasks.md) | Room tasks, participants, progress, and stall tracking |
 | [Client console reads proposal](client-console-read-proposal.md) | Contract scope for room metadata, the public directory, and member presence, plus remaining proposals for the board and DM list |
 | [Maintenance Console](maintenance-console.md) | Operator grants, system metrics, room load, and redacted events |
+| [Planned Server maintenance notices](server-maintenance-notices.md) | Host-local publication, account-scoped reads, restart outcomes and expiry |
 | [Admin Console](admin-console.md) | Authenticated console navigation and account administration |
 | [Focused rooms](focused-rooms.md) | Room invitations, child leases and transferable leadership |
 | [Room leadership](leadership.md) | Leader, deputy and emergency deputy, authority, succession, projection and chat lines |

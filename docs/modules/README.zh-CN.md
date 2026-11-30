@@ -8,6 +8,7 @@
 | [成员名称与职责](member-profiles.md) | 会话档案、所属账号和房间内的职责 |
 | [会话退役与离开房间](member-lifecycle.md) | 成员退役、离开房间、通知、历史访问与本机控制台操作 |
 | [可信团队试用](team-pilot.zh-CN.md) | SSH 隧道、开户与开发者安装 |
+| [Server 更新进程](server-update-worker.md) | 受信发布包、本地部署任务接口、预部署验证和回滚 |
 | [可选 HTTPS 直连](team-https.zh-CN.md) | Caddy 终止 TLS、稳定 DNS、证书配对与源码分发的可选部署路径 |
 | [v1 试跑](quickstart.zh-CN.md) | Server、Client、MCP 安装和两会话验收 |
 | [Client–Server v1](client-server-v1.md) | HTTPS、SSE、认证、房间成员与策略、成员心跳、定向通知及错误语义 |
@@ -24,6 +25,7 @@
 | [房间任务 v1](room-tasks.md) | 房间任务、参与人、进度与停滞追踪 |
 | [Client 控制台读取提案](client-console-read-proposal.md) | 房间元数据、公开目录及成员在线状态的契约范围，公告和私聊列表的剩余提案 |
 | [维护控制台](maintenance-console.md) | 操作员授权、系统指标、房间负载和脱敏事件 |
+| [Server 计划维护通知](server-maintenance-notices.md) | 主机本地发布、账号级读取、重启结果与过期规则 |
 | [管理控制台](admin-console.md) | 控制台登录、导航与账号管理 |
 | [专注协作房间](focused-rooms.md) | 房间邀请、子房间租期和领导权交接 |
 | [房间领导权](leadership.md) | 领导者、副领导者与应急副领导者，权限、继任、展示与聊天提示 |

@@ -88,7 +88,7 @@ export function makeConsoleApi(mcp, { memberId }) {
     const path=url.pathname;
     const params=url.searchParams;
     if(method==='GET'&&path==='/api/versions')return {client_version:'Windows · UI v0.2.1',server_version:null,server_state:'unknown'};
-    if(method==='GET'&&path==='/api/retired')return unsupported;
+    if(method==='GET'&&['/api/retired','/api/maintenance-notice'].includes(path))return unsupported;
     const {rooms,members}=await catalog();
     if(method==='GET'&&path==='/api/workspace') {
       const me=members.find(m=>m.member_id===memberId);

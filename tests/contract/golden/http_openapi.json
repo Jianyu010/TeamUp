@@ -1286,6 +1286,43 @@
         "summary": "Acknowledge Event"
       }
     },
+    "/v1/maintenance-notice": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Current Maintenance Notice V1 Maintenance Notice Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Current Maintenance Notice"
+      }
+    },
     "/v1/members": {
       "get": {
         "parameters": [

@@ -943,11 +943,11 @@ class Coordinator:
         revision = session.revision if session.member_id is not None else None
 
         if method == "notifications":
-            notices = self._notices.page(
-                session.scope, params.get("after", 0), params.get("limit", 50)
-            )
+            after = params.get("after", 0)
+            # No await separates the read from its record, so nothing is stored between them.
+            notices = self._notices.page(session.scope, after, params.get("limit", 50))
             self._notices.mark_delivered(
-                session.scope, [notice["event_id"] for notice in notices]
+                session.scope, [notice["event_id"] for notice in notices], after
             )
             return {"notifications": notices}
         if method == "mention_status":
@@ -1393,6 +1393,34 @@ class Coordinator:
             ],
             "older": str(page[0]["message_id"]) if len(rows) > page_size else None,
         }
+
+    async def console_maintenance_notice(self) -> dict:
+        if (token := self._account_token) is None:
+            return {"state": "unsupported"}
+        try:
+            result = await self._upstream.request(
+                "GET", "/maintenance-notice", token, member_auth=False
+            )
+        except ClientError as error:
+            if error.code == "not_found":
+                try:
+                    await self._upstream.request(
+                        "GET", "/auth/capabilities", token, member_auth=False,
+                    )
+                except ClientError as account_error:
+                    error = account_error
+                else:
+                    return {"state": "unsupported", "reason": "server_route_missing"}
+            return {"state": "unauthorized" if error.code == "unauthorized" else "unavailable"}
+        if "notice" not in result:
+            return {"state": "unavailable"}
+        notice = result["notice"]
+        if notice is not None:
+            fields = ("id", "starts_at", "ends_at", "message", "outcome", "finished_at", "expires_at")
+            if not isinstance(notice, dict) or any(field not in notice for field in fields):
+                return {"state": "unavailable"}
+            notice = {field: notice[field] for field in fields}
+        return {"state": "ready", "notice": notice}
 
     async def console_access(self, *, private: bool = False) -> dict:
         if (token := self._account_token) is None:

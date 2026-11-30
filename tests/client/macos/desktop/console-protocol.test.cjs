@@ -25,7 +25,7 @@ test("serves the bundled console without a running Client", async () => {
   assert.match(html, /id="board-toggle"[^>]*aria-controls="board-panel"[^>]*aria-expanded="false"/);
   assert.match(html, /id="room-id"[\s\S]*id="board-panel"[^>]*hidden/);
   assert.doesNotMatch(html, /id="room-session-actions"/);
-  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs"]) {
+  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs"]) {
     const script = await handle(new Request(origin + asset));
     assert.equal(script.status, 200);
     assert.equal(script.headers.get("Content-Type"), "text/javascript; charset=utf-8");
@@ -114,6 +114,11 @@ test("relays named reads and writes with the main process credential", async (t)
   assert.deepEqual(await versions.json(), { state: "ready" });
   assert.equal((await handle(consoleRequest("/api/versions", {}, "https://example.com"))).status, 403);
 
+  const notice = "/api/maintenance-notice";
+  assert.equal((await handle(consoleRequest(notice))).status, 200);
+  assert.equal((await handle(consoleRequest(notice, { method: "POST" }))).status, 404);
+  assert.equal((await handle(consoleRequest(notice, {}, "https://example.com"))).status, 403);
+
   const archive = "/api/retired?session=retired";
   const leave = "/api/sessions/leave?session=local&room=room";
   const retire = "/api/sessions/retire?session=local";
@@ -168,6 +173,7 @@ test("relays named reads and writes with the main process credential", async (t)
     ["/api/room-invitations" + scoped, "POST", ""],
     ["/api/room-lease" + scoped, "POST", ""],
     ["/api/versions", "GET", ""],
+    [notice, "GET", ""],
     [archive, "GET", ""],
     [leave, "POST", ""],
     [retire, "POST", ""],

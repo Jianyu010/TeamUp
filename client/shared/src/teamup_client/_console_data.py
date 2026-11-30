@@ -253,6 +253,8 @@ class SessionLifecycle(Protocol):
 
     async def console_admin_session(self) -> dict: ...
 
+    async def console_maintenance_notice(self) -> dict: ...
+
     async def console_access(self, *, private: bool = False) -> dict: ...
 
     async def console_wake_settings(self, enabled: bool | None = None) -> dict: ...
@@ -342,6 +344,11 @@ class ConsoleReader:
         if self._lifecycle is None:
             return None
         return await self._lifecycle.verify_console_account(include_session_status=include_session_status)
+
+    async def maintenance_notice(self) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unsupported"}
+        return await self._lifecycle.console_maintenance_notice()
 
     async def access(self, *, private: bool = False) -> dict:
         if self._lifecycle is None:

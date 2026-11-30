@@ -39,6 +39,14 @@
 | NS-30A–G | 成员活跃度 | 使用 `--liveness` 默认时长和受控时钟。分别验证可达性上报进入 Presence 并按共享房间收窄、使成员变为不可唤醒，非法上报被拒且不记心跳；@ 后 10 分钟发送 `liveness_check`、再过 5 分钟标记并提醒代理领导者和发送者，重复 @ 不推迟到期时间，任何发言解除标记；check-in 与任务操作解除计时且不产生消息；连续在线 60 分钟无活动收到 idle check、再过 10 分钟标记，离线成员不收 idle check，发送私聊即解除；离线和不可唤醒成员不收 check-in 直接标记，同一接收者的提醒在 10 分钟内合并；被标记的领导者不会收到关于自己的提醒；真实 Client 断线 60 秒以上重连后只交给会话一次 catch-up 提示，短暂断线不提示 |
 | NS-31A–G | 桌面房间预热和历史滚动 | 在 Chromium 中暂扣控制台响应，验证未打开的已预热房间首帧同时显示 Chats、Members 和有效 Presence，迟到响应不会覆盖当前房间，20 条历史记录与新消息并行到达时保留滚动锚点，断线后只能通过既有的离线授权打开房间，以及等待较早历史时加载标记不会移动滚动位置，并且无需新的预览版本即可补齐多页消息，同时验证展开的历史窗口离开 30 秒后过期 |
 
+## Nightly deployment scenarios
+
+| ID | Scenario | Coverage |
+| --- | --- | --- |
+| NS-31A | Installed macOS Client over SSH | A checksum-verified package opens the real Console, registers through the packaged MCP CLI, keeps the same Client and member alive across window close and reopen, and reconnects through SSH after an explicit disconnect. |
+| NS-31B | Desktop updates with Server stopped | A controlled TLS feed supplies Stable and Preview releases. The installed app displays NEW and dispatches Download through macOS while the TeamUp Server stays down. |
+| NS-32 | Installed Linux Server update and rollback | The real Admin Console submits both candidates. A signed-in Client sees the maintenance notice before the real process stops. The success switches the active version. The failing health check restores it and preserves seeded room history. |
+
 ## 性能基准
 
 | ID | 标题 | 指标 |

@@ -10,9 +10,12 @@ tests/scenarios/
   conftest.py             # Collects tests only for suites selected by TEAMUP_SCENARIOS and writes summary.json
   _stack.py               # Shared fixture that starts the Server, Client daemon, and MCP stdio session
   nightly/test_*.py       # Model-free functional scenarios (NS-xx)
+  nightly_macos/          # Installed macOS app, managed SSH, and release discovery
+  nightly_linux_updates/  # Installed Linux Server, maintenance notice, and deployment rollback
   perf/                   # Model-free performance benchmarks (NP-xx), python -m tests.scenarios.perf
   weekly/                 # Scenarios with real agents (WE-xx), python -m tests.scenarios.weekly
 scripts/ci/               # Gate, merge, release, results publishing, and repo statistics (standard library only)
+scripts/ci/release_feed/  # Verify uploaded artifacts and publish the public release feed
 dashboards/site/          # Static dashboard pages, published to the root of the ci-data branch
 ```
 
@@ -32,6 +35,21 @@ Run all commands from the repository root. Set up the Python environment with `u
 The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes and defaults to `results`. The `conftest.py` file writes `results/nightly/scenarios.json`. The workflow then runs `scripts/ci/results.py merge` to produce `results/nightly/summary.json`.
 
 The nightly report attempts to publish the summary and sets the merge freeze when the verdict is red. The report then fails the GitHub Actions run so its conclusion reflects the suite verdict.
+
+### Deployment scenarios
+
+Nightly can also run the model-free deployment lanes on disposable hosted macOS and Linux runners. Each runner uses the tested commit and builds its candidate locally before any release is published. The macOS lane installs a packaged Client on a clean user profile and uses an isolated SSH server and controlled HTTPS release feed. The Linux lane uses a synthetic database, real Server wheel bundles, the Admin Console and the deployment worker. The test owns the runtime processes, data, and keys. Neither lane receives deployment credentials or uses a production deployment.
+
+| Lane | Result part | Required scenarios |
+| --- | --- | --- |
+| macOS Client deployment | `nightly_macos/scenarios.json` | `NS-31A`, `NS-31B` |
+| Linux Server deployment | `nightly_linux_updates/scenarios.json` | `NS-32` |
+
+After the deployment components are on `main`, dispatch Nightly with `deployment_e2e=true` and `release=false`. Once all lanes pass in that run, set the repository Actions variable `TEAMUP_NIGHTLY_DEPLOYMENT_E2E` to `enabled` to turn on the deployment lanes for scheduled runs. The report lists an explicit skip while rollout is disabled. Once enabled, each lane must finish successfully and produce its result part for the tested commit. The report treats an invalid schema, missing artifact, missing or duplicate required scenario ID, skipped required scenario, or unsuccessful job as an error. The deployment results use schema 1 and keep their lane names in the `suite` field. The published summary remains a single `nightly` result.
+
+To reproduce the macOS job, build `npm --prefix client/macos/desktop run package:mac` after `npm --prefix client/macos/desktop ci`. On a disposable macOS account with no existing TeamUp or SSH profile, set `TEAMUP_TEST_DISPOSABLE_MAC=1`, point `TEAMUP_NIGHTLY_MAC_PACKAGE_DIR` at the package and its checksum, and run `TEAMUP_SCENARIOS=nightly_macos uv run --no-sync pytest -q tests/scenarios/nightly_macos`. The app runs with the production packaging fuses and a loopback-only renderer debug port. Only its release feed is redirected to the generated TLS endpoint. The Download check observes the app's real macOS open request succeeding. It does not retrieve or install a second package.
+
+To reproduce the Linux job, use Linux with Python 3.12, `uv`, Playwright 1.65.2, and Chromium's headless shell. Set `TEAMUP_SHA` to the tested commit and run `TEAMUP_SCENARIOS=nightly_linux_updates TEAMUP_REQUIRE_BROWSER=1 uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates`. The package CLI creates local candidate artifacts from the repository's wheel code and locked dependencies. The bad candidate serves on a separate loopback port so the test can write a message through it while the worker's configured health check fails. After rollback, the test checks that the previous message survives and the candidate's message is gone. The signed-in Client Console displays the terminal maintenance notice in both cases. Both reproduction commands require `TEAMUP_SHA`.
 
 ## Check granularity and load profiles
 
@@ -87,6 +105,7 @@ data/weekly.jsonl      # One line per weekly run
 data/repo.jsonl        # One line of repository statistics per day (see below)
 data/releases.jsonl    # One line per release {"tag","version","kind","sha","published_at","prs":[...]}
 data/ci.jsonl          # One line of CI health statistics per day (see below)
+releases/v1.json       # Public Client and Server release feed
 index.html  repo.html  performance.html  agents.html  assets/*   # Synced from dashboards/site/
 ```
 
@@ -118,3 +137,40 @@ Write `null` for fields that cannot be read, for example when the token lacks ac
 The `scripts/ci/version.py` script computes the build version. At a `vX.Y.Z` tag the version is `X.Y.Z`. After the tag, the development version is `X.Y.(Z+1).devN`, where N counts the commits along the first-parent chain. For example, the PEP 440 ordering is `0.0.1 < 0.0.2.dev1 < 0.0.2`. Publish `vX.Y.(Z+1)` when nightly passes and N > 0. Publish `vX.(Y+1).0` when weekly passes and there has been a merge since the last `vX.Y.0` tag.
 
 The Client and Server write their versions to their respective Python package metadata at build time. A build from a Git checkout uses the closest stable tag on the build revision's first-parent chain. Use `python3 -m scripts.ci.version --local --sha <revision>` to compute the same version for a specific revision. Source trees without Git history can carry a `TEAMUP-VERSION` file at the repository root. If that file is absent, CI can supply the computed version via `TEAMUP_VERSION` at build time. Builds with no version have `0.0.0+unknown` in package metadata and report an unknown version at runtime. Source distributions and wheels retain their build versions.
+
+## Public release feed (schema 1)
+
+Release CI owns [`releases/v1.json`](https://jianyu010.github.io/TeamUp/releases/v1.json) on the existing GitHub Pages site. The desktop update checker and the host-side Server updater use the feed without TeamUp or GitHub credentials. Both channel keys and both product keys are always present. A product array is empty when no build has been published to that channel.
+
+```json
+{
+  "schema_version": 1,
+  "channels": {
+    "stable": {
+      "client": [
+        {
+          "version": "0.4.0",
+          "commit": "1111111111111111111111111111111111111111",
+          "platform": "macos",
+          "architecture": "arm64",
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.4.0/TeamUp-0.4.0-macos-arm64.zip",
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "size_bytes": 12345,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.4.0"
+        }
+      ],
+      "server": []
+    },
+    "development": {"client": [], "server": []}
+  }
+}
+```
+
+- Each product array contains at most one artifact for each `(platform, architecture)` target, sorted lexically by platform and architecture. The initial Client targets are macOS `arm64` and `x86_64`. The initial Server targets are Linux `arm64` and `x86_64`. Architecture `any` is reserved for a future portable package.
+- Versions use the canonical TeamUp subset of PEP 440, `X.Y.Z` for final builds and `X.Y.Z.devN` for development builds. Components are compared as integers, `N` is positive, and every component is at most 2⁵³ − 1 for desktop consumers. A final version sorts after any development build with the same `X.Y.Z`. Stable consumers use `stable`. Preview consumers compare matching entries from both channels. Release CI advances each channel, product, and target independently.
+- `commit` is the full lowercase Git commit SHA named by the GitHub release tag `v<version>`. `url` is the public GitHub Release download for the specific artifact. `release_notes_url` is the public page for the same tag. `sha256` is the lowercase hexadecimal SHA-256 of the downloaded bytes and `size_bytes` is their positive byte count.
+- Client download names follow `TeamUp-<version>-macos-<arch>.zip`, where the macOS filename uses `arm64` or `x64`. Server download names follow `teamup-server-<version>-linux-<architecture>.tar.gz`.
+- Draft releases and notes-only releases have no feed entries. A development tag is eligible only after an explicit publish request and must be a GitHub prerelease. A final tag must be a GitHub final release. Release automation can call the same publisher after its checks pass and an artifact has been uploaded. The existing tag and notes jobs remain independent of feed publication.
+- The publisher resolves the release tag to a commit reachable from `main` and checks the canonical package name, GitHub asset state, size and digest, and the digest supplied by the trusted build handoff. Supplying the expected SHA-256 approves those exact artifact bytes for publication. It downloads the asset anonymously, verifies its actual size and digest and checks package identity before touching `ci-data`. Client packages contain the TeamUp application executable, bundle `Info.plist`, `app.asar`, bundled Python and runtime entry points. The runtime `build.json` must identify the version, architecture and full source commit resolved from the release tag. Server packages use gzip tar archives up to 256 MiB, beginning with a regular `manifest.json` of at most 4096 bytes. The manifest specifies schema version 1, version, commit, platform, architecture, the target CPython `python` major.minor (3.14 for published pilot bundles), and `server_wheel`. The archive contains up to 256 regular wheels under `wheelhouse/`, including the named Server wheel, with at most 768 MiB of expanded wheel data. The publisher checks these bounds, the bundle structure and manifest identity. The matching Server wheel must declare the console script `teamup-server = teamup_server.main:main`. Each wheel must advertise a filename and embedded compatibility tag for the target CPython ABI and Linux architecture. The build handoff supplies the expected digest after the target wheelhouse is validated for offline installation. Publishers retain advertised assets and their tags. A rebuild with different bytes requires a new version.
+- The macOS pilot feed advertises ad hoc signed packages for manual download and installation. Developer ID signing and automatic installation follow the signed distribution policy. The Server updater uses this feed to resolve a pinned version, commit, target and digest, and verifies the size, digest and bundle identity again before staging.
+- The writer updates the one feed file through the `ci-data` non-forced commit path. A retry re-reads the current feed and applies the update to the winning branch state. Older versions leave the current slot intact. Identical retries are idempotent. A conflicting identity at the same version or corrupt prior feed fails the publication. The publisher checks the anonymous Pages response against the current `ci-data` feed and requests a Pages build when it is stale or missing. Success requires the public response to match within the 15-minute deployment wait, which allows for GitHub Pages caching. A failed build request or wait can leave a verified update on the branch awaiting deployment. An identical rerun reconciles Pages without rewriting the branch.

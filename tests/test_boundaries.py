@@ -41,6 +41,7 @@ def test_production_imports_follow_published_package_boundaries():
                     assert (
                         path.stem in {"collaboration", "_room_changes"}
                         or "collaboration" in path.parts
+                        or path.parent == directory / "maintenance_notices"
                     ), path
                 if imported == "teamup_server._room_changes" or imported.startswith(
                     "teamup_server._room_changes."
@@ -75,3 +76,20 @@ def test_room_store_file_and_table_names_are_private():
                         path,
                         node.lineno,
                     )
+
+
+def test_maintenance_notice_sidecar_is_private_to_its_owner():
+    directory = PACKAGES["teamup_server"]
+    owner = directory / "maintenance_notices"
+    for path in directory.rglob("*.py"):
+        if path.parent == owner:
+            assert not any(
+                imported.startswith(("teamup_server.collaboration", "teamup_server.gateway"))
+                for imported in imports(path, directory)
+            ), path
+        else:
+            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    assert ".maintenance-notices.sqlite3" not in node.value, (path, node.lineno)
+            if path.stem != "main":
+                assert "teamup_server.maintenance_notices.cli" not in imports(path, directory)

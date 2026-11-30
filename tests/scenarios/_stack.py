@@ -222,9 +222,9 @@ class Workspace:
     def path(self, name):
         return self.root / name
 
-    def spawn(self, name, argv, env=None):
+    def spawn(self, name, argv, env=None, *, cwd=ROOT):
         self._count += 1
-        proc = Proc(name, argv, self.root / f"{self._count}-{name}.log", env)
+        proc = Proc(name, argv, self.root / f"{self._count}-{name}.log", env, cwd)
         self.procs.append(proc)
         return proc
 
