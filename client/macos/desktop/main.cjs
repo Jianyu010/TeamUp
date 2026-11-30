@@ -131,8 +131,10 @@ function setConnectionIntent(intent) {
     } catch (error) {
       // The client may have saved intent even if the response was interrupted.
       const status = await requestPrivateConnection(endpoint).catch(() => null);
-      if (status?.intent === intent) return publishConnection(endpoint, status);
-      throw error;
+      if (status?.intent !== intent) throw error;
+      const confirmed = intent === "disconnected"
+        ? await requestPrivateConnection(endpoint, intent) : status;
+      return publishConnection(endpoint, confirmed);
     }
   });
   connectionAction = pending;

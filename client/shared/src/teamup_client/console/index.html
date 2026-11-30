@@ -24,11 +24,13 @@
       </div>
     </header>
 
-    <p id="connection-error" class="cached-view-status" role="status" hidden></p>
-    <p id="cached-view" class="cached-view-status" hidden>
-      <span id="cached-view-status"></span>
-      <button id="offline-sign-in" type="button" hidden>Sign in</button>
-    </p>
+    <div class="connection-status">
+      <p id="connection-error" class="cached-view-status" role="status" hidden></p>
+      <p id="cached-view" class="cached-view-status" hidden>
+        <span id="cached-view-status"></span>
+        <button id="offline-sign-in" type="button" hidden>Sign in</button>
+      </p>
+    </div>
 
     <section id="ssh-setup" class="sign-in" aria-labelledby="ssh-setup-title" hidden>
       <form id="ssh-setup-form">

@@ -1,7 +1,9 @@
 """Lease a dedicated OpenSSH forward until the Client closes the input pipe."""
 
 import argparse
+import fcntl
 import http.client
+import json
 import os
 import re
 import select
@@ -11,9 +13,9 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 
 OPENSSH = "/usr/bin/ssh"
 HOST = re.compile(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
@@ -45,9 +47,81 @@ def forwarding_path(path):
     entry = directory.stat()
     if entry.st_uid != os.getuid() or entry.st_mode & 0o077:
         raise ForwardError("socket_conflict")
-    if os.path.lexists(path):
-        raise ForwardError("socket_conflict")
     return directory / path.name
+
+
+@contextmanager
+def lock_forward(path):
+    lock = path.with_name(path.name + ".lease.lock")
+    descriptor = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        entry = os.fstat(descriptor)
+        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
+            raise ForwardError("socket_conflict")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ForwardError("socket_conflict") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def socket_identity(entry):
+    return [entry.st_dev, entry.st_ino, entry.st_ctime_ns]
+
+
+def owner_record(path):
+    return path.with_name(path.name + ".owner")
+
+
+def remove_stale_owned_forward(path):
+    record = owner_record(path)
+    try:
+        descriptor = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(descriptor, "rb") as source:
+        entry = os.fstat(source.fileno())
+        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
+            raise ForwardError("socket_conflict")
+        try:
+            identity = json.loads(source.read(256))
+        except ValueError:
+            raise ForwardError("socket_conflict") from None
+        if not isinstance(identity, list) or len(identity) != 3 or any(type(part) is not int for part in identity):
+            raise ForwardError("socket_conflict")
+    try:
+        found = path.lstat()
+    except FileNotFoundError:
+        record.unlink()
+        return
+    if not stat.S_ISSOCK(found.st_mode) or socket_identity(found) != identity:
+        raise ForwardError("socket_conflict")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        try:
+            probe.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        else:
+            raise ForwardError("socket_conflict")
+    remove_forward(path, found)
+    record.unlink()
+
+
+def record_owned_forward(path, entry):
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            json.dump(socket_identity(entry), output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(temporary, owner_record(path))
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def ssh_error(stderr):
@@ -78,8 +152,24 @@ def remove_forward(path, owned):
     if owned is not None:
         with suppress(FileNotFoundError):
             found = path.lstat()
-            if (found.st_dev, found.st_ino) == (owned.st_dev, owned.st_ino):
+            if socket_identity(found) == socket_identity(owned):
                 path.unlink()
+
+
+def probe_http(path, route):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.6)
+        probe.connect(str(path))
+        probe.sendall(f"GET {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode())
+        response = http.client.HTTPResponse(probe)
+        try:
+            response.begin()
+            if response.getheader("Content-Type", "").split(";", 1)[0] != "application/json":
+                return response.status, {}
+            document = json.loads(response.read(1024))
+            return response.status, document if isinstance(document, dict) else {}
+        finally:
+            response.close()
 
 
 def wait_for_server(path, process, deadline):
@@ -87,20 +177,16 @@ def wait_for_server(path, process, deadline):
         if process.poll() is not None:
             raise ForwardError("ssh_unavailable")
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-                probe.settimeout(0.6)
-                probe.connect(str(path))
-                probe.sendall(
-                    b"GET /v1/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-                )
-                response = http.client.HTTPResponse(probe)
-                try:
-                    response.begin()
-                    if response.status in {200, 404}:
-                        return True
-                finally:
-                    response.close()
-        except (OSError, http.client.HTTPException):
+            status, result = probe_http(path, "/v1/version")
+            if (status == 200 and set(result) == {"version"}
+                    and (result["version"] is None or isinstance(result["version"], str))):
+                return True
+            if status == 404:
+                status, result = probe_http(path, "/v1/auth/capabilities")
+                error = result.get("error")
+                if status == 401 and isinstance(error, dict) and error.get("code") == "unauthorized":
+                    return True
+        except (OSError, ValueError, http.client.HTTPException):
             pass
         if time.monotonic() >= deadline:
             raise ForwardError("server_unavailable")
@@ -110,7 +196,9 @@ def wait_for_server(path, process, deadline):
 
 
 def serve(host, port, path, ssh_config):
-    path = forwarding_path(path)
+    remove_stale_owned_forward(path)
+    if os.path.lexists(path):
+        raise ForwardError("socket_conflict")
     with (
         TemporaryDirectory(prefix="teamup-ssh-", dir="/tmp") as temporary,
         TemporaryFile() as ssh_log,
@@ -148,6 +236,7 @@ def serve(host, port, path, ssh_config):
             stderr=ssh_log, env={**os.environ, "LC_ALL": "C"},
         )
         owned = None
+        recorded = False
         try:
             deadline = time.monotonic() + 10
             while not os.path.exists(control):
@@ -174,6 +263,8 @@ def serve(host, port, path, ssh_config):
             if not stat.S_ISSOCK(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
                 raise ForwardError("socket_conflict")
             owned = entry
+            record_owned_forward(path, entry)
+            recorded = True
             if wait_for_server(path, process, time.monotonic() + 3):
                 print("ready", flush=True)
                 while process.poll() is None and not stopping(0.2):
@@ -181,6 +272,8 @@ def serve(host, port, path, ssh_config):
         finally:
             stop_ssh(process)
             remove_forward(path, owned)
+            if recorded:
+                owner_record(path).unlink(missing_ok=True)
 
 
 def main():
@@ -189,6 +282,7 @@ def main():
     parser.add_argument("--host", required=True)
     parser.add_argument("--remote-port", required=True, type=int)
     parser.add_argument("--ssh-config", type=Path)
+    parser.add_argument("--verify-stopped", action="store_true")
     args = parser.parse_args()
     if (len(args.host) > 255 or not HOST.fullmatch(args.host)
             or not 1 <= args.remote_port <= 65535):
@@ -196,7 +290,12 @@ def main():
     os.umask(0o077)
     signal.signal(signal.SIGTERM, request_stop)
     try:
-        serve(args.host, args.remote_port, args.socket, args.ssh_config)
+        path = forwarding_path(args.socket)
+        with lock_forward(path):
+            if args.verify_stopped:
+                remove_stale_owned_forward(path)
+            else:
+                serve(args.host, args.remote_port, path, args.ssh_config)
     except ForwardError as error:
         print(str(error), flush=True)
         return 1

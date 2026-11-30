@@ -202,12 +202,17 @@ def attach_console(client, config, socket_path, running):
 
 
 def ensure_console(config, client, state_dir, *, ssh_provider=None):
+    config = config.parent.resolve() / config.name
     socket_path, managed = configured_profile(config)
     if managed:
         if ssh_provider is None or not ssh_provider.is_file():
             raise LaunchError("The TeamUp SSH provider is missing. Update TeamUp.app.")
         private_directory(socket_path.parent)
-        profile_dir = socket_path.parent / "desktop"
+        profile_dir = socket_path.with_name(socket_path.name + ".desktop")
+        if sys.platform == "darwin":
+            with private_file(config) as stream:
+                raw_path = fcntl.fcntl(stream.fileno(), fcntl.F_GETPATH, bytes(1024))
+                config = Path(os.fsdecode(raw_path.partition(b"\0")[0]))
     else:
         private_directory(state_dir)
         key = hashlib.sha256(os.fsencode(socket_path)).hexdigest()[:24]

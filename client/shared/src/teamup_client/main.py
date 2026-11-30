@@ -128,7 +128,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
                         raise ConfigError("Open TeamUp.app to start this managed SSH profile")
                     transport = SSHProvider(ssh_provider, config.server_socket, config.managed_ssh)
                     connection = await runtime.enter_async_context(Connection(
-                        config.socket_path.with_name("connection.intent"), transport,
+                        config.socket_path.with_name(config.socket_path.name + ".connection.intent"), transport,
                     ))
                 transport_ready = connection.available if connection is not None else None
                 activation = await runtime.enter_async_context(AsyncExitStack())

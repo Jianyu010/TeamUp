@@ -118,7 +118,7 @@ async function requestPrivateConnection(endpoint, intent) {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({intent}),
   });
   const response = await forward(request, target, endpoint, true);
-  if (response.status === 404 && intent === undefined) {
+  if ([404, 409].includes(response.status) && intent === undefined) {
     await response.body?.cancel();
     return {state: "unmanaged"};
   }
@@ -126,7 +126,9 @@ async function requestPrivateConnection(endpoint, intent) {
     await response.body?.cancel();
     throw new Error("TeamUp could not update or read the connection.");
   }
-  return connectionView(await response.json());
+  const result = await response.json();
+  if (intent === undefined && result.state === "not_found") return {state: "unmanaged"};
+  return connectionView(result);
 }
 
 async function connectionRequest(request, target, getEndpoint, connection) {

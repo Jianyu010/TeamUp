@@ -16,6 +16,9 @@ class Transport:
         self.stops = 0
         self.failure = None
 
+    async def verify_stopped(self):
+        pass
+
     @asynccontextmanager
     async def open(self):
         lease = asyncio.get_running_loop().create_future()
@@ -108,3 +111,29 @@ def test_setup_rejects_invalid_destinations(tmp_path, host, port):
     with pytest.raises(ConfigError):
         create_managed_profile(profile, host, port)
     assert not profile.exists()
+
+
+def test_failed_transport_stop_cannot_acknowledge_disconnect(tmp_path):
+    class FailedStop(Transport):
+        @asynccontextmanager
+        async def open(self):
+            async with super().open() as lease:
+                try:
+                    yield lease
+                finally:
+                    raise TransportError("transport_unavailable")
+
+    async def exercise():
+        transport = FailedStop()
+        connection = Connection(tmp_path / "connection.intent", transport)
+        await connection.__aenter__()
+        await next_lease(transport)
+        try:
+            with pytest.raises(TransportError, match="transport_unavailable"):
+                await asyncio.wait_for(connection.set_intent("disconnected"), timeout=1)
+            assert not connection.available()
+        finally:
+            with pytest.raises(TransportError, match="transport_unavailable"):
+                await connection.__aexit__(None, None, None)
+
+    asyncio.run(exercise())

@@ -122,7 +122,7 @@ def test_managed_client_attachment_disconnect_and_recovery(ws, managed_stack):
     config = json.loads(profile.read_text())
     forward = Path(config["server_socket"])
     agent_socket = Path(config["socket_path"])
-    pid = int(agent_socket.parent.joinpath("desktop/client.pid").read_text())
+    pid = int(agent_socket.with_name(agent_socket.name + ".desktop").joinpath("client.pid").read_text())
     login_socket = Path(setup.stdout.strip().splitlines()[1])
     try:
         key = new_secret()

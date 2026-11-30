@@ -476,8 +476,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .focus-child strong, .focus-child small { display: block; }
 .focus-child small { color: var(--muted); font-size: 11px; }
 
+.connection-status { grid-row: 2; }
 .cached-view-status {
-  grid-row: 2;
   margin: 0;
   padding: 8px 16px;
   color: var(--muted);

@@ -162,6 +162,13 @@ def _parse(path, data):
             raise ConfigError(str(error)) from None
         if server_socket is None:
             raise ConfigError("Managed SSH requires a private Server socket")
+        try:
+            server_socket = server_socket.parent.resolve() / server_socket.name
+            canonical_client_socket = socket_path.parent.resolve() / socket_path.name
+        except (OSError, RuntimeError):
+            raise ConfigError("Managed SSH socket paths could not be resolved") from None
+        if server_socket == canonical_client_socket:
+            raise ConfigError("Managed SSH requires a distinct Server socket")
     enrollment_key = data.get("enrollment_key")
     account_token = data.get("account_token")
     if "account_token" in data and "enrollment_key" in data:

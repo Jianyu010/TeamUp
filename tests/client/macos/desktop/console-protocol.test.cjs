@@ -4,7 +4,7 @@ const { mkdtemp, rm } = require("node:fs/promises");
 const http = require("node:http");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
-const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint } = require("../../../../client/macos/desktop/console-protocol.cjs");
+const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, requestPrivateConnection } = require("../../../../client/macos/desktop/console-protocol.cjs");
 
 const assets = resolve(__dirname, "../../../../client/shared/src/teamup_client/console");
 const origin = "teamup://console";
@@ -544,4 +544,34 @@ test("connection actions require the console origin and forward only named valid
   assert.equal((await setup({host: "team", remote_port: 8765})).status, 200);
   assert.equal((await handle(consoleRequest("/api/connection?profile=other"))).status, 404);
   assert.deepEqual(requests, [{host: "team", remote_port: 8765}]);
+});
+
+test("legacy Client stays unmanaged and connection status omits private transport details", async (t) => {
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const loginSocket = join(directory, "login.sock");
+  const endpoint = {port: 8765, token, loginSocket};
+  let legacy = true;
+  const listener = http.createServer((request, response) => {
+    assert.equal(request.url, "/api/connection");
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    assert.equal(request.headers.origin, "http://127.0.0.1:8765");
+    response.writeHead(legacy ? 409 : 200, {"Content-Type": "application/json"});
+    response.end(JSON.stringify(legacy ? {state: "sign_in_required"} : {
+      state: "connecting",
+      intent: "connected",
+      error: "sanitized by the bridge",
+      pid: 42,
+      socket: "/tmp/private.sock",
+    }));
+  });
+  listener.listen(loginSocket);
+  await once(listener, "listening");
+  t.after(async () => {
+    listener.close();
+    await rm(directory, {recursive: true});
+  });
+
+  assert.deepEqual(await requestPrivateConnection(endpoint), {state: "unmanaged"});
+  legacy = false;
+  assert.deepEqual(await requestPrivateConnection(endpoint), {state: "connecting", intent: "connected"});
 });

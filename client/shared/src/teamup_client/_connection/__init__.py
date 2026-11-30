@@ -41,7 +41,7 @@ class SSHSettings:
         return cls(value["host"], value["remote_port"])
 
 
-class TransportError(Exception):
+class TransportError(OSError):
     def __init__(self, code):
         self.code = code if code in ERRORS else "transport_unavailable"
         super().__init__(self.code)
@@ -49,6 +49,8 @@ class TransportError(Exception):
 
 class Transport(Protocol):
     def open(self) -> AbstractAsyncContextManager[Awaitable[int]]: ...
+
+    async def verify_stopped(self) -> None: ...
 
 
 def _read_intent(path):
@@ -127,12 +129,14 @@ class Connection:
             return self.status()
 
     async def _stop(self):
-        if self._runner is None:
-            return
-        if not self._runner.cancelling():
-            self._runner.cancel()
-        await asyncio.shield(asyncio.gather(self._runner, return_exceptions=True))
-        self._runner = None
+        if self._runner is not None:
+            if not self._runner.cancelling():
+                self._runner.cancel()
+            (outcome,) = await asyncio.shield(asyncio.gather(self._runner, return_exceptions=True))
+            if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            self._runner = None
+        await self._transport.verify_stopped()
 
     async def _supervise(self):
         delay = self._retry_delay
@@ -145,6 +149,9 @@ class Connection:
                     await exited
                 self._error = "transport_unavailable"
             except TransportError as error:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
                 self._error = error.code
             finally:
                 self._ready = False
@@ -160,13 +167,39 @@ class SSHProvider:
         self._socket = socket
         self._settings = settings
 
+    def _command(self):
+        return (
+            sys.executable, "-I", str(self._program),
+            "--socket", str(self._socket), "--host", self._settings.host,
+            "--remote-port", str(self._settings.remote_port),
+        )
+
+    async def verify_stopped(self):
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *self._command(), "--verify-stopped",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            raise TransportError("transport_unavailable") from None
+        try:
+            async with asyncio.timeout(3):
+                stopped = await process.wait() == 0
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            stopped = False
+        if not stopped:
+            raise TransportError("transport_unavailable")
+
     @asynccontextmanager
     async def open(self):
         try:
             process = await asyncio.create_subprocess_exec(
-                sys.executable, "-I", str(self._program),
-                "--socket", str(self._socket), "--host", self._settings.host,
-                "--remote-port", str(self._settings.remote_port),
+                *self._command(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -175,6 +208,7 @@ class SSHProvider:
         except OSError:
             raise TransportError("transport_unavailable") from None
         assert process.stdout is not None
+        ready = False
         try:
             try:
                 async with asyncio.timeout(18):
@@ -183,9 +217,12 @@ class SSHProvider:
                 raise TransportError("transport_unavailable") from None
             if response != "ready":
                 raise TransportError(response)
+            ready = True
             yield asyncio.create_task(process.wait())
         finally:
-            await self._stop(process)
+            stopped = await self._stop(process)
+            if not stopped and (ready or process.returncode is None or process.returncode < 0):
+                raise TransportError("transport_unavailable")
 
     @staticmethod
     async def _stop(process):
@@ -193,8 +230,17 @@ class SSHProvider:
         process.stdin.close()
         try:
             async with asyncio.timeout(7):
-                await process.wait()
+                return await process.wait() == 0
         except TimeoutError:
             with suppress(ProcessLookupError):
                 process.terminate()
-            await process.wait()
+        try:
+            async with asyncio.timeout(4):
+                return await process.wait() == 0
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(2):
+                    await process.wait()
+            return False

@@ -966,7 +966,7 @@ function showConnection(snapshot, {clear = true} = {}) {
   const hint = get("cached-view-status");
   get("cached-view").hidden = !readOnly() || choosingSignIn;
   get("offline-sign-in").hidden = !readOnly() || disconnected || snapshot?.reauthenticate !== true;
-  get("connection").dataset.phase = phase ?? "";
+  get("connection").dataset.phase = disconnected ? "disconnected" : phase ?? "";
   if (phase) {
     setConnection(disconnected ? "Disconnected" :
       {connecting: "Connecting", updating: "Updating", live: "Live"}[phase], phase === "live");
@@ -1156,7 +1156,9 @@ function displaySignIn(reason) {
   get("cached-view").hidden = true;
   get("back-to-workspace").hidden = !choosingSignIn;
   clearTimeout(versionsTimer);
-  if (!choosingSignIn) setConnection("Sign-in required", false);
+  if (!choosingSignIn && managedConnection?.state !== "disconnected") {
+    setConnection("Sign-in required", false);
+  }
   if (opening) {
     loadRememberOption();
     get("retire-dialog").close();
