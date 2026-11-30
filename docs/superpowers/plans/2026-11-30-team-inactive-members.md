@@ -37,7 +37,7 @@ The only Server code change since `29dc187` is #193 (offer every due child lease
 
 Notes:
 
-- The release ships `uvicorn` 0.54.0 from the lock file. The dev25 release directory held 0.55.0.
+- `uv.lock` and the Server's dependency ranges did not change between `29dc187` and `caf893f`; both revisions lock `uvicorn` 0.54.0, and this release ships that version. The dev25 release directory (`releases/29dc187bb042`) holds `uvicorn` 0.55.0, so that build did not follow the lock file. The release before it (`94aa288`) holds 0.54.0, as this one does. The pilot is therefore back on the locked version; no repository change pinned or downgraded it. A rollback to `releases/29dc187bb042` returns to the unlocked 0.55.0.
 - The liveness timers (`--liveness`) stay off, for the reason recorded in the [leadership and liveness rollout](2026-11-30-leadership-liveness.md).
 - The service was restarted once more at 16:56:17 CST, outside this rollout. It came back on the same release and still reports `0.3.2.dev32`.
 
