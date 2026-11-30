@@ -46,8 +46,22 @@ Deployed `29dc187` as `0.3.2.dev25` to the pilot host.
 
 Deliberately left off: the liveness timers (`--liveness`). Check-in notices need a Client that understands `liveness_check`/`idle_check`; until the Client and macOS app are rolled out, those notices would flag members who cannot see them. Reachability-based deaf-leader revocation is likewise inert until Clients report reachability, because a Client without a report counts as reachable.
 
+## Pilot redeployment and liveness activation on 2026-11-30
+
+Observed on the pilot host at 08:50–09:00 UTC.
+
+1. The pilot runs `caf893f` as `0.3.2.dev32` from `releases/caf893fd1cbc`; the unit restarted at 08:36:53 UTC. The pre-deploy snapshot is `maintenance-backups/pre-dev32-20261130T083618Z/teamup-before.sqlite3`, and `previous-release` points at `releases/29dc187bb042` for rollback. `/v1/version` reports `0.3.2.dev32`.
+2. This release includes #193 (child-lease offers beyond the first sweep batch). The deployed `collaboration.py` carries the SQL-side offer filter. The fix could not be observed on live data: the pilot has one child room and it is archived, and the defect needs more than 100 due children. The weekly NP-16 profile is the check.
+3. The liveness timers were enabled at 08:56:17 UTC on the owner's instruction, with default durations, through the systemd drop-in `/etc/systemd/system/teamup-pilot.service.d/liveness.conf`, which appends `--liveness` to `ExecStart`. The listener answered 1.77 s after the restart. Within four minutes the Server tracked 28 idle records and 2 memberships in `waiting`, with no alerts and no errors in the journal.
+4. To turn the timers off again: remove the drop-in, then `sudo systemctl daemon-reload && sudo systemctl restart teamup-pilot.service`.
+
+Client readiness was not measured before activation. A Client that predates `liveness_check`/`idle_check` cannot show its agent the check-in notice, so such members can be flagged; watch `room_log` for `check_in_sent` and `member_flagged`. Deaf-leader revocation still needs Clients that report reachability.
+
+Also on 2026-11-30: #194 fixed the weekly real-agent harness (WE-06, WE-07), and #203 removes the race in `test_codex_wake.py` that froze `main` (#198).
+
 ## Follow-ups
 
-- Roll out the Client and macOS app so reachability, check-ins and the catch-up prompt reach the pilot agents; then start the Server with `--liveness`.
+- Roll out the Client and macOS app to every pilot agent so reachability, check-ins and the catch-up prompt reach them.
 - #180: mention delivery under load, child-lease offer batching, retired alert-recipient rows, and a maintenance-completion field for deterministic scenario waits.
-- Archived rooms omit `leadership_role` from the roster response.
+- #204: archived rooms omit `leadership_role` from the roster response.
+- #205: the stored acting-leader view can lag the live resolver by one maintenance cycle.
