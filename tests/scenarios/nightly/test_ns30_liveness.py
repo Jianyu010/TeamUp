@@ -509,11 +509,13 @@ def rewind_contact(developer, seconds):
         scopes = [row[0] for row in db.execute("SELECT binding_scope FROM binding_contacts")]
         # This developer has one binding; scope the change rather than move every row.
         assert len(scopes) == 1, scopes
-        db.execute(
+        moved = db.execute(
             "UPDATE binding_contacts SET last_contact = last_contact - ? "
             "WHERE binding_scope = ?",
             (seconds, scopes[0]),
-        )
+        ).rowcount
+        # A silent no-op would leave the test asserting nothing.
+        assert moved == 1, moved
 
 
 @pytest.mark.scenario(
