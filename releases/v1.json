@@ -18,7 +18,18 @@
           "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.2.dev54"
         }
       ],
-      "server": []
+      "server": [
+        {
+          "version": "0.3.2.dev54",
+          "commit": "7574752534f1514fce7f4f75e7f91dc2ac40c171",
+          "platform": "linux",
+          "architecture": "x86_64",
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.3.2.dev54/teamup-server-0.3.2.dev54-linux-x86_64.tar.gz",
+          "sha256": "b6889289c0b4b8143ea46a46456a048861ae7b8a81d70422cda5fa9cd1815f88",
+          "size_bytes": 3993993,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.2.dev54"
+        }
+      ]
     }
   }
 }
