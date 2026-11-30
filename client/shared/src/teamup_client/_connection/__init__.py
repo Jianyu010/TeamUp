@@ -89,6 +89,7 @@ class Connection:
         self._lock = asyncio.Lock()
         self._intent = _read_intent(path)
         self._ready = False
+        self._closing = False
         self._error: str | None = None
         self._runner: asyncio.Task | None = None
 
@@ -101,7 +102,7 @@ class Connection:
         await self._stop()
 
     def available(self):
-        return self._intent == "connected" and self._ready
+        return not self._closing and self._intent == "connected" and self._ready
 
     def status(self):
         state = "disconnected"
@@ -116,6 +117,8 @@ class Connection:
         if intent not in INTENTS:
             raise ValueError("Invalid connection intent")
         async with self._lock:
+            if self._closing:
+                raise OSError("The TeamUp Client is shutting down")
             if intent == "connected" and self._runner is not None and self._runner.cancelling():
                 await self._stop()
             if intent != self._intent:
@@ -127,6 +130,12 @@ class Connection:
                 self._error = None
                 self._runner = asyncio.create_task(self._supervise())
             return self.status()
+
+    async def shutdown(self):
+        """Release this process's transport without changing the saved intent."""
+        async with self._lock:
+            self._closing = True
+            await self._stop()
 
     async def _stop(self):
         if self._runner is not None:

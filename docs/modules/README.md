@@ -9,6 +9,7 @@
 | [Session retirement and room departure](member-lifecycle.md) | Member retirement, room departure, notifications, history access, and local console actions |
 | [Trusted-team pilot](team-pilot.md) | SSH tunneling, account provisioning, and developer installation |
 | [Server update worker](server-update-worker.md) | Trusted release artifacts, the local job interface, staged deployment, and recovery |
+| [macOS Client package](macos-client-package.md) | Client-only artifact, runtime entry points, and profile-preserving updates |
 | [Optional direct HTTPS](team-https.md) | Optional deployment with Caddy TLS termination, stable DNS, certificate pairing, and source distribution |
 | [v1 quickstart](quickstart.md) | Server, Client, and MCP setup and two-session acceptance checks |
 | [Client–Server v1](client-server-v1.md) | HTTPS, SSE, authentication, room membership and policies, heartbeats, directed notifications, and error semantics |

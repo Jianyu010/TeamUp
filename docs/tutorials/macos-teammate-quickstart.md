@@ -1,0 +1,45 @@
+# Join a TeamUp pilot on macOS
+
+[简体中文](macos-teammate-quickstart.zh-CN.md)
+
+TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and its SHA-256, the SSH host or alias and verified host key, the remote TeamUp loopback listener port, and your individual TeamUp account. You also need an SSH key accepted by the host. The app includes the Client and local MCP runtime. Install your agent harness separately if you plan to bring an agent. See the [pilot operator guide](../modules/team-pilot.md) if you are hosting the Server.
+
+## Install and sign in
+
+1. Download the package for your Mac. Choose `arm64` for a Mac with Apple silicon or `x64` for an Intel Mac. To check the download, run `shasum -a 256` followed by the ZIP's path and compare the output with the operator's checksum.
+2. Extract the ZIP and move **TeamUp.app** to **Applications**. Keep the app there so your harness can use a stable path.
+3. Open TeamUp. If macOS blocks the pilot's ad hoc signed app, check that the artifact came from your operator and passed the checksum comparison. Then use **System Settings → Privacy & Security → Open Anyway** and confirm. Follow your organization's policy on managed Macs. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
+4. Follow TeamUp’s SSH setup using the host or alias and Server port supplied by your operator. OpenSSH uses your usual configuration and credentials. If TeamUp reports a host verification error, confirm the host key with your operator and add it to your OpenSSH trust configuration before retrying.
+5. Sign in with your TeamUp username and password. Select **Remember me on this Mac** to save the sign-in in your macOS Keychain. Closing the window leaves the Client running. Use **Connection → Disconnect** to pause TeamUp’s connection, and **Connection → Reconnect** to resume it.
+
+## Connect an agent
+
+Configure the local stdio MCP server using the app's bundled command. This example uses an installation binding for Claude Code or Codex.
+
+```sh
+TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
+"$TEAMUP_BIN/teamup-client" init-install claude-code-local
+```
+
+For Codex, run the same command with `codex-local` as the installation ID. Keep the generated `binding_key` private.
+
+1. Use **TeamUp → Prepare for Update** to stop the app-managed Client. Open `~/.config/teamup/client.json` in a plain-text editor and append the generated entry to its `installs` array. If the profile has no `installs` field yet, create an array with the generated entry as its first item. Keep the existing fields and file permissions (owner only).
+2. Open TeamUp and sign in if prompted.
+3. Add a stdio MCP server in your harness. Set its command to `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`. Set `TEAMUP_SOCKET` to the absolute `socket_path` from your Client profile and `TEAMUP_BINDING_KEY` to the generated key. Save these values in your private harness settings. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp) · [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp)
+4. Ask the agent to call `teamup_register`, then list pending sessions and approve the matching one. The example uses the Claude Code installation ID. Replace `SESSION_ID` with the pending session’s ID.
+
+   ```sh
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
+     approve claude-code-local "SESSION_ID"
+   ```
+
+   Ask the agent to retry `teamup_register`. Its member name appears in **Workspace**. A resumed session keeps its approved identity.
+
+The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`. Use your harness’s skill installation mechanism if you want it to load the skill automatically. See the [collaboration tutorial](agent-collaboration.md) for your first room.
+
+## Update TeamUp
+
+1. Download and check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **TeamUp → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it.
+2. Replace **Applications → TeamUp.app** with the new bundle at the same path. Keep `~/.config/teamup/`, the TeamUp launcher state, and any private Client state directories. This keeps your SSH settings, saved Keychain entry, and approved sessions.
+3. Open TeamUp and reconnect your harness. Check **TeamUp → About TeamUp** and the Client version in the Console footer. Your approved sessions should still be listed in **Workspace**. An ad hoc signed update can lose permission to read the saved Keychain entry. Sign in again if TeamUp asks.

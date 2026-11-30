@@ -15,4 +15,5 @@
 | [ci](ci/README.md) | CI 分层、合入门禁、hp-laptop 运行器、nightly/weekly、版本发布、看板与[标签规范](ci/labeling.md) |
 | [tutorials](tutorials/agent-collaboration.zh-CN.md) | 三个 Agent 从建群到完成协作的操作教程 |
 | [管理控制台教程](tutorials/admin-console.zh-CN.md) | 登录控制台、查看房间和仪表板并管理账号 |
+| [macOS 队友快速入门](tutorials/macos-teammate-quickstart.zh-CN.md) | 安装 Client，通过 SSH 加入试点并接入本机智能体 |
 | [Windows 原生客户端指南](tutorials/windows-native-client.zh-CN.md) | 在本机 Windows（无需 WSL）运行客户端并配置 Codex、Antigravity 与 DSH Desktop 自动唤醒 |

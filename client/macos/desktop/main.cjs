@@ -5,7 +5,7 @@ const { join, resolve } = require("node:path");
 const { promisify } = require("node:util");
 const {
   CONSOLE_URL, connectionView, createConsoleHandler, parseConsoleEndpoint, readAdminAccess,
-  requestAdminSession, requestPrivateConnection,
+  requestAdminSession, requestPrivateConnection, requestUpdateStop, UpdateStopUnconfirmed,
 } = require("./console-protocol.cjs");
 
 const {createAdminWindow} = require("./admin-window.cjs");
@@ -15,8 +15,10 @@ const {createKeychain} = require("./keychain.cjs");
 const exec = promisify(execFile);
 const home = userInfo().homedir;
 const development = app.isPackaged ? {} : process.env;
-const runtime = resolve(development.TEAMUP_DESKTOP_RUNTIME ||
-  join(home, ".local/share/teamup/clients/current/.venv/bin"));
+const runtime = app.isPackaged
+  ? join(process.resourcesPath, "runtime", "bin")
+  : resolve(development.TEAMUP_DESKTOP_RUNTIME ||
+      join(home, ".local/share/teamup/clients/current/.venv/bin"));
 const profile = resolve(development.TEAMUP_DESKTOP_CONFIG ||
   join(home, ".config/teamup/client.json"));
 const stateDirectory = resolve(development.TEAMUP_DESKTOP_STATE_DIR ||
@@ -37,6 +39,8 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 let endpointPromise;
+let lastEndpoint;
+let unconfirmedUpdate;
 let window;
 let opening;
 let consoleSession;
@@ -44,6 +48,7 @@ let adminWindow;
 let connectionStatus;
 let connectionAction;
 let setupPending;
+let preparingUpdate = false;
 
 function publishConnection(endpoint, status) {
   connectionStatus = status;
@@ -60,8 +65,9 @@ async function prepareConsole(settings) {
   let stdout;
   try {
     ({ stdout } = await exec(join(runtime, "python"), [
-      "-I", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
+      "-IB", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
       "--state-dir", stateDirectory, "--ssh-provider", sshProvider,
+      ...(app.isPackaged ? ["--allow-stop-for-update"] : []),
       ...(settings ? ["--connection-setup", settings.host, String(settings.remote_port)] : []),
     ], { timeout: 42000, maxBuffer: 4096 }));
   } catch (error) {
@@ -74,10 +80,12 @@ async function prepareConsole(settings) {
     const status = connectionView(JSON.parse(stdout));
     if (status.state !== "setup_required") throw new Error("TeamUp could not read the setup result.");
     const endpoint = {setupStatus: status};
+    lastEndpoint = endpoint;
     publishConnection(endpoint, status);
     return endpoint;
   }
   const endpoint = parseConsoleEndpoint(stdout);
+  lastEndpoint = endpoint;
   const status = await requestPrivateConnection(endpoint).catch(() => null);
   if (status) publishConnection(endpoint, status);
   void desktopLogin.restore(endpoint);
@@ -89,6 +97,7 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
+  if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
   if (!endpointPromise) {
     const pending = prepareConsole();
     endpointPromise = pending;
@@ -108,6 +117,7 @@ function setupConnection(settings) {
   if (setupPending) return setupPending;
   setupPending = (async () => {
     const before = await getEndpoint();
+    if (!before) return {state: "unavailable"};
     if (!before.setupStatus) return readConnection(before);
     const endpoint = await prepareConsole(settings);
     endpointPromise = Promise.resolve(endpoint);
@@ -120,7 +130,7 @@ function setConnectionIntent(intent) {
   const previous = connectionAction ?? Promise.resolve();
   const pending = previous.catch(() => {}).then(async () => {
     const endpoint = await getEndpoint();
-    if (endpoint.setupStatus || !endpoint.loginSocket) return {state: "unmanaged"};
+    if (!endpoint || endpoint.setupStatus || !endpoint.loginSocket) return {state: "unmanaged"};
     if (intent === "disconnected") {
       showAdminMenu(false);
       adminWindow.close();
@@ -179,6 +189,7 @@ async function openConsole() {
 }
 
 function showConsole() {
+  if (preparingUpdate) return;
   if (window) {
     if (window.isMinimized()) window.restore();
     window.show();
@@ -201,6 +212,42 @@ async function forgetSavedCredentials() {
       message: "TeamUp could not remove saved credentials from Keychain.",
     });
   }
+}
+
+async function prepareForUpdate() {
+  if (preparingUpdate) return;
+  preparingUpdate = true;
+  let cached;
+  let endpoint;
+  try {
+    if (setupPending) await setupPending;
+    cached = endpointPromise;
+    endpoint = unconfirmedUpdate ?? await cached ?? lastEndpoint;
+    const ready = endpoint?.setupStatus ||
+      await requestUpdateStop(endpoint, {retry: Boolean(unconfirmedUpdate)});
+    unconfirmedUpdate = null;
+    if (ready) {
+      resetEndpoint(cached);
+      app.quit();
+      return;
+    }
+    await dialog.showMessageBox({
+      type: "info",
+      message: "TeamUp cannot stop this Client for an update.",
+      detail: "Quit TeamUp and stop the Client with its original launcher before you replace the app.",
+    });
+  } catch (error) {
+    if (error instanceof UpdateStopUnconfirmed) {
+      unconfirmedUpdate = endpoint;
+      resetEndpoint(cached);
+    }
+    await dialog.showMessageBox({
+      type: "warning",
+      message: "TeamUp could not confirm the Client stopped.",
+      detail: "Try again before replacing the app.",
+    });
+  }
+  preparingUpdate = false;
 }
 
 function showAdminMenu(visible) {
@@ -269,6 +316,7 @@ if (!app.requestSingleInstanceLock()) {
         {label: app.name, submenu: [
           {role: "about"},
           {label: "Forget Saved Credentials", click: forgetSavedCredentials},
+          {label: "Prepare for Update", click: prepareForUpdate, visible: app.isPackaged},
           {type: "separator"},
           {role: "services"},
           {type: "separator"},

@@ -1,7 +1,8 @@
-const { readFile } = require("node:fs/promises");
+const { lstat, readFile } = require("node:fs/promises");
 const http = require("node:http");
 const { join } = require("node:path");
 const { Readable } = require("node:stream");
+const { setTimeout: wait } = require("node:timers/promises");
 
 const CONSOLE_ORIGIN = "teamup://console";
 const CONSOLE_URL = CONSOLE_ORIGIN + "/";
@@ -161,6 +162,54 @@ async function connectionRequest(request, target, getEndpoint, connection) {
     return failure(400, "invalid_request");
   }
   return Response.json(await connection.setIntent(body.intent), {headers});
+}
+
+class UpdateStopUnconfirmed extends Error {
+  constructor(cause) {
+    super("The Client did not stop before the update deadline.", {cause});
+    this.name = "UpdateStopUnconfirmed";
+  }
+}
+
+async function updateEndpointClosed(socketPath) {
+  try {
+    await lstat(socketPath);
+    return false;
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+}
+
+async function requestUpdateStop(endpoint, {retry = false, timeoutMs = 10000} = {}) {
+  if (!endpoint?.loginSocket) return false;
+  if (await updateEndpointClosed(endpoint.loginSocket)) return retry;
+
+  const target = new URL("/api/connection/stop-for-update", CONSOLE_URL);
+  let interruption;
+  try {
+    const response = await forward(new Request(target, {method: "POST"}), target, endpoint, true);
+    if (response.status === 404) {
+      await response.body?.cancel();
+      return false;
+    }
+    const result = await response.json();
+    if (!response.ok || result.state !== "stopping") {
+      throw new Error("The Client could not prepare for the update.");
+    }
+  } catch (error) {
+    interruption = error;
+  }
+
+  // Shutdown may have started even if the response was interrupted. Only the
+  // original private generation can confirm completion.
+  const deadline = performance.now() + timeoutMs;
+  while (!await updateEndpointClosed(endpoint.loginSocket)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new UpdateStopUnconfirmed(interruption);
+    await wait(Math.min(100, remaining));
+  }
+  return true;
 }
 
 async function requestPrivateLogin(endpoint, credentials, signal, grant) {
@@ -327,4 +376,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView, requestUpdateStop, UpdateStopUnconfirmed };

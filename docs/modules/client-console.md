@@ -28,6 +28,8 @@ The private desktop listener provides `GET /api/connection` and `POST /api/conne
 
 See the [approved design](../superpowers/specs/2026-11-30-managed-ssh-connection-design.md) for the ownership model and verification scope.
 
+The [macOS Client package](macos-client-package.md) ships the matching Client runtime and local MCP command, using the same profile and attachment paths.
+
 ## Windows desktop app (WSL2)
 
 On Windows x64 the Electron window runs on Windows and the Client runs in WSL2. Its desktop code, installer and packaging live in `client/windows-wsl/desktop/`, with tests mirrored under `tests/client/windows-wsl/desktop/`, as requested by the [desktop owner](https://github.com/Jianyu010/TeamUp/pull/53#issuecomment-7180173760). `client/windows/` is reserved for a native Windows Client. The Windows package uses the shared Python Client's console renderer and existing console API; it does not extend their authorization or operation contracts. See the [Windows build and launch instructions](../../client/windows-wsl/desktop/README.md).
