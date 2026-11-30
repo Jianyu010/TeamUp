@@ -177,3 +177,33 @@ test("a manual retry reuses the exact confirmed release and UUID", async () => {
   assert.deepEqual(calls[3], calls[1]);
   assert.equal(get("serverUpdateRetry").hidden, true);
 });
+
+test("a retry conflict keeps the original receipt pending until the worker accepts it", async () => {
+  const {calls, get, click, poll, view} = harness([
+    overview(),
+    {status: 0, payload: null},
+    overview({releases: [dev]}),
+    {status: 409, payload: {error: {code: "conflict"}}},
+    overview({releases: [dev]}),
+    overview({releases: [dev], job}),
+  ]);
+  await view.open();
+  get("serverUpdateTarget").value = final.release_id;
+  await click("serverUpdateReview");
+  await click("serverUpdateConfirm");
+  await poll();
+  await click("serverUpdateRetry");
+  assert.deepEqual(calls[3], calls[1]);
+  assert.equal(calls.length, 4, "a retry conflict must keep polling the original job");
+  assert.equal(get("serverUpdateTarget").disabled, true);
+  assert.equal(get("serverUpdateRetry").hidden, true);
+  await poll();
+  assert.equal(get("serverUpdateRetry").hidden, false);
+  await poll();
+  assert.match(get("serverUpdateStatus").textContent, /queued/i);
+  assert.equal(get("serverUpdateRetry").hidden, true);
+  assert.deepEqual(calls.slice(4).map(({url, method}) => ({url, method})), [
+    {url: base + "?job_id=" + jobId, method: "GET"},
+    {url: base + "?job_id=" + jobId, method: "GET"},
+  ]);
+});

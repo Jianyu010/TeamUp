@@ -202,7 +202,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     els.review.focus();
   });
 
-  async function submit() {
+  async function submit({retry = false} = {}) {
     clearTimer();
     retryReady = false;
     watchedJobId = attempt.job_id;
@@ -212,7 +212,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
       if (status === 202 && payload?.job) {
         attempt = null;
         els.status.textContent = jobText(payload.job);
-      } else if (status >= 400 && status < 500) {
+      } else if (!retry && status >= 400 && status < 500) {
         watchedJobId = null;
         attempt = null;
         const text = status === 409 ? "The release or Server state changed. Review the available releases."
@@ -220,6 +220,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
         await refresh(text);
         return;
       } else {
+        // A rejected retry cannot settle the receipt from the original request.
         els.status.textContent = "Waiting to recover the update status…";
       }
       poll();
@@ -234,7 +235,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
 
   els.retry.addEventListener("click", () => {
     if (!active || busy || !retryReady || !attempt) return;
-    return submit();
+    return submit({retry: true});
   });
 
   return {open, close, refresh};
