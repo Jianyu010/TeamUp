@@ -43,12 +43,19 @@ def view_on_next_frame(card, *, entering=False):
     """Read the DOM at the first paint opportunity after the room gesture."""
     return card.evaluate(
         """async (card, entering) => {
+          const room = card.dataset.room;
+          // Workspace polling can replace a card between locator resolution and this callback.
+          const current = document.querySelector('#rooms button[data-room="' + CSS.escape(room) + '"]');
+          if (!current) throw new Error("Room card disappeared: " + room);
           const started = performance.now();
-          if (entering) card.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
-          else card.click();
+          if (entering) current.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+          else current.click();
           return new Promise(resolve => requestAnimationFrame(() => {
             resolve({
               milliseconds: performance.now() - started,
+              displayedRoom: document.querySelector("#room-id").value,
+              page: document.querySelector("#stage").dataset.page,
+              connection: document.querySelector("#connection").textContent,
               messages: Array.from(document.querySelectorAll("#messages .message-content > p"),
                 text => text.textContent.split("\\n", 1)[0]).join("\\n"),
               messageCount: document.querySelector("#messages").childElementCount,

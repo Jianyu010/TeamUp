@@ -379,12 +379,14 @@ def test_expanded_history_expires_while_the_other_room_is_open():
         view_on_next_frame(room_card(page, BETA))
         page.clock.fast_forward(25_000)
         earlier = view_on_next_frame(room_card(page, ALPHA))
+        assert earlier["displayedRoom"] == ALPHA, earlier
         assert earlier["messageCount"] == 40
         assert earlier["members"] == {"peer-Alpha": "online"}
 
         view_on_next_frame(room_card(page, BETA))
         page.clock.fast_forward(31_000)
         painted = view_on_next_frame(room_card(page, ALPHA))
+        assert painted["displayedRoom"] == ALPHA, painted
         assert painted["messageCount"] == 20
         assert "Alpha message 01" not in painted["messages"]
         assert "Alpha message 40" in painted["messages"]

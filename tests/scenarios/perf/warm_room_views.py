@@ -259,7 +259,14 @@ def _browser_until(page, test, *, timeout=35, message):
 
 def _switch(page, room, *, first=False):
     painted = view_on_next_frame(room_card(page, room), entering=first)
-    assert painted["messages"] and painted["members"], f"Empty first frame for {room}"
+    assert painted["displayedRoom"] == room and painted["page"] == "room", (
+        f"Switch to {room} left {painted['displayedRoom']} open on the {painted['page']} page "
+        f"({painted['connection']})"
+    )
+    assert painted["messages"] and painted["members"], (
+        f"Empty first frame for {room} ({painted['connection']}, {painted['messageCount']} messages, "
+        f"{len(painted['members'])} members)"
+    )
     return painted
 
 
