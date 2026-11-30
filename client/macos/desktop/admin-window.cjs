@@ -28,7 +28,7 @@ const adminReads = new Set([
   "/v1/console/maintenance/logs",
   "/v1/console/rooms",
 ]);
-const adminRoomRead = /^\/v1\/console\/rooms\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:\/(?:load|timeline|transcript))?$/i;
+const adminRoomRead = /^\/v1\/console\/rooms\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:\/(?:load|log|timeline|transcript))?$/i;
 const adminAccountWrite = /^\/v1\/console\/accounts\/[a-z][a-z0-9_-]{2,63}\/(?:password|disable)$/;
 
 function allowsAdminRequest(landing, {url, method, resourceType, initiatorOrigin}) {

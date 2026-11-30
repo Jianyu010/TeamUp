@@ -21,6 +21,9 @@ test("the Admin renderer can use the Server console and its published account op
   assert.equal(allows(server + "/v1/console/accounts/new-user/password", "xhr", {method: "POST"}), true);
   assert.equal(allows(server + "/v1/console/accounts/new-user/disable", "xhr", {method: "POST"}), true);
   assert.equal(allows(server + "/v1/console/rooms/a46eb709-3df1-4c7b-9640-34f28c26615d/timeline?after=25", "xhr"), true);
+  assert.equal(allows(server + "/v1/console/rooms/a46eb709-3df1-4c7b-9640-34f28c26615d/log?after=0&limit=50", "xhr"), true);
+  assert.equal(allows(server + "/v1/console/rooms/a46eb709-3df1-4c7b-9640-34f28c26615d/logs", "xhr"), false);
+  assert.equal(allows(server + "/v1/console/rooms/a46eb709-3df1-4c7b-9640-34f28c26615d/log", "xhr", {method: "POST"}), false);
   assert.equal(allows(server + "/v1/console/accounts", "xhr", {initiatorOrigin: ci}), false);
   assert.equal(allows(server + "/v1/console/accounts", "xhr", {method: "DELETE"}), false);
   assert.equal(allows(server + "/v1/members", "xhr", {method: "POST"}), false);
