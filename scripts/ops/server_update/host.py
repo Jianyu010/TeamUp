@@ -214,13 +214,7 @@ class Host:
     def switch(self, release: Path) -> None:
         if not release.is_dir() or release.resolve().parent != self.releases.resolve():
             raise ValueError("attempted to select a release outside the installation")
-        with TemporaryDirectory(
-            prefix=".switch-", dir=self.config.install_root
-        ) as workspace:
-            pending = Path(workspace) / "current"
-            pending.symlink_to(release)
-            os.replace(pending, self.current)
-        fsync_directory(self.config.install_root)
+        _publish_symlink(self.current, release)
 
     def version(self) -> str | None:
         return _version(self.config.health_url)
@@ -263,9 +257,7 @@ class Host:
     def stage(self, job: dict) -> Path:
         config = self.config
         asset = job["asset"]
-        release = (
-            self.releases.resolve() / f"{asset['commit'][:12]}-{asset['sha256'][:12]}"
-        )
+        release = self.releases.resolve() / f"{asset['commit'][:12]}-{job['job_id']}"
         env = _STAGING_ENVIRONMENT
         runtime = self._run(
             [
@@ -496,14 +488,27 @@ class Host:
         fsync_directory(database.parent)
         fsync_directory(job_dir)
 
-    def record_release(self, job: dict) -> None:
-        _write_text(
-            self.config.install_root / "REVISION", job["asset"]["commit"] + "\n"
-        )
-        _write_text(
-            self.config.install_root / "previous-release",
-            job["previous_release"] + "\n",
-        )
+    def prepare_release_metadata(self, job: dict) -> None:
+        previous = Path(job["previous_release"])
+        candidate = Path(job["candidate"])
+        _write_text(candidate / "previous-release", str(previous) + "\n")
+        for name in ("REVISION", "previous-release"):
+            alias = self.config.install_root / name
+            target = Path("current") / name
+            if alias.is_symlink() and alias.readlink() == target:
+                continue
+            saved = previous / name
+            if alias.is_file() and not saved.exists():
+                _write_text(saved, alias.read_text())
+            _publish_symlink(alias, target)
+
+
+def _publish_symlink(path: Path, target: Path) -> None:
+    with TemporaryDirectory(prefix=".link-", dir=path.parent) as workspace:
+        pending = Path(workspace) / path.name
+        pending.symlink_to(target)
+        os.replace(pending, path)
+    fsync_directory(path.parent)
 
 
 def _write_text(path: Path, content: str) -> None:

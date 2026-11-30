@@ -207,6 +207,11 @@ def test_jobs_verify_live_version_or_restore_previous_release(
     candidate = settings.install_root / "releases" / "candidate"
     candidate.mkdir()
     current = settings.install_root / "current"
+    revision = settings.install_root / "REVISION"
+    previous_release = settings.install_root / "previous-release"
+    revision.write_text("previous commit\n")
+    previous_release.write_text("earlier release\n")
+    (candidate / "REVISION").write_text(COMMIT + "\n")
     current_version = PREVIOUS_VERSION
     events = []
 
@@ -224,9 +229,14 @@ def test_jobs_verify_live_version_or_restore_previous_release(
         nonlocal current_version
         events.append("start")
         if current.resolve() == previous:
+            assert revision.read_text() == "previous commit\n"
+            assert previous_release.read_text() == "earlier release\n"
             current_version = PREVIOUS_VERSION
-        elif health_passes:
-            current_version = VERSION
+        else:
+            assert revision.read_text() == COMMIT + "\n"
+            assert previous_release.read_text() == str(previous) + "\n"
+            if health_passes:
+                current_version = VERSION
 
     def check_version(want):
         if current_version != want:
@@ -662,3 +672,138 @@ def test_recovery_ready_resumes_start_without_replacing_data(
     service.run_pending()
 
     assert service.jobs.load()["state"] == "rolled_back"
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_remote_http_protocol_errors_are_transport_failures(
+    configuration, monkeypatch, phase
+):
+    from dataclasses import replace
+    from http.client import BadStatusLine, IncompleteRead
+
+    settings, _, entry = configuration
+
+    class BrokenResponse:
+        def open(self, *_args, **_kwargs):
+            if phase == "headers":
+                raise BadStatusLine("not HTTP")
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _length):
+            raise IncompleteRead(b"truncated")
+
+    monkeypatch.setattr(artifact, "build_opener", lambda _: BrokenResponse())
+    service = worker.Worker(
+        replace(settings, catalog=artifact.FEED_URL), architecture=ARCH
+    )
+    assert service.request({"operation": "catalog"}) == {"error": "unavailable"}
+    with pytest.raises(OSError, match="release.*transport"):
+        artifact.verify_and_unpack(entry, None, settings.state_dir, PYTHON)
+
+
+def test_existing_job_retry_does_not_wait_for_catalog_lock(configuration, monkeypatch):
+    settings, _, entry = configuration
+    service = worker.Worker(settings, architecture=ARCH)
+    monkeypatch.setattr(service.host, "version", lambda: PREVIOUS_VERSION)
+    request = {
+        "operation": "submit",
+        "job_id": str(uuid.uuid4()),
+        "release": artifact.identity(entry),
+        "expected_version": PREVIOUS_VERSION,
+    }
+    accepted = service.request(request)["job"]
+    stored = service.jobs.load()
+    service.jobs.save(dict(stored, state="completed", observed_version=VERSION))
+    remote_opened = threading.Event()
+    release_remote = threading.Event()
+
+    def slow_catalog():
+        remote_opened.set()
+        if not release_remote.wait(5):
+            raise TimeoutError()
+        return []
+
+    monkeypatch.setattr(service, "catalog", slow_catalog)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        other = pool.submit(service.request, dict(request, job_id=str(uuid.uuid4())))
+        assert remote_opened.wait(2)
+        try:
+            retry = pool.submit(service.request, request)
+            result = retry.result(timeout=0.5)["job"]
+            assert result["job_id"] == accepted["job_id"]
+            assert result["state"] == "completed"
+        finally:
+            release_remote.set()
+        assert other.result(timeout=2) == {"error": "unknown_target"}
+
+
+@pytest.mark.parametrize("running", ["1.2.3", "1.2.4.dev1", "1.2.10"])
+def test_downgrade_does_not_admit_a_deployment(configuration, monkeypatch, running):
+    settings, _, entry = configuration
+    service = worker.Worker(settings, architecture=ARCH)
+    monkeypatch.setattr(service.host, "version", lambda: running)
+    reply = service.request(
+        {
+            "operation": "submit",
+            "job_id": str(uuid.uuid4()),
+            "expected_version": running,
+            "release": artifact.identity(entry),
+        }
+    )
+    assert reply == {"error": "unknown_target"}
+    assert service.jobs.load() is None
+
+
+def test_staging_keeps_other_installed_releases_for_the_same_artifact(
+    configuration, monkeypatch
+):
+    from types import SimpleNamespace
+
+    settings, _, entry = configuration
+    host = worker.Worker(settings, architecture=ARCH).host
+    old_name = f"{entry['commit'][:12]}-{entry['sha256'][:12]}"
+    retained = host.releases / old_name
+    retained.mkdir()
+    (retained / "keep").touch()
+
+    def unpack(_entry, _mirror, staging, _runtime):
+        wheelhouse = staging / "wheelhouse"
+        wheelhouse.mkdir()
+        wheel = wheelhouse / WHEEL
+        wheel.touch()
+        return wheel
+
+    monkeypatch.setattr(artifact, "verify_and_unpack", unpack)
+    monkeypatch.setattr(
+        host, "_run", lambda *args, **kwargs: SimpleNamespace(stdout=PYTHON)
+    )
+    monkeypatch.setattr(host, "_smoke", lambda *args: None)
+    first = host.stage({"job_id": str(uuid.uuid4()), "asset": entry})
+    (first / "first").touch()
+    second = host.stage({"job_id": str(uuid.uuid4()), "asset": entry})
+
+    assert (retained / "keep").is_file()
+    assert first != second
+    assert (first / "first").is_file()
+
+
+def test_preexisting_queued_downgrade_cannot_reach_staging(configuration, monkeypatch):
+    settings, _, entry = configuration
+    service = worker.Worker(settings, architecture=ARCH)
+    job = _planned_job(service, settings, entry)
+    job.update(state="queued", previous_version="1.2.3")
+    service.jobs.save(job)
+    monkeypatch.setattr(service.host, "version", lambda: "1.2.3")
+    monkeypatch.setattr(
+        service.host, "stage", lambda _: pytest.fail("downgrade staged")
+    )
+
+    service.run_pending()
+
+    assert service.jobs.load()["failure"] == "unknown_target"

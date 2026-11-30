@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 import tarfile
+from contextlib import contextmanager
+from http.client import HTTPException
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -101,13 +103,23 @@ def _valid_asset(asset: object, architecture: str, development: bool) -> bool:
     )
 
 
+class ArtifactTransportError(OSError):
+    """The release transport could not provide a valid protocol response."""
+
+
+@contextmanager
+def _remote(url: str, timeout: int):
+    try:
+        with build_opener(ReleaseRedirect()).open(url, timeout=timeout) as response:
+            yield response
+    except HTTPException as exc:
+        raise ArtifactTransportError("release HTTP transport failed") from exc
+
+
 def read_catalog(source: str, architecture: str) -> list[dict]:
-    opener = build_opener(ReleaseRedirect())
     with (
-        opener.open(source, timeout=3)
-        if source == FEED_URL
-        else Path(source).open("rb") as stream
-    ):
+        _remote(source, timeout=3) if source == FEED_URL else Path(source).open("rb")
+    ) as stream:
         payload = stream.read(MAX_CATALOG_BYTES + 1)
     if len(payload) > MAX_CATALOG_BYTES:
         raise ValueError("release catalog size limit exceeded")
@@ -138,13 +150,13 @@ def _download(asset: dict, mirror: Path | None, destination: Path) -> None:
     source = (
         (mirror / asset_name(asset["version"], asset["architecture"])).open("rb")
         if mirror is not None
-        else build_opener(ReleaseRedirect()).open(asset["url"], timeout=15)
+        else _remote(asset["url"], timeout=15)
     )
     digest = hashlib.sha256()
     expected_size = asset["size_bytes"]
     size = 0
-    with source, destination.open("wb") as output:
-        while chunk := source.read(min(1024 * 1024, expected_size - size + 1)):
+    with source as stream, destination.open("wb") as output:
+        while chunk := stream.read(min(1024 * 1024, expected_size - size + 1)):
             size += len(chunk)
             if size > expected_size:
                 raise ValueError("release artifact size differs from catalog")

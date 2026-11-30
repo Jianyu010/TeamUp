@@ -107,6 +107,15 @@ def _blocked(job: dict) -> bool:
     )
 
 
+def _version_order(version: str) -> tuple:
+    base, development, build = version.partition(".dev")
+    return (
+        tuple(int(part) for part in base.split(".")),
+        not development,
+        int(build or 0),
+    )
+
+
 def wait_for_notice(starts_at: str) -> None:
     while (
         remaining := (
@@ -171,22 +180,33 @@ class Worker:
             return _error("unavailable")
         return _error("bad_request")
 
+    def _existing_submission(self, request: dict) -> dict | None:
+        existing = self.jobs.load(request["job_id"])
+        if existing is None:
+            return None
+        if (
+            existing["release"] == request["release"]
+            and existing["previous_version"] == request["expected_version"]
+        ):
+            return _receipt(existing)
+        return _error("job_conflict")
+
     def _submit(self, request: dict) -> dict:
         job_id = request["job_id"]
         release = request["release"]
         expected_version = request["expected_version"]
+        existing = self._existing_submission(request)
+        if existing is not None:
+            return existing
         with self._submissions:
-            existing = self.jobs.load(job_id)
+            existing = self._existing_submission(request)
             if existing is not None:
-                if (
-                    existing["release"] == release
-                    and existing["previous_version"] == expected_version
-                ):
-                    return _receipt(existing)
-                return _error("job_conflict")
+                return existing
             latest = self.jobs.load()
             if latest is not None and _blocked(latest):
                 return _error("busy")
+            if _version_order(release["version"]) <= _version_order(expected_version):
+                return _error("unknown_target")
             asset = next(
                 (
                     record
@@ -195,7 +215,7 @@ class Worker:
                 ),
                 None,
             )
-            if asset is None or release["version"] == expected_version:
+            if asset is None:
                 return _error("unknown_target")
             running_version = self.host.version()
             if running_version is None:
@@ -279,6 +299,10 @@ class Worker:
             if self.host.current_release() != Path(job["previous_release"]):
                 raise HostFailure("stale_version")
 
+            stage = "release_record_failed"
+            self.host.prepare_release_metadata(job)
+            if datetime.now(UTC) >= datetime.fromisoformat(job["ends_at"]):
+                raise HostFailure("notice_failed")
             self._save(job, state="restarting", phase="stopping")
             stage = "service_stop_failed"
             self.host.stop()
@@ -291,8 +315,6 @@ class Worker:
             self.host.start()
             stage = "health_failed"
             self.host.verify(job["release"]["version"])
-            stage = "release_record_failed"
-            self.host.record_release(job)
         except (
             OSError,
             ValueError,
@@ -316,8 +338,11 @@ class Worker:
             self._terminal(job, "completed")
 
     def _check_prior_version(self, job: dict) -> None:
-        if self.host.version() != job["previous_version"]:
+        previous = job["previous_version"]
+        if self.host.version() != previous:
             raise HostFailure("stale_version")
+        if _version_order(job["release"]["version"]) <= _version_order(previous):
+            raise HostFailure("unknown_target")
 
     def _reconcile(self, job: dict, failure: str = "interrupted") -> None:
         candidate = Path(job["candidate"])
@@ -331,7 +356,6 @@ class Worker:
                 and current == candidate
                 and self.host.version() == job["release"]["version"]
             ):
-                self.host.record_release(job)
                 self._terminal(job, "completed")
                 return
             if job["phase"] != "recovery_ready":
