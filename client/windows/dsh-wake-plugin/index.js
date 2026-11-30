@@ -56,8 +56,17 @@ async function readJsonBody(req) {
 function writeStateAtomically(statePath, state) {
   mkdirSync(dirname(statePath), { recursive: true });
   const tmpPath = `${statePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  renameSync(tmpPath, statePath);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, statePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error if temp file was never created.
+    }
+    throw error;
+  }
 }
 
 function cleanupStateIfOwned(statePath, token) {
@@ -141,15 +150,21 @@ export async function startWakeBridge(
   });
 
   const actualPort = server.address().port;
-  const wakeUrl = `http://${host}:${actualPort}/wake`;
-  writeStateAtomically(statePath, {
-    version: 1,
-    lifecycleStatus: 'running',
-    pid: process.pid,
-    port: actualPort,
-    url: wakeUrl,
-    token,
-  });
+  const hostPart = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const wakeUrl = `http://${hostPart}:${actualPort}/wake`;
+  try {
+    writeStateAtomically(statePath, {
+      version: 1,
+      lifecycleStatus: 'running',
+      pid: process.pid,
+      port: actualPort,
+      url: wakeUrl,
+      token,
+    });
+  } catch (error) {
+    await new Promise((resolve) => server.close(() => resolve()));
+    throw error;
+  }
 
   let closed = false;
   async function close() {

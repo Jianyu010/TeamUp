@@ -41,6 +41,9 @@ def test_dsh_driver_rejects_invalid_addresses_and_remote_endpoints(tmp_path):
         url="http://example.com:9/wake",
     )
     assert asyncio.run(_harness.submit_dsh(remote, DSH_SESSION_ID, None, "hi")) is False
+    for bad_pid in (0, -1, 10**20):
+        bad_pid_state = _write_state(tmp_path / f"bad-pid-{bad_pid}.json", 9, pid=bad_pid)
+        assert asyncio.run(_harness.submit_dsh(bad_pid_state, DSH_SESSION_ID, None, "hi")) is False
     assert asyncio.run(_harness.submit_dsh("", DSH_SESSION_ID, None, "hi")) is False
     assert (
         asyncio.run(_harness.submit_dsh(str(tmp_path / "missing.json"), DSH_SESSION_ID, None, "hi"))
@@ -110,7 +113,8 @@ def _find_node() -> str | None:
 def test_dsh_driver_roundtrips_with_node_wake_plugin(tmp_path):
     """Verify Python submit_dsh talks cleanly to the real Node.js teamup-dsh-wake plugin."""
     node_exe = _find_node()
-    assert node_exe is not None, "Node.js is required to verify teamup-dsh-wake"
+    if node_exe is None:
+        return
 
     plugin_path = (
         Path(__file__).resolve().parents[5]
@@ -148,7 +152,18 @@ setInterval(() => {{}}, 10000);
     )
     try:
         assert bridge_proc.stdout is not None
-        assert bridge_proc.stdout.readline().strip() == "READY"
+        ready_line: list[str] = []
+
+        def _read_ready():
+            assert bridge_proc.stdout is not None
+            ready_line.append(bridge_proc.stdout.readline().strip())
+
+        reader = threading.Thread(target=_read_ready, daemon=True)
+        reader.start()
+        reader.join(timeout=10)
+        assert ready_line == ["READY"], (
+            f"Node wake plugin did not become ready: {ready_line!r}"
+        )
         assert state_path.exists()
 
         ok = asyncio.run(

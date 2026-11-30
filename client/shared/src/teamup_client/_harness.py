@@ -1,6 +1,7 @@
 """Harness drivers: hand one already-authorized request to a live session."""
 
 import asyncio
+import ctypes
 import json
 import os
 import re
@@ -206,9 +207,39 @@ async def submit_kimi(state_path, address, token, text):
 def default_dsh_state(environ=None):
     env = os.environ if environ is None else environ
     dsh_home = env.get("DSH_HOME")
-    if dsh_home:
-        return str(Path(dsh_home) / "teamup-wake.state.json")
-    return str(DSH_STATE)
+    candidate = Path(dsh_home) / "teamup-wake.state.json" if dsh_home else DSH_STATE
+    return str(candidate) if candidate.is_file() else ""
+
+
+def _pid_alive(pid):
+    """True when process `pid` is currently running."""
+    if pid <= 0 or pid > 2**31 - 1:
+        return False
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> alive
+        try:
+            exit_code = ctypes.c_uint32()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
 
 
 def _dsh_endpoint(state_path):
@@ -232,9 +263,11 @@ def _dsh_endpoint(state_path):
         and url.username is None and url.password is None
         and type(port) is int and 1 <= port <= 65535
         and url.port == port
-        and type(pid) is int and pid > 0
+        and type(pid) is int and 0 < pid <= 2**31 - 1
     ):
         raise ValueError("Invalid DSH wake endpoint")
+    if not _pid_alive(pid):
+        raise ValueError("DSH wake process is not running")
     return url.geturl(), token
 
 
@@ -257,7 +290,7 @@ async def submit_dsh(state_path, address, token, text):
                 headers={"Authorization": f"Bearer {bearer}"},
                 json={"sessionId": address, "text": text},
             )
-    except httpx.ConnectError:
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
         return False
     except (httpx.TimeoutException, httpx.HTTPError):
         return None
@@ -357,7 +390,12 @@ def drivers(codex_command, kimi_state="", antigravity_command=(), dsh_state=""):
     if antigravity_command:
         available["antigravity"] = partial(submit_antigravity, tuple(antigravity_command))
     if dsh_state:
-        available["dsh"] = partial(submit_dsh, dsh_state)
+        try:
+            _dsh_endpoint(dsh_state)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            pass
+        else:
+            available["dsh"] = partial(submit_dsh, dsh_state)
     return available
 
 
