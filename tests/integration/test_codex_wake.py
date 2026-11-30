@@ -226,7 +226,10 @@ async def run_codex_wake(root, port):
             await until(lambda: len(b.desktop_notices()) == shown + 1)
             await asyncio.sleep(1)
             assert codex.calls() == []
-            assert b.harness_states()[quiet["message_id"]] == {"not_allowed"}
+            # The notice row exists before its harness state is recorded.
+            await until(
+                lambda: b.harness_states().get(quiet["message_id"]) == {"not_allowed"}
+            )
 
             b.owner(
                 "wake",
@@ -292,8 +295,9 @@ async def run_codex_wake(root, port):
 
             # A mention of the other thread, which has no permission, runs nothing.
             other = await mention(tester, "other", "Tester ping")
-            await until(lambda: b.harness_states().get(other["message_id"]))
-            assert b.harness_states()[other["message_id"]] == {"not_allowed"}
+            await until(
+                lambda: b.harness_states().get(other["message_id"]) == {"not_allowed"}
+            )
 
             # A failing CLI is recorded as failed and not retried.
             codex.exit_with(1)
