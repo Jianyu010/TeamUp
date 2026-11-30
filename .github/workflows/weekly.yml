@@ -27,7 +27,7 @@ jobs:
     name: 4 · Weekly
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, e2e]
-    timeout-minutes: 155
+    timeout-minutes: 175
     permissions:
       contents: read
     env:
@@ -68,7 +68,9 @@ jobs:
         continue-on-error: true
         run: uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json 2>&1 | tail -60
       - name: Large-scale model-free pressure and recovery
-        timeout-minutes: 35
+        # NP-19 and NP-21 alone may use 18 and 20 minutes of deadlines; a step cut off
+        # mid-benchmark kills the Server under it and reports a false Server error.
+        timeout-minutes: 55
         continue-on-error: true # the report keeps the verdict of each check
         run: uv run --no-sync python -m tests.scenarios.perf --suite weekly 2>&1 | tail -80
       - name: Summary
