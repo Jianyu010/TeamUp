@@ -9,7 +9,12 @@ from ._config import ConfigError, read_config
 from ._protocol import RESPONSE_LIMIT, decode_json, is_string, is_uuid
 from .ipc import ClientError, call
 
-HARNESS_NAMES = {"codex": "Codex", "claude-code": "Claude", "antigravity": "Antigravity"}
+HARNESS_NAMES = {
+    "codex": "Codex",
+    "claude-code": "Claude",
+    "antigravity": "Antigravity",
+    "dsh": "DSH",
+}
 
 
 def _workspace_contains(workspace: Path | None, cwd: object) -> bool:

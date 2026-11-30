@@ -355,6 +355,17 @@ def antigravity_session(environ=os.environ) -> dict[str, str] | None:
     return None
 
 
+def dsh_session(environ=os.environ) -> dict[str, str] | None:
+    """DeepSeek Harness Desktop identifies a session by its session ID."""
+    session_id = (
+        environ.get("TEAMUP_DSH_SESSION")
+        or environ.get("DSH_SESSION_ID")
+    )
+    if session_id:
+        return {"id": session_id, "kind": "dsh"}
+    return None
+
+
 async def hold_attachment(
     socket_path: str,
     binding_key: str,
@@ -409,6 +420,7 @@ def create_mcp(
     *,
     kimi: dict[str, str] | None = None,
     antigravity: dict[str, str] | None = None,
+    dsh: dict[str, str] | None = None,
     require_claude_session: bool = False,
 ) -> Server:
     server = Server(
@@ -492,7 +504,13 @@ def create_mcp(
                     "Claude Code did not provide a session ID. Reconnect TeamUp from a "
                     "local Claude Code version that provides CLAUDE_CODE_SESSION_ID.",
                 )
-            session = claude or kimi or antigravity or codex_session(server.request_context.meta)
+            session = (
+                claude
+                or kimi
+                or antigravity
+                or dsh
+                or codex_session(server.request_context.meta)
+            )
             result = await call(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
@@ -523,6 +541,7 @@ async def serve(socket_path: str, binding_key: str) -> None:
         claude,
         kimi=kimi_session(),
         antigravity=antigravity_session(),
+        dsh=dsh_session(),
         require_claude_session=bool(os.getenv("CLAUDECODE") or address or token),
     )
     holder = (
