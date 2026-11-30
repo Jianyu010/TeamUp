@@ -234,9 +234,12 @@ async def submit_antigravity(command, address, token, text):
         if sys.platform == "win32"
         else {}
     )
+    argv = list(command)
+    if sys.platform == "win32" and argv[0].lower().endswith((".bat", ".cmd")):
+        argv = ["cmd.exe", "/c", *argv]
     try:
         process = await asyncio.create_subprocess_exec(
-            *command,
+            *argv,
             "send-message",
             "--title=TeamUp mention",
             address,

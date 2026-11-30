@@ -139,9 +139,16 @@ async function inbox() {
     rule:state.rule,
     delivery:state.delivery,
     defaultTarget,
-    antigravityReady: Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && resolveAntigravityCommand(antigravity)),
+    antigravityReady: isAntigravityReady(),
     error:lastError,
   };
+}
+function isAntigravityReady() {
+  return Boolean(
+    process.env.ANTIGRAVITY_LS_ADDRESS &&
+      process.env.ANTIGRAVITY_CSRF_TOKEN &&
+      resolveAntigravityCommand(antigravity, process.env, { checkExists: true }),
+  );
 }
 async function messageFor(notice) {
   if (!uuid.test(notice.room_id) || !Number.isSafeInteger(notice.message_id) || notice.message_id<1) throw new Error('仅支持房间定向 @');
@@ -151,7 +158,7 @@ async function messageFor(notice) {
   if (!message) throw new Error('消息无法读取或不再属于此成员');
   return message;
 }
-async function deliver(notice, thread, target = defaultTarget) {
+async function deliver(notice, thread, target = 'codex') {
   if (!['codex', 'antigravity'].includes(target)) throw new Error('不支持的目标客户端');
   if (!uuid.test(thread)) throw new Error(target === 'antigravity' ? '请选择明确的 Antigravity 会话' : '请选择明确的 Codex 会话');
   if (!Number.isSafeInteger(notice.event_id) || notice.event_id<1) throw new Error('通知 ID 无效');
@@ -188,7 +195,11 @@ async function processNotices() {
     const rule=state.rule;
     const senderMatch = rule.sender === '*' || notice.sender_member_id === rule.sender;
     if (notice.room_id===rule.room && senderMatch) {
-      await deliver(notice, rule.thread, rule.target ?? defaultTarget);
+      try {
+        await deliver(notice, rule.thread, rule.target ?? 'codex');
+      } catch (error) {
+        lastError = error.message;
+      }
     }
     state.cursor=notice.event_id;
     await save();
@@ -250,7 +261,7 @@ const app=createServer(async (req,res) => {
         const [data]=await mcp([['teamup_notifications',{after:event-1,limit:1}]]);
         const notice=data.notifications.find(n=>n.event_id===event);
         if (!notice) throw new Error('找不到此通知');
-        return deliver(notice,thread,target ?? defaultTarget);
+        return deliver(notice,thread,target ?? 'codex');
       });
       return json(res,200,{result});
     }
@@ -259,10 +270,13 @@ const app=createServer(async (req,res) => {
       await serial(async()=>{
         if (rule.enabled) {
           const {recent,latest,rooms,members}=await inbox();
-          const target = rule.target ?? defaultTarget;
+          const target = rule.target ?? 'codex';
           const validSender = rule.sender === '*' || members.some(m=>m.member_id===rule.sender);
           if (!['codex','antigravity'].includes(target)||!rooms.some(r=>r.room_id===rule.room)||!validSender||
               !uuid.test(rule.thread)) throw new Error('请先选择客户端、会话、房间和发送人');
+          if (target === 'antigravity' && !isAntigravityReady()) {
+            throw new Error('Antigravity Sidecar 未就绪（缺少 LS 地址、CSRF Token 或可执行文件）');
+          }
           state.cursor=Math.max(state.cursor,latest,...recent.map(n=>n.event_id));
           state.rule={target,thread:rule.thread,room:rule.room,sender:rule.sender};
         } else state.rule=null;

@@ -46,14 +46,14 @@ function render(data) {
   options('room',[...roomNames]);
   options('sender',[['*','全部成员 (*)'],...[...memberNames].map(([id,name])=>[id,`${name} · ${id.slice(0,8)}`])]);
   if(data.rule) {
-    if(!at('target').dataset.touched) at('target').value=data.rule.target||data.defaultTarget||'codex';
+    if(!at('target').dataset.touched) at('target').value=data.rule.target||'codex';
     if(!at('thread').value) at('thread').value=data.rule.thread;
     if(!at('room').value) at('room').value=data.rule.room;
     if(!at('sender').value) at('sender').value=data.rule.sender;
   } else if(!at('target').dataset.touched && data.defaultTarget) {
     at('target').value=data.defaultTarget;
   }
-  const activeTarget=data.rule?.target||data.defaultTarget||'codex';
+  const activeTarget=data.rule?(data.rule.target||'codex'):(data.defaultTarget||'codex');
   const targetLabel=activeTarget==='antigravity'?'Antigravity':'Codex';
   at('rule').textContent=data.rule?`自动投递已启用 (${targetLabel}) · ${roomNames.get(data.rule.room)||data.rule.room} · ${senderLabel(data.rule.sender)}`:'自动投递已关闭';
   const agyHint=data.antigravityReady?' · Antigravity Sidecar 已就绪':'';

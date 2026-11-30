@@ -1,26 +1,37 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
+import { win32 as pathWin32 } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-export function resolveAntigravityCommand(profileExe, env = process.env) {
+export function resolveAntigravityCommand(
+  profileExe,
+  env = process.env,
+  { checkExists = false } = {},
+) {
   if (typeof profileExe === 'string' && profileExe) {
-    if (!isAbsolute(profileExe)) {
+    if (!pathWin32.isAbsolute(profileExe)) {
       throw new Error('antigravityExe 必须是绝对路径');
     }
-    const base = basename(profileExe).toLowerCase();
+    if (checkExists && !existsSync(profileExe)) {
+      return null;
+    }
+    const base = pathWin32.basename(profileExe).toLowerCase();
     const prefix = base === 'language_server.exe' || base === 'language_server' ? ['agentapi'] : [];
     return { command: profileExe, prefixArgs: prefix };
   }
   const envExe = env.ANTIGRAVITY_AGENTAPI_EXE;
-  if (typeof envExe === 'string' && envExe && isAbsolute(envExe)) {
-    return { command: envExe, prefixArgs: ['agentapi'] };
+  if (typeof envExe === 'string' && envExe && pathWin32.isAbsolute(envExe)) {
+    if (!checkExists || existsSync(envExe)) {
+      const base = pathWin32.basename(envExe).toLowerCase();
+      const prefix = base === 'language_server.exe' || base === 'language_server' ? ['agentapi'] : [];
+      return { command: envExe, prefixArgs: prefix };
+    }
   }
   if (env.LOCALAPPDATA) {
-    const bundled = join(
+    const bundled = pathWin32.join(
       env.LOCALAPPDATA,
       'Programs',
       'antigravity',
@@ -59,7 +70,10 @@ export async function submitToAntigravity(
     conversationId,
     text,
   ];
-  return runner(resolved.command, args, {
+  const isBatch = /\.(?:bat|cmd)$/i.test(resolved.command);
+  const cmd = isBatch ? 'cmd.exe' : resolved.command;
+  const cmdArgs = isBatch ? ['/c', resolved.command, ...args] : args;
+  return runner(cmd, cmdArgs, {
     windowsHide: true,
     timeout,
     maxBuffer: 128 * 1024,
