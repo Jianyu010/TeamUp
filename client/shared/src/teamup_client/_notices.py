@@ -493,6 +493,9 @@ class NoticeStore:
         store never recorded, such as one kept from before the store tracked reads.
         """
         addresses = [(scope, event_id) for event_id in event_ids]
+        if after >= 2**63 - 1:
+            # `page` answers such a cursor with nothing; it names no position to keep.
+            after = 0
         with self._db:
             if addresses or after > 0:
                 self._db.execute(

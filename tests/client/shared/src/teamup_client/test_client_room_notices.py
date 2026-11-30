@@ -401,6 +401,14 @@ def test_notice_recorded_behind_a_returned_event_is_returned_once(tmp_path):
         store.mark_delivered("resumed", [7], after=10)
         assert store.page("resumed", 10, 25) == []
 
+        # A cursor past the last possible event names no position to remember.
+        for beyond in (2**63 - 1, 2**64):
+            assert store.page("beyond", beyond, 25) == []
+            store.mark_delivered("beyond", [], after=beyond)
+        assert store.record("beyond", mention)
+        assert store.page("beyond", 7, 25) == []
+        assert store.page("beyond", 0, 25) == [mention]
+
         # The room notice request returns first and the reader moves past it.
         assert store.record_room_notice("s", at_risk)
         assert store.page("s", 0, 25) == [at_risk]
