@@ -393,6 +393,14 @@ def test_notice_recorded_behind_a_returned_event_is_returned_once(tmp_path):
         assert [row["event_id"] for row in store.page("unread", 0, 25)] == [7, 10]
         assert store.page("unread", 10, 25) == []
 
+        # A reader can hold a cursor the store never recorded, as after an upgrade.
+        assert store.page("resumed", 10, 25) == []
+        store.mark_delivered("resumed", [], after=10)
+        assert store.record("resumed", mention)
+        assert store.page("resumed", 10, 25) == [mention]
+        store.mark_delivered("resumed", [7], after=10)
+        assert store.page("resumed", 10, 25) == []
+
         # The room notice request returns first and the reader moves past it.
         assert store.record_room_notice("s", at_risk)
         assert store.page("s", 0, 25) == [at_risk]

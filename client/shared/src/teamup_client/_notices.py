@@ -486,18 +486,22 @@ class NoticeStore:
                 )
         return rows
 
-    def mark_delivered(self, scope, event_ids):
-        """Record that a read returned these notices to the session."""
+    def mark_delivered(self, scope, event_ids, after=0):
+        """Record that a read from `after` returned these notices to the session.
+
+        The caller's cursor counts as read too: a caller can hold one that this
+        store never recorded, such as one kept from before the store tracked reads.
+        """
         addresses = [(scope, event_id) for event_id in event_ids]
         with self._db:
-            if addresses:
+            if addresses or after > 0:
                 self._db.execute(
                     """
                     INSERT INTO feed_positions (binding_scope, returned_through) VALUES (?, ?)
                     ON CONFLICT (binding_scope) DO UPDATE
                     SET returned_through = max(returned_through, excluded.returned_through)
                     """,
-                    (scope, max(event_ids)),
+                    (scope, max([after, *event_ids])),
                 )
                 self._db.executemany(
                     "DELETE FROM late_notices WHERE binding_scope = ? AND event_id = ?",
