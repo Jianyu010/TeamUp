@@ -506,8 +506,13 @@ def rewind_contact(developer, seconds):
         f"{developer.socket_path.name}.notices.sqlite3"
     )
     with closing(sqlite3.connect(store)) as db, db:
+        scopes = [row[0] for row in db.execute("SELECT binding_scope FROM binding_contacts")]
+        # This developer has one binding; scope the change rather than move every row.
+        assert len(scopes) == 1, scopes
         db.execute(
-            "UPDATE binding_contacts SET last_contact = last_contact - ?", (seconds,)
+            "UPDATE binding_contacts SET last_contact = last_contact - ? "
+            "WHERE binding_scope = ?",
+            (seconds, scopes[0]),
         )
 
 
