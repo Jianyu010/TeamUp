@@ -48,6 +48,7 @@ All successful responses return HTTP 200. Lists start with `after` at 0, default
 
 | Method and path | Request | Success response |
 | --- | --- | --- |
+| `GET /v1/maintenance-notice` | No body. Bearer enrollment-purpose account token. | `{"notice": Notice or null}` with `Cache-Control: no-store`. The [maintenance notice contract](server-maintenance-notices.md) defines the notice shape, outcomes, and expiry. |
 | `POST /v1/members` | Bearer enrollment-purpose account token or configured legacy enrollment key. The JSON contains `harness_instance_id`, `session_key`, `name`, `description`, and `member_token`. The legacy `role_description` field is only for recovering existing bindings. | Member. Resubmitting an active binding with the same token returns its current profile. Resubmitting the binding with a different token or reusing a token from another session returns a conflict. |
 | `GET /v1/members/me` | Bearer member token. | The current Member. |
 | `GET /v1/members?q=...` | Optional substring of a name or responsibility. Defaults to the empty string. | `{"members":[Member]}`. Case-insensitive search returns up to 100 records in stable ID order. |

@@ -19,6 +19,7 @@
   "GET /v1/dms/{dm_id}/messages",
   "GET /v1/events",
   "GET /v1/inbox",
+  "GET /v1/maintenance-notice",
   "GET /v1/members",
   "GET /v1/members/me",
   "GET /v1/members/me/retirement",
