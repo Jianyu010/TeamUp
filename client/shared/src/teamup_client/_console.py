@@ -577,6 +577,8 @@ class ConsoleSession:
             self._observe_preview_board(room, snapshot.get("board", {}).get("version"))
         if path in OFFLINE_VIEWS:
             if state == "unavailable":
+                if path == "/api/room" and self._preview_account_valid() and "limit" in parse_qs(query):
+                    return snapshot
                 self.connection = "connecting"
                 self._previews.suspend()
                 self._view_revision += 1

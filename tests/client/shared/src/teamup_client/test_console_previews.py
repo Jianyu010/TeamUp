@@ -390,6 +390,35 @@ async def open_preview_workspace(cache, reader):
     return console, grant
 
 
+def test_temporary_older_page_failure_keeps_the_desktop_workspace_live(tmp_path):
+    from teamup_client._console_cache import open_console_cache
+
+    async def scenario():
+        reader = PreviewReader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                previous = await console.desktop_previews(grant)
+                query = f"before=20&limit=20&room={reader.room_id}&session={reader.session}"
+
+                async def delayed_page():
+                    return {"state": "unavailable", "messages": []}
+
+                result = await console.desktop_read(reader, "/api/room", query, grant, delayed_page())
+                assert result["state"] == "unavailable"
+                assert not result.get("cached")
+                assert console.connection == "live"
+                assert (await console.desktop_previews(grant))["scopes"] == previous["scopes"]
+
+                reader.auth_error = "unavailable"
+                assert (await console.desktop_workspace(grant))["connection"] == "connecting"
+                assert (await console.desktop_previews(grant))["state"] == "unavailable"
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
 def test_member_denial_fences_held_chat_and_disallows_local_history(tmp_path, monkeypatch):
     from teamup_client import _console
     from teamup_client._console_cache import open_console_cache
