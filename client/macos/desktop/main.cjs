@@ -186,7 +186,9 @@ async function openConsole() {
   consoleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
   consoleWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   consoleWindow.once("ready-to-show", () => consoleWindow.show());
-  await Promise.all([consoleWindow.loadURL(CONSOLE_URL), preparing]);
+  const loading = consoleWindow.loadURL(CONSOLE_URL);
+  if (app.isPackaged) await loading;
+  else await Promise.all([loading, preparing]);
 }
 
 function showConsole() {

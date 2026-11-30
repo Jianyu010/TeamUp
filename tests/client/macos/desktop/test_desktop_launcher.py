@@ -292,3 +292,48 @@ def test_desktop_launcher_reuses_pending_and_active_session(login_server, monkey
                 deadline = monotonic() + 5
                 while client_socket.exists() and monotonic() < deadline:
                     sleep(0.05)
+
+
+def test_legacy_launch_reports_server_unavailable_with_missing_ssh_forward():
+    client = Path(sys.executable).with_name("teamup-client")
+    with TemporaryDirectory(prefix="tu-legacy-", dir="/tmp") as temp:
+        root = Path(temp).resolve()
+        profile = root / "client.json"
+        client_socket = root / "client.sock"
+        profile.write_text(
+            json.dumps(
+                {
+                    "server_url": "http://127.0.0.1:1",
+                    "server_socket": str(root / "absent-ssh.sock"),
+                    "socket_path": str(client_socket),
+                    "enrollment_key": secrets.token_urlsafe(32),
+                    "bindings": [],
+                }
+            )
+        )
+        profile.chmod(0o600)
+        state = root / "launcher"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(LAUNCHER),
+                "--client",
+                str(client),
+                "--config",
+                str(profile),
+                "--state-dir",
+                str(state),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+        assert result.returncode == 1
+        assert not result.stdout
+        assert "The TeamUp Client could not start." in result.stderr
+        (log,) = state.glob("*/client.log")
+        assert "TeamUp Server is unavailable" in log.read_text()
+        assert not client_socket.exists()

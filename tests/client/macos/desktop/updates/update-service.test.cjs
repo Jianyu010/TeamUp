@@ -213,3 +213,26 @@ test("a signed-in Console can check and download while its Server is unavailable
   assert.equal((await request(handle, "/download", {version: "0.4.0"})).status, 200);
   assert.deepEqual(opened, [asset("0.4.0").url]);
 });
+
+test("first-launch SSH setup and update discovery use their own Console routes", async (t) => {
+  const {service} = await fixture(t);
+  let endpointReads = 0;
+  const setupStatus = {state: "setup_required"};
+  const handle = createConsoleHandler(
+    assets,
+    () => {
+      endpointReads++;
+      return {setupStatus};
+    },
+    undefined, undefined, undefined,
+    {status: async (endpoint) => endpoint.setupStatus},
+    service,
+  );
+  const get = (path) => handle(Object.assign(new Request(consoleUrl + path), {initiatorOrigin: consoleUrl}));
+  assert.equal((await (await get("/api/desktop-updates")).json()).update.version, "0.4.0");
+  assert.equal(endpointReads, 0);
+  assert.deepEqual(await (await get("/api/connection")).json(), setupStatus);
+  const workspace = await get("/api/workspace");
+  assert.equal(workspace.status, 503);
+  assert.deepEqual(await workspace.json(), {state: "unavailable"});
+});

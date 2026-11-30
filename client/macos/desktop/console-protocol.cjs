@@ -335,12 +335,23 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
       return updateResponse(updates, update, request, headers);
     }
 
-    const pending = getEndpoint();
-    const refreshesEndpoint = target.pathname === "/api/workspace" || target.pathname === "/api/versions";
+    const isWorkspace = target.pathname === "/api/workspace";
+    const checksAdmin = admin && (target.pathname === "/api/access" || opensAdmin);
+    const refreshesEndpoint = isWorkspace || target.pathname === "/api/versions";
+    let pending;
+    let endpoint;
     try {
-      const endpoint = await pending;
+      pending = getEndpoint();
+      endpoint = await pending;
+    } catch {
+      if (checksAdmin) admin.show(false);
+      if (refreshesEndpoint) resetEndpoint(pending);
+      return failure(503, isWorkspace ? "client_startup_failed" : "unavailable");
+    }
+
+    try {
       if (!endpoint || endpoint.setupStatus) return failure(503, "unavailable");
-      if (admin && (target.pathname === "/api/access" || opensAdmin)) {
+      if (checksAdmin) {
         if (target.search || (opensAdmin && request.body)) return failure(400, "invalid_request");
         const access = await readAdminAccess(endpoint, request.signal);
         admin.show(Boolean(access));
@@ -377,7 +388,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
       }
       return response;
     } catch {
-      if (admin && (target.pathname === "/api/access" || opensAdmin)) admin.show(false);
+      if (checksAdmin) admin.show(false);
       if (refreshesEndpoint) resetEndpoint(pending);
       return failure(503, "unavailable");
     }

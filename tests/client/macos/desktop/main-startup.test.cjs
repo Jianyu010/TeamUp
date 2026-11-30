@@ -1,0 +1,122 @@
+const assert = require("node:assert/strict");
+const {EventEmitter, once} = require("node:events");
+const {mkdtemp, readFile, rm} = require("node:fs/promises");
+const http = require("node:http");
+const {createRequire} = require("node:module");
+const {tmpdir} = require("node:os");
+const {dirname, resolve} = require("node:path");
+const test = require("node:test");
+const {runInNewContext} = require("node:vm");
+
+const main = resolve(__dirname, "../../../../client/macos/desktop/main.cjs");
+const origin = "teamup://console";
+const token = "z".repeat(43);
+
+test("packaged Console opens with a failed launcher and can retry without losing release updates", async (t) => {
+  const directory = await mkdtemp(resolve(tmpdir(), "teamup-startup-test-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const client = http.createServer((request, response) => {
+    assert.equal(request.headers.authorization, "Bearer " + token);
+    response.writeHead(200, {"Content-Type": "application/json"});
+    response.end(JSON.stringify({sessions: [], rooms: []}));
+  });
+  client.listen(0, "127.0.0.1");
+  await once(client, "listening");
+  t.after(() => new Promise((done) => client.close(done)));
+
+  const version = "0.4.0";
+  const release = "https://github.com/Jianyu010/TeamUp/releases";
+  const download = release + "/download/v" + version + "/TeamUp-" + version + "-macos-arm64.zip";
+  const opened = [];
+  const launchFailure = new Error("fixture launcher could not start");
+  launchFailure.code = 1;
+  launchFailure.stderr = "Local log path: /private/profile/client.log";
+  let launchFails = true;
+  let handle;
+  let shown = false;
+  let quit = false;
+  let errorBox;
+  let loaded;
+  const app = Object.assign(new EventEmitter(), {
+    isPackaged: true,
+    getPath: () => directory,
+    quit: () => { quit = true; },
+    requestSingleInstanceLock: () => true,
+    setAboutPanelOptions() {},
+    whenReady: async () => {},
+  });
+  const browserSession = {
+    protocol: {handle(_scheme, handler) { handle = handler; }},
+    on() {},
+    setPermissionCheckHandler() {},
+    setPermissionRequestHandler() {},
+  };
+  const electron = {
+    app,
+    BrowserWindow: class extends EventEmitter {
+      webContents = {on() {}, setWindowOpenHandler() {}};
+      show() { shown = true; }
+      async loadURL(url) {
+        loaded = url;
+        this.emit("ready-to-show");
+      }
+    },
+    Menu: {buildFromTemplate() {}, setApplicationMenu() {}, getApplicationMenu: () => null},
+    dialog: {showErrorBox(_title, detail) { errorBox = detail; }},
+    ipcMain: {handle() {}},
+    protocol: {registerSchemesAsPrivileged() {}},
+    safeStorage: {},
+    session: {fromPartition: (partition) => partition !== "teamup-release-feed" ? browserSession : {
+      fetch: async () => Response.json({
+        schema_version: 1,
+        channels: {stable: {client: [{
+          version, platform: "macos", architecture: "arm64",
+          commit: "a".repeat(40), sha256: "b".repeat(64), size_bytes: 1000,
+          url: download, release_notes_url: release + "/tag/v" + version,
+        }]}},
+      }),
+    }},
+    shell: {async openExternal(url) { opened.push(url); }},
+  };
+  const localRequire = createRequire(main);
+  const fakeRequire = (id) => ({
+    electron,
+    "./package.json": {teamupVersion: "0.3.0"},
+    "node:child_process": {
+      execFile(_command, _args, _options, callback) {
+        if (launchFails) callback(launchFailure);
+        else callback(null, {stdout: "http://127.0.0.1:" + client.address().port + "/#" + token});
+      },
+    },
+  }[id] ?? localRequire(id));
+  runInNewContext(await readFile(main, "utf8"), {
+    __dirname: dirname(main), require: fakeRequire,
+    process: {platform: "darwin", arch: "arm64", resourcesPath: directory},
+  }, {filename: main});
+  await new Promise(setImmediate);
+
+  assert.equal(loaded, origin + "/");
+  assert.equal(shown, true);
+  assert.equal(quit, false);
+  assert.equal(errorBox, undefined);
+  const send = (path, init) => handle(Object.assign(new Request(origin + path, init), {initiatorOrigin: origin}));
+  const connection = await send("/api/connection");
+  assert.equal(connection.status, 503);
+  assert.deepEqual(await connection.json(), {state: "unavailable"});
+  const workspace = await send("/api/workspace");
+  assert.equal(workspace.status, 503);
+  assert.deepEqual(await workspace.json(), {state: "client_startup_failed"});
+  assert.equal((await (await send("/api/desktop-updates")).json()).update.version, version);
+  assert.deepEqual(await (await send("/api/desktop-updates/download", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version}),
+  })).json(), {state: "opened"});
+  assert.deepEqual(opened, [download]);
+
+  launchFails = false;
+  const reconnected = await send("/api/connection");
+  assert.deepEqual(await reconnected.json(), {state: "unmanaged"});
+  const recovered = await send("/api/workspace");
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), {sessions: [], rooms: []});
+  assert.equal(quit, false);
+});
