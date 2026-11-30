@@ -184,6 +184,22 @@ class NoticeStore:
                     PRIMARY KEY (server_url, harness_instance_id, session_key)
                 ) WITHOUT ROWID
             """)
+            # Mentions and room notices arrive on separate requests, so a notice can
+            # be recorded behind an event a reader has already been given. Such a
+            # notice is listed here until a read returns it.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS feed_positions (
+                    binding_scope TEXT NOT NULL PRIMARY KEY,
+                    returned_through INTEGER NOT NULL
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS late_notices (
+                    binding_scope TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    PRIMARY KEY (binding_scope, event_id)
+                ) WITHOUT ROWID
+            """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS binding_members (
                     binding_scope TEXT NOT NULL PRIMARY KEY,
@@ -192,6 +208,18 @@ class NoticeStore:
                     retirement_generation TEXT
                 ) WITHOUT ROWID
             """)
+
+    def _note_arrival(self, scope, event_id):
+        """List a new notice as late when a read has already passed its ID."""
+        self._db.execute(
+            """
+            INSERT INTO late_notices (binding_scope, event_id)
+            SELECT binding_scope, ? FROM feed_positions
+            WHERE binding_scope = ? AND returned_through >= ?
+            ON CONFLICT (binding_scope, event_id) DO NOTHING
+            """,
+            (event_id, scope, event_id),
+        )
 
     def binding_member(self, scope):
         return self._db.execute(
@@ -229,6 +257,8 @@ class NoticeStore:
                 """,
                 (scope, event_id, room_id),
             )
+            if inserted.rowcount == 1:
+                self._note_arrival(scope, event_id)
         return inserted.rowcount == 1
 
     def retire_session(self, server_url, identity, scope, harness, profile):
@@ -303,6 +333,8 @@ class NoticeStore:
                     """,
                     {"scope": scope, "preview": preview, **fields},
                 )
+            if result.rowcount == 1:
+                self._note_arrival(scope, notice["event_id"])
         return result.rowcount == 1
 
     def record_room_notice(self, scope, notice):
@@ -315,6 +347,8 @@ class NoticeStore:
                 """,
                 (scope, notice["event_id"], notice["room_id"], notice["kind"], json.dumps(notice)),
             )
+            if inserted.rowcount == 1:
+                self._note_arrival(scope, notice["event_id"])
         return inserted.rowcount == 1
 
     def record_local_notice(self, scope, notice, replaces=None):
@@ -328,6 +362,7 @@ class NoticeStore:
                     (notice["kind"], payload, scope, event_id),
                 )
                 if written.rowcount == 1:
+                    self._note_arrival(scope, event_id)
                     return True
             written = self._db.execute(
                 """
@@ -340,9 +375,14 @@ class NoticeStore:
             if written.rowcount != 1:
                 # Keep the earlier notice when nothing replaces it.
                 return False
+            self._note_arrival(scope, event_id)
             if replaces is not None and replaces != event_id:
                 self._db.execute(
                     "DELETE FROM local_notices WHERE binding_scope = ? AND event_id = ?",
+                    (scope, replaces),
+                )
+                self._db.execute(
+                    "DELETE FROM late_notices WHERE binding_scope = ? AND event_id = ?",
                     (scope, replaces),
                 )
         return True
@@ -384,31 +424,40 @@ class NoticeStore:
                 (scope, event_id),
             )
 
-    def page(self, scope, after, limit):
+    def page(self, scope, after, limit, late=True):
+        """Notices after the cursor, in event order.
+
+        With `late`, the page also holds notices recorded behind an event that an
+        earlier read already returned, so a reader that keeps a cursor sees them.
+        """
         if after >= 2**63 - 1:
             return []
+        wanted = (
+            "binding_scope = :scope AND (event_id > :after OR (:late AND event_id IN ("
+            "SELECT event_id FROM late_notices WHERE binding_scope = :scope)))"
+        )
         cursor = self._db.execute(
-            """
+            f"""
             SELECT event_id, room_id, dm_id, message_id, sender_member_id, kind, payload
             FROM (
                 SELECT event_id, room_id, NULL AS dm_id, message_id, sender_member_id,
                     'mention' AS kind, NULL AS payload
-                FROM notices WHERE binding_scope = ? AND event_id > ?
+                FROM notices WHERE {wanted}
                 UNION ALL
                 SELECT event_id, NULL, dm_id, message_id, sender_member_id, 'dm', NULL
-                FROM dm_notices WHERE binding_scope = ? AND event_id > ?
+                FROM dm_notices WHERE {wanted}
                 UNION ALL
                 SELECT event_id, room_id, NULL, NULL, NULL, 'room_left', NULL
-                FROM room_departure_notices WHERE binding_scope = ? AND event_id > ?
+                FROM room_departure_notices WHERE {wanted}
                 UNION ALL
                 SELECT event_id, room_id, NULL, NULL, NULL, kind, payload
-                FROM room_control_notices WHERE binding_scope = ? AND event_id > ?
+                FROM room_control_notices WHERE {wanted}
                 UNION ALL
                 SELECT event_id, NULL, NULL, NULL, NULL, kind, payload
-                FROM local_notices WHERE binding_scope = ? AND event_id > ?
-            ) ORDER BY event_id LIMIT ?
+                FROM local_notices WHERE {wanted}
+            ) ORDER BY event_id LIMIT :limit
             """,
-            (scope, after, scope, after, scope, after, scope, after, scope, after, limit),
+            {"scope": scope, "after": after, "late": int(late), "limit": limit},
         )
         rows = []
         for event_id, room_id, dm_id, message_id, sender, kind, payload in cursor:
@@ -438,8 +487,22 @@ class NoticeStore:
         return rows
 
     def mark_delivered(self, scope, event_ids):
+        """Record that a read returned these notices to the session."""
         addresses = [(scope, event_id) for event_id in event_ids]
         with self._db:
+            if addresses:
+                self._db.execute(
+                    """
+                    INSERT INTO feed_positions (binding_scope, returned_through) VALUES (?, ?)
+                    ON CONFLICT (binding_scope) DO UPDATE
+                    SET returned_through = max(returned_through, excluded.returned_through)
+                    """,
+                    (scope, max(event_ids)),
+                )
+                self._db.executemany(
+                    "DELETE FROM late_notices WHERE binding_scope = ? AND event_id = ?",
+                    addresses,
+                )
             self._db.executemany(
                 "UPDATE notices SET state = 'delivered' "
                 "WHERE binding_scope = ? AND event_id = ?",

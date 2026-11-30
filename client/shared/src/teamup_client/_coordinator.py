@@ -1334,7 +1334,8 @@ class Coordinator:
             raise ClientError("not_found", "Unknown retired session")
         page_size = 30
         if after is not None:
-            page = self._notices.page(record["scope"], after, page_size + 1)
+            # A retired session has no reader left to hand late notices to.
+            page = self._notices.page(record["scope"], after, page_size + 1, late=False)
             return {
                 "state": "ready",
                 "notifications": [

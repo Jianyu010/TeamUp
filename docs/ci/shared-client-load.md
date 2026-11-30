@@ -43,6 +43,14 @@ Each rerun used 50 sessions in one room with the original weekly deadlines and 5
 
 On the hp-laptop, the `906d413` baseline reached the 300-second deadline at 433 send receipts and 122 notices for 500 pings. The batch changes alone reached the same deadline at 285 receipts and 312 notices during a separate, busier trial. The hp-laptop pass above uses both fixes. [Single-room issue](https://github.com/Jianyu010/TeamUp/issues/146)
 
+## Late notices on 2026-11-30
+
+Weekly runs on `caf893f` and `6a2022a` failed NP-19 with every receipt present and one or two notices missing at the deadline, with zero retries. The 500-ping point of the second run settled in 31.0 seconds, so the batch was not slow. A mention was missing from the reader's feed for good.
+
+Each test room has ten members and no session accepts wake, so the Server sends every room leader a `leadership_at_risk` room notice during the batch. The Client reads room notices and the inbox with separate requests. Under load the inbox drain runs seconds behind, and the room notice was stored and read first. A mention with a lower `event_id` was then stored behind the reader's cursor and never returned. The benchmark exposed a Client defect that any caller keeping a cursor could hit.
+
+The Client now returns such [late notices](../modules/mcp-client-v1.md#late-notices) on the next read. The benchmark continues from the highest `event_id` it has seen and still requires each ping exactly once. A MacBook run of the weekly profile on `9f4b38e`, before the change, passed all three points in 36.7 to 70.5 seconds without losing a notice. A traced MacBook run with the change saw the `leadership_at_risk` notices about 13 seconds into each batch. Across the three points, two mentions and one room notice were stored behind their reader's cursor and returned on the next read, and every point passed in 36.0 to 67.1 seconds with zero retries. [Weekly failure](https://github.com/Jianyu010/TeamUp/issues/192)
+
 ## Observed results on 2026-11-29
 
 The MacBook ran macOS arm64 with 12 logical CPUs, 96 GiB RAM, and Python 3.12.13. The hp-laptop ran Linux x86_64 with 16 logical CPUs, 30.3 GiB RAM, and Python 3.12.14. Both ran the real Client and Server on loopback. Times run from the first send until all intended sessions have read their notices.
