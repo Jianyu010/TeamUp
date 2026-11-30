@@ -13,15 +13,19 @@ import sys
 from contextlib import AsyncExitStack, nullcontext, suppress
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ._config import (
     ConfigError,
     canonical_profile_path,
+    create_managed_profile,
     locked_config,
+    managed_profile,
     owner_key,
     read_config,
     read_locked_profile,
 )
+from ._connection import Connection, SSHProvider, SSHSettings, TransportError
 from ._console import desktop_console, serve_console
 from ._console_cache import open_console_cache
 from ._console_data import ConsoleReader
@@ -48,9 +52,11 @@ from ._upstream import connect, console_account_owner
 from .ipc import ClientError, call
 
 
-async def _activate_client(runtime, config, open_desktop, *, signed_in_console=False):
+async def _activate_client(
+    runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
+):
     async with AsyncExitStack() as startup:
-        upstream = await startup.enter_async_context(connect(config))
+        upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
         notices = startup.enter_context(open_store(config.socket_path))
         room_store = startup.enter_context(open_room_store(config.socket_path))
         command = config.notify_command
@@ -77,6 +83,7 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,
+            transport_ready=transport_ready,
         )
         room_sync = RoomSync(
             room_store, coordinator.confirmed_binding, coordinator.binding_current,
@@ -97,7 +104,7 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
         return reader
 
 
-async def _serve(path, *, console=False, desktop=False):
+async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     previous_signals = {}
@@ -115,6 +122,15 @@ async def _serve(path, *, console=False, desktop=False):
         path = canonical_profile_path(path)
         with locked_config(path, remove_stale_socket=True) as (config, _, _):
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
+                connection = None
+                if config.managed_ssh is not None:
+                    if not desktop or ssh_provider is None or not ssh_provider.is_absolute():
+                        raise ConfigError("Open TeamUp.app to start this managed SSH profile")
+                    transport = SSHProvider(ssh_provider, config.server_socket, config.managed_ssh)
+                    connection = await runtime.enter_async_context(Connection(
+                        config.socket_path.with_name("connection.intent"), transport,
+                    ))
+                transport_ready = connection.available if connection is not None else None
                 activation = await runtime.enter_async_context(AsyncExitStack())
                 offline_cache = (
                     runtime.enter_context(open_console_cache(config.socket_path))
@@ -125,7 +141,7 @@ async def _serve(path, *, console=False, desktop=False):
                     offline_cache.bind_profile(config.account_token)
 
                 async def verify_saved_account():
-                    async with connect(config) as upstream:
+                    async with connect(config, transport_ready=transport_ready) as upstream:
                         await console_account_owner(
                             upstream.request, config.account_token, include_session_status=True,
                         )
@@ -134,7 +150,9 @@ async def _serve(path, *, console=False, desktop=False):
                     profile = read_locked_profile(path, config.socket_path)
                     if remember_scope is not None and profile[0].remember_scope != remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
-                    async with connect(profile[0]) as upstream:
+                    if connection is not None and profile[0].remember_scope != config.remember_scope:
+                        raise ConfigError("Server transport changed before sign-in")
+                    async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
                                 reader = owner = None
@@ -147,6 +165,7 @@ async def _serve(path, *, console=False, desktop=False):
                                     await activation.aclose()
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
+                                        transport_ready=transport_ready,
                                     )
 
                                 updated = await sign_in_profile(
@@ -158,18 +177,20 @@ async def _serve(path, *, console=False, desktop=False):
                     await activation.aclose()
                     reader = await _activate_client(
                         activation, updated, open_desktop, signed_in_console=True,
+                        transport_ready=transport_ready,
                     )
                     return reader, updated.remember_scope
 
                 needs_login = console and config.enrollment_key is None
                 reader = None if needs_login else await _activate_client(
-                    activation, config, open_desktop,
+                    activation, config, open_desktop, transport_ready=transport_ready,
                 )
                 if desktop:
                     endpoint = await open_desktop(
                         str(path), reader, sign_in=sign_in if needs_login else None,
                         remember_scope=config.remember_scope, offline_cache=offline_cache,
                         verify_saved_account=verify_saved_account if config.account_token else None,
+                        managed_connection=connection,
                     )
                     print(endpoint, flush=True)
                     await stop.wait()
@@ -195,6 +216,25 @@ async def _serve(path, *, console=False, desktop=False):
                     signal.signal(sig, handler)
         else:
             loop.remove_signal_handler(signal.SIGTERM)
+
+
+async def _setup_managed_connection(path, provider, host, port):
+    if sys.platform == "win32" or not provider.is_absolute():
+        raise ConfigError("Managed SSH requires the macOS desktop provider")
+    if os.path.lexists(path):
+        raise ConfigError("The selected TeamUp profile already exists")
+    data = managed_profile(path, host, port)
+    settings = SSHSettings.parse(data["managed_ssh"])
+    try:
+        with TemporaryDirectory(prefix="teamup-setup-", dir="/tmp") as directory:
+            transport = SSHProvider(provider, Path(directory) / "server.sock", settings)
+            async with transport.open():
+                pass
+    except TransportError as error:
+        print(json.dumps({"state": "setup_required", "intent": "disconnected", "error": error.code}))
+        return 0
+    create_managed_profile(path, host, port)
+    return 0
 
 
 async def _console_endpoint(path):
@@ -298,6 +338,12 @@ def main(argv=None):
         "--console", action="store_true", help="Start the local console with interactive sign-in"
     )
     serve.add_argument("--desktop-console", action="store_true", help=argparse.SUPPRESS)
+    serve.add_argument("--ssh-provider", type=Path, help=argparse.SUPPRESS)
+    setup = commands.add_parser("connection-setup")
+    setup.add_argument("--config", required=True, type=Path)
+    setup.add_argument("--ssh-provider", required=True, type=Path)
+    setup.add_argument("--host", required=True)
+    setup.add_argument("--remote-port", required=True, type=int)
     console_endpoint = commands.add_parser("console-endpoint")
     console_endpoint.add_argument("--config", required=True, type=Path)
     sign_in = commands.add_parser("login")
@@ -406,7 +452,12 @@ def main(argv=None):
                     args.config,
                     console=args.console or args.desktop_console,
                     desktop=args.desktop_console,
+                    ssh_provider=args.ssh_provider,
                 ))
+        elif args.command == "connection-setup":
+            return asyncio.run(_setup_managed_connection(
+                args.config, args.ssh_provider, args.host, args.remote_port,
+            ))
         elif args.command == "console-endpoint":
             return asyncio.run(_console_endpoint(args.config))
         elif args.command == "login":

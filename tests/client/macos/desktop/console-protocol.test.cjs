@@ -521,3 +521,27 @@ test("a rejected renewal keeps the scoped offline grant across app restarts", as
   assert.equal(reopened.grant(endpoint), grant);
   assert.equal(attempts, 1);
 });
+
+test("connection actions require the console origin and forward only named validated data", async () => {
+  const endpoint = { setupRequired: true };
+  const requests = [];
+  const handle = createConsoleHandler(assets, () => endpoint, undefined, undefined, undefined, {
+    status: async (attached) => {
+      assert.equal(attached, endpoint);
+      return {state: "setup_required", intent: "disconnected"};
+    },
+    setIntent: async (value) => { requests.push(value); return {state: "disconnected", intent: value}; },
+    setup: async (settings) => { requests.push(settings); return {state: "connecting", intent: "connected"}; },
+  });
+  const setup = (body, initiator) => handle(consoleRequest("/api/connection/setup", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  }, initiator));
+  assert.deepEqual(await (await handle(consoleRequest("/api/connection"))).json(),
+    {state: "setup_required", intent: "disconnected"});
+  assert.equal((await setup({host: "team", remote_port: 8765}, "https://elsewhere.test")).status, 403);
+  assert.equal((await setup({host: "team", remote_port: 8765, socket: "/tmp/other"})).status, 400);
+  assert.equal((await setup({host: "-oBad", remote_port: 8765})).status, 400);
+  assert.equal((await setup({host: "team", remote_port: 8765})).status, 200);
+  assert.equal((await handle(consoleRequest("/api/connection?profile=other"))).status, 404);
+  assert.deepEqual(requests, [{host: "team", remote_port: 8765}]);
+});

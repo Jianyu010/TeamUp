@@ -1,0 +1,198 @@
+"""The macOS launcher and real Client through disposable loopback OpenSSH."""
+
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from pathlib import Path
+
+import httpx
+import pytest
+from _stack import (
+    ROOT,
+    Server,
+    command,
+    new_secret,
+    run_process,
+    run_with_tty,
+    wait_for,
+)
+from teamup_client.ipc import ClientError, call
+
+from tests.scenarios._ssh_fixture import SSHFixture
+
+pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS launcher and OpenSSH")
+DESKTOP = ROOT / "client/macos/desktop"
+
+
+@pytest.fixture
+def managed_stack(ws):
+    password = new_secret()
+    server = Server(ws, {})
+    argv, env = command("server")
+    code, output = run_with_tty(
+        [*argv, "accounts", "--db", str(server.db), "create", "alice"],
+        [password, password], env,
+    )
+    assert code == 0 and "create succeeded" in output
+    server.start()
+    ssh = SSHFixture(ws, server.port).start()
+    provider = ws.path("ssh_provider.py")
+    provider.write_text(
+        "import os, sys\n"
+        f"os.execv(sys.executable, [sys.executable, '-I', {str(DESKTOP / 'connection/ssh.py')!r}, "
+        f"'--ssh-config', {str(ssh.client_config)!r}, *sys.argv[1:]])\n"
+    )
+    return server, ssh, provider, password
+
+
+def launch(ws, provider, *options):
+    return run_process(
+        [
+            sys.executable, "-I", str(DESKTOP / "launch.py"),
+            "--client", str(Path(sys.executable).with_name("teamup-client")),
+            "--ssh-provider", str(provider),
+            "--config", str(ws.path("client.json")),
+            "--state-dir", str(ws.path("desktop")),
+            *options,
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+@contextmanager
+def private_console(endpoint):
+    url, login_socket = endpoint.strip().splitlines()
+    base, credential = url.split("/#")
+    with httpx.Client(
+        base_url=base, transport=httpx.HTTPTransport(uds=login_socket),
+        headers={"Authorization": "Bearer " + credential, "Origin": base}, timeout=8,
+    ) as client:
+        yield client, Path(login_socket)
+
+
+def ssh_child(client_pid, forward):
+    output = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,command="], text=True)
+    rows = [line.split(maxsplit=2) for line in output.splitlines()]
+    providers = {
+        pid for pid, parent, command in rows
+        if parent == str(client_pid) and f"--socket {forward}" in command
+    }
+    return next(
+        (int(pid) for pid, parent, command in rows
+         if parent in providers and command.startswith("/usr/bin/ssh -N -T -S ")),
+        None,
+    )
+
+
+def test_setup_rejects_unknown_host_and_keeps_profile_absent(ws, managed_stack):
+    server, ssh, provider, _ = managed_stack
+    ssh.root.joinpath("known_hosts").write_text("")
+    setup = launch(ws, provider, "--connection-setup", ssh.host, str(server.port))
+    assert setup.returncode == 0, setup.stderr
+    assert json.loads(setup.stdout) == {
+        "state": "setup_required", "intent": "disconnected", "error": "host_verification_failed",
+    }
+    assert not ws.path("client.json").exists()
+
+
+def test_managed_client_attachment_disconnect_and_recovery(ws, managed_stack):
+    server, ssh, provider, password = managed_stack
+    setup_status = launch(ws, provider)
+    assert setup_status.returncode == 0, setup_status.stderr
+    assert json.loads(setup_status.stdout) == {"state": "setup_required", "intent": "disconnected"}
+
+    external_dir = ws.path("external")
+    external_dir.mkdir(mode=0o700)
+    external = external_dir / "forward.sock"
+    external_process = ws.spawn("external-ssh", [
+        "/usr/bin/ssh", "-F", str(ssh.client_config), "-N", "-T",
+        "-L", f"{external}:127.0.0.1:{server.port}", ssh.host,
+    ])
+    wait_for(external.is_socket, external_process, what="external forward")
+
+    setup = launch(ws, provider, "--connection-setup", ssh.host, str(server.port))
+    assert setup.returncode == 0, setup.stderr
+    profile = ws.path("client.json")
+    assert profile.is_file(), setup.stdout
+    config = json.loads(profile.read_text())
+    forward = Path(config["server_socket"])
+    agent_socket = Path(config["socket_path"])
+    pid = int(agent_socket.parent.joinpath("desktop/client.pid").read_text())
+    login_socket = Path(setup.stdout.strip().splitlines()[1])
+    try:
+        key = new_secret()
+        config["bindings"] = [{
+            "binding_key": key,
+            "member_token": new_secret(),
+            "harness_instance_id": "macos-ssh-test",
+            "session_key": "test",
+        }]
+        profile.write_text(json.dumps(config))
+        with private_console(setup.stdout) as (client, login_socket):
+            def status():
+                response = client.get("/api/connection")
+                response.raise_for_status()
+                return response.json()
+
+            wait_for(lambda: status()["state"] == "ready", what="managed forward")
+            original_ssh = ssh_child(pid, forward)
+            assert original_ssh is not None
+            assert forward.is_socket()
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                reopen = list(executor.map(lambda _: launch(ws, provider), range(2)))
+            assert all(item.returncode == 0 and item.stdout == setup.stdout for item in reopen)
+            assert ssh_child(pid, forward) == original_ssh
+            assert client.post("/api/login", json={"username": "alice", "password": password}).is_success
+            assert asyncio.run(call(agent_socket, key, "register", {"name": "Agent", "description": "Checks the managed SSH workflow."}))
+            assert asyncio.run(call(agent_socket, key, "list_rooms", {})) == {"rooms": []}
+
+            # Only the private desktop socket and its current owner credential can set intent.
+            assert client.post("/api/connection", json={"intent": "disconnected"}, headers={"Authorization": ""}).status_code == 401
+            assert client.post("/api/connection", json={"intent": "disconnected"}, headers={"Origin": ""}).status_code == 403
+            assert client.post("/api/connection", json={"intent": "disconnected", "profile": "other"}).status_code == 400
+            assert httpx.get(client.base_url.join("/api/connection"), headers={"Authorization": client.headers["Authorization"]}, trust_env=False).status_code == 404
+
+            # An unexpected exit gets one replacement without replacing agent IPC.
+            agent_identity = agent_socket.stat()
+            os.kill(original_ssh, signal.SIGTERM)
+            wait_for(
+                lambda: status()["state"] == "ready" and ssh_child(pid, forward) not in {None, original_ssh},
+                what="replacement SSH process",
+            )
+            assert os.path.samestat(agent_identity, agent_socket.stat())
+            assert asyncio.run(call(agent_socket, key, "list_rooms", {})) == {"rooms": []}
+
+            disconnect = client.post("/api/connection", json={"intent": "disconnected"})
+            assert disconnect.json() == {"state": "disconnected", "intent": "disconnected"}
+            assert not forward.exists()
+            assert ssh_child(pid, forward) is None
+            assert os.path.samestat(agent_identity, agent_socket.stat())
+            argv, env = command("client")
+            sessions = run_process(
+                [*argv, "sessions", "--config", str(profile)],
+                env=os.environ | env, capture_output=True, text=True, timeout=8,
+            )
+            assert sessions.returncode == 0, sessions.stderr
+            assert len(json.loads(sessions.stdout)["sessions"]) == 1
+            with pytest.raises(ClientError, match="Server is unavailable"):
+                asyncio.run(call(agent_socket, key, "list_rooms", {}))
+            assert launch(ws, provider).stdout == setup.stdout
+            assert status() == disconnect.json()
+            assert not forward.exists()
+            with httpx.Client(base_url=server.url, transport=httpx.HTTPTransport(uds=str(external))) as independent:
+                assert independent.get("/v1/version").is_success
+
+            restart = client.post("/api/connection", json={"intent": "connected"})
+            assert restart.is_success
+            wait_for(lambda: status()["state"] == "ready", what="manual reconnect")
+            assert asyncio.run(call(agent_socket, key, "list_rooms", {})) == {"rooms": []}
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+        wait_for(lambda: not login_socket.exists(), what="Client cleanup")
+        wait_for(lambda: not forward.exists(), what="forward cleanup")

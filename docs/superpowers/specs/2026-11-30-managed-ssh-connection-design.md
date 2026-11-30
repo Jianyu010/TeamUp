@@ -1,6 +1,6 @@
 # Console-managed SSH connection
 
-Status: proposed contract for [#216](https://github.com/Jianyu010/TeamUp/issues/216).
+Status: approved design for [#216](https://github.com/Jianyu010/TeamUp/issues/216).
 
 ## User flow
 

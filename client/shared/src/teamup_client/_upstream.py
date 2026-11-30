@@ -82,9 +82,13 @@ REQUEST_KEEPALIVE_CONNECTIONS = 256
 
 
 @asynccontextmanager
-async def connect(config):
+async def connect(config, *, transport_ready=None):
     server_socket = None
-    if config.server_socket is not None:
+    if config.managed_ssh is not None:
+        if transport_ready is None:
+            raise unavailable()
+        server_socket = config.server_socket
+    elif config.server_socket is not None:
         try:
             server_socket = private_forward_socket(config.server_socket)
         except (OSError, LocalError, RuntimeError):
@@ -118,14 +122,21 @@ async def connect(config):
             for _ in range(REQUEST_POOL_COUNT)
         ]
         streams = await stack.enter_async_context(client(stream_limits))
-        yield Upstream(request_clients, streams, server_socket=server_socket)
+        yield Upstream(
+            request_clients, streams, server_socket=server_socket, transport_ready=transport_ready,
+        )
 
 
 class Upstream:
-    def __init__(self, request_clients, streams, *, server_socket=None):
+    def __init__(self, request_clients, streams, *, server_socket=None, transport_ready=None):
         self._request_clients = request_clients
         self._streams = streams
         self.server_socket = server_socket
+        self._transport_ready = transport_ready
+
+    def _require_transport(self):
+        if self._transport_ready is not None and not self._transport_ready():
+            raise unavailable()
 
     async def login(self, username, password):
         try:
@@ -155,6 +166,7 @@ class Upstream:
     async def request(
         self, method, path, token=None, *, query=None, body=None, member_auth=True
     ):
+        self._require_transport()
         headers = {"Accept": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
@@ -187,6 +199,7 @@ class Upstream:
 
     @asynccontextmanager
     async def events(self, token):
+        self._require_transport()
         try:
             async with self._streams.stream(
                 "GET",

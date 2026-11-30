@@ -18,14 +18,27 @@
       </nav>
       <div class="chrome-status">
         <a id="admin-entry" target="_blank" rel="noopener noreferrer" hidden>Admin</a>
+        <button id="connection-disconnect" type="button" hidden>Disconnect</button>
+        <button id="connection-reconnect" type="button" hidden>Reconnect</button>
         <span id="connection" role="status">Connecting</span>
       </div>
     </header>
 
+    <p id="connection-error" class="cached-view-status" role="status" hidden></p>
     <p id="cached-view" class="cached-view-status" hidden>
       <span id="cached-view-status"></span>
       <button id="offline-sign-in" type="button" hidden>Sign in</button>
     </p>
+
+    <section id="ssh-setup" class="sign-in" aria-labelledby="ssh-setup-title" hidden>
+      <form id="ssh-setup-form">
+        <h2 id="ssh-setup-title">Connect to TeamUp</h2>
+        <label>SSH host or alias <input id="ssh-host" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="255" required></label>
+        <label>Server port <input id="ssh-port" type="number" min="1" max="65535" value="8765" required></label>
+        <button id="ssh-connect" type="submit">Connect</button>
+        <p id="ssh-setup-status" role="status"></p>
+      </form>
+    </section>
 
     <section id="sign-in" class="sign-in" aria-labelledby="sign-in-title" hidden>
       <form id="sign-in-form">
