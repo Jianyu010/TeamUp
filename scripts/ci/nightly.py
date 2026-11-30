@@ -12,7 +12,7 @@ DEPLOYMENT = (
         "macos",
         "nightly_macos/scenarios.json",
         "nightly_macos",
-        frozenset({"NS-31A", "NS-31B"}),
+        frozenset({"NS-34A", "NS-34B"}),
     ),
     (
         "linux-updates",

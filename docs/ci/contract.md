@@ -42,7 +42,7 @@ Nightly can also run the model-free deployment lanes on disposable hosted macOS 
 
 | Lane | Result part | Required scenarios |
 | --- | --- | --- |
-| macOS Client deployment | `nightly_macos/scenarios.json` | `NS-31A`, `NS-31B` |
+| macOS Client deployment | `nightly_macos/scenarios.json` | `NS-34A`, `NS-34B` |
 | Linux Server deployment | `nightly_linux_updates/scenarios.json` | `NS-32` |
 
 After the deployment components are on `main`, dispatch Nightly with `deployment_e2e=true` and `release=false`. Once all lanes pass in that run, set the repository Actions variable `TEAMUP_NIGHTLY_DEPLOYMENT_E2E` to `enabled` to turn on the deployment lanes for scheduled runs. The report lists an explicit skip while rollout is disabled. Once enabled, each lane must finish successfully and produce its result part for the tested commit. The report treats an invalid schema, missing artifact, missing or duplicate required scenario ID, skipped required scenario, or unsuccessful job as an error. The deployment results use schema 1 and keep their lane names in the `suite` field. The published summary remains a single `nightly` result.

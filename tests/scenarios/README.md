@@ -43,8 +43,8 @@
 
 | ID | Scenario | Coverage |
 | --- | --- | --- |
-| NS-31A | Installed macOS Client over SSH | A checksum-verified package opens the real Console, registers through the packaged MCP CLI, keeps the same Client and member alive across window close and reopen, and reconnects through SSH after an explicit disconnect. |
-| NS-31B | Desktop updates with Server stopped | A controlled TLS feed supplies Stable and Preview releases. The installed app displays NEW and dispatches Download through macOS while the TeamUp Server stays down. |
+| NS-34A | Installed macOS Client over SSH | A checksum-verified package opens the real Console, registers through the packaged MCP CLI, keeps the same Client and member alive across window close and reopen, and reconnects through SSH after an explicit disconnect. |
+| NS-34B | Desktop updates with Server stopped | A controlled TLS feed supplies Stable and Preview releases. The installed app displays NEW and dispatches Download through macOS while the TeamUp Server stays down. |
 | NS-32 | Installed Linux Server update and rollback | The real Admin Console submits both candidates. A signed-in Client sees the maintenance notice before the real process stops. The success switches the active version. The failing health check restores it and preserves seeded room history. |
 
 ## 性能基准

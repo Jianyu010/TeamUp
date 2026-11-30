@@ -282,7 +282,7 @@ def start_server(ws):
 
 
 @pytest.mark.scenario(
-    "NS-31A",
+    "NS-34A",
     "Packaged macOS Client keeps its SSH session and MCP identity across reopen",
 )
 def test_packaged_client_ssh_reopen_and_reconnect(ws, packaged_zip):
@@ -421,7 +421,7 @@ def test_packaged_client_ssh_reopen_and_reconnect(ws, packaged_zip):
 
 
 @pytest.mark.scenario(
-    "NS-31B",
+    "NS-34B",
     "Packaged macOS Client finds and opens Stable and Preview releases with Server down",
 )
 def test_packaged_client_release_discovery_with_server_down(ws, packaged_zip):

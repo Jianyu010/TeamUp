@@ -13,7 +13,7 @@ SHA = "a" * 40
 def incoming(tmp_path):
     parts = {
         "nightly/summary.json": ("nightly", ("NS-01",)),
-        "nightly_macos/scenarios.json": ("nightly_macos", ("NS-31A", "NS-31B")),
+        "nightly_macos/scenarios.json": ("nightly_macos", ("NS-34A", "NS-34B")),
         "nightly_linux_updates/scenarios.json": ("nightly_linux_updates", ("NS-32",)),
     }
     for path, (suite, ids) in parts.items():
@@ -57,17 +57,50 @@ def test_all_required_evidence_is_part_of_a_green_nightly(incoming):
     assert not results.red(summary)
     assert [row["id"] for row in summary["scenarios"]] == [
         "NS-01",
-        "NS-31A",
-        "NS-31B",
+        "NS-34A",
+        "NS-34B",
         "NS-32",
     ]
     assert summary["metrics"][0]["stats"] == _results.stats([])
 
 
+def test_warm_room_and_packaged_macos_results_coexist(incoming):
+    path = incoming / "nightly/summary.json"
+    data = json.loads(path.read_text())
+    data["scenarios"].extend(
+        [
+            _results.scenario_entry(
+                "NS-31A",
+                "Unopened warm room paints both panes while refresh replies wait",
+                "pass",
+                1,
+            ),
+            _results.scenario_entry(
+                "NS-31B",
+                "A delayed preview for a departed view preserves the current room and its badges",
+                "pass",
+                1,
+            ),
+        ]
+    )
+    path.write_text(json.dumps(data))
+
+    summary = report(incoming)
+    assert not results.red(summary)
+    assert [row["id"] for row in summary["scenarios"]] == [
+        "NS-01",
+        "NS-31A",
+        "NS-31B",
+        "NS-34A",
+        "NS-34B",
+        "NS-32",
+    ]
+
+
 def test_duplicate_scenario_id_across_lanes_fails(incoming):
     path = incoming / "nightly/summary.json"
     data = json.loads(path.read_text())
-    data["scenarios"].append(_results.scenario_entry("NS-31A", "Duplicate", "pass", 0))
+    data["scenarios"].append(_results.scenario_entry("NS-34A", "Duplicate", "pass", 0))
     path.write_text(json.dumps(data))
     assert results.red(report(incoming))[0]["id"] == "macos"
 
