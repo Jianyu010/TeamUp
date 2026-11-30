@@ -315,6 +315,9 @@ def test_only_the_current_lease_offer_is_delivered(tmp_path):
         token("sender"), room, ranking["leadership_epoch"], "choose",
         member_id=successor["member_id"], membership_id=successor["membership_id"],
     )
+    # Production runs the leadership sweep before the offer sweep in one maintenance
+    # cycle; it records the new leader as the acting leader the offer sweep may use.
+    service.sweep_room_leadership()
     service.sweep_child_rooms()
     # The earlier offer stays readable to its recipient; the new leader receives its own.
     assert [n["kind"] for n in service.room_notices(token("sender"))["notices"]] == ["child_lease_due"]
@@ -361,33 +364,47 @@ def test_every_due_lease_offer_is_written_across_a_batch_backlog(tmp_path):
     assert offers == Counter(rooms)
 
 
-def test_due_offer_pages_resume_without_rescanning(tmp_path, monkeypatch):
-    """A page that still looks due after resolution must not pin the sweep to it."""
+def test_a_lagging_acting_record_defers_the_offer_to_the_next_cycle(tmp_path):
+    """Recorded roles that lag the live resolver must not receive a stale offer."""
     clock = Clock()
     service = collaboration(tmp_path, clock)
     members, parent = team(service)
-    count = 2 * _ROOM_ARCHIVE_BATCH + 50
-    rooms = [
-        child(service, parent, key=f"page-{index}")["room_id"] for index in range(count)
-    ]
+    linked = child(service, parent)
+    room = linked["room_id"]
+    enter(service, "target", room)
+    epoch = next(
+        row for row in service.list_rooms(token("sender"), include_membership=True)
+        if row["room_id"] == room
+    )["leadership_epoch"]
+    membership = next(
+        row for row in service.list_rooms(token("target"), include_membership=True)
+        if row["room_id"] == room
+    )["membership_id"]
+    service.appoint_room_deputy(
+        token("sender"), room, epoch, members["target"]["member_id"], membership,
+    )
     clock.advance(5 * 3600 - 900)
-    resolved = []
-
-    # A different member than the recorded acting leader keeps every page matching, so a
-    # cursor that reset each pass would resolve the same first page forever.
-    def resolving(connection, room_id, now):
-        resolved.append(room_id)
-        return members["target"]["member_id"]
-
-    monkeypatch.setattr(collaboration_module, "_acting_room_leader", resolving)
-    page_sizes = []
-    more = True
-    while more:
-        before = len(resolved)
-        more = service.sweep_child_rooms()
-        page_sizes.append(len(resolved) - before)
-    assert page_sizes == [_ROOM_ARCHIVE_BATCH, _ROOM_ARCHIVE_BATCH, 50]
-    assert Counter(resolved) == Counter(rooms)
+    service.record_leadership_heartbeat(token("target"))
+    # The leader is offline and the deputy is online, so the deputy is the live acting
+    # leader. The recorded roles still name the leader, so this pass offers to nobody.
+    service.sweep_child_rooms()
+    assert all(
+        notice["kind"] != "child_lease_due"
+        for label in ("sender", "target")
+        for notice in service.room_notices(token(label))["notices"]
+    )
+    # The leadership sweep records the deputy for the next cycle, which then offers.
+    service.sweep_room_leadership()
+    service.sweep_child_rooms()
+    offers = [
+        notice for notice in service.room_notices(token("target"))["notices"]
+        if notice["kind"] == "child_lease_due"
+    ]
+    assert [notice["expires_at"] for notice in offers] == [linked["expires_at"]]
+    assert all(
+        notice["kind"] != "child_lease_due"
+        for notice in service.room_notices(token("sender"))["notices"]
+    )
 
 
 def test_a_settled_offer_window_resolves_no_acting_leader(tmp_path, monkeypatch):

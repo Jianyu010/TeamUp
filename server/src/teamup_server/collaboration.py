@@ -1814,8 +1814,6 @@ class Collaboration:
         )
         self._scan_cursor = ""
         self._roles_cursor = ""
-        # Where the next child-lease offer pass resumes in (expires_us, room_id) order.
-        self._child_offer_cursor: tuple[int, str] | None = None
         # A leader online but unwakeable in a room this long loses leadership (leadership.md).
         self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
         self._room_log_cursor = ""
@@ -5342,16 +5340,21 @@ class Collaboration:
             # A due room needs an offer when its recorded offer belongs to another
             # leadership epoch, or when it went to a member that is no longer the acting
             # leader the leadership sweep last observed (leadership.md#acting-leader).
-            # Both tests are stored columns, so a settled window resolves no acting leader.
-            # The cursor resumes where the last pass stopped and resets only once a pass
-            # exhausts the due window, so a backlog is read once instead of rescanned.
-            after = self._child_offer_cursor or (0, "")
+            # Already-offered rows are filtered here, so each pass reads the next due page
+            # and a settled window reads nothing. Over-selection by these stored columns is
+            # harmless: a row the live resolver disagrees with is skipped below. Under-
+            # selection is bounded by one maintenance cycle, because the leadership sweep
+            # refreshes acting_pending_member_id for every room it visits, in room order,
+            # and it runs before this sweep in the same cycle.
             offers = connection.execute(
                 """
-                SELECT c.*, l.leadership_epoch FROM child_rooms AS c
+                SELECT c.*, l.leadership_epoch,
+                    COALESCE(
+                        l.acting_pending_member_id, l.acting_member_id, l.leader_member_id
+                    ) AS stored_acting_member_id
+                FROM child_rooms AS c
                 JOIN rooms AS r USING (room_id) JOIN room_leadership AS l USING (room_id)
                 WHERE c.expires_us > ? AND c.expires_us <= ? AND r.archived_at IS NULL
-                    AND (c.expires_us > ? OR (c.expires_us = ? AND c.room_id > ?))
                     AND (
                         c.offered_epoch IS NOT l.leadership_epoch
                         OR c.offered_member_id IS NOT COALESCE(
@@ -5360,18 +5363,15 @@ class Collaboration:
                     )
                 ORDER BY c.expires_us, c.room_id LIMIT ?
                 """,
-                (
-                    now_us, now_us + _CHILD_NOTICE_US, after[0], after[0], after[1],
-                    _ROOM_ARCHIVE_BATCH,
-                ),
+                (now_us, now_us + _CHILD_NOTICE_US, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
             for offer in offers:
                 room_id = offer["room_id"]
-                # Only a room that needs an offer resolves its live acting leader.
+                # Never address an offer to a member the recorded roles disagree with. The
+                # row stays due and the next cycle, after the leadership sweep records the
+                # live acting leader, offers it to that member instead.
                 leader = _acting_room_leader(connection, room_id, now_us)
-                if (offer["offered_epoch"], offer["offered_member_id"]) == (
-                    offer["leadership_epoch"], leader
-                ):
+                if leader != offer["stored_acting_member_id"]:
                     continue
                 expires = _child_metadata(offer)["expires_at"]
                 connection.execute(
@@ -5396,10 +5396,6 @@ class Collaboration:
                         leadership_epoch=offer["leadership_epoch"], expires_at=expires,
                     )
                     notified.add(leader)
-            self._child_offer_cursor = (
-                (offers[-1]["expires_us"], offers[-1]["room_id"])
-                if len(offers) == _ROOM_ARCHIVE_BATCH else None
-            )
         self._notify(notified)
         return len(expired) == _ROOM_ARCHIVE_BATCH or len(offers) == _ROOM_ARCHIVE_BATCH
 
