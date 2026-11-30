@@ -377,6 +377,7 @@ class Coordinator:
         self._state_profile = self._server_url if server_socket is None else self._server_profile
         self._room_commands = None
         self._room_invalidator = None
+        self._console_room_hints = set()
         self._open_console = open_console
         self._upstream = upstream
         self._transport_ready = transport_ready
@@ -661,10 +662,24 @@ class Coordinator:
     def set_room_invalidator(self, invalidate):
         self._room_invalidator = invalidate
 
+    def watch_console_room_hints(self, callback):
+        self._console_room_hints.add(callback)
+
+        def unsubscribe():
+            self._console_room_hints.discard(callback)
+
+        return unsubscribe
+
+    def _console_room_changed(self, session, room_id, *, invalidated=False):
+        session_id = self._console_id(session.identity)
+        for callback in tuple(self._console_room_hints):
+            callback(session_id, room_id, invalidated)
+
     def _invalidate_rooms(self, session, room_id=None):
         self._room_revision += 1
         if self._room_invalidator is not None and session.member_id is not None:
             self._room_invalidator(self._binding_snapshot(session), room_id)
+        self._console_room_changed(session, room_id, invalidated=True)
 
     def _invalidate_binding(self, session):
         if self._room_commands is not None and session.member_id is not None:
@@ -978,8 +993,11 @@ class Coordinator:
         # same approved session. Work with a captured actor must match exactly.
         self._require_binding(session, revision)
         if method == "ack_board":
-            self._room_revision += 1
+            self._invalidate_rooms(session, params["room_id"])
             session.inbox_changed.set()
+        elif method == "publish_board":
+            for reader in self._sessions.values():
+                self._invalidate_rooms(reader, params["room_id"])
         elif method in ("create_room", "create_linked_room", "join_room"):
             self._room_revision += 1
             self._remember_room(session.scope, result)
@@ -1780,6 +1798,7 @@ class Coordinator:
     async def _watch_room_notices(self, binding, session, wake, request):
         def record(notice):
             if self._notices.record_room_notice(session.scope, notice):
+                self._console_room_changed(session, notice["room_id"])
                 self._notice_output.emit({key: val for key, val in notice.items() if key != "text"})
                 session.harness_changed.set()
 
@@ -1859,6 +1878,7 @@ class Coordinator:
             if not isinstance(events, list) or len(events) > limit:
                 raise unavailable()
             ordinary = []
+            hinted_rooms = set()
             for event in events:
                 if (
                     not isinstance(event, dict)
@@ -1868,8 +1888,12 @@ class Coordinator:
                     raise unavailable()
                 event_id = event["event_id"]
                 after = event_id
-                if backlog is not None and event["kind"] in ("message", "mention"):
-                    backlog.add(event)
+                if event["kind"] in ("message", "mention"):
+                    if backlog is not None:
+                        backlog.add(event)
+                    message = event.get("message")
+                    if isinstance(message, dict) and is_uuid(room_id := message.get("room_id")):
+                        hinted_rooms.add(room_id)
                 if event["kind"] == "message":
                     ordinary.append(event_id)
                     continue
@@ -1897,6 +1921,8 @@ class Coordinator:
                         session.harness_changed.set()
                 await self._ack_inbox_event(token, request, event_id)
             await self._ack_room_messages(token, request, ordinary)
+            for room_id in hinted_rooms:
+                self._console_room_changed(session, room_id)
             if len(events) < limit:
                 return
 

@@ -144,8 +144,11 @@
           <section class="scroll-frame" id="chat-scroll" aria-label="Room chat">
             <p id="history-boundary" class="muted"></p>
             <button type="button" id="older" hidden>Older messages</button>
+            <div id="older-progress" role="status" hidden>Loading older messages…</div>
+            <p id="older-error" role="status"></p>
             <p id="chat-status" role="status"></p>
             <div id="messages"></div>
+            <button type="button" id="newer" hidden>Newer messages</button>
           </section>
           <section id="task-board" class="task-board" aria-label="Room tasks" hidden>
             <div class="task-toolbar">

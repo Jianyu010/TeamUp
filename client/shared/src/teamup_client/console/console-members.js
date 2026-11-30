@@ -287,7 +287,9 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   const rail = get("roster");
   const panel = get("member-detail");
   let page = null;
+  let pageStarted;
   let stale = false;
+  let showStalePresence = false;
   let request = null;
   let selected = null;
   let pinned = false;
@@ -434,7 +436,9 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   function reset({preserveNames = false} = {}) {
     close();
     page = null;
+    pageStarted = undefined;
     stale = false;
+    showStalePresence = false;
     request = null;
     rows = [];
     recentCommunication.clear();
@@ -446,9 +450,11 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     policyChanged();
   }
 
-  function render(result, started, roomId, {lastLoaded = false} = {}) {
+  function render(result, started, roomId, {lastLoaded = false, preservePresence = false} = {}) {
     page = result;
+    pageStarted = started;
     stale = lastLoaded;
+    showStalePresence = preservePresence;
     const directory = result.state === "directory_only";
     const ready = result.state === "ready";
     get("roster-title").textContent = directory ? "Team directory (" + result.members.length + ")"
@@ -474,7 +480,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
       existing.delete(member.id);
       entry.button.setAttribute("aria-expanded", String(selected === entry.button));
-      entry.badge = presenceBadge(stale ? null : member.presence, started, roomId);
+      entry.badge = presenceBadge(stale && !showStalePresence ? null : member.presence, started, roomId);
       entry.button.dataset.label = names[index].label;
       entry.role = Object.hasOwn(leadershipLabels, member.leadership_role) ? member.leadership_role : null;
       const parts = [names[index].view];
@@ -519,19 +525,27 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     policyChanged();
   }
 
-  function retain(scope) {
+  function retain(scope, preservePresence) {
     if (page?.state !== "ready") return false;
-    if (!stale) render(page, performance.now(), scope.room, {lastLoaded: true});
+    if (!stale || preservePresence !== showStalePresence) {
+      render(page, pageStarted, scope.room, {lastLoaded: true, preservePresence});
+    }
     return true;
   }
 
-  function markStale() {
+  function markStale({preservePresence = false} = {}) {
     request = null;
     const scope = subject();
-    if (scope) retain(scope);
+    if (scope) retain(scope, preservePresence);
   }
 
-  async function refresh() {
+  function publish(result, started, {lastLoaded = false} = {}) {
+    const scope = subject();
+    if (!scope || result?.state !== "ready" || started < pageStarted) return;
+    render(result, started, scope.room, {lastLoaded, preservePresence: lastLoaded});
+  }
+
+  async function refresh({preservePresence = false} = {}) {
     const scope = subject();
     if (!scope || request) return;
     const started = performance.now();
@@ -540,11 +554,12 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
       const result = await read("/api/room-members", scope);
-      if (request !== pending || (result.state === "unavailable" && retain(scope))) return;
+      if (request !== pending || (result.state === "unavailable" && retain(scope, preservePresence))) return;
+      if (result.state === "ready" && started < pageStarted) return;
       render(result, started, scope.room);
     } catch (error) {
       const delayed = error.message === "connection" || error.message === "connection_changed";
-      if (request === pending && !(delayed && retain(scope))) {
+      if (request === pending && !(delayed && retain(scope, preservePresence))) {
         render({state: "unavailable", members: []}, started, scope.room);
       }
     } finally {
@@ -585,5 +600,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   });
   rail.addEventListener("scroll", () => position(), {passive: true});
   window.addEventListener("resize", () => position());
-  return {refresh, reset, markStale, chatChanged: reorder, historyPolicy: () => page?.history_policy};
+  return {
+    refresh, reset, markStale, publish, chatChanged: reorder,
+    current: () => page, historyPolicy: () => page?.history_policy,
+  };
 }

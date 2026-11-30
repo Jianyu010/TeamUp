@@ -22,7 +22,7 @@ const assets = new Map([
 const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/access", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events",
-  "/api/room-leadership", "/api/child-rooms",
+  "/api/room-leadership", "/api/child-rooms", "/api/room-previews",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
@@ -306,6 +306,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
         }
       }
       const privateRead = Boolean(desktopLogin && endpoint.loginSocket);
+      if (target.pathname === "/api/room-previews" && !privateRead) return failure(404, "not_found");
       const response = await forward(request, target, endpoint, privateRead, desktopLogin?.grant(endpoint));
       if (privateRead && target.pathname === "/api/workspace" && [200, 409].includes(response.status)) {
         const snapshot = await response.json();

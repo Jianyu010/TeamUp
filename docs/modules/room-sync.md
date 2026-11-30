@@ -16,6 +16,8 @@ The Client validates the response envelope and local approval before serving cac
 
 The [macOS offline Workspace](client-console.md#offline-workspace-on-macos) uses a separate, time-limited copy of pages previously returned to the Console. The Client discards these saved pages at the online cutover and re-enters the authorized read path for fresh room data.
 
+The [warm desktop room view](client-console.md#warm-desktop-room-views) refreshes authorized projections in the background. The Client may serve older pages directly from known local coverage when the currently validated scope and Room Store revision still match. Room Sync owns that eligibility check and uses the authorized Server history route when coverage is incomplete. The history page cursor is an exclusive message ID. The sync cursor still advances only when the Client commits an authorized sync response.
+
 ## Command and session contract
 
 `GET /v1/rooms/{room_id}/membership-state` takes `expected_member_id` and returns `member_id`, `room_id`, `server_generation`, nullable `membership_id`, and `membership_revision`. It uses the existing discovery scope and may check the absent membership of the authenticated actor only.

@@ -67,6 +67,12 @@ jobs:
         timeout-minutes: 95
         continue-on-error: true
         run: uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json 2>&1 | tail -60
+      - name: Prepare Chromium for the browser benchmarks
+        timeout-minutes: 5
+        continue-on-error: true # browser benchmarks record setup failures under their own IDs
+        run: |
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --only-shell chromium
       - name: Large-scale model-free pressure and recovery
         # NP-19 and NP-21 alone may use 18 and 20 minutes of deadlines; a step cut off
         # mid-benchmark kills the Server under it and reports a false Server error.

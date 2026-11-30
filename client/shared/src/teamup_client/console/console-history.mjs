@@ -86,6 +86,274 @@ export async function readSavedTranscript(previous, before, fetchPage) {
   };
 }
 
+const textEncoder = new TextEncoder();
+
+function bytes(value) {
+  return textEncoder.encode(JSON.stringify(value)).byteLength;
+}
+
+export function roomViewKey({room, session, member_id, membership_id, current, acknowledged}) {
+  if (!room || !session || !member_id || !membership_id || !Number.isInteger(current)
+      || !Number.isInteger(acknowledged)) return null;
+  return JSON.stringify([room, session, member_id, membership_id, current, acknowledged]);
+}
+
+export class RoomViewCache {
+  #previews = new Map();
+  #expanded = new Map();
+
+  constructor({budget = 8 * 1024 * 1024, now = () => performance.now()} = {}) {
+    this.budget = budget;
+    this.now = now;
+    this.revision = null;
+  }
+
+  clear() {
+    this.#previews.clear();
+    this.#expanded.clear();
+    this.revision = null;
+  }
+
+  drop(key) {
+    this.#previews.delete(key);
+    this.#expanded.delete(key);
+  }
+
+  reconcile(authorized) {
+    for (const key of this.#previews.keys()) if (!authorized.has(key)) this.#previews.delete(key);
+    for (const key of this.#expanded.keys()) if (!authorized.has(key)) this.#expanded.delete(key);
+  }
+
+  preview(key) {
+    return this.#previews.get(key)?.view;
+  }
+
+  apply(result, authorized, started, active = null, activeBytes = 0) {
+    if (result.state !== "ready") return;
+    if (result.reset) {
+      this.#previews.clear();
+      if (this.revision !== null) this.#expanded.clear();
+    }
+    this.revision = result.revision;
+    this.reconcile(authorized);
+    const invalidated = new Set((result.invalidated ?? []).map(roomViewKey));
+    for (const key of invalidated) this.drop(key);
+    const retained = new Set(result.scopes.map(roomViewKey));
+    for (const key of this.#previews.keys()) if (!retained.has(key)) this.#previews.delete(key);
+    for (const item of result.previews) {
+      const key = roomViewKey(item);
+      if (!authorized.has(key) || !retained.has(key) || invalidated.has(key)) continue;
+      const chat = item.chat?.state === "ready" && item.current === item.acknowledged ? item.chat : undefined;
+      const members = item.members?.state === "ready" ? item.members : undefined;
+      if (!chat && !members) continue;
+      const view = {chat, members, started};
+      this.#previews.delete(key);
+      this.#previews.set(key, {view, size: bytes(view)});
+    }
+    const selected = this.preview(active);
+    this.trim(active, activeBytes);
+    return selected;
+  }
+
+  save(key, chat, anchor) {
+    this.#expanded.delete(key);
+    const view = {chat, anchor};
+    this.#expanded.set(key, {view, size: bytes(view), expires: this.now() + 30_000});
+    this.trim();
+  }
+
+  expanded(key) {
+    this.expire();
+    return this.#expanded.get(key)?.view;
+  }
+
+  take(key) {
+    const view = this.expanded(key);
+    this.#expanded.delete(key);
+    return view;
+  }
+
+  expire() {
+    const now = this.now();
+    for (const [key, entry] of this.#expanded) if (entry.expires <= now) this.#expanded.delete(key);
+  }
+
+  nextExpiry() {
+    const first = this.#expanded.values().next().value;
+    return first ? Math.max(0, first.expires - this.now()) : null;
+  }
+
+  trim(active = null, activeBytes = 0) {
+    this.expire();
+    let total = activeBytes;
+    for (const {size} of this.#expanded.values()) total += size;
+    for (const {size} of this.#previews.values()) total += size;
+    for (const [key, {size}] of this.#expanded) {
+      if (total <= this.budget) break;
+      this.#expanded.delete(key);
+      total -= size;
+    }
+    for (const [key, entry] of this.#previews) {
+      if (total <= this.budget) break;
+      const chat = entry.view.chat;
+      if (key === active || !chat || chat.messages.length <= 1) continue;
+      const messages = chat.messages.slice(-1);
+      const view = {...entry.view, chat: {...chat, messages, older: messages[0].id}};
+      const size = bytes(view);
+      this.#previews.set(key, {view, size});
+      total += size - entry.size;
+    }
+    for (const [key, {size}] of this.#previews) {
+      if (total <= this.budget) break;
+      if (key === active) continue;
+      this.#previews.delete(key);
+      total -= size;
+    }
+    // The active render holds its own references once displayed.
+    if (total > this.budget && activeBytes && active) this.#previews.delete(active);
+  }
+}
+
+const roomViewSizes = new WeakMap();
+
+export function roomViewBytes(page) {
+  if (page?.state !== "ready") return 0;
+  if (!roomViewSizes.has(page)) roomViewSizes.set(page, bytes(page));
+  return roomViewSizes.get(page);
+}
+
+export function trimTranscript(page, visible, budget) {
+  let size = roomViewBytes(page);
+  if (size <= budget || page.messages.length < 2) return page;
+  const {messages} = page;
+  let right = messages.length - 1;
+  let left = 0;
+  const first = visible.length ? messages.findIndex(({id}) => compareIds(id, visible[0]) >= 0) : -1;
+  const start = first === -1 ? right : first;
+  let end = start;
+  while (end < right && visible.length && compareIds(messages[end + 1].id, visible.at(-1)) <= 0) end++;
+  // Reserve room for the cursor properties when clipping an edge.
+  const limit = budget - 64;
+  while (size > limit && (left < start || right > end)) {
+    const discardFromStart = start - left > right - end;
+    const row = discardFromStart ? messages[left++] : messages[right--];
+    size -= bytes(row) + 1;
+  }
+  if (!left && right === messages.length - 1) return page;
+  return {...page, messages: messages.slice(left, right + 1),
+    older: left ? messages[left].id : page.older,
+    newer: right < messages.length - 1 ? messages[right].id : page.newer};
+}
+
+export function mergeRecentTranscript(previous, recent) {
+  if (previous?.state !== "ready" || !sameBoard(previous.board, recent.board) ||
+      !previous.messages.length) return recent;
+  const sameRetention = previous.expired_through_message_id === recent.expired_through_message_id;
+  const last = recent.messages.at(-1)?.id;
+  if (sameRetention && (!last || compareIds(previous.messages.at(-1).id, last) > 0)) return previous;
+  if (!recent.older || !last) return recent;
+  if (!sameRetention) return null;
+  const first = recent.messages[0].id;
+  if (compareIds(previous.messages.at(-1).id, first) < 0) return previous.newer ? previous : null;
+  const prefix = previous.messages.filter(({id}) => compareIds(id, first) < 0);
+  return {...recent, older: prefix.length ? previous.older : recent.older,
+    messages: [...prefix, ...recent.messages],
+    ...(previous.history_truncated ? {history_truncated: true} : {})};
+}
+
+export function reconcileRecentTranscript(page, recent, previous) {
+  const merged = recent ? mergeRecentTranscript(page, recent) : page;
+  const pending = merged === null ? recent : null;
+  const latest = page?.messages?.at(-1)?.id;
+  const prior = previous?.messages?.at(-1)?.id;
+  return {page: merged ?? page, pending,
+    advanced: Boolean(pending && latest && prior && compareIds(latest, prior) > 0)};
+}
+
+export class OlderTranscriptRead {
+  #request = null;
+
+  constructor(fetchPage) {
+    this.fetchPage = fetchPage;
+  }
+
+  get pending() {
+    return this.#request !== null;
+  }
+
+  cancel() {
+    this.#request = null;
+  }
+
+  start(cursor, current, {saved = false, newer = false} = {}) {
+    if (!cursor || this.pending || (saved && newer)) return;
+    const ticket = {};
+    this.#request = ticket;
+    return this.#read(cursor, current, {saved, newer}, ticket);
+  }
+
+  async #read(cursor, current, {saved, newer}, ticket) {
+    try {
+      const page = await this.fetchPage({[newer ? "after" : "before"]: cursor, limit: 20});
+      if (this.#request !== ticket) return;
+      const previous = current();
+      if (previous?.state !== "ready") return;
+      if (page.state === "unavailable") {
+        return saved ? {page: {...previous, older: null}} : {page: previous, retry: true};
+      }
+      if (page.state !== "ready") return {page, reset: true};
+      if (!sameBoard(previous.board, page.board)) {
+        return {page: {state: "membership_changed", messages: []}, reset: true};
+      }
+      if (previous.expired_through_message_id !== page.expired_through_message_id) {
+        return {page: previous, retry: true, refresh: !saved};
+      }
+      if (previous[newer ? "newer" : "older"] !== cursor) return;
+      const direction = newer ? 1 : -1;
+      const loaded = page.messages.filter(({id}) => direction * compareIds(id, cursor) > 0);
+      const continuation = newer
+        ? {newer: page.more_recent && loaded.length ? loaded.at(-1).id : null}
+        : {older: page.older && loaded.length ? loaded[0].id : null};
+      const messages = new Map([...loaded, ...previous.messages].map((item) => [item.id, item]));
+      return {
+        page: {
+          ...previous,
+          ...continuation,
+          messages: [...messages.values()].sort((a, b) => compareIds(a.id, b.id)),
+          ...(page.history_truncated ? {history_truncated: true} : {}),
+        },
+        reset: false,
+      };
+    } catch (error) {
+      if (this.#request !== ticket) return;
+      if (error.message === "access" || error.message === "sign_in_required") {
+        return {page: {state: "unauthorized", messages: []}, reset: true};
+      }
+      return {page: current(), retry: true};
+    } finally {
+      if (this.#request === ticket) this.#request = null;
+    }
+  }
+}
+
+export function transcriptAnchor(rows, top) {
+  for (const row of rows) {
+    if (row.offsetTop + row.offsetHeight > top) {
+      return {id: row.dataset.message, offset: row.offsetTop - top};
+    }
+  }
+  return null;
+}
+
+export function transcriptAnchorTop(rows, anchor) {
+  let previous;
+  for (const row of rows) {
+    if (compareIds(row.dataset.message, anchor.id) >= 0) return row.offsetTop - anchor.offset;
+    previous = row;
+  }
+  return previous ? previous.offsetTop - anchor.offset : null;
+}
+
 export function messageRow(node, message, {expanded = false, dismissHover = false, dismissFocus = false} = {}) {
   const date = message.created_at ? new Date(message.created_at) : null;
   const knownTime = date && !Number.isNaN(date.getTime());
@@ -101,6 +369,7 @@ export function messageRow(node, message, {expanded = false, dismissHover = fals
     const note = node("article", undefined, "message system-line");
     const content = node("p", undefined, "system-line-text");
     content.append(node("strong", "TeamUp", "system-line-sender"), node("span", " · " + String(message.text ?? "").replace(/^TeamUp:\s*/, "")));
+    note.dataset.message = message.id;
     note.append(content, time);
     return note;
   }
@@ -146,6 +415,7 @@ export function messageRow(node, message, {expanded = false, dismissHover = fals
   if (hasTitle && legacyTitles) content.append(node("div", legacyTitles, "message-legacy-details"));
   content.append(node("p", body));
   const row = node("article", undefined, "message");
+  row.dataset.message = message.id;
   row.append(time, content);
   return row;
 }

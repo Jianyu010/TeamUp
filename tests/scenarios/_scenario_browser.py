@@ -100,8 +100,8 @@ def console_login(console, username, password):
 
 
 @contextmanager
-def browser_page(*origins, redact=()):
-    required = os.environ.get("TEAMUP_REQUIRE_BROWSER") == "1"
+def browser_page(*origins, redact=(), required=False):
+    required = required or os.environ.get("TEAMUP_REQUIRE_BROWSER") == "1"
     if required:
         from playwright import sync_api
     else:

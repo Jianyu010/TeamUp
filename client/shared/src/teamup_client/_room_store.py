@@ -434,6 +434,19 @@ class RoomStore:
                 "DELETE FROM room_scopes WHERE scope = ?", (_scope_key(scope),)
             )
 
+    def invalidate_other_generations(
+        self, server_profile: str, generation: str | None
+    ) -> None:
+        with self._db:
+            self._db.execute(
+                """
+                DELETE FROM room_scopes
+                WHERE json_extract(scope, '$[0]') = ?
+                    AND (? IS NULL OR json_extract(scope, '$[1]') != ?)
+                """,
+                (server_profile, generation, generation),
+            )
+
     def invalidate_room(
         self,
         server_profile: str,
