@@ -396,6 +396,25 @@ def test_no_harness_within_the_grace_period_sends_nothing(tmp_path):
     assert h.session.contact.pending is None
 
 
+def test_notice_is_recorded_before_an_unattached_harness_attaches(tmp_path):
+    """An MCP-attached session has no driver until the agent reattaches.
+
+    The drain that builds the prompt can finish first. The notice must still be
+    recorded then, and handed over once the harness attaches within the window.
+    """
+
+    async def body(h):
+        h.session.kind = None
+        await h.reconnect(BACKLOG, at=OFFLINE + 90)
+        assert h.prompts == [] and [row["kind"] for row in h.notices()] == ["catch_up"]
+        h.now += 5
+        h.attach()
+        await h.deliver()
+        return h.prompts
+
+    assert scenario(tmp_path, body) == [expected("14:06", (ROOM_A, 6912, 3), (ROOM_B, 6915, 2))]
+
+
 def test_harness_without_a_driver_sends_nothing(tmp_path):
     async def body(h):
         h.console._drivers.pop("codex")

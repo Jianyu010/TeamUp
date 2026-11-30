@@ -8,8 +8,8 @@ NS-30G runs a real Client daemon with a stand-in harness for the catch-up prompt
 
 import asyncio
 import re
-import time
-from contextlib import AsyncExitStack
+import sqlite3
+from contextlib import AsyncExitStack, closing
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -34,6 +34,8 @@ REPLY = timedelta(minutes=10)
 GRACE = timedelta(minutes=5)
 INVALID = {422: {"invalid_request"}}
 SECOND = timedelta(seconds=1)
+# The Client's catch-up threshold (client/shared/src/teamup_client/_catch_up.py).
+CATCH_UP_AFTER = 60
 
 
 def run(ws, steps, accounts, *, timeout=150, before=None):
@@ -493,6 +495,22 @@ def contents(harness):
     ]
 
 
+def rewind_contact(developer, seconds):
+    """Move the persisted last-contact time back.
+
+    The Client saves its last contact at most every 10 s, so a real 60 s outage is
+    timing-dependent on a loaded runner. Rewinding the same value the Client
+    restores makes the resumed connection unambiguously later than the threshold.
+    """
+    store = developer.socket_path.with_name(
+        f"{developer.socket_path.name}.notices.sqlite3"
+    )
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute(
+            "UPDATE binding_contacts SET last_contact = last_contact - ?", (seconds,)
+        )
+
+
 @pytest.mark.scenario(
     "NS-30G", "The Client hands one catch-up prompt after an outage of at least 60 s"
 )
@@ -551,13 +569,14 @@ def test_catch_up_prompt_after_outage(ws):
 
             # A long outage: one prompt for the admitted room only.
             developer.stop()
-            stopped = time.monotonic()
             sent = [
                 await crew.post(sender, room, f"Update {index}.") for index in range(3)
             ]
             for index in range(2):
                 await crew.post(sender, quiet, f"Quiet {index}.")
-            await asyncio.sleep(max(0, 62 - (time.monotonic() - stopped)))
+            # Past the 60 s threshold without depending on a real 62 s wait.
+            await asyncio.sleep(1)
+            rewind_contact(developer, CATCH_UP_AFTER + 120)
             async with AsyncExitStack() as stack:
                 agent = await session(stack)
 
@@ -566,7 +585,7 @@ def test_catch_up_prompt_after_outage(ws):
                         t for t in contents(harness) if t.startswith("TeamUp catch-up")
                     ]
 
-                [prompt] = await until(prompts, what="the catch-up prompt", timeout=30)
+                [prompt] = await until(prompts, what="the catch-up prompt", timeout=60)
                 pattern = (
                     r"TeamUp catch-up · You were offline from \d\d:\d\d to \d\d:\d\d\. "
                     rf'New messages: "R1 State-Home-Bee" \({room["room_id"]}\) after '

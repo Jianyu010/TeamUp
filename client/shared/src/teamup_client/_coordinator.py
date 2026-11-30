@@ -2106,6 +2106,25 @@ class Coordinator:
         # Like a room control notice: no sender, so a senders list excludes it.
         return self._wake_allowed(session, {"room_id": room_id, "sender_member_id": None})
 
+    def _catch_up_permitted(self, session, room_id):
+        """The owner's permission alone, without the session's current harness state.
+
+        The drain that builds the prompt can finish before an MCP-attached harness
+        has reattached. Recording the notice then keeps it for `_deliver_catch_up`,
+        which rechecks `_catch_up_admits` and the deadline before handing it over.
+        """
+        if session.kind is None:
+            # An unattached session has no kind yet; any attached driver could serve it.
+            if not self._drivers:
+                return False
+        elif self._drivers.get(session.kind) is None:
+            # Nothing could ever start a turn for this session, so record nothing.
+            return False
+        allowed = self._notices.wake(*session.identity)
+        if allowed is None:
+            return self._signed_in_console and self._notices.console_wake_enabled()
+        return room_id in allowed["rooms"] and not allowed["senders"]
+
     def _record_catch_up(self, session):
         """Record the catch-up notice as soon as the first drain finishes.
 
@@ -2115,7 +2134,7 @@ class Coordinator:
         contact = session.contact
         pending = contact.pending
         assert pending is not None
-        admits = partial(self._catch_up_admits, session)
+        admits = partial(self._catch_up_permitted, session)
         rooms = select_rooms(pending.rooms, admits)
         # Each mention is delivered on its own; an all-mention backlog needs no summary.
         # The ID covers every admitted room, not just the listed ones.
