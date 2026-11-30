@@ -24,8 +24,11 @@
       </div>
     </header>
 
-    <div class="connection-status">
+    <div class="console-notices">
       <p id="connection-error" class="cached-view-status" role="status" hidden></p>
+      <p id="maintenance-notice-banner" class="maintenance-notice-banner" role="status" hidden>
+        <strong></strong> <span></span>
+      </p>
       <p id="cached-view" class="cached-view-status" hidden>
         <span id="cached-view-status"></span>
         <button id="offline-sign-in" type="button" hidden>Sign in</button>
@@ -257,6 +260,13 @@
   <div id="session-menu" role="group" aria-label="Session actions" hidden>
     <button type="button" id="retire-identity">Retire identity…</button>
   </div>
+  <dialog id="maintenance-notice-dialog" aria-labelledby="maintenance-notice-title" aria-describedby="maintenance-notice-details" class="session-dialog">
+    <h2 id="maintenance-notice-title">Planned Server maintenance</h2>
+    <p id="maintenance-notice-details"></p>
+    <div class="session-dialog-actions">
+      <button id="dismiss-maintenance-notice" type="button" autofocus>Dismiss</button>
+    </div>
+  </dialog>
   <dialog id="sign-out-dialog" aria-labelledby="sign-out-title" aria-describedby="sign-out-message" class="session-dialog">
     <h2 id="sign-out-title"></h2>
     <p id="sign-out-message"></p>

@@ -63,8 +63,10 @@ flowchart TB
         COL[Collaboration]
         PRE[Presence]
         STORE[(Application SQLite database)]
+        NOTICE[Maintenance Notices]
         GW -->|Collaboration operations and change subscriptions| COL
         GW -->|Heartbeats and queries| PRE
+        GW -->|Current notice read| NOTICE
         PRE -->|Authorization queries| COL
         COL -->|Transactions and migrations| STORE
     end
@@ -77,6 +79,7 @@ flowchart TB
 | Component | Public interface | Authoritative state |
 | --- | --- | --- |
 | **Collaboration** | Member registration, conversations, boards, messages, inboxes, moderation, and authorization queries | Has exclusive access to the application SQLite database. Owns members and credentials, rooms, direct messages, board versions and acknowledgments, messages, inboxes, room tasks and their progress and reminders, suspension records, and audit logs. |
+| **Maintenance Notices** | [Current notice read and host-local command](../modules/server-maintenance-notices.md) | Owns planned windows and verified outcomes in a separate SQLite sidecar. |
 | **Gateway** | HTTPS API and SSE | Owns connection state and handles protocol encoding, decoding, and forwarding. Subscribes to committed changes from Collaboration. |
 | **Presence** | Heartbeat reporting and health queries | Owns heartbeats and observed harness status. Uses Collaboration for authorization. Expired observations revert to offline or unknown. |
 | **Client session coordinator** | Session binding, chat operations, inbox receipt, and alerts | Owns local session configuration, credentials, wake permissions, and processing records. Keeps state separate for each binding. |
