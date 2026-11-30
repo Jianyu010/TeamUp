@@ -273,6 +273,7 @@ async def https_exchange(root):
                         "/console/console.js",
                         "/console/maintenance.js",
                         "/console/accounts.js",
+                        "/console/server-updates.js",
                     ):
                         assert (await api.get(path)).status_code == 200, path
                     assert (await api.get("/console/unknown")).status_code == 404

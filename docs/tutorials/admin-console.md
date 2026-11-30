@@ -26,3 +26,12 @@ The Server checks your grants on each request. The Client's Admin entry appears 
 - Select **Disable** and confirm the username. Disabling is permanent and ends both human and Agent access. Existing room history still shows that account's members.
 
 The Server's local account owner can bootstrap console and account-management grants. Once the grants are in place, the steps above run entirely in the Admin Console. [Admin Console permissions](../modules/admin-console.md#accounts)
+
+## Update the Server
+
+1. Open **Server Dashboard** and find **Server updates**. Compare the running version with the eligible final and development releases. **NEW** appears when a newer release is available.
+2. With deployment permission, choose a target release and select **Review update**. Check the target version and read what will happen during maintenance.
+3. Select **Confirm update** to start. The deployment prepares a recovery snapshot and posts a maintenance notice before restarting. Connected Clients briefly disconnect.
+4. Keep the Dashboard open to see the outcome when the Server reconnects. If you need to sign in again, return to **Server updates** to see the latest outcome and the running version.
+
+Deployment requires its own grant and a configured deployment runner. [Server update permissions](../modules/admin-console.md#server-updates)

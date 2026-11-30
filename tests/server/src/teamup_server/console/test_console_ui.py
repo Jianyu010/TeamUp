@@ -33,6 +33,7 @@ EXPECTED_FILES = {
     "console.js",
     "maintenance.js",
     "accounts.js",
+    "server-updates.js",
 }
 
 STORAGE_APIS = ("localStorage", "sessionStorage", "indexedDB", "document.cookie")
@@ -82,7 +83,7 @@ def js():
 
 @pytest.fixture(scope="module")
 def scripts(js):
-    return "\n".join((js, read("maintenance.js"), read("accounts.js")))
+    return "\n".join((js, read("maintenance.js"), read("accounts.js"), read("server-updates.js")))
 
 
 def test_console_static_file_set():
@@ -115,6 +116,7 @@ def test_html_same_origin_resources_only(html):
     ] == [
         "/console/maintenance.js",
         "/console/accounts.js",
+        "/console/server-updates.js",
         "/console/console.js",
     ]
     assert all(re.search(r"\bdefer\b", script) for script in scripts)
@@ -200,7 +202,7 @@ def test_js_fetch_targets_and_methods(scripts):
     assert '"/v1/auth/login"' in scripts
     assert '"/v1/console"' in scripts or '"/v1/console/"' in scripts
     assert "/v1/members" not in scripts
-    assert scripts.count('"POST"') == 2
+    assert scripts.count('"POST"') == 3
     assert "https://fetch" not in scripts
     literal_paths = set(re.findall(r'["\'](/v1/[a-z0-9/_${}.-]*)["\']', scripts))
     assert literal_paths <= {"/v1/auth/login", "/v1/console"}
@@ -902,3 +904,17 @@ def test_admin_system_lines_show_the_teamup_label_once(js):
     system = row.split("system-line")[1].split("return li;")[0]
     assert '"TeamUp"' in system
     assert ".replace(/^TeamUp:\\s*/, \"\")" in system
+
+
+def test_server_update_view_confirmation_and_reconnect():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the console script")
+    result = subprocess.run(
+        [node, "--test", str(Path(__file__).with_name("server-updates.test.cjs"))],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

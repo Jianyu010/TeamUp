@@ -19,6 +19,7 @@ const adminAssets = new Map([
   ["/console/console.css", "stylesheet"],
   ["/console/console.js", "script"],
   ["/console/accounts.js", "script"],
+  ["/console/server-updates.js", "script"],
   ["/console/maintenance.js", "script"],
 ]);
 const adminReads = new Set([
@@ -30,6 +31,9 @@ const adminReads = new Set([
 ]);
 const adminRoomRead = /^\/v1\/console\/rooms\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:\/(?:load|log|timeline|transcript))?$/i;
 const adminAccountWrite = /^\/v1\/console\/accounts\/[a-z][a-z0-9_-]{2,63}\/(?:password|disable)$/;
+
+const serverUpdatesPath = "/v1/console/server-updates";
+const serverUpdateQuery = /^\?job_id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function allowsAdminRequest(landing, {url, method, resourceType, initiatorOrigin}) {
   const target = URL.parse(url);
@@ -48,6 +52,10 @@ function allowsAdminRequest(landing, {url, method, resourceType, initiatorOrigin
   const {pathname, search} = target;
   if (method === "GET" && !search && adminAssets.get(pathname) === resourceType) return true;
   if (resourceType !== "xhr") return false;
+  if (pathname === serverUpdatesPath) {
+    return (method === "GET" && (!search || serverUpdateQuery.test(search))) ||
+      (method === "POST" && !search);
+  }
   if (method === "GET") return adminReads.has(pathname) || adminRoomRead.test(pathname);
   return method === "POST" && !search && (
     pathname === "/v1/auth/login" || pathname === "/v1/console/accounts" ||

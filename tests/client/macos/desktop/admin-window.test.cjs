@@ -30,6 +30,20 @@ test("the Admin renderer can use the Server console and its published account op
   assert.equal(allows(server + "/v1/console/rooms", "mainFrame"), false);
 });
 
+test("Server updates use only the published same-origin asset and operations", () => {
+  const url = server + "/v1/console/server-updates";
+  const jobQuery = "?job_id=fb0b5b3f-650e-4a2d-a8cc-4d4abd987839";
+  assert.equal(allows(server + "/console/server-updates.js", "script"), true);
+  assert.equal(allows(url, "xhr"), true);
+  assert.equal(allows(url + jobQuery, "xhr"), true);
+  assert.equal(allows(url, "xhr", {method: "POST"}), true);
+  assert.equal(allows(url + jobQuery, "xhr", {method: "POST"}), false);
+  assert.equal(allows(url + "?source=unexpected", "xhr"), false);
+  assert.equal(allows(url + "/anything", "xhr"), false);
+  assert.equal(allows(url, "xhr", {method: "DELETE"}), false);
+  assert.equal(allows(url, "xhr", {initiatorOrigin: ci}), false);
+});
+
 test("CI is confined to its published frame, resources, and read requests", () => {
   assert.equal(allows(ciPage, "subFrame"), true);
   assert.equal(allows(ciPage + "ci.html", "subFrame", {initiatorOrigin: ci}), true);
