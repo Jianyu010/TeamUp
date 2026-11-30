@@ -108,7 +108,8 @@ class ConsoleSession:
         self.finish_update = finish_update
 
     async def prepare_update(self):
-        await self.managed_connection.shutdown()
+        if self.managed_connection is not None:
+            await self.managed_connection.shutdown()
         await self.close()
         return {"state": "stopping"}
 
@@ -803,10 +804,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             target = urlsplit(self.path)
             if target.path == "/api/connection/stop-for-update":
-                if (
-                    self._loopback_host is None or self._session.managed_connection is None
-                    or self._session.finish_update is None
-                ):
+                if self._loopback_host is None or self._session.finish_update is None:
                     self._json(404, {"state": "not_found"})
                     return
                 if target.query:

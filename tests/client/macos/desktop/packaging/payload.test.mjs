@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
-import { validatePayload } from "../../../../../client/macos/desktop/packaging/verify-package.mjs";
+import { validatePayload, verifyChecksum } from "../../../../../client/macos/desktop/packaging/verify-package.mjs";
 
 const resources = [
   "app.asar",
@@ -32,4 +36,22 @@ test("archives exclude Server provisioning even when nested inside resources or 
     () => validatePayload(resources, [...app, "/deploy/backup/teamup-backup.service"]),
     /Server or provisioning/,
   );
+});
+
+test("the checksum must authenticate the ZIP passed to the verifier", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "teamup-package-check-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const selected = join(directory, "TeamUp-selected.zip");
+  const sibling = join(directory, "TeamUp-sibling.zip");
+  const contents = Buffer.from("approved bytes");
+  const digest = createHash("sha256").update(contents).digest("hex");
+  await writeFile(selected, "different bytes");
+  await writeFile(sibling, contents);
+  await writeFile(`${selected}.sha256`, `${digest}  TeamUp-sibling.zip\n`);
+  await assert.rejects(verifyChecksum(selected), /ZIP filename/);
+
+  await writeFile(`${selected}.sha256`, `${digest}  TeamUp-selected.zip\n`);
+  await assert.rejects(verifyChecksum(selected), /checksum does not match/);
+  await writeFile(selected, contents);
+  await verifyChecksum(selected);
 });

@@ -21,11 +21,15 @@ The pilot app uses an ad hoc signature. The teammate checks the artifact against
 **TeamUp → Prepare for Update** uses `POST /api/connection/stop-for-update`
 over the selected Client's existing private owner socket. The Electron main
 process holds the launch credential and sends an empty request with the
-required loopback Origin. The renderer, agent MCP, browser listener, unmanaged
-and legacy Clients have no stop-for-update operation.
+required loopback Origin. The renderer, agent MCP, and browser listener have no stop-for-update operation.
+Packaged Electron opts in when its launcher starts a new desktop Client. An
+attached Client keeps its original capabilities. The request authenticates to
+the same live Client endpoint and does not transfer ownership.
 
-The managed Client gates upstream operations and waits for its transport owner
-to close the forward without changing saved connection intent. It replies with
+A Client with managed SSH gates upstream operations and waits for its transport
+owner to close the forward without changing saved connection intent. An
+app-owned Client using an external forward stops its own runtime and leaves
+the external forward in place. It replies with
 `200 {"state":"stopping"}` before beginning local shutdown. The Client closes its
 agent IPC, releases the profile lock, and then removes its private Console endpoint. The
 desktop waits for the private endpoint to disappear before it quits so the

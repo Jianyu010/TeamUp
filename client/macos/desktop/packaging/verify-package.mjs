@@ -1,8 +1,10 @@
 import { extractFile, listPackage } from "@electron/asar";
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -41,6 +43,19 @@ export async function verifyApp(app) {
   return build;
 }
 
+export async function verifyChecksum(zip) {
+  const record = await readFile(`${zip}.sha256`, "utf8");
+  const match = /^([a-f0-9]{64})  ([^\r\n]+)\n?$/.exec(record);
+  if (!match || match[2] !== basename(zip)) {
+    throw new Error("The checksum file must name the selected ZIP filename.");
+  }
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(zip)) hash.update(chunk);
+  if (hash.digest("hex") !== match[1]) {
+    throw new Error("The checksum does not match the selected ZIP.");
+  }
+}
+
 export async function verifyArchive(zip) {
   const temporary = await mkdtemp(join(tmpdir(), "TeamUp package check "));
   try {
@@ -64,6 +79,6 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     throw new Error("Usage: node verify-package.mjs /path/to/TeamUp-<version>-macos-<arch>.zip");
   }
   const zip = resolve(process.argv[2]);
-  await exec("/usr/bin/shasum", ["-a", "256", "-c", `${zip}.sha256`], { cwd: dirname(zip) });
+  await verifyChecksum(zip);
   console.log(JSON.stringify(await verifyArchive(zip)));
 }

@@ -65,6 +65,7 @@ async function prepareConsole(settings) {
     ({ stdout } = await exec(join(runtime, "python"), [
       "-IB", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
       "--state-dir", stateDirectory, "--ssh-provider", sshProvider,
+      ...(app.isPackaged ? ["--allow-stop-for-update"] : []),
       ...(settings ? ["--connection-setup", settings.host, String(settings.remote_port)] : []),
     ], { timeout: 42000, maxBuffer: 4096 }));
   } catch (error) {

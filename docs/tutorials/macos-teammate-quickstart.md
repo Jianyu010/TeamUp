@@ -23,7 +23,7 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 For Codex, run the same command with `codex-local` as the installation ID. Keep the generated `binding_key` private.
 
-1. Use **TeamUp → Prepare for Update** to stop the app-managed Client. Open `~/.config/teamup/client.json` in a plain-text editor and append the generated entry to its `installs` array. Keep the existing fields and file permissions (owner only).
+1. Use **TeamUp → Prepare for Update** to stop the app-managed Client. Open `~/.config/teamup/client.json` in a plain-text editor and append the generated entry to its `installs` array. If the profile has no `installs` field yet, create an array with the generated entry as its first item. Keep the existing fields and file permissions (owner only).
 2. Open TeamUp and sign in if prompted.
 3. Add a stdio MCP server in your harness. Set its command to `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`. Set `TEAMUP_SOCKET` to the absolute `socket_path` from your Client profile and `TEAMUP_BINDING_KEY` to the generated key. Save these values in your private harness settings. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp) · [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp)
 4. Ask the agent to call `teamup_register`, then list pending sessions and approve the matching one. The example uses the Claude Code installation ID. Replace `SESSION_ID` with the pending session’s ID.

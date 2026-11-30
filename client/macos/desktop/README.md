@@ -12,7 +12,7 @@ Use the [teammate quickstart](../../../docs/tutorials/macos-teammate-quickstart.
 to install a ready-built package and sign in to a pilot.
 
 To build on a Mac, install Node.js 22.12 or newer, uv 0.11.14 or newer, and Xcode Command Line Tools.
-From the repository root, run:
+Run the following from the repository root.
 
 ```sh
 npm --prefix client/macos/desktop ci

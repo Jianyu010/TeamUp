@@ -200,12 +200,13 @@ def test_managed_client_attachment_disconnect_and_recovery(ws, managed_stack):
 
 def test_stop_for_update_releases_owned_sockets_and_preserves_intent(ws, managed_stack):
     server, ssh, provider, password = managed_stack
-    setup = launch(ws, provider, "--connection-setup", ssh.host, str(server.port))
+    setup = launch(ws, provider, "--allow-stop-for-update", "--connection-setup", ssh.host, str(server.port))
     assert setup.returncode == 0, setup.stderr
     config = json.loads(ws.path("client.json").read_text())
     forward = Path(config["server_socket"])
     agent_socket = Path(config["socket_path"])
-    pid = int(agent_socket.parent.joinpath("desktop/client.pid").read_text())
+    state = agent_socket.with_name(agent_socket.name + ".desktop")
+    pid = int((state / "client.pid").read_text())
     stop_route = "/api/connection/stop-for-update"
 
     try:
@@ -237,11 +238,11 @@ def test_stop_for_update_releases_owned_sockets_and_preserves_intent(ws, managed
             with suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
 
-    restarted = launch(ws, provider)
+    restarted = launch(ws, provider, "--allow-stop-for-update")
     assert restarted.returncode == 0, (
-        restarted.stderr + agent_socket.parent.joinpath("desktop/client.log").read_text()
+        restarted.stderr + (state / "client.log").read_text()
     )
-    restart_pid = int(agent_socket.parent.joinpath("desktop/client.pid").read_text())
+    restart_pid = int((state / "client.pid").read_text())
     try:
         with private_console(restarted.stdout) as (owner, login_socket):
             wait_for(
@@ -254,3 +255,41 @@ def test_stop_for_update_releases_owned_sockets_and_preserves_intent(ws, managed
         if login_socket.exists():
             with suppress(ProcessLookupError):
                 os.kill(restart_pid, signal.SIGTERM)
+
+
+def test_update_stops_the_app_client_without_stopping_an_external_forward(ws, managed_stack):
+    server, ssh, provider, password = managed_stack
+    forwarded = ws.path("external.sock")
+    external = ws.spawn("external-ssh", [
+        "/usr/bin/ssh", "-F", ssh.client_config, "-N", "-T",
+        "-o", "ExitOnForwardFailure=yes",
+        "-L", f"{forwarded}:127.0.0.1:{server.port}", ssh.host,
+    ])
+    wait_for(forwarded.is_socket, external, what="external SSH forward")
+    agent_socket = ws.path("client.sock")
+    config = ws.path("client.json")
+    config.touch(mode=0o600)
+    config.write_text(json.dumps({
+        "server_url": server.url,
+        "server_socket": str(forwarded),
+        "socket_path": str(agent_socket),
+        "bindings": [],
+    }))
+    started = launch(ws, provider, "--allow-stop-for-update")
+    assert started.returncode == 0, started.stderr
+    pid = int(next(ws.path("desktop").glob("*/client.pid")).read_text())
+    try:
+        with private_console(started.stdout) as (owner, login_socket):
+            response = owner.post("/api/login", json={"username": "alice", "password": password})
+            response.raise_for_status()
+            assert agent_socket.is_socket()
+            assert owner.post("/api/connection/stop-for-update").json() == {"state": "stopping"}
+            wait_for(lambda: not login_socket.exists(), what="app-owned Client shutdown")
+            assert not agent_socket.exists()
+            assert external.alive()
+            with httpx.Client(base_url=server.url, transport=httpx.HTTPTransport(uds=str(forwarded))) as independent:
+                assert independent.get("/v1/version").is_success
+    finally:
+        if login_socket.exists():
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)

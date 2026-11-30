@@ -201,7 +201,7 @@ def attach_console(client, config, socket_path, running):
     raise LaunchError(unavailable)
 
 
-def ensure_console(config, client, state_dir, *, ssh_provider=None):
+def ensure_console(config, client, state_dir, *, ssh_provider=None, allow_stop_for_update=False):
     config = config.parent.resolve() / config.name
     socket_path, managed = configured_profile(config)
     if managed:
@@ -279,6 +279,8 @@ def ensure_console(config, client, state_dir, *, ssh_provider=None):
                 command = [str(client), "serve", "--config", str(config), flag]
                 if managed:
                     command.extend(["--ssh-provider", str(ssh_provider)])
+                if allow_stop_for_update and flag == "--desktop-console":
+                    command.append("--allow-stop-for-update")
                 return subprocess.Popen(
                     command,
                     stdin=subprocess.DEVNULL,
@@ -324,7 +326,7 @@ def ensure_console(config, client, state_dir, *, ssh_provider=None):
         raise LaunchError(f"The TeamUp Client could not start. See {log_file}.")
 
 
-def ensure_desktop(config, client, state_dir, ssh_provider, setup):
+def ensure_desktop(config, client, state_dir, ssh_provider, setup, *, allow_stop_for_update=False):
     if ssh_provider is not None and not os.path.lexists(config):
         if setup is not None:
             host, port = setup
@@ -346,7 +348,10 @@ def ensure_desktop(config, client, state_dir, ssh_provider, setup):
                 )
         if not os.path.lexists(config):
             return json.dumps({"state": "setup_required", "intent": "disconnected"})
-    return ensure_console(config, client, state_dir, ssh_provider=ssh_provider)
+    return ensure_console(
+        config, client, state_dir, ssh_provider=ssh_provider,
+        allow_stop_for_update=allow_stop_for_update,
+    )
 
 
 def main():
@@ -355,6 +360,7 @@ def main():
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--ssh-provider", type=Path)
+    parser.add_argument("--allow-stop-for-update", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--connection-setup", nargs=2, metavar=("HOST", "PORT"))
     args = parser.parse_args()
     os.umask(0o077)
@@ -372,6 +378,7 @@ def main():
             args.state_dir.expanduser().absolute(),
             args.ssh_provider,
             args.connection_setup,
+            allow_stop_for_update=args.allow_stop_for_update,
         )
         print(value, flush=True)
     except LaunchError as error:

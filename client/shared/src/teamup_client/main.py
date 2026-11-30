@@ -104,7 +104,7 @@ async def _activate_client(
         return reader
 
 
-async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
+async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow_stop_for_update=False):
     stop = asyncio.Event()
     updating = False
 
@@ -199,7 +199,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
                         remember_scope=config.remember_scope, offline_cache=offline_cache,
                         verify_saved_account=verify_saved_account if config.account_token else None,
                         managed_connection=connection,
-                        finish_update=finish_update if connection is not None else None,
+                        finish_update=finish_update if allow_stop_for_update else None,
                     )
                     print(endpoint, flush=True)
                     await stop.wait()
@@ -352,6 +352,7 @@ def main(argv=None):
     )
     serve.add_argument("--desktop-console", action="store_true", help=argparse.SUPPRESS)
     serve.add_argument("--ssh-provider", type=Path, help=argparse.SUPPRESS)
+    serve.add_argument("--allow-stop-for-update", action="store_true", help=argparse.SUPPRESS)
     setup = commands.add_parser("connection-setup")
     setup.add_argument("--config", required=True, type=Path)
     setup.add_argument("--ssh-provider", required=True, type=Path)
@@ -466,6 +467,7 @@ def main(argv=None):
                     console=args.console or args.desktop_console,
                     desktop=args.desktop_console,
                     ssh_provider=args.ssh_provider,
+                    allow_stop_for_update=args.allow_stop_for_update,
                 ))
         elif args.command == "connection-setup":
             return asyncio.run(_setup_managed_connection(
