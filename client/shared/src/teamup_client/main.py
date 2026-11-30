@@ -90,7 +90,17 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
 async def _serve(path, *, console=False, desktop=False):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, stop.set)
+    previous_signals = {}
+    if sys.platform == "win32":
+        def _request_stop(_signum, _frame):
+            loop.call_soon_threadsafe(stop.set)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with suppress(OSError, ValueError):
+                previous_signals[sig] = signal.getsignal(sig)
+                signal.signal(sig, _request_stop)
+    else:
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
     try:
         path = canonical_profile_path(path)
         with locked_config(path, remove_stale_socket=True) as (config, _, _):
@@ -168,7 +178,12 @@ async def _serve(path, *, console=False, desktop=False):
                         print(console_url, flush=True)
                     await stop.wait()
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if sys.platform == "win32":
+            for sig, handler in previous_signals.items():
+                with suppress(OSError, ValueError):
+                    signal.signal(sig, handler)
+        else:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 async def _console_endpoint(path):

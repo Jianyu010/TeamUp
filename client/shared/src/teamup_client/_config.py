@@ -1,5 +1,4 @@
 import base64
-import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -12,6 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
+
+if sys.platform != "win32":
+    import fcntl
 
 from ._harness import HARNESS_KINDS
 from ._local import LocalError, lock_endpoint, private_file
@@ -331,6 +333,7 @@ def save_account_token(path, config, data, contents, token):
         raise ConfigError("Account token conflicts with an existing binding secret")
     updated = {key: value for key, value in data.items() if key != "enrollment_key"}
     updated["account_token"] = token
+    temporary = None
     try:
         with NamedTemporaryFile(
             mode="w",
@@ -340,15 +343,17 @@ def save_account_token(path, config, data, contents, token):
             delete=False,
         ) as target:
             temporary = Path(target.name)
-            try:
+            if hasattr(os, "fchmod"):
                 os.fchmod(target.fileno(), 0o600)
-                json.dump(updated, target, indent=2)
-                target.write("\n")
-                target.flush()
-                os.fsync(target.fileno())
-                verify_config_unchanged(path, contents)
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            json.dump(updated, target, indent=2)
+            target.write("\n")
+            target.flush()
+            os.fsync(target.fileno())
+        verify_config_unchanged(path, contents)
+        temporary.replace(path)
+        temporary = None
     except OSError:
         raise ConfigError("Could not save the private Client configuration") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
