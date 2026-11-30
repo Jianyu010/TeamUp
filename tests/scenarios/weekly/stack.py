@@ -156,7 +156,11 @@ def _decode_frame(line: bytes) -> dict | None:
         payload = json.loads(line)
     except ValueError:
         return None
-    message = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        # A valid-JSON non-object is not a driver frame we understand; record it so a
+        # scenario can see it instead of silently dropping later lines on the socket.
+        return {"kind": "other", "text": line.decode(errors="replace")[:400]}
+    message = payload.get("message")
     text = message.get("content") if isinstance(message, dict) else None
     if payload.get("type") != "user" or not isinstance(text, str):
         return None
@@ -219,18 +223,22 @@ class Developer:
 
     async def start_client(self) -> None:
         child = self.client.start()
-        await wait_until(
-            self.socket_path.is_socket, f"{self.name} client socket", child=child
-        )
-        await self.hold_attachment()
+        try:
+            await wait_until(
+                self.socket_path.is_socket, f"{self.name} client socket", child=child
+            )
+            await self.hold_attachment()
+        except BaseException:
+            # No Run.__aexit__ runs when Stack.start fails: clean up here.
+            await self.stop_client()
+            raise
 
     async def stop_client(self) -> None:
         self.socket_path.unlink(missing_ok=True)
         self.attached.clear()
         if self.attachment is not None:
             self.attachment.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.attachment
+            await asyncio.gather(self.attachment, return_exceptions=True)
             self.attachment = None
         await asyncio.to_thread(self.client.stop)
         await self.endpoint.stop()
@@ -244,8 +252,7 @@ class Developer:
         """
         if self.attachment is not None:
             self.attachment.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.attachment
+            await asyncio.gather(self.attachment, return_exceptions=True)
             self.attachment = None
         if self.endpoint.server is None:
             await self.endpoint.start()
@@ -270,8 +277,8 @@ class Developer:
                     delay = 0.25
                     self.attached.set()
                     await closed.wait()
-            except ClientError:
-                pass
+            except (ClientError, OSError):
+                self.attached.clear()
             await asyncio.sleep(delay)
             delay = min(delay * 2, 5)
 

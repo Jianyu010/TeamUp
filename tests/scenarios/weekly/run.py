@@ -41,7 +41,12 @@ class Run:
         self.transcripts = Path(options["transcripts"])
 
     async def __aenter__(self):
-        await self.stack.start()
+        try:
+            await self.stack.start()
+        except BaseException:
+            # __aexit__ does not run when __aenter__ raises; release the stack here.
+            await self.stack.stop()
+            raise
         self.scrub = Scrubber(self.stack.secrets)
         for name, spec in self.specs.items():
             dev = self.stack.developers[name]

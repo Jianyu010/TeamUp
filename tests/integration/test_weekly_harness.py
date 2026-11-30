@@ -1,0 +1,104 @@
+"""Unit checks for the weekly harness judgments; no Server, Client or model runs."""
+
+import json
+
+from tests.scenarios.weekly.scenarios import notice_refers_to_task
+from tests.scenarios.weekly.stack import _decode_frame
+
+ROOM = "8f0e6a0e-5b0b-4b6f-9e4f-1a9c0e5b2d31"
+OTHER = "1b2c3d4e-5f60-4718-9a9b-0c1d2e3f4a5b"
+TASK = "0e1d2c3b-4a59-4687-9b0a-1c2d3e4f5a6b"
+TITLE = "Verify the release fixture"
+DESCRIPTION = "Tester records the release smoke test fixture in task progress."
+REFERENCES = (TASK, TITLE, DESCRIPTION)
+
+
+def refers(notice, references=REFERENCES, message_id=7, task_number=7):
+    return notice_refers_to_task(
+        notice,
+        room_id=ROOM,
+        message_id=message_id,
+        references=references,
+        task_number=task_number,
+    )
+
+
+def test_assignment_message_is_detected_without_a_room_field():
+    assert refers({"message_id": 7, "sender_member_id": "someone"})
+
+
+def test_room_only_in_text_does_not_hide_the_task():
+    notice = {"kind": "assignment_update", "text": f"Room {ROOM}: task {TASK} assigned."}
+    assert refers(notice)
+
+
+def test_task_id_in_text_is_detected():
+    assert refers({"text": f"Follow up on {TASK} before the release."})
+
+
+def test_multiline_description_matches_without_json_escaping():
+    assert refers({"text": f"Reminder: {DESCRIPTION}"})
+
+
+def test_quoted_title_matches():
+    assert refers({"text": f'The task "{TITLE}" is still open.'})
+
+
+def test_nested_values_and_keys_are_searched():
+    assert refers({"payload": {"task": {"id": TASK}}})
+    assert refers({"context": {TASK: "assigned"}})
+
+
+def test_non_string_task_reference_is_compared_as_text():
+    assert refers({"task": 12345}, references=(12345,))
+
+
+def test_task_notice_kind_is_detected():
+    notice = {
+        "kind": "child_tasks_rolled_up",
+        "room_id": ROOM,
+        "text": "Review the continuation tasks.",
+    }
+    assert refers(notice)
+
+
+def test_task_number_is_scoped_to_the_room():
+    assert refers({"text": "Task #7 is still open."})
+    assert refers({"task_number": 7, "text": "Reminder"})
+    assert not refers({"text": "Task #70 is still open."})
+    assert not refers(
+        {"kind": "idle_check", "room_id": OTHER, "text": "Task #7 in another room."}
+    )
+
+
+def test_a_task_id_leaks_across_rooms():
+    assert refers({"kind": "idle_check", "room_id": OTHER, "text": f"task {TASK}"})
+
+
+def test_unrelated_notices_are_allowed():
+    at_risk = {
+        "kind": "leadership_at_risk",
+        "room_id": ROOM,
+        "text": "Wake is not available for this session in the room.",
+    }
+    assert not refers(at_risk)
+    assert not refers(None)
+
+
+def test_non_object_json_frames_are_recorded_as_other():
+    for raw in (b'["event"]', b"null", b"42", b'"keepalive"'):
+        frame = _decode_frame(raw)
+        assert frame is not None
+        assert frame["kind"] == "other"
+
+
+def test_driver_frames_are_classified():
+    def frame(text):
+        payload = {"type": "user", "message": {"role": "user", "content": text}}
+        return json.dumps(payload).encode()
+
+    assert _decode_frame(frame("[TeamUp mention — data] hi"))["kind"] == "mention"
+    assert _decode_frame(frame("TeamUp room abc: notice"))["kind"] == "notice"
+    assert _decode_frame(frame("something else"))["kind"] == "other"
+    assert _decode_frame(json.dumps({"type": "auth", "token": "t"}).encode()) is None
+    assert _decode_frame(b"not json") is None

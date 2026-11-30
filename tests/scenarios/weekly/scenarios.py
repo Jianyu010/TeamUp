@@ -2,7 +2,6 @@
 
 import asyncio
 import itertools
-import json
 import random
 import re
 from dataclasses import dataclass
@@ -43,6 +42,58 @@ def roster_text(messages, names):
         f"->{names.get(m['mention_member_id'], '-')}: {m['text'][:60]}"
         for m in messages
     )
+
+
+def _notice_strings(value) -> list[str]:
+    """Every string one notification carries, including nested keys and values."""
+    found: list[str] = []
+
+    def walk(item):
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict):
+            for key, nested in item.items():
+                walk(key)
+                walk(nested)
+        elif isinstance(item, (list, tuple)):
+            for nested in item:
+                walk(nested)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            found.append(str(item))
+
+    walk(value)
+    return found
+
+
+def notice_refers_to_task(
+    notice: object, *, room_id: str, message_id: int, references, task_number: int
+) -> bool:
+    """Whether one notification refers to the private task assigned in WE-06.
+
+    A and D must not see the task. A task notice kind, the assignment's message,
+    the task ID/title/description or its number is a leak. The notice need not
+    carry a top-level ``room_id``: matching is case-insensitive over the
+    notice's own string keys and values, so a room named only in text, a
+    multi-line description or a quoted title still matches. A bare task number
+    is scoped to this room, because task numbers restart per room.
+    """
+    if not isinstance(notice, dict):
+        return False
+    kind = str(notice.get("kind") or "").casefold()
+    if "task" in kind:
+        return True
+    if notice.get("message_id") == message_id:
+        return True
+    haystack = " ".join(_notice_strings(notice)).casefold()
+    if any(
+        reference and str(reference).casefold() in haystack for reference in references
+    ):
+        return True
+    declared = notice.get("room_id")
+    same_room = not isinstance(declared, str) or declared.casefold() == room_id.casefold()
+    return same_room and re.search(
+        rf"\btask(?:_number)?\s*#?\s*{task_number}(?!\d)", haystack
+    ) is not None
 
 
 # --- WE-01 ------------------------------------------------------------------
@@ -616,32 +667,20 @@ async def we06(options) -> str:
             raise Failure(f"{recipient} did not receive the assignment mention")
 
         await asyncio.gather(*(await_assignment_notice(name) for name in ("B", "C")))
-        task_references = (
-            opened["task_id"],
-            title,
-            opened["description"],
-            f"Task #{opened['task_number']}",
-        )
-
-        def refers_to_assignment(notice: dict) -> bool:
-            """Whether a notice is the assignment or carries the new task.
-
-            Unrelated room notices, such as the leader's `leadership_at_risk`,
-            are legitimate; anything naming the task, its message or a task
-            notice kind would leak the private assignment to A or D.
-            """
-            if notice.get("room_id") != room:
-                return False
-            if notice.get("message_id") == alert["message_id"]:
-                return True
-            if notice.get("kind") == "child_tasks_rolled_up":
-                return True
-            serialized = json.dumps(notice, ensure_ascii=False)
-            return any(value and value in serialized for value in task_references)
-
+        task_references = (opened["task_id"], title, opened["description"])
         for name in ("A", "D"):
             notices = (await run.read(name, "notifications"))["notifications"]
-            if stray := [notice for notice in notices if refers_to_assignment(notice)]:
+            if stray := [
+                notice
+                for notice in notices
+                if notice_refers_to_task(
+                    notice,
+                    room_id=room,
+                    message_id=alert["message_id"],
+                    references=task_references,
+                    task_number=opened["task_number"],
+                )
+            ]:
                 raise Failure(
                     f"{name} received a notification for another member's assignment: "
                     f"{stray}"
