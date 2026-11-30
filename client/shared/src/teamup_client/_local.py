@@ -1,13 +1,22 @@
 import asyncio
-import fcntl
+import hmac
+import json
 import os
+import secrets
 import socket
 import stat
 import struct
 import sys
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-from ._protocol import REQUEST_LIMIT
+from ._protocol import REQUEST_LIMIT, decode_json, frame
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 
 class LocalError(Exception):
@@ -15,6 +24,19 @@ class LocalError(Exception):
 
 
 def private_directory(path, *, create=False):
+    if sys.platform == "win32":
+        if create:
+            path.mkdir(exist_ok=True)
+        if path.is_symlink():
+            raise LocalError(
+                "Socket directory must be owned by the current user and private"
+            )
+        entry = path.lstat()
+        if not stat.S_ISDIR(entry.st_mode):
+            raise LocalError(
+                "Socket directory must be owned by the current user and private"
+            )
+        return
     if create:
         path.mkdir(mode=0o700, exist_ok=True)
     entry = path.lstat()
@@ -29,6 +51,27 @@ def private_directory(path, *, create=False):
 
 
 def private_file(path, *, create=False):
+    if sys.platform == "win32":
+        if path.is_symlink():
+            raise LocalError(
+                "File must be regular, owned by the current user, and private"
+            )
+        flags = getattr(os, "O_BINARY", 0)
+        if create:
+            flags |= os.O_CREAT | os.O_RDWR
+        else:
+            flags |= os.O_RDONLY
+        fd = os.open(path, flags, 0o600)
+        try:
+            entry = os.fstat(fd)
+            if not stat.S_ISREG(entry.st_mode):
+                raise LocalError(
+                    "File must be regular, owned by the current user, and private"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT | os.O_RDWR
@@ -50,6 +93,22 @@ def private_file(path, *, create=False):
 
 
 def same_user(peer):
+    if peer is None:
+        return False
+    if sys.platform == "win32":
+        try:
+            local = peer.getsockname()
+            remote = peer.getpeername()
+        except OSError:
+            return False
+        return (
+            isinstance(local, tuple)
+            and isinstance(remote, tuple)
+            and len(local) >= 2
+            and len(remote) >= 2
+            and local[0] == "127.0.0.1"
+            and remote[0] == "127.0.0.1"
+        )
     try:
         if sys.platform.startswith("linux"):
             credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -65,6 +124,13 @@ def same_user(peer):
 
 
 def private_socket(path):
+    if sys.platform == "win32":
+        if path.is_symlink():
+            raise LocalError("Socket must be owned by the current user and private")
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode):
+            raise LocalError("Socket must be owned by the current user and private")
+        return entry
     entry = path.lstat()
     if (
         not stat.S_ISSOCK(entry.st_mode)
@@ -77,6 +143,8 @@ def private_socket(path):
 
 def private_forward_socket(path):
     """Resolve a socket through directories that other users cannot replace."""
+    if sys.platform == "win32":
+        raise LocalError("Unix server_socket forwarding is not supported on Windows")
     resolved = path.resolve(strict=True)
     for directory in reversed(resolved.parents):
         entry = directory.lstat()
@@ -91,7 +159,70 @@ def private_forward_socket(path):
     return resolved
 
 
+def _read_windows_endpoint(path):
+    try:
+        with os.fdopen(private_file(path), "rb") as source:
+            raw = source.read(4096)
+    except OSError:
+        raise LocalError("Client socket is unavailable") from None
+    try:
+        data = decode_json(raw)
+    except (ValueError, RecursionError):
+        raise LocalError("Invalid Windows IPC endpoint descriptor") from None
+    if not (
+        isinstance(data, dict)
+        and set(data) == {"version", "port", "token"}
+        and data["version"] == 1
+        and type(data["port"]) is int
+        and 1 <= data["port"] <= 65535
+        and isinstance(data["token"], str)
+        and len(data["token"]) >= 32
+    ):
+        raise LocalError("Invalid Windows IPC endpoint descriptor")
+    return data["port"], data["token"]
+
+
+def _write_windows_endpoint(path, port, token):
+    payload = json.dumps({"version": 1, "port": port, "token": token}) + "\n"
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".teamup-ipc-",
+            delete=False,
+        ) as target:
+            temporary = Path(target.name)
+            target.write(payload)
+            target.flush()
+            os.fsync(target.fileno())
+        temporary.replace(path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _remove_stale_socket(path):
+    if sys.platform == "win32":
+        try:
+            private_socket(path)
+        except FileNotFoundError:
+            return
+        try:
+            port, _ = _read_windows_endpoint(path)
+        except LocalError:
+            path.unlink(missing_ok=True)
+            return
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.5)
+            try:
+                probe.connect(("127.0.0.1", port))
+            except OSError:
+                path.unlink(missing_ok=True)
+                return
+        raise LocalError("Client socket is already in use")
     try:
         private_socket(path)
     except FileNotFoundError:
@@ -110,21 +241,117 @@ def _remove_stale_socket(path):
 def lock_endpoint(path, *, remove_stale_socket):
     private_directory(path.parent, create=True)
     fd = private_file(path.with_name(f"{path.name}.lock"), create=True)
+    locked = False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise LocalError("Client socket is already in use") from None
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError:
+                raise LocalError("Client socket is already in use") from None
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise LocalError("Client socket is already in use") from None
         if remove_stale_socket:
             _remove_stale_socket(path)
         yield
     finally:
+        if sys.platform == "win32" and locked:
+            with suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
+
+
+async def open_endpoint(path, *, limit):
+    """Connect to the local Client IPC endpoint and authenticate the transport."""
+    private_directory(path.parent)
+    private_socket(path)
+    if sys.platform == "win32":
+        port, token = _read_windows_endpoint(path)
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", port, limit=limit
+        )
+        try:
+            if not same_user(writer.get_extra_info("socket")):
+                raise LocalError("Unexpected socket peer")
+            writer.write(frame({"ipc_token": token}))
+            await writer.drain()
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
+    reader, writer = await asyncio.open_unix_connection(path, limit=limit)
+    try:
+        if not same_user(writer.get_extra_info("socket")):
+            raise LocalError("Unexpected socket peer")
+    except BaseException:
+        writer.close()
+        raise
+    return reader, writer
 
 
 @asynccontextmanager
 async def listen(path, handle):
     clients = set()
+
+    if sys.platform == "win32":
+        token = secrets.token_urlsafe(32)
+
+        async def authenticated_handle(reader, writer):
+            try:
+                if not same_user(writer.get_extra_info("socket")):
+                    raise LocalError("Unexpected socket peer")
+                async with asyncio.timeout(5):
+                    line = await reader.readline()
+                if not line or len(line) > 512 or not line.endswith(b"\n"):
+                    raise LocalError("Invalid Windows IPC handshake")
+                handshake = decode_json(line)
+                if not (
+                    isinstance(handshake, dict)
+                    and set(handshake) == {"ipc_token"}
+                    and isinstance(handshake["ipc_token"], str)
+                    and hmac.compare_digest(handshake["ipc_token"], token)
+                ):
+                    raise LocalError("Unauthorized Windows IPC peer")
+            except (OSError, LocalError, ValueError, TimeoutError, RecursionError):
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
+                return
+            await handle(reader, writer)
+
+        def connected(reader, writer):
+            task = asyncio.create_task(authenticated_handle(reader, writer))
+            clients.add(task)
+            task.add_done_callback(clients.discard)
+
+        server = await asyncio.start_server(
+            connected, host="127.0.0.1", port=0, limit=REQUEST_LIMIT
+        )
+        port = server.sockets[0].getsockname()[1]
+        entry = None
+        try:
+            _write_windows_endpoint(path, port, token)
+            entry = path.lstat()
+            yield
+        finally:
+            server.close()
+            for task in clients:
+                task.cancel()
+            await asyncio.gather(*clients, return_exceptions=True)
+            await server.wait_closed()
+            if entry is not None:
+                try:
+                    current = path.lstat()
+                    if (entry.st_dev, entry.st_ino) == (current.st_dev, current.st_ino):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+        return
 
     def connected(reader, writer):
         task = asyncio.create_task(handle(reader, writer))

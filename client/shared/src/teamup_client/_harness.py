@@ -4,20 +4,25 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 import websockets
 
 from ._protocol import is_uuid
 
 SUBMIT_TIMEOUT = 5
 CODEX_TIMEOUT = 15
-HARNESS_KINDS = ("claude-code", "codex", "kimi")
+ANTIGRAVITY_TIMEOUT = 15
+DSH_TIMEOUT = 15
+HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh")
 # The ChatGPT desktop build; other installs may lack `queue --resume`.
 BUNDLED_CODEX = Path(
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
@@ -32,10 +37,14 @@ KIMI_TIMEOUT = 5
 KIMI_CONVERSATION = re.compile(
     r"[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*:conversation:[A-Za-z0-9._-]+"
 )
+DSH_STATE = Path.home() / ".dsh/teamup-wake.state.json"
+DSH_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def owned_socket(address):
     """True when address is an absolute socket path owned by this OS user."""
+    if sys.platform == "win32":
+        return False
     try:
         path = Path(address)
         if not path.is_absolute():
@@ -194,7 +203,139 @@ async def submit_kimi(state_path, address, token, text):
     return None if sent else False
 
 
-def drivers(codex_command, kimi_state=""):
+def default_antigravity_command(platform=sys.platform, environ=None):
+    env = os.environ if environ is None else environ
+    exe = env.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if exe and Path(exe).is_file():
+        return (exe, "agentapi")
+    if platform == "win32" and env.get("LOCALAPPDATA"):
+        bundled_ls = (
+            Path(env["LOCALAPPDATA"])
+            / "Programs/antigravity/resources/bin/language_server.exe"
+        )
+        if bundled_ls.is_file():
+            return (str(bundled_ls), "agentapi")
+    found = shutil.which("agentapi")
+    if found:
+        return (found,)
+    name = "agentapi.bat" if platform == "win32" else "agentapi"
+    bundled = Path.home() / ".gemini/antigravity/bin" / name
+    if bundled.is_file() and (platform == "win32" or os.access(bundled, os.X_OK)):
+        return (str(bundled),)
+    return ()
+
+
+async def submit_antigravity(command, address, token, text):
+    """Send one user message into an existing Antigravity Desktop conversation.
+
+    Returns True when agentapi accepted it, False when it failed, and None when
+    it timed out and the result is unknown.
+    """
+    if not command or not is_uuid(address):
+        return False
+    extra = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32"
+        else {}
+    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            "send-message",
+            "--title=TeamUp mention",
+            address,
+            text,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            **extra,
+        )
+    except (OSError, ValueError):
+        return False
+    try:
+        async with asyncio.timeout(ANTIGRAVITY_TIMEOUT):
+            return await process.wait() == 0
+    except TimeoutError:
+        return None
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+def default_dsh_state(environ=None):
+    env = os.environ if environ is None else environ
+    dsh_home = env.get("DSH_HOME")
+    if dsh_home:
+        return str(Path(dsh_home) / "teamup-wake.state.json")
+    return str(DSH_STATE)
+
+
+def _dsh_endpoint(state_path):
+    path = Path(state_path)
+    if path.stat().st_size > 1_000_000:
+        raise ValueError("Oversized DSH wake state")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    url_raw = data["url"]
+    token = data["token"]
+    port = data["port"]
+    pid = data["pid"]
+    url = urlsplit(url_raw)
+    if not (
+        data.get("version") == 1
+        and data.get("lifecycleStatus") == "running"
+        and isinstance(token, str) and len(token) >= 32
+        and url.scheme == "http"
+        and url.hostname in {"127.0.0.1", "localhost", "::1"}
+        and url.path == "/wake"
+        and not url.query and not url.fragment
+        and url.username is None and url.password is None
+        and type(port) is int and 1 <= port <= 65535
+        and url.port == port
+        and type(pid) is int and pid > 0
+    ):
+        raise ValueError("Invalid DSH wake endpoint")
+    return url.geturl(), token
+
+
+async def submit_dsh(state_path, address, token, text):
+    """Queue one user message into a live DeepSeek Harness Desktop session.
+
+    Returns True when the DSH Desktop wake plugin accepted it, False on a
+    definitive error, and None when the outcome is unknown after sending.
+    """
+    if not state_path or DSH_SESSION.fullmatch(address) is None:
+        return False
+    try:
+        url, bearer = _dsh_endpoint(state_path)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return False
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
+            response = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {bearer}"},
+                json={"sessionId": address, "text": text},
+            )
+    except httpx.ConnectError:
+        return False
+    except (httpx.TimeoutException, httpx.HTTPError):
+        return None
+    if response.status_code != 200:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("ok") is True
+        and payload.get("sessionId") == address
+    )
+
+
+def drivers(codex_command, kimi_state="", antigravity_command=(), dsh_state=""):
     """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
     available = {"claude-code": submit_claude_code}
     if codex_command:
@@ -207,6 +348,10 @@ def drivers(codex_command, kimi_state=""):
             pass
         else:
             available["kimi"] = partial(submit_kimi, kimi_state)
+    if antigravity_command:
+        available["antigravity"] = partial(submit_antigravity, tuple(antigravity_command))
+    if dsh_state:
+        available["dsh"] = partial(submit_dsh, dsh_state)
     return available
 
 

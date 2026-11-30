@@ -9,7 +9,12 @@ from ._config import ConfigError, read_config
 from ._protocol import RESPONSE_LIMIT, decode_json, is_string, is_uuid
 from .ipc import ClientError, call
 
-HARNESS_NAMES = {"codex": "Codex", "claude-code": "Claude"}
+HARNESS_NAMES = {
+    "codex": "Codex",
+    "claude-code": "Claude",
+    "antigravity": "Antigravity",
+    "dsh": "DSH",
+}
 
 
 def _workspace_contains(workspace: Path | None, cwd: object) -> bool:
@@ -44,6 +49,8 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
     if not _workspace_contains(workspace, event.get("cwd")):
         return
     session_id = event.get("session_id")
+    if session_id is None and kind == "antigravity":
+        session_id = event.get("conversation_id")
     if is_uuid(session_id):
         suffix = session_id[-8:].lower()
     elif kind == "claude-code" and is_string(session_id, limit=128):

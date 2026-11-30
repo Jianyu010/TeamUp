@@ -28,7 +28,13 @@ from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
 from ._desktop import DesktopNotifier, default_command
-from ._harness import default_codex_command, default_kimi_state, drivers
+from ._harness import (
+    default_antigravity_command,
+    default_codex_command,
+    default_dsh_state,
+    default_kimi_state,
+    drivers,
+)
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
@@ -51,6 +57,8 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
         notifier = DesktopNotifier(default_command() if command is None else command)
         codex = config.codex_command
         kimi = config.kimi_state
+        antigravity = config.antigravity_command
+        dsh = config.dsh_state
 
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
@@ -64,6 +72,8 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
             drivers(
                 default_codex_command() if codex is None else codex,
                 default_kimi_state() if kimi is None else kimi,
+                default_antigravity_command() if antigravity is None else antigravity,
+                default_dsh_state() if dsh is None else dsh,
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,
@@ -90,7 +100,17 @@ async def _activate_client(runtime, config, open_desktop, *, signed_in_console=F
 async def _serve(path, *, console=False, desktop=False):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, stop.set)
+    previous_signals = {}
+    if sys.platform == "win32":
+        def _request_stop(_signum, _frame):
+            loop.call_soon_threadsafe(stop.set)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with suppress(OSError, ValueError):
+                previous_signals[sig] = signal.getsignal(sig)
+                signal.signal(sig, _request_stop)
+    else:
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
     try:
         path = canonical_profile_path(path)
         with locked_config(path, remove_stale_socket=True) as (config, _, _):
@@ -168,7 +188,12 @@ async def _serve(path, *, console=False, desktop=False):
                         print(console_url, flush=True)
                     await stop.wait()
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if sys.platform == "win32":
+            for sig, handler in previous_signals.items():
+                with suppress(OSError, ValueError):
+                    signal.signal(sig, handler)
+        else:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 async def _console_endpoint(path):
@@ -304,7 +329,7 @@ def main(argv=None):
         help="Generate a key that identifies sessions within a harness install",
     )
     install.add_argument("harness_instance_id")
-    for name in ("codex", "claude"):
+    for name in ("codex", "claude", "antigravity"):
         hook = commands.add_parser(
             f"{name}-hook", help=f"Register a local {name.capitalize()} session"
         )
@@ -357,8 +382,12 @@ def main(argv=None):
                     indent=2,
                 )
             )
-        elif args.command in ("codex-hook", "claude-hook"):
-            kind = "codex" if args.command == "codex-hook" else "claude-code"
+        elif args.command in ("codex-hook", "claude-hook", "antigravity-hook"):
+            kind = {
+                "codex-hook": "codex",
+                "claude-hook": "claude-code",
+                "antigravity-hook": "antigravity",
+            }[args.command]
             asyncio.run(
                 register_session(
                     args.config, args.install, sys.stdin.buffer,

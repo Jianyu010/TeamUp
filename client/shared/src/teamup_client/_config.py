@@ -1,5 +1,4 @@
 import base64
-import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -12,6 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
+
+if sys.platform != "win32":
+    import fcntl
 
 from ._harness import HARNESS_KINDS
 from ._local import LocalError, lock_endpoint, private_file
@@ -54,6 +56,8 @@ class ClientConfig:
     codex_command: tuple[str, ...] | None = None
     kimi_state: str | None = None
     server_socket: Path | None = None
+    antigravity_command: tuple[str, ...] | None = None
+    dsh_state: str | None = None
 
     @property
     def remember_scope(self) -> str | None:
@@ -116,7 +120,9 @@ def _read(path):
         "enrollment_key",
         "notify_command",
         "codex_command",
+        "antigravity_command",
         "kimi_state",
+        "dsh_state",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -225,8 +231,8 @@ def _parse(path, data):
         tls = ssl.create_default_context(cafile=ca_file)
     except (OSError, ValueError):
         raise ConfigError("Could not load the TLS trust configuration") from None
-    notify_command, codex_command = (
-        _argv(data, name) for name in ("notify_command", "codex_command")
+    notify_command, codex_command, antigravity_command = (
+        _argv(data, name) for name in ("notify_command", "codex_command", "antigravity_command")
     )
     kimi_state = data.get("kimi_state")
     if kimi_state is not None and (
@@ -235,6 +241,13 @@ def _parse(path, data):
         or kimi_state and not Path(kimi_state).is_absolute()
     ):
         raise ConfigError("kimi_state must be an absolute path or an empty string")
+    dsh_state = data.get("dsh_state")
+    if dsh_state is not None and (
+        not is_string(dsh_state, require_content=False)
+        or "\0" in dsh_state
+        or dsh_state and not Path(dsh_state).is_absolute()
+    ):
+        raise ConfigError("dsh_state must be an absolute path or an empty string")
     return ClientConfig(
         server_url,
         socket_path,
@@ -247,6 +260,8 @@ def _parse(path, data):
         codex_command,
         kimi_state,
         server_socket,
+        antigravity_command,
+        dsh_state,
     )
 
 
@@ -331,6 +346,7 @@ def save_account_token(path, config, data, contents, token):
         raise ConfigError("Account token conflicts with an existing binding secret")
     updated = {key: value for key, value in data.items() if key != "enrollment_key"}
     updated["account_token"] = token
+    temporary = None
     try:
         with NamedTemporaryFile(
             mode="w",
@@ -340,15 +356,17 @@ def save_account_token(path, config, data, contents, token):
             delete=False,
         ) as target:
             temporary = Path(target.name)
-            try:
+            if hasattr(os, "fchmod"):
                 os.fchmod(target.fileno(), 0o600)
-                json.dump(updated, target, indent=2)
-                target.write("\n")
-                target.flush()
-                os.fsync(target.fileno())
-                verify_config_unchanged(path, contents)
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            json.dump(updated, target, indent=2)
+            target.write("\n")
+            target.flush()
+            os.fsync(target.fileno())
+        verify_config_unchanged(path, contents)
+        temporary.replace(path)
+        temporary = None
     except OSError:
         raise ConfigError("Could not save the private Client configuration") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
