@@ -476,17 +476,19 @@ def _verify_room(page, stack, room):
 
 
 def _badge_states(page):
-    return page.locator("#roster .member-row").evaluate_all("""rows => Object.fromEntries(
-      rows.map(row => [row.dataset.member, row.querySelector(".presence").dataset.presence])
+    return page.evaluate("""() => Object.fromEntries(
+      [...document.querySelectorAll("#roster .member-row")].map(
+        row => [row.dataset.member, row.querySelector(".presence")?.dataset.presence]
+      )
     )""")
 
 
 def _deaf_members(page):
-    badges = page.locator("#roster [data-reachability=deaf]")
     return set(
-        badges.evaluate_all(
-            "badges => badges.map(badge => badge.closest('.member-row').dataset.member)"
-        )
+        page.evaluate("""() => [...document.querySelectorAll("#roster .member-row")]
+      .filter(row => row.querySelector('[data-reachability="deaf"]'))
+      .map(row => row.dataset.member)
+    """)
     )
 
 
