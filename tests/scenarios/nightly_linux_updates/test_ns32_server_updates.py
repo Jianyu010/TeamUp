@@ -35,6 +35,9 @@ SUCCESS = "97.23.1"
 BROKEN = "97.23.2.dev1"
 UPDATES_PATH = "/v1/console/server-updates"
 NOTICE_PATH = "/v1/maintenance-notice"
+WORKER_STATE = "worker-state"
+PERSISTENT_MESSAGE = "persistent rollout marker"
+CANDIDATE_MESSAGE = "candidate-only rollout marker"
 
 
 def run(*args, cwd=ROOT):
@@ -148,7 +151,9 @@ def build_fixture_releases(ws, commit):
 
 
 @contextmanager
-def isolated_service(ws, install, db, port, worker_socket):
+def isolated_service(
+    ws, install, db, port, worker_socket, *, before_candidate_health_check
+):
     """Operate real Server processes on fixed test ports through the runner's service commands."""
     supervisor_socket = ws.path("supervisor.sock")
     failure_port = free_port()
@@ -164,6 +169,9 @@ def isolated_service(ws, install, db, port, worker_socket):
                 process = None
                 events.append(("stop", None))
             elif action == b"start" and process is None:
+                if ws.path(f"{WORKER_STATE}/recovery.pending").exists():
+                    self.wfile.write(b"Recovery guard blocks test Server start\n")
+                    return
                 release = (install / "current").resolve(strict=True)
                 version = run(
                     str(release / ".venv/bin/python"),
@@ -185,12 +193,9 @@ def isolated_service(ws, install, db, port, worker_socket):
                     {"TEAMUP_SERVER_UPDATE_SOCKET": str(worker_socket)},
                 )
                 if version == BROKEN:
-                    wait_for_version(
-                        f"http://127.0.0.1:{bind_port}",
-                        version,
-                        process=process,
-                        timeout=8,
-                    )
+                    origin = f"http://127.0.0.1:{bind_port}"
+                    wait_for_version(origin, version, process=process, timeout=8)
+                    before_candidate_health_check(origin)
                 events.append(("start", version))
             else:
                 self.wfile.write(b"Invalid test service transition\n")
@@ -288,14 +293,30 @@ def test_real_server_restarts_and_rolls_back(ws):
     account_cli(server, "grant-server-deploy", "operator")
     account_cli(server, "create", "observer", password=observer_password)
 
+    def write_through_candidate(origin):
+        # Keep the start command open until the running candidate confirms its write.
+        with closing(Api(origin, trust_env=False)) as candidate:
+            candidate.send(member, room, CANDIDATE_MESSAGE)
+            assert any(
+                row["text"] == CANDIDATE_MESSAGE
+                for row in candidate.history(member, room)
+            )
+
     worker_socket = ws.path("update.sock")
-    with isolated_service(ws, install, db, port, worker_socket) as (command, events):
+    with isolated_service(
+        ws,
+        install,
+        db,
+        port,
+        worker_socket,
+        before_candidate_health_check=write_through_candidate,
+    ) as (command, events):
         configuration = ws.path("worker.json")
         configuration.write_text(
             json.dumps(
                 {
                     "socket": str(worker_socket),
-                    "state_dir": str(ws.path("worker-state")),
+                    "state_dir": str(ws.path(WORKER_STATE)),
                     "install_root": str(install),
                     "database": str(db),
                     "health_url": server.url + "/v1/version",
@@ -349,7 +370,7 @@ def test_real_server_restarts_and_rolls_back(ws):
             member = api.enroll(token, "Nightly verifier")
             room = api.create_room(member, "Nightly disposable room")
             api.read_and_ack_board(member, room)
-            api.send(member, room, "persistent rollout marker")
+            api.send(member, room, PERSISTENT_MESSAGE)
             with browser_page(
                 server.url,
                 local_url.split("/#")[0],
@@ -366,13 +387,18 @@ def test_real_server_restarts_and_rolls_back(ws):
                 expect(admin.locator("#serverUpdateNew")).to_be_visible()
 
                 successful_release = None
-                for version, outcome, running, status in (
-                    (SUCCESS, "completed", SUCCESS, f"Server updated to {SUCCESS}."),
+                for version, outcome, status, banner in (
+                    (
+                        SUCCESS,
+                        "completed",
+                        f"Server updated to {SUCCESS}.",
+                        "Server maintenance completed",
+                    ),
                     (
                         BROKEN,
                         "rolled_back",
-                        SUCCESS,
                         f"Update to {BROKEN} failed. Server restored to {SUCCESS}.",
+                        "Server update rolled back",
                     ),
                 ):
                     before = list(events)
@@ -390,9 +416,12 @@ def test_real_server_restarts_and_rolls_back(ws):
                         status, timeout=70_000
                     )
                     expect(admin.locator("#serverUpdateVersion")).to_contain_text(
-                        running
+                        SUCCESS
                     )
                     expect(dialog).to_be_hidden()
+                    expect(
+                        observer.locator("#maintenance-notice-banner")
+                    ).to_contain_text(banner, timeout=20_000)
 
                     def terminal_notice(job_id=job_id, outcome=outcome):
                         latest = api.call("GET", NOTICE_PATH, token)["notice"]
@@ -412,12 +441,12 @@ def test_real_server_restarts_and_rolls_back(ws):
                         "GET", UPDATES_PATH, operator_token, params={"job_id": job_id}
                     )["job"]
                     assert (
-                        job["state"] == outcome and job["observed_version"] == running
+                        job["state"] == outcome and job["observed_version"] == SUCCESS
                     )
                     assert job["failure"] == (
                         "health_failed" if outcome == "rolled_back" else None
                     )
-                    assert api.call("GET", "/v1/version")["version"] == running
+                    assert api.call("GET", "/v1/version")["version"] == SUCCESS
                     active_release = (install / "current").resolve(strict=True)
                     if outcome == "completed":
                         assert active_release != installed
@@ -425,10 +454,9 @@ def test_real_server_restarts_and_rolls_back(ws):
                     else:
                         assert active_release == successful_release
                     assert ("start", version) in events[len(before) :]
-                    assert any(
-                        row["text"] == "persistent rollout marker"
-                        for row in api.history(member, room)
-                    )
+                    messages = {row["text"] for row in api.history(member, room)}
+                    assert PERSISTENT_MESSAGE in messages
+                    assert CANDIDATE_MESSAGE not in messages
 
                 assert events == [
                     ("start", BASELINE),

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +21,8 @@ DEPLOYMENT = (
         frozenset({"NS-32"}),
     ),
 )
+STATS = ("p50", "p95", "p99", "mean", "max")
+METADATA = ("host", "version", "started_at", "finished_at")
 
 
 def _issue(lane, detail, status="error"):
@@ -34,14 +37,69 @@ def _issue(lane, detail, status="error"):
     }
 
 
+def _finite_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("results contain a non-finite number")
+    return value
+
+
+def _valid_scenario(row):
+    return (
+        isinstance(row, dict)
+        and all(
+            isinstance(row.get(key), str) and row[key].strip()
+            for key in ("id", "title")
+        )
+        and row.get("status") in ("pass", "fail", "error", "skip")
+        and isinstance(row.get("detail"), str)
+        and len(row["detail"]) <= 2000
+        and type(row.get("duration_s")) in (int, float)
+        and row["duration_s"] >= 0
+    )
+
+
+def _valid_metric(row):
+    if not isinstance(row, dict) or not all(
+        isinstance(row.get(key), str) and row[key].strip()
+        for key in ("id", "name", "unit")
+    ):
+        return False
+    stats = row.get("stats")
+    labels = row.get("labels")
+    if (
+        not isinstance(labels, dict)
+        or not isinstance(row.get("extra"), dict)
+        or not isinstance(stats, dict)
+        or set(stats) != {"n", *STATS}
+        or type(stats["n"]) is not int
+        or stats["n"] < 0
+    ):
+        return False
+    stat_types = (int, float) if stats["n"] else (type(None),)
+    return all(type(stats[key]) in stat_types for key in STATS) and all(
+        value is None or type(value) in (str, int, float, bool)
+        for value in labels.values()
+    )
+
+
 def _part(path, suite, sha):
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or (
-        data.get("schema"),
-        data.get("suite"),
-        data.get("sha"),
-    ) != (1, suite, sha):
+    data = json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+    )
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema")) is not int
+        or (data["schema"], data.get("suite"), data.get("sha")) != (1, suite, sha)
+    ):
         raise ValueError("wrong results schema, lane, or tested commit")
+    if any(
+        key not in data or data[key] is not None and not isinstance(data[key], str)
+        for key in METADATA
+    ):
+        raise ValueError("invalid results metadata")
     scenarios = data.get("scenarios")
     metrics = data.get("metrics")
     if (
@@ -50,13 +108,10 @@ def _part(path, suite, sha):
         or not isinstance(metrics, list)
     ):
         raise ValueError("no scenario evidence or invalid metrics")
-    for row in scenarios:
-        if (
-            not isinstance(row, dict)
-            or not isinstance(row.get("id"), str)
-            or row.get("status") not in ("pass", "fail", "error", "skip")
-        ):
-            raise ValueError("invalid scenario entry")
+    if not all(_valid_scenario(row) for row in scenarios):
+        raise ValueError("invalid scenario entry")
+    if not all(_valid_metric(row) for row in metrics):
+        raise ValueError("invalid metric entry")
     return data
 
 

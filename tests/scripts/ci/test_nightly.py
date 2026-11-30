@@ -3,6 +3,8 @@ import json
 import pytest
 
 from scripts.ci import nightly, results
+from tests.scenarios import _results
+from tests.scenarios.perf.benchmarks import metric
 
 SHA = "a" * 40
 
@@ -15,12 +17,16 @@ def incoming(tmp_path):
         "nightly_linux_updates/scenarios.json": ("nightly_linux_updates", ("NS-32",)),
     }
     for path, (suite, ids) in parts.items():
-        payload = {
-            "schema": 1,
-            "suite": suite,
-            "sha": SHA,
-            "scenarios": [{"id": id_, "status": "pass"} for id_ in ids],
-            "metrics": [],
+        scenarios = [
+            _results.scenario_entry(id_, f"Scenario {id_}", "pass", 1) for id_ in ids
+        ]
+        metrics = (
+            [metric("NP-01", "latency", "ms", {"agents": 2}, _results.stats([]))]
+            if suite == "nightly"
+            else []
+        )
+        payload = _results.document(suite, _results.utc_now(), scenarios, metrics) | {
+            "sha": SHA
         }
         part = tmp_path / path
         part.parent.mkdir()
@@ -55,12 +61,13 @@ def test_all_required_evidence_is_part_of_a_green_nightly(incoming):
         "NS-31B",
         "NS-32",
     ]
+    assert summary["metrics"][0]["stats"] == _results.stats([])
 
 
 def test_duplicate_scenario_id_across_lanes_fails(incoming):
     path = incoming / "nightly/summary.json"
     data = json.loads(path.read_text())
-    data["scenarios"].append({"id": "NS-31A", "status": "pass"})
+    data["scenarios"].append(_results.scenario_entry("NS-31A", "Duplicate", "pass", 0))
     path.write_text(json.dumps(data))
     assert results.red(report(incoming))[0]["id"] == "macos"
 
@@ -112,3 +119,53 @@ def test_required_lane_evidence_must_be_complete_and_from_the_tested_commit(
     summary = report(incoming)
     assert results.red(summary)[0]["id"] == "macos"
     assert summary["scenarios"][-1]["id"] == "NS-32"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("schema", True), ("schema", 1.0), ("host", {}), ("started_at", 0)],
+)
+def test_invalid_header_blocks_base_nightly(incoming, field, value):
+    path = incoming / "nightly/summary.json"
+    data = json.loads(path.read_text())
+    data[field] = value
+    path.write_text(json.dumps(data))
+    assert results.red(report(incoming, enabled=False))[0]["id"] == "base"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("title", []),
+        ("detail", None),
+        ("duration_s", -1),
+        ("duration_s", True),
+        ("duration_s", float("nan")),
+    ],
+)
+def test_invalid_scenario_fields_block_nightly(incoming, field, value):
+    path = incoming / "nightly_macos/scenarios.json"
+    data = json.loads(path.read_text())
+    data["scenarios"][0][field] = value
+    path.write_text(json.dumps(data))
+    assert results.red(report(incoming))[0]["id"] == "macos"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", ""),
+        ("unit", None),
+        ("labels", {"agents": []}),
+        ("stats", {"n": 0}),
+        ("extra", []),
+        ("stats", _results.stats([1]) | {"n": True}),
+        ("stats", _results.stats([1]) | {"mean": float("inf")}),
+    ],
+)
+def test_invalid_metric_fields_block_base_nightly(incoming, field, value):
+    path = incoming / "nightly/summary.json"
+    data = json.loads(path.read_text())
+    data["metrics"][0][field] = value
+    path.write_text(json.dumps(data))
+    assert results.red(report(incoming, enabled=False))[0]["id"] == "base"
