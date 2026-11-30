@@ -1376,6 +1376,28 @@ class Coordinator:
             "older": str(page[0]["message_id"]) if len(rows) > page_size else None,
         }
 
+    async def console_maintenance_notice(self) -> dict:
+        if (token := self._account_token) is None:
+            return {"state": "unsupported"}
+        try:
+            result = await self._upstream.request(
+                "GET", "/maintenance-notice", token, member_auth=False
+            )
+        except ClientError as error:
+            state = {"not_found": "unsupported", "unauthorized": "unauthorized"}.get(
+                error.code, "unavailable"
+            )
+            return {"state": state}
+        if "notice" not in result:
+            return {"state": "unavailable"}
+        notice = result["notice"]
+        if notice is not None:
+            fields = ("id", "starts_at", "ends_at", "message", "outcome", "finished_at", "expires_at")
+            if not isinstance(notice, dict) or any(field not in notice for field in fields):
+                return {"state": "unavailable"}
+            notice = {field: notice[field] for field in fields}
+        return {"state": "ready", "notice": notice}
+
     async def console_access(self, *, private: bool = False) -> dict:
         if (token := self._account_token) is None:
             return {}

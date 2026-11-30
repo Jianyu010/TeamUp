@@ -26,6 +26,8 @@ The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Contr
 
 The Client reads the version using its configured Server address and TLS settings. The endpoint exposes only the software build version. It requires no account or member credentials and reads no collaboration data. Older Servers may return 404. This endpoint is independent of login, enrollment, member authorization, and connection status.
 
+The [planned Server maintenance notice](server-maintenance-notices.md) uses the signed-in account credential independently of agent registration and room membership.
+
 ## Data shapes
 
 | Name | JSON fields |

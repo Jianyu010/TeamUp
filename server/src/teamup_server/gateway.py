@@ -4,7 +4,7 @@ import asyncio
 import logging
 import pathlib
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
@@ -31,11 +31,13 @@ from starlette.types import Send
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
 from .gateway_observations import ERROR_CODE_KEY, GatewayObservations, GatewayTraffic
 from .host_observations import HOST_METRIC_NAMES, HostObservations
+from .maintenance_notices import MaintenanceNoticesUnavailable, Notice
 from .operational_events import OperationalEvents
 from .ops_metrics import ObservationSource, utc_timestamp
 from .presence import Presence
 
 _ERRORS = {
+    "unavailable": (503, "The requested service is unavailable."),
     "invalid_request": (422, "The request is invalid."),
     "unauthorized": (401, "The credential is missing or invalid."),
     "session_expired": (401, "The account session expired."),
@@ -526,6 +528,7 @@ class Gateway:
         task_tracer_period: float | None = None,
         host: HostObservations | None = None,
         event_log: OperationalEvents | None = None,
+        maintenance_notice: Callable[[], Notice | None] | None = None,
     ):
         self._stopping = False
         self._streams: set[asyncio.Event] = set()
@@ -575,7 +578,7 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
             response = _error(exc.code)
-            if request.url.path == "/v1/auth/capabilities":
+            if request.url.path in {"/v1/auth/capabilities", "/v1/maintenance-notice"}:
                 _no_store(response)
             return response
 
@@ -631,6 +634,16 @@ class Gateway:
             return collaboration.account_capabilities(
                 token, include_owner=include_owner, include_session_status=include_session_status
             )
+
+        if maintenance_notice is not None:
+            @app.get("/v1/maintenance-notice", dependencies=[Depends(_reject_body)])
+            def current_maintenance_notice(token: _Bearer, response: Response) -> dict:
+                _no_store(response)
+                collaboration.account_capabilities(token)
+                try:
+                    return {"notice": maintenance_notice()}
+                except MaintenanceNoticesUnavailable as exc:
+                    raise CollaborationError("unavailable") from exc
 
         @app.get("/v1/console/capabilities", dependencies=[Depends(_reject_body)])
         def console_capabilities(token: _Bearer, response: Response) -> dict:

@@ -476,7 +476,17 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .focus-child strong, .focus-child small { display: block; }
 .focus-child small { color: var(--muted); font-size: 11px; }
 
-.connection-status { grid-row: 2; }
+.console-notices { grid-row: 2; min-width: 0; }
+.maintenance-notice-banner {
+  padding: 8px 16px;
+  background: #393222;
+  border-bottom: 1px solid #5d5035;
+  color: #f0d9a5;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.maintenance-notice-banner strong { margin-inline-end: 5px; }
+#maintenance-notice-details { overflow-wrap: anywhere; }
 .cached-view-status {
   margin: 0;
   padding: 8px 16px;

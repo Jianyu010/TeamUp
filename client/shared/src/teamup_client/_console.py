@@ -43,6 +43,7 @@ STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/console.css": ("console.css", "text/css; charset=utf-8"),
     "/console.js": ("console.js", "text/javascript; charset=utf-8"),
+    "/console-maintenance-notice.mjs": ("console-maintenance-notice.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
     "/console-members.js": ("console-members.js", "text/javascript; charset=utf-8"),
@@ -349,6 +350,12 @@ class ConsoleSession:
                 )
         return self._cached_view("/api/workspace", "", grant)
 
+    async def maintenance_notice(self, reader):
+        if reader is None or reader is not self.reader:
+            return self._signed_out()
+        result = await reader.maintenance_notice()
+        return result if reader is self.reader else self._signed_out()
+
     async def desktop_read(self, reader, path, query, grant, operation):
         if self.connection != "live" or reader is None or reader is not self.reader:
             if operation is not None:
@@ -508,6 +515,16 @@ class Handler(BaseHTTPRequestHandler):
                 if self._session.cache is not None:
                     status["offline_supported"] = True
             self._json(200, status)
+            return
+        if target.path == "/api/maintenance-notice":
+            try:
+                if target.query:
+                    raise ValueError
+                self._action_body(required=False)
+            except ValueError:
+                self._json(400, {"state": "invalid_request"})
+                return
+            self._run(self._session.maintenance_notice(self._reader), desktop=True)
             return
         if self._loopback_host is not None and self._session.cache is not None:
             try:

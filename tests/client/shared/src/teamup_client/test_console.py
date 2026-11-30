@@ -960,6 +960,7 @@ def test_loopback_listener_requires_its_credential_and_serves_bundled_assets():
                 for asset in (
                     "console-members.js",
                     "console-history.mjs",
+                    "console-maintenance-notice.mjs",
                     "console-sessions.mjs",
                 ):
                     script = await client.get(origin + asset)
@@ -973,6 +974,17 @@ def test_loopback_listener_requires_its_credential_and_serves_bundled_assets():
                 assert logo.content.startswith(b"\x89PNG\r\n\x1a\n")
                 assert (await client.get(origin + "api/workspace")).status_code == 401
                 auth = {"Authorization": "Bearer " + token}
+                notice = origin + "api/maintenance-notice"
+                assert (await client.get(notice)).status_code == 401
+                assert (await client.get(notice, headers=auth)).json() == {
+                    "state": "unsupported"
+                }
+                assert (
+                    await client.get(notice, headers=auth, params={"account": "other"})
+                ).status_code == 400
+                assert (
+                    await client.request("GET", notice, headers=auth, json={})
+                ).status_code == 400
                 snapshot = await client.get(origin + "api/workspace", headers=auth)
                 assert snapshot.status_code == 200
                 assert snapshot.json()["rooms"][0]["id"] == ROOM

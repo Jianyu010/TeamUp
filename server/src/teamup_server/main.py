@@ -20,6 +20,8 @@ from .gateway import Gateway
 from .host_observations import HostObservations
 from .liveness import LivenessPolicy
 from .maintenance import MAINTENANCE_CADENCE, Maintenance
+from .maintenance_notices import MaintenanceNotices
+from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
 from .presence import Presence
 
@@ -82,6 +84,7 @@ def _compose(
         task_tracer_period=period,
         host=HostObservations(Path(db_path).resolve().parent),
         event_log=OperationalEvents(),
+        maintenance_notice=MaintenanceNotices(db_path, clock=clock).current,
     )
     gateway_lifespan = gateway.app.router.lifespan_context
 
@@ -134,6 +137,10 @@ def _enrollment_keys() -> dict[str, str]:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["maintenance-notice"]:
+        maintenance_notice_cli.main(sys.argv[2:])
+        return
+
     if sys.argv[1:2] == ["rotate-sync-generation"]:
         parser = argparse.ArgumentParser(
             description="Rotate room sync generation before serving a restored database"
@@ -159,7 +166,10 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(
         description="Run the TeamUp server",
-        epilog="Use 'teamup-server accounts --help' to administer accounts.",
+        epilog=(
+            "Use 'teamup-server accounts --help' to administer accounts or "
+            "'teamup-server maintenance-notice --help' to announce planned maintenance."
+        ),
     )
     parser.add_argument("--db", required=True, type=Path)
     parser.add_argument("--host", default="127.0.0.1")

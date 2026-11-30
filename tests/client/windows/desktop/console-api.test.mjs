@@ -27,6 +27,11 @@ function endpoint(getRoster) {
   }),{memberId:me});
 }
 
+test('reports account maintenance notices as unsupported without calling MCP',async()=>{
+  const api=makeConsoleApi(async()=>assert.fail('Unexpected MCP call'),{memberId:me});
+  assert.deepEqual(await api('GET',url('/api/maintenance-notice')),{state:'unsupported'});
+});
+
 test('uses current room membership instead of the team directory when available',async()=>{
   const api=endpoint(()=>({members:[{...directory[0],acked_board_version:1,membership_id:'member-in-room'}]}));
   const result=await api('GET',url(roomPath));

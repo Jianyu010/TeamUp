@@ -1,3 +1,4 @@
+import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {messageRow, readSavedTranscript, readTranscript, sameBoard} from "/console-history.mjs";
 import {roomBoard} from "/console-board.js";
 import {clearTeam, memberNames, roomMembers, renderSessionChoices, renderTeam, teamRendered,
@@ -104,6 +105,14 @@ async function read(path, params, action) {
   if (deniedRoom) clearDeniedRoom(path, result.state, changedConnection);
   return result;
 }
+
+const maintenanceNotice = maintenanceNoticePanel({
+  read: () => read("/api/maintenance-notice"),
+  interval: refreshInterval,
+  banner: get("maintenance-notice-banner"),
+  dialog: get("maintenance-notice-dialog"),
+  dismiss: get("dismiss-maintenance-notice"),
+});
 
 function activeRoom() {
   return state.workspace.rooms.find((room) => room.id === state.room);
@@ -1005,11 +1014,24 @@ function showConnection(snapshot, {clear = true} = {}) {
 }
 
 let versionsTimer;
+let browserServerUnavailable = false;
+let browserWorkspaceAvailable = false;
+
+function updateBrowserConnection() {
+  const live = state.workspace.sessions.some((session) => session.state === "ready");
+  setConnection(browserServerUnavailable ? "Reconnecting…" : live ? "Live" : "Client ready",
+    !browserServerUnavailable && live);
+}
 
 async function refreshVersions() {
   clearTimeout(versionsTimer);
   try {
     const result = await read("/api/versions");
+    if (stage.hidden) return;
+    if (!desktop) {
+      browserServerUnavailable = result.server_state === "unavailable";
+      if (browserWorkspaceAvailable) updateBrowserConnection();
+    }
     get("client-version").textContent = result.client_version ?? "Unknown";
     get("server-version").textContent = result.server_version ?? (
       result.server_state === "unavailable" ? "Unavailable" : "Unknown"
@@ -1035,8 +1057,8 @@ function applyWorkspace(snapshot, {revalidate = false} = {}) {
   if (!sessionFor(state.focused)) state.focused = null;
   const active = activeRoom();
   if (!snapshot.connection) {
-    setConnection(snapshot.sessions.some((session) => session.state === "ready") ? "Live" : "Client ready",
-      snapshot.sessions.some((session) => session.state === "ready"));
+    browserWorkspaceAvailable = true;
+    updateBrowserConnection();
   }
   if (state.page === "room" && !active) {
     show("workspace");
@@ -1147,6 +1169,8 @@ let choosingSignIn = false;
 let signOutReason;
 
 function displaySignIn(reason) {
+  browserWorkspaceAvailable = false;
+  maintenanceNotice.stop();
   closeSessionMenu();
   const opening = signIn.hidden;
   signIn.hidden = false;
@@ -1183,6 +1207,7 @@ function displayWorkspace() {
   get("versions").hidden = false;
   loadWakeSettings();
   refreshVersions();
+  maintenanceNotice.start();
 }
 
 get("offline-sign-in").addEventListener("click", () => {
@@ -1408,6 +1433,7 @@ async function refresh({poll = false} = {}) {
     }
   } catch (error) {
     if (request !== workspaceRequest) return;
+    browserWorkspaceAvailable = false;
     showAdminEntry();
     if (error.message === "sign_in_required") {
       if (!error.cause && ["connecting", "disconnected"].includes(managedConnection?.state)) {
@@ -1427,6 +1453,7 @@ async function refresh({poll = false} = {}) {
       return;
     }
     expire = error.message === "access";
+    if (expire) maintenanceNotice.stop();
     if (desktop && !expire) {
       if (error.message === "connection" && readOnly()) return;
       if (error.message === "connection" && state.workspace.offline_expires_at * 1000 > Date.now()) {
@@ -1598,7 +1625,7 @@ window.addEventListener("resize", () => {
 });
 window.addEventListener("keydown", (event) => {
   if (sessionMenuTarget && event.key === "Tab") closeSessionMenu(true);
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || get("maintenance-notice-dialog").open) return;
   if (sessionMenuTarget) {
     event.preventDefault();
     closeSessionMenu(true);
