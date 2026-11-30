@@ -158,8 +158,9 @@ def test_stack_stop_survives_a_failing_client():
     stack.developers["A"].stop_client = failing_stop
 
     async def scenario():
-        await stack.start()
         try:
+            # A start failure must not leave the Server or a Client running either.
+            await stack.start()
             await stack.stop()
         finally:
             # Restore and retry in this loop if the stop under test aborted.

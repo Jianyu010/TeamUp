@@ -403,15 +403,18 @@ class Stack:
             await dev.start_client()
 
     async def stop(self) -> None:
-        # Best effort: one failed Client stop must not leave the other Clients,
-        # the Server or the temp directory behind.
+        """Release everything, best effort.
+
+        No step may skip the ones after it, and this call never raises: it also
+        runs while a startup error unwinds, and that error must stay the one the
+        caller sees.
+        """
         try:
             await asyncio.gather(
                 *(dev.stop_client() for dev in self.developers.values()),
                 return_exceptions=True,
             )
         finally:
-            try:
+            with suppress(Exception):
                 await asyncio.to_thread(self.server.stop)
-            finally:
-                shutil.rmtree(self.root, ignore_errors=True)
+            shutil.rmtree(self.root, ignore_errors=True)
