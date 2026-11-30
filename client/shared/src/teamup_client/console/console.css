@@ -267,7 +267,19 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .session-picker select:is(:hover,:focus-visible):not(:open) selectedcontent .member-owner { display: block; }
 }
 #chat-status:empty { display: none; }
-#older { color: var(--accent); }
+#older, #newer { color: var(--accent); }
+:is(#older, #newer)[aria-disabled="true"] { color: var(--muted); }
+#chat-scroll { position: relative; overflow-anchor: none; }
+#older-progress { color: var(--muted); padding: 6px 5px; }
+#older-progress::before {
+  content: ""; display: inline-block; width: 11px; height: 11px;
+  margin-right: 7px; vertical-align: -1px; border: 2px solid var(--line);
+  border-top-color: var(--accent); border-radius: 50%;
+  animation: older-progress-spin 800ms linear infinite;
+}
+@keyframes older-progress-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #older-progress::before { animation: none; } }
+#older-error:empty { display: none; }
 .message {
   display: grid; grid-template-columns: 62px minmax(0,1fr); gap: 8px;
   padding: 8px 5px; border-bottom: 1px solid var(--line);

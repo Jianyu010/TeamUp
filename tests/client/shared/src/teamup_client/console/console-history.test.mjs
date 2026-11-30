@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import * as history from "../../../../../../client/shared/src/teamup_client/console/console-history.mjs";
 import {readSavedTranscript, readTranscript} from "../../../../../../client/shared/src/teamup_client/console/console-history.mjs";
 
 test("older pages and polls preserve survivors under a stable expiration watermark", async () => {
@@ -160,4 +161,186 @@ test("a denied older chat read clears the displayed transcript", async () => {
   const denied = {state: "membership_changed", messages: []};
   const page = await readSavedTranscript(previous, "30", async () => denied);
   assert.deepEqual(page, {page: denied, reset: true});
+});
+
+const {roomViewKey, RoomViewCache, OlderTranscriptRead, mergeRecentTranscript, transcriptAnchor,
+  transcriptAnchorTop} = history;
+
+const roomScope = {room: "room", session: "session", member_id: "member",
+  membership_id: "join", current: 1, acknowledged: 1};
+const keyOf = (scope = roomScope) => roomViewKey(scope);
+const readyPage = (ids, older = null) => ({
+  state: "ready", messages: ids.map((id) => ({id: String(id)})), older,
+  board: {current: 1, acknowledged: 1, membership_id: "join"},
+});
+const previewBatch = (scopes, previews, fields = {}) => ({
+  state: "ready", revision: "epoch:1", scopes, previews, ...fields,
+});
+
+test("warm previews require the exact authorized reader and Board scope", () => {
+  const views = new RoomViewCache();
+  const otherMember = {...roomScope, member_id: "other"};
+  const otherBoard = {...roomScope, current: 2};
+  const chat = readyPage([1]);
+  views.apply(previewBatch([roomScope, otherMember, otherBoard], [
+    {...roomScope, chat}, {...otherMember, chat}, {...otherBoard, chat},
+  ]), new Set([keyOf()]), 42);
+  assert.equal(views.preview(keyOf()).chat, chat);
+  assert.equal(views.preview(keyOf()).started, 42);
+  assert.equal(views.preview(keyOf(otherMember)), undefined);
+  assert.equal(views.preview(keyOf(otherBoard)), undefined);
+});
+
+test("preview deltas retain unchanged entries through transport delays and retire omitted entries", () => {
+  const views = new RoomViewCache();
+  const authorized = new Set([keyOf()]);
+  const chat = readyPage([1]);
+  const members = {state: "ready", members: []};
+  views.apply(previewBatch([roomScope], [{...roomScope, chat, members}]), authorized, 100);
+  views.apply({state: "unavailable"}, authorized, 300);
+  views.apply(previewBatch([roomScope], [], {revision: "epoch:2"}), authorized, 500);
+  assert.deepEqual(views.preview(keyOf()), {chat, members, started: 100});
+  views.apply(previewBatch([roomScope], [{...roomScope, members}], {revision: "epoch:3"}), authorized, 600);
+  assert.deepEqual(views.preview(keyOf()), {chat: undefined, members, started: 600});
+  views.apply(previewBatch([], []), authorized, 700);
+  assert.equal(views.preview(keyOf()), undefined);
+});
+
+test("expanded history survives preview eviction but expires thirty seconds after leaving", () => {
+  let now = 0;
+  const views = new RoomViewCache({now: () => now});
+  const authorized = new Set([keyOf()]);
+  const chat = readyPage([1, 2]);
+  views.save(keyOf(), chat, {id: "1", offset: 12});
+  views.apply(previewBatch([], []), authorized, 0);
+  now = 29_999;
+  assert.deepEqual(views.expanded(keyOf()), {chat, anchor: {id: "1", offset: 12}});
+  now = 30_000;
+  assert.equal(views.expanded(keyOf()), undefined);
+});
+
+test("an exact hard invalidation and an epoch reset retire expanded history", () => {
+  const views = new RoomViewCache();
+  const authorized = new Set([keyOf()]);
+  const chat = readyPage([1]);
+  views.save(keyOf(), chat);
+  views.apply(previewBatch([roomScope], [{...roomScope, chat}], {invalidated: [roomScope]}), authorized, 0);
+  assert.equal(views.preview(keyOf()), undefined);
+  assert.equal(views.expanded(keyOf()), undefined);
+
+  views.save(keyOf(), chat);
+  views.apply(previewBatch([roomScope], [{...roomScope, chat}], {revision: "next:1", reset: true}), authorized, 0);
+  assert.equal(views.expanded(keyOf()), undefined);
+  assert.equal(views.preview(keyOf()).chat, chat);
+});
+
+test("the shared budget evicts LRU inactive expanded transcripts before warm views", () => {
+  let now = 0;
+  const other = {...roomScope, room: "other"};
+  const chat = readyPage([1, 2]);
+  const large = {...chat, messages: [{id: "1", text: "x".repeat(700)}]};
+  const views = new RoomViewCache({budget: 1300, now: () => now});
+  const authorized = new Set([keyOf(), keyOf(other)]);
+  views.apply(previewBatch([roomScope], [{...roomScope, chat}]), authorized, 0);
+  views.save(keyOf(), large);
+  now = 1;
+  views.save(keyOf(other), large);
+  assert.equal(views.expanded(keyOf()), undefined);
+  assert.equal(views.expanded(keyOf(other)).chat, large);
+  assert.equal(views.preview(keyOf()).chat, chat);
+});
+
+test("an older page requests one exclusive 20-row page and keeps a live arrival", async () => {
+  let current = readyPage([21, 22], "21");
+  const calls = [];
+  let complete;
+  const older = new OlderTranscriptRead(({before, limit}) => {
+    calls.push({before, limit});
+    return new Promise((resolve) => { complete = resolve; });
+  });
+  const pending = older.start(current.older, () => current);
+  assert.equal(older.start(current.older, () => current), undefined);
+  current = readyPage([21, 22, 23], "21");
+  complete(readyPage([19, 20, 21], "19"));
+  const {page, reset} = await pending;
+  assert.deepEqual(calls, [{before: "21", limit: 20}]);
+  assert.deepEqual(page, readyPage([19, 20, 21, 22, 23], "19"));
+  assert.equal(reset, false);
+});
+
+test("older history can retry its cursor after a transient failure and ignores a canceled read", async () => {
+  const current = readyPage([21, 22], "21");
+  const calls = [];
+  const older = new OlderTranscriptRead((cursor) => new Promise((resolve) => calls.push({cursor, resolve})));
+  const first = older.start(current.older, () => current);
+  calls[0].resolve({state: "unavailable"});
+  assert.deepEqual(await first, {page: current, retry: true});
+  const second = older.start(current.older, () => current);
+  assert.deepEqual(calls[1].cursor, calls[0].cursor);
+  older.cancel();
+  calls[1].resolve(readyPage([19, 20]));
+  assert.equal(await second, undefined);
+});
+
+test("warm recent updates do not skip an uncovered gap or lose expanded rows", () => {
+  const current = readyPage([1, 2, 3], "1");
+  assert.equal(mergeRecentTranscript(current, readyPage([5, 6], "5")), null);
+  assert.deepEqual(mergeRecentTranscript(current, readyPage([3, 4], "3")), readyPage([1, 2, 3, 4], "1"));
+  assert.deepEqual(mergeRecentTranscript(readyPage([]), readyPage([3, 4], "3")), readyPage([3, 4], "3"));
+});
+
+test("prepend restores a surviving message anchor or the closest next row", () => {
+  const anchor = transcriptAnchor([
+    {dataset: {message: "90071992547409931"}, offsetTop: 80, offsetHeight: 25},
+    {dataset: {message: "90071992547409933"}, offsetTop: 105, offsetHeight: 20},
+  ], 84);
+  assert.deepEqual(anchor, {id: "90071992547409931", offset: -4});
+  assert.equal(transcriptAnchorTop([
+    {dataset: {message: "90071992547409930"}, offsetTop: 110},
+    {dataset: {message: "90071992547409933"}, offsetTop: 140},
+  ], anchor), 144);
+});
+
+test("active pressure keeps the visible rows and exposes cursors for both clipped edges", () => {
+  const page = readyPage([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  page.messages = page.messages.map((row) => ({...row, text: "x".repeat(100)}));
+  const trimmed = history.trimTranscript(page, ["4", "5"], 540);
+  assert.ok(history.roomViewBytes(trimmed) <= 540);
+  const ids = trimmed.messages.map(({id}) => id);
+  assert.ok(ids.includes("4") && ids.includes("5"));
+  assert.equal(trimmed.older, ids[0]);
+  assert.equal(trimmed.newer, ids.at(-1));
+  assert.equal(history.mergeRecentTranscript(trimmed, readyPage([9, 10], "9")), trimmed);
+});
+
+test("the same history flight can restore a clipped newer edge", async () => {
+  const current = {...readyPage([20, 21], "20"), newer: "21"};
+  const older = new OlderTranscriptRead(async (cursor) => {
+    assert.deepEqual(cursor, {after: "21", limit: 20});
+    return {...readyPage([22, 23]), more_recent: false};
+  });
+  const {page} = await older.start(current.newer, () => current, {newer: true});
+  assert.deepEqual(page, {...readyPage([20, 21, 22, 23], "20"), newer: null});
+});
+
+test("a joined reader awaiting Board acknowledgment can warm Members without Chat", () => {
+  const views = new RoomViewCache();
+  const pending = {...roomScope, current: 2};
+  const members = {state: "ready", members: []};
+  views.apply(previewBatch([pending], [{...pending, members, chat: readyPage([1])}]),
+    new Set([keyOf(pending)]), 0);
+  assert.deepEqual(views.preview(keyOf(pending)), {members, chat: undefined, started: 0});
+});
+
+test("a cached empty preview cannot replace a more recent scoped transcript", () => {
+  const current = readyPage([20, 21]);
+  assert.equal(mergeRecentTranscript(current, readyPage([])), current);
+});
+
+test("older rows from a different expiration watermark cannot join the visible transcript", async () => {
+  const current = {...readyPage([31, 34], "31"), expired_through_message_id: "30"};
+  const historyRead = new OlderTranscriptRead(async () => ({
+    ...readyPage([20, 24, 28], "20"), expired_through_message_id: "32",
+  }));
+  assert.deepEqual(await historyRead.start("31", () => current), {page: current, retry: true, refresh: true});
 });

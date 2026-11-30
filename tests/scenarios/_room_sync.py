@@ -24,8 +24,9 @@ COMMANDS = "/v1/room-commands"
 class LoopbackRelay:
     """Keep Client HTTP online while deterministically withholding all SSE hints."""
 
-    def __init__(self, upstream, socket_path=None):
+    def __init__(self, upstream, socket_path=None, *, forward_events=False):
         self.upstream = upstream
+        self.forward_events = forward_events
         self.client = httpx.Client(base_url=upstream.url, timeout=8, trust_env=False)
         self.online = threading.Event()
         self.online.set()
@@ -127,7 +128,10 @@ class LoopbackRelay:
             return
         if request.path == "/v1/events":
             self.record(Exchange(handler.command, request.path, query, None))
-            self.idle_events(handler)
+            if self.forward_events:
+                self.stream_events(handler)
+            else:
+                self.idle_events(handler)
             return
         headers = {
             name: handler.headers[name]
@@ -190,6 +194,29 @@ class LoopbackRelay:
     def record(self, call):
         with self._lock:
             self._calls.append(call)
+
+    def stream_events(self, handler):
+        handler.close_connection = True
+        with (
+            suppress(httpx.TransportError, BrokenPipeError, ConnectionResetError),
+            self.client.stream(
+                "GET",
+                "/v1/events",
+                timeout=None,
+                headers={
+                    "Authorization": handler.headers["Authorization"],
+                    "Accept": "text/event-stream",
+                },
+            ) as response,
+        ):
+            handler.send_response(response.status_code)
+            handler.send_header("Content-Type", response.headers["Content-Type"])
+            handler.end_headers()
+            for chunk in response.iter_raw():
+                if self._closing.is_set() or not self.online.is_set():
+                    break
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
 
     def idle_events(self, handler):
         # Keep the subscription healthy while discarding every real Server hint.
@@ -303,14 +330,14 @@ class RoomSyncStack:
 
 
 @contextmanager
-def room_sync_stack(ws, bin_dir=None, *, desktop=False):
+def room_sync_stack(ws, bin_dir=None, *, desktop=False, forward_events=False):
     password, key = new_secret(), new_secret()
     server = Server(ws, {"writer": key}, bin_dir=bin_dir)
     account_cli(server, "create", RoomSyncStack.account, password=password)
     server.start()
     socket = ws.path("relay.sock") if desktop else None
     with (
-        LoopbackRelay(server, socket) as relay,
+        LoopbackRelay(server, socket, forward_events=forward_events) as relay,
         closing(Api(server.url, trust_env=False)) as api,
     ):
         yield RoomSyncStack(ws, relay, api, key, password)

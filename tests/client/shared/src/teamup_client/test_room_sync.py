@@ -7,7 +7,9 @@ from teamup_client._room_store import CommandScope, RoomScope, open_room_store
 from teamup_client.ipc import ClientError
 
 ROOM = "350050b8-8d5b-4a3e-9226-84aa8bb406b1"
+OTHER_ROOM = "c1f0d8a7-b937-429a-8bc9-af6a8bfdd44c"
 MEMBER = "280babda-a01e-40ac-9f82-14a1c2b658fc"
+DEPARTED = "d3934733-44ef-4759-92e3-67d2e88beed8"
 MEMBERSHIP = "1234abcd" * 4
 GENERATION = "first-generation"
 SYNC = f"/rooms/{ROOM}/sync"
@@ -60,6 +62,11 @@ class Server:
         self.retired = False
         self.archive_during_history = False
         self.room_listed = True
+        self.listed_latest = None
+        self.expired_through = None
+        self.extra_directory = []
+        self.baseline_started = None
+        self.baseline_proceed = None
 
     async def confirmed_binding(self, identity):
         return self.binding if self.binding.session_id == identity else None
@@ -112,9 +119,8 @@ class Server:
                         "membership_id": self.membership,
                         "current_board_version": self.board,
                         "acked_board_version": self.acknowledged,
-                        "latest_message_id": self.messages[-1]["message_id"]
-                        if self.messages
-                        else None,
+                        "latest_message_id": self.listed_latest if self.listed_latest is not None
+                        else self.messages[-1]["message_id"] if self.messages else None,
                     }
                 ]
             }
@@ -130,6 +136,9 @@ class Server:
                 raise ClientError(self.sync_error, "Sync unavailable")
             if query.get("cursor") == "pruned":
                 raise ClientError("sync_reset_required", "New baseline needed")
+            if not query.get("cursor") and self.baseline_started is not None:
+                self.baseline_started.set()
+                await self.baseline_proceed.wait()
             response = self.response if query.get("cursor") else self.baseline()
             if callable(response):
                 response = response(query["cursor"])
@@ -139,6 +148,7 @@ class Server:
                 "membership_id": self.membership,
                 "server_generation": self.generation,
                 "board_version": self.board,
+                **self.expiry_metadata(),
                 **(
                     response
                     or {
@@ -156,7 +166,8 @@ class Server:
                     {
                         "member_id": MEMBER,
                         "role_description": self.sender,
-                    }
+                    },
+                    *self.extra_directory,
                 ]
             }
         if path == HISTORY:
@@ -168,14 +179,25 @@ class Server:
             ]
             if "before" in query:
                 return {
+                    **self.expiry_metadata(query["before"]),
                     "messages": [r for r in rows if r["message_id"] < query["before"]][
-                        -30:
+                        -query["limit"]:
                     ]
                 }
             return {
-                "messages": [r for r in rows if r["message_id"] > query["after"]][:30]
+                "messages": [r for r in rows if r["message_id"] > query["after"]][
+                    :query["limit"]
+                ]
             }
         raise AssertionError(path)
+
+    def expiry_metadata(self, before=None):
+        if self.expired_through is None:
+            return {}
+        return {
+            "expired_through_message_id": self.expired_through,
+            "history_truncated": before is None or before > 1,
+        }
 
 
 @pytest.fixture
@@ -345,6 +367,148 @@ def test_paging_outside_cache_and_retired_sender_keep_legacy_history_shape(socke
     asyncio.run(scenario())
 
 
+def test_private_older_page_uses_validated_sqlite_coverage_without_upstream(socket_path):
+    async def scenario():
+        server = Server()
+        server.messages = [message(2 * identifier) for identifier in range(1, 45)]
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            latest = await reader.room(session, ROOM, limit=20)
+            assert [row["id"] for row in latest["messages"]] == [
+                str(i) for i in range(50, 89, 2)
+            ]
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            before = store.load(SCOPE)
+            server.calls.clear()
+            page = await reader.room(session, ROOM, before=50, limit=20, scope=scope)
+            assert [row["id"] for row in page["messages"]] == [
+                str(i) for i in range(10, 49, 2)
+            ]
+            assert page["older"] == "10"
+            assert {row["sender"] for row in page["messages"]} == {"Reviewer"}
+            final = await reader.room(session, ROOM, before=10, limit=20, scope=scope)
+            assert [row["id"] for row in final["messages"]] == ["2", "4", "6", "8"]
+            assert final["older"] is None
+            assert not server.calls
+            assert store.load(SCOPE) == before
+
+    asyncio.run(scenario())
+
+
+def test_private_older_page_requests_one_authorized_server_page_on_gap(socket_path):
+    async def scenario():
+        server = Server()
+        server.messages = [message(identifier) for identifier in range(1, 122)]
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            before = store.load(SCOPE)
+            server.calls.clear()
+            covered = await reader.room(session, ROOM, before=42, limit=20, scope=scope)
+            assert covered["older"] == "22"
+            assert not server.calls
+            gap = await reader.room(session, ROOM, before=22, limit=20, scope=scope)
+            assert [row["id"] for row in gap["messages"]] == [
+                str(i) for i in range(2, 22)
+            ]
+            assert gap["older"] == "2"
+            assert [query for path, query in server.calls if path == HISTORY] == [
+                {"before": 22, "limit": 20, "membership_id": MEMBERSHIP},
+            ]
+            assert all(path != SYNC for path, _ in server.calls)
+            assert store.load(SCOPE) == before
+
+    asyncio.run(scenario())
+
+
+def test_covered_page_preserves_directory_labels_for_departed_sender(socket_path):
+    async def scenario():
+        server = Server()
+        server.messages = [message(identifier) for identifier in range(1, 51)]
+        server.messages[10]["sender_member_id"] = DEPARTED
+        server.extra_directory = [{"member_id": DEPARTED, "role_description": server.sender}]
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            server.calls.clear()
+            page = await reader.room(session, ROOM, before=31, limit=20, scope=scope)
+            assert page["messages"][0]["sender"] == f"Reviewer ({DEPARTED[:8]})"
+            assert page["messages"][1]["sender"] == f"Reviewer ({MEMBER[:8]})"
+            assert not server.calls
+
+    asyncio.run(scenario())
+
+
+def test_private_older_page_rejects_invalidated_scope(socket_path):
+    async def scenario():
+        server = Server()
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            store.invalidate_room("profile", "account", MEMBER, ROOM)
+            server.room_listed = False
+            server.calls.clear()
+            assert not reader.room_history_scope_current(scope)
+            result = await reader.room(session, ROOM, before=3, limit=20, scope=scope)
+            assert result == {"state": "not_found"}
+            assert not any(path == HISTORY for path, _ in server.calls)
+
+    asyncio.run(scenario())
+
+
+def test_private_latest_page_uses_committed_projection_past_room_listing(socket_path):
+    async def scenario():
+        server = Server()
+        server.listed_latest = 2
+        server.messages = [message(identifier) for identifier in range(1, 31)]
+        with open_room_store(socket_path) as store:
+            result = await server.reader(store).room(server.binding.session_id, ROOM, limit=20)
+            assert [row["id"] for row in result["messages"]] == [
+                str(i) for i in range(11, 31)
+            ]
+            assert result["older"] == "11"
+
+    asyncio.run(scenario())
+
+
+def test_private_older_page_uses_server_for_retention_observation(socket_path):
+    async def scenario():
+        server = Server()
+        server.messages = [message(identifier) for identifier in range(10, 61)]
+        server.expired_through = 9
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            before = store.load(SCOPE)
+            server.calls.clear()
+            result = await reader.room(session, ROOM, before=42, limit=20, scope=scope)
+            assert [row["id"] for row in result["messages"]] == [
+                str(i) for i in range(22, 42)
+            ]
+            assert result["expired_through_message_id"] == "9"
+            assert result["history_truncated"] is True
+            assert [query for path, query in server.calls if path == HISTORY] == [
+                {"before": 42, "limit": 20, "membership_id": MEMBERSHIP},
+            ]
+            assert store.load(SCOPE) == before
+
+    asyncio.run(scenario())
+
+
 def test_only_unsupported_capability_falls_back_to_online_history(socket_path):
     async def scenario():
         server = Server()
@@ -407,6 +571,60 @@ def test_pruned_cursor_rebuilds_from_authorized_baseline(socket_path):
             result = await reader.room(server.binding.session_id, ROOM)
             assert [row["id"] for row in result["messages"]] == ["3"]
             assert store.load(SCOPE).cursor == "fresh"
+
+    asyncio.run(scenario())
+
+
+def test_sync_visibility_reset_notifies_before_waiting_for_replacement(socket_path):
+    async def scenario():
+        server = Server()
+        server.baseline_cursor = "pruned"
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            invalidations = []
+            stop = reader.watch_room_preview_invalidations(
+                lambda session, room: invalidations.append((session, room))
+            )
+            server.baseline_cursor = "fresh"
+            server.baseline_started, server.baseline_proceed = asyncio.Event(), asyncio.Event()
+            pending = asyncio.create_task(reader.room(session, ROOM, limit=20))
+            try:
+                await asyncio.wait_for(server.baseline_started.wait(), timeout=1)
+                assert invalidations == [(session, ROOM)]
+                assert not reader.room_history_scope_current(scope)
+            finally:
+                server.baseline_proceed.set()
+                stop()
+            assert (await pending)["state"] == "ready"
+            assert store.load(SCOPE).cursor == "fresh"
+
+    asyncio.run(scenario())
+
+
+def test_delayed_reset_cannot_recreate_scope_from_a_previous_generation(socket_path):
+    async def scenario():
+        server = Server()
+        server.baseline_cursor = "pruned"
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store)
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            assert store.load(SCOPE) is not None
+            server.start, server.proceed = asyncio.Event(), asyncio.Event()
+            pending = asyncio.create_task(reader.room(session, ROOM, limit=20))
+            try:
+                await asyncio.wait_for(server.start.wait(), timeout=1)
+                server.generation = "restored-generation"
+                assert await reader.room_preview_generation(session, OTHER_ROOM) == server.generation
+                assert store.load(SCOPE) is None
+            finally:
+                server.proceed.set()
+            assert (await pending)["state"] == "unavailable"
+            assert store.load(SCOPE) is None
 
     asyncio.run(scenario())
 

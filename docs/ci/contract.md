@@ -41,6 +41,8 @@ Use model-free, bounded workloads for both load profiles. Nightly uses hundreds 
 
 `python -m tests.scenarios.perf --suite weekly` writes `results/weekly/perf.json`, with `suite: "weekly"` and workload labels that distinguish scale. The weekly agent step writes `results/weekly/agents.json`. The workflow merges both files into `results/weekly/summary.json` and publishes the existing schema. Missing parts are errors. The standalone agent command keeps its existing default output. The weekly report records failures without freezing merges.
 
+Desktop browser scenarios and warm-room performance cases require Playwright 1.65.2 and its Chromium headless shell. Nightly and weekly install the same browser tooling. If setup fails, the affected browser cases report errors under their own IDs. The warm-room cases keep the existing report schema and distinguish the Server load, browser observations, and local process resource metrics.
+
 Run load and recovery checks on disposable loopback Servers and synthetic data. Keep databases, browser profiles, and snapshots in runner-owned temporary workspaces. Clean them after the checks and publish only results and bounded diagnostics. The recovery drill verifies restored data through the public API and does not use deployment data or credentials.
 
 ## Results file (schema 1)

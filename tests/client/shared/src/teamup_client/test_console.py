@@ -1272,6 +1272,33 @@ def test_desktop_admin_session_requires_private_socket_and_launcher_authorizatio
     asyncio.run(scenario())
 
 
+def test_room_page_limit_is_validated_on_the_private_listener():
+    async def scenario():
+        upstream = Upstream()
+        async with serve_console(ConsoleReader(sessions, upstream), desktop=True) as endpoints:
+            url, socket = endpoints.splitlines()
+            base, secret = url.split("/#")
+            headers = {"Authorization": "Bearer " + secret, "Origin": base}
+            path = f"/api/room?session=primary&room={ROOM}&before=16"
+            async with httpx.AsyncClient(base_url=base, trust_env=False) as browser:
+                assert (await browser.get(path + "&limit=20", headers=headers)).status_code == 400
+                assert (await browser.get(path, headers=headers)).json()["state"] == "ready"
+            transport = httpx.AsyncHTTPTransport(uds=socket)
+            async with httpx.AsyncClient(base_url=base, transport=transport) as desktop:
+                for limit in ("0", "101", "+20", "20.0", "%2020"):
+                    invalid = await desktop.get(path + "&limit=" + limit, headers=headers)
+                    assert invalid.status_code == 400
+                result = await desktop.get(path + "&limit=20", headers=headers)
+                assert result.status_code == 200
+                assert result.json()["state"] == "ready"
+        assert [query for _, path, _, query in upstream.calls if path.endswith("/messages")] == [
+            {"before": 16, "limit": 30},
+            {"before": 16, "limit": 20},
+        ]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "route,suffix,body",
     [

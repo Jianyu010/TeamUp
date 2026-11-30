@@ -1,9 +1,9 @@
 """Maintain a bounded, Server-authorized projection of a live room."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 from weakref import WeakValueDictionary
 
@@ -34,9 +34,13 @@ ACCESS_LOST = {
 }
 
 RoomRead = Callable[[str, dict | None], Awaitable[dict]]
+RoomInvalidation = Callable[[str | None, str | None], None]
 
 
 class ConfirmedRoomBinding(Protocol):
+    @property
+    def session_id(self) -> str: ...
+
     @property
     def member_id(self) -> str: ...
 
@@ -107,7 +111,24 @@ class RoomView:
         messages = [row for row in self.messages if row["message_id"] < query["before"]]
         if self.has_older and len(messages) < limit:
             return None
-        return {"messages": messages[-limit:]}
+        return {
+            "messages": messages[-limit:],
+            "has_older": self.has_older or len(messages) > limit,
+        }
+
+
+@dataclass(frozen=True)
+class RoomHistoryScope:
+    scope: RoomScope
+    revision: str
+    board_version: int
+    binding: ConfirmedRoomBinding = field(repr=False)
+
+
+@dataclass(frozen=True)
+class RoomHistoryPage:
+    messages: list[dict]
+    has_older: bool
 
 
 def _identity(binding: ConfirmedRoomBinding) -> tuple[str, str, str]:
@@ -207,16 +228,25 @@ def _metadata(projection: RoomProjection) -> dict:
     )
 
 
+def _message_window(records: Iterable[RoomChange]) -> list[dict]:
+    messages = sorted(
+        (row for row in records if row.collection == "messages"),
+        key=_window_order,
+        reverse=True,
+    )
+    return [dict(row.record) for row in messages if row.record is not None]
+
+
 def _coverage(response: dict) -> dict[str, bool]:
     entries = response.get("coverage")
     if not isinstance(entries, dict):
         raise unavailable()
     flags = {}
-    for collection, field in WINDOW_FLAGS.items():
+    for collection, flag in WINDOW_FLAGS.items():
         entry = entries.get(collection)
-        if not isinstance(entry, dict) or type(entry.get(field)) is not bool:
+        if not isinstance(entry, dict) or type(entry.get(flag)) is not bool:
             raise unavailable()
-        flags[collection] = entry[field]
+        flags[collection] = entry[flag]
     return flags
 
 
@@ -301,6 +331,11 @@ class RoomSync:
             WeakValueDictionary()
         )
         self._active: set[RoomAccess] = set()
+        self._reader_bindings: dict[str, ConfirmedRoomBinding] = {}
+        self._invalidation_watchers: set[RoomInvalidation] = set()
+        self._validated: dict[tuple[str, str], RoomHistoryScope] = {}
+        self._generation_reads = 0
+        self._generations: dict[str, tuple[int, str | None]] = {}
 
     @asynccontextmanager
     async def open(
@@ -318,6 +353,7 @@ class RoomSync:
                 binding, session, room_id, self._binding_current, pending
             )
             access.check()
+            self._reader_bindings[session] = binding
             self._active.add(access)
             try:
                 yield access
@@ -333,7 +369,109 @@ class RoomSync:
                 room_id is None or access.room_id == room_id
             ):
                 access.valid = False
+        for key, stamp in tuple(self._validated.items()):
+            if _identity(stamp.binding) == identity and (
+                room_id is None or stamp.scope.room_id == room_id
+            ):
+                del self._validated[key]
+        if room_id is None:
+            for session, confirmed in tuple(self._reader_bindings.items()):
+                if _identity(confirmed) == identity:
+                    del self._reader_bindings[session]
         return self._store.invalidate_room(*identity, room_id)
+
+    def invalidate_reader(self, session: str, room_id: str) -> None:
+        binding = self._reader_bindings.get(session)
+        if binding is not None:
+            self.invalidate(binding, room_id)
+
+    def watch_invalidations(self, watcher: RoomInvalidation) -> Callable[[], None]:
+        self._invalidation_watchers.add(watcher)
+
+        def unsubscribe() -> None:
+            self._invalidation_watchers.discard(watcher)
+
+        return unsubscribe
+
+    def _notify_invalidation(self, session: str | None, room: str | None) -> None:
+        for watcher in tuple(self._invalidation_watchers):
+            watcher(session, room)
+
+    async def observe_generation(self, access: RoomAccess, read: RoomRead) -> str | None:
+        self._generation_reads += 1
+        sequence = self._generation_reads
+        generation = await room_sync_generation(read)
+        access.check()
+        profile = access.binding.server_profile
+        observed = self._generations.get(profile)
+        if observed is not None and sequence < observed[0]:
+            if generation != observed[1]:
+                raise unavailable()
+            return generation
+        self._generations[profile] = sequence, generation
+        if observed is None or observed[1] != generation:
+            self._store.invalidate_other_generations(profile, generation)
+            for key, stamp in tuple(self._validated.items()):
+                if stamp.scope.server_profile == profile:
+                    del self._validated[key]
+            if observed is not None:
+                self._notify_invalidation(None, None)
+        return generation
+
+    def _generation_current(self, scope: RoomScope) -> bool:
+        return self.generation_current(scope.server_profile, scope.server_generation)
+
+    def generation_current(self, server_profile: str, generation: str | None) -> bool:
+        observed = self._generations.get(server_profile)
+        return observed is not None and observed[1] == generation
+
+    def history_scope(
+        self, session: str, room_id: str, membership_id: str, board_version: int,
+        *, member_id: str | None = None,
+    ) -> RoomHistoryScope | None:
+        stamp = self._validated.get((session, room_id))
+        if (
+            stamp is None
+            or stamp.scope.membership_id != membership_id
+            or stamp.board_version != board_version
+            or (member_id is not None and stamp.scope.member_id != member_id)
+            or not self.history_scope_current(stamp)
+        ):
+            return None
+        return stamp
+
+    def history_scope_current(self, stamp: RoomHistoryScope) -> bool:
+        return (
+            self._validated.get((stamp.binding.session_id, stamp.scope.room_id)) == stamp
+            and self._binding_current(stamp.binding)
+            and self._generation_current(stamp.scope)
+            and self._store.is_current(stamp.scope, stamp.revision)
+        )
+
+    def older_page(
+        self, stamp: RoomHistoryScope, before: int, limit: int
+    ) -> RoomHistoryPage | None:
+        if not self.history_scope_current(stamp):
+            return None
+        projection = self._store.load(stamp.scope)
+        if projection is None or projection.revision != stamp.revision:
+            return None
+        metadata = _metadata(projection)
+        if (
+            metadata.get("board_version") != stamp.board_version
+            or metadata.get("partial")
+            or metadata.get("expiry_reported")
+        ):
+            return None
+        messages = _message_window(projection.records)
+        latest = messages[-1]["message_id"] if messages else 0
+        if before > latest + 1:
+            return None
+        covered = [row for row in messages if row["message_id"] < before]
+        has_older = metadata["coverage"]["messages"]
+        if has_older and len(covered) < limit:
+            return None
+        return RoomHistoryPage(covered[-limit:], has_older or len(covered) > limit)
 
     def room_missing(self, access: RoomAccess) -> None:
         access.check()
@@ -375,11 +513,21 @@ class RoomSync:
     async def refresh(
         self, access: RoomAccess, selected: dict, read: RoomRead
     ) -> RoomView | None:
-        generation = await room_sync_generation(read)
-        if generation is None:
-            return None
         membership = selected.get("membership_id")
         version = selected.get("current_board_version")
+        key = (access.session_id, access.room_id)
+        previous_stamp = self._validated.get(key)
+        if previous_stamp is not None and (
+            previous_stamp.scope.membership_id != membership
+            or previous_stamp.board_version != version
+            or selected.get("acked_board_version") != version
+        ):
+            if previous_stamp.scope.membership_id == membership:
+                self._store.invalidate(previous_stamp.scope)
+            del self._validated[key]
+        generation = await self.observe_generation(access, read)
+        if generation is None:
+            return None
         if (
             not isinstance(membership, str)
             or not is_string(membership)
@@ -410,11 +558,14 @@ class RoomSync:
                     room_id=room,
                     membership_id=previous.membership_id,
                 )
+        self._validated[key] = RoomHistoryScope(scope, view.revision, version, access.binding)
         return view
 
     async def _catch_up(
         self, access: RoomAccess, scope: RoomScope, version: int, read: RoomRead
     ) -> RoomView:
+        if not self._generation_current(scope):
+            raise unavailable()
         self._store.begin(scope)
         snapshot = self._store.load(scope)
         assert snapshot is not None
@@ -438,6 +589,21 @@ class RoomSync:
             except ClientError as error:
                 if error.code != "sync_reset_required" or cursor is None or reset:
                     raise
+                access.check()
+                if not self._generation_current(scope):
+                    raise unavailable()
+                affected = {access.session_id}
+                for key, stamp in tuple(self._validated.items()):
+                    if stamp.scope == scope:
+                        del self._validated[key]
+                        affected.add(key[0])
+                self._store.invalidate(scope)
+                for session in affected:
+                    self._notify_invalidation(session, scope.room_id)
+                access.check()
+                self._store.begin(scope)
+                snapshot = self._store.load(scope)
+                assert snapshot is not None
                 cursor, reset = None, True
                 continue
             next_cursor, more = response.get("next_cursor"), response.get("has_more")
@@ -457,22 +623,19 @@ class RoomSync:
                 response, scope, version, snapshot, baseline=cursor is None
             )
             access.check()
+            if not self._generation_current(scope):
+                raise unavailable()
             revision = self._save(scope, snapshot, cursor, next_cursor, rows)
             if not more and not partial:
                 state = rows[METADATA].record
                 assert state is not None
                 flags = state["coverage"]
                 assert isinstance(flags, dict)
-                messages = sorted(
-                    (row for row in rows.values() if row.collection == "messages"),
-                    key=_window_order,
-                    reverse=True,
-                )
                 return RoomView(
                     scope,
                     revision,
                     version,
-                    [dict(row.record) for row in messages if row.record is not None],
+                    _message_window(rows.values()),
                     flags["messages"],
                     state["expiry_reported"] is True,
                 )
@@ -520,5 +683,8 @@ class RoomSync:
 
     def check_view(self, access: RoomAccess, view: RoomView | None) -> None:
         access.check()
-        if view is not None and not self._store.is_current(view.scope, view.revision):
+        if view is not None and (
+            not self._generation_current(view.scope)
+            or not self._store.is_current(view.scope, view.revision)
+        ):
             raise unavailable()

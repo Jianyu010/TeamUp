@@ -19,6 +19,10 @@ def benchmark_registry(profile):
     from tests.scenarios.perf.room_sync import ROOM_SYNC_BENCHMARKS
     from tests.scenarios.perf.session_pings import SESSION_PING_BENCHMARKS
     from tests.scenarios.perf.task_pressure import TASK_BENCHMARKS
+    from tests.scenarios.perf.warm_room_views import (
+        WARM_ROOM_BENCHMARKS,
+        WARM_ROOM_RECOVERY,
+    )
 
     scaled = (
         PRESSURE_BENCHMARKS
@@ -29,9 +33,11 @@ def benchmark_registry(profile):
         | FOCUSED_BENCHMARKS
         | SESSION_PING_BENCHMARKS
         | LEADERSHIP_BENCHMARKS
+        | WARM_ROOM_BENCHMARKS
     )
     if profile == "weekly":
-        return dict(sorted((scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS).items()))
+        weekly = scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS | WARM_ROOM_RECOVERY
+        return dict(sorted(weekly.items()))
     return BENCHMARKS | {
         key: value for key, value in sorted(scaled.items()) if key != "NP-10"
     }

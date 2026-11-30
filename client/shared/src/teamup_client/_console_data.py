@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -10,11 +10,19 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
 
 from ._protocol import is_integer, is_string, is_uuid
-from ._room_sync import RoomAccess, RoomSync
+from ._room_sync import (
+    RoomAccess,
+    RoomHistoryScope,
+    RoomInvalidation,
+    RoomSync,
+    room_sync_generation,
+)
 from ._upstream import Request, unavailable
 from .ipc import ClientError
 
 PAGE = 30
+ROOM_PAGE_LIMIT = 100
+HISTORY_DIRECTORIES = 8
 TASK_OBSERVATION_SECONDS = 2
 TASK_OBSERVATION_PAGES = 2
 DIRECTORY_OBSERVATION_SECONDS = 3
@@ -105,6 +113,36 @@ def _message(item: dict, members: dict[str, _MessageMember]) -> dict:
             "recipients": [profile.route_name for profile in visible_targets],
             "legacy_titles": legacy_titles,
         }
+    return result
+
+
+def _unresolved_sender(messages: list[dict], members: dict[str, _MessageMember]) -> bool:
+    return any(
+        item.get("sender_retired") is not True
+        and not isinstance(item.get("system"), dict)
+        and item["sender_member_id"] != TEAMUP_MEMBER_ID
+        and item["sender_member_id"] not in members
+        for item in messages
+    )
+
+
+def _room_result(
+    board: dict, history: dict, members: dict[str, _MessageMember], *,
+    after: int | None, limit: int, has_older: bool | None = None,
+) -> dict:
+    messages = history["messages"]
+    full = len(messages) == limit
+    older = full if has_older is None else has_older
+    result = {
+        "state": "ready",
+        "board": board,
+        "older": str(messages[0]["message_id"]) if after is None and older else None,
+        "more_recent": after is not None and full,
+        "messages": [_message(item, members) for item in messages],
+    }
+    if "expired_through_message_id" in history:
+        result["expired_through_message_id"] = str(history["expired_through_message_id"])
+        result["history_truncated"] = history["history_truncated"]
     return result
 
 
@@ -256,6 +294,9 @@ class ConsoleReader:
         self._lifecycle = lifecycle
         self._room_sync = room_sync
         self._reads = asyncio.Semaphore(8)
+        self._history_directories: OrderedDict[
+            ConsoleSession, tuple[str, dict[str, _MessageMember]]
+        ] = OrderedDict()
         try:
             installed_version = version("teamup-client")
         except PackageNotFoundError:
@@ -266,6 +307,36 @@ class ConsoleReader:
 
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
+
+    def room_preview_binding(self, identity: str) -> ConsoleSession | None:
+        return self._current(identity)
+
+    def watch_room_preview_hints(self, callback: Callable[..., None]) -> Callable[[], None]:
+        subscribe = getattr(self._lifecycle, "watch_console_room_hints", None)
+        return subscribe(callback) if subscribe is not None else lambda: None
+
+    def invalidate_room_preview(self, identity: str, room_id: str) -> None:
+        if self._room_sync is not None:
+            self._room_sync.invalidate_reader(identity, room_id)
+
+    async def room_preview_generation(self, identity: str, room_id: str) -> str | None:
+        session = self._current(identity)
+        if session is None:
+            raise ClientError("not_found", "Local session is unavailable")
+
+        async def read(path, query):
+            return await self._read(session, path, query)
+
+        if self._room_sync is None:
+            return await room_sync_generation(read)
+        async with self._room_sync.open(identity, session.token, room_id) as access:
+            return await self._room_sync.observe_generation(access, read)
+
+    async def room_preview_presence(self, identity: str) -> tuple[str | None, dict]:
+        session = self._current(identity)
+        if session is None:
+            raise ClientError("not_found", "Local session is unavailable")
+        return await self._presence(session, strict=True)
 
     async def verify_console_account(self, *, include_session_status: bool = False) -> str | None:
         if self._lifecycle is None:
@@ -633,12 +704,14 @@ class ConsoleReader:
         }
 
     async def _presence(
-        self, session: ConsoleSession, *, include_uptime: bool = False
+        self, session: ConsoleSession, *, include_uptime: bool = False, strict: bool = False
     ) -> tuple[str | None, dict]:
         try:
             async with asyncio.timeout(PRESENCE_OBSERVATION_SECONDS):
                 result = await self._read(session, "/presence")
         except (ClientError, TimeoutError):
+            if strict:
+                raise
             return None, {}
         presence = {}
         for member in result["members"]:
@@ -792,16 +865,22 @@ class ConsoleReader:
             return {"state": exc.code}
         return {"state": "ready", **result}
 
-    async def room_members(self, identity: str, room_id: str) -> dict:
+    async def room_members(
+        self, identity: str, room_id: str, *, include_presence: bool = True,
+    ) -> dict:
         session = self._current(identity)
         if session is None:
             return {"state": "not_found", "members": []}
         path = f"/rooms/{room_id}"
         try:
             detail = await self._read(session, path)
-            (as_of, presence), tasks = await asyncio.gather(
-                self._presence(session), self._roster_tasks(session, path)
-            )
+            if include_presence:
+                (as_of, presence), tasks = await asyncio.gather(
+                    self._presence(session), self._roster_tasks(session, path)
+                )
+            else:
+                as_of, presence = None, {}
+                tasks = await self._roster_tasks(session, path)
             # Read membership last so optional observations cannot outlive this read scope.
             members = (await self._read(
                 session, f"{path}/members", {"include_membership": "true"}
@@ -831,6 +910,26 @@ class ConsoleReader:
             "members": roster,
         }
 
+    def room_history_scope(
+        self, identity: str, room_id: str, membership_id: str, board_version: int,
+        *, member_id: str | None = None,
+    ) -> RoomHistoryScope | None:
+        if self._room_sync is None:
+            return None
+        return self._room_sync.history_scope(
+            identity, room_id, membership_id, board_version, member_id=member_id,
+        )
+
+    def room_history_scope_current(self, stamp: RoomHistoryScope) -> bool:
+        return self._room_sync is not None and self._room_sync.history_scope_current(stamp)
+
+    def watch_room_preview_invalidations(
+        self, watcher: RoomInvalidation
+    ) -> Callable[[], None]:
+        if self._room_sync is None:
+            return lambda: None
+        return self._room_sync.watch_invalidations(watcher)
+
     async def room(
         self,
         identity: str,
@@ -838,25 +937,71 @@ class ConsoleReader:
         before: int | None = None,
         *,
         after: int | None = None,
+        limit: int | None = None,
+        scope: RoomHistoryScope | None = None,
     ) -> dict:
+        if limit is not None and not is_integer(limit, 1, ROOM_PAGE_LIMIT):
+            return {"state": "invalid_request"}
         session = self._current(identity)
         if session is None:
             return {"state": "not_found"}
+        if scope is not None and (
+            scope.binding.session_id != identity
+            or scope.binding.token != session.token
+            or scope.scope.room_id != room_id
+        ):
+            return {"state": "not_found"}
+        if (
+            self._room_sync is not None and before is not None
+            and limit is not None and scope is not None
+        ):
+            page = self._room_sync.older_page(scope, before, limit)
+            directory = self._history_directories.get(session)
+            members = (
+                directory[1]
+                if directory is not None and directory[0] == scope.scope.server_generation
+                else None
+            )
+            if page is not None and (
+                not page.messages
+                or (members is not None and not _unresolved_sender(page.messages, members))
+            ):
+                version = scope.board_version
+                return _room_result(
+                    {
+                        "current": version, "acknowledged": version,
+                        "membership_id": scope.scope.membership_id,
+                    },
+                    {"messages": page.messages},
+                    members or {},
+                    after=None,
+                    limit=limit,
+                    has_older=page.has_older,
+                )
         context = (
             self._room_sync.open(identity, session.token, room_id)
             if self._room_sync is not None else nullcontext()
         )
         try:
             async with context as access:
-                return await self._room(session, room_id, before, after, access)
+                return await self._room(
+                    session, room_id, before, after, access,
+                    limit=limit, scope=scope,
+                )
         except ClientError as exc:
             return {"state": exc.code}
 
     async def _room(
         self, session: ConsoleSession, room_id: str, before: int | None, after: int | None,
         access: RoomAccess | None,
+        *, limit: int | None, scope: RoomHistoryScope | None,
     ) -> dict:
         sync = self._room_sync if access is not None else None
+        explicit_limit = limit is not None
+        older_page = before is not None and explicit_limit
+        page_size = PAGE if limit is None else limit
+        if scope is not None and (access is None or access.binding != scope.binding):
+            return {"state": "not_found"}
 
         async def read(path: str, query: dict | None = None) -> dict:
             if access is not None:
@@ -889,27 +1034,48 @@ class ConsoleReader:
             "acknowledged": selected["acked_board_version"],
         }
         if after is None and before is None:
-            latest = selected["latest_message_id"]
-            if latest is None:
-                after = 0
+            if explicit_limit:
+                # The directory can predate the messages in the committed projection.
+                before = MAX_BEFORE
             else:
-                before = min(latest + 1, MAX_BEFORE)
+                latest = selected["latest_message_id"]
+                if latest is None:
+                    after = 0
+                else:
+                    before = min(latest + 1, MAX_BEFORE)
         query = (
-            {"after": after, "limit": PAGE}
+            {"after": after, "limit": page_size}
             if after is not None
-            else {"before": before, "limit": PAGE}
+            else {"before": before, "limit": page_size}
         )
         if membership_id := selected.get("membership_id"):
             board["membership_id"] = membership_id
             query["membership_id"] = membership_id
         path = f"/rooms/{room_id}/messages"
         try:
-            view = await sync.refresh(access, selected, read) if sync is not None and access is not None else None
+            view = None
+            generation = None
+            if sync is not None and access is not None:
+                if older_page:
+                    generation = await sync.observe_generation(access, read)
+                    if scope is not None:
+                        if scope.scope.server_generation != generation:
+                            raise unavailable()
+                        if scope.scope.membership_id != membership_id:
+                            raise ClientError("membership_changed", "Room membership changed")
+                        if board["acknowledged"] != board["current"]:
+                            raise ClientError("board_ack_required", "Room Board changed")
+                        if board["current"] != scope.board_version:
+                            sync.invalidate(access.binding, room_id)
+                            raise unavailable()
+                else:
+                    view = await sync.refresh(access, selected, read)
             history = view.page(query) if view is not None else None
             legacy = history is None
             if history is None:
                 history = await read(path, query)
             members: dict[str, _MessageMember] = {}
+            directory_observed = False
             if history["messages"]:
                 try:
                     directory = await read("/members")
@@ -918,12 +1084,8 @@ class ConsoleReader:
                         raise
                 else:
                     members = _message_members(directory["members"])
-            if view is not None and not legacy and any(
-                item.get("sender_retired") is not True and not isinstance(item.get("system"), dict)
-                and item["sender_member_id"] != TEAMUP_MEMBER_ID
-                and item["sender_member_id"] not in members
-                for item in history["messages"]
-            ):
+                    directory_observed = True
+            if view is not None and not legacy and _unresolved_sender(history["messages"], members):
                 # The active directory omits retired members. An authorized history read
                 # distinguishes a retirement from a sender beyond the directory's limit.
                 history = await read(path, query)
@@ -931,32 +1093,32 @@ class ConsoleReader:
             if sync is not None and access is not None:
                 if view is None:
                     await sync.revalidate_legacy_binding(access)
+                    if older_page and not sync.generation_current(
+                        access.binding.server_profile, generation,
+                    ):
+                        raise unavailable()
                 elif legacy:
                     await sync.revalidate_history(access, view, read)
                 sync.check_view(access, view)
+            if view is not None and explicit_limit and directory_observed:
+                self._history_directories[session] = view.scope.server_generation, members
+                self._history_directories.move_to_end(session)
+                if len(self._history_directories) > HISTORY_DIRECTORIES:
+                    self._history_directories.popitem(last=False)
         except ClientError as exc:
             if sync is not None and access is not None:
-                sync.access_error(access, exc, membership_id=membership_id)
+                sync.access_error(
+                    access, exc,
+                    membership_id=scope.scope.membership_id if scope is not None else membership_id,
+                )
             if exc.code in {"not_found", "not_registered", "unauthorized", "member_identity_changed"}:
                 return {"state": exc.code}
             return {"state": exc.code, "board": board, "messages": [], "older": None}
 
-        messages = history["messages"]
-        result = {
-            "state": "ready",
-            "board": board,
-            "older": str(messages[0]["message_id"])
-            if after is None and len(messages) == PAGE
-            else None,
-            "more_recent": after is not None and len(messages) == PAGE,
-            "messages": [_message(item, members) for item in messages],
-        }
-        if "expired_through_message_id" in history:
-            result["expired_through_message_id"] = str(
-                history["expired_through_message_id"]
-            )
-            result["history_truncated"] = history["history_truncated"]
-        return result
+        return _room_result(
+            board, history, members, after=after, limit=page_size,
+            has_older=history.get("has_older") if explicit_limit and not legacy else None,
+        )
 
     async def tasks(self, room_id: str, status: str, after: int) -> dict:
         path = f"/rooms/{room_id}/tasks"

@@ -426,3 +426,18 @@ test("a transient roster failure preserves names and removes live actions until 
   await roster.refresh();
   assert.deepEqual(roster.orderedIds(), []);
 });
+
+test("a warm roster retains a valid heartbeat through a transient refresh and expires on its original deadline", async (t) => {
+  let result = {state: "ready", members: [member("reader", "online", 41_000)]};
+  const roster = room(t, [], [], {read: async () => result});
+  const badge = () => badgeOf(document.getElementById("roster").children[0]).dataset.presence;
+  await roster.refresh({preservePresence: true});
+  roster.advanceTime(1000);
+  result = {state: "unavailable"};
+  await roster.refresh({preservePresence: true});
+  assert.equal(badge(), "online");
+  roster.advanceTime(2999);
+  assert.equal(badge(), "online");
+  roster.advanceTime(1);
+  assert.equal(badge(), "unknown");
+});
