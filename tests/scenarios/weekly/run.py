@@ -141,6 +141,18 @@ class Run:
             raise Failure(f"{name} read failed: {result}")
         return not failed
 
+    def reachable(self, *rooms: str, names: list[str] | None = None) -> None:
+        """Make these sessions wakeable in these rooms.
+
+        The orchestrator plays the wake itself, but the Server only treats a
+        member as available when its Client reports reachability `ready`
+        (member-liveness.md#reachability). The harness holds a stand-in harness
+        lease and grants wake for the rooms the scenario works in, so leadership
+        succession and leader authority see a normal, wakeable team.
+        """
+        for name in names or list(self.specs):
+            self.stack.developers[name].grant_wake(*rooms)
+
     # --- the wake ---------------------------------------------------------------
 
     async def drain(self, done, watch=None, settle: float = 4.0) -> None:

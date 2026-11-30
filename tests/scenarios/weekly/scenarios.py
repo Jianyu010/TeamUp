@@ -616,9 +616,19 @@ async def we06(options) -> str:
 
         await asyncio.gather(*(await_assignment_notice(name) for name in ("B", "C")))
         for name in ("A", "D"):
-            if (await run.read(name, "notifications"))["notifications"]:
+            # Only the assignees may see the assignment. Other notices are legitimate:
+            # the room leader is told when its session cannot be woken
+            # (`leadership_at_risk`), and task/liveness notices carry their own room.
+            notices = (await run.read(name, "notifications"))["notifications"]
+            if stray := [
+                notice
+                for notice in notices
+                if notice.get("room_id") == room
+                and notice.get("message_id") == alert["message_id"]
+            ]:
                 raise Failure(
-                    f"{name} received a notification for another member's assignment"
+                    f"{name} received a notification for another member's assignment: "
+                    f"{stray}"
                 )
 
         await run.turn("B", tasks.record_release_check(room), kind="wake")
@@ -720,6 +730,9 @@ async def we07(options) -> str:
             ranking = await run.read("A", "room_leadership_candidates", room_id=child)
             return [row["member_id"] for row in ranking["candidates"]] == [b_id]
 
+        # Both sessions are wakeable in the focused room, as a normal harness pair
+        # would be: succession ranks only members the Server can reach.
+        run.reachable(parent, child)
         await run.eventually(successor, "a fresh heartbeat from B")
         handed = await run.turn("A", tasks.hand_over(child))
         [receipt] = handed.output_of("teamup_handoff_room_leadership")
