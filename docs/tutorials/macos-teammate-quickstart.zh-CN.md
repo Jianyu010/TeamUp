@@ -2,7 +2,7 @@
 
 [English](macos-teammate-quickstart.md)
 
-请向团队运维人员索取 macOS ZIP 安装包和它的 SHA-256 校验值、SSH 主机名或别名和已核验的主机密钥、远端 TeamUp 的本地监听端口，以及你的 TeamUp 个人账号。你还需要主机认可的 SSH 密钥。应用已内置 Client 和本机 MCP 运行环境。如果要接入智能体，请自行安装对应的智能体工具。需要部署 Server 时，请参阅[试点运维指南](../modules/team-pilot.zh-CN.md)。
+TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZIP 安装包和它的 SHA-256 校验值、SSH 主机名或别名和已核验的主机密钥、远端 TeamUp 的本地监听端口，以及你的 TeamUp 个人账号。你还需要主机认可的 SSH 密钥。应用已内置 Client 和本机 MCP 运行环境。如果要接入智能体，请自行安装对应的智能体工具。需要部署 Server 时，请参阅[试点运维指南](../modules/team-pilot.zh-CN.md)。
 
 ## 安装并登录
 

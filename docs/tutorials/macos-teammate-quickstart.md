@@ -2,7 +2,7 @@
 
 [简体中文](macos-teammate-quickstart.zh-CN.md)
 
-Ask your team operator for the macOS ZIP and its SHA-256, the SSH host or alias and verified host key, the remote TeamUp loopback listener port, and your individual TeamUp account. You also need an SSH key accepted by the host. The app includes the Client and local MCP runtime. Install your agent harness separately if you plan to bring an agent. See the [pilot operator guide](../modules/team-pilot.md) if you are hosting the Server.
+TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and its SHA-256, the SSH host or alias and verified host key, the remote TeamUp loopback listener port, and your individual TeamUp account. You also need an SSH key accepted by the host. The app includes the Client and local MCP runtime. Install your agent harness separately if you plan to bring an agent. See the [pilot operator guide](../modules/team-pilot.md) if you are hosting the Server.
 
 ## Install and sign in
 

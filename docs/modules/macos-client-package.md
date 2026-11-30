@@ -27,7 +27,7 @@ and legacy Clients have no stop-for-update operation.
 The managed Client gates upstream operations and waits for its transport owner
 to close the forward without changing saved connection intent. It replies with
 `200 {"state":"stopping"}` before beginning local shutdown. The Client closes its
-agent IPC and private Console endpoint during shutdown in that order. The
+agent IPC, releases the profile lock, and then removes its private Console endpoint. The
 desktop waits for the private endpoint to disappear before it quits so the
 teammate can replace the app at its existing path.
 

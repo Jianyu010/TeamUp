@@ -73,7 +73,10 @@ CSP = (
 
 
 class ConsoleSession:
-    def __init__(self, reader, sign_in, remember_scope, offline_cache=None, *, verify_saved_account=None, managed_connection=None):
+    def __init__(
+        self, reader, sign_in, remember_scope, offline_cache=None, *,
+        verify_saved_account=None, managed_connection=None, finish_update=None,
+    ):
         self.reader = reader
         self.remember_scope = remember_scope
         self._sign_in = sign_in
@@ -102,6 +105,12 @@ class ConsoleSession:
             self._preview_generation, self._preview_authorized,
             denied=self._preview_denied,
         ) if self.cache is not None else None
+        self.finish_update = finish_update
+
+    async def prepare_update(self):
+        await self.managed_connection.shutdown()
+        await self.close()
+        return {"state": "stopping"}
 
     async def connection_status(self):
         return self.managed_connection.status()
@@ -793,6 +802,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             target = urlsplit(self.path)
+            if target.path == "/api/connection/stop-for-update":
+                if (
+                    self._loopback_host is None or self._session.managed_connection is None
+                    or self._session.finish_update is None
+                ):
+                    self._json(404, {"state": "not_found"})
+                    return
+                if target.query:
+                    raise ValueError
+                self._action_body(required=False)
+                self._run(
+                    self._session.prepare_update(), after_response=self._session.finish_update,
+                )
+                return
             if target.path == "/api/connection" and not target.query:
                 connection = self._session.managed_connection
                 if self._loopback_host is None or connection is None:
@@ -1018,7 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
             raise TypeError
         return data
 
-    def _run(self, operation, *, write=False, desktop=False):
+    def _run(self, operation, *, write=False, desktop=False, after_response=None):
         future = asyncio.run_coroutine_threadsafe(operation, self._loop)
         try:
             data = future.result(timeout=CONSOLE_REQUEST_SECONDS)
@@ -1062,6 +1085,8 @@ class Handler(BaseHTTPRequestHandler):
                 else 409 if desktop and data.get("state") == "sign_in_required" else 200
             )
             self._json(status, data)
+            if status == 200 and after_response is not None:
+                self._loop.call_soon_threadsafe(after_response)
 
     @staticmethod
     def _params(query):
@@ -1250,7 +1275,7 @@ async def desktop_console(profile):
     async with AsyncExitStack() as listeners:
         async def open_console(
             requested_profile, reader, *, sign_in=None, remember_scope=None, offline_cache=None,
-            verify_saved_account=None, managed_connection=None,
+            verify_saved_account=None, managed_connection=None, finish_update=None,
         ):
             nonlocal endpoint
             if requested_profile != profile:
@@ -1263,7 +1288,7 @@ async def desktop_console(profile):
                         endpoint = await listeners.enter_async_context(serve_console(
                             reader, sign_in=sign_in, desktop=True, remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
-                            managed_connection=managed_connection,
+                            managed_connection=managed_connection, finish_update=finish_update,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -1280,12 +1305,13 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
+    finish_update=None,
 ):
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
     session = ConsoleSession(
         reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
-        managed_connection=managed_connection,
+        managed_connection=managed_connection, finish_update=finish_update,
     )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()

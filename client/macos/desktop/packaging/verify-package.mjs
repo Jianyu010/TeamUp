@@ -12,7 +12,7 @@ const exec = promisify(execFile);
 
 export function validatePayload(resources, app) {
   const requiredResources = [
-    "app.asar", "launch.py", "teamup-keychain", "runtime/build.json",
+    "app.asar", "launch.py", "ssh.py", "teamup-keychain", "runtime/build.json",
     "runtime/bin/python", "runtime/bin/teamup-client", "runtime/bin/teamup-mcp",
     "runtime/skills/teamup-collaboration/SKILL.md",
   ];

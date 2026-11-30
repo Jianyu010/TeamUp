@@ -196,3 +196,61 @@ def test_managed_client_attachment_disconnect_and_recovery(ws, managed_stack):
             os.kill(pid, signal.SIGTERM)
         wait_for(lambda: not login_socket.exists(), what="Client cleanup")
         wait_for(lambda: not forward.exists(), what="forward cleanup")
+
+
+def test_stop_for_update_releases_owned_sockets_and_preserves_intent(ws, managed_stack):
+    server, ssh, provider, password = managed_stack
+    setup = launch(ws, provider, "--connection-setup", ssh.host, str(server.port))
+    assert setup.returncode == 0, setup.stderr
+    config = json.loads(ws.path("client.json").read_text())
+    forward = Path(config["server_socket"])
+    agent_socket = Path(config["socket_path"])
+    pid = int(agent_socket.parent.joinpath("desktop/client.pid").read_text())
+    stop_route = "/api/connection/stop-for-update"
+
+    try:
+        with private_console(setup.stdout) as (owner, login_socket):
+            wait_for(
+                lambda: owner.get("/api/connection").json()["state"] == "ready",
+                what="managed forward",
+            )
+            login = owner.post("/api/login", json={"username": "alice", "password": password})
+            login.raise_for_status()
+            assert agent_socket.is_socket()
+            assert owner.post(stop_route, headers={"Authorization": ""}).status_code == 401
+            assert owner.post(stop_route, headers={"Origin": ""}).status_code == 403
+            assert httpx.post(
+                owner.base_url.join(stop_route), headers=dict(owner.headers), trust_env=False,
+            ).status_code == 404
+            assert owner.post(stop_route, json={"other_profile": "wrong"}).status_code == 400
+            assert owner.post(stop_route + "?profile=other").status_code == 400
+            saved_profile = ws.path("client.json").read_bytes()
+            response = owner.post(stop_route)
+            assert response.status_code == 200, response.text
+            assert response.json() == {"state": "stopping"}
+            wait_for(lambda: not login_socket.exists(), what="Client owner socket cleanup")
+            assert not agent_socket.exists()
+            assert not forward.exists()
+            assert ws.path("client.json").read_bytes() == saved_profile
+    finally:
+        if agent_socket.exists() or forward.exists():
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+
+    restarted = launch(ws, provider)
+    assert restarted.returncode == 0, (
+        restarted.stderr + agent_socket.parent.joinpath("desktop/client.log").read_text()
+    )
+    restart_pid = int(agent_socket.parent.joinpath("desktop/client.pid").read_text())
+    try:
+        with private_console(restarted.stdout) as (owner, login_socket):
+            wait_for(
+                lambda: owner.get("/api/connection").json() == {"state": "ready", "intent": "connected"},
+                what="unchanged connected intent after upgrade preparation",
+            )
+            assert owner.post(stop_route).json() == {"state": "stopping"}
+            wait_for(lambda: not login_socket.exists(), what="restarted Client cleanup")
+    finally:
+        if login_socket.exists():
+            with suppress(ProcessLookupError):
+                os.kill(restart_pid, signal.SIGTERM)

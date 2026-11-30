@@ -1,7 +1,6 @@
 """Exercise the extracted macOS Client and MCP using a disposable SSH pilot."""
 
 import asyncio
-import getpass
 import json
 import os
 import select
@@ -16,15 +15,15 @@ import pytest
 from _stack import (
     Server,
     command,
-    free_port,
     new_secret,
     run_with_tty,
-    tcp_ready,
     tool,
     wait_for,
 )
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from tests.scenarios._ssh_fixture import SSHFixture
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "darwin" or not os.environ.get("TEAMUP_MACOS_PACKAGE"),
@@ -54,58 +53,23 @@ def install(ws, package):
 
 
 def pilot_socket(ws, server):
-    for name in ("host", "key"):
-        checked(
-            [
-                "/usr/bin/ssh-keygen",
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-f",
-                ws.path(name),
-            ],
-            ws.root,
-        )
-    port = free_port()
-    known_hosts = ws.path("known_hosts")
-    known_hosts.write_text(f"[127.0.0.1]:{port} " + ws.path("host.pub").read_text())
-    sshd_config = ws.path("sshd_config")
-    sshd_config.write_text(
-        f"ListenAddress 127.0.0.1\nPort {port}\nHostKey {ws.path('host')}\n"
-        f"PidFile {ws.path('sshd.pid')}\nAuthorizedKeysFile {ws.path('key.pub')}\n"
-        "UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
-        "StrictModes no\nAllowTcpForwarding local\n"
-    )
-    daemon = ws.spawn("sshd", ["/usr/sbin/sshd", "-D", "-e", "-f", sshd_config])
-    wait_for(lambda: tcp_ready(port), daemon, what="SSH port")
+    ssh = SSHFixture(ws, server.port).start()
     forwarded = ws.path("server.sock")
     tunnel = ws.spawn(
         "ssh",
         [
             "/usr/bin/ssh",
             "-F",
-            "/dev/null",
+            ssh.client_config,
             "-N",
             "-T",
-            "-p",
-            str(port),
-            "-o",
-            f"UserKnownHostsFile={known_hosts}",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "IdentitiesOnly=yes",
             "-o",
             "BatchMode=yes",
             "-o",
             "ExitOnForwardFailure=yes",
-            "-i",
-            ws.path("key"),
             "-L",
             f"{forwarded}:127.0.0.1:{server.port}",
-            f"{getpass.getuser()}@127.0.0.1",
+            ssh.host,
         ],
     )
     wait_for(forwarded.is_socket, tunnel, what="SSH forward")
@@ -151,6 +115,7 @@ def packaged_client(bundle, config, socket_path, workdir, username, password, en
                     "/api/login", json={"username": username, "password": password}
                 )
                 response.raise_for_status()
+                assert owner.post("/api/connection/stop-for-update").status_code == 404
                 wait_for(socket_path.is_socket, what="packaged Client IPC")
                 assert checked(
                     [

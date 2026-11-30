@@ -6,6 +6,7 @@ import { validatePayload } from "../../../../../client/macos/desktop/packaging/v
 const resources = [
   "app.asar",
   "launch.py",
+  "ssh.py",
   "teamup-keychain",
   "runtime/build.json",
   "runtime/bin/python",

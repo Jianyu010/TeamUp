@@ -137,3 +137,23 @@ def test_failed_transport_stop_cannot_acknowledge_disconnect(tmp_path):
                 await connection.__aexit__(None, None, None)
 
     asyncio.run(exercise())
+
+
+def test_shutdown_blocks_reconnect_without_changing_saved_intent(tmp_path):
+    async def exercise():
+        intent_file = tmp_path / "connection.intent"
+        intent_file.write_text("connected\n")
+        intent_file.chmod(0o600)
+        transport = Transport()
+        async with Connection(intent_file, transport, retry_delay=0.01) as connection:
+            await next_lease(transport)
+            await connection.shutdown()
+            await connection.shutdown()
+            assert not connection.available()
+            assert transport.stops == 1
+            with pytest.raises(OSError, match="shutting down"):
+                await connection.set_intent("connected")
+            assert transport.starts.empty()
+            assert intent_file.read_text() == "connected\n"
+
+    asyncio.run(exercise())

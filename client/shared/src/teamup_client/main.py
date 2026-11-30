@@ -10,7 +10,7 @@ import signal
 import sqlite3
 import stat
 import sys
-from contextlib import AsyncExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, ExitStack, nullcontext, suppress
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -106,6 +106,13 @@ async def _activate_client(
 
 async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
     stop = asyncio.Event()
+    updating = False
+
+    def finish_update():
+        nonlocal updating
+        updating = True
+        stop.set()
+
     loop = asyncio.get_running_loop()
     previous_signals = {}
     if sys.platform == "win32":
@@ -120,7 +127,8 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
         loop.add_signal_handler(signal.SIGTERM, stop.set)
     try:
         path = canonical_profile_path(path)
-        with locked_config(path, remove_stale_socket=True) as (config, _, _):
+        with ExitStack() as profile_lock:
+            config, _, _ = profile_lock.enter_context(locked_config(path, remove_stale_socket=True))
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
@@ -191,9 +199,14 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None):
                         remember_scope=config.remember_scope, offline_cache=offline_cache,
                         verify_saved_account=verify_saved_account if config.account_token else None,
                         managed_connection=connection,
+                        finish_update=finish_update if connection is not None else None,
                     )
                     print(endpoint, flush=True)
                     await stop.wait()
+                    if updating:
+                        # Endpoint disappearance acknowledges cleanup and lock release.
+                        await runtime.aclose()
+                        profile_lock.close()
                     return
                 viewer = (
                     serve_console(
