@@ -18,6 +18,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
   let busy = false;
   let timer = null;
   let controller = null;
+  let readFailed = false;
   let overview = null;
   let selection = null;
   let attempt = null;
@@ -40,7 +41,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
   }
 
   function setEnabled() {
-    const blocked = busy || Boolean(watchedJobId) || overview?.availability !== "available";
+    const blocked = busy || readFailed || Boolean(watchedJobId) || overview?.availability !== "available";
     els.target.disabled = blocked || Boolean(selection);
     els.review.disabled = blocked || Boolean(selection) || !els.target.value;
     els.confirm.disabled = blocked || !selection;
@@ -55,14 +56,17 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     setEnabled();
   }
 
-  function showOverview(message) {
-    const releases = overview.releases || [];
-    els.version.textContent = overview.running_version || "Unknown";
-    els.new.hidden = releases.length === 0;
-    els.releases.replaceChildren(...releases.map((release) =>
-      element("li", "", `${release.version} (${release.channel})`)
-    ));
-    els.actions.hidden = !overview.can_deploy || releases.length === 0;
+  function showOverview(payload, message) {
+    const releases = payload.releases;
+    const targetId = selection?.release_id ?? els.target.value;
+    const expectedVersion = selection?.expected_version ?? overview?.running_version;
+    const target = payload.can_deploy && payload.availability === "available" &&
+      !watchedJobId && payload.running_version === expectedVersion
+      ? releases.find((release) => release.release_id === targetId &&
+          (!selection || release.version === selection.version))
+      : null;
+    const reviewInvalidated = selection && !target;
+    const choices = releases.map((release) => element("li", "", `${release.version} (${release.channel})`));
     const placeholder = element("option", "", "Choose a release");
     placeholder.value = "";
     const options = releases.map((release) => {
@@ -70,14 +74,21 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
       option.value = release.release_id;
       return option;
     });
+    overview = payload;
+    readFailed = false;
+    els.version.textContent = payload.running_version || "Unknown";
+    els.new.hidden = releases.length === 0;
+    els.releases.replaceChildren(...choices);
+    els.actions.hidden = !payload.can_deploy || releases.length === 0;
     els.target.replaceChildren(placeholder, ...options);
-    dismissReview();
-    els.status.textContent = message || (overview.job ? jobText(overview.job) :
-      overview.availability === "available" ? "No newer eligible Server release." :
-        "Server updates are unavailable.");
-    if (!message && overview.availability === "available" && !overview.job && releases.length) {
-      els.status.textContent = "";
-    }
+    els.target.value = target?.release_id ?? "";
+    if (reviewInvalidated) dismissReview();
+    else setEnabled();
+    const releaseStatus = payload.availability === "available"
+      ? (releases.length ? "" : "No newer eligible Server release.")
+      : "Server updates are unavailable.";
+    els.status.textContent = message || (payload.job ? jobText(payload.job) : "") ||
+      (reviewInvalidated ? "The reviewed update is no longer available." : releaseStatus);
   }
 
   function clearTimer() {
@@ -90,23 +101,44 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     timer = setTimeout(refresh, pollInterval);
   }
 
+  function showCheckFailure(message = "Could not check update status. Waiting to retry…") {
+    readFailed = true;
+    retryReady = false;
+    setEnabled();
+    if (watchedJobId) {
+      els.status.textContent = message;
+      poll();
+    } else {
+      els.status.textContent = "Could not check Server updates. Try Refresh.";
+    }
+  }
+
   async function request(url, options, update) {
     const current = generation;
-    const signal = new AbortController();
-    controller = signal;
-    const deadline = setTimeout(() => signal.abort(), requestTimeout);
+    const pending = new AbortController();
+    controller = pending;
+    const deadline = setTimeout(() => pending.abort(), requestTimeout);
     busy = true;
-    setEnabled();
+    let result;
     try {
-      const result = await api(url, {...options, controller: signal});
-      if (current !== generation) return;
-      controller = null;
-      busy = false;
+      setEnabled();
+      result = await api(url, {...options, controller: pending});
+    } catch {
+      result = {status: 0, payload: null};
+    } finally {
+      clearTimeout(deadline);
+      if (controller === pending) {
+        controller = null;
+        busy = false;
+      }
+    }
+    if (current !== generation) return;
+    try {
       setEnabled();
       if (result.status === 401) sessionExpired();
       else await update(result);
-    } finally {
-      clearTimeout(deadline);
+    } catch {
+      if (current === generation && controller === null) showCheckFailure();
     }
   }
 
@@ -123,27 +155,16 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
         return;
       }
       if (status !== 200 || !payload) {
-        retryReady = false;
-        setEnabled();
         if (status === 403) close();
-        if (watchedJobId) {
-          els.status.textContent = "Server disconnected. Waiting to reconnect…";
-          poll();
-        } else {
-          overview = null;
-          els.actions.hidden = true;
-          dismissReview();
-          els.status.textContent = "Could not check Server updates. Try Refresh.";
-        }
+        showCheckFailure("Could not reach the Server. Waiting to reconnect…");
         return;
       }
-      overview = payload;
       if (payload.job) {
         watchedJobId = activeStates.has(payload.job.state) ? payload.job.job_id : null;
         attempt = null;
       }
       retryReady = Boolean(attempt && payload.can_deploy && payload.availability === "available");
-      showOverview(message || (
+      showOverview(payload, message || (
         watchedJobId && !payload.job ? (
           attempt ? `Waiting to confirm update to ${attempt.version}…` : "Waiting for Server update status…"
         ) : ""
@@ -164,6 +185,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     controller = null;
     clearTimer();
     busy = false;
+    readFailed = false;
     overview = null;
     retryReady = false;
     if (!keepReceipt) {
@@ -181,7 +203,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
 
   els.target.addEventListener("change", setEnabled);
   els.review.addEventListener("click", () => {
-    if (!active || busy || watchedJobId || !overview?.can_deploy || selection) return;
+    if (!active || busy || readFailed || watchedJobId || !overview?.can_deploy || selection) return;
     const release = overview.releases.find((item) => item.release_id === els.target.value);
     if (!release) return;
     selection = {
@@ -228,7 +250,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
   }
 
   els.confirm.addEventListener("click", () => {
-    if (!active || busy || watchedJobId || !selection || !overview?.can_deploy) return;
+    if (!active || busy || readFailed || watchedJobId || !selection || !overview?.can_deploy) return;
     attempt = {...selection, job_id: crypto.randomUUID()};
     return submit();
   });

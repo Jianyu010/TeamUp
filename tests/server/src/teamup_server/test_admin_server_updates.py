@@ -31,7 +31,7 @@ def artifact(version, sha256="b" * 64):
 
 
 @pytest.fixture
-def update_server(tmp_path, monkeypatch):
+def update_server(tmp_path, monkeypatch, request):
     class Runner:
         def __init__(self):
             self.releases = [
@@ -89,7 +89,8 @@ def update_server(tmp_path, monkeypatch):
         worker = Thread(target=service.serve_forever, daemon=True)
         worker.start()
         monkeypatch.setenv("TEAMUP_SERVER_UPDATE_SOCKET", service.server_address)
-        monkeypatch.setattr("teamup_server.gateway.version", lambda name: RUNNING)
+        running = getattr(request, "param", RUNNING)
+        monkeypatch.setattr("teamup_server.gateway.version", lambda name: running)
         db = tmp_path / "teamup.db"
         owner = Collaboration(db, {})
         for username in ("operator", "reader"):
@@ -255,3 +256,37 @@ def test_unconfigured_dashboard_shows_version_and_refuses_submission(
         )
         assert rejected.status_code == 503
         assert rejected.json()["error"]["code"] == "update_unavailable"
+
+
+@pytest.mark.parametrize(
+    "update_server",
+    ["0.0.0+unknown", "0.3.2.dev0", "0.3.2+vendor", "0.3.2.post1"],
+    indirect=True,
+)
+def test_unknown_and_custom_running_versions_cannot_select_an_update(update_server):
+    owner, client, operator, reader, runner = update_server
+    installed = client.get("/v1/version").json()["version"]
+    response = client.get(PATH, headers=reader)
+    assert response.status_code == 200
+    assert response.json() == {
+        "running_version": installed,
+        "availability": "unavailable",
+        "can_deploy": False,
+        "releases": [],
+        "job": None,
+    }
+    assert runner.requests == []
+
+    owner.set_server_deploy("operator", granted=True)
+    result = client.post(
+        PATH,
+        headers=operator,
+        json={
+            "version": "0.3.3",
+            "expected_version": "0.3.2",
+            "release_id": "a" * 64,
+            "job_id": str(uuid4()),
+        },
+    )
+    assert result.status_code == 409
+    assert [entry["operation"] for entry in runner.requests] == ["status"]

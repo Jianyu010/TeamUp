@@ -57,7 +57,9 @@ function harness(responses) {
       const body = options.body && {...options.body};
       calls.push({url, method: options.method || "GET", body});
       assert.ok(responses.length, "unexpected API request");
-      return responses.shift();
+      const result = responses.shift();
+      if (result instanceof Error) throw result;
+      return result;
     },
     element(_tag, _className, text) { return {textContent: text}; },
     sessionExpired() { assert.fail("unexpected session expiry"); },
@@ -207,3 +209,82 @@ test("a retry conflict keeps the original receipt pending until the worker accep
     {url: base + "?job_id=" + jobId, method: "GET"},
   ]);
 });
+
+test("a rejected submission releases its controls and resumes polling the original receipt", async () => {
+  const {calls, get, click, poll, view} = harness([
+    overview(),
+    new Error("request aborted"),
+    overview(),
+    overview({job}),
+  ]);
+  await view.open();
+  get("serverUpdateTarget").value = final.release_id;
+  await click("serverUpdateReview");
+  await click("serverUpdateConfirm");
+  assert.match(get("serverUpdateStatus").textContent, /waiting/i);
+  await poll();
+  assert.equal(get("serverUpdateRetry").disabled, false);
+  await poll();
+  assert.match(get("serverUpdateStatus").textContent, /queued/i);
+  assert.deepEqual(calls.slice(2).map(({url}) => url), [
+    base + "?job_id=" + jobId, base + "?job_id=" + jobId,
+  ]);
+});
+
+test("a failed render shows a connection problem and resumes pending status polling", async () => {
+  const {calls, get, click, poll, view} = harness([
+    overview(),
+    {status: 202, payload: {job}},
+    overview({job, releases: {invalid: true}}),
+    overview({job}),
+  ]);
+  await view.open();
+  get("serverUpdateTarget").value = final.release_id;
+  await click("serverUpdateReview");
+  await click("serverUpdateConfirm");
+  await poll();
+  assert.match(get("serverUpdateStatus").textContent, /waiting/i);
+  assert.equal(get("serverUpdateTarget").disabled, true);
+  await poll();
+  assert.match(get("serverUpdateStatus").textContent, /queued/i);
+  assert.deepEqual(calls.slice(2).map(({url}) => url), [
+    base + "?job_id=" + jobId, base + "?job_id=" + jobId,
+  ]);
+});
+
+test("refresh keeps the selected release and review while their exact inputs are available", async () => {
+  const {get, click, view} = harness([
+    overview(),
+    overview({releases: [dev, final]}),
+    overview({releases: [{...final}, {...dev}]}),
+  ]);
+  await view.open();
+  get("serverUpdateTarget").value = dev.release_id;
+  await view.refresh();
+  assert.equal(get("serverUpdateTarget").value, dev.release_id);
+  await click("serverUpdateReview");
+  const impact = get("serverUpdateImpact").textContent;
+  await view.refresh();
+  assert.equal(get("serverUpdateTarget").value, dev.release_id);
+  assert.equal(get("serverUpdateConfirmation").hidden, false);
+  assert.equal(get("serverUpdateConfirm").disabled, false);
+  assert.equal(get("serverUpdateImpact").textContent, impact);
+});
+
+for (const [input, changed] of [
+  ["running version", {running_version: "0.3.2.dev3"}],
+  ["artifact identity", {releases: [{...final, release_id: "c".repeat(64)}, dev]}],
+]) {
+  test(`refresh clears a review when its ${input} changes`, async () => {
+    const {get, click, view, calls} = harness([overview(), overview(changed)]);
+    await view.open();
+    get("serverUpdateTarget").value = final.release_id;
+    await click("serverUpdateReview");
+    await view.refresh();
+    assert.equal(get("serverUpdateTarget").value, "");
+    assert.equal(get("serverUpdateConfirmation").hidden, true);
+    assert.match(get("serverUpdateStatus").textContent, /reviewed update is no longer available/i);
+    await click("serverUpdateConfirm");
+    assert.ok(calls.every(({method}) => method === "GET"));
+  });
+}
