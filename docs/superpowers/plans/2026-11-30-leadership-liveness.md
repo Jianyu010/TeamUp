@@ -74,5 +74,5 @@ Deployed `e742c9b` as `0.3.2.dev38` to the pilot host, with the liveness timers 
 
 - Roll out the Client and macOS app to every pilot agent so reachability, check-ins and the catch-up prompt reach them.
 - #180: mention delivery under load, child-lease offer batching, retired alert-recipient rows, and a maintenance-completion field for deterministic scenario waits.
-- #204: archived rooms omit `leadership_role` from the roster response.
-- #205: the stored acting-leader view can lag the live resolver by one maintenance cycle.
+
+Closed since: #204 (archived rooms omitted `leadership_role` from the roster response) is fixed by #208 and deployed in dev38. #205 (the recorded acting leader can lag the live resolver) needed no code change; #207 documents the bound in the leadership contract and pins it with a test.
