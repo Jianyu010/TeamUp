@@ -5279,7 +5279,11 @@ class Collaboration:
             member_id = _member(connection, token)["member_id"]
             room = _room_member(connection, room_id, member_id)
             if room["archived_at"] is not None:
-                return json.loads(room["archive_roster"])
+                # Rosters archived before roles were stored report null.
+                return [
+                    {"leadership_role": None, **row}
+                    for row in json.loads(room["archive_roster"])
+                ]
             view = _leadership_view(connection, room_id, _utc_micros(self._now_datetime()))
             members = [
                 {**row, "leadership_role": _leadership_role(view, row["member_id"])}
@@ -5477,7 +5481,11 @@ class Collaboration:
         self, connection: sqlite3.Connection, room_id: str, now: str, reason: str,
         actor: str | None = None,
     ) -> tuple[sqlite3.Row, list[str]]:
-        members = Collaboration._room_roster(connection, room_id)
+        view = _leadership_view(connection, room_id, _utc_micros(self._now_datetime()))
+        members = [
+            {**row, "leadership_role": _leadership_role(view, row["member_id"])}
+            for row in Collaboration._room_roster(connection, room_id)
+        ]
         self._log_room_event(connection, room_id, "room_archived", actor=actor, detail={"reason": reason})
         record = connection.execute(
             """
