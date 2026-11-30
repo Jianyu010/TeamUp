@@ -136,13 +136,26 @@ You can also dispatch any of the three jobs from the Actions page.
 
 ## Versions and releases
 
-Release tags use the format `vX.Y.Z`. The baseline tag is `v0.1.0`.
+Final release tags use the format `vX.Y.Z`. The baseline tag is `v0.1.0`.
 
 - **Development builds.** Builds on `main` use `X.Y.(Z+1).devN`, where N counts first-parent commits on `main` since the latest tag. `scripts/ci/version.py` computes the version and writes it to the results file's `version` field.
 - **Patch releases.** Tag the next patch release, `X.Y.(Z+1)`, when nightly passes and there are new commits since the last tag (N > 0).
 - **Minor releases.** Tag the next minor release, `X.(Y+1).0`, when weekly passes and a PR has been merged since `vX.Y.0`.
 - **Release notes.** `scripts/ci/release.py` generates the notes deterministically without calling a model. They include the merged PRs by category, the closed issues, the contributors, and a table of evidence for the suite with scenario counts, pass counts, and run links.
 - The release script requires a target commit newer than the latest tag.
+
+### Public release feed
+
+The GitHub Release notes and the [public artifact feed](contract.md#public-release-feed-schema-1) have separate publication paths. After a validated build is uploaded to its public release, dispatch **Release feed** from `main` with its tag, product, architecture, and the SHA-256 recorded by the trusted build. Publish a development build as a GitHub prerelease, and select only the builds intended for Preview. Stable packages use the final tags created by the green release gates. The feed workflow can run independently for each product and architecture.
+
+Trusted automation can call the same entry point after setting `GITHUB_REPOSITORY` and a `GITHUB_TOKEN` with repository Contents and Pages write permissions.
+
+```bash
+python3 -m scripts.ci.release_feed --tag v0.4.0 --product client \
+  --architecture arm64 --sha256 "$BUILD_SHA256"
+```
+
+The publisher checks anonymous artifact downloads and waits for the GitHub Pages feed to match `ci-data`. Release builds must pin the artifact to a commit reachable from `main`. A Mac source export must provide that commit as `GITHUB_SHA` when building. The runner needs access to GitHub Releases, the asset CDN, GitHub Pages, and the API. A failed artifact verification preserves the existing feed. If the branch was updated and Pages still needs a build, rerun the same publish request. For the ad hoc macOS pilot, publication makes a package available for manual installation. Server updates require a separately verified bundle for the host architecture.
 
 ## Dashboards
 
