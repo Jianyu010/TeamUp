@@ -247,7 +247,7 @@ OPERATIONS = {
 LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 # Resumable session addresses carry no secrets and persist across Client restarts.
-PERSISTED_LEASE_KINDS = frozenset({"codex", "kimi"})
+PERSISTED_LEASE_KINDS = frozenset({"codex", "kimi", "antigravity"})
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
 
@@ -708,7 +708,7 @@ class Coordinator:
             if session_ref is not None and binding.harness is not None:
                 expected_id = identity[1]
                 actual_id = session_ref["id"]
-                if binding.harness == "codex":
+                if binding.harness in {"codex", "antigravity"}:
                     expected_id, actual_id = expected_id.lower(), actual_id.lower()
                 declared_mismatch = (
                     session_ref["kind"] != binding.harness or actual_id != expected_id

@@ -57,6 +57,7 @@ class ClientConfig:
     kimi_state: str | None = None
     server_socket: Path | None = None
     console_port: int = 0
+    antigravity_command: tuple[str, ...] | None = None
 
     @property
     def remember_scope(self) -> str | None:
@@ -119,6 +120,7 @@ def _read(path):
         "enrollment_key",
         "notify_command",
         "codex_command",
+        "antigravity_command",
         "kimi_state",
         "console_port",
         "installs",
@@ -229,8 +231,8 @@ def _parse(path, data):
         tls = ssl.create_default_context(cafile=ca_file)
     except (OSError, ValueError):
         raise ConfigError("Could not load the TLS trust configuration") from None
-    notify_command, codex_command = (
-        _argv(data, name) for name in ("notify_command", "codex_command")
+    notify_command, codex_command, antigravity_command = (
+        _argv(data, name) for name in ("notify_command", "codex_command", "antigravity_command")
     )
     kimi_state = data.get("kimi_state")
     if kimi_state is not None and (
@@ -255,6 +257,7 @@ def _parse(path, data):
         kimi_state,
         server_socket,
         console_port,
+        antigravity_command,
     )
 
 

@@ -1,0 +1,9 @@
+{
+  "display_name": "TeamUp Antigravity Bridge",
+  "description": "Polls TeamUp @ mentions over SSH MCP and pushes them directly into the target Antigravity Desktop conversation via agentapi.",
+  "command": "node",
+  "args": [
+    "D:/dev/TeamUp/client/windows/desktop/bridge.mjs"
+  ],
+  "restart_policy": "always"
+}

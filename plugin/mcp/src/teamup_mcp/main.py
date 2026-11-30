@@ -344,6 +344,17 @@ def kimi_session(environ=os.environ) -> dict[str, str] | None:
     return None
 
 
+def antigravity_session(environ=os.environ) -> dict[str, str] | None:
+    """Antigravity identifies a session by its conversation UUID."""
+    conversation = (
+        environ.get("TEAMUP_ANTIGRAVITY_CONVERSATION")
+        or environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    )
+    if conversation:
+        return {"id": conversation, "kind": "antigravity"}
+    return None
+
+
 async def hold_attachment(
     socket_path: str,
     binding_key: str,
@@ -397,6 +408,7 @@ def create_mcp(
     claude: dict[str, str] | None = None,
     *,
     kimi: dict[str, str] | None = None,
+    antigravity: dict[str, str] | None = None,
     require_claude_session: bool = False,
 ) -> Server:
     server = Server(
@@ -480,7 +492,7 @@ def create_mcp(
                     "Claude Code did not provide a session ID. Reconnect TeamUp from a "
                     "local Claude Code version that provides CLAUDE_CODE_SESSION_ID.",
                 )
-            session = claude or kimi or codex_session(server.request_context.meta)
+            session = claude or kimi or antigravity or codex_session(server.request_context.meta)
             result = await call(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
@@ -510,6 +522,7 @@ async def serve(socket_path: str, binding_key: str) -> None:
         binding_key,
         claude,
         kimi=kimi_session(),
+        antigravity=antigravity_session(),
         require_claude_session=bool(os.getenv("CLAUDECODE") or address or token),
     )
     holder = (
