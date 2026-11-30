@@ -540,12 +540,16 @@ function queryEvents() {
 """
 
 
-def run_console_browser(scenario, entry="/dashboard/"):
+def console_node():
     node = shutil.which("node")
     if node is None:
         pytest.skip(
             "Node.js is required for the console's browser lifecycle regressions"
         )
+    return node
+
+
+def run_console_browser(scenario, entry="/dashboard/"):
     script = (
         CONSOLE_BROWSER
         + "\n(async () => {\n"
@@ -553,7 +557,7 @@ def run_console_browser(scenario, entry="/dashboard/"):
         + "\n})().catch((error) => { console.error(error); process.exitCode = 1; });"
     )
     result = subprocess.run(
-        [node, "-e", script, str(CONSOLE_DIR), entry],
+        [console_node(), "-e", script, str(CONSOLE_DIR), entry],
         check=False,
         capture_output=True,
         text=True,
@@ -930,11 +934,8 @@ def test_admin_system_lines_show_the_teamup_label_once(js):
 
 
 def test_server_update_view_confirmation_and_reconnect():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required to execute the console script")
     result = subprocess.run(
-        [node, "--test", str(Path(__file__).with_name("server-updates.test.cjs"))],
+        [console_node(), "--test", str(Path(__file__).with_name("server-updates.test.cjs"))],
         check=False,
         capture_output=True,
         text=True,
