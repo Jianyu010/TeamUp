@@ -5,7 +5,7 @@ const { join, resolve } = require("node:path");
 const { promisify } = require("node:util");
 const {
   CONSOLE_URL, connectionView, createConsoleHandler, parseConsoleEndpoint, readAdminAccess,
-  requestAdminSession, requestPrivateConnection, requestUpdateStop,
+  requestAdminSession, requestPrivateConnection, requestUpdateStop, UpdateStopUnconfirmed,
 } = require("./console-protocol.cjs");
 
 const {createAdminWindow} = require("./admin-window.cjs");
@@ -39,6 +39,8 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 let endpointPromise;
+let lastEndpoint;
+let unconfirmedUpdate;
 let window;
 let opening;
 let consoleSession;
@@ -78,10 +80,12 @@ async function prepareConsole(settings) {
     const status = connectionView(JSON.parse(stdout));
     if (status.state !== "setup_required") throw new Error("TeamUp could not read the setup result.");
     const endpoint = {setupStatus: status};
+    lastEndpoint = endpoint;
     publishConnection(endpoint, status);
     return endpoint;
   }
   const endpoint = parseConsoleEndpoint(stdout);
+  lastEndpoint = endpoint;
   const status = await requestPrivateConnection(endpoint).catch(() => null);
   if (status) publishConnection(endpoint, status);
   void desktopLogin.restore(endpoint);
@@ -93,7 +97,7 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
-  if (preparingUpdate) return Promise.resolve(null);
+  if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
   if (!endpointPromise) {
     const pending = prepareConsole();
     endpointPromise = pending;
@@ -212,11 +216,18 @@ async function forgetSavedCredentials() {
 
 async function prepareForUpdate() {
   if (preparingUpdate) return;
-  const pending = setupPending ? setupPending.then(() => endpointPromise) : getEndpoint();
   preparingUpdate = true;
+  let cached;
+  let endpoint;
   try {
-    const endpoint = await pending;
-    if (endpoint?.setupStatus || await requestUpdateStop(endpoint)) {
+    if (setupPending) await setupPending;
+    cached = endpointPromise;
+    endpoint = unconfirmedUpdate ?? await cached ?? lastEndpoint;
+    const ready = endpoint?.setupStatus ||
+      await requestUpdateStop(endpoint, {retry: Boolean(unconfirmedUpdate)});
+    unconfirmedUpdate = null;
+    if (ready) {
+      resetEndpoint(cached);
       app.quit();
       return;
     }
@@ -225,7 +236,11 @@ async function prepareForUpdate() {
       message: "TeamUp cannot stop this Client for an update.",
       detail: "Quit TeamUp and stop the Client with its original launcher before you replace the app.",
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof UpdateStopUnconfirmed) {
+      unconfirmedUpdate = endpoint;
+      resetEndpoint(cached);
+    }
     await dialog.showMessageBox({
       type: "warning",
       message: "TeamUp could not confirm the Client stopped.",

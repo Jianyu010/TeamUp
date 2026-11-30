@@ -41,5 +41,5 @@ The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runti
 ## Update TeamUp
 
 1. Download and check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **TeamUp → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it.
-2. Replace **Applications → TeamUp.app** with the new bundle at the same path. Keep `~/.config/teamup/`, the TeamUp launcher state, and any private Client state directories. Your SSH settings and Keychain sign-in stay with your account.
-3. Open TeamUp and reconnect your harness. Check **TeamUp → About TeamUp** and the Client version in the Console footer. Your approved sessions should still be listed in **Workspace**. macOS may prompt you to allow TeamUp to access your Keychain after an update.
+2. Replace **Applications → TeamUp.app** with the new bundle at the same path. Keep `~/.config/teamup/`, the TeamUp launcher state, and any private Client state directories. This keeps your SSH settings, saved Keychain entry, and approved sessions.
+3. Open TeamUp and reconnect your harness. Check **TeamUp → About TeamUp** and the Client version in the Console footer. Your approved sessions should still be listed in **Workspace**. An ad hoc signed update can lose permission to read the saved Keychain entry. Sign in again if TeamUp asks.

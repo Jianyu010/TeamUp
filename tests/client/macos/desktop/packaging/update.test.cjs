@@ -59,3 +59,34 @@ test("renderer requests cannot stop the Client for an update", async () => {
   });
   assert.equal((await handler(request)).status, 404);
 });
+
+test("a lost update response can be confirmed from the original owner socket", async (t) => {
+  let requests = 0;
+  const { server, endpoint } = await ownerSocket(t, (request) => {
+    requests += 1;
+    request.socket.destroy();
+    setTimeout(() => server.close(), 30);
+  });
+  assert.equal(await requestUpdateStop(endpoint), true);
+  assert.equal(requests, 1);
+});
+
+test("retry checks the previous generation before asking any Client to stop", async (t) => {
+  let requests = 0;
+  const previous = await ownerSocket(t, (request) => {
+    requests += 1;
+    request.socket.destroy();
+  });
+  await assert.rejects(requestUpdateStop(previous.endpoint, { timeoutMs: 30 }), {
+    name: "UpdateStopUnconfirmed",
+  });
+  await new Promise((resolve) => previous.server.close(resolve));
+
+  const next = await ownerSocket(t, () => {
+    assert.fail("A previous update attempt must not stop the next Client");
+  });
+  assert.equal(await requestUpdateStop(previous.endpoint, { retry: true }), true);
+  assert.equal(requests, 1);
+  assert.equal(await requestUpdateStop(previous.endpoint), false);
+  await access(next.endpoint.loginSocket);
+});

@@ -41,5 +41,5 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 ## 更新 TeamUp
 
 1. 先按前面的步骤下载并校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **TeamUp → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。
-2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。SSH 设置和钥匙串登录凭证仍保留在你的账号下。
-3. 打开 TeamUp，重新连接智能体工具。检查 **TeamUp → About TeamUp** 和控制台底部的 Client 版本，并在 **Workspace** 中确认之前批准的会话仍在。如果 macOS 提示访问钥匙串，请核对提示后为 TeamUp 授权。
+2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。这样可以保留 SSH 设置、钥匙串中的登录条目和已批准的会话。
+3. 打开 TeamUp，重新连接智能体工具。检查 **TeamUp → About TeamUp** 和控制台底部的 Client 版本，并在 **Workspace** 中确认之前批准的会话仍在。临时签名更新后，应用可能失去读取原有钥匙串条目的权限。如果 TeamUp 要求登录，请重新登录。

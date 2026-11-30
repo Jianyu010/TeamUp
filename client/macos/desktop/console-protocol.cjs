@@ -164,26 +164,52 @@ async function connectionRequest(request, target, getEndpoint, connection) {
   return Response.json(await connection.setIntent(body.intent), {headers});
 }
 
-async function requestUpdateStop(endpoint) {
+class UpdateStopUnconfirmed extends Error {
+  constructor(cause) {
+    super("The Client did not stop before the update deadline.", {cause});
+    this.name = "UpdateStopUnconfirmed";
+  }
+}
+
+async function updateEndpointClosed(socketPath) {
+  try {
+    await lstat(socketPath);
+    return false;
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+}
+
+async function requestUpdateStop(endpoint, {retry = false, timeoutMs = 10000} = {}) {
   if (!endpoint?.loginSocket) return false;
+  if (await updateEndpointClosed(endpoint.loginSocket)) return retry;
+
   const target = new URL("/api/connection/stop-for-update", CONSOLE_URL);
-  const response = await forward(new Request(target, {method: "POST"}), target, endpoint, true);
-  const result = await response.json();
-  if (response.status === 404) return false;
-  if (!response.ok || result.state !== "stopping") {
-    throw new Error("The Client could not prepare for the update.");
-  }
-  const deadline = performance.now() + 10000;
-  while (performance.now() < deadline) {
-    try {
-      await lstat(endpoint.loginSocket);
-    } catch (error) {
-      if (error.code === "ENOENT") return true;
-      throw error;
+  let interruption;
+  try {
+    const response = await forward(new Request(target, {method: "POST"}), target, endpoint, true);
+    if (response.status === 404) {
+      await response.body?.cancel();
+      return false;
     }
-    await wait(100);
+    const result = await response.json();
+    if (!response.ok || result.state !== "stopping") {
+      throw new Error("The Client could not prepare for the update.");
+    }
+  } catch (error) {
+    interruption = error;
   }
-  throw new Error("The Client did not stop before the update deadline.");
+
+  // Shutdown may have started even if the response was interrupted. Only the
+  // original private generation can confirm completion.
+  const deadline = performance.now() + timeoutMs;
+  while (!await updateEndpointClosed(endpoint.loginSocket)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new UpdateStopUnconfirmed(interruption);
+    await wait(Math.min(100, remaining));
+  }
+  return true;
 }
 
 async function requestPrivateLogin(endpoint, credentials, signal, grant) {
@@ -350,4 +376,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView, requestUpdateStop };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView, requestUpdateStop, UpdateStopUnconfirmed };

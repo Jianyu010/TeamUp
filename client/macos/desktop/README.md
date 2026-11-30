@@ -20,7 +20,7 @@ npm --prefix client/macos/desktop test
 npm --prefix client/macos/desktop run package:mac
 ```
 
-Build from tagged Git history or a source export with a `TEAMUP-VERSION` stamp.
+Build from a clean checkout with tagged Git history or a source export with a `TEAMUP-VERSION` stamp.
 The build creates a signed `TeamUp-<version>-macos-<arch>.zip` and a matching
 `.zip.sha256` file under `client/macos/desktop/dist/`. It includes Electron, the
 console UI, Python, the Client, and local MCP. The installed app uses the

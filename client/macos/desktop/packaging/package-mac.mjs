@@ -1,13 +1,13 @@
 import { FuseV1Options, FuseVersion, flipFuses } from "@electron/fuses";
 import { packager } from "@electron/packager";
 import { execFile } from "node:child_process";
-import { access, copyFile, cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { promisify } from "node:util";
 import checksums from "electron/checksums.json" with { type: "json" };
-import manifest from "../package.json" with { type: "json" };
 
+import { sourceCommit, snapshotSource } from "./source.mjs";
 import { artifactName, stageRuntime } from "./runtime.mjs";
 import { verifyArchive } from "./verify-package.mjs";
 
@@ -15,20 +15,20 @@ if (process.platform !== "darwin") {
   throw new Error("Build the macOS TeamUp app on a Mac.");
 }
 
-const desktop = join(import.meta.dirname, "..");
-const root = join(desktop, "../../..");
-const out = join(desktop, "dist");
+const workspace = join(import.meta.dirname, "..");
+const root = join(workspace, "../../..");
+const out = join(workspace, "dist");
 const exec = promisify(execFile);
+const commit = await sourceCommit(root);
 const { stdout } = await exec("python3", [
   "-c", "from scripts.package_version import __version__; print(__version__)",
 ], { cwd: root });
+if (await sourceCommit(root) !== commit) {
+  throw new Error("The source commit changed while reading the TeamUp build version.");
+}
 const teamupVersion = stdout.trim();
 const build = { version: teamupVersion, architecture: process.arch };
-let commit = process.env.GITHUB_SHA;
-if (await access(join(root, ".git")).then(() => true, () => false)) {
-  commit = (await exec("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
-}
-if (/^[a-f0-9]{40}$/.test(commit)) build.commit = commit;
+if (commit) build.commit = commit;
 const zipName = artifactName(build);
 // macOS bundle metadata requires a numeric version. The About panel uses the full build string.
 const appVersion = teamupVersion.replace(/(?:\.dev[0-9]+|\+unknown)$/, "");
@@ -36,7 +36,10 @@ const appVersion = teamupVersion.replace(/(?:\.dev[0-9]+|\+unknown)$/, "");
 const staging = await mkdtemp(join(tmpdir(), "teamup-desktop-"));
 try {
   const source = join(staging, "app");
-  const runtime = await stageRuntime(root, staging, build);
+  const buildRoot = await snapshotSource(root, staging, build);
+  const desktop = join(buildRoot, "client", "macos", "desktop");
+  const manifest = JSON.parse(await readFile(join(desktop, "package.json"), "utf8"));
+  const runtime = await stageRuntime(buildRoot, staging, build);
   const keychain = join(staging, "teamup-keychain");
   await mkdir(source);
   await Promise.all([

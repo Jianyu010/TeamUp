@@ -6,7 +6,7 @@ The macOS desktop packager under `client/macos/desktop/packaging/` provides the 
 
 `npm --prefix client/macos/desktop run package:mac` builds for the architecture of the native macOS build host. It produces `TeamUp-<version>-macos-<arm64|x64>.zip` and a matching `.zip.sha256` file in `client/macos/desktop/dist/`. The ZIP contains `TeamUp.app` at its root.
 
-The bundle includes the locally signed Electron app, launcher, Keychain helper, relocatable Python, locked dependencies for the Client and MCP, and the TeamUp collaboration skill. `Contents/Resources/runtime/build.json` records the full TeamUp `version` and `architecture`, and the source `commit` when available from Git or the source export’s `GITHUB_SHA`. The About panel and bundled Client distribution report the same TeamUp build version. The local MCP distribution is built from the same source revision and keeps its independent Python package version. The bundle excludes the TeamUp Server, Server provisioning, and any user data.
+The bundle includes the locally signed Electron app, launcher, Keychain helper, relocatable Python, locked dependencies for the Client and MCP, and the TeamUp collaboration skill. `Contents/Resources/runtime/build.json` records the full TeamUp `version` and `architecture`, and the source `commit` when available from Git or the source export’s `GITHUB_SHA`. Git builds require a clean checkout and package committed inputs. Stamped source exports remain supported. The About panel and bundled Client distribution report the same TeamUp build version. The local MCP distribution is built from the same source revision and keeps its independent Python package version. The bundle excludes the TeamUp Server, Server provisioning, and any user data.
 
 Two stable entry points in `Contents/Resources/runtime/bin/` are `teamup-client` and `teamup-mcp`. The desktop uses the bundled runtime when installed and retains the runtime override for source development. Harnesses run the installed MCP command over stdio and pass the existing private socket and binding environment as described by the [MCP contract](mcp-client-v1.md#startup-and-binding).
 
@@ -35,6 +35,4 @@ agent IPC, releases the profile lock, and then removes its private Console endpo
 desktop waits for the private endpoint to disappear before it quits so the
 teammate can replace the app at its existing path.
 
-A Client that returns `404` is left to its original owner. If the response is
-ambiguous or shutdown times out, the desktop reports the failure and does not
-confirm readiness. No PID or socket from another profile is signalled.
+A Client that returns `404` is left to its original owner. If the response is interrupted, the desktop checks the same private endpoint for shutdown. A retry checks that generation before sending another request. While shutdown remains unconfirmed, the desktop does not start a new Client for the update. No PID or socket from another profile is signalled.
