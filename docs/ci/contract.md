@@ -27,7 +27,7 @@ Run all commands from the repository root. Set up the Python environment with `u
 | Nightly scenarios | `TEAMUP_SCENARIOS=nightly uv run --no-sync pytest tests/scenarios/nightly -q` | 15 minutes | No |
 | Nightly performance | `uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json` | 25 minutes | No |
 | Weekly agent end-to-end tests | `uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json` | 90 minutes | Yes, via opencode and the csi gateway |
-| Weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly` | 35 minutes | No |
+| Weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly` | 55 minutes | No |
 
 The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes and defaults to `results`. The `conftest.py` file writes `results/nightly/scenarios.json`. The workflow then runs `scripts/ci/results.py merge` to produce `results/nightly/summary.json`.
 
