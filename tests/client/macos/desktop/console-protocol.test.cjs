@@ -230,6 +230,32 @@ test("relays sign-in from the local console to the private socket only", async (
   assert.equal(calls, 1);
 });
 
+test("relays room previews only to the private Client listener", async (t) => {
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const loginSocket = join(directory, "login.sock");
+  const route = "/api/room-previews?after=epoch-2";
+  const login = http.createServer((request, response) => {
+    assert.equal(request.url, route);
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    response.writeHead(200, {"Content-Type": "application/json"});
+    response.end(JSON.stringify({state: "ready", revision: "epoch-3", scopes: [], previews: []}));
+  });
+  login.listen(loginSocket);
+  await once(login, "listening");
+  t.after(async () => {
+    login.close();
+    await rm(directory, {recursive: true});
+  });
+  const endpoint = () => ({port: 1, token, loginSocket});
+  const handle = createConsoleHandler(assets, endpoint, undefined, {grant: () => undefined});
+  assert.equal((await handle(consoleRequest(route, {}, "https://example.com"))).status, 403);
+  assert.equal((await handle(consoleRequest(route, {method: "POST"}))).status, 404);
+  assert.equal((await createConsoleHandler(assets, endpoint)(consoleRequest(route))).status, 404);
+  const result = await handle(consoleRequest(route));
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).revision, "epoch-3");
+});
+
 for (const route of ["/api/workspace", "/api/versions"]) {
   test(`reacquires the console endpoint for ${route} after a stale launch credential`, async (t) => {
     let accepted = false;
