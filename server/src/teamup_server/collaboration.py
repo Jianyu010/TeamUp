@@ -5337,48 +5337,64 @@ class Collaboration:
             for row in expired:
                 _, members = self._archive_room(connection, row["room_id"], _rfc3339(now), "lease_expired")
                 notified.update(members)
-            offers = connection.execute(
-                """
-                SELECT c.*, l.leadership_epoch FROM child_rooms AS c
-                JOIN rooms AS r USING (room_id) JOIN room_leadership AS l USING (room_id)
-                WHERE c.expires_us > ? AND c.expires_us <= ? AND r.archived_at IS NULL
-                ORDER BY c.expires_us, c.room_id LIMIT ?
-                """,
-                (now_us, now_us + _CHILD_NOTICE_US, _ROOM_ARCHIVE_BATCH),
-            ).fetchall()
+            # Read every due room, not just the first batch: rooms already offered to the
+            # live acting leader must not hide later rooms from the scan. A pass pages
+            # forward with a cursor and stops after a batch of new offers, so a backlog
+            # still drains over repeated passes.
             offered = 0
-            for offer in offers:
-                room_id = offer["room_id"]
-                # The offer goes to the live acting leader (leadership.md#acting-leader).
-                leader = _acting_room_leader(connection, room_id, now_us)
-                if (offer["offered_epoch"], offer["offered_member_id"]) == (
-                    offer["leadership_epoch"], leader
-                ):
-                    continue
-                offered += 1
-                expires = _child_metadata(offer)["expires_at"]
-                connection.execute(
-                    "UPDATE child_rooms SET offered_epoch = ?, offered_member_id = ? WHERE room_id = ?",
-                    (offer["leadership_epoch"], leader, room_id),
-                )
-                if leader is None:
-                    continue
-                prior_offer = connection.execute(
+            after: tuple[int, str] = (0, "")
+            while offered < _ROOM_ARCHIVE_BATCH:
+                offers = connection.execute(
                     """
-                    SELECT 1 FROM room_control_notices
-                    WHERE room_id = ? AND kind = 'child_lease_due' AND member_id = ?
-                        AND expires_at = ?
+                    SELECT c.*, l.leadership_epoch FROM child_rooms AS c
+                    JOIN rooms AS r USING (room_id) JOIN room_leadership AS l USING (room_id)
+                    WHERE c.expires_us > ? AND c.expires_us <= ? AND r.archived_at IS NULL
+                        AND (c.expires_us > ? OR (c.expires_us = ? AND c.room_id > ?))
+                    ORDER BY c.expires_us, c.room_id LIMIT ?
                     """,
-                    (room_id, leader, expires),
-                ).fetchone()
-                if prior_offer is None:
-                    self._add_room_notice(
-                        connection, leader, room_id, "child_lease_due",
-                        f"Room {room_id} closes at {expires}. To continue, call teamup_extend_room_lease "
-                        f"with expected_expires_at {expires} and 1 to 3600 seconds.",
-                        leadership_epoch=offer["leadership_epoch"], expires_at=expires,
+                    (
+                        now_us, now_us + _CHILD_NOTICE_US, after[0], after[0], after[1],
+                        _ROOM_ARCHIVE_BATCH,
+                    ),
+                ).fetchall()
+                if not offers:
+                    break
+                for offer in offers:
+                    room_id = offer["room_id"]
+                    # The offer goes to the live acting leader (leadership.md#acting-leader).
+                    leader = _acting_room_leader(connection, room_id, now_us)
+                    if (offer["offered_epoch"], offer["offered_member_id"]) == (
+                        offer["leadership_epoch"], leader
+                    ):
+                        continue
+                    offered += 1
+                    expires = _child_metadata(offer)["expires_at"]
+                    connection.execute(
+                        "UPDATE child_rooms SET offered_epoch = ?, offered_member_id = ? WHERE room_id = ?",
+                        (offer["leadership_epoch"], leader, room_id),
                     )
-                    notified.add(leader)
+                    if leader is not None:
+                        prior_offer = connection.execute(
+                            """
+                            SELECT 1 FROM room_control_notices
+                            WHERE room_id = ? AND kind = 'child_lease_due' AND member_id = ?
+                                AND expires_at = ?
+                            """,
+                            (room_id, leader, expires),
+                        ).fetchone()
+                        if prior_offer is None:
+                            self._add_room_notice(
+                                connection, leader, room_id, "child_lease_due",
+                                f"Room {room_id} closes at {expires}. To continue, call teamup_extend_room_lease "
+                                f"with expected_expires_at {expires} and 1 to 3600 seconds.",
+                                leadership_epoch=offer["leadership_epoch"], expires_at=expires,
+                            )
+                            notified.add(leader)
+                    if offered == _ROOM_ARCHIVE_BATCH:
+                        break
+                after = (offers[-1]["expires_us"], offers[-1]["room_id"])
+                if len(offers) < _ROOM_ARCHIVE_BATCH:
+                    break
         self._notify(notified)
         return len(expired) == _ROOM_ARCHIVE_BATCH or offered == _ROOM_ARCHIVE_BATCH
 

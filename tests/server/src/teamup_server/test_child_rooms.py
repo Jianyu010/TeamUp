@@ -1,11 +1,16 @@
 import sqlite3
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
 from threading import Barrier
 
 import pytest
-from teamup_server.collaboration import Collaboration, CollaborationError
+from teamup_server.collaboration import (
+    _ROOM_ARCHIVE_BATCH,
+    Collaboration,
+    CollaborationError,
+)
 from test_task_tracer import Clock, collaboration, enroll, stamp, team, token
 
 
@@ -324,6 +329,33 @@ def test_only_the_current_lease_offer_is_delivered(tmp_path):
     clock.advance(900)
     service.sweep_child_rooms()
     assert service.room_notices(token("target"))["notices"] == []
+
+
+def test_every_due_lease_offer_is_written_across_a_batch_backlog(tmp_path):
+    """A batch of offers already sent to the acting leader must not hide later rooms."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    count = _ROOM_ARCHIVE_BATCH + 50
+    rooms = [
+        child(service, parent, key=f"bulk-{index}")["room_id"] for index in range(count)
+    ]
+    clock.advance(5 * 3600 - 900)
+    # One full batch is written per pass; the sweep reports the remaining backlog.
+    assert service.sweep_child_rooms() is True
+    assert service.sweep_child_rooms() is False
+    leader = members["sender"]["member_id"]
+    acting = {
+        room["room_id"]: room["leadership"]["acting_member_id"]
+        for room in service.list_rooms(token("sender"))
+    }
+    assert all(acting[room] == leader for room in rooms)
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(token("sender"), 0, count + 1)["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(rooms)
 
 
 def test_console_room_detail_reports_child_metadata(tmp_path):

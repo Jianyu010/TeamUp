@@ -357,7 +357,7 @@ class Workload:
         return rows
 
     async def pass_notices(self):
-        """Wait for each leader's lease offers after the final startup sweep."""
+        """Wait for the acting leader's lease offers after the final startup sweep."""
 
         async def read(lead, parent):
             expected = {
@@ -373,7 +373,21 @@ class Workload:
                 if expected <= ready:
                     return notices
 
-            return await until(offered, what="the child lease offers", timeout=30)
+            notices = await until(offered, what="the child lease offers", timeout=30)
+            # No Client heartbeats in this profile, so each leader is the acting leader of
+            # the rooms it leads; each noticed child's offer must reach it exactly once.
+            rooms = await self.api.led_rooms(lead.token)
+            assert all(
+                rooms[room_id]["leadership"]["acting_member_id"] == lead.member_id
+                for room_id in expected
+            ), "a noticed child's acting leader is not its leader"
+            offers = Counter(
+                notice["room_id"]
+                for notice in notices
+                if notice["kind"] == "child_lease_due" and notice["room_id"] in expected
+            )
+            assert offers == Counter(expected), offers
+            return notices
 
         return await asyncio.gather(
             *(read(lead, parent) for parent, lead in enumerate(self.leaders))
