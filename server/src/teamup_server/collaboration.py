@@ -5365,6 +5365,7 @@ class Collaboration:
                 """,
                 (now_us, now_us + _CHILD_NOTICE_US, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
+            written = 0
             for offer in offers:
                 room_id = offer["room_id"]
                 # Never address an offer to a member the recorded roles disagree with. The
@@ -5378,6 +5379,7 @@ class Collaboration:
                     "UPDATE child_rooms SET offered_epoch = ?, offered_member_id = ? WHERE room_id = ?",
                     (offer["leadership_epoch"], leader, room_id),
                 )
+                written += 1
                 if leader is None:
                     continue
                 prior_offer = connection.execute(
@@ -5397,7 +5399,10 @@ class Collaboration:
                     )
                     notified.add(leader)
         self._notify(notified)
-        return len(expired) == _ROOM_ARCHIVE_BATCH or len(offers) == _ROOM_ARCHIVE_BATCH
+        # Only a page of offers that were actually recorded asks maintenance for another
+        # pass. A page holding deferred rows ends the drain instead of spinning on rows the
+        # recorded acting leader disagrees with; the next maintenance cycle retries them.
+        return len(expired) == _ROOM_ARCHIVE_BATCH or written == _ROOM_ARCHIVE_BATCH
 
     def _roll_up_child_tasks(
         self, connection: sqlite3.Connection, child: sqlite3.Row, now: str

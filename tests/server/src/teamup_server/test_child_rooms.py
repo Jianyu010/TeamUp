@@ -407,6 +407,54 @@ def test_a_lagging_acting_record_defers_the_offer_to_the_next_cycle(tmp_path):
     )
 
 
+def test_a_deferred_page_ends_the_drain_without_spinning(tmp_path):
+    """A full page whose live acting leaders are unrecorded must end the drain."""
+    clock = Clock()
+    service = collaboration(tmp_path, clock)
+    members, parent = team(service)
+    rooms = [
+        child(service, parent, key=f"lag-{index}")["room_id"]
+        for index in range(_ROOM_ARCHIVE_BATCH)
+    ]
+    for room in rooms:
+        enter(service, "target", room)
+    epochs = {
+        row["room_id"]: row["leadership_epoch"]
+        for row in service.list_rooms(token("sender"), include_membership=True)
+    }
+    memberships = {
+        row["room_id"]: row["membership_id"]
+        for row in service.list_rooms(token("target"), include_membership=True)
+    }
+    for room in rooms:
+        service.appoint_room_deputy(
+            token("sender"), room, epochs[room], members["target"]["member_id"],
+            memberships[room],
+        )
+    clock.advance(5 * 3600 - 900)
+    service.record_leadership_heartbeat(token("target"))
+    # The recorded acting leader is still each offline leader, so the whole page defers.
+    assert service.sweep_child_rooms() is False
+    assert all(
+        notice["kind"] != "child_lease_due"
+        for label in ("sender", "target")
+        for notice in service.room_notices(token(label))["notices"]
+    )
+    # The next maintenance cycle records every deputy; the page then offers them all.
+    while service.sweep_room_leadership():
+        pass
+    assert service.sweep_child_rooms() is True
+    offers = Counter(
+        notice["room_id"]
+        for notice in service.room_notices(
+            token("target"), 0, _ROOM_ARCHIVE_BATCH + 1
+        )["notices"]
+        if notice["kind"] == "child_lease_due"
+    )
+    assert offers == Counter(rooms)
+    assert service.sweep_child_rooms() is False
+
+
 def test_a_settled_offer_window_resolves_no_acting_leader(tmp_path, monkeypatch):
     """Once every due room is offered, the sweep reads no acting leader at all."""
     clock = Clock()
