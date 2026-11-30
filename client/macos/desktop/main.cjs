@@ -15,8 +15,10 @@ const {createKeychain} = require("./keychain.cjs");
 const exec = promisify(execFile);
 const home = userInfo().homedir;
 const development = app.isPackaged ? {} : process.env;
-const runtime = resolve(development.TEAMUP_DESKTOP_RUNTIME ||
-  join(home, ".local/share/teamup/clients/current/.venv/bin"));
+const runtime = app.isPackaged
+  ? join(process.resourcesPath, "runtime", "bin")
+  : resolve(development.TEAMUP_DESKTOP_RUNTIME ||
+      join(home, ".local/share/teamup/clients/current/.venv/bin"));
 const profile = resolve(development.TEAMUP_DESKTOP_CONFIG ||
   join(home, ".config/teamup/client.json"));
 const stateDirectory = resolve(development.TEAMUP_DESKTOP_STATE_DIR ||
@@ -60,7 +62,7 @@ async function prepareConsole(settings) {
   let stdout;
   try {
     ({ stdout } = await exec(join(runtime, "python"), [
-      "-I", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
+      "-IB", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
       "--state-dir", stateDirectory, "--ssh-provider", sshProvider,
       ...(settings ? ["--connection-setup", settings.host, String(settings.remote_port)] : []),
     ], { timeout: 42000, maxBuffer: 4096 }));
