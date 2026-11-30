@@ -403,7 +403,15 @@ class Stack:
             await dev.start_client()
 
     async def stop(self) -> None:
-        for dev in self.developers.values():
-            await dev.stop_client()
-        await asyncio.to_thread(self.server.stop)
-        shutil.rmtree(self.root, ignore_errors=True)
+        # Best effort: one failed Client stop must not leave the other Clients,
+        # the Server or the temp directory behind.
+        try:
+            await asyncio.gather(
+                *(dev.stop_client() for dev in self.developers.values()),
+                return_exceptions=True,
+            )
+        finally:
+            try:
+                await asyncio.to_thread(self.server.stop)
+            finally:
+                shutil.rmtree(self.root, ignore_errors=True)

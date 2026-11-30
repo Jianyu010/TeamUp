@@ -11,7 +11,7 @@ from tests.scenarios.weekly import run as run_module
 from tests.scenarios.weekly.agents import Spec
 from tests.scenarios.weekly.run import Run
 from tests.scenarios.weekly.scenarios import notice_refers_to_task
-from tests.scenarios.weekly.stack import _decode_frame
+from tests.scenarios.weekly.stack import Stack, _decode_frame
 
 ROOM = "8f0e6a0e-5b0b-4b6f-9e4f-1a9c0e5b2d31"
 OTHER = "1b2c3d4e-5f60-4718-9a9b-0c1d2e3f4a5b"
@@ -145,3 +145,37 @@ def test_aenter_failure_after_start_releases_the_stack(tmp_path, monkeypatch):
         with suppress(Exception):
             asyncio.run(scenario.stack.stop())
         shutil.rmtree(scenario.stack.root, ignore_errors=True)
+
+
+def test_stack_stop_survives_a_failing_client():
+    stack = Stack(["A", "B"])
+    original = stack.developers["A"].stop_client
+
+    async def failing_stop():
+        await original()
+        raise RuntimeError("client stop failed")
+
+    stack.developers["A"].stop_client = failing_stop
+
+    async def scenario():
+        await stack.start()
+        try:
+            await stack.stop()
+        finally:
+            # Restore and retry in this loop if the stop under test aborted.
+            stack.developers["A"].stop_client = original
+            if stack.server.child is not None or any(
+                dev.client.child is not None for dev in stack.developers.values()
+            ):
+                await stack.stop()
+
+    try:
+        asyncio.run(scenario())
+        assert stack.server.child is None
+        assert all(dev.client.child is None for dev in stack.developers.values())
+        assert all(dev.attachment is None for dev in stack.developers.values())
+        assert all(dev.endpoint.server is None for dev in stack.developers.values())
+        assert not stack.root.exists()
+    finally:
+        stack.developers["A"].stop_client = original
+        shutil.rmtree(stack.root, ignore_errors=True)

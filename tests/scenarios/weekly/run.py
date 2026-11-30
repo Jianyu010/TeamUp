@@ -9,7 +9,6 @@ The real Claude Code and Codex wake drivers are therefore NOT exercised here.
 
 import asyncio
 import time
-from contextlib import suppress
 from pathlib import Path
 
 from .agents import OpencodeAgent, ScriptedAgent, Scrubber, Spec, Turn, write_transcript
@@ -58,8 +57,8 @@ class Run:
         except BaseException:
             # __aexit__ does not run when __aenter__ raises, so every step after
             # start() must release the Server, Client daemons and temp directory.
-            with suppress(Exception):
-                await self.stack.stop()
+            # Stack.stop is best effort and does not mask this error.
+            await self.stack.stop()
             raise
 
     async def __aexit__(self, *exc):
