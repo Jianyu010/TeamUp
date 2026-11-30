@@ -100,6 +100,8 @@ Only available members are ranked. Deputy and emergency-deputy selection exclude
 
 `GET /v1/rooms/{room_id}/members` adds `leadership_role` (`leader`, `deputy`, `emergency_deputy` or null) to each member.
 
+For an [archived room](room-archive.md), `leadership_role` is frozen at archive time. The transaction that archives the room stores each member's role in the closing roster, using the same rule as for an active room: the stored leader and deputy, available or not, and the stored emergency deputy while it is still eligible. Later changes do not alter it. A roster archived before the Server stored this field reports `leadership_role: null` for every member; the Server does not reconstruct it from current state.
+
 ## Chat lines
 
 TeamUp writes one system line into the room history, in the same transaction, when:
