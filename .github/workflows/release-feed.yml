@@ -1,0 +1,61 @@
+# Advertise an already uploaded installer or Server bundle from a trusted build.
+name: Release feed
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag (vX.Y.Z or vX.Y.Z.devN)
+        type: string
+        required: true
+      product:
+        description: Product that built the asset
+        type: choice
+        options: [client, server]
+        required: true
+      architecture:
+        description: Architecture of the packaged artifact
+        type: choice
+        options: [arm64, x86_64]
+        required: true
+      sha256:
+        description: Expected lowercase SHA-256 from the trusted build
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish verified release asset
+    if: ${{ github.repository == 'Jianyu010/TeamUp' && github.ref == 'refs/heads/main' }}
+    runs-on: [self-hosted, utility]
+    timeout-minutes: 15
+    permissions:
+      contents: write # read releases and update the ci-data branch
+    steps:
+      - name: Fetch main's CI scripts (API tarball)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          archive="$(mktemp "$RUNNER_TEMP/release-feed.XXXXXX")"
+          trap 'rm -f "$archive"' EXIT
+          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o "$archive" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+          tar -xzf "$archive" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
+            --wildcards '*/scripts/ci/*'
+      - name: Verify and publish
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_PRODUCT: ${{ inputs.product }}
+          RELEASE_ARCHITECTURE: ${{ inputs.architecture }}
+          RELEASE_SHA256: ${{ inputs.sha256 }}
+        run: |
+          python3 -E -s -m scripts.ci.release_feed --tag "$RELEASE_TAG" \
+            --product "$RELEASE_PRODUCT" --architecture "$RELEASE_ARCHITECTURE" \
+            --sha256 "$RELEASE_SHA256"
