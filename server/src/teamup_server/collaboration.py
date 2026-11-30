@@ -5399,10 +5399,13 @@ class Collaboration:
                     )
                     notified.add(leader)
         self._notify(notified)
-        # Only a page of offers that were actually recorded asks maintenance for another
-        # pass. A page holding deferred rows ends the drain instead of spinning on rows the
-        # recorded acting leader disagrees with; the next maintenance cycle retries them.
-        return len(expired) == _ROOM_ARCHIVE_BATCH or written == _ROOM_ARCHIVE_BATCH
+        # A full page is progress only when it recorded at least one offer: written rows
+        # drop out of the predicate, so the next pass reads further into the window. A full
+        # page that recorded nothing would re-read itself, so it ends the drain and the
+        # next maintenance cycle retries it after the leadership sweep records the roles.
+        return len(expired) == _ROOM_ARCHIVE_BATCH or (
+            len(offers) == _ROOM_ARCHIVE_BATCH and written > 0
+        )
 
     def _roll_up_child_tasks(
         self, connection: sqlite3.Connection, child: sqlite3.Row, now: str
