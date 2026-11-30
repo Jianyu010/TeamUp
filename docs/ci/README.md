@@ -148,14 +148,14 @@ Final release tags use the format `vX.Y.Z`. The baseline tag is `v0.1.0`.
 
 The GitHub Release notes and the [public artifact feed](contract.md#public-release-feed-schema-1) have separate publication paths. After a validated build is uploaded to its public release, dispatch **Release feed** from `main` with its tag, product, architecture, and the SHA-256 recorded by the trusted build. Publish a development build as a GitHub prerelease, and select only the builds intended for Preview. Stable packages use the final tags created by the green release gates. The feed workflow can run independently for each product and architecture.
 
-Trusted automation can call the same entry point after setting `GITHUB_REPOSITORY` and a repository contents-write `GITHUB_TOKEN`.
+Trusted automation can call the same entry point after setting `GITHUB_REPOSITORY` and a `GITHUB_TOKEN` with repository Contents and Pages write permissions.
 
 ```bash
 python3 -m scripts.ci.release_feed --tag v0.4.0 --product client \
   --architecture arm64 --sha256 "$BUILD_SHA256"
 ```
 
-The publisher verifies access over the same anonymous HTTPS download URL served to consumers. The runner needs access to `github.com` and the GitHub asset CDN as well as the API. A failed verification leaves the existing Pages feed intact. For the ad hoc macOS pilot, publication makes a package available for manual installation. Server updates require a separately verified bundle for the host architecture.
+The publisher checks anonymous artifact downloads and waits for the GitHub Pages feed to match `ci-data`. Release builds must pin the artifact to a commit reachable from `main`. A Mac source export must provide that commit as `GITHUB_SHA` when building. The runner needs access to GitHub Releases, the asset CDN, GitHub Pages, and the API. A failed artifact verification preserves the existing feed. If the branch was updated and Pages still needs a build, rerun the same publish request. For the ad hoc macOS pilot, publication makes a package available for manual installation. Server updates require a separately verified bundle for the host architecture.
 
 ## Dashboards
 

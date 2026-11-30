@@ -10,13 +10,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from typing import BinaryIO
 
 from scripts.ci.gate import GitHub
 from scripts.ci.release_feed.catalog import (
     DIGEST,
     FEED_PATH,
-    MAC_ARCHITECTURES,
     PLATFORMS,
     SHA,
     Asset,
@@ -26,11 +24,11 @@ from scripts.ci.release_feed.catalog import (
     release_urls,
     version_key,
 )
+from scripts.ci.release_feed.client_bundle import verify_client_bundle
+from scripts.ci.release_feed.pages import ensure_public_feed
 from scripts.ci.release_feed.server_bundle import verify_server_bundle
 from scripts.ci.results import DataBranch
 
-CLIENT_MANIFEST = "TeamUp.app/Contents/Resources/runtime/build.json"
-MAX_MANIFEST_BYTES = 64 * 1024
 PUBLIC_DOWNLOAD_HOSTS = frozenset(
     {
         "github.com",
@@ -62,24 +60,22 @@ def _source_commit(gh: GitHub, tag: str) -> str:
     raise FeedError("release tag does not resolve to a source commit")
 
 
-def _verify_client_package(package: BinaryIO, asset: Asset) -> None:
-    with zipfile.ZipFile(package) as archive:
-        matches = [
-            item for item in archive.infolist() if item.filename == CLIENT_MANIFEST
-        ]
-        if len(matches) != 1 or matches[0].file_size > MAX_MANIFEST_BYTES:
-            raise FeedError("Client release must contain one bounded runtime manifest")
-        manifest = json.loads(archive.read(matches[0]))
-    expected = {
-        "version": asset.version,
-        "architecture": MAC_ARCHITECTURES[asset.architecture],
-    }
-    if not isinstance(manifest, dict):
-        raise FeedError("invalid Client runtime manifest")
-    if "commit" in manifest:
-        expected["commit"] = asset.commit
-    if any(manifest.get(key) != value for key, value in expected.items()):
-        raise FeedError("Client runtime manifest does not match the selected release")
+def _verify_main_ancestry(gh: GitHub, commit: str) -> None:
+    main = gh.call("GET", "/git/ref/heads/main")["object"]
+    head = main.get("sha")
+    if (
+        main.get("type") != "commit"
+        or not isinstance(head, str)
+        or not SHA.fullmatch(head)
+    ):
+        raise FeedError("cannot resolve the trusted main commit")
+    if commit != head:
+        comparison = gh.call("GET", f"/compare/{commit}...{head}?per_page=1")
+        if (
+            comparison.get("status") != "ahead"
+            or (comparison.get("merge_base_commit") or {}).get("sha") != commit
+        ):
+            raise FeedError("release source commit is not reachable from main")
 
 
 def _verify_package(asset: Asset, product: str) -> None:
@@ -107,7 +103,7 @@ def _verify_package(asset: Asset, product: str) -> None:
         package.seek(0)
         try:
             if product == "client":
-                _verify_client_package(package, asset)
+                verify_client_bundle(package, asset)
             else:
                 verify_server_bundle(package, asset)
         except (
@@ -171,6 +167,7 @@ def publish_release(
         release_notes_url=notes_url,
     )
     asset.validate(gh.repo, product)
+    _verify_main_ancestry(gh, asset.commit)
     _verify_package(asset, product)
     branch = DataBranch(gh)
 
@@ -178,4 +175,6 @@ def publish_release(
         current = read(FEED_PATH)
         return {FEED_PATH: merge_feed(current, gh.repo, product, asset)}
 
-    return branch.commit(update, f"releases: publish {product} {tag} {architecture}")
+    commit = branch.commit(update, f"releases: publish {product} {tag} {architecture}")
+    ensure_public_feed(gh, branch)
+    return commit

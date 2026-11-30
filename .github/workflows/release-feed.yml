@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write # read releases and update the ci-data branch
+      pages: write # request deployment when the public feed lags ci-data
     steps:
       - name: Fetch main's CI scripts (API tarball)
         timeout-minutes: 5

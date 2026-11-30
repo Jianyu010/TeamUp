@@ -7,6 +7,7 @@ import re
 from dataclasses import asdict, dataclass
 
 FEED_PATH = "releases/v1.json"
+MAX_VERSION_COMPONENT = 2**53 - 1
 MAX_SERVER_BYTES = 256 * 1024 * 1024
 CHANNELS = ("stable", "development")
 PLATFORMS = {"client": "macos", "server": "linux"}
@@ -27,16 +28,22 @@ def version_key(version: str) -> tuple[int, int, int, bool, int]:
     if match is None:
         raise FeedError("expected a canonical TeamUp release version")
     major, minor, patch, development = match.groups()
-    try:
-        return (
-            int(major),
-            int(minor),
-            int(patch),
-            development is None,
-            int(development or 0),
-        )
-    except ValueError as exc:
-        raise FeedError("invalid numeric component in release version") from exc
+    parts = (major, minor, patch, development or "0")
+    if any(len(part) > 16 for part in parts):
+        raise FeedError("release version component exceeds the consumer integer range")
+    major_number, minor_number, patch_number, development_number = map(int, parts)
+    if (
+        max(major_number, minor_number, patch_number, development_number)
+        > MAX_VERSION_COMPONENT
+    ):
+        raise FeedError("release version component exceeds the consumer integer range")
+    return (
+        major_number,
+        minor_number,
+        patch_number,
+        development is None,
+        development_number,
+    )
 
 
 def artifact_name(product: str, version: str, architecture: str) -> str:

@@ -100,3 +100,11 @@ def test_rejects_incomplete_or_untrusted_artifact_identity():
     ):
         with pytest.raises(FeedError):
             merge_feed(b"", REPO, "client", invalid)
+
+
+@pytest.mark.parametrize(
+    "version", ["9007199254740992.0.0", "0.0.1.dev9007199254740992"]
+)
+def test_rejects_versions_outside_consumer_safe_integer_range(version):
+    with pytest.raises(FeedError):
+        version_key(version)

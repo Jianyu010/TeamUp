@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
+import shutil
+import stat
 import tarfile
+import tempfile
+import zipfile
+from email.parser import BytesHeaderParser
 from typing import BinaryIO
 
 from scripts.ci.release_feed.catalog import MAX_SERVER_BYTES, Asset, FeedError
@@ -12,7 +19,8 @@ from scripts.ci.release_feed.catalog import MAX_SERVER_BYTES, Asset, FeedError
 MAX_MANIFEST_BYTES = 4096
 MAX_WHEEL_BYTES = 3 * MAX_SERVER_BYTES
 MAX_WHEELS = 256
-PYTHON = re.compile(r"3\.[1-9][0-9]*")
+PILOT_PYTHON = "3.14"
+MAX_WHEEL_METADATA_BYTES = 1024 * 1024
 WHEEL_NAME = re.compile(r"[a-zA-Z0-9_.+-]+\.whl")
 
 
@@ -41,11 +49,8 @@ def _server_wheel(archive: tarfile.TarFile, asset: Asset) -> str:
             raise FeedError(
                 "Server manifest identity does not match the selected release"
             )
-    python = manifest.get("python")
-    if not isinstance(python, str) or not PYTHON.fullmatch(python):
-        raise FeedError(
-            "Server manifest must identify the target CPython major.minor version"
-        )
+    if manifest.get("python") != PILOT_PYTHON:
+        raise FeedError(f"Server release must target pilot CPython {PILOT_PYTHON}")
     wheel = manifest.get("server_wheel")
     if (
         not isinstance(wheel, str)
@@ -54,6 +59,52 @@ def _server_wheel(archive: tarfile.TarFile, asset: Asset) -> str:
     ):
         raise FeedError("Server manifest must identify the matching Server wheel")
     return wheel
+
+
+def _verify_wheel(package: BinaryIO, version: str) -> None:
+    dist_info = f"teamup_server-{version}.dist-info"
+    metadata_path = f"{dist_info}/METADATA"
+    wheel_path = f"{dist_info}/WHEEL"
+    record_path = f"{dist_info}/RECORD"
+    required = {
+        metadata_path,
+        wheel_path,
+        record_path,
+        "teamup_server/__init__.py",
+        "teamup_server/main.py",
+    }
+    with zipfile.ZipFile(package) as wheel:
+        names = wheel.namelist()
+        if len(names) != len(set(names)) or not required.issubset(names):
+            raise FeedError(
+                "Server wheel is missing required package files or metadata"
+            )
+        for path in required:
+            file_type = stat.S_IFMT(wheel.getinfo(path).external_attr >> 16)
+            if file_type not in (0, stat.S_IFREG):
+                raise FeedError(
+                    "Server wheel metadata and package files must be regular files"
+                )
+        for path in (metadata_path, wheel_path, record_path):
+            if not 0 < wheel.getinfo(path).file_size <= MAX_WHEEL_METADATA_BYTES:
+                raise FeedError("Server wheel metadata has invalid size")
+        parser = BytesHeaderParser()
+        metadata = parser.parsebytes(wheel.read(metadata_path))
+        name = re.sub(r"[-_.]+", "-", metadata.get("Name", "")).lower()
+        if name != "teamup-server" or metadata.get_all("Version") != [version]:
+            raise FeedError("Server wheel metadata does not match the selected release")
+        info = parser.parsebytes(wheel.read(wheel_path))
+        if info.get("Wheel-Version") != "1.0" or not info.get_all("Tag"):
+            raise FeedError("Server wheel has invalid WHEEL metadata")
+        records = csv.reader(
+            io.StringIO(wheel.read(record_path).decode("utf-8")), strict=True
+        )
+        try:
+            listed = {path for path, _hash, _size in records}
+        except (ValueError, csv.Error) as exc:
+            raise FeedError("Server wheel has invalid RECORD metadata") from exc
+        if not required.issubset(listed):
+            raise FeedError("Server wheel RECORD does not identify expected files")
 
 
 def verify_server_bundle(package: BinaryIO, asset: Asset) -> None:
@@ -78,6 +129,16 @@ def verify_server_bundle(package: BinaryIO, asset: Asset) -> None:
             wheel_bytes += member.size
             if len(seen) > MAX_WHEELS or wheel_bytes > MAX_WHEEL_BYTES:
                 raise FeedError("Server release wheelhouse exceeds the bundle limits")
+            if name == expected:
+                contents = archive.extractfile(member)
+                if contents is None:
+                    raise FeedError(
+                        "cannot open the Server wheel in the release bundle"
+                    )
+                with contents, tempfile.TemporaryFile() as wheel:
+                    shutil.copyfileobj(contents, wheel)
+                    wheel.seek(0)
+                    _verify_wheel(wheel, asset.version)
         if expected not in seen:
             raise FeedError(
                 "Server release wheelhouse does not contain the Server wheel"

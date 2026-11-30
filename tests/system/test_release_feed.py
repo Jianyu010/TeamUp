@@ -5,6 +5,9 @@ import hashlib
 import http.client
 import io
 import json
+import plistlib
+import stat
+import struct
 import tarfile
 import threading
 import urllib.request
@@ -24,6 +27,8 @@ FEED_PATH = "releases/v1.json"
 TEST_TOKEN = "fixture-branch-writer"
 SOURCE = "a" * 40
 ANNOTATED_TAG = "b" * 40
+MAIN = "c" * 40
+OFF_MAIN = "d" * 40
 
 
 class ReleaseFixture:
@@ -38,6 +43,12 @@ class ReleaseFixture:
         self.trees: dict[str, dict[str, str]] = {"root": {"index.html": "dashboard"}}
         self.commits = {"root": {"tree": "root", "parents": []}}
         self.head = "root"
+        self.pages_head = "root"
+        self.automatic_pages = True
+        self.pages_request_status = 201
+        self.deploy_on_request = True
+        self.build_requests = 0
+        self.tag_commits: dict[str, str] = {}
         self.public_requests: list[tuple[str, str | None]] = []
         self.before_ref_update: Callable[[], None] | None = None
         self.collisions = 0
@@ -49,6 +60,9 @@ class ReleaseFixture:
         arch: str,
         *,
         missing_wheel: bool = False,
+        invalid_wheel: bool = False,
+        missing_client_file: bool = False,
+        missing_commit: bool = False,
         **manifest_overrides: str,
     ) -> list[str]:
         version = release_version
@@ -67,11 +81,56 @@ class ReleaseFixture:
             mac_arch = "arm64" if arch == "arm64" else "x64"
             filename = f"TeamUp-{version}-macos-{mac_arch}.zip"
             manifest["architecture"] = mac_arch
-            with zipfile.ZipFile(package, "w") as archive:
-                archive.writestr(
-                    "TeamUp.app/Contents/Resources/runtime/build.json",
-                    json.dumps(manifest),
+            if missing_commit:
+                manifest.pop("commit")
+            app = "TeamUp.app/Contents"
+            cpu = 0x0100000C if arch == "arm64" else 0x01000007
+            macho = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 0, 0, 0, 0)
+            asar_index = json.dumps(
+                {
+                    "files": {
+                        "package.json": {"size": 1, "offset": "0"},
+                        "main.cjs": {"size": 1, "offset": "1"},
+                    }
+                }
+            ).encode()
+            padding = b"\x00" * (-len(asar_index) % 4)
+            asar = (
+                struct.pack(
+                    "<4I",
+                    4,
+                    8 + len(asar_index) + len(padding),
+                    4 + len(asar_index) + len(padding),
+                    len(asar_index),
                 )
+                + asar_index
+                + padding
+                + b"{}"
+            )
+            files = {
+                f"{app}/Info.plist": (
+                    plistlib.dumps(
+                        {"CFBundleExecutable": "TeamUp", "CFBundlePackageType": "APPL"}
+                    ),
+                    0o644,
+                ),
+                f"{app}/Resources/app.asar": (asar, 0o644),
+                f"{app}/Resources/runtime/bin/python": (macho, 0o755),
+                f"{app}/Resources/runtime/bin/teamup-client": (b"#!/bin/sh\n", 0o755),
+                f"{app}/Resources/runtime/bin/teamup-mcp": (b"#!/bin/sh\n", 0o755),
+                f"{app}/Resources/runtime/build.json": (
+                    json.dumps(manifest).encode(),
+                    0o644,
+                ),
+            }
+            if not missing_client_file:
+                files[f"{app}/MacOS/TeamUp"] = (macho, 0o755)
+            with zipfile.ZipFile(package, "w") as archive:
+                for name, (content, permissions) in files.items():
+                    entry = zipfile.ZipInfo(name)
+                    entry.create_system = 3
+                    entry.external_attr = (stat.S_IFREG | permissions) << 16
+                    archive.writestr(entry, content)
         else:
             filename = f"teamup-server-{version}-linux-{arch}.tar.gz"
             wheel_name = f"teamup_server-{version}-py3-none-any.whl"
@@ -83,7 +142,26 @@ class ReleaseFixture:
                 member.size = len(contents)
                 archive.addfile(member, io.BytesIO(contents))
                 if not missing_wheel:
-                    wheel = io.BytesIO(b"fixture wheel archive")
+                    wheel = io.BytesIO()
+                    if invalid_wheel:
+                        wheel.write(b"fixture wheel is invalid")
+                    else:
+                        dist = f"teamup_server-{version}.dist-info"
+                        files = {
+                            "teamup_server/__init__.py": b"",
+                            "teamup_server/main.py": b"def main(): pass\n",
+                            f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: teamup-server\nVersion: {version}\n\n".encode(),
+                            f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
+                        }
+                        record = f"{dist}/RECORD"
+                        with zipfile.ZipFile(wheel, "w") as dist_archive:
+                            for name, data in files.items():
+                                dist_archive.writestr(name, data)
+                            dist_archive.writestr(
+                                record,
+                                "".join(f"{name},,\n" for name in (*files, record)),
+                            )
+                    wheel.seek(0)
                     member = tarfile.TarInfo(f"wheelhouse/{wheel_name}")
                     member.size = len(wheel.getvalue())
                     archive.addfile(member, wheel)
@@ -133,15 +211,17 @@ class ReleaseFixture:
     def respond(
         self, method: str, host: str, path: str, auth: str | None, body: dict
     ) -> tuple[int, bytes | dict | list | str]:
+        public_path = path.split("?", 1)[0]
         if (
             path.startswith(f"/{REPO}/releases/download/")
-            or path == f"/TeamUp/{FEED_PATH}"
+            or public_path == f"/TeamUp/{FEED_PATH}"
         ):
             self.public_requests.append((path, auth))
             if auth is not None:
                 return 401, {}
-            if path == f"/TeamUp/{FEED_PATH}":
-                return 200, self.blobs[self.tree(self.head)[FEED_PATH]]
+            if public_path == f"/TeamUp/{FEED_PATH}":
+                blob = self.tree(self.pages_head).get(FEED_PATH)
+                return (200, self.blobs[blob]) if blob else (404, {})
             if host == "github.com" and path in self.redirects:
                 return 302, self.redirects[path]
             return (200, self.downloads[path]) if path in self.downloads else (404, {})
@@ -163,12 +243,41 @@ class ReleaseFixture:
             if tag in self.annotated_tags:
                 return 200, {"object": {"type": "tag", "sha": ANNOTATED_TAG}}
             return (
-                (200, {"object": {"type": "commit", "sha": SOURCE}})
+                (
+                    200,
+                    {
+                        "object": {
+                            "type": "commit",
+                            "sha": self.tag_commits.get(tag, SOURCE),
+                        }
+                    },
+                )
                 if tag in self.releases
                 else (404, {})
             )
         if method == "GET" and api == f"/git/tags/{ANNOTATED_TAG}":
             return 200, {"object": {"type": "commit", "sha": SOURCE}}
+        if method == "GET" and api == "/git/ref/heads/main":
+            return 200, {"object": {"type": "commit", "sha": MAIN}}
+        if method == "GET" and api.startswith("/compare/"):
+            commit, main_commit = (
+                api.removeprefix("/compare/").split("?")[0].split("...")
+            )
+            assert main_commit == MAIN
+            return 200, {
+                "status": "diverged" if commit == OFF_MAIN else "ahead",
+                "merge_base_commit": {"sha": SOURCE},
+            }
+        if method == "POST" and api == "/pages/builds":
+            self.build_requests += 1
+            if self.pages_request_status != 201:
+                return self.pages_request_status, {}
+            if self.deploy_on_request:
+                self.pages_head = self.head
+            return 201, {
+                "url": f"https://api.github.com/repos/{REPO}/pages/builds/latest",
+                "status": "queued",
+            }
         if method == "GET" and api == "/git/ref/heads/ci-data":
             return 200, {"object": {"sha": self.head}}
         if method == "GET" and api.startswith("/contents/"):
@@ -206,6 +315,8 @@ class ReleaseFixture:
                 self.collisions += 1
                 return 422, {}
             self.head = body["sha"]
+            if self.automatic_pages:
+                self.pages_head = self.head
             return 200, {"object": {"sha": self.head}}
         pytest.fail(f"unexpected request {method} {path}")
 
@@ -303,6 +414,7 @@ def test_publishes_installers_and_bundles_readable_without_credentials(releases)
         "wrong-channel",
         "wrong-manifest",
         "wrong-python-format",
+        "wrong-python-pilot",
         "missing-server-wheel",
         "untrusted-redirect",
     ],
@@ -314,6 +426,7 @@ def test_failed_asset_does_not_advance_or_replace_existing_feed(releases, failur
     overrides = {
         "wrong-manifest": {"version": "1.2.9"},
         "wrong-python-format": {"python": "3"},
+        "wrong-python-pilot": {"python": "3.12"},
     }.get(failure, {})
     retry = releases.release(
         "1.2.3",
@@ -365,3 +478,63 @@ def test_competing_writer_preserves_newer_asset_and_independent_products(
     assert [item["version"] for item in stable["client"]] == ["1.2.4"]
     assert [item["version"] for item in stable["server"]] == ["1.2.4"]
     assert releases.tree(releases.head)["index.html"] == "dashboard"
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing-commit", "off-main", "missing-executable", "invalid-wheel"]
+)
+def test_rejects_untrusted_source_or_incomplete_archive(releases, failure):
+    assert main(releases.release("1.2.2", "client", "arm64")) == 0
+    current_head = releases.head
+    package = releases.release(
+        "1.2.3",
+        "server" if failure == "invalid-wheel" else "client",
+        "arm64",
+        missing_commit=failure == "missing-commit",
+        missing_client_file=failure == "missing-executable",
+        invalid_wheel=failure == "invalid-wheel",
+        **({"commit": OFF_MAIN} if failure == "off-main" else {}),
+    )
+    if failure == "off-main":
+        releases.tag_commits["v1.2.3"] = OFF_MAIN
+    assert main(package) == 1
+    assert releases.head == current_head
+    assert releases.get_feed()["channels"]["stable"]["client"][0]["version"] == "1.2.2"
+
+
+def test_requests_pages_build_for_a_stale_public_feed(releases):
+    releases.automatic_pages = False
+    assert main(releases.release("1.2.3", "client", "arm64")) == 0
+    assert releases.build_requests == 1
+    assert releases.get_feed()["channels"]["stable"]["client"][0]["version"] == "1.2.3"
+
+
+def test_failed_pages_build_request_can_reconcile_without_another_branch_commit(
+    releases,
+):
+    releases.automatic_pages = False
+    releases.pages_request_status = 403
+    package = releases.release("1.2.3", "client", "arm64")
+    assert main(package) == 1
+    waiting_commit = releases.head
+    assert waiting_commit != releases.pages_head
+    releases.pages_request_status = 201
+    assert main(package) == 0
+    assert releases.head == releases.pages_head == waiting_commit
+    assert releases.build_requests == 2
+
+
+def test_queued_pages_build_without_updated_public_bytes_times_out(
+    releases, monkeypatch, capsys
+):
+    monkeypatch.setattr("scripts.ci.release_feed.pages.PAGES_WAIT_SECONDS", 0.25)
+    monkeypatch.setattr("scripts.ci.release_feed.pages.PAGES_POLL_SECONDS", 0.01)
+    assert main(releases.release("1.2.2", "client", "arm64")) == 0
+    previous = releases.pages_head
+    releases.automatic_pages = False
+    releases.deploy_on_request = False
+    assert main(releases.release("1.2.3", "client", "arm64")) == 1
+    assert releases.head != previous
+    assert releases.pages_head == previous
+    assert releases.build_requests == 1
+    assert "did not serve the current feed" in capsys.readouterr().err
