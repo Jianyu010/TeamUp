@@ -1,0 +1,18 @@
+[Unit]
+Description=TeamUp Server deployment worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=teamup
+Group=teamup
+WorkingDirectory=/usr/local/libexec/teamup-server-update
+UMask=0077
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/usr/bin/python3 -m scripts.ops.server_update serve --config /etc/teamup/server-update.json
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
