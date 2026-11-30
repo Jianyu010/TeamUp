@@ -224,12 +224,15 @@ class GitHub:
         return data
 
     def open_pulls_with_head(self, sha: str) -> list[int]:
-        """Numbers of the open PRs whose head commit is ``sha``."""
-        data = self.call("GET", f"/commits/{sha}/pulls?per_page=100") or []
+        """Numbers of the open PRs whose head commit is ``sha``.
+
+        Read from the open PRs, not ``/commits/{sha}/pulls``: that lists nothing for a head that
+        lives only in a fork, so a fork PR's checks ended without its review being dispatched.
+        """
         return sorted(
             int(pr["number"])
-            for pr in data
-            if pr.get("state") == "open" and pr.get("head", {}).get("sha") == sha
+            for pr in self.open_pulls()
+            if pr.get("state", "open") == "open" and pr.get("head", {}).get("sha") == sha
         )
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:

@@ -1127,6 +1127,27 @@ def test_a_transient_server_error_is_retried(
     assert len(flaky.sent) == 2
 
 
+def test_a_fork_prs_head_is_found_among_the_open_prs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #191: `/commits/{sha}/pulls` lists nothing for a head that lives only in a fork, so the
+    # run that followed its checks found no PR and dispatched no review.
+    sent: list[str] = []
+    pulls = [
+        {"number": 191, "state": "open", "head": {"sha": SHA}},
+        {"number": 194, "state": "open", "head": {"sha": "c" * 40}},
+    ]
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> Any:
+        sent.append(request.full_url)
+        return io.BytesIO(json.dumps(pulls).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert GitHub("o/r", "t").open_pulls_with_head(SHA) == [191]
+    assert len(sent) == 1 and "/pulls?state=open" in sent[0]
+    assert "/commits/" not in sent[0]
+
+
 def test_a_server_error_that_persists_stays_an_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
