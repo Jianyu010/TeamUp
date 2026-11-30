@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "channels": {
+    "stable": {
+      "client": [],
+      "server": []
+    },
+    "development": {
+      "client": [
+        {
+          "version": "0.3.2.dev54",
+          "commit": "7574752534f1514fce7f4f75e7f91dc2ac40c171",
+          "platform": "macos",
+          "architecture": "arm64",
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.3.2.dev54/TeamUp-0.3.2.dev54-macos-arm64.zip",
+          "sha256": "e5389f31802343dce5224abd031d8c6434bcf564a763172af219182313f04df9",
+          "size_bytes": 150346242,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.2.dev54"
+        }
+      ],
+      "server": []
+    }
+  }
+}
