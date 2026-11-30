@@ -120,6 +120,26 @@ The local console shows the leadership projection at the top of the room view: l
 
 Collaboration records `leadership_changed`, `deputy_changed` and `emergency_deputy_changed` entries in the transaction that makes the change, and the sweep records `acting_leader_changed`, all in the [room log](room-log.md) with the previous and new member IDs, the reason and the epoch, using the detail schema that [Room log](room-log.md#kinds) defines. The sweep records `acting_leader_changed` when it observes a different acting leader than the last one it recorded and that leader has held for at least 60 seconds. Authority and notice routing always use the current acting leader, without that delay.
 
+### Recorded and live acting leader
+
+`room_leadership.acting_member_id` and `acting_pending_member_id` are the sweep's record of the acting leader. Only `_log_settled_roles` in the leadership sweep writes them; room creation seeds the first value. They exist to debounce `acting_leader_changed` and to select due child leases. They are not authority. Between a change of acting leader, such as a leader going stale or coming back, and the next sweep, these columns can name the previous acting leader until the sweep next reaches that room, plus the 60-second hold for `acting_member_id`. The sweep visits rooms in batches of 100, in room-ID order. A pass that leaves more work due is repeated at once rather than after the 15-second cadence, so the bound is one full sweep over every active room: one 15-second cycle plus as many back-to-back passes as there are batches of 100 rooms. The "one cycle" in the table below means this full sweep.
+
+The live acting leader comes from `_leadership_view`. It combines the stored leader, deputy and emergency deputy with availability evaluated at read time in the caller's transaction, and it never reads the recorded acting columns. The stored emergency deputy has its own [60-second hold](#emergency-deputy); while that hold runs, the stored roles simply do not act. That is a designed delay in role assignment, not a lag in resolving who acts.
+
+The 2026-11-30 audit (issue #205) found these readers:
+
+| Reader | Source | Lag acceptable | Why |
+| --- | --- | --- | --- |
+| `_has_room_leadership`, used by `publish_board`, `remove_room_member`, `archive_room`, `invite_to_room`, `extend_room_lease`, the leader room commands (`_authorize_room_command`) and Board `can_edit` | Live view | Not applicable: no lag | Authorization. Resolves in the action's own transaction |
+| `list_rooms` `can_remove_members` and `leadership`, the deputy receipt (`_leadership_projection`) | Live view | Not applicable: no lag | Display. It is the same resolver as authority |
+| `room_members` `leadership_role` (`_leadership_role`) | Live view | Not applicable: no lag | Shows stored roles, never authority |
+| `_liveness_alert_recipients` (`member_unresponsive`) | Live view | Not applicable: no lag | Notice routing |
+| `sweep_child_rooms` offer selection | Recorded columns, then rechecked live | Yes, one cycle | Selects due rows by the record, skips any row the live resolver disagrees with, and never offers to a stale acting leader. A missed row is picked up after the next leadership sweep |
+| `_log_settled_roles` | Recorded columns, compared with the live view | Yes | It is the writer; the lag is its debounce |
+| Client `_acting_member` (wake routing) and the console | `acting_member_id` in the projection | Yes | Read from the live projection at request time; the Server rechecks every action |
+
+Any new reader that grants leader powers must use `_has_room_leadership` or `_leadership_view` in its own transaction and must not read the recorded acting columns. `test_stored_acting_leader_lag_never_reaches_authority` in `tests/server/src/teamup_server/test_room_deputies.py` pins this behavior.
+
 ## Deaf leader
 
 A leader is **deaf** in a room while its Server heartbeat is fresh but it is not [reachable](member-liveness.md#reachability) there: its report is `disabled`, `no_driver`, `restricted` or `failing`, or its `rooms` list excludes the room. The leadership sweep stores `leader_deaf_since` when it first observes this. It clears it as soon as it observes the leader reachable or offline, so a disconnected leader stays protected and a leader that comes back still deaf starts a new grace period. A Client that sends no reachability report counts as reachable, so its leader is never revoked. A leader flagged by Liveness but still reachable is not revoked either.
