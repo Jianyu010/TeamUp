@@ -161,7 +161,7 @@ def open_alpha(page, expect, rooms, *, latest=40):
 
 
 @pytest.mark.scenario(
-    "NS-31A", "Unopened warm room paints both panes while refresh replies wait"
+    "NS-34A", "Unopened warm room paints both panes while refresh replies wait"
 )
 def test_unopened_warm_room_paints_with_refreshes_held():
     rooms = ControlledRooms()
@@ -189,7 +189,7 @@ def test_unopened_warm_room_paints_with_refreshes_held():
 
 
 @pytest.mark.scenario(
-    "NS-31B",
+    "NS-34B",
     "A delayed preview for a departed view preserves the current room and its badges",
 )
 def test_delayed_preview_cannot_change_the_visible_room():
@@ -233,7 +233,7 @@ def test_delayed_preview_cannot_change_the_visible_room():
 
 
 @pytest.mark.scenario(
-    "NS-31C", "A 20-message prepend preserves the viewport while new chat arrives"
+    "NS-34C", "A 20-message prepend preserves the viewport while new chat arrives"
 )
 def test_older_history_is_single_flight_and_preserves_the_anchor():
     rooms = ControlledRooms()
@@ -273,7 +273,7 @@ def test_older_history_is_single_flight_and_preserves_the_anchor():
 
 
 @pytest.mark.scenario(
-    "NS-31D", "Offline entry honors saved access instead of opening an unseen warm room"
+    "NS-34D", "Offline entry honors saved access instead of opening an unseen warm room"
 )
 def test_offline_entry_cannot_use_a_previously_unseen_warm_room():
     rooms = ControlledRooms()
@@ -300,7 +300,7 @@ def test_offline_entry_cannot_use_a_previously_unseen_warm_room():
 
 
 @pytest.mark.scenario(
-    "NS-31E", "The pending history spinner reserves space without moving the viewport"
+    "NS-34E", "The pending history spinner reserves space without moving the viewport"
 )
 def test_history_spinner_preserves_the_existing_viewport():
     rooms = ControlledRooms()
@@ -334,7 +334,7 @@ def test_history_spinner_preserves_the_existing_viewport():
 
 
 @pytest.mark.scenario(
-    "NS-31F",
+    "NS-34F",
     "An unchanged preview revision still drives a multi-page gap to completion",
 )
 def test_a_single_new_preview_revision_drains_the_whole_gap():
@@ -361,7 +361,7 @@ def test_a_single_new_preview_revision_drains_the_whole_gap():
 
 
 @pytest.mark.scenario(
-    "NS-31G",
+    "NS-34G",
     "An expanded room preserves history on a quick return and releases it after 30 seconds",
 )
 def test_expanded_history_expires_while_the_other_room_is_open():

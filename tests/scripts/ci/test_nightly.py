@@ -1,4 +1,7 @@
+import ast
 import json
+from collections import defaultdict
+from pathlib import Path
 
 import pytest
 
@@ -70,6 +73,24 @@ def test_duplicate_scenario_id_across_lanes_fails(incoming):
     data["scenarios"].append(_results.scenario_entry("NS-31A", "Duplicate", "pass", 0))
     path.write_text(json.dumps(data))
     assert results.red(report(incoming))[0]["id"] == "macos"
+
+
+def test_nightly_source_declares_unique_scenario_ids():
+    root = Path(__file__).resolve().parents[3] / "tests" / "scenarios"
+    definitions = defaultdict(list)
+    for file in root.glob("nightly*/test_*.py"):
+        for call in ast.walk(ast.parse(file.read_text())):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "scenario"
+                and call.args
+                and isinstance(call.args[0], ast.Constant)
+                and isinstance(call.args[0].value, str)
+            ):
+                definitions[call.args[0].value].append(f"{file.relative_to(root)}:{call.lineno}")
+    assert definitions
+    assert {name: paths for name, paths in definitions.items() if len(paths) > 1} == {}
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled", ""])
