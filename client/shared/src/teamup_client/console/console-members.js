@@ -158,8 +158,36 @@ function uptimeLabel(milliseconds) {
   return Math.floor(hours / 24) + "d " + hours % 24 + "h";
 }
 
+// Team lists Online members; the rest wait under a closed toggle (client-console.md).
+let inactiveTeamOpen = false;
+
+function showInactiveTeam(count) {
+  const toggle = get("team-inactive-toggle");
+  toggle.textContent = "Inactive members (" + count + ")";
+  toggle.setAttribute("aria-expanded", String(inactiveTeamOpen));
+  get("team-inactive-heading").hidden = !count;
+  get("team-inactive").hidden = !count || !inactiveTeamOpen;
+}
+
+export function toggleInactiveTeam() {
+  inactiveTeamOpen = !inactiveTeamOpen;
+  showInactiveTeam(get("team-inactive").children.length);
+}
+
+export function clearTeam() {
+  clearTimeout(expiryTimers.get(get("team-list")));
+  get("team-list").replaceChildren();
+  get("team-inactive").replaceChildren();
+  showInactiveTeam(0);
+}
+
+export function teamRendered() {
+  return get("team-list").children.length + get("team-inactive").children.length > 0;
+}
+
 export function renderTeam(result, requestedAt) {
   const list = get("team-list");
+  const inactive = get("team-inactive");
   const members = result.members || [];
   const names = memberNames(members);
   const rows = members.map((member, index) => {
@@ -186,10 +214,12 @@ export function renderTeam(result, requestedAt) {
     return {row, badge, since, duration, name: member.name ?? member.role, id: member.id};
   });
   const reorder = () => {
-    const rank = ({badge}) => Number(badge.dataset.presence === "online");
-    rows.sort((a, b) => rank(b) - rank(a) || nameOrder.compare(a.name, b.name) ||
-      a.id.localeCompare(b.id));
-    list.replaceChildren(...rows.map(({row}) => row));
+    rows.sort((a, b) => nameOrder.compare(a.name, b.name) || a.id.localeCompare(b.id));
+    const online = ({badge}) => badge.dataset.presence === "online";
+    list.replaceChildren(...rows.filter(online).map(({row}) => row));
+    const rest = rows.filter((entry) => !online(entry));
+    inactive.replaceChildren(...rest.map(({row}) => row));
+    showInactiveTeam(rest.length);
   };
   reorder();
   scheduleExpiry(list, () => {
