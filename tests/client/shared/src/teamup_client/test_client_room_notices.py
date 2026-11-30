@@ -401,6 +401,12 @@ def test_notice_recorded_behind_a_returned_event_is_returned_once(tmp_path):
         store.mark_delivered("resumed", [7], after=10)
         assert store.page("resumed", 10, 25) == []
 
+        # Repeating a cursor, or an earlier one, changes nothing on disk.
+        written = connection.total_changes
+        store.mark_delivered("resumed", [], after=10)
+        store.mark_delivered("resumed", [], after=4)
+        assert connection.total_changes == written
+
         # A cursor past the last possible event names no position to remember.
         for beyond in (2**63 - 1, 2**64):
             assert store.page("beyond", beyond, 25) == []

@@ -502,7 +502,9 @@ class NoticeStore:
                     """
                     INSERT INTO feed_positions (binding_scope, returned_through) VALUES (?, ?)
                     ON CONFLICT (binding_scope) DO UPDATE
-                    SET returned_through = max(returned_through, excluded.returned_through)
+                    SET returned_through = excluded.returned_through
+                    -- An idle poll repeats its cursor and must not cost a disk write.
+                    WHERE excluded.returned_through > returned_through
                     """,
                     (scope, max([after, *event_ids])),
                 )
