@@ -1,6 +1,6 @@
 import {renderSessionChoices} from "./console-members.js";
 
-export function roomBoard({get, request, roomCommandError}) {
+export function roomBoard({get, request, roomCommandError, readOnly = () => false}) {
   const toggle = get("board-toggle");
   const panel = get("board-panel");
   const chooser = get("board-session");
@@ -62,7 +62,7 @@ export function roomBoard({get, request, roomCommandError}) {
   }
 
   async function refresh() {
-    if (!viewer || panel.hidden || pending || editingVersion !== null) return;
+    if (readOnly() || !viewer || panel.hidden || pending || editingVersion !== null) return;
     const read = pending = Symbol();
     edit.disabled = true;
     if (!board || board.version < viewer.current) feedback.textContent = "Loading board…";
@@ -124,7 +124,7 @@ export function roomBoard({get, request, roomCommandError}) {
     select(sessions.find(({id}) => id === chooser.value) ?? null);
   });
   edit.addEventListener("click", () => {
-    if (board?.can_edit !== true || pending) return;
+    if (readOnly() || board?.can_edit !== true || pending) return;
     editingVersion = board.version;
     get("board-edit-version").textContent = "Editing version " + editingVersion;
     rules.value = board.rules;

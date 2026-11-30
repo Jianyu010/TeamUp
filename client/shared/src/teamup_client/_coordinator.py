@@ -8,6 +8,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
+from random import uniform
 
 from ._catch_up import Backlog, Contact, catch_up_notice, select_rooms
 from ._config import Binding, owner_key
@@ -52,6 +53,9 @@ PRESENCE_INTERVAL = 15
 # Spacing between early heartbeats sent because the reachability report changed.
 REACHABILITY_RENEWAL_SPACING = 1
 TASK_REMINDER_POLL_INTERVAL = 1
+MEMBER_REJECTION_RETRY_SECONDS = 5
+MEMBER_REJECTION_MAX_RETRY_SECONDS = 60
+MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identity_changed"})
 
 
 def _profile_text(value, limit):
@@ -396,6 +400,7 @@ class Coordinator:
         self._watching = False
         self._sessions: dict[tuple[str, str], Session] = {}
         self._revision = 0
+        self._room_revision = 0
         self._retired = notices.retired_sessions(self._state_profile)
         self._authorized_legacy_archives: set[str] = set()
         self._pending_retirements: dict[tuple[str, str], tuple[Session, dict]] = {}
@@ -652,6 +657,7 @@ class Coordinator:
         self._room_invalidator = invalidate
 
     def _invalidate_rooms(self, session, room_id=None):
+        self._room_revision += 1
         if self._room_invalidator is not None and session.member_id is not None:
             self._room_invalidator(self._binding_snapshot(session), room_id)
 
@@ -967,8 +973,10 @@ class Coordinator:
         # same approved session. Work with a captured actor must match exactly.
         self._require_binding(session, revision)
         if method == "ack_board":
+            self._room_revision += 1
             session.inbox_changed.set()
         elif method in ("create_room", "create_linked_room", "join_room"):
+            self._room_revision += 1
             self._remember_room(session.scope, result)
         elif method == "leave_room":
             self._room_access_ended(session, params["room_id"])
@@ -1410,6 +1418,10 @@ class Coordinator:
                 session.reachability_changed.set()
         return {"state": "ready", "enabled": enabled}
 
+    def console_workspace_revision(self) -> int:
+        """Identify locally observed changes that require a fresh Workspace inventory."""
+        return self._revision + self._room_revision
+
     def console_bindings_pending(self) -> bool:
         return any(
             session.member_id is not None and not session.identity_ready.is_set()
@@ -1565,7 +1577,9 @@ class Coordinator:
 
     async def _watch(self, binding, session):
         delay = 0.25
+        rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
         while True:
+            rejected = False
             try:
                 if self._suspended(session):
                     await self._sync_retirement(session)
@@ -1575,18 +1589,30 @@ class Coordinator:
                         await self._watch_stream(binding, session, lines)
                     delay = 0.25
             except ClientError as exc:
+                rejected = exc.code in MEMBER_REJECTIONS
                 if exc.code == "not_registered" and session.member_id is not None:
                     self._suspend_binding(session, inconsistent=session.inconsistent)
             except (OSError, OverflowError, sqlite3.Error):
                 pass
             if session.identity in self._retired:
                 return
+            wait = delay
+            if rejected:
+                wait = rejected_delay
+                if rejected_delay > MEMBER_REJECTION_RETRY_SECONDS:
+                    wait = uniform(rejected_delay * 0.8, rejected_delay)
+            else:
+                rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
             try:
-                async with asyncio.timeout(delay):
+                async with asyncio.timeout(wait):
                     await session.registered.wait()
-                    delay = 0.25
+                delay = 0.25
+                rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
             except TimeoutError:
-                delay = min(delay * 2, 5)
+                if rejected:
+                    rejected_delay = min(rejected_delay * 2, MEMBER_REJECTION_MAX_RETRY_SECONDS)
+                else:
+                    delay = min(delay * 2, 5)
             session.registered.clear()
 
     async def _watch_stream(self, binding, session, lines):

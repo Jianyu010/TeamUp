@@ -401,3 +401,28 @@ test("room roster rows carry the liveness flag and the last check-in", async (t)
   assert.match(checkIn.textContent, /Parsing logs$/);
   assert.equal(button("b").children.some((child) => child.className === "liveness-flag"), false);
 });
+
+
+test("a transient roster failure preserves names and removes live actions until revalidation", async (t) => {
+  const ready = {state: "ready", members: [member("reader", "online")]};
+  let result = ready;
+  const roster = room(t, [], [], {
+    read: async () => result,
+    actionFor: () => ({kind: "leave"}),
+  });
+  await roster.refresh();
+  assert.ok(roster.action("reader"));
+
+  result = {state: "unavailable"};
+  await roster.refresh();
+  assert.deepEqual(roster.orderedIds(), ["reader"]);
+  assert.equal(roster.action("reader"), undefined);
+
+  result = ready;
+  await roster.refresh();
+  assert.ok(roster.action("reader"));
+
+  result = {state: "not_found", members: []};
+  await roster.refresh();
+  assert.deepEqual(roster.orderedIds(), []);
+});

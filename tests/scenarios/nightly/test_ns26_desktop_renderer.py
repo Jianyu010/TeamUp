@@ -116,10 +116,15 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         "session": "reader", "current": 1, "acknowledged": 1,
         "membership_id": "join", "active_task": False,
     }
+    teammate = {**member, "id": "teammate", "member_id": "teammate", "label": "Teammate"}
+    teammate_join = {**membership, "session": "teammate", "membership_id": "join-teammate"}
+    teammate_left = False
     phase = "connecting"
     workspace_requests = []
     held = []
     available = False
+    hold_roster = False
+    held_roster = []
     task = {
         "task_id": "task", "title": "Saved task", "task_number": "1",
         "participant_member_ids": [], "addressed_member_ids": [], "visible_to": ["reader"],
@@ -134,16 +139,21 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         params = parse_qs(url.query)
         match url.path:
             case "/api/workspace":
-                workspace_requests.append(phase)
+                workspace_requests.append((phase, params))
                 if phase == "offline_expired":
                     route.fulfill(status=409, json={"state": "sign_in_required", "reason": phase})
                     return
                 respond(route, {
-                    "connection": "connecting" if phase == "renewing" else phase,
-                    "reauthenticate": phase == "renewing", "sessions": [member], "directory_available": True,
-                    "rooms": [{"id": ROOM, "name": "Saved room", "memberships": [membership]}],
-                    **({"last_synced_at": 100, "offline_expires_at": int(time.time()) + 120}
-                       if phase != "live" else {}),
+                    "connection": "connecting" if phase in {"renewing", "pane_cached"} else "live"
+                    if phase == "pane_unavailable" else phase,
+                    "reauthenticate": phase == "renewing", "sessions": [member, teammate],
+                    "directory_available": True,
+                    "rooms": [{
+                        "id": ROOM, "name": "Saved room",
+                        "memberships": [membership] if teammate_left else [membership, teammate_join],
+                    }],
+                    "last_synced_at": 100, "offline_expires_at": int(time.time()) + 120,
+                    "workspace_poll_supported": True,
                 })
             case "/api/room":
                 if "before" in params or "after" in params:
@@ -153,8 +163,22 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
                     "state": "ready", "board": membership, "older": "1",
                     "messages": [{"id": "1", "sender": "Reader", "text": "Saved message"}],
                 })
+            case "/api/room-members":
+                if hold_roster:
+                    held_roster.append(route)
+                elif phase == "live":
+                    respond(route, {
+                        "state": "ready", "current": 1, "history_policy": "retained",
+                        "members": [{"id": "reader", "role": "Reader", "acknowledged": 1}],
+                    })
+                else:
+                    respond(route, {"state": "unavailable"})
             case "/api/tasks":
-                if phase == "live" and not available:
+                if phase == "pane_unavailable":
+                    route.fulfill(status=503, json={"state": "unavailable"})
+                elif phase == "pane_cached":
+                    respond(route, {"state": "ready", "tasks": [task], "next_after": None, "cached": True})
+                elif phase == "live" and not available:
                     held.append(route)
                 elif phase == "live":
                     respond(route, {"state": "ready", "tasks": [{**task, "title": "Current task"}], "next_after": None})
@@ -192,6 +216,8 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
                 break
             page.wait_for_timeout(100)
         assert len(workspace_requests) >= 3
+        assert workspace_requests[0][1] == {}
+        assert workspace_requests[1][1] == {"poll": ["1"]}
         expect(page.locator("#messages")).to_contain_text("Saved message")
         page.locator("#older").click()
         expect(page.locator("#older")).to_be_hidden()
@@ -220,15 +246,61 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
             page.wait_for_timeout(100)
         assert held
         expect(connection).to_have_text("Updating")
+        expect(page.locator("#task-lanes")).to_contain_text("Saved task")
         first_attempt = held[:]
+        page.locator("#finished-tasks").click()
+        page.wait_for_timeout(100)
+        for route in held[len(first_attempt):]:
+            respond(route, {"state": "ready", "tasks": [task], "next_after": None, "cached": True})
         for route in first_attempt:
             respond(route, {"state": "unavailable"})
         expect(connection).to_have_text("Connecting")
+        expect(page.locator("#task-lanes")).to_contain_text("Saved task")
         available = True
-        for route in held[len(first_attempt):]:
-            respond(route, {"state": "ready", "tasks": [{**task, "title": "Current task"}], "next_after": None})
         expect(connection).to_have_text("Live")
         expect(page.locator("#task-lanes")).to_contain_text("Current task")
+        expect(page.locator("#roster")).to_contain_text("Reader")
+        page.locator("#finished-tasks").click()
+        page.locator("#task-lanes .task-card summary").filter(has_text="Current task").click()
+        join = page.get_by_role("button", name="Join task")
+        expect(join).to_be_visible()
+
+        phase = "pane_unavailable"
+        hold_roster = True
+        page.evaluate('window.dispatchEvent(new Event("focus"))')
+        expect(page.locator("#task-status")).to_contain_text("Refresh delayed")
+        expect(page.locator("#task-lanes")).to_contain_text("Current task")
+        expect(join).to_be_hidden()
+
+        phase = "pane_cached"
+        page.locator("#finished-tasks").click()
+        expect(connection).to_have_text("Connecting", timeout=3000)
+        expect(page.locator("#roster")).to_contain_text("Reader")
+        expect(page.locator("#roster-status")).to_contain_text("Last loaded")
+        assert held_roster
+        hold_roster = False
+        for route in held_roster:
+            respond(route, {"state": "not_found", "members": []})
+        expect(page.locator("#roster")).not_to_contain_text("Reader")
+
+        phase = "live"
+        available = False
+        teammate_left = True
+        held.clear()
+        previous_requests = len(workspace_requests)
+        page.evaluate('window.dispatchEvent(new Event("focus"))')
+        expect(connection).to_have_text("Updating")
+        assert any(not query for _, query in workspace_requests[previous_requests:])
+        expect(page.locator("#task-lanes")).not_to_contain_text("Saved task")
+        for _ in range(30):
+            if held:
+                break
+            page.wait_for_timeout(100)
+        assert held
+        for route in held:
+            respond(route, {"state": "ready", "tasks": [], "next_after": None})
+        available = True
+        expect(connection).to_have_text("Live")
 
         phase = "offline_expired"
         dialog = page.get_by_role("dialog", name="Offline access expired")

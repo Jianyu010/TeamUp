@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {readTranscript} from "../../../../../../client/shared/src/teamup_client/console/console-history.mjs";
+import {readSavedTranscript, readTranscript} from "../../../../../../client/shared/src/teamup_client/console/console-history.mjs";
 
 test("older pages and polls preserve survivors under a stable expiration watermark", async () => {
   const base = 90071992547409920n;
@@ -138,19 +138,26 @@ test("continuous traffic does not prevent an older page from being checked again
 });
 
 test("saved chats never use live revalidation and retain pages when the cache ends", async () => {
-  const history = await import("../../../../../../client/shared/src/teamup_client/console/console-history.mjs");
   const board = {current: 1, acknowledged: 1};
   const page = {state: "ready", messages: [{id: "30"}], older: "30", board};
-  const saved = await history.readSavedTranscript(null, undefined, async (cursor) => {
+  const saved = await readSavedTranscript(null, undefined, async (cursor) => {
     assert.deepEqual(cursor, {});
     return page;
   });
-  await history.readSavedTranscript(saved.page, undefined, () => assert.fail("No live probe offline"));
-  const older = await history.readSavedTranscript(saved.page, "30", async (cursor) => {
+  await readSavedTranscript(saved.page, undefined, () => assert.fail("No live probe offline"));
+  const older = await readSavedTranscript(saved.page, "30", async (cursor) => {
     assert.deepEqual(cursor, {before: "30"});
     return {state: "ready", messages: [{id: "20"}], older: "20", board};
   });
-  const missing = await history.readSavedTranscript(older.page, "20", async () => ({state: "unavailable"}));
+  const missing = await readSavedTranscript(older.page, "20", async () => ({state: "unavailable"}));
   assert.deepEqual(missing.page.messages.map(({id}) => id), ["20", "30"]);
   assert.equal(missing.page.older, null);
+});
+
+
+test("a denied older chat read clears the displayed transcript", async () => {
+  const previous = {state: "ready", board: {membership_id: "join"}, messages: [{id: "30"}], older: "30"};
+  const denied = {state: "membership_changed", messages: []};
+  const page = await readSavedTranscript(previous, "30", async () => denied);
+  assert.deepEqual(page, {page: denied, reset: true});
 });

@@ -78,6 +78,7 @@ export function taskPanel(context) {
     signature = "";
     busy = false;
     pending = false;
+    delete lanes.dataset.stale;
     selectedLane = "Available";
     expanded.clear();
     drafts.clear();
@@ -85,7 +86,7 @@ export function taskPanel(context) {
     status.textContent = "";
   }
 
-  async function refresh({force = false} = {}) {
+  async function refresh({force = false, revalidate = false} = {}) {
     if (!context.active() || (!force && (busy || pending || document.activeElement?.matches("#task-board textarea")))) return;
     const room = context.room();
     const view = finished ? "finished" : "open";
@@ -98,8 +99,12 @@ export function taskPanel(context) {
       for (let index = 0; index < pages; index++) {
         const result = await context.request("/api/tasks", {room, status: view, after: next});
         if (request !== sequence || room !== context.room()) return;
+        if (revalidate && result.cached) {
+          problem = "unavailable";
+          break;
+        }
         if (result.state !== "ready") {
-          if (context.readOnly?.() && index > 0) {
+          if (result.state === "unavailable" && !revalidate && context.readOnly?.() && index > 0) {
             pages = index;
             next = null;
             break;
@@ -111,12 +116,19 @@ export function taskPanel(context) {
         next = result.next_after;
         if (next === null) break;
       }
-    } catch {
-      problem = "unavailable";
+    } catch (error) {
+      problem = error.message === "connection" || error.message === "connection_changed"
+        ? "unavailable" : "unauthorized";
     } finally {
       if (request === sequence) pending = false;
     }
     if (request !== sequence || room !== context.room() || !context.active()) return;
+    if (problem === "unavailable" && signature) {
+      lanes.dataset.stale = "true";
+      status.textContent = "Showing last loaded tasks · Refresh delayed";
+      return false;
+    }
+    delete lanes.dataset.stale;
     if (problem) {
       lanes.replaceChildren();
       signature = "";
@@ -131,18 +143,18 @@ export function taskPanel(context) {
     const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
     const key = JSON.stringify([finished, actor?.id, actor?.member_id, sessionMembers, data]);
     more.hidden = next === null;
+    if (!busy) status.textContent = "";
     if (key === signature && !force) return true;
     signature = key;
-    if (!busy) status.textContent = "";
     render(data, sessions, actor);
     return true;
   }
 
-  function changeActor() {
+  function changeActor({revalidate = false} = {}) {
     lanes.replaceChildren();
     signature = "";
     status.textContent = "";
-    return refresh({force: true});
+    return refresh({force: true, revalidate});
   }
 
   function render(items, sessions, actor) {
@@ -354,7 +366,7 @@ export function taskPanel(context) {
     const room = context.room();
     const current = () => context.active() && room === context.room() &&
       actor.id === context.actor()?.id && actor.member_id === context.actor()?.member_id;
-    if (busy || !current() || task.room_id !== room) return;
+    if (busy || context.readOnly?.() || lanes.dataset.stale || !current() || task.room_id !== room) return;
     busy = true;
     status.textContent = "Saving…";
     try {
