@@ -216,6 +216,7 @@ def test_jobs_verify_live_version_or_restore_previous_release(
 
     def stop():
         nonlocal current_version
+        assert service.jobs.load()["notice_lead_approved"] is True
         events.append("stop")
         current_version = None
 
@@ -390,3 +391,274 @@ def test_malformed_loopback_http_counts_as_unhealthy(configuration):
             assert worker.Worker(config, architecture=ARCH).host.version() is None
         finally:
             thread.join()
+
+
+def _planned_job(service, settings, entry):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    candidate = settings.install_root / "releases" / "candidate"
+    candidate.mkdir()
+    return {
+        "job_id": str(uuid.uuid4()),
+        "state": "planned",
+        "starts_at": (now - timedelta(seconds=1)).isoformat(),
+        "ends_at": (now + timedelta(minutes=1)).isoformat(),
+        "candidate": str(candidate),
+        "previous_release": str(service.host.current_release()),
+        "release": artifact.identity(entry),
+        "previous_version": PREVIOUS_VERSION,
+        "observed_version": PREVIOUS_VERSION,
+        "failure": None,
+        "asset": entry,
+    }
+
+
+def test_unapproved_lead_is_reconciled_after_worker_restart(configuration, monkeypatch):
+    settings, _, entry = configuration
+    original = worker.Worker(settings, architecture=ARCH)
+    job = _planned_job(original, settings, entry)
+    # The old worker persisted acknowledgment before checking the remaining lead.
+    original.jobs.save(dict(job, announced=True, announcement_attempted=True))
+    restarted = worker.Worker(settings, architecture=ARCH)
+    calls = []
+    monkeypatch.setattr(
+        restarted.host,
+        "announce",
+        lambda job: calls.append(("announce", job["job_id"])),
+    )
+    monkeypatch.setattr(
+        restarted.host,
+        "finish",
+        lambda job, outcome: calls.append((outcome, job["job_id"])),
+    )
+    monkeypatch.setattr(restarted.host, "version", lambda: PREVIOUS_VERSION)
+    monkeypatch.setattr(
+        restarted.host, "stop", lambda: pytest.fail("unsafe early stop")
+    )
+
+    restarted.run_pending()
+
+    assert calls == [("announce", job["job_id"]), ("failed", job["job_id"])]
+    assert (
+        restarted.request({"operation": "status"})["job"]["failure"] == "notice_failed"
+    )
+
+
+def test_ambiguous_announcement_is_finished_under_the_same_job(
+    configuration, monkeypatch
+):
+    settings, _, entry = configuration
+    service = worker.Worker(settings, architecture=ARCH)
+    job = _planned_job(service, settings, entry)
+    service.jobs.save(job)
+    notices = {}
+
+    def announce(job):
+        notices[job["job_id"]] = None
+        raise worker.HostFailure("notice_failed")
+
+    def finish(job, outcome):
+        notices[job["job_id"]] = outcome
+
+    monkeypatch.setattr(service.host, "announce", announce)
+    monkeypatch.setattr(service.host, "finish", finish)
+    monkeypatch.setattr(
+        service.host, "stop", lambda: pytest.fail("stop before acknowledgment")
+    )
+
+    service.run_pending()
+
+    latest = service.jobs.load()
+    assert latest["announcement_attempted"] is True
+    assert not latest.get("notice_lead_approved", False)
+    assert latest["state"] == "failed"
+    assert notices == {job["job_id"]: "failed"}
+
+
+def _fixture_wheel(directory, name, version, *, requires=""):
+    from zipfile import ZipFile
+
+    module = name.replace("-", "_")
+    prefix = f"{module}-{version}"
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requires}"
+    files = {
+        f"{module}/__init__.py": f"version = {version!r}\n",
+        f"{prefix}.dist-info/METADATA": metadata,
+        f"{prefix}.dist-info/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record = f"{prefix}.dist-info/RECORD"
+    files[record] = "".join(f"{name},,\n" for name in (*files, record))
+    path = directory / f"{prefix}-py3-none-any.whl"
+    with ZipFile(path, "w") as wheel:
+        for member, data in files.items():
+            wheel.writestr(member, data)
+    return path
+
+
+@pytest.mark.parametrize("reference", ["resolver_env", "wheel_metadata"])
+def test_candidate_only_installs_verified_wheels(configuration, monkeypatch, reference):
+    import shutil
+    import subprocess
+    import sys
+    from dataclasses import replace
+
+    settings, old_bundle, entry = configuration
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the offline installer test")
+    host = worker.Worker(
+        replace(settings, uv=uv, python=sys.executable), architecture=ARCH
+    ).host
+    verified = old_bundle.parent / "verified"
+    verified.mkdir()
+    other = old_bundle.parent / "outside-bundle"
+    other.mkdir()
+    external = _fixture_wheel(other, "teamup-test-dependency", "9.0.0")
+    override = other / "override.txt"
+    override.write_text(f"teamup-test-dependency @ {external.as_uri()}\n")
+    cache = other / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("UV_CACHE_DIR", str(cache))
+    monkeypatch.setenv("UV_LINK_MODE", "hardlink")
+    if reference == "resolver_env":
+        monkeypatch.setenv("UV_OVERRIDE", str(override))
+        requires = "teamup-test-dependency>=1"
+    else:
+        requires = f"teamup-test-dependency @ {external.as_uri()}"
+    _fixture_wheel(verified, "teamup-test-dependency", "1.0.0")
+    server = _fixture_wheel(
+        verified, "teamup-server", VERSION, requires=f"Requires-Dist: {requires}\n"
+    )
+    old_bundle.unlink()
+    runtime = f"{sys.version_info.major}.{sys.version_info.minor}"
+    bundle = artifact.package(
+        VERSION, COMMIT, ARCH, runtime, server, verified, old_bundle.parent
+    )
+    entry.update(
+        sha256=hashlib.sha256(bundle.read_bytes()).hexdigest(),
+        size_bytes=bundle.stat().st_size,
+    )
+    installed = []
+
+    def check_environment(executable, *_args):
+        dependency = subprocess.check_output(
+            [
+                executable.with_name("python"),
+                "-I",
+                "-c",
+                "import teamup_test_dependency as dep; print(dep.version)",
+            ],
+            text=True,
+        )
+        installed.append(dependency.strip())
+
+    monkeypatch.setattr(host, "_smoke", check_environment)
+
+    host.stage({"job_id": str(uuid.uuid4()), "asset": entry})
+
+    assert installed == ["1.0.0"]
+    assert not list(cache.iterdir())
+
+
+def test_recovery_guard_blocks_auto_start_after_worker_dies(configuration, monkeypatch):
+    import shutil
+    import subprocess
+    import sys
+    import time
+    from dataclasses import asdict, replace
+
+    settings, _, entry = configuration
+    settings = replace(settings, stop_command=(sys.executable, "-c", "pass"))
+    service = worker.Worker(settings, architecture=ARCH)
+    job = _planned_job(service, settings, entry)
+    job.update(state="restarting", phase="switching")
+    job["snapshot_digest"] = service.host.take_recovery_snapshot(job)
+    service.host.switch(Path(job["candidate"]))
+    service.jobs.save(job)
+    with sqlite3.connect(settings.database) as connection:
+        connection.execute("INSERT INTO records VALUES ('candidate')")
+    config = settings.state_dir / "test-worker.json"
+    config.write_text(json.dumps(asdict(settings), default=str))
+    reached = settings.state_dir / "after-restore"
+    code = """
+import sys
+from pathlib import Path
+from threading import Event
+from scripts.ops.server_update.host import UpdateConfig
+from scripts.ops.server_update.worker import Worker
+
+worker = Worker(UpdateConfig.read(Path(sys.argv[1])))
+def crash_point(_release):
+    Path(sys.argv[2]).touch()
+    Event().wait()
+worker.host.switch = crash_point
+worker.run_pending()
+"""
+    process = subprocess.Popen([sys.executable, "-c", code, config, reached])
+    try:
+        deadline = time.monotonic() + 8
+        while (
+            not reached.exists()
+            and process.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.025)
+        assert reached.exists(), (
+            "worker did not reach restored database before pointer switch"
+        )
+        assert service.host.current_release() == Path(job["candidate"])
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+
+    guard = settings.state_dir / "recovery.pending"
+    auto_start = [shutil.which("test"), "!", "-e", guard]
+    assert subprocess.run(auto_start, check=False).returncode == 1
+    restarted = worker.Worker(settings, architecture=ARCH)
+
+    def start():
+        subprocess.run(auto_start, check=True)
+        assert restarted.host.current_release() == Path(job["previous_release"])
+        with sqlite3.connect(settings.database) as connection:
+            assert connection.execute("SELECT * FROM records").fetchall() == [
+                ("before",)
+            ]
+
+    monkeypatch.setattr(restarted.host, "start", start)
+    monkeypatch.setattr(restarted.host, "verify", lambda _: None)
+    restarted.run_pending()
+
+    assert restarted.jobs.load()["state"] == "rolled_back"
+    assert not guard.exists()
+
+
+def test_recovery_ready_resumes_start_without_replacing_data(
+    configuration, monkeypatch
+):
+    settings, _, entry = configuration
+    service = worker.Worker(settings, architecture=ARCH)
+    job = _planned_job(service, settings, entry)
+    job.update(
+        state="restarting",
+        phase="recovery_ready",
+        restore_database=True,
+        failure="health_failed",
+    )
+    service.jobs.save(job)
+    service.host.arm_recovery_guard(job)
+    monkeypatch.setattr(service.host, "stop", lambda: pytest.fail("repeated recovery"))
+    monkeypatch.setattr(
+        service.host,
+        "restore_recovery_snapshot",
+        lambda _: pytest.fail("repeated restoration"),
+    )
+
+    def start():
+        assert not service.host.recovery_guard.exists()
+
+    monkeypatch.setattr(service.host, "start", start)
+    monkeypatch.setattr(service.host, "verify", lambda _: None)
+    service.run_pending()
+
+    assert service.jobs.load()["state"] == "rolled_back"

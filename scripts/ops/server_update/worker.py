@@ -258,7 +258,8 @@ class Worker:
                 )
 
             stage = "notice_failed"
-            if not job.get("announced", False):
+            if not job.get("notice_lead_approved", False):
+                self._save(job, announcement_attempted=True)
                 try:
                     self.host.announce(job)
                 except HostFailure as exc:
@@ -266,11 +267,11 @@ class Worker:
                         raise
                     # The first invocation may have committed before its reply timed out.
                     self.host.announce(job)
-                self._save(job, announced=True)
                 if datetime.fromisoformat(job["starts_at"]) - datetime.now(
                     UTC
                 ) < timedelta(seconds=self.config.notice_lead_seconds):
                     raise HostFailure("notice_failed")
+                self._save(job, notice_lead_approved=True)
             wait_for_notice(job["starts_at"])
             if datetime.now(UTC) >= datetime.fromisoformat(job["ends_at"]):
                 raise HostFailure("notice_failed")
@@ -333,20 +334,24 @@ class Worker:
                 self.host.record_release(job)
                 self._terminal(job, "completed")
                 return
-            restore = job["phase"] == "recovering" and job["restore_database"]
-            restore = restore or current == candidate
-            if current not in (previous, candidate):
-                raise ValueError("current moved outside the interrupted job")
-            self._save(
-                job,
-                phase="recovering",
-                restore_database=restore,
-                failure=job["failure"] or failure,
-            )
-            self.host.stop()
-            if restore:
-                self.host.restore_recovery_snapshot(job)
-            self.host.switch(previous)
+            if job["phase"] != "recovery_ready":
+                if current not in (previous, candidate):
+                    raise ValueError("current moved outside the interrupted job")
+                restore = current == candidate or job.get("restore_database", False)
+                self._save(
+                    job,
+                    phase="recovering",
+                    restore_database=restore,
+                    failure=job["failure"] or failure,
+                )
+                self.host.arm_recovery_guard(job)
+                self.host.stop()
+                if restore:
+                    self.host.restore_recovery_snapshot(job)
+                self.host.switch(previous)
+                self.host.check_prepared_recovery(job)
+                self._save(job, phase="recovery_ready")
+            self.host.release_recovery_guard(job)
             self.host.start()
             self.host.verify(job["previous_version"])
         except (
@@ -378,7 +383,8 @@ class Worker:
             state=state,
             failure=failure,
             observed_version=observed_version,
-            pending_notice=job.get("announced", False),
+            pending_notice=job.get("announcement_attempted", False)
+            or job.get("announced", False),
         )
         self._finish_notice(job)
 

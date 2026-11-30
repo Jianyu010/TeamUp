@@ -25,13 +25,7 @@ from . import artifact
 
 LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
-_SMOKE_ENV_EXCLUDE = {
-    "TEAMUP_ENROLLMENT_KEYS",
-    "TEAMUP_SERVER_UPDATE_SOCKET",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "VIRTUAL_ENV",
-}
+_STAGING_ENVIRONMENT = {"PATH": os.defpath}
 
 
 class HostFailure(Exception):
@@ -186,6 +180,7 @@ class Host:
         self.config = config
         self.releases = config.install_root / "releases"
         self.current = config.install_root / "current"
+        self.recovery_guard = config.state_dir / "recovery.pending"
         self.health_address = _health_address(config.health_url)
 
     def ensure_paths(self, *, recovering_database: bool = False) -> None:
@@ -271,11 +266,7 @@ class Host:
         release = (
             self.releases.resolve() / f"{asset['commit'][:12]}-{asset['sha256'][:12]}"
         )
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in _SMOKE_ENV_EXCLUDE
-        }
+        env = _STAGING_ENVIRONMENT
         runtime = self._run(
             [
                 config.python,
@@ -308,6 +299,7 @@ class Host:
                         "venv",
                         "--offline",
                         "--no-config",
+                        "--no-cache",
                         "--no-python-downloads",
                         "--python",
                         config.python,
@@ -323,14 +315,32 @@ class Host:
                         "install",
                         "--offline",
                         "--no-config",
+                        "--no-cache",
                         "--no-index",
+                        "--no-python-downloads",
+                        "--no-deps",
                         "--only-binary",
                         ":all:",
-                        "--find-links",
-                        wheel.parent,
+                        "--link-mode",
+                        "copy",
                         "--python",
                         venv / "bin/python",
-                        wheel,
+                        *sorted(wheel.parent.glob("*.whl")),
+                    ],
+                    code="stage_failed",
+                    env=env,
+                )
+                self._run(
+                    [
+                        config.uv,
+                        "pip",
+                        "check",
+                        "--offline",
+                        "--no-config",
+                        "--no-cache",
+                        "--no-python-downloads",
+                        "--python",
+                        venv / "bin/python",
                     ],
                     code="stage_failed",
                     env=env,
@@ -397,7 +407,8 @@ class Host:
         )
 
     def finish(self, job: dict, outcome: str) -> None:
-        self._notice("finish", "--id", job["job_id"], "--outcome", outcome)
+        absence = [] if job.get("notice_lead_approved", False) else ["--if-present"]
+        self._notice("finish", "--id", job["job_id"], "--outcome", outcome, *absence)
 
     def _notice(self, *args: str) -> None:
         self._run(
@@ -411,6 +422,31 @@ class Host:
             code="notice_failed",
             output=True,
         )
+
+    def arm_recovery_guard(self, job: dict) -> None:
+        self._check_guard_owner(job)
+        _write_text(self.recovery_guard, job["job_id"] + "\n")
+
+    def _check_guard_owner(self, job: dict) -> None:
+        if (
+            self.recovery_guard.exists()
+            and self.recovery_guard.read_text().strip() != job["job_id"]
+        ):
+            raise ValueError("recovery guard belongs to a different deployment")
+
+    def check_prepared_recovery(self, job: dict) -> None:
+        if (
+            self.current_release() != Path(job["previous_release"])
+            or not self.config.database.is_file()
+            or self.config.database.is_symlink()
+        ):
+            raise ValueError("previous release or recovered database is unavailable")
+
+    def release_recovery_guard(self, job: dict) -> None:
+        self._check_guard_owner(job)
+        self.check_prepared_recovery(job)
+        self.recovery_guard.unlink(missing_ok=True)
+        fsync_directory(self.recovery_guard.parent)
 
     def take_recovery_snapshot(self, job: dict) -> str:
         path = self.config.state_dir / job["job_id"] / "quiesced.sqlite3"
