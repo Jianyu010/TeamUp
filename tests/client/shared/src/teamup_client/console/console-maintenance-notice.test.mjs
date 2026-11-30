@@ -47,3 +47,18 @@ test("unsupported and unauthorized reads clear the projected notice", () => {
     assert.equal(display.observe({state}, now), null);
   }
 });
+
+
+test("a rollback to an older Server retains only previously observed unexpired state", () => {
+  const display = maintenanceNoticeState();
+  const older = {state: "unsupported", reason: "server_route_missing"};
+  assert.equal(display.observe(older, now), null);
+  display.observe(pending, now);
+  display.dismiss();
+  assert.deepEqual(display.observe(older, now), {...notice, popup: false});
+  assert.equal(display.observe(older, expires), null);
+  const outcome = {...notice, outcome: "completed", finished_at: "2026-11-30T12:03:00Z"};
+  display.observe({state: "ready", notice: outcome}, now);
+  assert.deepEqual(display.observe(older, now), {...outcome, popup: false});
+  assert.equal(display.observe({state: "unauthorized"}, now), null);
+});

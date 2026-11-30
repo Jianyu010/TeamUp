@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import OUTCOMES, MaintenanceNotices, MaintenanceNoticesUnavailable
+from . import OUTCOMES, MaintenanceNotices, MaintenanceNoticesUnavailable, Notice
 
 
 def main(arguments: list[str]) -> None:
@@ -21,13 +21,15 @@ def main(arguments: list[str]) -> None:
     finish = commands.add_parser("finish")
     finish.add_argument("--id", required=True)
     finish.add_argument("--outcome", required=True, choices=OUTCOMES)
+    finish.add_argument("--if-present", action="store_true")
     args = parser.parse_args(arguments)
     notices = MaintenanceNotices(args.db)
+    notice: Notice | None
     try:
         if args.command == "announce":
             notice = notices.announce(args.id, args.starts_at, args.ends_at, args.message)
         else:
-            notice = notices.finish(args.id, args.outcome)
+            notice = notices.finish(args.id, args.outcome, if_present=args.if_present)
     except (ValueError, MaintenanceNoticesUnavailable) as exc:
         parser.error(str(exc))
     print(json.dumps({"notice": notice}))

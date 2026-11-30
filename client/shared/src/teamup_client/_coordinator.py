@@ -1384,10 +1384,16 @@ class Coordinator:
                 "GET", "/maintenance-notice", token, member_auth=False
             )
         except ClientError as error:
-            state = {"not_found": "unsupported", "unauthorized": "unauthorized"}.get(
-                error.code, "unavailable"
-            )
-            return {"state": state}
+            if error.code == "not_found":
+                try:
+                    await self._upstream.request(
+                        "GET", "/auth/capabilities", token, member_auth=False,
+                    )
+                except ClientError as account_error:
+                    error = account_error
+                else:
+                    return {"state": "unsupported", "reason": "server_route_missing"}
+            return {"state": "unauthorized" if error.code == "unauthorized" else "unavailable"}
         if "notice" not in result:
             return {"state": "unavailable"}
         notice = result["notice"]

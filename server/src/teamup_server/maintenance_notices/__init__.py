@@ -3,6 +3,7 @@
 import os
 import re
 import sqlite3
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ _TIMESTAMP = re.compile(
 )
 _COLUMNS = "id, starts_at, ends_at, message, outcome, finished_at, expires_at"
 _SELECT = f"SELECT {_COLUMNS} FROM maintenance_notices"
+_JOURNAL_SUFFIXES = ("-journal", "-wal", "-shm")
 
 
 class Notice(TypedDict):
@@ -53,6 +55,59 @@ def _validate_id(notice_id: str) -> None:
         raise ValueError("Use 1–128 letters, digits, dots, underscores or hyphens for the notice ID.")
 
 
+def _trusted_directory(path: Path, user: int) -> Path:
+    links = 0
+
+    def resolve(absolute: Path) -> Path:
+        nonlocal links
+        directory = Path(absolute.anchor)
+        for part in absolute.parts[1:]:
+            if part == "..":
+                directory = directory.parent
+                continue
+            child = directory / part
+            info = child.lstat()
+            if info.st_uid not in (0, user):
+                raise MaintenanceNoticesUnavailable("Maintenance notice directory has an untrusted owner.")
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:
+                    raise MaintenanceNoticesUnavailable("Maintenance notice directory has too many aliases.")
+                directory = resolve(directory / os.readlink(child))
+            elif not stat.S_ISDIR(info.st_mode) or (
+                info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            ):
+                raise MaintenanceNoticesUnavailable("Maintenance notice path includes an unsafe directory.")
+            else:
+                directory = child
+        return directory
+
+    directory = resolve(path)
+    info = directory.lstat()
+    if info.st_uid != user or info.st_mode & 0o022:
+        raise MaintenanceNoticesUnavailable(
+            "The maintenance notice directory must be writable only by the Server service identity."
+        )
+    return directory
+
+
+def _private_entry(path: Path, user: int) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != user
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_nlink != 1
+    ):
+        raise MaintenanceNoticesUnavailable(
+            "Maintenance notice storage must use service-owned regular files with mode 0600 and one link."
+        )
+    return True
+
+
 class MaintenanceNotices:
     """Publish, finish, and read notices for one configured Server data path."""
 
@@ -60,17 +115,36 @@ class MaintenanceNotices:
         self, db_path: str | Path, *, clock: Callable[[], datetime] | None = None
     ):
         db_path = Path(db_path)
-        self._path = db_path.parent.resolve() / f"{db_path.name}.maintenance-notices.sqlite3"
+        self._path = db_path.parent.absolute() / f"{db_path.name}.maintenance-notices.sqlite3"
         self._clock = clock or (lambda: datetime.now(UTC))
 
-    @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
-        try:
+    def _storage_path(self, *, create: bool) -> Path | None:
+        if not hasattr(os, "geteuid"):
+            raise MaintenanceNoticesUnavailable("Maintenance notice storage requires a POSIX service identity.")
+        user = os.geteuid()
+        parent = _trusted_directory(self._path.parent, user)
+        path = parent / self._path.name
+        for suffix in _JOURNAL_SUFFIXES:
+            _private_entry(path.with_name(path.name + suffix), user)
+        if not _private_entry(path, user):
+            if not create:
+                return None
             try:
-                os.close(os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             except FileExistsError:
                 pass
-            with closing(sqlite3.connect(self._path)) as connection, connection:
+            if not _private_entry(path, user):
+                raise MaintenanceNoticesUnavailable("Maintenance notice storage disappeared during creation.")
+        return path
+
+    @contextmanager
+    def _write(self, *, create: bool) -> Iterator[sqlite3.Connection | None]:
+        try:
+            path = self._storage_path(create=create)
+            if path is None:
+                yield None
+                return
+            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection, connection:
                 connection.row_factory = sqlite3.Row
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("""
@@ -101,9 +175,10 @@ class MaintenanceNotices:
 
     def current(self) -> Notice | None:
         try:
-            if not self._path.exists():
+            path = self._storage_path(create=False)
+            if path is None:
                 return None
-            with closing(sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True)) as connection:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
                 connection.row_factory = sqlite3.Row
                 # The first writer can create the file before committing its schema.
                 table = connection.execute(
@@ -124,7 +199,8 @@ class MaintenanceNotices:
             raise ValueError("Use 1–500 characters of plain text describing the impact.")
         if starts_at >= ends_at:
             raise ValueError("The maintenance start must precede its end.")
-        with self._write() as connection:
+        with self._write(create=True) as connection:
+            assert connection is not None
             existing = self._by_id(connection, notice_id)
             if existing is not None:
                 if (existing["starts_at"], existing["ends_at"], existing["message"]) != (
@@ -150,14 +226,17 @@ class MaintenanceNotices:
                 "outcome": None, "finished_at": None, "expires_at": ends_at,
             }
 
-    def finish(self, notice_id: str, outcome: str) -> Notice:
+    def finish(self, notice_id: str, outcome: str, *, if_present: bool = False) -> Notice | None:
         _validate_id(notice_id)
         if outcome not in OUTCOMES:
             raise ValueError("Unknown maintenance outcome.")
-        with self._write() as connection:
-            existing = self._by_id(connection, notice_id)
+        with self._write(create=False) as connection:
+            existing = self._by_id(connection, notice_id) if connection is not None else None
             if existing is None:
+                if if_present:
+                    return None
                 raise ValueError("Unknown maintenance notice ID.")
+            assert connection is not None
             if existing["outcome"] is not None:
                 if existing["outcome"] != outcome:
                     raise ValueError("This notice already has a different outcome.")

@@ -74,3 +74,19 @@ def test_notice_read_rechecks_existing_enrollment_sessions(tmp_path, reset, monk
         denied = client.get(NOTICE, headers=headers)
         assert denied.status_code == 401
         assert denied.json()["error"]["code"] == "unauthorized"
+
+
+def test_gateway_fails_closed_on_unsafe_sidecar(tmp_path):
+    database = tmp_path / "server.db"
+    collaboration = Collaboration(database, {})
+    collaboration.create_account("viewer", PASSWORD)
+    token = collaboration.login("viewer", PASSWORD, "enrollment")["access_token"]
+    sidecar = tmp_path / "server.db.maintenance-notices.sqlite3"
+    sidecar.touch(mode=0o640)
+    sidecar.chmod(0o640)
+    with TestClient(create_app(database)) as client:
+        assert client.get(NOTICE).status_code == 401
+        response = client.get(NOTICE, headers=bearer(token))
+        assert response.status_code == 503
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["error"]["code"] == "unavailable"

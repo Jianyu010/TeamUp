@@ -56,6 +56,14 @@ def test_open_consoles_and_late_reconnect_see_restart_outcome(ws, outcome, title
         expect(other.locator(BANNER)).to_be_hidden()
 
         if outcome == "completed":
+            expect(page.locator("#connection")).to_have_text("Live")
+            page.route(
+                "**/api/versions",
+                lambda route: route.fulfill(json={"server_state": "unavailable"}),
+            )
+            expect(page.locator("#server-version")).to_have_text("Unavailable")
+            assert page.locator("#connection").inner_text() == "Live"
+            page.unroute("**/api/versions")
             server.stop()
             expect(other.locator("#connection")).to_have_text("Reconnecting…")
             expect(other.locator(BANNER)).to_be_hidden()

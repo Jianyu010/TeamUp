@@ -28,7 +28,8 @@ export function maintenanceNoticeState() {
     observe(response, now) {
       if (response.state === "ready" && (response.notice === null || validNotice(response.notice))) {
         notice = response.notice;
-      } else if (["unsupported", "unauthorized", "sign_in_required"].includes(response.state)) {
+      } else if (["unauthorized", "sign_in_required"].includes(response.state) ||
+          (response.state === "unsupported" && response.reason !== "server_route_missing")) {
         notice = null;
       }
       return current(now);

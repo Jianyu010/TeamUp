@@ -1019,8 +1019,7 @@ let browserWorkspaceAvailable = false;
 
 function updateBrowserConnection() {
   const live = state.workspace.sessions.some((session) => session.state === "ready");
-  setConnection(browserServerUnavailable ? "Reconnecting…" : live ? "Live" : "Client ready",
-    !browserServerUnavailable && live);
+  setConnection(live ? "Live" : browserServerUnavailable ? "Reconnecting…" : "Client ready", live);
 }
 
 async function refreshVersions() {
