@@ -31,6 +31,7 @@ function harness(responses) {
   const timers = new Map();
   const elements = new Map();
   let nextTimer = 0;
+  let createdJobId = false;
   const get = (id) => {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
@@ -42,7 +43,11 @@ function harness(responses) {
       return nextTimer;
     },
     clearTimeout: (id) => timers.delete(id),
-    crypto: {randomUUID: () => jobId},
+    crypto: {randomUUID: () => {
+      assert.equal(createdJobId, false, "the same attempt must never create a second UUID");
+      createdJobId = true;
+      return jobId;
+    }},
     document: {getElementById: get},
   });
   vm.runInContext(readFileSync(source, "utf8"), context);
@@ -128,4 +133,47 @@ test("lost acceptance reconnects by UUID and rollback outcomes remain distinct",
   assert.equal(get("serverUpdateStatus").textContent, "");
   await view.open();
   assert.match(get("serverUpdateStatus").textContent, /Rollback failed/);
+});
+
+test("an empty receipt keeps polling the original UUID until acceptance", async () => {
+  const {calls, get, click, poll, view} = harness([
+    overview(),
+    {status: 0, payload: null},
+    overview(),
+    overview({job}),
+  ]);
+  await view.open();
+  get("serverUpdateTarget").value = final.release_id;
+  await click("serverUpdateReview");
+  await click("serverUpdateConfirm");
+  await poll();
+  assert.equal(get("serverUpdateTarget").disabled, true);
+  assert.equal(get("serverUpdateRetry").hidden, false);
+  assert.match(get("serverUpdateStatus").textContent, /waiting/i);
+  await poll();
+  assert.equal(get("serverUpdateRetry").hidden, true);
+  assert.match(get("serverUpdateStatus").textContent, /queued/i);
+  assert.deepEqual(calls.slice(2).map(({url}) => url), [
+    base + "?job_id=" + jobId, base + "?job_id=" + jobId,
+  ]);
+  assert.equal(calls.filter(({method}) => method === "POST").length, 1);
+});
+
+test("a manual retry reuses the exact confirmed release and UUID", async () => {
+  const {calls, get, click, poll, view} = harness([
+    overview(),
+    {status: 0, payload: null},
+    overview({releases: [dev]}),
+    {status: 202, payload: {job}},
+  ]);
+  await view.open();
+  get("serverUpdateTarget").value = final.release_id;
+  await click("serverUpdateReview");
+  await click("serverUpdateConfirm");
+  await poll();
+  assert.equal(get("serverUpdateRetry").hidden, false);
+  assert.equal(calls.filter(({method}) => method === "POST").length, 1);
+  await click("serverUpdateRetry");
+  assert.deepEqual(calls[3], calls[1]);
+  assert.equal(get("serverUpdateRetry").hidden, true);
 });

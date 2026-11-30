@@ -10,7 +10,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     version: get("Version"), new: get("New"), releases: get("Releases"),
     actions: get("Actions"), target: get("Target"), review: get("Review"),
     confirmation: get("Confirmation"), impact: get("Impact"), confirm: get("Confirm"),
-    cancel: get("Cancel"), status: get("Status"),
+    cancel: get("Cancel"), status: get("Status"), retry: get("Retry"),
   };
 
   let active = false;
@@ -22,6 +22,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
   let selection = null;
   let attempt = null;
   let watchedJobId = null;
+  let retryReady = false;
 
   function jobText(job) {
     switch (job.state) {
@@ -43,6 +44,8 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     els.target.disabled = blocked || Boolean(selection);
     els.review.disabled = blocked || Boolean(selection) || !els.target.value;
     els.confirm.disabled = blocked || !selection;
+    els.retry.hidden = !retryReady;
+    els.retry.disabled = busy;
   }
 
   function dismissReview() {
@@ -120,6 +123,8 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
         return;
       }
       if (status !== 200 || !payload) {
+        retryReady = false;
+        setEnabled();
         if (status === 403) close();
         if (watchedJobId) {
           els.status.textContent = "Server disconnected. Waiting to reconnect…";
@@ -133,17 +138,15 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
         return;
       }
       overview = payload;
-      if (payload.job && activeStates.has(payload.job.state)) {
-        watchedJobId = payload.job.job_id;
-      } else if (payload.job) {
-        watchedJobId = null;
+      if (payload.job) {
+        watchedJobId = activeStates.has(payload.job.state) ? payload.job.job_id : null;
         attempt = null;
-      } else if (watchedJobId && payload.availability === "available") {
-        watchedJobId = null;
-        message = "No accepted update was found. Review the release to try again.";
       }
+      retryReady = Boolean(attempt && payload.can_deploy && payload.availability === "available");
       showOverview(message || (
-        watchedJobId && !payload.job ? "Waiting for Server update status…" : ""
+        watchedJobId && !payload.job ? (
+          attempt ? `Waiting to confirm update to ${attempt.version}…` : "Waiting for Server update status…"
+        ) : ""
       ));
       if (watchedJobId) poll();
     });
@@ -154,7 +157,7 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     return refresh();
   }
 
-  function close() {
+  function close({keepReceipt = false} = {}) {
     active = false;
     generation += 1;
     controller?.abort();
@@ -162,8 +165,11 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     clearTimer();
     busy = false;
     overview = null;
-    attempt = null;
-    watchedJobId = null;
+    retryReady = false;
+    if (!keepReceipt) {
+      attempt = null;
+      watchedJobId = null;
+    }
     els.version.textContent = "";
     els.new.hidden = true;
     els.releases.replaceChildren();
@@ -196,19 +202,15 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
     els.review.focus();
   });
 
-  els.confirm.addEventListener("click", async () => {
-    if (!active || busy || watchedJobId || !selection || !overview?.can_deploy) return;
-    if (
-      attempt?.version !== selection.version || attempt.release_id !== selection.release_id
-      || attempt.expected_version !== selection.expected_version
-    ) {
-      attempt = {...selection, job_id: crypto.randomUUID()};
-    }
+  async function submit() {
+    clearTimer();
+    retryReady = false;
     watchedJobId = attempt.job_id;
     dismissReview();
     els.status.textContent = "Submitting update…";
     await request(path, {method: "POST", body: attempt}, async ({status, payload}) => {
       if (status === 202 && payload?.job) {
+        attempt = null;
         els.status.textContent = jobText(payload.job);
       } else if (status >= 400 && status < 500) {
         watchedJobId = null;
@@ -222,6 +224,17 @@ function createServerUpdatesView({api, basePath, element, sessionExpired}) {
       }
       poll();
     });
+  }
+
+  els.confirm.addEventListener("click", () => {
+    if (!active || busy || watchedJobId || !selection || !overview?.can_deploy) return;
+    attempt = {...selection, job_id: crypto.randomUUID()};
+    return submit();
+  });
+
+  els.retry.addEventListener("click", () => {
+    if (!active || busy || !retryReady || !attempt) return;
+    return submit();
   });
 
   return {open, close, refresh};

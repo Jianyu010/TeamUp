@@ -11,7 +11,7 @@
 5. Select **Server Dashboard** to check system health, traffic, latency, and room load. Select a room in **Room load** to see its metrics. With log access, choose a window of up to one hour and select **Load events**.
 6. Select **CI Dashboards** to see repository activity and CI results. Select **Sign out** when you're finished.
 
-The Server checks your grants on each request. The Client's Admin entry appears for accounts with console access. Server Dashboard and Accounts require their own grants. If the Client's TeamUp session has expired, restart the local Client and sign in again. A private SSH socket also carries the in-app Admin window's Server traffic. Keep a TCP forward running if you use the standalone console in a browser.
+The Server checks your grants on each request. The Client's Admin entry appears for accounts with console access. Health, logs, deployment, and account management require their respective grants. If the Client's TeamUp session has expired, restart the local Client and sign in again. A private SSH socket also carries the in-app Admin window's Server traffic. Keep a TCP forward running if you use the standalone console in a browser.
 
 ## Create an account
 

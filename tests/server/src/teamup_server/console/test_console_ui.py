@@ -843,6 +843,29 @@ def test_sign_in_without_operator_access_keeps_every_admin_surface_hidden():
     )
 
 
+def test_console_reader_sees_releases_without_health_or_deployment_controls():
+    run_console_browser(
+        """
+        handlers[base + "/capabilities"] = () => response(200, {
+          maintenance: false, accounts: false, server_updates: false,
+        });
+        handlers[base + "/server-updates"] = () => response(200, {
+          running_version: "0.3.2", availability: "available", can_deploy: false,
+          releases: [{version: "0.3.3.dev1", release_id: "id", channel: "development"}],
+          job: null,
+        });
+        await signIn();
+        assert.equal(el("maintenanceViewButton").hidden, false);
+        assert.equal(el("maintenanceObservations").hidden, true);
+        assert.equal(el("serverUpdateView").hidden, false);
+        assert.equal(el("serverUpdateActions").hidden, true);
+        assert.equal(el("serverUpdateVersion").textContent, "0.3.2");
+        assert.match(el("serverUpdateReleases").textContent, /0.3.3.dev1/);
+        assert.equal(callsFor(healthPath).length, 0);
+        """
+    )
+
+
 def test_accounts_and_ci_are_opened_inside_the_authorized_console():
     run_console_browser(
         """
@@ -851,7 +874,7 @@ def test_accounts_and_ci_are_opened_inside_the_authorized_console():
           {username: "operator", disabled: false, can_reset_password: true, can_disable: false},
         ]});
         await signIn();
-        assert.equal(el("maintenanceViewButton").hidden, true);
+        assert.equal(el("maintenanceViewButton").hidden, false);
         assert.equal(el("accountsViewButton").hidden, false);
         await el("accountsViewButton").emit("click");
         await settle();

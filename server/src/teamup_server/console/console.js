@@ -319,7 +319,7 @@ function showLogin(message) {
 function showConsole(capabilities) {
   els.pageTitle.textContent = "Admin";
   state.maintenanceAllowed = capabilities.maintenance === true;
-  const dashboardAllowed = state.maintenanceAllowed || (serverUpdates && capabilities.server_updates === true);
+  const dashboardAllowed = state.maintenanceAllowed || serverUpdates !== null;
   els.maintenanceViewButton.hidden = !dashboardAllowed;
   els.maintenanceObservations.hidden = !state.maintenanceAllowed;
   els.accountsViewButton.hidden = !capabilities.accounts;
@@ -366,7 +366,7 @@ function selectView(view) {
   else maintenance.close();
   els.serverUpdateView.hidden = !showMaintenance || !serverUpdates;
   if (showMaintenance) void serverUpdates?.open();
-  else serverUpdates?.close();
+  else serverUpdates?.close({keepReceipt: true});
   if (view === "accounts") void accounts.refresh();
   else accounts.close();
   if (view === "ci") loadCiDashboard();
