@@ -584,6 +584,7 @@ class Coordinator:
             if session.owner_id is not None and session.owner_id != owner_id:
                 self._suspend_binding(session, inconsistent=True)
                 raise self._member_changed()
+        # Reconfirming the same member and owner preserves the retryable revision window.
         if session.member_id is None or (owner_id is not None and session.owner_id is None):
             association = self._notices.confirm_binding_member(session.scope, member_id, owner_id)
             session.member_id, session.owner_id, session.retirement_generation = association

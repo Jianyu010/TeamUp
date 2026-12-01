@@ -1161,7 +1161,27 @@ class ConsoleReader:
             has_older=history.get("has_older") if explicit_limit and not legacy else None,
         )
 
-    async def tasks(self, room_id: str, status: str, after: int) -> dict:
+    def _task_read_errors(
+        self, failures: dict[str, str], prior_readers: frozenset[str] | None,
+    ) -> set[str]:
+        if prior_readers is None:
+            errors = set(failures.values())
+            if self._lifecycle is not None:
+                errors.update(self._lifecycle.console_inactive_read_errors())
+            return errors
+
+        errors = {failures[identity] for identity in prior_readers & failures.keys()}
+        for identity in prior_readers - failures.keys():
+            # A reader can finish reconnecting while another member's request is in flight.
+            if self._current(identity) is not None:
+                errors.add("unavailable")
+            else:
+                errors.add(self._session_error(identity).code)
+        return errors
+
+    async def tasks(
+        self, room_id: str, status: str, after: int, *, prior_readers: frozenset[str] | None = None,
+    ) -> dict:
         path = f"/rooms/{room_id}/tasks"
 
         async def read_page(session):
@@ -1176,15 +1196,15 @@ class ConsoleReader:
         reports = await asyncio.gather(*(read_page(item) for item in self._sessions()))
         tasks: dict[str, dict] = {}
         scopes: dict[str, list[str]] = {}
-        errors = set()
+        failures = {}
         has_more = False
         ready = False
         for session, result in reports:
             if self._current(session.id) != session:
-                errors.add(self._session_error(session.id, session.revision).code)
+                failures[session.id] = self._session_error(session.id, session.revision).code
                 continue
             if "state" in result:
-                errors.add(result["state"])
+                failures[session.id] = result["state"]
                 continue
             ready = True
             has_more |= result["next_after"] is not None
@@ -1195,8 +1215,7 @@ class ConsoleReader:
                     tasks[identifier] = task
                 scopes.setdefault(identifier, []).append(session.id)
         if not ready:
-            if self._lifecycle is not None:
-                errors.update(self._lifecycle.console_inactive_read_errors())
+            errors = self._task_read_errors(failures, prior_readers)
             state = next(
                 (code for code in ("board_ack_required", "not_registered") if code in errors),
                 "unavailable" if errors == {"unavailable"} else "not_found",

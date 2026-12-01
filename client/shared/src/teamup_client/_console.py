@@ -508,6 +508,16 @@ class ConsoleSession:
         current = self._preview_bindings.get(scope.key)
         return current is not None and current == (scope, reader.room_preview_binding(scope.session))
 
+    async def desktop_tasks(self, reader, room, status, after):
+        prior_readers = None
+        if reader is self.reader and self._scopes is not None:
+            prior_readers = frozenset(
+                scope.session for scope in self._scopes.values()
+                if scope.room == room and scope.member_id and scope.current is not None
+                and scope.current == scope.acknowledged
+            )
+        return await reader.tasks(room, status, after, prior_readers=prior_readers)
+
     def room_history_scope(self, reader, session, room):
         current = self._preview_bindings.get((room, session))
         if (
@@ -1290,7 +1300,10 @@ class Handler(BaseHTTPRequestHandler):
             status = params.get("status", "open")
             if not is_uuid(params["room"]) or status not in {"open", "finished"}:
                 raise ValueError
-            return self._reader.tasks(params["room"], status, self._after(params))
+            after = self._after(params)
+            if self._loopback_host is not None and self._session.cache is not None:
+                return self._session.desktop_tasks(self._reader, params["room"], status, after)
+            return self._reader.tasks(params["room"], status, after)
         if path == "/api/task-events":
             if (
                 not {"session", "room", "task"}

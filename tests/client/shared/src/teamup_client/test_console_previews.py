@@ -188,6 +188,11 @@ def test_preview_route_is_private_authorized_and_checks_workspace(tmp_path):
 
     class Lifecycle:
         revoked = False
+        tasks_offline = False
+
+        def console_inactive_read_errors(self, prior_readers=None):
+            return {"not_found"} if prior_readers is None or "other-room-reader" in prior_readers else set()
+
 
         def console_workspace_revision(self):
             return 0
@@ -238,6 +243,8 @@ def test_preview_route_is_private_authorized_and_checks_workspace(tmp_path):
                     if path == f"/rooms/{room}/messages":
                         return {"messages": []}
                     if path == f"/rooms/{room}/tasks":
+                        if lifecycle.tasks_offline:
+                            raise ClientError("unavailable", "Room reader temporarily unavailable")
                         return {"tasks": [], "next_after": None}
                     raise ClientError("not_found", "Route unavailable")
 
@@ -292,6 +299,11 @@ def test_preview_route_is_private_authorized_and_checks_workspace(tmp_path):
                         "after": batch["revision"], "session": session, "room": room,
                     })
                     assert changes.json()["previews"] == []
+                    saved_tasks = (await desktop.get("/api/tasks", params={"room": room})).json()
+                    assert saved_tasks["state"] == "ready"
+                    lifecycle.tasks_offline = True
+                    retry = await desktop.get("/api/tasks", params={"room": room})
+                    assert retry.json() == {**saved_tasks, "cached": True}
                     lifecycle.revoked = True
                     assert (await desktop.get("/api/workspace")).json()["state"] == "sign_in_required"
                     assert (await desktop.get("/api/room-previews")).json() == {"state": "unavailable"}

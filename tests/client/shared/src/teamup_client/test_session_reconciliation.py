@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from teamup_client._config import Binding, Install, owner_key
-from teamup_client._console_data import ConsoleReader
+from teamup_client._console_data import ConsoleReader, ConsoleSession
 from teamup_client._coordinator import Coordinator
 from teamup_client._notices import binding_scope, open_store
 from teamup_client._room_commands import RoomCommands
@@ -471,8 +471,9 @@ def test_local_join_invalidates_the_console_inventory_revision(tmp_path):
 
 @pytest.mark.parametrize("reconfirmed", [False, True])
 @pytest.mark.parametrize("failure", ["unavailable", "transport"])
+@pytest.mark.parametrize("owner_id", [None, "stable-account"])
 def test_console_reads_remain_retryable_across_member_verification_failure(
-    tmp_path, failure, reconfirmed,
+    tmp_path, failure, reconfirmed, owner_id,
 ):
     room = "00000000-0000-4000-8000-000000000003"
 
@@ -502,6 +503,7 @@ def test_console_reads_remain_retryable_across_member_verification_failure(
     async def scenario():
         path = tmp_path / "teamup.sock"
         server = DelayedServer()
+        server.owner_id = owner_id
         with open_store(path) as notices, open_room_store(path) as store:
             coordinator = Coordinator(config(), server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
@@ -534,7 +536,10 @@ def test_console_reads_remain_retryable_across_member_verification_failure(
             assert delayed == {"state": "unavailable"}
             assert delayed_tasks == {"state": "unavailable", "tasks": [], "next_after": None}
             server.failing = False
-            server.member_id = REPLACEMENT
+            if owner_id is None:
+                server.member_id = REPLACEMENT
+            else:
+                server.owner_id = "replacement-account"
             assert await coordinator.confirmed_binding(session.id) is None
             assert await reader.room(session.id, room) == {"state": "not_found"}
             assert not reader.room_preview_binding_interrupted(session)
@@ -563,29 +568,31 @@ def test_local_error_confirming_member_owner_suspends_console_reads(tmp_path, mo
                 result = await reader.room(session.id, "00000000-0000-4000-8000-000000000003")
             assert result == {"state": "unavailable"}
             assert coordinator.console_sessions() == ()
+            assert reader.room_preview_binding_interrupted(session)
             binding = await coordinator.confirmed_binding(session.id)
             assert binding is not None and binding.account_id == "account"
+            assert not reader.room_preview_binding_interrupted(session)
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
-    ("member_errors", "task_errors", "expected", "workspace_waits"),
+    ("member_errors", "task_errors", "expected", "workspace_waits", "first_reader_state"),
     [
-        ((), (), "not_found", False),
-        (("not_found",), (None,), "not_found", False),
-        (("forbidden",), (None,), "not_found", False),
-        (("unavailable",), (None,), "unavailable", True),
-        (("unavailable", "forbidden"), (None, None), "not_found", True),
-        (("forbidden", None), (None, "unavailable"), "not_found", False),
-        (("unavailable", None), (None, "not_found"), "not_found", True),
-        ((None, None), ("unavailable", "forbidden"), "not_found", False),
-        ((None, None), ("not_registered", "unavailable"), "not_registered", False),
-        (("forbidden", None), (None, None), "ready", False),
+        ((), (), "not_found", False, "not_found"),
+        (("not_found",), (None,), "not_found", False, "not_found"),
+        (("forbidden",), (None,), "not_found", False, "not_found"),
+        (("unavailable",), (None,), "unavailable", True, "unavailable"),
+        (("unavailable", "forbidden"), (None, None), "not_found", True, "unavailable"),
+        (("forbidden", None), (None, "unavailable"), "not_found", False, "not_found"),
+        (("unavailable", None), (None, "not_found"), "not_found", True, "unavailable"),
+        ((None, None), ("unavailable", "forbidden"), "not_found", False, "unavailable"),
+        ((None, None), ("not_registered", "unavailable"), "not_registered", False, "not_registered"),
+        (("forbidden", None), (None, None), "ready", False, "ready"),
     ],
 )
 def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
-    tmp_path, member_errors, task_errors, expected, workspace_waits,
+    tmp_path, member_errors, task_errors, expected, workspace_waits, first_reader_state,
 ):
     room = "00000000-0000-4000-8000-000000000003"
 
@@ -636,6 +643,17 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
             assert await reader.tasks(room, "open", 0) == {
                 "state": expected, "tasks": visible_tasks, "next_after": None,
             }
+            first = frozenset(session.id for session in sessions[:1])
+            for prior_readers, state in (
+                (first, first_reader_state),
+                (frozenset(session.id for session in sessions), expected),
+                (frozenset(), "ready" if expected == "ready" else "not_found"),
+                (first | {"removed-reader"},
+                 first_reader_state if first_reader_state in {"ready", "not_registered"} else "not_found"),
+            ):
+                assert await reader.tasks(room, "open", 0, prior_readers=prior_readers) == {
+                    "state": state, "tasks": visible_tasks, "next_after": None,
+                }
             assert coordinator.console_bindings_pending() is workspace_waits
             for session, member_error in zip(sessions, member_errors, strict=True):
                 saved = {"sessions": [{"id": session.id, "state": "ready", "member_id": MEMBER}]}
@@ -656,5 +674,29 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
                 assert await coordinator.confirmed_binding(session_id) is None
                 assert (await reader.tasks(room, "open", 0))["state"] == "not_found"
                 assert not coordinator.console_bindings_pending()
+
+    asyncio.run(scenario())
+
+
+def test_reconfirmed_room_reader_can_retry_after_an_outsiders_inflight_task_read():
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sessions = [ConsoleSession("outsider", "codex", "Other room", "other-token")]
+
+        async def read(method, path, token, *, query):
+            assert token == "other-token"
+            started.set()
+            await release.wait()
+            raise ClientError("not_found", "Not a room member")
+
+        reader = ConsoleReader(lambda: tuple(sessions), read)
+        result = asyncio.create_task(reader.tasks(
+            "room", "open", 0, prior_readers=frozenset({"prior-reader"}),
+        ))
+        await asyncio.wait_for(started.wait(), 1)
+        sessions.append(ConsoleSession("prior-reader", "codex", "Reconnected", "member-token"))
+        release.set()
+        assert await result == {"state": "unavailable", "tasks": [], "next_after": None}
 
     asyncio.run(scenario())
