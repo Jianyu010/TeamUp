@@ -692,3 +692,93 @@ def test_roster_denial_after_a_transport_failure_is_applied_only_in_its_original
                 assert cache.view(grant, "scope", "/api/room", query) is None
 
     asyncio.run(scenario())
+
+
+def test_older_console_can_replace_a_page_without_inheriting_its_cutover_scope(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from teamup_client._console_cache import ChatScope
+
+    socket = tmp_path / "client.sock"
+    query = "room=one&session=reader"
+    chat = ChatScope("one", "reader", "member", "joined", 1, 1, "retained")
+    scopes = {("one", "reader"): chat}
+    page = {"state": "ready", "messages": ["old"]}
+    with open_console_cache(socket, clock=lambda: 1000) as cache:
+        grant = cache.issue("server", "owner")
+        cache.save("/api/room", query, page, chat_scope=(chat, "generation"))
+        assert cache.saved_chat_scopes(scopes, owner="owner", scope="server")
+
+    with closing(sqlite3.connect(socket.with_name("client.sock.console.sqlite3"))) as legacy, legacy:
+        legacy.execute("INSERT OR REPLACE INTO views VALUES (?, ?, ?, ?)",
+                       ("/api/room", query, json.dumps(page), 1001))
+
+    with open_console_cache(socket, clock=lambda: 1002) as cache:
+        assert cache.view(grant, "server", "/api/room", query) == page
+        assert not cache.saved_chat_scopes(scopes, owner="owner", scope="server")
+
+
+def test_workspace_commit_during_clock_rollback_clears_only_matching_saved_views(tmp_path):
+    now = [1000]
+    with open_console_cache(tmp_path / "client.sock", clock=lambda: now[0]) as cache:
+        grant = cache.issue("server", "owner")
+        query = "room=one&session=reader"
+        page = {"state": "ready", "messages": ["old"]}
+        cache.save("/api/room", query, page)
+        workspace = {"rooms": [], "sessions": []}
+        for owner, scope in (("other", "server"), ("owner", "other")):
+            now[0] = 999
+            cache.commit_workspace(workspace, reset=True, owner=owner, scope=scope, recovering=True)
+            now[0] = 1000
+            assert cache.view(grant, "server", "/api/room", query) == page
+
+        now[0] = 999
+        cache.commit_workspace(workspace, reset=True, owner="owner", scope="server", recovering=True)
+        now[0] = 1000
+        assert cache.view(grant, "server", "/api/room", query) is None
+        assert cache.admission(grant, "server") == ("owner", 1000 + OFFLINE_SECONDS)
+
+
+def test_clock_rollback_allows_live_workspace_after_forgetting_offline_access(tmp_path):
+    async def scenario():
+        now = [1000]
+        reader = WorkspaceReader()
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: now[0]) as cache:
+            console, grant = await open_workspace(cache, reader)
+            try:
+                assert await console.forget_offline(grant) == {"state": "ready"}
+                now[0] = 999
+                workspace = await console.desktop_workspace(None)
+                assert workspace["connection"] == "live" and workspace["rooms"][0]["id"] == "one"
+                assert "offline_expires_at" not in workspace
+                assert cache.admission(grant, "scope") is None
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_new_reader_fences_cached_views_after_a_denial_before_first_inventory(tmp_path):
+    async def scenario():
+        class Reader(WorkspaceReader):
+            def workspace_has_denied_binding(self, workspace):
+                return any(s["id"] == "lost" for s in workspace["sessions"])
+
+        async def sign_in(*args):
+            return Reader(), "scope", "renewed-credential", "alice"
+
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            grant = cache.issue("scope", "alice")
+            cache.save("/api/workspace", "", {"sessions": [{"id": "lost", "state": "ready"}], "rooms": []})
+            cache.save("/api/room", "session=lost&room=one", {"state": "ready", "messages": ["old"]})
+            console = ConsoleSession(None, sign_in, "scope", cache)
+            try:
+                await console.login("alice", "fixture", private=True, remember_offline=True, grant=grant)
+                result = await console.desktop_read(console.reader, "/api/room", "session=lost&room=one", grant, None)
+                assert result == {"state": "unavailable"}
+                assert cache.view(grant, "scope", "/api/workspace", "") is None
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())

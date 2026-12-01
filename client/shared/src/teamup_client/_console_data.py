@@ -6,6 +6,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
 
@@ -249,6 +250,12 @@ class SessionLifecycle(Protocol):
 
     def console_bindings_pending(self) -> bool: ...
 
+    def console_inactive_read_errors(self) -> set[str]: ...
+
+    def console_saved_binding_denied(self, members: dict[str, str | None]) -> bool: ...
+
+    def console_read_interrupted(self, session_id: str, revision: int | None) -> bool: ...
+
     def console_workspace_revision(self) -> int: ...
 
     async def console_admin_session(self) -> dict: ...
@@ -310,8 +317,22 @@ class ConsoleReader:
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
 
+    def workspace_has_denied_binding(self, workspace: dict) -> bool:
+        denied = getattr(self._lifecycle, "console_saved_binding_denied", None)
+        if denied is None:
+            return False
+        return denied({
+            session["id"]: session.get("member_id")
+            for session in workspace.get("sessions", [])
+            if isinstance(session, dict) and session.get("state") == "ready"
+            and isinstance(session.get("id"), str)
+        })
+
     def room_preview_binding(self, identity: str) -> ConsoleSession | None:
         return self._current(identity)
+
+    def room_preview_binding_interrupted(self, binding: ConsoleSession) -> bool:
+        return self._read_interrupted(binding.id, binding.revision)
 
     def watch_room_preview_hints(self, callback: Callable[..., None]) -> Callable[[], None]:
         subscribe = getattr(self._lifecycle, "watch_console_room_hints", None)
@@ -324,20 +345,22 @@ class ConsoleReader:
     async def room_preview_generation(self, identity: str, room_id: str) -> str | None:
         session = self._current(identity)
         if session is None:
-            raise ClientError("not_found", "Local session is unavailable")
+            raise self._session_error(identity)
 
         async def read(path, query):
             return await self._read(session, path, query)
 
         if self._room_sync is None:
             return await room_sync_generation(read)
-        async with self._room_sync.open(identity, session.token, room_id) as access:
+        async with self._room_sync.open(
+            identity, session.token, room_id, partial(self._session_error, identity, session.revision),
+        ) as access:
             return await self._room_sync.observe_generation(access, read)
 
     async def room_preview_presence(self, identity: str) -> tuple[str | None, dict]:
         session = self._current(identity)
         if session is None:
-            raise ClientError("not_found", "Local session is unavailable")
+            raise self._session_error(identity)
         return await self._presence(session, strict=True)
 
     async def verify_console_account(self, *, include_session_status: bool = False) -> str | None:
@@ -385,18 +408,27 @@ class ConsoleReader:
     def _current(self, identity: str) -> ConsoleSession | None:
         return next((item for item in self._sessions() if item.id == identity), None)
 
+    def _read_interrupted(self, identity: str, revision: int | None) -> bool:
+        interrupted = getattr(self._lifecycle, "console_read_interrupted", None)
+        return interrupted is not None and interrupted(identity, revision)
+
+    def _session_error(self, identity: str, revision: int | None = None) -> ClientError:
+        if self._read_interrupted(identity, revision):
+            return unavailable()
+        return ClientError("not_found", "Local session is unavailable")
+
     async def _read(
         self, session: ConsoleSession, path: str, query: dict | None = None
     ):
         async with self._reads:
             if self._current(session.id) != session:
-                raise ClientError("not_found", "Local session is unavailable")
+                raise self._session_error(session.id, session.revision)
             try:
                 response = await self._request("GET", path, session.token, query=query)
             except OSError:
                 raise unavailable() from None
             if self._current(session.id) != session:
-                raise ClientError("not_found", "Local session is unavailable")
+                raise self._session_error(session.id, session.revision)
             return response
 
     async def _write(
@@ -777,7 +809,7 @@ class ConsoleReader:
             if draft is None:
                 session = self._current(identity)
                 if session is None:
-                    return {"state": "not_found"}
+                    return {"state": self._session_error(identity).code}
                 board = await self._read(session, path + "/view")
             else:
                 board = await self._write(
@@ -877,7 +909,7 @@ class ConsoleReader:
     ) -> dict:
         session = self._current(identity)
         if session is None:
-            return {"state": "not_found", "members": []}
+            return {"state": self._session_error(identity).code, "members": []}
         path = f"/rooms/{room_id}"
         try:
             detail = await self._read(session, path)
@@ -951,7 +983,7 @@ class ConsoleReader:
             return {"state": "invalid_request"}
         session = self._current(identity)
         if session is None:
-            return {"state": "not_found"}
+            return {"state": self._session_error(identity).code}
         if scope is not None and (
             scope.binding.session_id != identity
             or scope.binding.token != session.token
@@ -986,7 +1018,9 @@ class ConsoleReader:
                     has_older=page.has_older,
                 )
         context = (
-            self._room_sync.open(identity, session.token, room_id)
+            self._room_sync.open(
+                identity, session.token, room_id, partial(self._session_error, identity, session.revision),
+            )
             if self._room_sync is not None else nullcontext()
         )
         try:
@@ -1008,7 +1042,7 @@ class ConsoleReader:
         older_page = before is not None and explicit_limit
         page_size = PAGE if limit is None else limit
         if scope is not None and (access is None or access.binding != scope.binding):
-            return {"state": "not_found"}
+            return {"state": self._session_error(session.id, scope.binding.revision).code}
 
         async def read(path: str, query: dict | None = None) -> dict:
             if access is not None:
@@ -1127,7 +1161,27 @@ class ConsoleReader:
             has_older=history.get("has_older") if explicit_limit and not legacy else None,
         )
 
-    async def tasks(self, room_id: str, status: str, after: int) -> dict:
+    def _task_read_errors(
+        self, failures: dict[str, str], prior_readers: frozenset[str] | None,
+    ) -> set[str]:
+        if prior_readers is None:
+            errors = set(failures.values())
+            if self._lifecycle is not None:
+                errors.update(self._lifecycle.console_inactive_read_errors())
+            return errors
+
+        errors = {failures[identity] for identity in prior_readers & failures.keys()}
+        for identity in prior_readers - failures.keys():
+            # A reader can finish reconnecting while another member's request is in flight.
+            if self._current(identity) is not None:
+                errors.add("unavailable")
+            else:
+                errors.add(self._session_error(identity).code)
+        return errors
+
+    async def tasks(
+        self, room_id: str, status: str, after: int, *, prior_readers: frozenset[str] | None = None,
+    ) -> dict:
         path = f"/rooms/{room_id}/tasks"
 
         async def read_page(session):
@@ -1142,14 +1196,15 @@ class ConsoleReader:
         reports = await asyncio.gather(*(read_page(item) for item in self._sessions()))
         tasks: dict[str, dict] = {}
         scopes: dict[str, list[str]] = {}
-        errors = set()
+        failures = {}
         has_more = False
         ready = False
         for session, result in reports:
             if self._current(session.id) != session:
+                failures[session.id] = self._session_error(session.id, session.revision).code
                 continue
             if "state" in result:
-                errors.add(result["state"])
+                failures[session.id] = result["state"]
                 continue
             ready = True
             has_more |= result["next_after"] is not None
@@ -1160,13 +1215,10 @@ class ConsoleReader:
                     tasks[identifier] = task
                 scopes.setdefault(identifier, []).append(session.id)
         if not ready:
+            errors = self._task_read_errors(failures, prior_readers)
             state = next(
-                (
-                    code
-                    for code in ("board_ack_required", "unavailable", "not_registered")
-                    if code in errors
-                ),
-                "not_found",
+                (code for code in ("board_ack_required", "not_registered") if code in errors),
+                "unavailable" if errors == {"unavailable"} else "not_found",
             )
             return {"state": state, "tasks": [], "next_after": None}
         ordered = sorted(tasks.values(), key=lambda task: task["task_number"])
@@ -1192,7 +1244,7 @@ class ConsoleReader:
     async def task_events(self, identity: str, room_id: str, task_id: str, after: int):
         session = self._current(identity)
         if session is None:
-            return {"state": "not_found"}
+            return {"state": self._session_error(identity).code}
         try:
             result = await self._read(
                 session,

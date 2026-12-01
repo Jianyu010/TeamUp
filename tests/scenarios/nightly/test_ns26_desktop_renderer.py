@@ -119,7 +119,8 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
     teammate = {**member, "id": "teammate", "member_id": "teammate", "label": "Teammate"}
     teammate_join = {**membership, "session": "teammate", "membership_id": "join-teammate"}
     teammate_left = False
-    phase = "connecting"
+    phase = "cold_chat"
+    history_epoch = "first"
     workspace_requests = []
     held = []
     available = False
@@ -144,8 +145,8 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
                     route.fulfill(status=409, json={"state": "sign_in_required", "reason": phase})
                     return
                 respond(route, {
-                    "connection": "connecting" if phase in {"renewing", "pane_cached"} else "live"
-                    if phase == "pane_unavailable" else phase,
+                    "connection": "connecting" if phase in {"renewing", "pane_cached", "cold_chat"} else "live"
+                    if phase in {"pane_unavailable", "chat_revalidation", "restored_server"} else phase,
                     "reauthenticate": phase == "renewing", "sessions": [member, teammate],
                     "directory_available": True,
                     "rooms": [{
@@ -153,15 +154,16 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
                         "memberships": [membership] if teammate_left else [membership, teammate_join],
                     }],
                     "last_synced_at": 100, "offline_expires_at": int(time.time()) + 120,
-                    "workspace_poll_supported": True,
+                    "workspace_poll_supported": True, "room_history_epoch": history_epoch,
                 })
             case "/api/room":
-                if "before" in params or "after" in params:
+                if phase in {"cold_chat", "restored_server"} or "before" in params or "after" in params:
                     respond(route, {"state": "unavailable"})
                     return
                 respond(route, {
                     "state": "ready", "board": membership, "older": "1",
                     "messages": [{"id": "1", "sender": "Reader", "text": "Saved message"}],
+                    "cached": phase == "chat_revalidation",
                 })
             case "/api/room-members":
                 if hold_roster:
@@ -209,7 +211,13 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         expect(connection).to_have_text("Connecting")
         assert connection.evaluate('node => getComputedStyle(node, "::after").animationName') == "connection-spin"
         page.locator("#rooms button[data-room]").press("Enter")
-        expect(page.locator("#messages")).to_contain_text("Saved message")
+        expect(page.locator("#chat-status")).to_contain_text("temporarily unavailable")
+        # Workspace recovers before the pane. Display the saved page on this
+        # window's first successful room read and keep actions read-only.
+        phase = "chat_revalidation"
+        page.wait_for_function("document.querySelector('#messages').textContent.includes('Saved message')")
+        expect(connection).to_have_text("Connecting")
+        phase = "connecting"
         page.wait_for_function("document.querySelector('#cached-view-status').textContent.includes('Last synced')")
         for _ in range(30):
             if len(workspace_requests) >= 3:
@@ -222,6 +230,12 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         page.locator("#older").click()
         expect(page.locator("#older")).to_be_hidden()
         expect(page.locator("#messages")).to_contain_text("Saved message")
+        history_epoch = "restored"
+        phase = "restored_server"
+        page.evaluate('window.dispatchEvent(new Event("focus"))')
+        expect(page.locator("#messages")).not_to_contain_text("Saved message")
+        expect(page.locator("#chat-status")).to_contain_text("temporarily unavailable")
+        phase = "connecting"
         page.locator("#tasks-tab").click()
         expect(page.locator("#task-lanes")).to_contain_text("Saved task")
         expect(page.locator(".task-actions")).to_be_hidden()

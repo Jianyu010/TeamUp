@@ -298,6 +298,7 @@ class Session:
     owner_id: str | None = None
     retirement_generation: str | None = None
     inconsistent: bool = False
+    retryable_from_revision: int | None = None
     identity_ready: asyncio.Event = field(default_factory=asyncio.Event)
     verification: asyncio.Lock = field(default_factory=asyncio.Lock)
     retirement: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -454,6 +455,7 @@ class Coordinator:
             binding, scope, self._revision, kind=binding.harness,
             member_id=member, owner_id=owner,
             retirement_generation=retirement,
+            retryable_from_revision=self._revision if member is not None else None,
             contact=Contact(last_contact=self._notices.last_contact(scope)),
         )
         if member is None and not self._signed_in_console:
@@ -467,7 +469,15 @@ class Coordinator:
         self._revision += 1
         session.revision = self._revision
 
-    def _suspend_binding(self, session, *, inconsistent=False):
+    def _suspend_binding(self, session, *, inconsistent=False, retryable=True):
+        had_read_scope = session.identity_ready.is_set() or session.retryable_from_revision is not None
+        if inconsistent or not retryable:
+            session.retryable_from_revision = None
+        elif (
+            session.identity_ready.is_set() and session.member_id is not None
+            and session.retryable_from_revision is None
+        ):
+            session.retryable_from_revision = session.revision
         changed = inconsistent and not session.inconsistent
         if session.identity_ready.is_set() or session.inconsistent != inconsistent:
             self._advance_binding(session)
@@ -477,6 +487,8 @@ class Coordinator:
         session.inbox_changed.set()
         if changed:
             self._invalidate_binding(session)
+        elif not retryable and had_read_scope:
+            self._invalidate_rooms(session)
 
     def _suspended(self, session):
         return (
@@ -572,10 +584,12 @@ class Coordinator:
             if session.owner_id is not None and session.owner_id != owner_id:
                 self._suspend_binding(session, inconsistent=True)
                 raise self._member_changed()
+        # Reconfirming the same member and owner preserves the retryable revision window.
         if session.member_id is None or (owner_id is not None and session.owner_id is None):
             association = self._notices.confirm_binding_member(session.scope, member_id, owner_id)
             session.member_id, session.owner_id, session.retirement_generation = association
             self._require_approved(session)
+            session.retryable_from_revision = None
             self._advance_binding(session)
             if member_id != session.member_id or (owner_id is not None and owner_id != session.owner_id):
                 self._suspend_binding(session, inconsistent=True)
@@ -608,7 +622,7 @@ class Coordinator:
                     self._suspend_binding(session, inconsistent=True)
                     raise self._member_changed() from None
             elif session.member_id is not None and not session.inconsistent:
-                self._suspend_binding(session)
+                self._suspend_binding(session, retryable=exc.code == "unavailable")
             raise
         owner_id = profile.get("owner_id")
         if ("owner_id" in profile or self._account_owner is not None) and not is_string(owner_id, 256):
@@ -620,7 +634,13 @@ class Coordinator:
 
     async def _verify_member(self, session):
         async with session.verification:
-            return await self._read_member(session)
+            try:
+                return await self._read_member(session)
+            except (OSError, sqlite3.Error):
+                self._require_approved(session)
+                if session.member_id is not None and not session.inconsistent:
+                    self._suspend_binding(session)
+                raise
 
     def _binding(self, session):
         self._require_binding(session)
@@ -1474,12 +1494,62 @@ class Coordinator:
         """Identify locally observed changes that require a fresh Workspace inventory."""
         return self._revision + self._room_revision
 
-    def console_bindings_pending(self) -> bool:
-        return any(
-            session.member_id is not None and not session.identity_ready.is_set()
-            and not session.inconsistent and not self._suspended(session)
-            for session in self._sessions.values()
+    def console_read_interrupted(self, session_id: str, revision: int | None) -> bool:
+        """Distinguish a temporary verification fence from a lost read scope."""
+        session = self._console_session(session_id)
+        if session is None or self._suspended(session) or session.retryable_from_revision is None:
+            return False
+        if revision is None:
+            return not session.identity_ready.is_set()
+        return session.retryable_from_revision <= revision and (
+            not session.identity_ready.is_set() or revision < session.revision
         )
+
+    def _inactive_read_error(self, session: Session) -> str | None:
+        if session.member_id is None:
+            return None
+        if self._suspended(session):
+            return "not_found"
+        if not session.identity_ready.is_set():
+            return "unavailable" if session.retryable_from_revision is not None else "not_found"
+        return None
+
+    def console_inactive_read_errors(self) -> set[str]:
+        """Classify previously confirmed readers excluded from the live inventory."""
+        return {
+            error for session in self._sessions.values()
+            if (error := self._inactive_read_error(session)) is not None
+        }
+
+    def console_saved_binding_denied(self, members: dict[str, str | None]) -> bool:
+        """Check locally observed denials for the readers of a saved Workspace."""
+        unseen = set(members)
+        for identity, session in self._sessions.items():
+            key = self._console_id(identity)
+            if key not in unseen:
+                continue
+            unseen.remove(key)
+            if self._inactive_read_error(session) == "not_found":
+                return True
+            saved_member = members[key]
+            if (
+                session.identity_ready.is_set() and session.member_id is not None
+                and isinstance(saved_member, str) and is_uuid(saved_member)
+                and session.member_id != saved_member.lower()
+            ):
+                return True
+        if not unseen:
+            return False
+        if any(self._console_id(identity) in unseen for identity in self._retired):
+            return True
+        return any(
+            row["state"] == "rejected" and row["harness_instance_id"] in self._install_harnesses
+            and self._console_id((row["harness_instance_id"], row["session_key"])) in unseen
+            for row in self._notices.sessions()
+        )
+
+    def console_bindings_pending(self) -> bool:
+        return "unavailable" in self.console_inactive_read_errors()
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
         """Expose approved sessions to the Client-owned read projection."""

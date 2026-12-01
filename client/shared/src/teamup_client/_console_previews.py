@@ -204,6 +204,12 @@ class RoomPreviews:
             item.due = min(item.due, max(self._clock(), item.last_started + HINT_INTERVAL))
         self._notify.set()
 
+    def reload(self, scope: PreviewScope) -> None:
+        """Reconciliation starts a fresh read for the same reconfirmed scope."""
+        prior = self._entries.pop(scope.key, None)
+        if prior is not None and prior.size:
+            self._revision += 1
+
     def invalidate(self, room: str | None = None, session: str | None = None) -> None:
         for key, scope in self._approved.items():
             if (room is not None and scope.room != room) or (
@@ -273,16 +279,23 @@ class RoomPreviews:
                 item.due = min(item.due, max(now, item.last_started + HINT_INTERVAL))
         self._notify.set()
 
-    def snapshot(self, after: str | None = None) -> dict:
-        for item in self._entries.values():
-            if not self._authorized(item.scope):
-                self._remove(item, blocked=True)
-        revision = f"{self._epoch}:{self._revision}"
+    def snapshot(self, after: str | None = None, *, inventory_current: bool = True) -> dict:
+        if not inventory_current and not self._invalidated:
+            return {"state": "unavailable"}
+        retained = []
+        if inventory_current:
+            for item in self._entries.values():
+                if not self._authorized(item.scope):
+                    self._remove(item, blocked=True)
+                elif item.size:
+                    retained.append(item)
+        # Withhold bodies while inventory is pending. Cursor zero lets the next
+        # authorized snapshot resend unaffected entries without fetching them again.
+        revision = f"{self._epoch}:{self._revision if inventory_current else 0}"
         parts = (after or "").partition(":")
         previous = int(parts[2]) if parts[0] == self._epoch and parts[2].isascii() and parts[2].isdigit() else -1
         reset = previous < 0 or previous > self._revision
         now = self._clock()
-        retained = [item for item in self._entries.values() if item.size]
         return {
             "state": "ready",
             "reset": reset,

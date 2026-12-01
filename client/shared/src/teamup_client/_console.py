@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - Windows lacks AF_UNIX stream server in
     ThreadingUnixStreamServer = None  # type: ignore[assignment,misc]
 
 from ._config import ConfigError
-from ._console_cache import OFFLINE_VIEWS
+from ._console_cache import OFFLINE_VIEWS, ChatScope
 from ._console_data import MAX_BEFORE, ROOM_PAGE_LIMIT, ConsoleReader
 from ._console_previews import (
     PREVIEW_PAGE,
@@ -90,6 +90,7 @@ class ConsoleSession:
         self._scopes = None
         self._view_revision = 0
         self._scope_revision = 0
+        self._history_epoch = secrets.token_hex(16)
         self._needs_reauthentication = False
         self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
         self._sync = None
@@ -236,6 +237,7 @@ class ConsoleSession:
             "connection": self.connection,
             "workspace_poll_supported": True,
             "room_previews_supported": True,
+            "room_history_epoch": self._history_epoch,
         }
         if admission is not None:
             snapshot.update(last_synced_at=self.cache.last_synced_at(), offline_expires_at=admission[1])
@@ -245,6 +247,15 @@ class ConsoleSession:
 
     def _cached_view(self, path, query, grant):
         admission = self.cache.admission(grant, self.remember_scope)
+        if admission and self.reader is not None and not self._preview_subscriptions:
+            # Activation can observe a lost binding before the first inventory
+            # installs the callbacks that normally discard its saved pages.
+            denied = getattr(self.reader, "workspace_has_denied_binding", None)
+            if denied is not None:
+                saved = self.cache.view(grant, self.remember_scope, "/api/workspace", "")
+                if saved and denied(saved):
+                    self.cache.cutover()
+                    self._history_epoch = secrets.token_hex(16)
         if path != "/api/workspace":
             if admission is None:
                 return {"state": "sign_in_required"}
@@ -300,6 +311,11 @@ class ConsoleSession:
         self._account_verified_at = monotonic()
         return True
 
+    def _retry_workspace_update(self, reader):
+        if reader is self.reader and self._sync is asyncio.current_task() and self.connection == "updating":
+            self.connection = "connecting"
+            self._view_revision += 1
+
     async def _refresh_desktop_workspace(self, reader, *, poll):
         if not await self._check_account(reader):
             return None
@@ -318,23 +334,75 @@ class ConsoleSession:
             snapshot = None
         if (reader is not self.reader or revision != self._view_revision
                 or workspace_revision != reader.workspace_revision()):
+            self._retry_workspace_update(reader)
             return None
         if snapshot is None or any(item["state"] == "unavailable" for item in snapshot["sessions"]):
             self.connection = "connecting"
             self._previews.suspend()
             self._view_revision += 1
             return None
+        members = {
+            item["id"]: item.get("member_id") for item in snapshot["sessions"] if item["state"] == "ready"
+        }
         scopes = {
-            (room["id"], join["session"], join.get("membership_id"),
-             join.get("acknowledged"), join.get("current"))
+            (room["id"], join["session"]): ChatScope(
+                room["id"], join["session"], members.get(join["session"]), join.get("membership_id"),
+                join.get("current"), join.get("acknowledged"), room.get("history_policy"),
+            )
             for room in snapshot["rooms"] for join in room["memberships"]
         }
-        reset = self.connection != "live" or self._scopes != scopes
+        if self._scopes:
+            scopes = {key: item.with_observed_policy(self._scopes.get(key)) for key, item in scopes.items()}
+        recovering = self.connection != "live"
+        reset = recovering or self._scopes != scopes
+        retained = {}
+        if reset:
+            retained = self.cache.saved_chat_scopes(scopes, owner=self._account, scope=self.remember_scope)
+        if retained:
+            # Publish confirmed room losses before generation verification can suspend a binding.
+            candidate, _ = next(iter(retained.values()))
+            retained = self.cache.commit_workspace(
+                snapshot, reset=True, owner=self._account, scope=self.remember_scope,
+                retain=retained, renew=False, recovering=recovering,
+            )
+            if retained is None:
+                self._end_session("offline_expired")
+                return None
+            self.connection = "updating"
+            self._previews.suspend()
+            self._view_revision += 1
+            self._scope_revision += 1
+            revision = self._view_revision
+            try:
+                async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
+                    generation = await reader.room_preview_generation(candidate.session, candidate.room)
+            except (ClientError, OSError) as error:
+                if (reader is self.reader and revision == self._view_revision
+                        and isinstance(error, ClientError) and error.code in ROOM_READ_DENIALS):
+                    # A definitive member check can itself advance the workspace revision.
+                    self._invalidate_preview_scopes(session=candidate.session)
+                self._retry_workspace_update(reader)
+                return None
+            if (reader is not self.reader or revision != self._view_revision
+                    or workspace_revision != reader.workspace_revision()):
+                self._retry_workspace_update(reader)
+                return None
+            if any(row[1] != generation for row in retained.values()):
+                self._history_epoch = secrets.token_hex(16)
+            retained = {key: row for key, row in retained.items() if row[1] == generation}
+            for confirmed, _ in retained.values():
+                scopes[(confirmed.room, confirmed.session)] = confirmed
         if reset:
             self._view_revision += 1
             self._scope_revision += 1
         self._scopes = scopes
-        self.cache.commit_workspace(snapshot, reset=reset, owner=self._account, scope=self.remember_scope)
+        committed = self.cache.commit_workspace(
+            snapshot, reset=reset, owner=self._account, scope=self.remember_scope, retain=retained,
+            recovering=recovering,
+        )
+        if committed is None:
+            self._end_session("offline_expired")
+            return None
         self.connection = "live"
         self._inventory = snapshot, monotonic() + WORKSPACE_INVENTORY_SECONDS, workspace_revision
         self._reconcile_previews(reader, snapshot, workspace_revision)
@@ -408,7 +476,12 @@ class ConsoleSession:
                 if (binding := reader.room_preview_binding(session)) is not None:
                     previous = self._preview_bindings.get(scope.key)
                     if previous is not None and previous[1] != binding:
-                        self._previews.invalidate(scope.room, session)
+                        old_scope, old_binding = previous
+                        if (old_scope == scope and old_binding.token == binding.token
+                                and reader.room_preview_binding_interrupted(old_binding)):
+                            self._previews.reload(scope)
+                        else:
+                            self._previews.invalidate(scope.room, session)
                     bindings[scope.key] = scope, binding
         self._preview_bindings = bindings
         if bindings and not self._preview_subscriptions:
@@ -435,6 +508,16 @@ class ConsoleSession:
         current = self._preview_bindings.get(scope.key)
         return current is not None and current == (scope, reader.room_preview_binding(scope.session))
 
+    async def desktop_tasks(self, reader, room, status, after):
+        prior_readers = None
+        if reader is self.reader and self._scopes is not None:
+            prior_readers = frozenset(
+                scope.session for scope in self._scopes.values()
+                if scope.room == room and scope.member_id and scope.current is not None
+                and scope.current == scope.acknowledged
+            )
+        return await reader.tasks(room, status, after, prior_readers=prior_readers)
+
     def room_history_scope(self, reader, session, room):
         current = self._preview_bindings.get((room, session))
         if (
@@ -449,6 +532,23 @@ class ConsoleSession:
         return reader.room_history_scope(
             session, room, scope.membership_id, scope.current, member_id=scope.member_id,
         )
+
+    def _saved_chat_scope(self, reader, query, page):
+        params = parse_qs(query)
+        key = params.get("room", [None])[0], params.get("session", [None])[0]
+        scope = self._scopes.get(key) if self._scopes else None
+        board = page.get("board", {})
+        if (scope is None or not is_uuid(scope.member_id) or not is_string(scope.membership_id)
+                or not is_integer(scope.current, 1)
+                or scope.current != scope.acknowledged
+                or (scope.membership_id, scope.current, scope.acknowledged) != (
+                    board.get("membership_id"), board.get("current"), board.get("acknowledged"),
+                )):
+            return None
+        stamp = reader.room_history_scope(
+            scope.session, scope.room, scope.membership_id, scope.current, member_id=scope.member_id,
+        )
+        return (scope, stamp.scope.server_generation) if stamp is not None else None
 
     async def _preview_chat(self, scope):
         reader = self.reader
@@ -527,6 +627,7 @@ class ConsoleSession:
 
     def _preview_sync_reset(self, session, room):
         if room is None and session is None:
+            self._history_epoch = secrets.token_hex(16)
             self._previews.invalidate_generation()
             self._preview_bindings.clear()
             self._inventory = None
@@ -556,7 +657,9 @@ class ConsoleSession:
         if not self._preview_account_valid():
             return {"state": "unavailable"}
         self._previews.prioritize((room, session) if room is not None else None)
-        return self._previews.snapshot(after)
+        return self._previews.snapshot(
+            after, inventory_current=self.reader.workspace_revision() == self._preview_workspace_revision,
+        )
 
     async def maintenance_notice(self, reader):
         if reader is None or reader is not self.reader:
@@ -595,14 +698,19 @@ class ConsoleSession:
             self._observe_preview_board(room, snapshot.get("board", {}).get("version"))
         if path in OFFLINE_VIEWS:
             if state == "unavailable":
-                if path == "/api/room" and self._preview_account_valid() and "limit" in parse_qs(query):
-                    return snapshot
+                params = parse_qs(query)
+                if path == "/api/room" and "limit" in params and self._preview_account_valid():
+                    if "before" in params or "after" in params:
+                        return snapshot
+                    if self.cache.view(grant, self.remember_scope, path, query) is None:
+                        return snapshot
                 self.connection = "connecting"
                 self._previews.suspend()
                 self._view_revision += 1
                 return self._cached_view(path, query, grant)
             if state == "ready":
-                self.cache.save(path, query, snapshot)
+                provenance = self._saved_chat_scope(reader, query, snapshot) if path == "/api/room" else None
+                self.cache.save(path, query, snapshot, chat_scope=provenance)
             else:
                 self.cache.discard(path, query)
         return snapshot
@@ -1192,7 +1300,10 @@ class Handler(BaseHTTPRequestHandler):
             status = params.get("status", "open")
             if not is_uuid(params["room"]) or status not in {"open", "finished"}:
                 raise ValueError
-            return self._reader.tasks(params["room"], status, self._after(params))
+            after = self._after(params)
+            if self._loopback_host is not None and self._session.cache is not None:
+                return self._session.desktop_tasks(self._reader, params["room"], status, after)
+            return self._reader.tasks(params["room"], status, after)
         if path == "/api/task-events":
             if (
                 not {"session", "room", "task"}

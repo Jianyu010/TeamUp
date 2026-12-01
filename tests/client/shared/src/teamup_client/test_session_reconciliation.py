@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from teamup_client._config import Binding, Install, owner_key
+from teamup_client._console_data import ConsoleReader, ConsoleSession
 from teamup_client._coordinator import Coordinator
 from teamup_client._notices import binding_scope, open_store
 from teamup_client._room_commands import RoomCommands
@@ -371,6 +372,9 @@ def test_binding_revocation_blocks_queued_work_even_after_reapproval(tmp_path, r
             if revocation == "owner_rejection":
                 for state in ("rejected", "approved"):
                     await coordinator.execute(owner_key(cfg), "decide_session", {**identity, "state": state})
+                    reader = ConsoleReader(coordinator.console_sessions, server.request, coordinator)
+                    saved = {"sessions": [{"id": session_id, "state": "ready", "member_id": MEMBER}]}
+                    assert reader.workspace_has_denied_binding(saved) is (state == "rejected")
             else:
                 server.member_id = REPLACEMENT
                 assert await coordinator.confirmed_binding(session_id) is None
@@ -461,5 +465,238 @@ def test_local_join_invalidates_the_console_inventory_revision(tmp_path):
             before = coordinator.console_workspace_revision()
             await coordinator.execute(BINDING.binding_key, "join_room", {"room_id": room_id})
             assert coordinator.console_workspace_revision() != before
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reconfirmed", [False, True])
+@pytest.mark.parametrize("failure", ["unavailable", "transport"])
+@pytest.mark.parametrize("owner_id", [None, "stable-account"])
+def test_console_reads_remain_retryable_across_member_verification_failure(
+    tmp_path, failure, reconfirmed, owner_id,
+):
+    room = "00000000-0000-4000-8000-000000000003"
+
+    class DelayedServer(Server):
+        failing = False
+
+        def __init__(self):
+            super().__init__(MEMBER)
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.tasks_started = asyncio.Event()
+
+        async def request(self, method, path, token, **kwargs):
+            if path == "/members/me" and self.failing:
+                if failure == "transport":
+                    raise OSError("Connection lost")
+                raise ClientError("unavailable", "Verification timed out")
+            if path == f"/rooms/{room}/tasks":
+                self.tasks_started.set()
+                await self.release.wait()
+                return {"tasks": [], "next_after": None}
+            if path == "/rooms":
+                self.started.set()
+                await self.release.wait()
+            return await super().request(method, path, token, **kwargs)
+
+    async def scenario():
+        path = tmp_path / "teamup.sock"
+        server = DelayedServer()
+        server.owner_id = owner_id
+        with open_store(path) as notices, open_room_store(path) as store:
+            coordinator = Coordinator(config(), server, notices, None, None, {})
+            await coordinator.execute(BINDING.binding_key, "register", PARAMS)
+            sync = RoomSync(store, coordinator.confirmed_binding, coordinator.binding_current)
+            coordinator.set_room_invalidator(sync.invalidate)
+            reader = ConsoleReader(coordinator.console_sessions, server.request, coordinator, room_sync=sync)
+            session = coordinator.console_sessions()[0]
+            pending = asyncio.create_task(reader.room(session.id, room))
+            pending_tasks = asyncio.create_task(reader.tasks(room, "open", 0))
+            try:
+                await asyncio.wait_for(server.started.wait(), 1)
+                await asyncio.wait_for(server.tasks_started.wait(), 1)
+                server.failing = True
+                assert await reader.room(session.id, room) == {"state": "unavailable"}
+                assert coordinator.console_sessions() == ()
+                assert await reader.room(session.id, room) == {"state": "unavailable"}
+                assert await reader.room_members(session.id, room) == {"state": "unavailable", "members": []}
+                assert await reader.room_board(session.id, room) == {"state": "unavailable"}
+                assert await reader.tasks(room, "open", 0) == {
+                    "state": "unavailable", "tasks": [], "next_after": None,
+                }
+                assert await reader.room("other-session", room) == {"state": "not_found"}
+                if reconfirmed:
+                    server.failing = False
+                    assert await coordinator.confirmed_binding(session.id) is not None
+                    assert reader.room_preview_binding_interrupted(session)
+            finally:
+                server.release.set()
+                delayed, delayed_tasks = await asyncio.gather(pending, pending_tasks)
+            assert delayed == {"state": "unavailable"}
+            assert delayed_tasks == {"state": "unavailable", "tasks": [], "next_after": None}
+            server.failing = False
+            if owner_id is None:
+                server.member_id = REPLACEMENT
+            else:
+                server.owner_id = "replacement-account"
+            assert await coordinator.confirmed_binding(session.id) is None
+            assert await reader.room(session.id, room) == {"state": "not_found"}
+            assert not reader.room_preview_binding_interrupted(session)
+
+    asyncio.run(scenario())
+
+
+def test_local_error_confirming_member_owner_suspends_console_reads(tmp_path, monkeypatch):
+    import sqlite3
+
+    def busy(*args):
+        raise sqlite3.OperationalError("Database is busy")
+
+    async def scenario():
+        path = tmp_path / "teamup.sock"
+        server = Server(MEMBER)
+        with open_store(path) as notices, open_room_store(path) as store:
+            coordinator = Coordinator(config(), server, notices, None, None, {})
+            await coordinator.execute(BINDING.binding_key, "register", PARAMS)
+            session = coordinator.console_sessions()[0]
+            sync = RoomSync(store, coordinator.confirmed_binding, coordinator.binding_current)
+            reader = ConsoleReader(coordinator.console_sessions, server.request, coordinator, room_sync=sync)
+            server.owner_id = "account"
+            with monkeypatch.context() as patch:
+                patch.setattr(notices, "confirm_binding_member", busy)
+                result = await reader.room(session.id, "00000000-0000-4000-8000-000000000003")
+            assert result == {"state": "unavailable"}
+            assert coordinator.console_sessions() == ()
+            assert reader.room_preview_binding_interrupted(session)
+            binding = await coordinator.confirmed_binding(session.id)
+            assert binding is not None and binding.account_id == "account"
+            assert not reader.room_preview_binding_interrupted(session)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("member_errors", "task_errors", "expected", "workspace_waits", "first_reader_state"),
+    [
+        ((), (), "not_found", False, "not_found"),
+        (("not_found",), (None,), "not_found", False, "not_found"),
+        (("forbidden",), (None,), "not_found", False, "not_found"),
+        (("unavailable",), (None,), "unavailable", True, "unavailable"),
+        (("unavailable", "forbidden"), (None, None), "not_found", True, "unavailable"),
+        (("forbidden", None), (None, "unavailable"), "not_found", False, "not_found"),
+        (("unavailable", None), (None, "not_found"), "not_found", True, "unavailable"),
+        ((None, None), ("unavailable", "forbidden"), "not_found", False, "unavailable"),
+        ((None, None), ("not_registered", "unavailable"), "not_registered", False, "not_registered"),
+        (("forbidden", None), (None, None), "ready", False, "ready"),
+    ],
+)
+def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
+    tmp_path, member_errors, task_errors, expected, workspace_waits, first_reader_state,
+):
+    room = "00000000-0000-4000-8000-000000000003"
+
+    task = {"task_id": "one", "version": 1, "task_number": 1}
+
+    class MemberServer(Server):
+        def __init__(self):
+            super().__init__(MEMBER)
+            self.failures = {}
+
+        async def request(self, method, path, token, **kwargs):
+            if code := self.failures.get((token, path)):
+                raise ClientError(code, "Server rejected the read")
+            if path == f"/rooms/{room}/tasks":
+                return {"tasks": [task], "next_after": None}
+            return await super().request(method, path, token, **kwargs)
+
+    async def scenario():
+        cfg = config()
+        cfg.bindings = tuple(
+            Binding(f"key-{i}", f"token-{i}", "codex@mac", f"session-{i}")
+            for i in range(len(member_errors))
+        )
+        server = MemberServer()
+        with open_store(tmp_path / "teamup.sock") as notices:
+            coordinator = Coordinator(cfg, server, notices, None, None, {})
+            for binding in cfg.bindings:
+                await coordinator.execute(binding.binding_key, "register", PARAMS)
+            reader = ConsoleReader(coordinator.console_sessions, server.request, coordinator)
+            sessions = coordinator.console_sessions()
+            invalidated = []
+
+            def observe_invalidation(identity, room, revoked):
+                if revoked:
+                    invalidated.append(identity)
+
+            coordinator.watch_console_room_hints(observe_invalidation)
+            for session, member_error, task_error in zip(
+                sessions, member_errors, task_errors, strict=True,
+            ):
+                server.failures[session.token, f"/rooms/{room}/tasks"] = task_error
+                if member_error:
+                    server.failures[session.token, "/members/me"] = member_error
+                    assert await coordinator.confirmed_binding(session.id) is None
+            visible_tasks = []
+            if expected == "ready":
+                visible_tasks.append({**task, "task_number": "1", "visible_to": [sessions[-1].id]})
+            assert await reader.tasks(room, "open", 0) == {
+                "state": expected, "tasks": visible_tasks, "next_after": None,
+            }
+            first = frozenset(session.id for session in sessions[:1])
+            for prior_readers, state in (
+                (first, first_reader_state),
+                (frozenset(session.id for session in sessions), expected),
+                (frozenset(), "ready" if expected == "ready" else "not_found"),
+                (first | {"removed-reader"},
+                 first_reader_state if first_reader_state in {"ready", "not_registered"} else "not_found"),
+            ):
+                assert await reader.tasks(room, "open", 0, prior_readers=prior_readers) == {
+                    "state": state, "tasks": visible_tasks, "next_after": None,
+                }
+            assert coordinator.console_bindings_pending() is workspace_waits
+            for session, member_error in zip(sessions, member_errors, strict=True):
+                saved = {"sessions": [{"id": session.id, "state": "ready", "member_id": MEMBER}]}
+                assert reader.workspace_has_denied_binding(saved) is (member_error in {"not_found", "forbidden"})
+                if member_error is None:
+                    saved["sessions"][0]["member_id"] = REPLACEMENT
+                    assert reader.workspace_has_denied_binding(saved)
+                saved["sessions"][0]["state"] = "unavailable"
+                assert not reader.workspace_has_denied_binding(saved)
+            unknown = {"sessions": [{"id": "unknown", "state": "ready", "member_id": MEMBER}]}
+            assert not reader.workspace_has_denied_binding(unknown)
+            legacy = ConsoleReader(lambda: (), server.request)
+            assert not legacy.workspace_has_denied_binding(unknown)
+            if member_errors == ("forbidden",):
+                session_id = sessions[0].id
+                assert invalidated == [session_id]
+                server.failures["token-0", "/members/me"] = "unavailable"
+                assert await coordinator.confirmed_binding(session_id) is None
+                assert (await reader.tasks(room, "open", 0))["state"] == "not_found"
+                assert not coordinator.console_bindings_pending()
+
+    asyncio.run(scenario())
+
+
+def test_reconfirmed_room_reader_can_retry_after_an_outsiders_inflight_task_read():
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sessions = [ConsoleSession("outsider", "codex", "Other room", "other-token")]
+
+        async def read(method, path, token, *, query):
+            assert token == "other-token"
+            started.set()
+            await release.wait()
+            raise ClientError("not_found", "Not a room member")
+
+        reader = ConsoleReader(lambda: tuple(sessions), read)
+        result = asyncio.create_task(reader.tasks(
+            "room", "open", 0, prior_readers=frozenset({"prior-reader"}),
+        ))
+        await asyncio.wait_for(started.wait(), 1)
+        sessions.append(ConsoleSession("prior-reader", "codex", "Reconnected", "member-token"))
+        release.set()
+        assert await result == {"state": "unavailable", "tasks": [], "next_after": None}
 
     asyncio.run(scenario())
