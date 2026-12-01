@@ -1017,6 +1017,7 @@ def mention_event(event_id, message_id, text="Please review the schema"):
     }
 
 
+@pytest.mark.macos
 def test_macos_does_not_select_osascript_by_default(monkeypatch, tmp_path):
     from teamup_client._desktop import default_command
 
@@ -1577,12 +1578,19 @@ def test_cancelled_codex_submission_kills_the_cli():
             os.kill(pid, 0)
 
 
+def test_linux_codex_command_defaults_to_path_lookup(monkeypatch):
+    from teamup_client import _harness
+
+    monkeypatch.setattr(_harness.os, "access", lambda path, mode: True)
+    assert _harness.default_codex_command("linux") == ()
+
+
+@pytest.mark.macos
 def test_codex_command_defaults_to_the_bundled_cli_only_on_macos(monkeypatch):
     from teamup_client import _harness
 
     monkeypatch.setattr(_harness.os, "access", lambda path, mode: True)
     assert _harness.default_codex_command("darwin") == (str(_harness.BUNDLED_CODEX),)
-    assert _harness.default_codex_command("linux") == ()
     monkeypatch.setattr(_harness.os, "access", lambda path, mode: False)
     assert _harness.default_codex_command("darwin") == ()
 

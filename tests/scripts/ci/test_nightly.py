@@ -16,7 +16,6 @@ SHA = "a" * 40
 def incoming(tmp_path):
     parts = {
         "nightly/summary.json": ("nightly", ("NS-01",)),
-        "nightly_macos/scenarios.json": ("nightly_macos", ("NS-31A", "NS-31B")),
         "nightly_linux_updates/scenarios.json": ("nightly_linux_updates", ("NS-32",)),
     }
     for path, (suite, ids) in parts.items():
@@ -37,20 +36,21 @@ def incoming(tmp_path):
     return tmp_path
 
 
-def report(incoming, *, enabled=True, base="success", mac="success", linux="success"):
+def report(incoming, *, enabled=True, base="success", linux="success"):
     return nightly.judge(
         incoming,
         expected_sha=SHA,
         deployment_enabled=enabled,
-        conclusions={"base": base, "macos": mac, "linux-updates": linux},
+        conclusions={"base": base, "linux-updates": linux},
     )
 
 
 def test_undeployed_lanes_are_visible_without_blocking_existing_nightly(incoming):
-    summary = report(incoming, enabled=False, mac="skipped", linux="skipped")
+    summary = report(incoming, enabled=False, linux="skipped")
     assert not results.red(summary)
     assert [(row["id"], row["status"]) for row in summary["scenarios"]] == [
         ("NS-01", "pass"),
+        ("macos", "skip"),
         ("deployment-e2e", "skip"),
     ]
 
@@ -58,11 +58,10 @@ def test_undeployed_lanes_are_visible_without_blocking_existing_nightly(incoming
 def test_all_required_evidence_is_part_of_a_green_nightly(incoming):
     summary = report(incoming)
     assert not results.red(summary)
-    assert [row["id"] for row in summary["scenarios"]] == [
-        "NS-01",
-        "NS-31A",
-        "NS-31B",
-        "NS-32",
+    assert [(row["id"], row["status"]) for row in summary["scenarios"]] == [
+        ("NS-01", "pass"),
+        ("NS-32", "pass"),
+        ("macos", "skip"),
     ]
     assert summary["metrics"][0]["stats"] == _results.stats([])
 
@@ -70,9 +69,9 @@ def test_all_required_evidence_is_part_of_a_green_nightly(incoming):
 def test_duplicate_scenario_id_across_lanes_fails(incoming):
     path = incoming / "nightly/summary.json"
     data = json.loads(path.read_text())
-    data["scenarios"].append(_results.scenario_entry("NS-31A", "Duplicate", "pass", 0))
+    data["scenarios"].append(_results.scenario_entry("NS-32", "Duplicate", "pass", 0))
     path.write_text(json.dumps(data))
-    assert results.red(report(incoming))[0]["id"] == "macos"
+    assert results.red(report(incoming))[0]["id"] == "linux-updates"
 
 
 def test_nightly_source_declares_unique_scenario_ids():
@@ -115,7 +114,7 @@ def test_required_job_must_succeed_even_if_artifact_looks_green(incoming, conclu
 def test_required_lane_evidence_must_be_complete_and_from_the_tested_commit(
     incoming, defect
 ):
-    path = incoming / "nightly_macos/scenarios.json"
+    path = incoming / "nightly_linux_updates/scenarios.json"
     data = json.loads(path.read_text())
     if defect == "absent":
         path.unlink()
@@ -138,8 +137,8 @@ def test_required_lane_evidence_must_be_complete_and_from_the_tested_commit(
             data["scenarios"][0]["status"] = "pending"
         path.write_text(json.dumps(data))
     summary = report(incoming)
-    assert results.red(summary)[0]["id"] == "macos"
-    assert summary["scenarios"][-1]["id"] == "NS-32"
+    assert results.red(summary)[0]["id"] == "linux-updates"
+    assert summary["scenarios"][0]["id"] == "NS-01"
 
 
 @pytest.mark.parametrize(
@@ -165,11 +164,11 @@ def test_invalid_header_blocks_base_nightly(incoming, field, value):
     ],
 )
 def test_invalid_scenario_fields_block_nightly(incoming, field, value):
-    path = incoming / "nightly_macos/scenarios.json"
+    path = incoming / "nightly_linux_updates/scenarios.json"
     data = json.loads(path.read_text())
     data["scenarios"][0][field] = value
     path.write_text(json.dumps(data))
-    assert results.red(report(incoming))[0]["id"] == "macos"
+    assert results.red(report(incoming))[0]["id"] == "linux-updates"
 
 
 @pytest.mark.parametrize(

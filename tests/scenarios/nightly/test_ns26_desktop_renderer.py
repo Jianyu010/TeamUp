@@ -16,6 +16,7 @@ MAIN = ROOT / "client/macos/desktop/console-login.cjs"
 ROOM = "3606be57-6b1e-43bf-b45a-0692d72ba03a"
 
 
+@pytest.mark.macos
 @pytest.mark.scenario("NS-26A", "Desktop retries after its first outage deadline and stops after expiry")
 def test_native_restore_retries_only_while_appropriate():
     with browser_page(ORIGIN) as (page, _):

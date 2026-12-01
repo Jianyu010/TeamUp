@@ -500,7 +500,13 @@ def test_competing_writer_preserves_newer_asset_and_independent_products(
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing-commit", "off-main", "missing-executable", "invalid-wheel"]
+    "failure",
+    [
+        "missing-commit",
+        "off-main",
+        pytest.param("missing-executable", marks=pytest.mark.macos),
+        "invalid-wheel",
+    ],
 )
 def test_rejects_untrusted_source_or_incomplete_archive(releases, failure):
     assert main(releases.release("1.2.2", "client", "arm64")) == 0

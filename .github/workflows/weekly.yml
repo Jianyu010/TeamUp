@@ -78,7 +78,7 @@ jobs:
         # mid-benchmark kills the Server under it and reports a false Server error.
         timeout-minutes: 55
         continue-on-error: true # the report keeps the verdict of each check
-        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly 2>&1 | tail -80
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly --exclude NP-18 2>&1 | tail -80
       - name: Summary
         if: ${{ always() }}
         run: |

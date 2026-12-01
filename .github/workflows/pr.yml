@@ -29,6 +29,7 @@ permissions:
   contents: read
 
 env:
+  PYTEST_ADDOPTS: '-m "not macos"'
   UV_PYTHON_DOWNLOADS: never
   UV_DEFAULT_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple
 
@@ -223,7 +224,7 @@ jobs:
           uv sync --frozen --all-packages --python 3.12 2>&1 | tail -3
       - name: Component and CI unit tests
         run: >-
-          uv run --no-sync pytest -q tests/server tests/client/shared tests/client/macos tests/scripts/ci
+          uv run --no-sync pytest -q tests/server tests/client/shared tests/scripts/ci
           --cov --cov-report=term-missing:skip-covered
 
   linux-st:

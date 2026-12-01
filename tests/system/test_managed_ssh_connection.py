@@ -25,7 +25,10 @@ from teamup_client.ipc import ClientError, call
 
 from tests.scenarios._ssh_fixture import SSHFixture
 
-pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS launcher and OpenSSH")
+pytestmark = [
+    pytest.mark.macos,
+    pytest.mark.skipif(sys.platform != "darwin", reason="macOS launcher and OpenSSH"),
+]
 DESKTOP = ROOT / "client/macos/desktop"
 
 

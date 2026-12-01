@@ -25,10 +25,13 @@ from mcp.client.stdio import stdio_client
 
 from tests.scenarios._ssh_fixture import SSHFixture
 
-pytestmark = pytest.mark.skipif(
-    sys.platform != "darwin" or not os.environ.get("TEAMUP_MACOS_PACKAGE"),
-    reason="requires macOS and TEAMUP_MACOS_PACKAGE pointing to the release ZIP",
-)
+pytestmark = [
+    pytest.mark.macos,
+    pytest.mark.skipif(
+        sys.platform != "darwin" or not os.environ.get("TEAMUP_MACOS_PACKAGE"),
+        reason="requires macOS and TEAMUP_MACOS_PACKAGE pointing to the release ZIP",
+    ),
+]
 
 
 def checked(argv, cwd, env=None):
