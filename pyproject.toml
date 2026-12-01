@@ -15,6 +15,7 @@ members = ["client/shared", "server", "plugin/mcp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["macos: tests specific to macOS, run manually outside CI"]
 pythonpath = [".", "client/shared/src", "server/src", "plugin/mcp/src"]
 
 [tool.ruff]

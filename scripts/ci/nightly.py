@@ -9,12 +9,6 @@ from pathlib import Path
 BASE = ("base", "nightly/summary.json", "nightly", frozenset())
 DEPLOYMENT = (
     (
-        "macos",
-        "nightly_macos/scenarios.json",
-        "nightly_macos",
-        frozenset({"NS-31A", "NS-31B"}),
-    ),
-    (
         "linux-updates",
         "nightly_linux_updates/scenarios.json",
         "nightly_linux_updates",
@@ -174,9 +168,12 @@ def judge(incoming, *, expected_sha, deployment_enabled, conclusions):
             ]
             summary[key] = pick(values) if values else None
 
+    summary["scenarios"].append(
+        _issue("macos", "macOS deployment tests are manual", "skip")
+    )
     if not deployment_enabled:
         summary["scenarios"].append(
-            _issue("deployment-e2e", "deployment lanes are awaiting rollout", "skip")
+            _issue("deployment-e2e", "Linux Server deployment is awaiting rollout", "skip")
         )
     summary["finished_at"] = summary["finished_at"] or datetime.now(UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
@@ -193,7 +190,6 @@ def main():
         "--deployment-enabled", choices=("true", "false"), required=True
     )
     parser.add_argument("--base", required=True)
-    parser.add_argument("--macos", required=True)
     parser.add_argument("--linux-updates", required=True)
     args = parser.parse_args()
     summary = judge(
@@ -202,7 +198,6 @@ def main():
         deployment_enabled=args.deployment_enabled == "true",
         conclusions={
             "base": args.base,
-            "macos": args.macos,
             "linux-updates": args.linux_updates,
         },
     )

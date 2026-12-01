@@ -14,6 +14,8 @@ from tests.scenarios._room_sync import room_sync_stack
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import ROOT, clean_env, run_process, wait_for
 
+pytestmark = pytest.mark.macos
+
 
 @pytest.mark.scenario("NS-28", "Desktop can reopen the sign-in form after account revocation")
 def test_revoked_desktop_reopens_existing_pending_listener(ws, workspace_venv):

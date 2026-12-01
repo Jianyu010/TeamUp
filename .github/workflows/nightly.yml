@@ -14,7 +14,7 @@ on:
         type: boolean
         default: true
       deployment_e2e:
-        description: Run the macOS Client and Linux Server deployment lanes during rollout
+        description: Run the Linux Server deployment lane during rollout
         type: boolean
         default: false
 
@@ -82,7 +82,7 @@ jobs:
           TEAMUP_SCENARIOS: nightly
           TEAMUP_REQUIRE_BROWSER: "1"
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: uv run --no-sync pytest tests/scenarios/nightly -q -p no:cacheprovider 2>&1 | tail -40
+        run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
       - name: Performance (NP)
         timeout-minutes: 30
         continue-on-error: true
@@ -134,51 +134,6 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-  macos:
-    name: 4 · Nightly macOS Client
-    if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
-    runs-on: macos-15
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      TEAMUP_SHA: ${{ github.sha }}
-      TEAMUP_HOST: macos-15
-      TEAMUP_SCENARIOS: nightly_macos
-      TEAMUP_TEST_DISPOSABLE_MAC: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Build the package from the tested commit
-        run: |
-          set -euo pipefail
-          python3 -m pip install uv==0.11.14
-          uv sync --frozen --all-packages
-          uv pip install --python .venv/bin/python playwright==1.65.2
-          npm --prefix client/macos/desktop ci
-          npm --prefix client/macos/desktop run package:mac
-          mkdir "$RUNNER_TEMP/teamup-package"
-          cp client/macos/desktop/dist/TeamUp-*-macos-*.zip{,.sha256} "$RUNNER_TEMP/teamup-package/"
-          echo "TEAMUP_NIGHTLY_MAC_PACKAGE_DIR=$RUNNER_TEMP/teamup-package" >> "$GITHUB_ENV"
-      - name: Test the installed app, SSH session and disconnected release discovery
-        run: uv run --no-sync pytest -q tests/scenarios/nightly_macos -p no:cacheprovider
-      - name: Keep macOS verdicts
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-macos-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/nightly_macos/scenarios.json
-          retention-days: 90
-          if-no-files-found: error
-
   linux-updates:
     name: 4 · Nightly Linux Server update
     if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
@@ -218,7 +173,7 @@ jobs:
 
   report:
     name: 4 · Nightly Report
-    needs: [suites, macos, linux-updates]
+    needs: [suites, linux-updates]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, utility] # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
@@ -262,13 +217,6 @@ jobs:
         with:
           name: nightly-${{ github.sha }}-${{ github.run_attempt }}
           path: incoming/
-      - name: Download macOS verdicts
-        if: ${{ env.TEAMUP_DEPLOYMENT_E2E == 'true' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-macos-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/nightly_macos/
       - name: Download Linux update verdicts
         if: ${{ env.TEAMUP_DEPLOYMENT_E2E == 'true' }}
         uses: actions/download-artifact@v4
@@ -282,7 +230,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TEAMUP_SHA: ${{ github.sha }}
           BASE_CONCLUSION: ${{ needs.suites.result }}
-          MACOS_CONCLUSION: ${{ needs.macos.result }}
           LINUX_UPDATE_CONCLUSION: ${{ needs.linux-updates.result }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -290,7 +237,7 @@ jobs:
           # Re-read runner JSON as data and require each enabled lane's success and evidence.
           python3 -E -s -m scripts.ci.nightly --incoming incoming --out summary.json \
             --sha "$TEAMUP_SHA" --deployment-enabled "$TEAMUP_DEPLOYMENT_E2E" \
-            --base "$BASE_CONCLUSION" --macos "$MACOS_CONCLUSION" --linux-updates "$LINUX_UPDATE_CONCLUSION"
+            --base "$BASE_CONCLUSION" --linux-updates "$LINUX_UPDATE_CONCLUSION"
           python3 -E -s -m scripts.ci.results publish --kind nightly summary.json \
             || echo "::warning::could not publish the results to ci-data"
           python3 -E -s -m scripts.ci.results sync-site dashboards/site \

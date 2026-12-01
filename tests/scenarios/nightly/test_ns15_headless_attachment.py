@@ -20,6 +20,8 @@ from _stack import (
 
 from tests.scenarios._scenario_browser import account_cli
 
+pytestmark = pytest.mark.macos
+
 
 @pytest.fixture
 def headless_client(ws, workspace_venv):

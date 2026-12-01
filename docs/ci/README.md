@@ -40,7 +40,7 @@ The four layer 2 checks above also run on drafts. Layer 3 starts only once a PR 
 
 Protected paths and required checks are listed in [`.github/ci/policy.json`](../../.github/ci/policy.json), which is itself protected.
 
-`3 · Linux UT` runs the Python tests in `tests/server/`, `tests/client/shared/`, `tests/client/macos/`, and `tests/scripts/ci/`. `3 · Linux ST` runs `tests/integration/` and `tests/plugin/mcp/`. The macOS console and shared UI Node tests run via `npm --prefix client/macos/desktop test`.
+`3 · Linux UT` runs the Python tests in `tests/server/`, `tests/client/shared/`, and `tests/scripts/ci/`. `3 · Linux ST` runs `tests/integration/` and `tests/plugin/mcp/`. CI deselects macOS-specific tests on Linux. Run the macOS console and shared UI Node tests locally with `npm --prefix client/macos/desktop test`.
 
 ## Merge rules
 
@@ -73,7 +73,7 @@ During a freeze, a PR can merge if it has `ready` or if it fixes an open freeze 
 
 ## Runners
 
-The existing CI and scheduled suite jobs use self-hosted runners on the owner's hp-laptop. Each self-hosted runner has its own home directory, runs in a bwrap sandbox, and is supervised by `~/opencode-review/runner/runner-ctl`. Register these runners using [`scripts/ci/hp-laptop/register-runners.sh`](../../scripts/ci/hp-laptop/register-runners.sh). Nightly's two deployment jobs use disposable GitHub-hosted runners.
+The existing CI and scheduled suite jobs use self-hosted runners on the owner's hp-laptop. Each self-hosted runner has its own home directory, runs in a bwrap sandbox, and is supervised by `~/opencode-review/runner/runner-ctl`. Register these runners using [`scripts/ci/hp-laptop/register-runners.sh`](../../scripts/ci/hp-laptop/register-runners.sh). Nightly's Linux Server deployment job uses a disposable GitHub-hosted runner.
 
 | Runner | Label | Code it runs | Jobs |
 | --- | --- | --- | --- |
@@ -90,7 +90,6 @@ The existing CI and scheduled suite jobs use self-hosted runners on the owner's 
 | `install-01`–`03` | `install` | PR code | `3 · Install` |
 | `ai-review-01`–`03` | `ai-review` | Review tooling from `main` | `3 · AI Review` (also subject to the shared review concurrency limit) |
 | `e2e-01` | `e2e` | `main` | `4 · Nightly` and `4 · Weekly` (run one at a time to avoid skewing performance measurements) |
-| GitHub-hosted macOS | `macos-15` | `main` | `4 · Nightly macOS Client` |
 | GitHub-hosted Linux | `ubuntu-24.04` | `main` | `4 · Nightly Linux Server update` |
 | `merge-gate-01` | `merge-gate` | Scripts from `main` only | `5 · Merge Gate`, revocation, `main` health checks, and post-review wakeups |
 | `merge-01` | `merge` | Scripts from `main` only | `5 · Merge` |
@@ -109,7 +108,7 @@ The long-running layer 3 jobs have three concurrent slots each. [`scripts/ci/hp-
 
 Nightly reports individual Client Console, Admin Console, archive, and task checks on the CI dashboard. The Linux runner also runs the browser checks with pinned Playwright and Chromium. A required failure blocks the nightly verdict while independent checks still report their own results.
 
-The deployment lanes use the same Nightly report. On macOS they verify a checksum and unpack the tested app artifact outside the checkout, connect through a private OpenSSH forward, and exercise the live app and its embedded MCP CLI. A loopback HTTPS fixture serves the release feed while the TeamUp Server is stopped. The test checks that the real app opens the selected download URL through macOS. On Linux the tests install genuine wheels built at the tested commit, drive the Admin and Client Console pages, and verify that the maintenance notice precedes the actual Server stop. They also check that the deployment worker restores the previous version and preserves synthetic room history when a candidate fails its live health check. The local test supervisor runs the actual Server subprocess and supplies the worker's start and stop commands. See the [rollout and result requirements](contract.md#deployment-scenarios).
+The nightly report records macOS deployment as skipped. The Linux deployment lane runs when enabled. Its tests install genuine wheels built at the tested commit, drive the Admin and Client Console pages, and verify that the maintenance notice precedes the actual Server stop. They also check that the deployment worker restores the previous version and preserves synthetic room history when a candidate fails its live health check. The local test supervisor runs the actual Server subprocess and supplies the worker's start and stop commands. See the [rollout and result requirements](contract.md#deployment-scenarios).
 
 The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. The weekly load phase runs after the real-agent phase on the same runner, with its own time limit. The workflow publishes both phases in the weekly report. A weekly failure opens an issue without freezing merges.
 

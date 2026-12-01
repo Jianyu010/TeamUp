@@ -27,7 +27,7 @@
 | NS-18 | 房间任务 | 分别验证指派可见性、MCP 任务历史与重启持久性，以及处理进度后失效的提醒 |
 | NS-19A–D | 聚焦房间租约 | 在受控时钟上运行真实 Server 生命周期。分别验证提前 15 分钟的租约通知（经周期清扫到达并触发收件箱提示）、仅限接收者且可重复的确认、窗口内续租与续租后的新窗口；到期时刻的拒绝与归档、未完成任务在父房间的一次性接续及其对 restricted 内容的保护；领导权变更后通知转给新 leader；同一窗口内同一 leader 只收到一条通知（已知缺陷，`xfail(strict=True)`） |
 | NS-20A–L | 已安装的 Server 和 Client 房间同步 | 验证快照与并发写入、没有 SSE 提示时的重启追赶、成员与加入版本隔离、空授权页前进、关闭房间后拒绝延迟页、移除与发送的两种顺序、同地址恢复时的代际隔离和收据重试。另验证登记响应丢失后找回同一身份，以及重连发现身份变化时暂停读取、发送、登记和退出 |
-| NS-21 | macOS 控制台离线启动 | 已安装的 Client 重启时让私有转发暂时不可用，验证已查看聊天和任务可读、写入被阻止，以及重连后以服务器数据刷新 |
+| NS-21 | 共享 Client 控制台离线启动 | 已安装的 Client 重启时让私有转发暂时不可用，验证已查看聊天和任务可读、写入被阻止，以及重连后以服务器数据刷新 |
 | NS-22 | 重连后移除旧成员视图 | 成员在离线期间退出房间。重连后清除缓存的聊天，并验证再次断线时无法读取旧页面 |
 | NS-23 | 同步中断时保留原授权期限 | 服务器确认账号后立即断开，验证旧页面只在原授权期限内可读，完整同步后才续期 |
 | NS-24A–B | 切换账号和忘记凭据 | 验证 CLI 更换账号及在桌面尚未读取授权时执行 Forget 均会阻止打开旧缓存 |
@@ -39,12 +39,14 @@
 | NS-30A–G | 成员活跃度 | 使用 `--liveness` 默认时长和受控时钟。分别验证可达性上报进入 Presence 并按共享房间收窄、使成员变为不可唤醒，非法上报被拒且不记心跳；@ 后 10 分钟发送 `liveness_check`、再过 5 分钟标记并提醒代理领导者和发送者，重复 @ 不推迟到期时间，任何发言解除标记；check-in 与任务操作解除计时且不产生消息；连续在线 60 分钟无活动收到 idle check、再过 10 分钟标记，离线成员不收 idle check，发送私聊即解除；离线和不可唤醒成员不收 check-in 直接标记，同一接收者的提醒在 10 分钟内合并；被标记的领导者不会收到关于自己的提醒；真实 Client 断线 60 秒以上重连后只交给会话一次 catch-up 提示，短暂断线不提示 |
 | NS-34A–G | 桌面房间预热和历史滚动 | 在 Chromium 中暂扣控制台响应，验证未打开的已预热房间首帧同时显示 Chats、Members 和有效 Presence，迟到响应不会覆盖当前房间，20 条历史记录与新消息并行到达时保留滚动锚点，断线后只能通过既有的离线授权打开房间，以及等待较早历史时加载标记不会移动滚动位置，并且无需新的预览版本即可补齐多页消息，同时验证展开的历史窗口离开 30 秒后过期 |
 
-## Nightly deployment scenarios
+NS-15.14–15、NS-26A 和 NS-28 涉及 macOS，仅供本地手动运行。
+
+## Deployment scenarios
 
 | ID | Scenario | Coverage |
 | --- | --- | --- |
-| NS-31A | Installed macOS Client over SSH | A checksum-verified package opens the real Console, registers through the packaged MCP CLI, keeps the same Client and member alive across window close and reopen, and reconnects through SSH after an explicit disconnect. |
-| NS-31B | Desktop updates with Server stopped | A controlled TLS feed supplies Stable and Preview releases. The installed app displays NEW and dispatches Download through macOS while the TeamUp Server stays down. |
+| NS-31A | Manual · Installed macOS Client over SSH | A checksum-verified package opens the real Console, registers through the packaged MCP CLI, keeps the same Client and member alive across window close and reopen, and reconnects through SSH after an explicit disconnect. |
+| NS-31B | Manual · Desktop updates with Server stopped | A controlled TLS feed supplies Stable and Preview releases. The installed app displays NEW and dispatches Download through macOS while the TeamUp Server stays down. |
 | NS-32 | Installed Linux Server update and rollback | The real Admin Console submits both candidates. A signed-in Client sees the maintenance notice before the real process stops. The success switches the active version. The failing health check restores it and preserves seeded room history. |
 
 ## 性能基准
@@ -63,7 +65,7 @@
 | NP-14–15 | 实际私聊延迟 | 测量持久通知可见时间，以及 Client 重连后离线消息的恢复时间 |
 | NP-16 | 聚焦房间租约、续租与任务接续 | nightly 为 4 个父房间各 16 个子房间、3 轮续租，weekly 为 10 个父房间各 100 个子房间、4 轮续租，`--quick` 为 2×4、2 轮。子房间按角色分为到期、续租、手动关闭和待通知四类，并发创建。验证父房间归档与子房间创建的竞争、重复续租请求只续一次、启动清扫把未续租和多次续租的租约一并归档，以及父房间任务与未完成来源一一对应且重启后不重复。报告各类请求在并发下的延迟（ms）、重启到各到期房间可见的时间 `child_expiry_observed_lag` 和整轮清扫收敛时间 `startup_sweep_settle` |
 | NP-17 | 房间同步离线恢复 | 仅 weekly。6 个 Client 离线期间通过旧接口发送 10,001 条消息，并归档另一个房间。验证旧游标失效后重建的视图与新 Client 一致，私有任务不可见，归档仍可按权限阅读。`--quick` 用 2 个 Client 和 120 条消息验证分页追赶。各 Client 依次登录同一账号，再并发读取房间。`room_sync_client_recovery`（ms）测量每个 Client 请求当前房间到历史返回的时间 |
-| NP-18 | macOS 离线授权与账号到期 | 仅 weekly。模拟本地授权到期、服务器会话到期和账号撤销，验证重新登录、房间追赶和旧内容被清除 |
+| NP-18 | 共享 Client 离线授权与账号到期 | 仅 weekly。模拟本地授权到期、服务器会话到期和账号撤销，验证重新登录、房间追赶和旧内容被清除 |
 | NP-19 | 同一个 Client 的多会话并发 @ 提醒 | nightly 验证 5 个和 10 个会话，weekly 验证 50 个会话。检查提醒路由、重试和连接状态，记录延迟和重试次数。参见[负载配置与实测记录](../../docs/ci/shared-client-load.md) |
 | NP-20 | 专注协作房间的临时会话进出 | nightly 验证 8 个临时会话，weekly 验证 50 个临时会话。新会话加入时，上一批会话并发离开或退役。检查成员列表、退役后的访问和任务历史。参见[负载配置与实测记录](../../docs/ci/focused-session-churn.md) |
 | NP-21 | 领导角色与成员活跃度的混沌负载 | nightly 为 6 个房间各 8 人、4 轮，weekly 为 30 个房间各 12 人、6 轮，`--quick` 为 2 个房间各 7 人、2 轮。每轮先 @ 领导者、代理人和成员以启动回复计时，再让领导者掉线、代理人随后掉线、紧急代理人也掉线，领导者和部分成员在 45 秒边界上反复抖动，全员同时掉线，然后恢复并让部分成员不可唤醒或离线直到计时到期。最后一段让一半房间的领导者在线但无法唤醒超过 30 分钟宽限期，这些房间各收敛到唯一的新领导者（原代理人）并重新指定代理人，其余房间不变。代理人和紧急代理人都真正超过 45 秒未发心跳并超过 60 秒保持期，每个房间每轮都必须设立并替换一次紧急代理人，抖动的领导者在 44 秒时可用、46 秒时不可用，这些次数不足即判失败。每一步按自身的可用性模型核对：每个房间只有一名领导者，只在无法唤醒的宽限期满后更换且纪元随之前进，代理领导者与可用性一致且只有它的 `can_edit` 为真，紧急代理人不来自领导者账号、在代理人可用时不代理并在满 60 秒的撤销保持期后消失，活跃度记录有界。最后经控制台读取房间日志，核对代理领导变化相隔至少 60 秒且成链、紧急代理人不早于 60 秒被替换、每次计时最多一次 check-in 和一次标记、同一接收者的提醒相隔至少 10 分钟。报告心跳、投影、成员列表、公告视图、发言、清扫重启、等待清扫结束和日志读取的延迟（ms），以及各类事件计数（count） |

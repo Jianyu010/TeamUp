@@ -20,12 +20,15 @@ from _stack import free_port, make_certificate, new_secret, tcp_ready, wait_for
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-pytestmark = pytest.mark.skipif(
-    sys.platform != "darwin"
-    or os.environ.get("TEAMUP_TEST_DISPOSABLE_MAC") != "1"
-    or not os.environ.get("TEAMUP_MACOS_UPDATES_APP"),
-    reason="requires a disposable macOS account and TEAMUP_MACOS_UPDATES_APP",
-)
+pytestmark = [
+    pytest.mark.macos,
+    pytest.mark.skipif(
+        sys.platform != "darwin"
+        or os.environ.get("TEAMUP_TEST_DISPOSABLE_MAC") != "1"
+        or not os.environ.get("TEAMUP_MACOS_UPDATES_APP"),
+        reason="requires a disposable macOS account and TEAMUP_MACOS_UPDATES_APP",
+    ),
+]
 
 FEED_HOST = "jianyu010.github.io"
 FEED_PATH = "/TeamUp/releases/v1.json"

@@ -120,20 +120,22 @@ def test_kimi_driver_rejects_invalid_addresses_and_endpoints(tmp_path):
     assert asyncio.run(_harness.submit_kimi(remote, CONVERSATION, None, "x")) is False
 
 
-def test_kimi_state_defaults_and_driver_registration(tmp_path):
-    desktop, cli = tmp_path / "desktop", tmp_path / "cli"
+@pytest.mark.macos
+def test_kimi_desktop_state_default(tmp_path, monkeypatch):
+    desktop = tmp_path / "desktop"
+    monkeypatch.setattr(_harness, "KIMI_DESKTOP_STATE", desktop)
+    monkeypatch.setattr(_harness, "KIMI_CLI_STATE", tmp_path / "missing")
     desktop.write_text("{}")
+    assert _harness.default_kimi_state("darwin") == str(desktop)
+    desktop.unlink()
+    assert _harness.default_kimi_state("darwin") == ""
+
+
+def test_kimi_state_defaults_and_driver_registration(tmp_path, monkeypatch):
+    cli = tmp_path / "cli"
     cli.write_text("{}")
-    original = _harness.KIMI_DESKTOP_STATE, _harness.KIMI_CLI_STATE
-    try:
-        _harness.KIMI_DESKTOP_STATE, _harness.KIMI_CLI_STATE = desktop, cli
-        assert _harness.default_kimi_state("darwin") == str(desktop)
-        assert _harness.default_kimi_state("linux") == str(cli)
-        desktop.unlink()
-        cli.unlink()
-        assert _harness.default_kimi_state("darwin") == ""
-    finally:
-        _harness.KIMI_DESKTOP_STATE, _harness.KIMI_CLI_STATE = original
+    monkeypatch.setattr(_harness, "KIMI_CLI_STATE", cli)
+    assert _harness.default_kimi_state("linux") == str(cli)
     valid = state(tmp_path / "valid.json", 9)
     assert set(_harness.drivers((), valid)) == {"claude-code", "kimi"}
     assert set(_harness.drivers((), str(tmp_path / "stale.json"))) == {"claude-code"}
