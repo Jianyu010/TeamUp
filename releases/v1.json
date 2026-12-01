@@ -8,14 +8,14 @@
     "development": {
       "client": [
         {
-          "version": "0.3.2.dev54",
-          "commit": "7574752534f1514fce7f4f75e7f91dc2ac40c171",
+          "version": "0.3.2.dev57",
+          "commit": "18d1f54e2f7917c34b63f2a3652dd6bd8319ac22",
           "platform": "macos",
           "architecture": "arm64",
-          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.3.2.dev54/TeamUp-0.3.2.dev54-macos-arm64.zip",
-          "sha256": "e5389f31802343dce5224abd031d8c6434bcf564a763172af219182313f04df9",
-          "size_bytes": 150346242,
-          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.2.dev54"
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.3.2.dev57/TeamUp-0.3.2.dev57-macos-arm64.zip",
+          "sha256": "7e88a441b3c12701c02fe432696ad6c2f623501d12cd5790f850ea17319e3bf8",
+          "size_bytes": 150349957,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.2.dev57"
         }
       ],
       "server": [
