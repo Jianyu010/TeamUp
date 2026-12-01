@@ -838,7 +838,8 @@ def test_cutover_applies_room_loss_before_generation_probe_suspends_another_bind
     asyncio.run(scenario())
 
 
-def test_offline_deadline_during_generation_verification_requires_sign_in(tmp_path):
+@pytest.mark.parametrize("first_has_grant", [True, False])
+def test_offline_deadline_during_generation_verification_requires_sign_in(tmp_path, first_has_grant):
     from teamup_client._console_cache import GRANT_SECONDS, open_console_cache
 
     class Reader(PreviewReader):
@@ -846,10 +847,13 @@ def test_offline_deadline_during_generation_verification_requires_sign_in(tmp_pa
 
         async def room_preview_generation(self, identity, room):
             if self.waiting:
-                now[0] += GRANT_SECONDS
+                started.set()
+                await release.wait()
             return await super().room_preview_generation(identity, room)
 
     now = [1000]
+    started = asyncio.Event()
+    release = asyncio.Event()
 
     async def scenario():
         reader = Reader()
@@ -864,8 +868,16 @@ def test_offline_deadline_during_generation_verification_requires_sign_in(tmp_pa
                 assert (await console.desktop_workspace(grant))["connection"] == "connecting"
                 reader.auth_error = None
                 reader.waiting = True
-                assert (await console.desktop_workspace(grant))["connection"] == "updating"
-                assert await console.desktop_workspace(grant) == {
+                now[0] += GRANT_SECONDS - 1
+                first = grant if first_has_grant else None
+                assert (await console.desktop_workspace(first, poll=True))["connection"] == "updating"
+                await started.wait()
+                joined = asyncio.create_task(console.desktop_workspace(grant, poll=True))
+                await asyncio.sleep(0)
+                assert not joined.done()
+                now[0] += 1
+                release.set()
+                assert await joined == {
                     "state": "sign_in_required", "reason": "offline_expired",
                 }
                 assert cache.admission(grant, "scope") is None

@@ -150,17 +150,17 @@ class ConsoleCache:
                 result[encoded] = current, generation
         return result
 
-    def commit_workspace(self, value, *, reset, owner, scope, retain=(), renew=True, recovering_grant=None):
+    def commit_workspace(self, value, *, reset, owner, scope, retain=(), renew=True, recovering=False):
         confirmed_scopes = {}
         now = int(self._clock())
         with self._db:
             issued = self._db.execute(
-                "SELECT issued, digest FROM admission WHERE owner = ? AND scope = ?", (owner, scope),
+                "SELECT issued FROM admission WHERE owner = ? AND scope = ?", (owner, scope),
             ).fetchone()
             if issued is None or now < issued[0]:
                 return confirmed_scopes
             if now >= issued[0] + GRANT_SECONDS:
-                if issued[1] == _digest(recovering_grant):
+                if recovering:
                     return None
                 self._db.execute("DELETE FROM views")
             elif reset:

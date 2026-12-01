@@ -302,7 +302,7 @@ class ConsoleSession:
         self._account_verified_at = monotonic()
         return True
 
-    async def _refresh_desktop_workspace(self, reader, grant, *, poll):
+    async def _refresh_desktop_workspace(self, reader, *, poll):
         if not await self._check_account(reader):
             return None
         workspace_revision = reader.workspace_revision()
@@ -338,7 +338,8 @@ class ConsoleSession:
         }
         if self._scopes:
             scopes = {key: item.with_observed_policy(self._scopes.get(key)) for key, item in scopes.items()}
-        reset = self.connection != "live" or self._scopes != scopes
+        recovering = self.connection != "live"
+        reset = recovering or self._scopes != scopes
         retained = {}
         if reset:
             retained = self.cache.saved_chat_scopes(scopes, owner=self._account, scope=self.remember_scope)
@@ -347,7 +348,7 @@ class ConsoleSession:
             candidate, _ = next(iter(retained.values()))
             retained = self.cache.commit_workspace(
                 snapshot, reset=True, owner=self._account, scope=self.remember_scope,
-                retain=retained, renew=False, recovering_grant=grant if self.connection != "live" else None,
+                retain=retained, renew=False, recovering=recovering,
             )
             if retained is None:
                 self._end_session("offline_expired")
@@ -383,7 +384,7 @@ class ConsoleSession:
         self._scopes = scopes
         committed = self.cache.commit_workspace(
             snapshot, reset=reset, owner=self._account, scope=self.remember_scope, retain=retained,
-            recovering_grant=grant if self.connection != "live" else None,
+            recovering=recovering,
         )
         if committed is None:
             self._end_session("offline_expired")
@@ -412,9 +413,9 @@ class ConsoleSession:
             if self._sync is None:
                 if self.connection == "updating":
                     snapshot = self._cached_view("/api/workspace", "", grant)
-                    self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader, grant, poll=False))
+                    self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader, poll=False))
                     return snapshot
-                self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader, grant, poll=poll))
+                self._sync = asyncio.create_task(self._refresh_desktop_workspace(reader, poll=poll))
             task = self._sync
             try:
                 result = await asyncio.shield(task)
