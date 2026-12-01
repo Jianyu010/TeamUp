@@ -60,19 +60,14 @@ def main(argv=None):
     parser.add_argument("--suite", choices=("nightly", "weekly"), default="nightly")
     parser.add_argument("--quick", action="store_true", help="use small smoke fixtures")
     parser.add_argument("--only", help="comma-separated benchmark IDs")
-    parser.add_argument("--exclude", action="append", default=[], metavar="ID", help="omit a benchmark")
     args = parser.parse_args(argv)
     out = args.out or _results.results_dir() / args.suite / "perf.json"
     benchmarks = benchmark_registry(args.suite)
     wanted = {x.strip() for x in args.only.split(",")} if args.only else set(benchmarks)
-    excluded = set(args.exclude)
-    unknown = sorted((wanted | excluded) - benchmarks.keys())
+    unknown = sorted(wanted - benchmarks.keys())
     if unknown:
         parser.error(f"unknown benchmark(s) for {args.suite}: {', '.join(unknown)}")
 
-    wanted -= excluded
-    if not wanted:
-        parser.error("no benchmarks selected")
     started_at = _results.utc_now()
     selected = {key: pair for key, pair in benchmarks.items() if key in wanted}
     metrics = []

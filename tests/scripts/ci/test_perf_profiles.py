@@ -11,13 +11,11 @@ def test_weekly_profile_records_its_own_results(monkeypatch, tmp_path):
         return []
 
     monkeypatch.setattr(
-        perf,
-        "benchmark_registry",
-        lambda profile: {"NP-18": ("Manual macOS test", sample), "NP-99": ("Example", sample)},
+        perf, "benchmark_registry", lambda profile: {"NP-99": ("Example", sample)}
     )
     monkeypatch.setenv("TEAMUP_RESULTS_DIR", str(tmp_path))
 
-    assert perf.main(["--suite", "weekly", "--quick", "--exclude", "NP-18"]) == 0
+    assert perf.main(["--suite", "weekly", "--quick"]) == 0
 
     summary = json.loads((tmp_path / "weekly" / "perf.json").read_text())
     assert summary["suite"] == "weekly"

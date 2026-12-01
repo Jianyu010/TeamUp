@@ -38,13 +38,24 @@ The nightly report attempts to publish the summary and sets the merge freeze whe
 
 ### Deployment scenarios
 
-Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. The weekly performance job excludes the macOS recovery benchmark with `--exclude NP-18`. Local runs may select it with `--suite weekly --only NP-18`.
+Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.
 
 Nightly always requires the base scenarios and performance results. With deployment testing enabled, it also requires a successful Linux Server deployment job and its schema 1 artifact `nightly_linux_updates/scenarios.json` for the tested commit, including scenario `NS-32`. The report rejects missing, invalid, duplicate or skipped required evidence. It records macOS deployment as skipped by policy. Historical macOS verdicts remain readable in existing summaries.
 
 To validate the Linux lane before rollout, dispatch Nightly with `deployment_e2e=true` and `release=false`. After that run passes, set `TEAMUP_NIGHTLY_DEPLOYMENT_E2E` to `enabled` to run the Linux lane on schedule. The report records a skip when rollout is disabled.
 
-The macOS deployment scenarios are available for manual use. On a disposable macOS account with no TeamUp or SSH profile, install dependencies with `npm --prefix client/macos/desktop ci`, then build with `npm --prefix client/macos/desktop run package:mac`. Set `TEAMUP_TEST_DISPOSABLE_MAC=1`, point `TEAMUP_NIGHTLY_MAC_PACKAGE_DIR` at the package and its checksum, and run `TEAMUP_SCENARIOS=nightly_macos uv run --no-sync pytest -q tests/scenarios/nightly_macos`.
+The macOS deployment scenarios run manually on a disposable macOS account with no TeamUp or SSH profile. From a clean checkout with Python 3.12, uv, and Node 22, run the commands below. Playwright connects to the packaged Electron app.
+
+```sh
+uv sync --frozen --all-packages --python 3.12
+uv pip install --python .venv/bin/python playwright==1.65.2
+npm --prefix client/macos/desktop ci
+npm --prefix client/macos/desktop run package:mac
+export TEAMUP_SHA="$(git rev-parse HEAD)"
+export TEAMUP_TEST_DISPOSABLE_MAC=1
+export TEAMUP_NIGHTLY_MAC_PACKAGE_DIR="$PWD/client/macos/desktop/dist"
+TEAMUP_SCENARIOS=nightly_macos uv run --no-sync pytest -q tests/scenarios/nightly_macos
+```
 
 To reproduce the Linux job, use Linux with Python 3.12, `uv`, Playwright 1.65.2, and Chromium's headless shell. Set `TEAMUP_SHA` to the tested commit and run `TEAMUP_SCENARIOS=nightly_linux_updates TEAMUP_REQUIRE_BROWSER=1 uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates`. The package CLI creates local candidate artifacts from the repository's wheel code and locked dependencies. The bad candidate serves on a separate loopback port so the test can write a message through it while the worker's configured health check fails. After rollback, the test checks that the previous message survives and the candidate's message is gone. The signed-in Client Console displays the terminal maintenance notice in both cases. Both reproduction commands require `TEAMUP_SHA`.
 

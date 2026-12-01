@@ -12,7 +12,6 @@ from tests.scenarios._room_sync import room_sync_stack
 from tests.scenarios._scenario_browser import console_listener
 
 
-@pytest.mark.macos
 @pytest.mark.scenario("NS-21", "Desktop opens saved chats and tasks during a delayed connection")
 def test_desktop_offline_startup(ws, workspace_venv):
     with room_sync_stack(ws, workspace_venv, desktop=True) as stack:
