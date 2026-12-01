@@ -872,7 +872,8 @@ def test_offline_deadline_during_generation_verification_requires_sign_in(tmp_pa
                 first = grant if first_has_grant else None
                 assert (await console.desktop_workspace(first, poll=True))["connection"] == "updating"
                 await started.wait()
-                joined = asyncio.create_task(console.desktop_workspace(grant, poll=True))
+                second = None if first_has_grant else grant
+                joined = asyncio.create_task(console.desktop_workspace(second, poll=True))
                 await asyncio.sleep(0)
                 assert not joined.done()
                 now[0] += 1
