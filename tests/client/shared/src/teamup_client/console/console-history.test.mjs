@@ -380,3 +380,19 @@ test("catch-up leaves the gap pending without requesting an immediate retry if t
   const result = history.reconcileRecentTranscript(read, recent, current);
   assert.deepEqual(result, {page: read, pending: recent, advanced: false});
 });
+
+test("a saved page can open a cold chat but cannot advance a live poll", async () => {
+  const board = {current: 1, acknowledged: 1, membership_id: "join"};
+  const previous = {state: "ready", board, messages: [{id: "4"}, {id: "5"}]};
+  const saved = {state: "ready", board, messages: [{id: "3"}], cached: true};
+  assert.deepEqual((await readTranscript(null, null, async () => saved)).page, saved);
+  for (const cachedRead of [1, 2]) {
+    let calls = 0;
+    const result = await readTranscript(previous, null, async () => {
+      calls++;
+      return calls === cachedRead ? saved : {...previous, messages: []};
+    });
+    assert.deepEqual(result.page, {...previous, cached: true});
+    assert.equal(calls, cachedRead);
+  }
+});

@@ -78,11 +78,11 @@ class Server:
         b = self.binding
         return (ConsoleSession(b.session_id, "codex", "review", b.token, b.revision),)
 
-    def reader(self, store):
+    def reader(self, store, lifecycle=None):
         from teamup_client._room_sync import RoomSync
 
         sync = RoomSync(store, self.confirmed_binding, self.binding_current)
-        return ConsoleReader(self.sessions, self.request, room_sync=sync)
+        return ConsoleReader(self.sessions, self.request, lifecycle, room_sync=sync)
 
     def baseline(self):
         return {
@@ -443,6 +443,26 @@ def test_covered_page_preserves_directory_labels_for_departed_sender(socket_path
             assert page["messages"][0]["sender"] == f"Reviewer ({DEPARTED[:8]})"
             assert page["messages"][1]["sender"] == f"Reviewer ({MEMBER[:8]})"
             assert not server.calls
+
+    asyncio.run(scenario())
+
+
+def test_older_page_captured_before_temporary_binding_loss_is_retryable(socket_path):
+    class Lifecycle:
+        def console_read_interrupted(self, identity, revision):
+            return revision == 1
+
+    async def scenario():
+        server = Server()
+        with open_room_store(socket_path) as store:
+            reader = server.reader(store, Lifecycle())
+            session = server.binding.session_id
+            await reader.room(session, ROOM, limit=20)
+            scope = reader.room_history_scope(session, ROOM, MEMBERSHIP, server.board)
+            assert scope is not None
+            server.binding = replace(server.binding, revision=2)
+            result = await reader.room(session, ROOM, before=3, limit=20, scope=scope)
+            assert result == {"state": "unavailable"}
 
     asyncio.run(scenario())
 

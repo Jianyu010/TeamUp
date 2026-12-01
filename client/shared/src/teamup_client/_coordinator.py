@@ -298,6 +298,7 @@ class Session:
     owner_id: str | None = None
     retirement_generation: str | None = None
     inconsistent: bool = False
+    retryable_from_revision: int | None = None
     identity_ready: asyncio.Event = field(default_factory=asyncio.Event)
     verification: asyncio.Lock = field(default_factory=asyncio.Lock)
     retirement: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -454,6 +455,7 @@ class Coordinator:
             binding, scope, self._revision, kind=binding.harness,
             member_id=member, owner_id=owner,
             retirement_generation=retirement,
+            retryable_from_revision=self._revision if member is not None else None,
             contact=Contact(last_contact=self._notices.last_contact(scope)),
         )
         if member is None and not self._signed_in_console:
@@ -467,7 +469,11 @@ class Coordinator:
         self._revision += 1
         session.revision = self._revision
 
-    def _suspend_binding(self, session, *, inconsistent=False):
+    def _suspend_binding(self, session, *, inconsistent=False, retryable=True):
+        if inconsistent or not retryable:
+            session.retryable_from_revision = None
+        elif session.member_id is not None and session.retryable_from_revision is None:
+            session.retryable_from_revision = session.revision
         changed = inconsistent and not session.inconsistent
         if session.identity_ready.is_set() or session.inconsistent != inconsistent:
             self._advance_binding(session)
@@ -576,6 +582,7 @@ class Coordinator:
             association = self._notices.confirm_binding_member(session.scope, member_id, owner_id)
             session.member_id, session.owner_id, session.retirement_generation = association
             self._require_approved(session)
+            session.retryable_from_revision = None
             self._advance_binding(session)
             if member_id != session.member_id or (owner_id is not None and owner_id != session.owner_id):
                 self._suspend_binding(session, inconsistent=True)
@@ -608,7 +615,7 @@ class Coordinator:
                     self._suspend_binding(session, inconsistent=True)
                     raise self._member_changed() from None
             elif session.member_id is not None and not session.inconsistent:
-                self._suspend_binding(session)
+                self._suspend_binding(session, retryable=exc.code == "unavailable")
             raise
         owner_id = profile.get("owner_id")
         if ("owner_id" in profile or self._account_owner is not None) and not is_string(owner_id, 256):
@@ -620,7 +627,13 @@ class Coordinator:
 
     async def _verify_member(self, session):
         async with session.verification:
-            return await self._read_member(session)
+            try:
+                return await self._read_member(session)
+            except (OSError, sqlite3.Error):
+                self._require_approved(session)
+                if session.member_id is not None and not session.inconsistent:
+                    self._suspend_binding(session)
+                raise
 
     def _binding(self, session):
         self._require_binding(session)
@@ -1473,6 +1486,17 @@ class Coordinator:
     def console_workspace_revision(self) -> int:
         """Identify locally observed changes that require a fresh Workspace inventory."""
         return self._revision + self._room_revision
+
+    def console_read_interrupted(self, session_id: str, revision: int | None) -> bool:
+        """Distinguish a temporary verification fence from a lost read scope."""
+        session = self._console_session(session_id)
+        if session is None or self._suspended(session) or session.retryable_from_revision is None:
+            return False
+        if revision is None:
+            return not session.identity_ready.is_set()
+        return session.retryable_from_revision <= revision and (
+            not session.identity_ready.is_set() or revision < session.revision
+        )
 
     def console_bindings_pending(self) -> bool:
         return any(

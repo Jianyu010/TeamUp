@@ -93,10 +93,26 @@ def delayed_transport(stack):
             stack.relay.online.set()
             assert sign_in(console, stack, grant)["offline_grant"] == grant
             live(console, grant)
-            current = read(console, "/api/room", grant, session=actor, room=room)
+            query = {"session": actor, "room": room, "limit": 20}
+            current = read(console, "/api/room", grant, **query)
             assert transcript(current) == [
                 (str(message["message_id"]), message["text"]) for message in (first, newest)
             ]
+
+            # A room read observes the outage before the next workspace poll.
+            stack.relay.online.clear()
+            interrupted = read(console, "/api/room", grant, **query)
+            assert interrupted == {**current, "cached": True}
+            stack.relay.online.set()
+            wait_for(
+                lambda: read(console, WORKSPACE, grant)["connection"] == "live",
+                what="original binding and workspace revalidated",
+            )
+
+            # Lose transport again before the fresh pane has replaced its saved page.
+            stack.relay.online.clear()
+            assert read(console, WORKSPACE, grant)["connection"] == "connecting"
+            assert read(console, "/api/room", grant, **query) == interrupted
     finally:
         stack.relay.online.set()
 

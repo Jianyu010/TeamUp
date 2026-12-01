@@ -7,6 +7,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from hashlib import sha256
+from typing import NamedTuple
 
 from ._local import private_directory, private_file
 
@@ -14,6 +15,23 @@ GRANT_SECONDS = 72 * 60 * 60
 MAX_PAGES = 32
 MAX_PAGE_BYTES = 512 * 1024
 OFFLINE_VIEWS = frozenset(("/api/workspace", "/api/room", "/api/tasks", "/api/task-events"))
+
+
+class ChatScope(NamedTuple):
+    room: str
+    session: str
+    member_id: str
+    membership_id: str
+    current: int
+    acknowledged: int
+    history_policy: str | None
+
+    def with_observed_policy(self, other):
+        # A failed optional directory read omits policy, while the membership remains authoritative.
+        if (self.history_policy is None and other is not None
+                and self._replace(history_policy=other.history_policy) == other):
+            return other
+        return self
 
 
 def _digest(grant):
@@ -47,6 +65,16 @@ def open_console_cache(socket_path, *, clock=time.time):
                 path TEXT NOT NULL, query TEXT NOT NULL, content TEXT NOT NULL,
                 viewed INTEGER NOT NULL, UNIQUE (path, query)
             );
+            CREATE TABLE IF NOT EXISTS chat_scopes (
+                path TEXT NOT NULL, query TEXT NOT NULL, chat_scope TEXT NOT NULL,
+                PRIMARY KEY (path, query)
+            );
+            CREATE TRIGGER IF NOT EXISTS clear_replaced_chat_scope BEFORE INSERT ON views BEGIN
+                DELETE FROM chat_scopes WHERE path = NEW.path AND query = NEW.query;
+            END;
+            CREATE TRIGGER IF NOT EXISTS clear_deleted_chat_scope AFTER DELETE ON views BEGIN
+                DELETE FROM chat_scopes WHERE path = OLD.path AND query = OLD.query;
+            END;
         """)
         yield ConsoleCache(db, clock)
 
@@ -102,16 +130,62 @@ class ConsoleCache:
                 self._db.execute("DELETE FROM views")
             self._set_profile(credential)
 
-    def commit_workspace(self, value, *, reset, owner, scope):
+    def saved_chat_scopes(self, scopes, *, owner, scope):
+        now = int(self._clock())
+        rows = self._db.execute(
+            """SELECT DISTINCT chat_scope FROM chat_scopes, admission
+               WHERE path = '/api/room'
+               AND owner = ? AND scope = ? AND issued <= ? AND issued > ?""",
+            (owner, scope, now, now - GRANT_SECONDS),
+        )
+        result = {}
+        for (encoded,) in rows:
+            fields, generation = json.loads(encoded)
+            chat = ChatScope(*fields)
+            current = scopes.get((chat.room, chat.session))
+            if current is None:
+                continue
+            current = current.with_observed_policy(chat)
+            if current == chat.with_observed_policy(current):
+                result[encoded] = current, generation
+        return result
+
+    def commit_workspace(self, value, *, reset, owner, scope, retain=(), renew=True, recovering_grant=None):
+        confirmed_scopes = {}
         now = int(self._clock())
         with self._db:
-            if reset:
+            issued = self._db.execute(
+                "SELECT issued, digest FROM admission WHERE owner = ? AND scope = ?", (owner, scope),
+            ).fetchone()
+            if issued is None or now < issued[0]:
+                return confirmed_scopes
+            if now >= issued[0] + GRANT_SECONDS:
+                if issued[1] == _digest(recovering_grant):
+                    return None
                 self._db.execute("DELETE FROM views")
-            self._db.execute(
-                "UPDATE admission SET issued = ? WHERE owner = ? AND scope = ? AND issued <= ?",
-                (now, owner, scope, now),
-            )
+            elif reset:
+                if retain:
+                    slots = ",".join("?" for _ in retain)
+                    self._db.execute(
+                        f"""DELETE FROM views WHERE NOT EXISTS (
+                            SELECT 1 FROM chat_scopes WHERE chat_scopes.path = views.path
+                            AND chat_scopes.query = views.query AND chat_scope IN ({slots})
+                        )""",
+                        tuple(retain),
+                    )
+                    for previous, confirmed in retain.items():
+                        encoded = json.dumps(confirmed)
+                        confirmed_scopes[encoded] = confirmed
+                        if previous != encoded:
+                            self._db.execute(
+                                "UPDATE chat_scopes SET chat_scope = ? WHERE chat_scope = ?", (encoded, previous),
+                            )
+                else:
+                    self._db.execute("DELETE FROM views")
+            if renew:
+                self._db.execute("UPDATE admission SET issued = ?", (now,))
             self._save("/api/workspace", "", value)
+        return confirmed_scopes
 
     def record_sign_out(self, scope, reason):
         with self._db:
@@ -151,11 +225,11 @@ class ConsoleCache:
             else:
                 self._db.execute("DELETE FROM views WHERE path = ? AND query = ?", (path, query))
 
-    def save(self, path, query, value):
+    def save(self, path, query, value, *, chat_scope=None):
         with self._db:
-            self._save(path, query, value)
+            self._save(path, query, value, chat_scope)
 
-    def _save(self, path, query, value):
+    def _save(self, path, query, value, chat_scope=None):
         if path not in OFFLINE_VIEWS:
             return
         row = self._db.execute("SELECT issued FROM admission").fetchone()
@@ -166,9 +240,12 @@ class ConsoleCache:
             self._db.execute("DELETE FROM views WHERE path = ? AND query = ?", (path, query))
             return
         self._db.execute(
-            "INSERT OR REPLACE INTO views VALUES (?, ?, ?, ?)",
-            (path, query, encoded, int(self._clock())),
+            "INSERT OR REPLACE INTO views VALUES (?, ?, ?, ?)", (path, query, encoded, int(self._clock())),
         )
+        if chat_scope is not None:
+            self._db.execute(
+                "INSERT INTO chat_scopes VALUES (?, ?, ?)", (path, query, json.dumps(chat_scope)),
+            )
         self._db.execute(
             """DELETE FROM views WHERE rowid IN (
                 SELECT rowid FROM views WHERE path != '/api/workspace'

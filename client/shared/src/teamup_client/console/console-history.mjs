@@ -17,6 +17,9 @@ export async function readTranscript(previous, before, fetchPage) {
     }
     return {page, reset: true};
   };
+  // A cached cursor page cannot confirm a live delta or replace an expanded transcript.
+  const keepSaved = (page) => sameBoard(previous.board, page.board)
+    ? {page: {...previous, cached: true}, reset: false} : latest();
   const cached = previous?.messages;
   if (previous?.state !== "ready" || !cached.length) return latest();
 
@@ -37,6 +40,7 @@ export async function readTranscript(previous, before, fetchPage) {
   let recheck;
   while (true) {
     if (probe.state !== "ready") return {page: probe, reset: true};
+    if (probe.cached) return keepSaved(probe);
     if (!sameBoard(previous.board, probe.board) || probe.expired_through_message_id !== watermark) return latest();
     truncated ||= probe.history_truncated === true;
     for (const item of probe.messages) all.set(item.id, item);
@@ -59,6 +63,7 @@ export async function readTranscript(previous, before, fetchPage) {
 
   const page = await fetchPage(before ? {before} : {after: cached.at(-1).id});
   if (page.state !== "ready") return {page, reset: true};
+  if (page.cached) return keepSaved(page);
   if (!sameBoard(probe.board, page.board) || page.expired_through_message_id !== watermark) return latest();
 
   for (const item of page.messages) all.set(item.id, item);

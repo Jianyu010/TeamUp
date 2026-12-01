@@ -37,7 +37,14 @@ RoomRead = Callable[[str, dict | None], Awaitable[dict]]
 RoomInvalidation = Callable[[str | None, str | None], None]
 
 
+def _missing_session() -> ClientError:
+    return ClientError("not_found", "Local session is unavailable")
+
+
 class ConfirmedRoomBinding(Protocol):
+    @property
+    def revision(self) -> int: ...
+
     @property
     def session_id(self) -> str: ...
 
@@ -77,12 +84,15 @@ class RoomAccess:
     session_id: str
     room_id: str
     current: Callable[[ConfirmedRoomBinding], bool]
+    binding_error: Callable[[], ClientError]
     pending: StoredCommand | None = None
     valid: bool = True
 
     def check(self) -> None:
-        if not self.valid or not self.current(self.binding):
+        if not self.valid:
             raise ClientError("not_found", "Local room scope is unavailable")
+        if not self.current(self.binding):
+            raise self.binding_error()
 
 
 @dataclass(frozen=True)
@@ -339,18 +349,21 @@ class RoomSync:
 
     @asynccontextmanager
     async def open(
-        self, session: str, token: str, room_id: str
+        self, session: str, token: str, room_id: str,
+        binding_error: Callable[[], ClientError] = _missing_session,
     ) -> AsyncIterator[RoomAccess]:
         binding = await self._confirmed_binding(session)
-        if binding is None or binding.token != token:
-            raise ClientError("not_found", "Local session is unavailable")
+        if binding is None:
+            raise binding_error()
+        if binding.token != token:
+            raise _missing_session()
         lock = self._locks.setdefault((*_identity(binding), room_id), asyncio.Lock())
         async with lock:
             pending = self._store.pending_command(
                 CommandScope(*_identity(binding), room_id)
             )
             access = RoomAccess(
-                binding, session, room_id, self._binding_current, pending
+                binding, session, room_id, self._binding_current, binding_error, pending
             )
             access.check()
             self._reader_bindings[session] = binding
@@ -677,9 +690,12 @@ class RoomSync:
             raise unavailable()
 
     async def revalidate_legacy_binding(self, access: RoomAccess) -> None:
-        if await self._confirmed_binding(access.session_id) != access.binding:
-            raise ClientError("not_found", "Local session is unavailable")
+        binding = await self._confirmed_binding(access.session_id)
         access.check()
+        if binding is None:
+            raise access.binding_error()
+        if binding != access.binding:
+            raise _missing_session()
 
     def check_view(self, access: RoomAccess, view: RoomView | None) -> None:
         access.check()

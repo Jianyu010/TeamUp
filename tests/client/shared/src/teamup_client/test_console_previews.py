@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from teamup_client.ipc import ClientError
 
 
@@ -390,6 +391,56 @@ async def open_preview_workspace(cache, reader):
     return console, grant
 
 
+def test_latest_chat_failure_returns_saved_page_to_a_reopened_window(tmp_path):
+    from teamup_client._console_cache import open_console_cache
+
+    async def scenario():
+        reader = PreviewReader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                query = f"session={reader.session}&room={reader.room_id}&limit=20"
+                async def unavailable():
+                    return {"state": "unavailable"}
+
+                missing = await console.desktop_read(reader, "/api/room", query, grant, unavailable())
+                assert missing == {"state": "unavailable"}
+                assert console.connection == "live"
+                saved = await console.desktop_read(
+                    reader, "/api/room", query, grant, reader.room(reader.session, reader.room_id),
+                )
+                result = await console.desktop_read(reader, "/api/room", query, grant, unavailable())
+                assert result == {**saved, "cached": True}
+                assert console.connection == "connecting"
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_preview_poll_during_binding_recheck_does_not_report_room_loss(tmp_path):
+    from teamup_client._console_cache import open_console_cache
+
+    async def scenario():
+        reader = PreviewReader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                before = await console.desktop_previews(grant)
+                reader.workspace_revision = lambda: 1
+                during = await console.desktop_previews(grant, after=before["revision"])
+                assert not during.get("invalidated")
+                assert not during.get("previews")
+                assert not during.get("scopes")
+                reader.hint(reader.session, reader.room_id, invalidated=True)
+                denied = await console.desktop_previews(grant, after=before["revision"])
+                assert denied["invalidated"] == before["scopes"]
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
 def test_temporary_older_page_failure_keeps_the_desktop_workspace_live(tmp_path):
     from teamup_client._console_cache import open_console_cache
 
@@ -498,10 +549,13 @@ def test_generation_cutover_drops_saved_room_pages_on_same_scope_restore(tmp_pat
                 await console.desktop_read(reader, "/api/room", query, grant, room_page())
                 assert cache.view(grant, "scope", "/api/room", query) is not None
                 old = await console.desktop_previews(grant)
+                epoch = (await console.desktop_workspace(grant, poll=True))["room_history_epoch"]
 
                 reader.stamp.scope.server_generation = "restored-generation"
                 reader.sync_reset(None, None)
-                assert (await console.desktop_workspace(grant))["connection"] == "live"
+                workspace = await console.desktop_workspace(grant)
+                assert workspace["connection"] == "live"
+                assert workspace["room_history_epoch"] != epoch
                 current = await console.desktop_previews(grant, after=old["revision"])
                 assert current["reset"] is True
                 assert cache.view(grant, "scope", "/api/room", query) is None
@@ -623,5 +677,199 @@ def test_invalidation_reports_previously_selected_alternate_scope():
             assert previews.snapshot()["scopes"] == []
         finally:
             await previews.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", [
+    None, "room_id", "session", "member", "membership", "board_version", "acknowledged",
+    "history_policy", "generation", "unconfirmed_generation", "missing_directory", "later_directory",
+])
+def test_saved_chat_cutover_after_restart_checks_exact_scope_and_page(tmp_path, change, monkeypatch):
+    from teamup_client._console import ConsoleSession
+    from teamup_client._console_cache import open_console_cache
+
+    class Reader(PreviewReader):
+        history_policy = "retained"
+        acknowledged = 1
+        generation_error = False
+
+        async def workspace(self, **options):
+            snapshot = await super().workspace(**options)
+            room = snapshot["rooms"][0]
+            if self.history_policy is not None:
+                room["history_policy"] = self.history_policy
+            room["memberships"][0]["acknowledged"] = self.acknowledged
+            return snapshot
+
+        async def room_preview_generation(self, identity, room):
+            if self.generation_error:
+                raise ClientError("unavailable", "Try again")
+            return await super().room_preview_generation(identity, room)
+
+    async def scenario():
+        socket = tmp_path / "client.sock"
+        reader = Reader()
+        if change == "later_directory":
+            reader.history_policy = None
+        query = f"limit=20&room={reader.room_id}&session={reader.session}"
+        now = [1000]
+        monkeypatch.setattr("teamup_client._console.monotonic", lambda: float(now[0]))
+        with open_console_cache(socket, clock=lambda: now[0]) as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                now[0] += 31  # A fresh pane read can follow an older inventory.
+                page = await console.desktop_read(
+                    reader, "/api/room", query, grant, reader.room(reader.session, reader.room_id),
+                )
+                cache.save("/api/tasks", f"room={reader.room_id}", {"state": "ready"})
+            finally:
+                await console.close()
+
+        if change == "missing_directory":
+            reader.history_policy = None
+        elif change == "later_directory":
+            reader.history_policy = "retained"
+        elif change == "generation":
+            reader.stamp.scope.server_generation = "replacement"
+        elif change == "unconfirmed_generation":
+            reader.generation_error = True
+        elif change is not None:
+            setattr(reader, change, {
+                "room_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                "session": "f" * 64, "member": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                "membership": "d" * 32, "board_version": 2, "acknowledged": 0,
+                "history_policy": "since_joining",
+            }[change])
+
+        async def sign_in(*args):
+            return reader, "scope", "renewed-credential", "owner"
+
+        with open_console_cache(socket, clock=lambda: now[0]) as cache:
+            now[0] += 30
+            console = ConsoleSession(None, sign_in, "scope", cache)
+            try:
+                signed_in = await console.login(
+                    "owner", "fixture", private=True, remember_offline=True, grant=grant,
+                )
+                assert signed_in["offline_grant"] == grant
+                updating = await console.desktop_workspace(grant)
+                assert updating["connection"] == "updating"
+                result = await console.desktop_workspace(grant)
+                if change == "unconfirmed_generation":
+                    assert result["connection"] == "connecting"
+                    assert result["offline_expires_at"] == 1000 + 72 * 3600
+                    assert cache.view(grant, "scope", "/api/room", query) == page
+                    reader.generation_error = False
+                    await console.desktop_workspace(grant)
+                    result = await console.desktop_workspace(grant)
+                assert result["connection"] == "live"
+                if change in {None, "generation"}:
+                    changed_epoch = result["room_history_epoch"] != updating["room_history_epoch"]
+                    assert changed_epoch == (change == "generation")
+                expected = page if change in (None, "unconfirmed_generation", "missing_directory", "later_directory") else None
+                assert cache.view(grant, "scope", "/api/room", query) == expected
+                assert cache.view(grant, "scope", "/api/room", query + "&before=4") is None
+                assert cache.view(grant, "scope", "/api/tasks", f"room={PreviewReader.room_id}") is None
+                if change in {"missing_directory", "later_directory"}:
+                    second = query + "&before=4"
+                    await console.desktop_read(
+                        reader, "/api/room", second, grant, reader.room(reader.session, reader.room_id),
+                    )
+                    reader.history_policy = "since_joining"
+                    assert (await console.desktop_workspace(grant))["connection"] == "live"
+                    assert cache.view(grant, "scope", "/api/room", query) is None
+                    assert cache.view(grant, "scope", "/api/room", second) is None
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_cutover_applies_room_loss_before_generation_probe_suspends_another_binding(tmp_path):
+    from teamup_client._console_cache import open_console_cache
+
+    class Reader(PreviewReader):
+        other_room = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        include_both = True
+        fail_probe = False
+        revision = 0
+
+        def workspace_revision(self):
+            return self.revision
+
+        async def workspace(self, **options):
+            snapshot = await super().workspace(**options)
+            room = snapshot["rooms"][0]
+            snapshot["rooms"] = [room, {**room, "id": self.other_room}] if self.include_both else [room]
+            return snapshot
+
+        async def room_preview_generation(self, identity, room):
+            if self.fail_probe:
+                self.revision += 1
+                raise ClientError("unavailable", "Binding lost its connection during verification")
+            return await super().room_preview_generation(identity, room)
+
+    async def scenario():
+        reader = Reader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                def query(room):
+                    return f"room={room}&session={reader.session}"
+
+                for room in (reader.room_id, reader.other_room):
+                    await console.desktop_read(
+                        reader, "/api/room", query(room), grant, reader.room(reader.session, room),
+                    )
+                reader.auth_error = "unavailable"
+                assert (await console.desktop_workspace(grant))["connection"] == "connecting"
+                reader.auth_error = None
+                reader.include_both = False
+                reader.fail_probe = True
+                assert (await console.desktop_workspace(grant))["connection"] == "updating"
+                workspace = await console.desktop_workspace(grant)
+                assert [room["id"] for room in workspace["rooms"]] == [reader.room_id]
+                assert cache.view(grant, "scope", "/api/room", query(reader.other_room)) is None
+                assert cache.view(grant, "scope", "/api/room", query(reader.room_id))["messages"]
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_offline_deadline_during_generation_verification_requires_sign_in(tmp_path):
+    from teamup_client._console_cache import GRANT_SECONDS, open_console_cache
+
+    class Reader(PreviewReader):
+        waiting = False
+
+        async def room_preview_generation(self, identity, room):
+            if self.waiting:
+                now[0] += GRANT_SECONDS
+            return await super().room_preview_generation(identity, room)
+
+    now = [1000]
+
+    async def scenario():
+        reader = Reader()
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: now[0]) as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                query = f"room={reader.room_id}&session={reader.session}"
+                await console.desktop_read(
+                    reader, "/api/room", query, grant, reader.room(reader.session, reader.room_id),
+                )
+                reader.auth_error = "unavailable"
+                assert (await console.desktop_workspace(grant))["connection"] == "connecting"
+                reader.auth_error = None
+                reader.waiting = True
+                assert (await console.desktop_workspace(grant))["connection"] == "updating"
+                assert await console.desktop_workspace(grant) == {
+                    "state": "sign_in_required", "reason": "offline_expired",
+                }
+                assert cache.admission(grant, "scope") is None
+            finally:
+                await console.close()
 
     asyncio.run(scenario())

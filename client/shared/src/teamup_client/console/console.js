@@ -1226,7 +1226,7 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     const {page, reset} = await loadTranscript(previous, before, async (cursor) => {
       const result = await readScopedHistory(cursor, {forceLive: revalidate});
       if (!valid()) throw new Error("Room read superseded");
-      return revalidate && result.cached ? {state: "unavailable"} : result;
+      return result;
     });
     if (!valid()) return false;
     if (page.state === "unavailable") return unavailable();
@@ -1257,7 +1257,7 @@ async function refreshRoom(before, {revalidate = false} = {}) {
         }
       }, transcriptCatchUpDelay);
     }
-    return true;
+    return !page.cached;
   } catch (error) {
     if (!valid()) return false;
     if (error.message === "connection" || error.message === "connection_changed") return unavailable();
@@ -1425,6 +1425,9 @@ function applyWorkspace(snapshot, {revalidate = false} = {}) {
   const oldBoard = previousRoom?.memberships.find((item) => item.session === oldReader);
   const previousTaskScope = taskReadScope(previousRoom);
   const usedWarmRooms = warmRooms();
+  if (state.workspace.room_history_epoch && state.workspace.room_history_epoch !== snapshot.room_history_epoch) {
+    clearCachedViews();
+  }
   state.workspace = snapshot;
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();

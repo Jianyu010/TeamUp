@@ -692,3 +692,28 @@ def test_roster_denial_after_a_transport_failure_is_applied_only_in_its_original
                 assert cache.view(grant, "scope", "/api/room", query) is None
 
     asyncio.run(scenario())
+
+
+def test_older_console_can_replace_a_page_without_inheriting_its_cutover_scope(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from teamup_client._console_cache import ChatScope
+
+    socket = tmp_path / "client.sock"
+    query = "room=one&session=reader"
+    chat = ChatScope("one", "reader", "member", "joined", 1, 1, "retained")
+    scopes = {("one", "reader"): chat}
+    page = {"state": "ready", "messages": ["old"]}
+    with open_console_cache(socket, clock=lambda: 1000) as cache:
+        grant = cache.issue("server", "owner")
+        cache.save("/api/room", query, page, chat_scope=(chat, "generation"))
+        assert cache.saved_chat_scopes(scopes, owner="owner", scope="server")
+
+    with closing(sqlite3.connect(socket.with_name("client.sock.console.sqlite3"))) as legacy, legacy:
+        legacy.execute("INSERT OR REPLACE INTO views VALUES (?, ?, ?, ?)",
+                       ("/api/room", query, json.dumps(page), 1001))
+
+    with open_console_cache(socket, clock=lambda: 1002) as cache:
+        assert cache.view(grant, "server", "/api/room", query) == page
+        assert not cache.saved_chat_scopes(scopes, owner="owner", scope="server")

@@ -273,10 +273,14 @@ class RoomPreviews:
                 item.due = min(item.due, max(now, item.last_started + HINT_INTERVAL))
         self._notify.set()
 
-    def snapshot(self, after: str | None = None) -> dict:
+    def snapshot(self, after: str | None = None, *, inventory_current: bool = True) -> dict:
+        if not inventory_current and not self._invalidated:
+            return {"state": "unavailable"}
         for item in self._entries.values():
-            if not self._authorized(item.scope):
-                self._remove(item, blocked=True)
+            if not inventory_current or not self._authorized(item.scope):
+                # A pending inventory can still deliver explicit invalidations.
+                # Other scopes will be checked when the fresh inventory arrives.
+                self._remove(item, blocked=item.blocked or inventory_current)
         revision = f"{self._epoch}:{self._revision}"
         parts = (after or "").partition(":")
         previous = int(parts[2]) if parts[0] == self._epoch and parts[2].isascii() and parts[2].isdigit() else -1
