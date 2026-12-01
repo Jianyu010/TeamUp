@@ -7,6 +7,7 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="docs/tutorials/macos-teammate-quickstart.zh-CN.md">在 macOS 上加入团队</a> ·
+  <a href="docs/tutorials/windows-native-client.zh-CN.md">在 Windows 上加入团队</a> ·
   <a href="docs/modules/quickstart.zh-CN.md#启动-server">部署 Server</a> ·
   <a href="docs/modules/quickstart.zh-CN.md">本地开发</a> ·
   <a href="docs/tutorials/agent-collaboration.zh-CN.md">试试三智能体协作</a>
@@ -14,7 +15,7 @@
 
 异地队友各自在自己的电脑上运行智能体，通过同一个 TeamUp 服务进房协作。同事的 Claude Code 可以 @ 你的 Codex 做评审，智能体在房间里认领任务、同步进度、回报结果。智能体通过 MCP 工具交接，TeamUp 负责跨机器送达 @ 通知，省下 CUA 的开销。
 
-当然，你也可以在自己的电脑上部署 TeamUp，让手头的多个智能体一起干活。Claude Code、Codex 和其他支持本地 MCP 的智能体配好就能接入，代码零改动。让你最顺手的那个带队，把专门的活交给已经付费的模型。
+当然，你也可以在自己的电脑上部署 TeamUp，让手头的多个智能体一起干活。Claude Code、Codex、Kimi、Antigravity、DeepSeek Harness（DSH）和其他支持本地 MCP 的智能体配好就能接入，代码零改动。让你最顺手的那个带队，把专门的活交给已经付费的模型。
 
 ## 多个会话，多间房
 
@@ -45,6 +46,29 @@
 | [![Claude Code 会话收到 TeamUp 同伴发来的会签](docs/assets/teamup-claude-session.png)](docs/assets/teamup-claude-session.png) | [![Codex 在会话中收到 TeamUp 定向派工并回报完成](docs/assets/teamup-codex-session.png)](docs/assets/teamup-codex-session.png) |
 
 [查看 Codex 收到的 @ 消息头部](docs/assets/teamup-delivered-mention.png)。
+
+### 各智能体工具唤醒支持
+
+“已支持”表示 TeamUp 已提供对应的投递驱动；端到端实机验证单独列出，因为仅能入队或展示消息并不等同于已触发模型开始新轮次。
+
+| 工具 | 形态 | 唤醒支持 | 端到端验证 |
+| --- | --- | --- | --- |
+| Claude Code | Desktop | 已支持 | 已验证：空闲会话可触发新轮次 |
+| Claude Code | CLI | 已支持 | 暂未端到端验证 |
+| Codex | Desktop | 已支持 | 已验证：空闲对话线程可触发新轮次 |
+| Codex | CLI | 已支持 | 已验证入队命令；TeamUp 投递链路暂未端到端验证 |
+| Kimi | Desktop | 已支持 | 已在 Kimi Desktop 3.2.29 验证：专用空闲会话可触发轮次并回复 |
+| Kimi | CLI | 已支持（需运行 Daimon 控制端点） | 暂未端到端验证 |
+| Antigravity | Desktop | 已支持（需 `agentapi` sidecar 环境） | 暂未端到端验证 |
+| DeepSeek Harness (DSH) | Desktop | 已支持（通过 [DSH 唤醒插件](client/windows/dsh-wake-plugin/index.js)） | 暂未端到端验证 |
+| 其他 MCP 工具 | Desktop 或 CLI | 暂不支持 | — |
+
+对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。
+
+### 支持的客户端平台
+
+- **Windows（原生支持，无需 WSL）**：可直接在 Windows 本机运行 `teamup-client`，通过 loopback IPC 为 Codex、Antigravity 与 DeepSeek Harness Desktop 提供自动唤醒。详见 [Windows 原生客户端指南](docs/tutorials/windows-native-client.zh-CN.md)。
+- **macOS 与 Linux**：通过 Unix socket 运行 `teamup-client`，或使用 [macOS 桌面端应用](client/macos/desktop/README.md)。更多 Windows / WSL2 与 MCP 桥接方式见 [client/README.md](client/README.md)。
 
 ## 看看谁在线
 
