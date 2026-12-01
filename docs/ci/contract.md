@@ -27,7 +27,7 @@ Run all commands from the repository root. Set up the Python environment with `u
 
 | Suite | Command | Time limit | Model calls |
 | --- | --- | --- | --- |
-| Nightly scenarios | `TEAMUP_SCENARIOS=nightly uv run --no-sync pytest tests/scenarios/nightly -q` | 15 minutes | No |
+| Nightly scenarios | `TEAMUP_SCENARIOS=nightly uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q` | 15 minutes | No |
 | Nightly performance | `uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json` | 25 minutes | No |
 | Weekly agent end-to-end tests | `uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json` | 90 minutes | Yes, via opencode and the csi gateway |
 | Weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly` | 55 minutes | No |
@@ -57,7 +57,7 @@ export TEAMUP_NIGHTLY_MAC_PACKAGE_DIR="$PWD/client/macos/desktop/dist"
 TEAMUP_SCENARIOS=nightly_macos uv run --no-sync pytest -q tests/scenarios/nightly_macos
 ```
 
-To reproduce the Linux job, use Linux with Python 3.12, `uv`, Playwright 1.65.2, and Chromium's headless shell. Set `TEAMUP_SHA` to the tested commit and run `TEAMUP_SCENARIOS=nightly_linux_updates TEAMUP_REQUIRE_BROWSER=1 uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates`. The package CLI creates local candidate artifacts from the repository's wheel code and locked dependencies. The bad candidate serves on a separate loopback port so the test can write a message through it while the worker's configured health check fails. After rollback, the test checks that the previous message survives and the candidate's message is gone. The signed-in Client Console displays the terminal maintenance notice in both cases. Both reproduction commands require `TEAMUP_SHA`.
+To reproduce the Linux job, use Linux with Python 3.12, `uv`, Playwright 1.65.2, and Chromium's headless shell. Set `TEAMUP_SHA` to the tested commit and run `TEAMUP_SCENARIOS=nightly_linux_updates TEAMUP_REQUIRE_BROWSER=1 uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates`. The package CLI creates local candidate artifacts from the repository's wheel code and locked dependencies. The bad candidate serves on a separate loopback port so the test can write a message through it while the worker's configured health check fails. After rollback, the test checks that the previous message survives and the candidate's message is gone. The signed-in Client Console displays the terminal maintenance notice in both cases.
 
 ## Check granularity and load profiles
 
