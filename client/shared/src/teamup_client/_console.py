@@ -247,6 +247,15 @@ class ConsoleSession:
 
     def _cached_view(self, path, query, grant):
         admission = self.cache.admission(grant, self.remember_scope)
+        if admission and self.reader is not None and not self._preview_subscriptions:
+            # Activation can observe a lost binding before the first inventory
+            # installs the callbacks that normally discard its saved pages.
+            denied = getattr(self.reader, "workspace_has_denied_binding", None)
+            if denied is not None:
+                saved = self.cache.view(grant, self.remember_scope, "/api/workspace", "")
+                if saved and denied(saved):
+                    self.cache.cutover()
+                    self._history_epoch = secrets.token_hex(16)
         if path != "/api/workspace":
             if admission is None:
                 return {"state": "sign_in_required"}
@@ -302,6 +311,11 @@ class ConsoleSession:
         self._account_verified_at = monotonic()
         return True
 
+    def _retry_workspace_update(self, reader):
+        if reader is self.reader and self._sync is asyncio.current_task() and self.connection == "updating":
+            self.connection = "connecting"
+            self._view_revision += 1
+
     async def _refresh_desktop_workspace(self, reader, *, poll):
         if not await self._check_account(reader):
             return None
@@ -320,6 +334,7 @@ class ConsoleSession:
             snapshot = None
         if (reader is not self.reader or revision != self._view_revision
                 or workspace_revision != reader.workspace_revision()):
+            self._retry_workspace_update(reader)
             return None
         if snapshot is None or any(item["state"] == "unavailable" for item in snapshot["sessions"]):
             self.connection = "connecting"
@@ -363,15 +378,14 @@ class ConsoleSession:
                     generation = await reader.room_preview_generation(candidate.session, candidate.room)
             except (ClientError, OSError) as error:
                 if (reader is self.reader and revision == self._view_revision
-                        and workspace_revision == reader.workspace_revision()):
-                    if isinstance(error, ClientError) and error.code in ROOM_READ_DENIALS:
-                        self._invalidate_preview_scopes(session=candidate.session)
-                    self.connection = "connecting"
-                    self._previews.suspend()
-                    self._view_revision += 1
+                        and isinstance(error, ClientError) and error.code in ROOM_READ_DENIALS):
+                    # A definitive member check can itself advance the workspace revision.
+                    self._invalidate_preview_scopes(session=candidate.session)
+                self._retry_workspace_update(reader)
                 return None
             if (reader is not self.reader or revision != self._view_revision
                     or workspace_revision != reader.workspace_revision()):
+                self._retry_workspace_update(reader)
                 return None
             if any(row[1] != generation for row in retained.values()):
                 self._history_epoch = secrets.token_hex(16)
@@ -462,7 +476,12 @@ class ConsoleSession:
                 if (binding := reader.room_preview_binding(session)) is not None:
                     previous = self._preview_bindings.get(scope.key)
                     if previous is not None and previous[1] != binding:
-                        self._previews.invalidate(scope.room, session)
+                        old_scope, old_binding = previous
+                        if (old_scope == scope and old_binding.token == binding.token
+                                and reader.room_preview_binding_interrupted(old_binding)):
+                            self._previews.reload(scope)
+                        else:
+                            self._previews.invalidate(scope.room, session)
                     bindings[scope.key] = scope, binding
         self._preview_bindings = bindings
         if bindings and not self._preview_subscriptions:

@@ -157,7 +157,10 @@ class ConsoleCache:
             issued = self._db.execute(
                 "SELECT issued FROM admission WHERE owner = ? AND scope = ?", (owner, scope),
             ).fetchone()
-            if issued is None or now < issued[0]:
+            if issued is None:
+                return confirmed_scopes
+            if now < issued[0]:
+                self._db.execute("DELETE FROM views")
                 return confirmed_scopes
             if now >= issued[0] + GRANT_SECONDS:
                 if recovering:
@@ -183,7 +186,9 @@ class ConsoleCache:
                 else:
                     self._db.execute("DELETE FROM views")
             if renew:
-                self._db.execute("UPDATE admission SET issued = ?", (now,))
+                self._db.execute(
+                    "UPDATE admission SET issued = ? WHERE owner = ? AND scope = ?", (now, owner, scope),
+                )
             self._save("/api/workspace", "", value)
         return confirmed_scopes
 

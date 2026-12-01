@@ -470,9 +470,13 @@ class Coordinator:
         session.revision = self._revision
 
     def _suspend_binding(self, session, *, inconsistent=False, retryable=True):
+        had_read_scope = session.identity_ready.is_set() or session.retryable_from_revision is not None
         if inconsistent or not retryable:
             session.retryable_from_revision = None
-        elif session.member_id is not None and session.retryable_from_revision is None:
+        elif (
+            session.identity_ready.is_set() and session.member_id is not None
+            and session.retryable_from_revision is None
+        ):
             session.retryable_from_revision = session.revision
         changed = inconsistent and not session.inconsistent
         if session.identity_ready.is_set() or session.inconsistent != inconsistent:
@@ -483,6 +487,8 @@ class Coordinator:
         session.inbox_changed.set()
         if changed:
             self._invalidate_binding(session)
+        elif not retryable and had_read_scope:
+            self._invalidate_rooms(session)
 
     def _suspended(self, session):
         return (
@@ -1498,12 +1504,49 @@ class Coordinator:
             not session.identity_ready.is_set() or revision < session.revision
         )
 
-    def console_bindings_pending(self) -> bool:
+    def _inactive_read_error(self, session: Session) -> str | None:
+        if session.member_id is None:
+            return None
+        if self._suspended(session):
+            return "not_found"
+        if not session.identity_ready.is_set():
+            return "unavailable" if session.retryable_from_revision is not None else "not_found"
+        return None
+
+    def console_inactive_read_errors(self) -> set[str]:
+        """Classify previously confirmed readers excluded from the live inventory."""
+        return {
+            error for session in self._sessions.values()
+            if (error := self._inactive_read_error(session)) is not None
+        }
+
+    def console_saved_binding_denied(self, members: dict[str, str | None]) -> bool:
+        """Check locally observed denials for the readers of a saved Workspace."""
+        unseen = set(members)
+        for identity, session in self._sessions.items():
+            key = self._console_id(identity)
+            if key not in unseen:
+                continue
+            unseen.remove(key)
+            if self._inactive_read_error(session) == "not_found":
+                return True
+            if (
+                session.identity_ready.is_set() and session.member_id is not None
+                and members[key] is not None and session.member_id != members[key]
+            ):
+                return True
+        if not unseen:
+            return False
+        if any(self._console_id(identity) in unseen for identity in self._retired):
+            return True
         return any(
-            session.member_id is not None and not session.identity_ready.is_set()
-            and not session.inconsistent and not self._suspended(session)
-            for session in self._sessions.values()
+            row["state"] == "rejected" and row["harness_instance_id"] in self._install_harnesses
+            and self._console_id((row["harness_instance_id"], row["session_key"])) in unseen
+            for row in self._notices.sessions()
         )
+
+    def console_bindings_pending(self) -> bool:
+        return "unavailable" in self.console_inactive_read_errors()
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
         """Expose approved sessions to the Client-owned read projection."""

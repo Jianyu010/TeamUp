@@ -250,6 +250,10 @@ class SessionLifecycle(Protocol):
 
     def console_bindings_pending(self) -> bool: ...
 
+    def console_inactive_read_errors(self) -> set[str]: ...
+
+    def console_saved_binding_denied(self, members: dict[str, str | None]) -> bool: ...
+
     def console_read_interrupted(self, session_id: str, revision: int | None) -> bool: ...
 
     def console_workspace_revision(self) -> int: ...
@@ -313,8 +317,22 @@ class ConsoleReader:
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
 
+    def workspace_has_denied_binding(self, workspace: dict) -> bool:
+        denied = getattr(self._lifecycle, "console_saved_binding_denied", None)
+        if denied is None:
+            return False
+        return denied({
+            session["id"]: session.get("member_id")
+            for session in workspace.get("sessions", [])
+            if isinstance(session, dict) and session.get("state") == "ready"
+            and isinstance(session.get("id"), str)
+        })
+
     def room_preview_binding(self, identity: str) -> ConsoleSession | None:
         return self._current(identity)
+
+    def room_preview_binding_interrupted(self, binding: ConsoleSession) -> bool:
+        return self._read_interrupted(binding.id, binding.revision)
 
     def watch_room_preview_hints(self, callback: Callable[..., None]) -> Callable[[], None]:
         subscribe = getattr(self._lifecycle, "watch_console_room_hints", None)
@@ -390,9 +408,12 @@ class ConsoleReader:
     def _current(self, identity: str) -> ConsoleSession | None:
         return next((item for item in self._sessions() if item.id == identity), None)
 
-    def _session_error(self, identity: str, revision: int | None = None) -> ClientError:
+    def _read_interrupted(self, identity: str, revision: int | None) -> bool:
         interrupted = getattr(self._lifecycle, "console_read_interrupted", None)
-        if interrupted is not None and interrupted(identity, revision):
+        return interrupted is not None and interrupted(identity, revision)
+
+    def _session_error(self, identity: str, revision: int | None = None) -> ClientError:
+        if self._read_interrupted(identity, revision):
             return unavailable()
         return ClientError("not_found", "Local session is unavailable")
 
@@ -1174,15 +1195,11 @@ class ConsoleReader:
                     tasks[identifier] = task
                 scopes.setdefault(identifier, []).append(session.id)
         if not ready:
-            if self._lifecycle is not None and self._lifecycle.console_bindings_pending():
-                errors.add("unavailable")
+            if self._lifecycle is not None:
+                errors.update(self._lifecycle.console_inactive_read_errors())
             state = next(
-                (
-                    code
-                    for code in ("board_ack_required", "unavailable", "not_registered")
-                    if code in errors
-                ),
-                "not_found",
+                (code for code in ("board_ack_required", "not_registered") if code in errors),
+                "unavailable" if errors == {"unavailable"} else "not_found",
             )
             return {"state": state, "tasks": [], "next_after": None}
         ordered = sorted(tasks.values(), key=lambda task: task["task_number"])

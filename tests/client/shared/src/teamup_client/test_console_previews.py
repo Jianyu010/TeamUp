@@ -50,6 +50,14 @@ def test_previews_warm_unopened_rooms_and_share_presence():
             assert changes["scopes"] == batch["scopes"]
             assert len(changes["previews"]) == 2
             assert previews.snapshot(batch["revision"])["previews"] == []
+
+            previews.invalidate(room=one.room)
+            stale = previews.snapshot(batch["revision"], inventory_current=False)
+            assert [item["room"] for item in stale["invalidated"]] == [one.room]
+            assert stale["previews"] == stale["scopes"] == []
+            resumed = previews.snapshot(stale["revision"])
+            assert [item["room"] for item in resumed["previews"]] == [two.room]
+            assert len(presence_calls) == 1
         finally:
             await previews.close()
 
@@ -412,6 +420,39 @@ def test_latest_chat_failure_returns_saved_page_to_a_reopened_window(tmp_path):
                 result = await console.desktop_read(reader, "/api/room", query, grant, unavailable())
                 assert result == {**saved, "cached": True}
                 assert console.connection == "connecting"
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_reconfirmed_reader_reloads_preview_without_invalidating_open_chat(tmp_path):
+    from teamup_client._console_cache import open_console_cache
+    from teamup_client._console_data import ConsoleSession
+
+    class Reader(PreviewReader):
+        revision = 0
+
+        def room_preview_binding(self, identity):
+            return ConsoleSession(identity, "fixture", "Reader", "member-token", self.revision)
+
+        def room_preview_binding_interrupted(self, binding):
+            return binding.revision == 0
+
+    async def scenario():
+        reader = Reader()
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                before = await console.desktop_previews(grant)
+                reader.revision += 1
+                reader.hold_chat = True
+                await console.desktop_workspace(grant)
+                pending = await console.desktop_previews(grant, after=before["revision"])
+                assert pending["invalidated"] == []
+                assert pending["previews"] == []
+                reader.chat_release.set()
+                await observe(console._previews, lambda data: any("chat" in p for p in data["previews"]))
             finally:
                 await console.close()
 
@@ -786,7 +827,8 @@ def test_saved_chat_cutover_after_restart_checks_exact_scope_and_page(tmp_path, 
     asyncio.run(scenario())
 
 
-def test_cutover_applies_room_loss_before_generation_probe_suspends_another_binding(tmp_path):
+@pytest.mark.parametrize("probe", ["unavailable", "not_found", "forbidden", "success", "stale_denial"])
+def test_cutover_applies_current_denial_and_retries_when_generation_probe_changes_inventory(tmp_path, probe):
     from teamup_client._console_cache import open_console_cache
 
     class Reader(PreviewReader):
@@ -794,20 +836,29 @@ def test_cutover_applies_room_loss_before_generation_probe_suspends_another_bind
         include_both = True
         fail_probe = False
         revision = 0
+        inventories = 0
 
         def workspace_revision(self):
             return self.revision
 
         async def workspace(self, **options):
+            self.inventories += 1
             snapshot = await super().workspace(**options)
             room = snapshot["rooms"][0]
             snapshot["rooms"] = [room, {**room, "id": self.other_room}] if self.include_both else [room]
             return snapshot
 
+        def invalidate_room_preview(self, identity, room):
+            assert identity == self.session and room in {self.room_id, self.other_room}
+
         async def room_preview_generation(self, identity, room):
             if self.fail_probe:
                 self.revision += 1
-                raise ClientError("unavailable", "Binding lost its connection during verification")
+                if probe == "stale_denial":
+                    self.hint(self.session, self.other_room, True)
+                    raise ClientError("forbidden", "Denial returned after the Console scope changed")
+                if probe != "success":
+                    raise ClientError(probe, "Binding changed during generation verification")
             return await super().room_preview_generation(identity, room)
 
     async def scenario():
@@ -829,9 +880,20 @@ def test_cutover_applies_room_loss_before_generation_probe_suspends_another_bind
                 reader.fail_probe = True
                 assert (await console.desktop_workspace(grant))["connection"] == "updating"
                 workspace = await console.desktop_workspace(grant)
-                assert [room["id"] for room in workspace["rooms"]] == [reader.room_id]
+                assert workspace["connection"] == "connecting"
                 assert cache.view(grant, "scope", "/api/room", query(reader.other_room)) is None
-                assert cache.view(grant, "scope", "/api/room", query(reader.room_id))["messages"]
+                candidate = cache.view(grant, "scope", "/api/room", query(reader.room_id))
+                if probe in {"not_found", "forbidden"}:
+                    assert candidate is None
+                else:
+                    assert candidate["messages"]
+                    assert [room["id"] for room in workspace["rooms"]] == [reader.room_id]
+
+                reader.fail_probe = False
+                inventories = reader.inventories
+                assert (await console.desktop_workspace(grant, poll=True))["connection"] == "updating"
+                assert (await console.desktop_workspace(grant, poll=True))["connection"] == "live"
+                assert reader.inventories == inventories + 1
             finally:
                 await console.close()
 
