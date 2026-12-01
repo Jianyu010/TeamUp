@@ -1530,9 +1530,11 @@ class Coordinator:
             unseen.remove(key)
             if self._inactive_read_error(session) == "not_found":
                 return True
+            saved_member = members[key]
             if (
                 session.identity_ready.is_set() and session.member_id is not None
-                and members[key] is not None and session.member_id != members[key]
+                and isinstance(saved_member, str) and is_uuid(saved_member)
+                and session.member_id != saved_member.lower()
             ):
                 return True
         if not unseen:

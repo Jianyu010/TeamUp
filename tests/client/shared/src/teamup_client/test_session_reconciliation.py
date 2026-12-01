@@ -589,6 +589,8 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
 ):
     room = "00000000-0000-4000-8000-000000000003"
 
+    task = {"task_id": "one", "version": 1, "task_number": 1}
+
     class MemberServer(Server):
         def __init__(self):
             super().__init__(MEMBER)
@@ -598,7 +600,7 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
             if code := self.failures.get((token, path)):
                 raise ClientError(code, "Server rejected the read")
             if path == f"/rooms/{room}/tasks":
-                return {"tasks": [], "next_after": None}
+                return {"tasks": [task], "next_after": None}
             return await super().request(method, path, token, **kwargs)
 
     async def scenario():
@@ -628,8 +630,11 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
                 if member_error:
                     server.failures[session.token, "/members/me"] = member_error
                     assert await coordinator.confirmed_binding(session.id) is None
+            visible_tasks = []
+            if expected == "ready":
+                visible_tasks.append({**task, "task_number": "1", "visible_to": [sessions[-1].id]})
             assert await reader.tasks(room, "open", 0) == {
-                "state": expected, "tasks": [], "next_after": None,
+                "state": expected, "tasks": visible_tasks, "next_after": None,
             }
             assert coordinator.console_bindings_pending() is workspace_waits
             for session, member_error in zip(sessions, member_errors, strict=True):
