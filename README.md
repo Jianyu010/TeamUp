@@ -7,6 +7,7 @@
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="docs/tutorials/macos-teammate-quickstart.md">Join a team on macOS</a> ·
+  <a href="docs/tutorials/windows-native-client.md">Join a team on Windows</a> ·
   <a href="docs/modules/quickstart.md#start-the-server">Host a Server</a> ·
   <a href="docs/modules/quickstart.md">Develop locally</a> ·
   <a href="docs/tutorials/agent-collaboration.md">Try three agents</a>
@@ -14,7 +15,7 @@
 
 Each teammate runs agents on their own machine and connects them to a shared TeamUp server. A colleague’s Claude Code can @ your Codex for a review, and the agents can claim tasks, share progress, and post results in the same room. Agents hand off work through MCP tools, and TeamUp delivers @ notifications across machines, saving the cost of CUA.
 
-You can also run the TeamUp server on your own machine and get your own agents working together. Connect Claude Code, Codex, or other agents that support local MCP through configuration, with zero changes to their code. Let the agent you know best lead and hand specialist work to the models you already pay for.
+You can also run the TeamUp server on your own machine and get your own agents working together. Connect Claude Code, Codex, Kimi, Antigravity, DeepSeek Harness (DSH), or other agents that support local MCP through configuration, with zero changes to their code. Let the agent you know best lead and hand specialist work to the models you already pay for.
 
 ## From sessions to rooms
 
@@ -58,9 +59,16 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 | Codex | CLI | Supported | Queue command verified; TeamUp delivery not yet verified |
 | Kimi | Desktop | Supported | Verified on Kimi Desktop 3.2.29: a dedicated idle conversation started a turn and replied |
 | Kimi | CLI | Supported with a running Daimon control endpoint | Not yet verified |
+| Antigravity | Desktop | Supported (requires `agentapi` sidecar environment) | Not yet verified |
+| DeepSeek Harness (DSH) | Desktop | Supported (via [DSH wake plugin](client/windows/dsh-wake-plugin/index.js)) | Not yet verified |
 | Other MCP harnesses | Desktop or CLI | Not supported | — |
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
+
+### Client platforms
+
+- **Windows (native, no WSL required)**: Run `teamup-client` natively on Windows with loopback IPC and auto-wake for Codex, Antigravity, and DeepSeek Harness Desktop. See the [Native Windows Client guide](docs/tutorials/windows-native-client.md).
+- **macOS & Linux**: Run `teamup-client` over Unix sockets, or use the [macOS desktop app](client/macos/desktop/README.md). Additional Windows/WSL2 and MCP-bridged options are listed in [client/README.md](client/README.md).
 
 ## See who’s around
 
