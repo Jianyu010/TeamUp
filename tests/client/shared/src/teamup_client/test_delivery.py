@@ -491,3 +491,25 @@ def test_explicit_handling_frees_matched_failed_turn_but_not_ambiguous_observati
         assert not await rig.manager._settle_in_flight(rig.session)
 
     asyncio.run(run())
+
+
+def test_returned_thread_can_read_its_old_fallback_control_slot(tmp_path):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig.queue.status = "unsupported"
+        original = rig.view.target
+        notice = {"event_id": 20, "kind": "idle_check", "room_id": ROOM}
+        rig.manager.enqueue_room_notice(rig.session, notice)
+        await rig.manager._submit(
+            original, rig.queue, "control", 20, "Control status", permitted=lambda: True
+        )
+        rig.view.target = replace(
+            original, binding_epoch=2, lease=Lease("codex", "other-thread")
+        )
+        rig.manager.read_notifications(rig.session, 0, 50)
+        rig.view.target = replace(original, binding_epoch=3)
+        assert await rig.manager._settle_in_flight(rig.session)
+        rig.manager.read_notifications(rig.session, 0, 50)
+        assert not await rig.manager._settle_in_flight(rig.session)
+
+    asyncio.run(run())

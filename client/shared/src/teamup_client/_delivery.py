@@ -266,8 +266,13 @@ class DeliveryManager:
             if n.get("kind") == "room_left" or wakes_harness(n.get("kind"))
         ]
         if controls:
+            thread_id = (
+                target.lease.address
+                if target.lease and target.lease.kind == "codex"
+                else None
+            )
             self._notices.note_control_read(
-                target.scope, target.binding_epoch, controls
+                target.scope, target.binding_epoch, thread_id, controls
             )
             session.harness_changed.set()
         return {"notifications": notices}

@@ -886,14 +886,15 @@ class NoticeStore:
             )
             return self.codex_slot(thread_id)
 
-    def note_control_read(self, scope, epoch, event_ids):
+    def note_control_read(self, scope, epoch, thread_id, event_ids):
         with self._db:
             self._db.executemany(
                 """UPDATE codex_dispatch_slots SET notice_read = 1
-                   WHERE binding_scope = ? AND binding_epoch = ? AND event_id = ?
+                   WHERE binding_scope = ? AND event_id = ?
+                       AND (binding_epoch = ? OR (thread_id = ? AND binding_epoch < ?))
                        AND kind IN ('control', 'departure') AND phase IN ('submitting', 'in_flight')
                        AND notice_read = 0""",
-                ((scope, epoch, event_id) for event_id in event_ids),
+                ((scope, event_id, epoch, thread_id, epoch) for event_id in event_ids),
             )
 
     def update_codex_slot(self, thread_id, slot, phase, submission_id=None):
