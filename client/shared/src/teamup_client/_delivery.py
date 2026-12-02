@@ -791,6 +791,7 @@ class DeliveryManager:
         profile = (
             await self._bindings.verify_session_member(session.identity)
             if target.member_id is not None
+            or getattr(driver, "delivery_mode", "steer") == "queue"
             else {}
         )
         if (
@@ -799,6 +800,7 @@ class DeliveryManager:
         ):
             raise unavailable()
         if self._target(session) != target or target.member_token != token:
+            session.harness_changed.set()
             return "waiting", None
         revision = target.revision
         room = notice["room_id"]
