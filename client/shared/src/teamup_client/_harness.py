@@ -2,6 +2,7 @@
 
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
@@ -243,6 +245,40 @@ async def _codex_items(request, method, thread, **params):
         query = {**query, "cursor": cursor}
 
 
+async def _codex_queue_item(request, address, client_id, submission_id):
+    async for item in _codex_items(request, "thread/queue/list", address, limit=32):
+        item_id = item.get("id")
+        if item.get("clientUserMessageId") != client_id:
+            if submission_id and item_id == submission_id:
+                raise ValueError("Codex queue item has a different client message ID")
+            continue
+        if (
+            not isinstance(item_id, str)
+            or not item_id
+            or (submission_id and item_id != submission_id)
+        ):
+            raise ValueError("Codex queue item has a different submission ID")
+        return item
+    return None
+
+
+def _codex_batch_text(content):
+    if isinstance(content, list) and len(content) == 1:
+        part = content[0]
+        if (
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            and part.get("text_elements", []) == []
+        ):
+            return part["text"]
+    raise ValueError("Expected a single plain text Codex batch input")
+
+
+def _codex_batch_digest(content):
+    return hashlib.sha256(_codex_batch_text(content).encode()).hexdigest()
+
+
 class CodexDriver:
     """Codex always queues. Delivery owns its durable, single outstanding slot."""
 
@@ -253,7 +289,16 @@ class CodexDriver:
         self._command = tuple(command)
         self.queue_tracking = bool(queue_tracking)
         self._rpc_available = self.queue_tracking
+        self._rpc_updates_available = True
         self._cli_resume: bool | None = None
+
+    @property
+    def batch_tracking_available(self):
+        return bool(self._command) and self._rpc_available
+
+    @property
+    def batch_updates_available(self):
+        return self.batch_tracking_available and self._rpc_updates_available
 
     async def __call__(self, address, token, text):
         if not self._command or not is_uuid(address):
@@ -277,52 +322,121 @@ class CodexDriver:
             resume=resume and self._cli_resume is True,
         )
 
-    async def submit_tracked(self, address, event_id, text):
-        if not self._command or not is_uuid(address):
-            return {"status": "failed"}
-        client_id = f"teamup-wake-{event_id}"
-        if self._rpc_available:
-            writing = False
-            try:
-                async with _codex_rpc(self._command) as request:
-                    queue = await request(
-                        "thread/queue/list", {"threadId": address, "limit": 1}
-                    )
-                    if _page_items(queue):
-                        return {"status": "busy"}
+    async def _submit_rpc(self, address, marker, text, *, batch, permitted=None):
+        if not self._rpc_available:
+            return {"status": "unsupported"}
+        client_id = f"teamup-wake-{marker}"
+        writing = False
+        try:
+            async with _codex_rpc(self._command) as request:
+                queue = _codex_items(request, "thread/queue/list", address, limit=1)
+                if await anext(queue, None) is not None:
+                    return {"status": "busy"}
+                if not batch:
                     turns = await request(
                         "thread/turns/list", {"threadId": address, "limit": 1}
                     )
                     if any(t.get("status") == "inProgress" for t in _page_items(turns)):
                         return {"status": "busy"}
-                    writing = True
-                    receipt = await request(
-                        "thread/queue/add",
-                        {
-                            "threadId": address,
-                            "clientUserMessageId": client_id,
-                            "input": [{"type": "text", "text": text}],
-                        },
-                    )
-                    submission = receipt.get("queuedSubmission")
-                    if (
-                        not isinstance(submission, dict)
-                        or submission.get("clientUserMessageId") != client_id
-                    ):
-                        return {"status": "unknown"}
-                    submission_id = submission.get("id")
-                    if not isinstance(submission_id, str) or not submission_id:
-                        return {"status": "unknown"}
-                    return {"status": "in_flight", "submission_id": submission_id}
-            except _UnsupportedCodexRpc:
-                # Explicit method rejection cannot have enqueued this call.
-                self._rpc_available = False
-            except _CodexRpcError as error:
-                if error.code == -32602 or "no rollout found" in str(error).lower():
-                    return {"status": "failed"}
-                return {"status": "unknown" if writing else "busy"}
-            except (OSError, ValueError, TypeError, RecursionError):
-                return {"status": "unknown" if writing else "busy"}
+                if permitted is not None and not permitted():
+                    return {"status": "busy"}
+                writing = True
+                receipt = await request(
+                    "thread/queue/add",
+                    {
+                        "threadId": address,
+                        "clientUserMessageId": client_id,
+                        "input": [{"type": "text", "text": text}],
+                    },
+                )
+                submission = receipt.get("queuedSubmission")
+                if (
+                    not isinstance(submission, dict)
+                    or submission.get("clientUserMessageId") != client_id
+                    or (batch and _codex_batch_text(submission.get("input")) != text)
+                ):
+                    return {"status": "unknown"}
+                submission_id = submission.get("id")
+                if not isinstance(submission_id, str) or not submission_id:
+                    return {"status": "unknown"}
+                return {"status": "in_flight", "submission_id": submission_id}
+        except _UnsupportedCodexRpc:
+            # Explicit method rejection cannot have enqueued this call.
+            self._rpc_available = False
+            return {"status": "unsupported"}
+        except _CodexRpcError as error:
+            if error.code == -32602 or "no rollout found" in str(error).lower():
+                return {"status": "failed"}
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+        return {"status": "unknown" if writing else "busy"}
+
+    async def submit_batch(
+        self, address, marker, text, *, permitted: Callable[[], bool] | None = None
+    ):
+        """Queue tracked input even during an unrelated turn."""
+        if not self._command or not is_uuid(address):
+            return {"status": "failed"}
+        return await self._submit_rpc(
+            address, marker, text, batch=True, permitted=permitted
+        )
+
+    async def update_batch(
+        self, address, marker, submission_id, text, *, permitted: Callable[[], bool] | None = None
+    ):
+        """Replace the exact queued submission and verify the returned input."""
+        if not self.batch_updates_available:
+            return "unsupported"
+        if (
+            not is_uuid(address)
+            or not isinstance(submission_id, str)
+            or not submission_id
+        ):
+            return "ambiguous"
+        client_id = f"teamup-wake-{marker}"
+        writing = False
+        try:
+            async with _codex_rpc(self._command) as request:
+                queued = await _codex_queue_item(
+                    request, address, client_id, submission_id
+                )
+                if queued is None:
+                    return "ambiguous"
+                _codex_batch_text(queued.get("input"))
+                if permitted is not None and not permitted():
+                    return "blocked"
+                writing = True
+                receipt = await request(
+                    "thread/queue/update",
+                    {
+                        "threadId": address,
+                        "queuedSubmissionId": submission_id,
+                        "input": [{"type": "text", "text": text}],
+                    },
+                )
+                updated = receipt.get("queuedSubmission")
+                if (
+                    isinstance(updated, dict)
+                    and updated.get("id") == submission_id
+                    and updated.get("clientUserMessageId") == client_id
+                    and _codex_batch_text(updated.get("input")) == text
+                ):
+                    return "updated"
+        except _UnsupportedCodexRpc:
+            if writing:
+                self._rpc_updates_available = False
+                return "unsupported"
+            self._rpc_available = False
+        except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
+            pass
+        return "ambiguous"
+
+    async def submit_tracked(self, address, event_id, text):
+        if not self._command or not is_uuid(address):
+            return {"status": "failed"}
+        receipt = await self._submit_rpc(address, event_id, text, batch=False)
+        if receipt["status"] != "unsupported":
+            return receipt
 
         # Catch-up summaries lack a per-event receipt in CLI-only mode.
         if str(event_id).startswith("catch-up-"):
@@ -346,60 +460,81 @@ class CodexDriver:
     async def inspect_in_flight(
         self, address, event_id, submission_id, *, retract=False
     ):
+        status, _, _ = await self._inspect_tracked(
+            address, event_id, submission_id, retract=retract, batch=False
+        )
+        return status
+
+    async def inspect_batch(self, address, marker, submission_id, *, retract=False):
+        """Return status, input fingerprint and the ID seen in the queue."""
+        return await self._inspect_tracked(
+            address, marker, submission_id, retract=retract, batch=True
+        )
+
+    async def _inspect_tracked(self, address, marker, submission_id, *, retract, batch):
         if not self._rpc_available:
-            return "ambiguous" if retract else "unsupported"
+            return ("ambiguous" if retract else "unsupported"), None, None
         if not is_uuid(address):
-            return "ambiguous"
-        client_id = f"teamup-wake-{event_id}"
+            return "ambiguous", None, None
+        client_id = f"teamup-wake-{marker}"
         try:
             async with _codex_rpc(self._command) as request:
-                async for item in _codex_items(
-                    request, "thread/queue/list", address, limit=32
-                ):
-                    if item.get("clientUserMessageId") != client_id:
-                        continue
-                    item_id = item.get("id")
-                    if (
-                        not isinstance(item_id, str)
-                        or not item_id
-                        or (submission_id and item_id != submission_id)
-                    ):
-                        return "ambiguous"
+                queued = await _codex_queue_item(
+                    request, address, client_id, submission_id
+                )
+                if queued is not None:
+                    digest = _codex_batch_digest(queued.get("input")) if batch else None
+                    queued_id = queued["id"]
                     if not retract:
-                        return "queued"
+                        return "queued", digest, queued_id
                     receipt = await request(
                         "thread/queue/delete",
                         {
                             "threadId": address,
-                            "queuedSubmissionId": item_id,
+                            "queuedSubmissionId": queued_id,
                         },
                     )
                     if receipt.get("deleted") is True:
-                        return "retracted"
-                    break  # Queue consumption may have raced the delete. Inspect its turn.
+                        return "retracted", digest, queued_id
+                    # Queue consumption may have raced the delete. Inspect its turn.
                 async for turn in _codex_items(
                     request, "thread/turns/list", address, limit=8, itemsView="full"
                 ):
                     items = turn.get("items")
-                    if isinstance(items, list) and any(
-                        isinstance(item, dict)
-                        and item.get("type") == "userMessage"
-                        and item.get("clientId") == client_id
+                    if not isinstance(items, list):
+                        continue
+                    matches = [
+                        item
                         for item in items
-                    ):
-                        # An observer can report 'interrupted' for a turn still running
-                        # in the owning Desktop process. Only a correlated success settles.
-                        return {
-                            "completed": "completed",
-                            "failed": "failed_turn",
-                            "inProgress": "in_progress",
-                        }.get(turn.get("status"), "ambiguous")
+                        if (
+                            isinstance(item, dict)
+                            and item.get("type") == "userMessage"
+                            and item.get("clientId") == client_id
+                        )
+                    ]
+                    if not matches:
+                        continue
+                    # An observer can report 'interrupted' for a turn still running
+                    # in the owning Desktop process. Only a correlated success settles.
+                    status = {
+                        "completed": "completed",
+                        "failed": "failed_turn",
+                        "inProgress": "in_progress",
+                    }.get(turn.get("status"), "ambiguous")
+                    if batch and len(matches) != 1:
+                        return "ambiguous", None, None
+                    digest = (
+                        _codex_batch_digest(matches[0].get("content"))
+                        if batch and status != "ambiguous"
+                        else None
+                    )
+                    return status, digest, None
         except _UnsupportedCodexRpc:
             self._rpc_available = False
-            return "ambiguous" if retract else "unsupported"
+            return ("ambiguous" if retract else "unsupported"), None, None
         except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             pass
-        return "ambiguous"
+        return "ambiguous", None, None
 
 
 async def submit_codex(command, address, token, text, *, resume=True):

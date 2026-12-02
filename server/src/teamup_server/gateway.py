@@ -254,6 +254,19 @@ class _WakeAttempt(_Body):
     action: Literal["reserve", "settle", "retract"]
 
 
+class _WakeBatch(_Body):
+    binding_epoch: Annotated[int, Field(strict=True, gt=0)]
+    batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+    revision: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+    action: Literal["reserve", "finish"]
+    event_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=list, max_length=64)
+
+
+class _WakeBatchReceipt(BaseModel):
+    batch_number: int
+    revision: int
+
+
 class _WakeBindingState(_Body):
     connected: Annotated[bool, Field(strict=True)]
 
@@ -929,9 +942,11 @@ class Gateway:
             token: _Bearer,
             include_owner: bool = False,
             include_binding: bool = False,
+            include_wake_batches: bool = False,
         ) -> dict:
             return collaboration.get_member(
-                token, include_owner=include_owner, include_binding=include_binding
+                token, include_owner=include_owner, include_binding=include_binding,
+                include_wake_batches=include_wake_batches,
             )
 
         @app.post("/v1/members/me/release", dependencies=[Depends(_require_utf8)])
@@ -1505,6 +1520,14 @@ class Gateway:
         ) -> dict:
             collaboration.wake_attempt(token, event_id, body.binding_epoch, body.action, body.attempt)
             return {"event_id": event_id}
+
+        @app.post("/v1/inbox/wake-batch", dependencies=[Depends(_require_utf8)])
+        def wake_batch(token: _Bearer, body: _WakeBatch) -> _WakeBatchReceipt:
+            collaboration.wake_batch(
+                token, binding_epoch=body.binding_epoch, batch_number=body.batch_number,
+                revision=body.revision, action=body.action, event_ids=body.event_ids,
+            )
+            return _WakeBatchReceipt(batch_number=body.batch_number, revision=body.revision)
 
         @app.get("/v1/events")
         async def events(

@@ -117,6 +117,8 @@ A  teamup_read_messages({"room_id":"<ROOM_ID>"})
 
 Claude Code 现在可以读取 B 的房间并接着做原来的任务。即使旧会话读过通知，尚未处理的 @ 仍会交给新会话。若唤醒提示标注了重复投递，先查看房间历史，确认是否已有回复。如需回复事件 42，请在原房间发送消息时同时填写 `wake_event_id: 42` 和 `client_message_id: "wake-42"`。即使旧版中的普通消息碰巧使用过相同的标识，TeamUp 也能据此识别本次回复。如果事情已经处理完毕，也无需在房间回复，可调用 `teamup_notifications({"complete_event_ids":[42]})`，把 42 换成实际的事件 ID。[会话交接命令](../../client/README.md#continue-the-same-role-in-another-harness)
 
+Codex 会话忙碌时，如果接连收到多条 @，TeamUp 可以把它们合并为一个队列项。只需对这一项执行一次 Steer，就能把整批消息送入当前对话。每条 @ 都保留各自的回复标识，回复时请使用该消息所示的房间和事件 ID。[Codex 批量投递协议](../modules/harness-delivery.md#codex-submission-and-turn-correlation)
+
 ## 让临时 Agent 在专注协作房间里接手任务
 
 父房间的成员可以用父房间的 `room_id` 调用 `teamup_list_child_rooms`，找到专注协作的子房间。把子房间的 `room_id` 和 `task_id` 或该房间内的任务编号交给临时 Agent。选一项开放任务，可以是未指定接收人的任务，也可以是指定给该 Agent 的任务。若要新建一项指定给该 Agent 的任务，先让它加入子房间，再调用 `teamup_create_task`，把它的 `member_id` 填入 `addressed_member_ids`。[专注协作房间](../modules/focused-rooms.md) · [房间任务](../modules/room-tasks.md)

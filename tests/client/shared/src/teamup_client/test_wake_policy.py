@@ -57,7 +57,9 @@ async def set_wake(coordinator, rooms, senders):
 
 async def member_profile(method, path, token, *, query):
     assert (method, path, token) == ("GET", "/members/me", BINDING.member_token)
-    assert query == {"include_owner": "true", "include_binding": "true"}
+    assert query == {
+        "include_owner": "true", "include_binding": "true", "include_wake_batches": "true",
+    }
     return PROFILE
 
 

@@ -35,6 +35,13 @@ def test_delivery_counts_are_specific_to_each_recipient():
     assert (missing, duplicate, unexpected) == (1, 1, 1)
 
 
+def test_codex_batching_load_runs_in_both_scheduled_suites():
+    nightly = perf.benchmark_registry("nightly")
+    weekly = perf.benchmark_registry("weekly")
+    assert "NP-28" in nightly
+    assert weekly["NP-28"] == nightly["NP-28"]
+
+
 def test_interrupted_benchmark_keeps_completed_and_unfinished_verdicts(
     monkeypatch, tmp_path
 ):

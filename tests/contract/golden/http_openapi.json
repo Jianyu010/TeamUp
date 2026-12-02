@@ -1508,6 +1508,51 @@
         "summary": "Acknowledge Room Messages"
       }
     },
+    "/v1/inbox/wake-batch": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_WakeBatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/_WakeBatchReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Wake Batch"
+      }
+    },
     "/v1/inbox/{event_id}/ack": {
       "post": {
         "parameters": [
@@ -1855,6 +1900,16 @@
             "schema": {
               "default": false,
               "title": "Include Binding",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_wake_batches",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Wake Batches",
               "type": "boolean"
             }
           },
@@ -6262,6 +6317,71 @@
         "action"
       ],
       "title": "_WakeAttempt",
+      "type": "object"
+    },
+    "_WakeBatch": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "reserve",
+            "finish"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "batch_number": {
+          "exclusiveMaximum": 9.223372036854776e+18,
+          "exclusiveMinimum": 0.0,
+          "title": "Batch Number",
+          "type": "integer"
+        },
+        "binding_epoch": {
+          "exclusiveMinimum": 0.0,
+          "title": "Binding Epoch",
+          "type": "integer"
+        },
+        "event_ids": {
+          "items": {
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Event Ids",
+          "type": "array"
+        },
+        "revision": {
+          "exclusiveMaximum": 9.223372036854776e+18,
+          "exclusiveMinimum": 0.0,
+          "title": "Revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "binding_epoch",
+        "batch_number",
+        "revision",
+        "action"
+      ],
+      "title": "_WakeBatch",
+      "type": "object"
+    },
+    "_WakeBatchReceipt": {
+      "properties": {
+        "batch_number": {
+          "title": "Batch Number",
+          "type": "integer"
+        },
+        "revision": {
+          "title": "Revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "batch_number",
+        "revision"
+      ],
+      "title": "_WakeBatchReceipt",
       "type": "object"
     },
     "_WakeBindingState": {

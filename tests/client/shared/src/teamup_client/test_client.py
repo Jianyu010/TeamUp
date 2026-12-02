@@ -1431,7 +1431,10 @@ def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindin
                             assert request_a not in upstream.calls
                             await decide("approved")
                             member_check = (
-                                "GET", "/v1/members/me", {"include_owner": ["true"], "include_binding": ["true"]}, token_a, None
+                                "GET", "/v1/members/me",
+                                {"include_owner": ["true"], "include_binding": ["true"],
+                                 "include_wake_batches": ["true"]},
+                                token_a, None,
                             )
                             await until(lambda: member_check in upstream.calls)
                             assert request_a not in upstream.calls

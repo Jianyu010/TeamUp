@@ -22,6 +22,7 @@ from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
+from itertools import pairwise
 from pathlib import Path
 from secrets import token_bytes
 from threading import BoundedSemaphore, Lock
@@ -164,6 +165,12 @@ _MEMBER_BINDING_SCHEMA = (
     ON displaced_member_tokens (member_id)
     """,
 )
+_PRESERVE_FORMER_BATCH_AMBIGUITY = """
+    former_batch_ambiguous = CASE
+        WHEN wake_attempt_epoch > 0 AND wake_attempt_epoch < ? AND wake_attempt_number IS NULL THEN 1
+        ELSE former_batch_ambiguous
+    END
+"""
 _MEMBER_PROFILE = """
     m.member_id, m.role_description, m.description, a.username AS owner_username
 """
@@ -1969,7 +1976,7 @@ class Collaboration:
                     PRIMARY KEY (server_generation, actor_member_id, operation_id)
                 ) WITHOUT ROWID
             """)
-            if not 0 <= version <= 13:
+            if not 0 <= version <= 14:
                 raise ValueError("Unsupported TeamUp database schema version")
             if version == 0:
                 for statement in _SCHEMA:
@@ -2142,7 +2149,9 @@ class Collaboration:
             self._migrate_legacy_wake_keys(connection)
             if version < 13:
                 self._migrate_member_bindings(connection)
-                connection.execute("PRAGMA user_version = 13")
+            if version < 14:
+                self._migrate_wake_batches(connection)
+                connection.execute("PRAGMA user_version = 14")
             challenged = connection.execute(
                 "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
                 "WHERE pending_kind = 'challenge' ORDER BY room_id"
@@ -2359,6 +2368,35 @@ class Collaboration:
             """,
             (TEAMUP_MEMBER_ID,),
         )
+
+    @staticmethod
+    def _migrate_wake_batches(connection: sqlite3.Connection) -> None:
+        if "former_batch_ambiguous" not in {
+            row["name"] for row in connection.execute("PRAGMA table_info(inbox_events)")
+        }:
+            connection.execute(
+                "ALTER TABLE inbox_events ADD COLUMN former_batch_ambiguous INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (former_batch_ambiguous IN (0, 1))"
+            )
+        connection.execute("DROP INDEX IF EXISTS outstanding_wake")
+        connection.execute("""
+            CREATE INDEX outstanding_wake ON inbox_events (member_id, wake_attempt_epoch)
+            WHERE wake_attempt_epoch > 0
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS wake_batch_slots (
+                member_id TEXT PRIMARY KEY REFERENCES members(member_id),
+                binding_epoch INTEGER NOT NULL CHECK (binding_epoch > 0),
+                finished_number INTEGER NOT NULL CHECK (finished_number >= 0),
+                active_number INTEGER CHECK (active_number > 0),
+                active_revision INTEGER CHECK (active_revision > 0),
+                manifest TEXT,
+                CHECK (
+                    (active_number IS NULL AND active_revision IS NULL AND manifest IS NULL)
+                    OR (active_number IS NOT NULL AND active_revision IS NOT NULL AND manifest IS NOT NULL)
+                )
+            )
+        """)
 
     def _log_room_event(
         self,
@@ -3481,6 +3519,7 @@ class Collaboration:
         *,
         include_owner: bool = False,
         include_binding: bool = False,
+        include_wake_batches: bool = False,
     ) -> dict:
         with self._transaction() as connection:
             member = _member(connection, token)
@@ -3490,6 +3529,8 @@ class Collaboration:
             if include_binding:
                 binding = _binding_row(connection, member["member_id"])
                 profile.update(_binding_details(binding, _utc_micros(self._now_datetime())))
+                if include_wake_batches:
+                    profile["wake_batches"] = True
             return profile
 
     def list_account_members(self, token: str) -> dict:
@@ -7410,7 +7451,8 @@ class Collaboration:
                     return []
                 rows = connection.execute(
                     f"""
-                    SELECT e.event_id, e.kind, e.wake_attempt_epoch < b.binding_epoch AS ambiguous,
+                    SELECT e.event_id, e.kind,
+                        (e.former_batch_ambiguous OR e.wake_attempt_epoch < b.binding_epoch) AS ambiguous,
                         m.message_id, m.room_id, m.dm_id,
                         m.sender_member_id, m.client_message_id, m.text,
                         m.mention_member_id, m.created_at, {_SYSTEM_LINE}, {_ADDITIONAL_MENTIONS}
@@ -7535,6 +7577,122 @@ class Collaboration:
             _mark_mention_processed(connection, event, member_id, self._now())
         self._notify((member_id,))
 
+    @staticmethod
+    def _wake_events_reserved(connection: sqlite3.Connection, member_id: str, epoch: int) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM inbox_events WHERE member_id = ? AND wake_attempt_epoch = ? "
+            "AND wake_attempt_epoch > 0 LIMIT 1",
+            (member_id, epoch),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _wake_batch_slot(connection: sqlite3.Connection, member_id: str, epoch: int) -> sqlite3.Row | None:
+        return connection.execute(
+            "SELECT finished_number, active_number, active_revision, manifest FROM wake_batch_slots "
+            "WHERE member_id = ? AND binding_epoch = ?",
+            (member_id, epoch),
+        ).fetchone()
+
+    @staticmethod
+    def _save_wake_batch_slot(
+        connection: sqlite3.Connection, member_id: str, epoch: int, finished: int,
+        active_number: int | None, active_revision: int | None, manifest: str | None,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO wake_batch_slots (member_id, binding_epoch, finished_number, active_number, active_revision, manifest)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(member_id) DO UPDATE SET binding_epoch = excluded.binding_epoch,
+                finished_number = excluded.finished_number, active_number = excluded.active_number,
+                active_revision = excluded.active_revision, manifest = excluded.manifest
+            """,
+            (member_id, epoch, finished, active_number, active_revision, manifest),
+        )
+
+    def wake_batch(
+        self, token: str, *, binding_epoch: int, batch_number: int, revision: int,
+        action: str, event_ids: list[int],
+    ) -> None:
+        if (
+            action not in {"reserve", "finish"}
+            or type(binding_epoch) is not int
+            or binding_epoch < 1
+            or any(type(number) is not int or not 1 <= number <= _SQLITE_MAX_ID for number in (batch_number, revision))
+            or (action == "finish" and event_ids)
+            or (action == "reserve" and not 1 <= len(event_ids) <= 64)
+            or any(type(event_id) is not int or event_id < 1 for event_id in event_ids)
+            or any(left >= right for left, right in pairwise(event_ids))
+        ):
+            raise CollaborationError("invalid_request")
+        with self._transaction(write=True) as connection:
+            member_id = _member(connection, token)["member_id"]
+            binding = _binding_row(connection, member_id)
+            if binding["binding_epoch"] != binding_epoch:
+                raise CollaborationError("binding_changed")
+            slot = self._wake_batch_slot(connection, member_id, binding_epoch)
+            active_number = slot["active_number"] if slot else None
+            active_revision = slot["active_revision"] if slot else None
+            manifest = slot["manifest"] if slot else None
+            finished = slot["finished_number"] if slot else 0
+            if action == "finish":
+                if active_number == batch_number:
+                    assert active_revision is not None and manifest is not None
+                    if revision < active_revision:
+                        return
+                    self._clear_wake_batch_events(connection, member_id, binding_epoch, json.loads(manifest))
+                    active_number = active_revision = manifest = None
+                elif batch_number <= finished:
+                    return
+                # A different batch can be fenced without changing the active reservation.
+                self._save_wake_batch_slot(
+                    connection, member_id, binding_epoch, max(finished, batch_number),
+                    active_number, active_revision, manifest,
+                )
+                return
+            if not binding["wake_connected"]:
+                raise CollaborationError("binding_changed")
+
+            retry = active_number == batch_number and revision == active_revision
+            if active_number == batch_number:
+                assert active_revision is not None and manifest is not None
+                previous = json.loads(manifest)
+                if retry:
+                    if event_ids != previous:
+                        raise CollaborationError("binding_changed")
+                elif revision < active_revision or event_ids[:len(previous)] != previous:
+                    raise CollaborationError("binding_changed")
+            else:
+                if batch_number <= finished:
+                    raise CollaborationError("binding_changed")
+                if active_number is not None or self._wake_events_reserved(connection, member_id, binding_epoch):
+                    raise CollaborationError("wake_in_flight")
+
+            for event_id in event_ids:
+                if self._readable_mention(connection, member_id, event_id)["processed_at"] is not None:
+                    raise CollaborationError("not_found")
+            if retry:
+                return
+            self._save_wake_batch_slot(
+                connection, member_id, binding_epoch, finished, batch_number, revision, json.dumps(event_ids),
+            )
+            # A batch reservation shares the recovery marker with single-event
+            # attempts. Its null attempt number keeps legacy cleanup separate.
+            connection.executemany(
+                f"UPDATE inbox_events SET {_PRESERVE_FORMER_BATCH_AMBIGUITY}, "
+                "wake_attempt_epoch = ?, wake_attempt_number = NULL WHERE event_id = ?",
+                ((binding_epoch, binding_epoch, event_id) for event_id in event_ids),
+            )
+
+    @staticmethod
+    def _clear_wake_batch_events(
+        connection: sqlite3.Connection, member_id: str, epoch: int, event_ids: list[int],
+    ) -> None:
+        connection.executemany(
+            "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE event_id = ? AND member_id = ? "
+            "AND wake_attempt_epoch = ? AND wake_attempt_number IS NULL",
+            ((event_id, member_id, epoch) for event_id in event_ids),
+        )
+
     def wake_attempt(
         self, token: str, event_id: int, binding_epoch: int, action: str, attempt: int
     ) -> None:
@@ -7557,15 +7715,16 @@ class Collaboration:
                 return
             if event["last_wake_epoch"] == binding_epoch and event["last_wake_attempt"] >= attempt:
                 raise CollaborationError("binding_changed")
-            if connection.execute(
-                "SELECT 1 FROM inbox_events WHERE member_id = ? AND wake_attempt_epoch = ? "
-                "AND wake_attempt_epoch > 0", (member_id, binding_epoch),
-            ).fetchone():
+            batch = self._wake_batch_slot(connection, member_id, binding_epoch)
+            if (batch and batch["active_number"] is not None) or self._wake_events_reserved(
+                connection, member_id, binding_epoch
+            ):
                 raise CollaborationError("wake_in_flight")
             connection.execute(
-                "UPDATE inbox_events SET wake_attempt_epoch = ?, wake_attempt_number = ?, "
+                f"UPDATE inbox_events SET {_PRESERVE_FORMER_BATCH_AMBIGUITY}, "
+                "wake_attempt_epoch = ?, wake_attempt_number = ?, "
                 "last_wake_epoch = ?, last_wake_attempt = ? WHERE event_id = ?",
-                (binding_epoch, attempt, binding_epoch, attempt, event_id),
+                (binding_epoch, binding_epoch, attempt, binding_epoch, attempt, event_id),
             )
 
     @staticmethod
