@@ -14,6 +14,7 @@
 | WE-06 | 定向指派与交接房间任务 | Release Lead 设置预计完成时间和完成标准，并指派给 Tester 和 Reviewer。两人各收到一次定向通知。Tester 领取并记录测试夹具编号，Reviewer 读取记录、核验并完成任务。Observer 看不到任务内容 |
 | WE-07 | 聚焦房间：邀请、交接与任务接续 | Coordinator 建根房间和子房间，创建两项任务，并用私聊邀请 Verifier。Verifier 从通知里读到邀请、按其中的房间 ID 加入、确认公告并记录私有测试结果。Coordinator 用 auto 把领导权交给 Verifier。Verifier 完成已核验的任务，保留另一项未完成，然后关闭子房间。父房间只出现一项带来源引用的接续任务，Coordinator 收到 `child_tasks_rolled_up` 通知 |
 | WE-08 | 任务进行中的成员替换 | 原成员记录进展后退役。继任成员以自己的身份加入，不能提交属于原成员的待处理操作。任务历史分别保留两个成员各自的进展 |
+| WE-09 | 已读提及随成员跨机交接 | 两个独立 Client 登录同一账户。原 Agent 查看两条提及后，另一个 Agent 强制接手，以原成员身份各回复一次并完成原任务。原 Agent 收到转移通知后不抢回绑定 |
 
 WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七轮。WE-07 共五轮，其中 Verifier 先单独登记。每周负载测试由 `python -m tests.scenarios.perf --suite weekly` 单独运行，使用脚本化参与者覆盖 10、30、50、100 人的任务组。其中 NP-21 不调用模型，在 30 个房间上反复让领导者、代理人和紧急代理人掉线，验证领导角色与成员活跃度计时的不变量，见[场景索引](../README.md)。
 
@@ -88,6 +89,10 @@ Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算�
 | 5 | 31 | 27 | 62 s | 约 27.5 万 |
 
 Verifier 在被显式启动的两轮里都先调用 `teamup_notifications`：第一轮从私聊通知读到房间 ID 后加入并记录进度，第二轮读到领导权通知后完成任务并关闭房间。
+
+### 2026-12-02 WE-09 单场景实测
+
+在 Linux x86_64 的 hp-laptop 上使用 opencode `1.18.32` 和默认模型 `DeepSeek-V4.1-Flash-1017` 运行 `uv run --no-sync python -m tests.scenarios.weekly --only WE-09`。8 个真实 Agent 轮次共耗时 423 秒，包含 32 个模型步数和 29 次 TeamUp 工具调用。原会话看到转移通知后结束该轮，工具调用数为 0。继任者用原成员 ID 回复两条已读提及并完成任务。
 
 ## 运行
 

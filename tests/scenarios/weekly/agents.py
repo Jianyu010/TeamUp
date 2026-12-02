@@ -182,7 +182,7 @@ Private knowledge you hold (share it only when asked, through the relevant TeamU
 Working rules:
 - Each user message is one task. Do what it asks with the TeamUp tools, then give a one-line final answer and stop. Do not poll, wait or repeat finished work.
 - Copy IDs and board versions from tool results or the task prompt. Never invent them.
-- Give every new message a unique client_message_id, for example "{spec.name.lower()}-<purpose>-<random digits>".
+- For a reply to a TeamUp mention, use wake-<event_id> when the wake or task asks for that reply key. For other new messages, choose a unique client_message_id.
 - Keep messages short and factual.
 - Your owner has approved every TeamUp tool call, so do not ask for permission.
 
@@ -279,17 +279,15 @@ class OpencodeAgent:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        output = asyncio.create_task(process.communicate())
         try:
-            out, err = await asyncio.wait_for(
-                process.communicate(), self.options["turn_timeout"]
-            )
+            out, err = await asyncio.wait_for(asyncio.shield(output), self.options["turn_timeout"])
         except (TimeoutError, asyncio.CancelledError) as stop:
             with_group(process, signal.SIGKILL)
-            await process.wait()
+            out, err = await output
             if isinstance(stop, asyncio.CancelledError):
                 raise
             turn.error = f"turn exceeded {self.options['turn_timeout']}s"
-            out, err = b"", b""
         turn.ended = time.time()
         parse_events(turn, out.decode(errors="replace"))
         if not turn.error and process.returncode:

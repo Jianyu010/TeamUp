@@ -3,15 +3,16 @@
 import asyncio
 import json
 import shutil
+import sys
 from contextlib import suppress
 
 import pytest
 
 from tests.scenarios.weekly import run as run_module
-from tests.scenarios.weekly.agents import Spec
+from tests.scenarios.weekly.agents import OpencodeAgent, Spec
 from tests.scenarios.weekly.run import Run
 from tests.scenarios.weekly.scenarios import notice_refers_to_task
-from tests.scenarios.weekly.stack import Stack, _decode_frame
+from tests.scenarios.weekly.stack import Developer, Stack, _decode_frame
 
 ROOM = "8f0e6a0e-5b0b-4b6f-9e4f-1a9c0e5b2d31"
 OTHER = "1b2c3d4e-5f60-4718-9a9b-0c1d2e3f4a5b"
@@ -180,3 +181,25 @@ def test_stack_stop_survives_a_failing_client():
     finally:
         stack.developers["A"].stop_client = original
         shutil.rmtree(stack.root, ignore_errors=True)
+
+
+def test_timed_out_turn_preserves_completed_tool_evidence(tmp_path, monkeypatch):
+    # Run the normal subprocess reader against a CLI that stalls after a tool call.
+    monkeypatch.setenv("TEAMUP_OPENCODE", sys.executable)
+    agent = OpencodeAgent(
+        Spec("A", "Verifier"), Developer(tmp_path, "A", 1), tmp_path,
+        {"model": "unused", "base_url": "unused", "turn_timeout": 1},
+    )
+    completed = {
+        "type": "tool_use", "sessionID": "timed-out-session",
+        "part": {"tool": "tu_teamup_register", "state": {
+            "status": "completed", "input": {}, "output": '{"member_id":"test-member"}'
+        }},
+    }
+    (agent.base / "work/run").write_text(
+        f"import time\nprint({json.dumps(completed)!r}, flush=True)\ntime.sleep(30)\n"
+    )
+    turn = asyncio.run(agent.turn("setup", "Register"))
+    assert "exceeded" in turn.error
+    assert turn.session_id == "timed-out-session"
+    assert turn.output_of("teamup_register") == [{"member_id": "test-member"}]

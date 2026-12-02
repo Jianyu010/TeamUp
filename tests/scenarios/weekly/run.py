@@ -25,13 +25,13 @@ class BudgetExceeded(Failure):
 
 
 class Run:
-    def __init__(self, scenario_id: str, specs: list[Spec], options: dict):
+    def __init__(self, scenario_id: str, specs: list[Spec], options: dict, *, shared_account=()):
         self.id = scenario_id
         self.specs = {spec.name: spec for spec in specs}
         self.options = options
         self.max_turns = options["max_turns"]
         self.deadline = time.monotonic() + options["max_seconds"]
-        self.stack = Stack(list(self.specs))
+        self.stack = Stack(list(self.specs), shared_account)
         self.agents: dict = {}
         self.turns: list[Turn] = []
         self.started_turns = 0
