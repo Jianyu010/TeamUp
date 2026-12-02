@@ -183,7 +183,8 @@ def test_stack_stop_survives_a_failing_client():
         shutil.rmtree(stack.root, ignore_errors=True)
 
 
-def test_timed_out_turn_preserves_completed_tool_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancellation"])
+def test_stalled_turn_with_detached_output_writer(tmp_path, monkeypatch, cancel):
     # Run the normal subprocess reader against a CLI that stalls after a tool call.
     monkeypatch.setenv("TEAMUP_OPENCODE", sys.executable)
     agent = OpencodeAgent(
@@ -217,15 +218,22 @@ def test_timed_out_turn_preserves_completed_tool_evidence(tmp_path, monkeypatch)
         work = asyncio.create_task(agent.turn("setup", "Register"))
         try:
             await wait_until((directory / "started").exists, "detached child", timeout=3)
+            if cancel:
+                work.cancel()
             done, _ = await asyncio.wait({work}, timeout=3)
-            assert work in done, "The timed-out turn is waiting for a detached output writer"
+            assert work in done, "The stopped turn is waiting for a detached output writer"
+            if cancel:
+                assert work.cancelled()
+                return None
             return work.result()
         finally:
             (directory / "release").touch()
             await wait_until((directory / "finished").exists, "detached child exit", timeout=3)
-            await asyncio.wait_for(work, timeout=3)
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(work, timeout=3)
 
     turn = asyncio.run(exercise())
-    assert "exceeded" in turn.error
-    assert turn.session_id == "timed-out-session"
-    assert turn.output_of("teamup_register") == [{"member_id": "test-member"}]
+    if not cancel:
+        assert "exceeded" in turn.error
+        assert turn.session_id == "timed-out-session"
+        assert turn.output_of("teamup_register") == [{"member_id": "test-member"}]
