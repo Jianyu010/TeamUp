@@ -101,6 +101,8 @@ _ASSIGNMENT_MESSAGE_KEY = re.compile(
     r"task-assignment-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
     r"(?:-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})?"
 )
+_WAKE_REPLY_KEY = re.compile(r"wake-([1-9][0-9]*)")
+_BINDING_COOLDOWN_MICROS = 60_000_000
 _USERNAME = re.compile(r"[a-z][a-z0-9_-]{2,63}")
 _SESSION_SECONDS = 8 * 3600
 _DM_EXPIRY_BATCH = 500
@@ -131,6 +133,37 @@ _PASSWORD_HASHER = PasswordHasher(
     time_cost=2, memory_cost=19 * 1024, parallelism=1, type=Type.ID
 )
 _MEMBER = "member_id, owner_id, role_description"
+_MEMBER_BINDING_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS member_bindings (
+        member_id TEXT PRIMARY KEY REFERENCES members(member_id),
+        bound INTEGER NOT NULL DEFAULT 1 CHECK (bound IN (0, 1)),
+        binding_pinned INTEGER CHECK (binding_pinned IN (0, 1)),
+        binding_epoch INTEGER NOT NULL DEFAULT 1 CHECK (binding_epoch >= 1),
+        wake_connected INTEGER NOT NULL DEFAULT 1 CHECK (wake_connected IN (0, 1)),
+        cooldown_until_us INTEGER,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS displaced_member_tokens (
+        token_digest BLOB PRIMARY KEY,
+        member_id TEXT NOT NULL REFERENCES members(member_id),
+        binding_epoch INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('released', 'displaced')),
+        previous_harness TEXT NOT NULL,
+        previous_session_key TEXT NOT NULL,
+        displaced_by_harness TEXT,
+        displaced_by_session_key TEXT,
+        at TEXT NOT NULL,
+        cooldown_until_us INTEGER
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS displaced_member_tokens_member
+    ON displaced_member_tokens (member_id)
+    """,
+)
 _MEMBER_PROFILE = """
     m.member_id, m.role_description, m.description, a.username AS owner_username
 """
@@ -953,9 +986,17 @@ ObserveInbox = Callable[[ChangeListener], AbstractContextManager[None]]
 class CollaborationError(Exception):
     """A rejection represented by a public collaboration error code."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, retry_after: int | None = None):
         super().__init__(code)
         self.code = code
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class PresenceBinding:
+    epoch: int
+    wake_connected: bool
+    rooms: set[str]
 
 
 @dataclass(frozen=True)
@@ -1055,6 +1096,63 @@ def _read_member_profile(connection: sqlite3.Connection, member_id: str) -> dict
         (member_id,),
     ).fetchone()
     return _member_profile(row)
+
+
+def _unbound_digest(member_id: str) -> bytes:
+    """Unique 17-byte placeholder digest that can never match a 32-byte credential."""
+    return b"\x00" + UUID(member_id).bytes
+
+
+def _cooldown_projection(
+    cooldown_until_us: int | None, now_us: int
+) -> tuple[str | None, int]:
+    if cooldown_until_us is None or cooldown_until_us <= now_us:
+        return None, 0
+    remaining_us = cooldown_until_us - now_us
+    remaining_seconds = (remaining_us + 999_999) // 1_000_000
+    return _rfc3339(_EPOCH + timedelta(microseconds=cooldown_until_us)), remaining_seconds
+
+
+def _binding_row(connection: sqlite3.Connection, member_id: str) -> sqlite3.Row:
+    return connection.execute(
+        """
+        SELECT m.harness_instance_id, m.session_key, m.token_digest, m.retired, b.*
+        FROM member_bindings AS b JOIN members AS m USING (member_id)
+        WHERE b.member_id = ?
+        """,
+        (member_id,),
+    ).fetchone()
+
+
+def _binding_details(row: sqlite3.Row, now_us: int) -> dict:
+    cooldown, remaining = _cooldown_projection(row["cooldown_until_us"], now_us)
+    return {
+        "bound": bool(row["bound"]),
+        "binding_pinned": None if row["binding_pinned"] is None else bool(row["binding_pinned"]),
+        "bound_harness": row["harness_instance_id"] if row["bound"] else None,
+        "bound_session_key": row["session_key"] if row["bound"] else None,
+        "binding_epoch": row["binding_epoch"],
+        "wake_connected": bool(row["wake_connected"]),
+        "cooldown_until": cooldown,
+        "cooldown_remaining_seconds": remaining,
+    }
+
+
+def _check_binding_cooldown(row: sqlite3.Row, now_us: int, override: bool) -> None:
+    _, remaining = _cooldown_projection(row["cooldown_until_us"], now_us)
+    if remaining and not override:
+        raise CollaborationError("binding_cooldown", retry_after=remaining)
+
+
+def _mark_mention_processed(
+    connection: sqlite3.Connection, event: sqlite3.Row, member_id: str, at: str
+) -> None:
+    if not event["acknowledged"]:
+        _record_activity(connection, event["room_id"], "delivery", member_id, at, event["message_id"])
+    connection.execute(
+        "UPDATE inbox_events SET acknowledged = 1, processed_at = ?, wake_attempt_epoch = NULL "
+        "WHERE event_id = ?", (at, event["event_id"]),
+    )
 
 
 def _member(
@@ -1871,7 +1969,7 @@ class Collaboration:
                     PRIMARY KEY (server_generation, actor_member_id, operation_id)
                 ) WITHOUT ROWID
             """)
-            if not 0 <= version <= 12:
+            if not 0 <= version <= 13:
                 raise ValueError("Unsupported TeamUp database schema version")
             if version == 0:
                 for statement in _SCHEMA:
@@ -2041,6 +2139,9 @@ class Collaboration:
             self._migrate_leadership_roles(connection)
             _migrate_reachability(connection)
             self._migrate_room_log(connection)
+            if version < 13:
+                self._migrate_member_bindings(connection)
+                connection.execute("PRAGMA user_version = 13")
             challenged = connection.execute(
                 "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
                 "WHERE pending_kind = 'challenge' ORDER BY room_id"
@@ -2162,6 +2263,67 @@ class Collaboration:
             ) VALUES (?, ?, ?, ?, 'TeamUp', x'00', 1)
             """,
             (TEAMUP_MEMBER_ID, _TEAMUP_OWNER_ID, _TEAMUP_OWNER_ID, _TEAMUP_OWNER_ID),
+        )
+
+    @staticmethod
+    def _migrate_member_bindings(connection: sqlite3.Connection) -> None:
+        """Install swappable binding metadata and mention-processing tracking."""
+        for statement in _MEMBER_BINDING_SCHEMA:
+            connection.execute(statement)
+        binding_columns = {row["name"] for row in connection.execute("PRAGMA table_info(member_bindings)")}
+        if "binding_pinned" not in binding_columns:
+            connection.execute("ALTER TABLE member_bindings ADD COLUMN binding_pinned INTEGER")
+        inbox_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(inbox_events)")
+        }
+        if "processed_at" not in inbox_columns:
+            connection.execute("ALTER TABLE inbox_events ADD COLUMN processed_at TEXT")
+        if "wake_attempt_epoch" not in inbox_columns:
+            connection.execute("ALTER TABLE inbox_events ADD COLUMN wake_attempt_epoch INTEGER")
+            # Epoch zero marks an old receipt with no evidence about what the harness did.
+            connection.execute("""
+                UPDATE inbox_events AS e SET processed_at = COALESCE(NULLIF(e.processed_at, ''), (
+                    SELECT COALESCE(reply.created_at, '') FROM messages AS original
+                    JOIN messages AS reply ON reply.room_id = original.room_id
+                        AND reply.sender_member_id = e.member_id
+                        AND reply.client_message_id = 'wake-' || e.event_id
+                        AND reply.message_id > e.message_id
+                    WHERE original.message_id = e.message_id
+                )) WHERE e.kind = 'mention'
+            """)
+            connection.execute("""
+                UPDATE inbox_events SET acknowledged = 1
+                WHERE kind = 'mention' AND processed_at IS NOT NULL AND acknowledged = 0
+            """)
+            connection.execute("""
+                UPDATE inbox_events SET wake_attempt_epoch = 0
+                WHERE acknowledged = 1 AND kind = 'mention' AND processed_at IS NULL
+            """)
+        for column in ("wake_attempt_number", "last_wake_epoch", "last_wake_attempt"):
+            if column not in inbox_columns:
+                connection.execute(f"ALTER TABLE inbox_events ADD COLUMN {column} INTEGER")
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS unprocessed_mentions ON inbox_events (member_id, event_id)
+            WHERE kind = 'mention' AND processed_at IS NULL
+        """)
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS outstanding_wake ON inbox_events (member_id, wake_attempt_epoch)
+            WHERE wake_attempt_epoch > 0
+        """)
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO member_bindings (
+                member_id, bound, binding_epoch, wake_connected, updated_at
+            )
+            SELECT member_id,
+                CASE WHEN retired = 1 OR harness_instance_id = '' THEN 0 ELSE 1 END,
+                1,
+                CASE WHEN retired = 1 OR harness_instance_id = '' THEN 0 ELSE 1 END,
+                ''
+            FROM members
+            WHERE member_id != ?
+            """,
+            (TEAMUP_MEMBER_ID,),
         )
 
     def _log_room_event(
@@ -2863,8 +3025,9 @@ class Collaboration:
                 """
                 SELECT 1 FROM members WHERE token_digest = ?
                 UNION ALL SELECT 1 FROM account_sessions WHERE token_digest = ?
+                UNION ALL SELECT 1 FROM displaced_member_tokens WHERE token_digest = ?
                 """,
-                (digest, digest),
+                (digest, digest, digest),
             ).fetchone()
             if collision is None:
                 break
@@ -2926,8 +3089,9 @@ class Collaboration:
                 """
             SELECT 1 FROM accounts WHERE owner_id = ?
             UNION ALL SELECT 1 FROM members WHERE token_digest = ?
+            UNION ALL SELECT 1 FROM displaced_member_tokens WHERE token_digest = ?
             """,
-                (owner, digest),
+                (owner, digest, digest),
             ).fetchone()
         ):
             raise CollaborationError("unauthorized")
@@ -2940,6 +3104,7 @@ class Collaboration:
         harness_instance_id: str,
         session_key: str,
         member_token: str,
+        binding_pinned: bool | None = None,
         role_description: str | None = None,
         name: str | None = None,
         description: str | None = None,
@@ -2976,15 +3141,28 @@ class Collaboration:
                     raise CollaborationError("member_retired")
                 if not compare_digest(existing["token_digest"], digest):
                     raise CollaborationError("conflict")
+                if binding_pinned is not None:
+                    connection.execute(
+                        "UPDATE member_bindings SET binding_pinned = ? WHERE member_id = ? "
+                        "AND (binding_pinned IS NULL OR binding_pinned = 0)",
+                        (int(binding_pinned), existing["member_id"]),
+                    )
                 return _read_member_profile(connection, existing["member_id"])
-            if connection.execute(
-                "SELECT 1 FROM members WHERE token_digest = ?", (digest,)
-            ).fetchone():
+            if (
+                connection.execute(
+                    "SELECT 1 FROM members WHERE token_digest = ?", (digest,)
+                ).fetchone()
+                or connection.execute(
+                    "SELECT 1 FROM displaced_member_tokens WHERE token_digest = ?",
+                    (digest,),
+                ).fetchone()
+            ):
                 raise CollaborationError("conflict")
             if name is None:
                 raise CollaborationError("invalid_request")
 
             member_id = str(uuid4())
+            now_iso = self._now()
             connection.execute(
                 """
                 INSERT INTO members (
@@ -3001,6 +3179,14 @@ class Collaboration:
                     digest,
                     description,
                 ),
+            )
+            connection.execute(
+                """
+                INSERT INTO member_bindings (
+                    member_id, bound, binding_pinned, binding_epoch, wake_connected, updated_at
+                ) VALUES (?, 1, ?, 1, 1, ?)
+                """,
+                (member_id, int(bool(binding_pinned)), now_iso),
             )
             return _read_member_profile(connection, member_id)
 
@@ -3081,6 +3267,14 @@ class Collaboration:
         connection.execute(
             "UPDATE members SET retired = 1 WHERE member_id = ?", (member_id,)
         )
+        connection.execute(
+            """
+            UPDATE member_bindings
+            SET bound = 0, wake_connected = 0, cooldown_until_us = NULL, updated_at = ?
+            WHERE member_id = ?
+            """,
+            (self._now(), member_id),
+        )
         connection.execute("DELETE FROM room_members WHERE member_id = ?", (member_id,))
         _liveness.forget_member(connection, member_id)
         now = _utc_micros(self._now_datetime())
@@ -3090,7 +3284,8 @@ class Collaboration:
             "DELETE FROM room_command_receipts WHERE actor_member_id = ?", (member_id,)
         )
         connection.execute(
-            "DELETE FROM inbox_events WHERE member_id = ? AND acknowledged = 0",
+            "DELETE FROM inbox_events WHERE member_id = ? AND "
+            "(acknowledged = 0 OR (kind = 'mention' AND processed_at IS NULL))",
             (member_id,),
         )
         connection.execute(
@@ -3246,40 +3441,411 @@ class Collaboration:
                 ]
             }
 
-    def get_member(self, token: str, *, include_owner: bool = False) -> dict:
+    def get_member(
+        self,
+        token: str,
+        *,
+        include_owner: bool = False,
+        include_binding: bool = False,
+    ) -> dict:
         with self._transaction() as connection:
             member = _member(connection, token)
             profile = _read_member_profile(connection, member["member_id"])
             if include_owner:
                 profile["owner_id"] = member["owner_id"]
+            if include_binding:
+                binding = _binding_row(connection, member["member_id"])
+                profile.update(_binding_details(binding, _utc_micros(self._now_datetime())))
             return profile
 
+    def list_account_members(self, token: str) -> dict:
+        with self._transaction() as connection:
+            owner = self._enrollment_owner(connection, token, allow_legacy=False)
+            now_us = _utc_micros(self._now_datetime())
+            rows = connection.execute(
+                f"""
+                SELECT {_MEMBER_PROFILE}, m.harness_instance_id, m.session_key, b.*
+                FROM {_PROFILE_TABLES} JOIN member_bindings AS b ON b.member_id = m.member_id
+                WHERE m.owner_id = ? AND m.retired = 0 AND m.member_id != ?
+                ORDER BY m.member_id
+                """,
+                (owner, TEAMUP_MEMBER_ID),
+            )
+            return {"members": [
+                {**_member_profile(row), "name": row["role_description"], "description": row["description"],
+                 **_binding_details(row, now_us)}
+                for row in rows
+            ]}
+
+    def release_member_binding(self, account_token: str, member_token: str) -> dict:
+        digest = _credential_digest(member_token)
+        with self._transaction(write=True) as connection:
+            owner = self._enrollment_owner(connection, account_token, allow_legacy=False)
+            member = connection.execute(
+                "SELECT member_id FROM members WHERE owner_id = ? AND token_digest = ?",
+                (owner, digest),
+            ).fetchone()
+            if member is None:
+                # A lost success response can be recovered even after the successor binds.
+                receipt = connection.execute(
+                    """
+                    SELECT d.member_id, d.binding_epoch FROM displaced_member_tokens AS d
+                    JOIN members AS m USING (member_id)
+                    WHERE d.token_digest = ? AND d.kind = 'released'
+                        AND m.owner_id = ? AND m.retired = 0
+                    """, (digest, owner),
+                ).fetchone()
+                if receipt is None:
+                    raise CollaborationError("unauthorized")
+                return {**dict(receipt), "released": True}
+            binding = _binding_row(connection, member["member_id"])
+            result = self._release_binding(connection, binding, owner_action=False, override=False)
+        self._notify((result["member_id"],))
+        return result
+
+    def owner_release_member_binding(
+        self, account_token: str, member_id: str, binding_epoch: int, *, owner_override: bool = False
+    ) -> dict:
+        with self._transaction(write=True) as connection:
+            self._owned_member(connection, account_token, member_id)
+            binding = _binding_row(connection, member_id)
+            if binding["binding_epoch"] != binding_epoch:
+                raise CollaborationError("binding_changed")
+            result = self._release_binding(connection, binding, owner_action=True, override=owner_override)
+        self._notify((member_id,))
+        return result
+
+    def _release_binding(
+        self, connection: sqlite3.Connection, binding: sqlite3.Row, *, owner_action: bool, override: bool
+    ) -> dict:
+        if binding["retired"]:
+            raise CollaborationError("member_retired")
+        if not binding["bound"]:
+            raise CollaborationError("binding_unbound")
+        now = self._now_datetime()
+        _check_binding_cooldown(binding, _utc_micros(now), override)
+        if not owner_action and binding["binding_pinned"] != 0:
+            raise CollaborationError("binding_pinned")
+        member_id = binding["member_id"]
+        epoch = binding["binding_epoch"] + 1
+        connection.execute(
+            """
+            INSERT INTO displaced_member_tokens (
+                token_digest, member_id, binding_epoch, kind, previous_harness, previous_session_key, at
+            ) VALUES (?, ?, ?, 'released', ?, ?, ?)
+            """,
+            (binding["token_digest"], member_id, epoch, binding["harness_instance_id"],
+             binding["session_key"], _rfc3339(now)),
+        )
+        # The original members table requires a unique non-null binding. The empty
+        # harness name and a 17-byte digest cannot be supplied by an enrollment.
+        connection.execute(
+            "UPDATE members SET harness_instance_id = '', session_key = ?, token_digest = ? "
+            "WHERE member_id = ?", (member_id, _unbound_digest(member_id), member_id),
+        )
+        connection.execute(
+            """
+            UPDATE member_bindings SET bound = 0, binding_pinned = 0, binding_epoch = ?, wake_connected = 0,
+                cooldown_until_us = NULL, updated_at = ? WHERE member_id = ?
+            """, (epoch, _rfc3339(now), member_id),
+        )
+        connection.execute("DELETE FROM leadership_heartbeats WHERE member_id = ?", (member_id,))
+        return {"member_id": member_id, "released": True, "binding_epoch": epoch}
+
+    def bind_member(
+        self,
+        token: str,
+        member_id: str,
+        *,
+        harness_instance_id: str,
+        session_key: str,
+        member_token: str,
+        force: bool = False,
+        connect_wake: bool = True,
+        owner_action: bool = False,
+        owner_override: bool = False,
+        binding_pinned: bool = False,
+    ) -> dict:
+        if (owner_override or binding_pinned) and not owner_action:
+            raise CollaborationError("invalid_request")
+        if (
+            not isinstance(harness_instance_id, str)
+            or not 1 <= len(harness_instance_id) <= 128
+            or not harness_instance_id.strip()
+            or not isinstance(session_key, str)
+            or not 1 <= len(session_key) <= 128
+            or not session_key.strip()
+        ):
+            raise CollaborationError("invalid_request")
+        digest = _credential_digest(member_token)
+        notified: tuple[str, ...] = ()
+        with self._transaction(write=True) as connection:
+            owner = self._enrollment_owner(connection, token, allow_legacy=False)
+            if (
+                digest is None
+                or self._legacy_owner(digest) is not None
+                or connection.execute(
+                    "SELECT 1 FROM account_sessions WHERE token_digest = ?", (digest,)
+                ).fetchone()
+            ):
+                raise CollaborationError("invalid_request")
+            target = connection.execute(
+                """
+                SELECT member_id, owner_id, harness_instance_id, session_key,
+                    token_digest, retired
+                FROM members
+                WHERE owner_id = ? AND member_id = ?
+                """,
+                (owner, member_id),
+            ).fetchone()
+            if target is None:
+                raise CollaborationError("not_found")
+            if target["retired"]:
+                raise CollaborationError("member_retired")
+            now = self._now_datetime()
+            now_us = _utc_micros(now)
+            now_iso = _rfc3339(now)
+            binding = _binding_row(connection, member_id)
+            currently_bound = (
+                bool(binding["bound"]) and target["harness_instance_id"] != ""
+            )
+            same_session = currently_bound and (
+                target["harness_instance_id"],
+                target["session_key"],
+            ) == (harness_instance_id, session_key)
+            if same_session and compare_digest(target["token_digest"], digest):
+                if bool(binding["wake_connected"]) != connect_wake:
+                    if force:
+                        _check_binding_cooldown(binding, now_us, owner_override)
+                    self._set_wake(connection, member_id, connect_wake, now_iso)
+                cooldown_until, remaining = _cooldown_projection(binding["cooldown_until_us"], now_us)
+                displaced = connection.execute(
+                    "SELECT 1 FROM displaced_member_tokens WHERE member_id = ? "
+                    "AND binding_epoch = ? AND kind = 'displaced'",
+                    (member_id, binding["binding_epoch"]),
+                ).fetchone()
+                return {
+                    **_read_member_profile(connection, member_id),
+                    "binding_epoch": binding["binding_epoch"],
+                    "wake_connected": connect_wake,
+                    "displaced": displaced is not None,
+                    "cooldown_until": cooldown_until,
+                    "cooldown_remaining_seconds": remaining,
+                }
+            if currently_bound and force:
+                _check_binding_cooldown(binding, now_us, owner_override)
+            if same_session:
+                raise CollaborationError("conflict")
+            if currently_bound:
+                if not force:
+                    raise CollaborationError("binding_in_use")
+                if not owner_action and binding["binding_pinned"] != 0:
+                    raise CollaborationError("binding_pinned")
+            if connection.execute(
+                """
+                SELECT 1 FROM members
+                WHERE owner_id = ? AND harness_instance_id = ? AND session_key = ?
+                    AND member_id != ?
+                """,
+                (owner, harness_instance_id, session_key, member_id),
+            ).fetchone():
+                raise CollaborationError("conflict")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM members WHERE token_digest = ?", (digest,)
+                ).fetchone()
+                or connection.execute(
+                    "SELECT 1 FROM displaced_member_tokens WHERE token_digest = ?",
+                    (digest,),
+                ).fetchone()
+            ):
+                raise CollaborationError("conflict")
+            new_cooldown_us = now_us + _BINDING_COOLDOWN_MICROS if currently_bound else None
+            new_epoch = int(binding["binding_epoch"]) + 1
+            if currently_bound:
+                connection.execute(
+                    """
+                    INSERT INTO displaced_member_tokens (
+                        token_digest, member_id, binding_epoch, kind,
+                        previous_harness, previous_session_key,
+                        displaced_by_harness, displaced_by_session_key,
+                        at, cooldown_until_us
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target["token_digest"],
+                        member_id,
+                        new_epoch,
+                        "displaced",
+                        target["harness_instance_id"],
+                        target["session_key"],
+                        harness_instance_id,
+                        session_key,
+                        now_iso,
+                        new_cooldown_us,
+                    ),
+                )
+                notified = (member_id,)
+            connection.execute(
+                """
+                UPDATE members
+                SET harness_instance_id = ?, session_key = ?, token_digest = ?
+                WHERE member_id = ?
+                """,
+                (harness_instance_id, session_key, digest, member_id),
+            )
+            connection.execute(
+                """
+                UPDATE member_bindings
+                SET bound = 1, binding_pinned = ?, binding_epoch = ?, wake_connected = ?,
+                    cooldown_until_us = ?, updated_at = ?
+                WHERE member_id = ?
+                """,
+                (
+                    int(binding_pinned),
+                    new_epoch,
+                    int(bool(connect_wake)),
+                    new_cooldown_us,
+                    now_iso,
+                    member_id,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+            )
+            profile = _read_member_profile(connection, member_id)
+            cooldown_until, remaining = _cooldown_projection(new_cooldown_us, now_us)
+        if notified:
+            self._notify(notified)
+        return {
+            **profile,
+            "binding_epoch": new_epoch,
+            "wake_connected": bool(connect_wake),
+            "displaced": currently_bound,
+            "cooldown_until": cooldown_until,
+            "cooldown_remaining_seconds": remaining,
+        }
+
+    def set_member_wake(self, token: str, connected: bool) -> dict:
+        with self._transaction(write=True) as connection:
+            member = _member(connection, token)
+            member_id = member["member_id"]
+            now_iso = self._now()
+            binding = _binding_row(connection, member_id)
+            self._set_wake(connection, member_id, connected, now_iso)
+            return {
+                "member_id": member_id,
+                "wake_connected": bool(connected),
+                "binding_epoch": int(binding["binding_epoch"]),
+            }
+
+    @staticmethod
+    def _set_wake(connection: sqlite3.Connection, member_id: str, connected: bool, now: str) -> None:
+        connection.execute(
+            "UPDATE member_bindings SET wake_connected = ?, updated_at = ? WHERE member_id = ?",
+            (int(connected), now, member_id),
+        )
+        if not connected:
+            connection.execute(
+                "UPDATE leadership_heartbeats SET reachability = ? WHERE member_id = ?",
+                (json.dumps({"state": "disabled", "rooms": []}), member_id),
+            )
+
+    def member_displacement(self, token: str) -> dict:
+        digest = _credential_digest(token)
+        if digest is None:
+            raise CollaborationError("unauthorized")
+        with self._transaction() as connection:
+            current = connection.execute(
+                """
+                SELECT m.retired, COALESCE(a.disabled, 0) AS disabled
+                FROM members AS m
+                LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
+                WHERE m.token_digest = ?
+                """,
+                (digest,),
+            ).fetchone()
+            if current is not None:
+                if current["disabled"]:
+                    raise CollaborationError("unauthorized")
+                raise CollaborationError("not_found")
+            row = connection.execute(
+                """
+                SELECT d.member_id, d.binding_epoch, d.kind,
+                    d.previous_harness, d.previous_session_key,
+                    d.displaced_by_harness, d.displaced_by_session_key,
+                    d.at, d.cooldown_until_us,
+                    m.role_description, m.description, m.retired,
+                    COALESCE(a.disabled, 0) AS disabled
+                FROM displaced_member_tokens AS d
+                JOIN members AS m ON m.member_id = d.member_id
+                LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
+                WHERE d.token_digest = ?
+                """,
+                (digest,),
+            ).fetchone()
+            if row is None or row["disabled"]:
+                raise CollaborationError("unauthorized")
+            if row["retired"]:
+                raise CollaborationError("not_found")
+            now_us = _utc_micros(self._now_datetime())
+            cooldown_until, remaining = _cooldown_projection(
+                row["cooldown_until_us"], now_us
+            )
+            result = {
+                "member_id": row["member_id"],
+                "role_description": row["role_description"],
+                "kind": row["kind"],
+                "binding_epoch": int(row["binding_epoch"]),
+                "previous_harness": row["previous_harness"],
+                "previous_session_key": row["previous_session_key"],
+                "displaced_by_harness": row["displaced_by_harness"],
+                "displaced_by_session_key": row["displaced_by_session_key"],
+                "at": row["at"],
+                "cooldown_until": cooldown_until,
+                "cooldown_remaining_seconds": remaining,
+            }
+            result["name"] = row["role_description"]
+            if row["description"] is not None:
+                result["description"] = row["description"]
+            return result
+
     def authorized_presence_scope(self, token: str) -> dict[str, frozenset[str]]:
-        """The caller and active-account members sharing a room with it, each with the
-        room IDs the caller currently shares with it (the caller's own rooms for itself)."""
+        """Rooms shared with each visible member (the caller's own rooms for itself)."""
+        return {key: frozenset(item.rooms) for key, item in self.authorized_presence_bindings(token).items()}
+
+    def authorized_presence_bindings(self, token: str) -> dict[str, PresenceBinding]:
+        """Read room visibility and the current wake binding in one authorization snapshot."""
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
             rows = connection.execute(
                 """
-                SELECT ? AS member_id, NULL AS room_id
-                UNION
-                SELECT m.member_id, own.room_id
-                FROM room_members AS own
-                JOIN room_members AS peer ON peer.room_id = own.room_id
-                JOIN members AS m ON m.member_id = peer.member_id
-                WHERE own.member_id = ? AND NOT EXISTS (
+                WITH visible(member_id, room_id) AS (
+                    SELECT ?, NULL
+                    UNION
+                    SELECT peer.member_id, own.room_id FROM room_members AS own
+                    JOIN room_members AS peer ON peer.room_id = own.room_id
+                    WHERE own.member_id = ?
+                )
+                SELECT v.member_id, v.room_id, b.binding_epoch, b.wake_connected
+                FROM visible AS v JOIN members AS m USING (member_id)
+                JOIN member_bindings AS b USING (member_id)
+                WHERE m.retired = 0 AND NOT EXISTS (
                     SELECT 1 FROM accounts WHERE owner_id = m.owner_id AND disabled = 1
                 )
-                ORDER BY member_id
-                """,
-                (member_id, member_id),
+                ORDER BY v.member_id
+                """, (member_id, member_id),
             )
-            scope: dict[str, set[str]] = {}
+            scope: dict[str, PresenceBinding] = {}
             for row in rows:
-                rooms = scope.setdefault(row["member_id"], set())
+                record = scope.get(row["member_id"])
+                if record is None:
+                    scope[row["member_id"]] = record = PresenceBinding(
+                        row["binding_epoch"], bool(row["wake_connected"]), set()
+                    )
                 if row["room_id"] is not None:
-                    rooms.add(row["room_id"])
-            return {member: frozenset(rooms) for member, rooms in scope.items()}
+                    record.rooms.add(row["room_id"])
+            return scope
 
     def search_members(self, token: str, query: str) -> list[dict]:
         with self._transaction() as connection:
@@ -4141,9 +4707,11 @@ class Collaboration:
 
     def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> None:
         notified: set[str] = set()
-        report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
+            if not _binding_row(connection, member_id)["wake_connected"]:
+                reachability = {"state": "disabled", "rooms": []}
+            report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
             now = _utc_micros(self._now_datetime())
             previous = connection.execute(
                 "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
@@ -5038,7 +5606,8 @@ class Collaboration:
         )
         connection.execute(
             """
-            DELETE FROM inbox_events WHERE member_id = ? AND acknowledged = 0
+            DELETE FROM inbox_events WHERE member_id = ?
+                AND (acknowledged = 0 OR (kind = 'mention' AND processed_at IS NULL))
                 AND EXISTS (
                     SELECT 1 FROM messages
                     WHERE message_id = inbox_events.message_id AND room_id = ?
@@ -5534,6 +6103,10 @@ class Collaboration:
             """,
             (now, reason, json.dumps(members, ensure_ascii=False), room_id),
         ).fetchone()
+        connection.execute(
+            "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
+            "AND message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
+        )
         notified = [member["member_id"] for member in members]
         child = _child_row(connection, room_id)
         if child is not None:
@@ -5774,6 +6347,17 @@ class Collaboration:
         targets: list[str],
         now: datetime,
     ) -> tuple[dict, list[str]]:
+        wake = _WAKE_REPLY_KEY.fullmatch(client_message_id)
+        wake_event = None
+        if wake is not None:
+            try:
+                wake_event = self._readable_mention(connection, sender, int(wake.group(1)))
+            except CollaborationError as exc:
+                if exc.code == "board_ack_required":
+                    raise CollaborationError("not_found") from None
+                raise
+            if wake_event["room_id"] != room_id:
+                raise CollaborationError("conflict")
         recipients = [
             row["member_id"]
             for row in connection.execute(
@@ -5825,6 +6409,8 @@ class Collaboration:
         _record_activity(
             connection, room_id, "message", sender, created_at, message_id
         )
+        if wake_event is not None and wake_event["processed_at"] is None:
+            _mark_mention_processed(connection, wake_event, sender, created_at)
         self._liveness.room_message(connection, room_id, sender, message_id, targets, stamp)
         for recipient in recipients:
             connection.execute(
@@ -6748,13 +7334,52 @@ class Collaboration:
             return _reminder_projection(reminder)
 
     def inbox(
-        self, token: str, after: int, limit: int, kinds: Iterable[str]
+        self,
+        token: str,
+        after: int,
+        limit: int,
+        kinds: Iterable[str],
+        *,
+        unprocessed: bool = False,
     ) -> list[dict]:
         kind_filter = tuple(kinds)
         if not kind_filter:
             raise CollaborationError("invalid_request")
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
+            if unprocessed:
+                if "mention" not in kind_filter:
+                    return []
+                rows = connection.execute(
+                    f"""
+                    SELECT e.event_id, e.kind, e.wake_attempt_epoch < b.binding_epoch AS ambiguous,
+                        m.message_id, m.room_id, m.dm_id,
+                        m.sender_member_id, m.client_message_id, m.text,
+                        m.mention_member_id, m.created_at, {_SYSTEM_LINE}, {_ADDITIONAL_MENTIONS}
+                    FROM inbox_events AS e
+                    JOIN member_bindings AS b ON b.member_id = e.member_id
+                    JOIN messages AS m ON m.message_id = e.message_id
+                    JOIN room_members AS rm
+                        ON rm.room_id = m.room_id AND rm.member_id = e.member_id
+                    JOIN rooms AS r ON r.room_id = rm.room_id
+                    WHERE e.member_id = ? AND e.event_id > ?
+                        AND e.kind = 'mention' AND e.processed_at IS NULL
+                        AND (e.wake_attempt_epoch IS NOT 0 OR b.binding_epoch > 1)
+                        AND (r.history_policy = 'retained' OR m.message_id > rm.joined_after)
+                        AND rm.acked_board_version = r.version AND r.archived_at IS NULL
+                    ORDER BY e.event_id LIMIT ?
+                    """,
+                    (member_id, min(after, _SQLITE_MAX_ID), limit),
+                )
+                return [
+                    {
+                        "event_id": record["event_id"],
+                        "kind": record["kind"],
+                        "message": _room_message(record),
+                        **({"wake_ambiguous": True} if record["ambiguous"] else {}),
+                    }
+                    for record in rows
+                ]
             rows = connection.execute(
                 f"""
                 SELECT e.event_id, e.kind, m.message_id, m.room_id, m.dm_id,
@@ -6815,6 +7440,96 @@ class Collaboration:
         if notify:
             self._notify((member_id,))
 
+    @staticmethod
+    def _readable_mention(connection: sqlite3.Connection, member_id: str, event_id: int) -> sqlite3.Row:
+        if event_id > _SQLITE_MAX_ID:
+            raise CollaborationError("not_found")
+        event = connection.execute(
+            """
+            SELECT e.event_id, m.room_id, m.message_id, e.acknowledged, e.processed_at,
+                e.wake_attempt_epoch, e.wake_attempt_number, e.last_wake_epoch, e.last_wake_attempt
+            FROM inbox_events AS e JOIN messages AS m USING (message_id)
+            WHERE e.event_id = ? AND e.member_id = ? AND e.kind = 'mention'
+            """, (event_id, member_id),
+        ).fetchone()
+        if event is None:
+            raise CollaborationError("not_found")
+        room = _room_member(connection, event["room_id"], member_id)
+        if room["archived_at"] is not None or (
+            room["history_policy"] != "retained" and event["message_id"] <= room["joined_after"]
+        ):
+            raise CollaborationError("not_found")
+        _require_current_board(room)
+        return event
+
+    def complete_event(self, token: str, event_id: int) -> None:
+        with self._transaction(write=True) as connection:
+            member_id = _member(connection, token)["member_id"]
+            event = self._readable_mention(connection, member_id, event_id)
+            if event["processed_at"] is not None:
+                return
+            _mark_mention_processed(connection, event, member_id, self._now())
+        self._notify((member_id,))
+
+    def wake_attempt(
+        self, token: str, event_id: int, binding_epoch: int, action: str, attempt: int
+    ) -> None:
+        if action not in {"reserve", "settle", "retract"} or type(attempt) is not int or not 1 <= attempt <= _SQLITE_MAX_ID:
+            raise CollaborationError("invalid_request")
+        with self._transaction(write=True) as connection:
+            member_id = _member(connection, token)["member_id"]
+            binding = _binding_row(connection, member_id)
+            if binding["binding_epoch"] != binding_epoch:
+                raise CollaborationError("binding_changed")
+            if action != "reserve":
+                self._finish_wake_attempt(connection, member_id, event_id, binding_epoch, attempt)
+                return
+            event = self._readable_mention(connection, member_id, event_id)
+            if not binding["wake_connected"]:
+                raise CollaborationError("binding_changed")
+            if event["processed_at"] is not None:
+                raise CollaborationError("not_found")
+            if (event["wake_attempt_epoch"], event["wake_attempt_number"]) == (binding_epoch, attempt):
+                return
+            if event["last_wake_epoch"] == binding_epoch and event["last_wake_attempt"] >= attempt:
+                raise CollaborationError("binding_changed")
+            if connection.execute(
+                "SELECT 1 FROM inbox_events WHERE member_id = ? AND wake_attempt_epoch = ? "
+                "AND wake_attempt_epoch > 0", (member_id, binding_epoch),
+            ).fetchone():
+                raise CollaborationError("wake_in_flight")
+            connection.execute(
+                "UPDATE inbox_events SET wake_attempt_epoch = ?, wake_attempt_number = ?, "
+                "last_wake_epoch = ?, last_wake_attempt = ? WHERE event_id = ?",
+                (binding_epoch, attempt, binding_epoch, attempt, event_id),
+            )
+
+    @staticmethod
+    def _finish_wake_attempt(
+        connection: sqlite3.Connection, member_id: str, event_id: int, epoch: int, attempt: int
+    ) -> None:
+        # Cleanup is restricted to the recipient. It reveals no room contents and
+        # can run after a Board change. Keep its watermark even if it overtook reserve.
+        if event_id > _SQLITE_MAX_ID:
+            raise CollaborationError("not_found")
+        row = connection.execute(
+            "SELECT wake_attempt_epoch, wake_attempt_number, last_wake_epoch, last_wake_attempt "
+            "FROM inbox_events WHERE event_id = ? AND member_id = ? AND kind = 'mention'",
+            (event_id, member_id),
+        ).fetchone()
+        if row is None:
+            raise CollaborationError("not_found")
+        if (row["wake_attempt_epoch"], row["wake_attempt_number"]) == (epoch, attempt):
+            connection.execute(
+                "UPDATE inbox_events SET wake_attempt_epoch = NULL, wake_attempt_number = NULL WHERE event_id = ?",
+                (event_id,),
+            )
+        if row["last_wake_epoch"] != epoch or row["last_wake_attempt"] < attempt:
+            connection.execute(
+                "UPDATE inbox_events SET last_wake_epoch = ?, last_wake_attempt = ? WHERE event_id = ?",
+                (epoch, attempt, event_id),
+            )
+
     def acknowledge_room_messages(self, token: str, event_ids: list[int]) -> None:
         if (
             not 1 <= len(event_ids) <= 100
@@ -6871,7 +7586,8 @@ class Collaboration:
         if event["acknowledged"]:
             return False
         connection.execute(
-            "UPDATE inbox_events SET acknowledged = 1 WHERE event_id = ?", (event_id,)
+            "UPDATE inbox_events SET acknowledged = 1 WHERE event_id = ?",
+            (event_id,),
         )
         if event["dm_id"] is None:
             _record_activity(

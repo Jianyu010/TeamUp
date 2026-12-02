@@ -55,10 +55,26 @@ _ERRORS = {
     "server_generation_changed": (409, "The Server data generation has changed."),
     "membership_changed": (409, "The current room membership has changed."),
     "member_identity_changed": (409, "The authenticated member has changed."),
+    "binding_changed": (409, "The member binding has changed."),
+    "binding_pinned": (409, "The owner must release or transfer this static binding."),
+    "wake_in_flight": (409, "Another wake is outstanding for this binding."),
+    "binding_in_use": (
+        409,
+        "This member is already bound to another session; pass force to take over.",
+    ),
+    "binding_displaced": (
+        409,
+        "This session's member binding was displaced by another session.",
+    ),
+    "binding_unbound": (409, "This session is not currently bound to a member."),
     "sync_reset_required": (409, "Request a fresh room synchronization baseline."),
     "invalid_mention": (422, "Mention another member of this room."),
     "invalid_peer": (422, "The DM peer must be another available member of this team."),
     "rate_limited": (429, "Too many login attempts. Try again later."),
+    "binding_cooldown": (
+        429,
+        "This member binding is in cooldown after a remote takeover.",
+    ),
 }
 _UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 _KEEPALIVE_SECONDS = 15
@@ -168,6 +184,7 @@ class _NewAccount(_NewPassword):
 
 
 class _Enrollment(_Body):
+    binding_pinned: Annotated[bool, Field(strict=True)] = False
     harness_instance_id: _ShortText
     session_key: _ShortText
     member_token: _MemberToken
@@ -192,6 +209,38 @@ class _RoomResponsibility(_Body):
 
 class _MemberRole(_Body):
     role_description: _Name
+
+
+class _BindMember(_Body):
+    harness_instance_id: _ShortText
+    session_key: _ShortText
+    member_token: _MemberToken
+    force: Annotated[bool, Field(strict=True)] = False
+    connect_wake: Annotated[bool, Field(strict=True)] = True
+
+
+class _OwnerBindMember(_BindMember):
+    binding_pinned: Annotated[bool, Field(strict=True)] = False
+    owner_override: Annotated[bool, Field(strict=True)] = False
+
+
+class _ReleaseBinding(_Body):
+    member_token: _MemberToken
+
+
+class _OwnerReleaseBinding(_Body):
+    binding_epoch: Annotated[int, Field(strict=True, gt=0)]
+    owner_override: Annotated[bool, Field(strict=True)] = False
+
+
+class _WakeAttempt(_Body):
+    attempt: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+    binding_epoch: Annotated[int, Field(strict=True, gt=0)]
+    action: Literal["reserve", "settle", "retract"]
+
+
+class _WakeBindingState(_Body):
+    connected: Annotated[bool, Field(strict=True)]
 
 
 class _Room(_Body):
@@ -581,6 +630,8 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
             response = _error(exc.code)
+            if exc.retry_after is not None:
+                response.headers["Retry-After"] = str(exc.retry_after)
             if request.url.path in {
                 "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH,
             }:
@@ -839,13 +890,57 @@ class Gateway:
         def maintenance_script() -> FileResponse:
             return _console_asset("maintenance.js", "text/javascript; charset=utf-8")
 
+        @app.get("/v1/account/members", dependencies=[Depends(_reject_body)])
+        def list_account_members(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.list_account_members(token)
+
         @app.post("/v1/members", dependencies=[Depends(_require_utf8)])
         def enroll(token: _Bearer, body: _Enrollment) -> dict:
-            return collaboration.enroll(token, **body.model_dump())
+            return collaboration.enroll(token, **body.model_dump(exclude_unset=True))
 
         @app.get("/v1/members/me")
-        def get_member(token: _Bearer, include_owner: bool = False) -> dict:
-            return collaboration.get_member(token, include_owner=include_owner)
+        def get_member(
+            token: _Bearer,
+            include_owner: bool = False,
+            include_binding: bool = False,
+        ) -> dict:
+            return collaboration.get_member(
+                token, include_owner=include_owner, include_binding=include_binding
+            )
+
+        @app.post("/v1/members/me/release", dependencies=[Depends(_require_utf8)])
+        def release_member_binding(token: _Bearer, body: _ReleaseBinding, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.release_member_binding(token, body.member_token)
+
+        @app.post("/v1/account/members/{member_id}/release", dependencies=[Depends(_require_utf8)])
+        def owner_release_member_binding(
+            token: _Bearer, member_id: _Identifier, body: _OwnerReleaseBinding, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.owner_release_member_binding(token, member_id, **body.model_dump())
+
+        @app.post("/v1/account/members/{member_id}/bind", dependencies=[Depends(_require_utf8)])
+        def owner_bind_member(
+            token: _Bearer, member_id: _Identifier, body: _OwnerBindMember, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.bind_member(token, member_id, owner_action=True, **body.model_dump())
+
+        @app.post("/v1/members/me/wake", dependencies=[Depends(_require_utf8)])
+        def set_member_wake(
+            token: _Bearer, body: _WakeBindingState, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.set_member_wake(token, body.connected)
+
+        @app.get(
+            "/v1/members/me/displacement", dependencies=[Depends(_reject_body)]
+        )
+        def member_displacement(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.member_displacement(token)
 
         @app.get("/v1/members", dependencies=[Depends(_require_query_utf8)])
         def search_members(token: _Bearer, q: str = "") -> dict:
@@ -907,6 +1002,18 @@ class Gateway:
             token: _Bearer, member_id: _Identifier, body: _MemberRole
         ) -> dict:
             return collaboration.rename_member(token, member_id, body.role_description)
+
+        @app.post(
+            "/v1/members/{member_id}/bind", dependencies=[Depends(_require_utf8)]
+        )
+        def bind_member(
+            token: _Bearer,
+            member_id: _Identifier,
+            body: _BindMember,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.bind_member(token, member_id, **body.model_dump())
 
         @app.post(
             "/v1/members/{member_id}/retire", dependencies=[Depends(_optional_object)]
@@ -1329,9 +1436,16 @@ class Gateway:
             after: _After = 0,
             limit: _Limit = 50,
             kinds: str | None = None,
+            unprocessed: bool = False,
         ) -> dict:
             return {
-                "events": collaboration.inbox(token, after, limit, _event_kinds(kinds))
+                "events": collaboration.inbox(
+                    token,
+                    after,
+                    limit,
+                    _event_kinds(kinds),
+                    unprocessed=unprocessed,
+                )
             }
 
         @app.post("/v1/inbox/ack", dependencies=[Depends(_require_utf8)])
@@ -1346,6 +1460,20 @@ class Gateway:
             token: _Bearer, event_id: Annotated[int, Path(gt=0)]
         ) -> dict:
             collaboration.acknowledge_event(token, event_id)
+            return {"event_id": event_id}
+
+        @app.post("/v1/inbox/{event_id}/complete", dependencies=[Depends(_reject_body)])
+        def complete_event(
+            token: _Bearer, event_id: Annotated[int, Path(gt=0)]
+        ) -> dict:
+            collaboration.complete_event(token, event_id)
+            return {"event_id": event_id}
+
+        @app.post("/v1/inbox/{event_id}/wake-attempt", dependencies=[Depends(_require_utf8)])
+        def wake_attempt(
+            token: _Bearer, event_id: Annotated[int, Path(gt=0)], body: _WakeAttempt
+        ) -> dict:
+            collaboration.wake_attempt(token, event_id, body.binding_epoch, body.action, body.attempt)
             return {"event_id": event_id}
 
         @app.get("/v1/events")
