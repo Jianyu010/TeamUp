@@ -15,6 +15,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
@@ -44,6 +45,20 @@ IN_FLIGHT_POLL_SECONDS = 0.5
 DEFAULT_REBIND_HOLD_SECONDS = 0.05
 BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
+
+
+@dataclass
+class _ConcurrentHandling:
+    """Handling receipts observed while the Server's unprocessed page was in transit."""
+
+    completed: set[int] = field(default_factory=set)
+    replies: dict[tuple[int, str], int] = field(default_factory=dict)
+
+    def covers(self, event_id: int, room_id: str, source_message: int) -> bool:
+        return (
+            event_id in self.completed
+            or self.replies.get((event_id, room_id), 0) > source_message
+        )
 
 
 class DeliveryManager:
@@ -76,6 +91,7 @@ class DeliveryManager:
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
         self._sync_generation: dict[str, object] = {}
+        self._page_handling: dict[str, _ConcurrentHandling] = {}
         self._contacts: dict[str, Contact] = {}
         self._name_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._room_retries: dict[str, dict[str, float]] = {}
@@ -275,17 +291,23 @@ class DeliveryManager:
             event_id = wake_event_from_key(key)
             if (
                 event_id is not None
-                and is_integer(reply_id, 1, 2**63 - 1)
+                and type(reply_id) is int
+                and 1 <= reply_id <= 2**63 - 1
                 and key == params.get("client_message_id")
+                and isinstance(room, str)
                 and is_uuid(room)
                 and room == params.get("room_id")
             ):
-                self._notices.mark_handled(
-                    self._target(session).scope,
-                    event_id,
-                    room_id=room,
-                    reply_id=reply_id,
+                scope = self._target(session).scope
+                self._notices.mark_wake_reply(
+                    scope, event_id, room_id=room, reply_id=reply_id
                 )
+                handling = self._page_handling.get(scope)
+                if handling is not None:
+                    reply_key = (event_id, room)
+                    handling.replies[reply_key] = max(
+                        reply_id, handling.replies.get(reply_key, 0)
+                    )
                 session.harness_changed.set()
         elif method == "turn_settled":
             session.harness_changed.set()
@@ -319,6 +341,12 @@ class DeliveryManager:
             session.harness_changed.set()
         return {"notifications": notices}
 
+    def _record_completion(self, scope: str, event_id: int) -> None:
+        self._notices.mark_handled(scope, event_id)
+        handling = self._page_handling.get(scope)
+        if handling is not None:
+            handling.completed.add(event_id)
+
     async def complete_mentions(
         self, session: DeliverySession, event_ids: list[int]
     ) -> None:
@@ -333,7 +361,7 @@ class DeliveryManager:
             )
             if receipt.get("event_id") != event_id:
                 raise unavailable()
-            self._notices.mark_handled(scope, event_id)
+            self._record_completion(scope, event_id)
             session.harness_changed.set()
 
     def unread_status(self, scope: str) -> dict:
@@ -381,17 +409,22 @@ class DeliveryManager:
             after, limit = 0, 100
             while True:
                 self._bindings.require_session_binding(session.identity, revision)
-                page = await self._upstream.request(
-                    "GET",
-                    "/inbox",
-                    token,
-                    query={
-                        "after": after,
-                        "limit": limit,
-                        "kinds": "mention",
-                        "unprocessed": "true",
-                    },
-                )
+                handling = _ConcurrentHandling()
+                self._page_handling[scope] = handling
+                try:
+                    page = await self._upstream.request(
+                        "GET",
+                        "/inbox",
+                        token,
+                        query={
+                            "after": after,
+                            "limit": limit,
+                            "kinds": "mention",
+                            "unprocessed": "true",
+                        },
+                    )
+                finally:
+                    del self._page_handling[scope]
                 self._bindings.require_session_binding(session.identity, revision)
                 events = page.get("events")
                 if not isinstance(events, list) or len(events) > limit:
@@ -412,6 +445,10 @@ class DeliveryManager:
                         and is_integer(message.get("message_id"), 1, 2**63 - 1)
                     ):
                         raise unavailable()
+                    if handling.covers(
+                        after, message["room_id"], message["message_id"]
+                    ):
+                        continue
                     notice = {
                         "event_id": after,
                         "room_id": message["room_id"],
@@ -495,7 +532,12 @@ class DeliveryManager:
         return title, clean(room, TITLE_LIMIT), notice["preview"] or "New mention"
 
     async def _names(self, token: str, session: DeliverySession, notice: dict):
-        scope = self._target(session).scope
+        target = self._target(session)
+        if token != target.member_token:
+            raise ClientError(
+                "binding_changed", "The session changed during name lookup"
+            )
+        scope = target.scope
         sender = notice["sender_member_id"]
         role = self._notices.member_role(scope, sender)
         if role is None:
@@ -517,6 +559,10 @@ class DeliveryManager:
         self, token: str, session: DeliverySession, room_id: str
     ):
         target = self._target(session)
+        if token != target.member_token:
+            raise ClientError(
+                "binding_changed", "The session changed during name lookup"
+            )
         scope = target.scope
         if name := self._notices.room_name(scope, room_id):
             return name
@@ -650,7 +696,7 @@ class DeliveryManager:
                 and receipt.get("handled") is True
             )
             if known_handled:
-                self._notices.mark_handled(slot.scope, slot.event_id)
+                self._record_completion(slot.scope, slot.event_id)
         if status == "completed" or (
             known_handled and status in ("unsupported", "failed_turn")
         ):
@@ -853,12 +899,11 @@ class DeliveryManager:
             return "waiting", None
         revision = target.revision
         room = notice["room_id"]
-        role, room_name = await self._names(token, session, notice)
         try:
-            page = await self._upstream.request(
-                "GET",
+            role, room_name = await self._names(token, session, notice)
+            page = await self._read_for_delivery(
+                target,
                 f"/rooms/{room}/messages",
-                token,
                 query={
                     "after": notice["message_id"] - 1,
                     "limit": 1,
@@ -867,15 +912,26 @@ class DeliveryManager:
             )
             board = page.get("delivery_board")
             if board is None:
-                board = await self._upstream.request(
-                    "GET", f"/rooms/{room}/board", token
-                )
+                board = await self._read_for_delivery(target, f"/rooms/{room}/board")
         except ClientError as exc:
-            if exc.code == "unavailable":
+            if exc.code == "binding_changed" or not self._can_submit(target):
+                return "waiting", None
+            if exc.code in (
+                "unavailable",
+                "not_registered",
+                "unauthorized",
+                "binding_displaced",
+                "binding_unbound",
+                "member_identity_changed",
+            ):
+                # A remote takeover may have committed before its hint reached us.
+                # Let the worker verify authority again before deciding this notice.
                 raise
             return "failed", None
         except OverflowError:
             return "failed", None
+        if not self._can_submit(target):
+            return "waiting", None
         self._bindings.require_session_binding(session.identity, revision)
         messages = page.get("messages") if isinstance(page, dict) else None
         message = next(
@@ -917,13 +973,22 @@ class DeliveryManager:
             redelivered=int(notice.get("redeliver_count") or 0) > 0,
             handling_supported=handling_supported,
         )
+        event_id = notice["event_id"]
+        if self._notices.mention_handled(target.scope, event_id):
+            return "skipped", None
+
+        def still_pending_and_allowed():
+            return not self._notices.mention_handled(
+                target.scope, event_id
+            ) and self._bindings.wake_allowed(session.identity, notice)
+
         state = await self._submit(
             refreshed,
             driver,
             "mention",
-            notice["event_id"],
+            event_id,
             prompt,
-            permitted=partial(self._bindings.wake_allowed, session.identity, notice),
+            permitted=still_pending_and_allowed,
             server_tracked=handling_supported,
         )
         return state, None
@@ -964,7 +1029,7 @@ class DeliveryManager:
                 if target.member_id is not None:
                     await self._bindings.verify_session_member(session.identity)
                 revision = target.revision
-                room = await self._read_for_room_notice(target, f"/rooms/{room_id}")
+                room = await self._read_for_delivery(target, f"/rooms/{room_id}")
             except ClientError as exc:
                 if (
                     exc.code != "not_found"
@@ -980,7 +1045,7 @@ class DeliveryManager:
             acting = None
             if guarded:
                 try:
-                    ranking = await self._read_for_room_notice(
+                    ranking = await self._read_for_delivery(
                         target, f"/rooms/{room_id}/leadership/candidates"
                     )
                 except ClientError as exc:
@@ -1037,15 +1102,15 @@ class DeliveryManager:
             self._notices.mark_room_notice_attempted(scope, event_id)
         return False
 
-    async def _read_for_room_notice(self, target: WakeTarget, path: str) -> dict:
+    async def _read_for_delivery(self, target: WakeTarget, path: str, **kwargs) -> dict:
         if not self._can_submit(target):
             raise ClientError(
                 "binding_changed", "The wake target changed during delivery"
             )
-        return await self._upstream.request("GET", path, target.member_token)
+        return await self._upstream.request("GET", path, target.member_token, **kwargs)
 
     async def _acting_member(self, target: WakeTarget, room_id: str) -> str | None:
-        page = await self._read_for_room_notice(target, "/rooms")
+        page = await self._read_for_delivery(target, "/rooms")
         rooms = page.get("rooms") if isinstance(page, dict) else None
         for summary in rooms if isinstance(rooms, list) else ():
             if isinstance(summary, dict) and summary.get("room_id") == room_id:

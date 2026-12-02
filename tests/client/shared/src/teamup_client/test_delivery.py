@@ -635,3 +635,176 @@ def test_session_cleanup_preserves_live_locks_and_newer_binding_fences(tmp_path)
         assert not manager._held("scope")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("during", ["names", "messages", "board"])
+def test_mention_read_rotation_preserves_the_pending_wake(tmp_path, during):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        ping = notice(12)
+        rig.manager.enqueue_mention(rig.session, ping, "")
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original_names = rig.manager._names
+        original_request = rig.server.request
+        inputs = []
+
+        async def names(*args):
+            result = await original_names(*args)
+            if during == "names":
+                entered.set()
+                await resume.wait()
+            return result
+
+        async def request(method, path, token, **kwargs):
+            inputs.append(path)
+            if path.endswith("/messages") and during == "board":
+                return {"messages": [{"message_id": 12, "text": "ping"}]}
+            if path.endswith("/" + during):
+                entered.set()
+                await resume.wait()
+                raise ClientError("not_registered", "Revoked credential")
+            if token != rig.view.target.member_token:
+                raise ClientError("not_registered", "Revoked credential")
+            return await original_request(method, path, token, **kwargs)
+
+        rig.manager._names = names
+        rig.server.request = request
+        attempt = asyncio.create_task(rig.hand_off(12))
+        await asyncio.wait_for(entered.wait(), 2)
+        rig.view.target = replace(
+            rig.view.target, revision=2, binding_epoch=2, member_token="successor"
+        )
+        resume.set()
+        assert (await attempt)[0] == "waiting"
+        if during == "names":
+            assert inputs == []
+        assert not rig.queue.sent
+        assert not rig.store.mention_handled("scope", 12)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("already_cached", [True, False])
+def test_handling_during_recovery_beats_an_older_server_page(tmp_path, already_cached):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        snap = {
+            "kind": "mention",
+            "event_id": 21,
+            "message": {**notice(21), "text": "ping"},
+        }
+        if already_cached:
+            rig.manager.enqueue_mention(rig.session, notice(21), "")
+        rig.view.target = replace(rig.view.target, binding_epoch=3, revision=3)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original_request = rig.server.request
+
+        async def request(method, path, token, **kwargs):
+            if path == "/inbox":
+                entered.set()
+                await resume.wait()
+                return {"events": [snap]}
+            return await original_request(method, path, token, **kwargs)
+
+        rig.server.request = request
+        scan = asyncio.create_task(rig.manager.sync_notifications(rig.session))
+        await entered.wait()
+        await rig.manager.complete_mentions(rig.session, [21])
+        resume.set()
+        await scan
+        assert rig.store.undecided("scope", epoch=3) == []
+
+    asyncio.run(run())
+
+
+def test_fresh_server_recovery_supersedes_an_older_local_handled_projection(tmp_path):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig.manager.enqueue_mention(rig.session, notice(18), "")
+        rig.store.mark_handled("scope", 18)
+        # A restored Server is authoritative for the new epoch; its fresh
+        # readable unprocessed record supersedes an older local projection.
+        rig.view.target = replace(rig.view.target, binding_epoch=3, revision=3)
+        rig.server.events = [
+            {
+                "kind": "mention",
+                "event_id": 18,
+                "message": {**notice(18), "text": "ping"},
+            }
+        ]
+        await rig.manager.sync_notifications(rig.session)
+        assert [v["event_id"] for v in rig.store.undecided("scope", epoch=3)] == [18]
+
+    asyncio.run(run())
+
+
+def test_handled_during_message_read_does_not_dispatch_another_prompt(tmp_path):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig.manager.enqueue_mention(rig.session, notice(17), "")
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original = rig.server.request
+
+        async def pause(method, path, token, **kwargs):
+            if path.endswith("/messages"):
+                entered.set()
+                await resume.wait()
+            return await original(method, path, token, **kwargs)
+
+        rig.server.request = pause
+        send = asyncio.create_task(rig.hand_off(17))
+        await entered.wait()
+        await rig.manager.complete_mentions(rig.session, [17])
+        resume.set()
+        await send
+        assert rig.queue.sent == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "reply_room,reply_id,available",
+    [
+        (ROOM, 11, True),
+        (str(UUID(int=99)), 14, True),
+        (ROOM, 14, False),
+    ],
+)
+def test_reply_during_uncached_recovery_still_requires_room_and_chronology(
+    tmp_path, reply_room, reply_id, available
+):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig.view.target = replace(rig.view.target, binding_epoch=3, revision=3)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def page(method, path, token, **kwargs):
+            assert method == "GET" and path == "/inbox"
+            entered.set()
+            await resume.wait()
+            return {
+                "events": [
+                    {
+                        "kind": "mention",
+                        "event_id": 47,
+                        "message": {
+                            **notice(47),
+                            "message_id": 12,
+                            "text": "ping",
+                        },
+                    }
+                ]
+            }
+
+        rig.server.request = page
+        scan = asyncio.create_task(rig.manager.sync_notifications(rig.session))
+        await entered.wait()
+        params = {"room_id": reply_room, "client_message_id": "wake-47", "text": "done"}
+        rig.manager.note_session_activity(
+            rig.session, "send_message", params, {**params, "message_id": reply_id}
+        )
+        resume.set()
+        await scan
+        assert bool(rig.store.undecided("scope", epoch=3)) is available
+
+    asyncio.run(run())

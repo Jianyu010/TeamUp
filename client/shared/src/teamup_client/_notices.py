@@ -939,13 +939,21 @@ class NoticeStore:
             (scope, event_id),
         ).fetchone() is not None
 
-    def mark_handled(self, scope, event_id, *, room_id=None, reply_id=None):
+    def mark_handled(self, scope, event_id):
+        """Project an explicit Server handling receipt for this mention."""
         with self._db:
             self._db.execute(
-                """UPDATE notices SET completed_on_server = 1
-                   WHERE binding_scope = ? AND event_id = ?
-                       AND (? IS NULL OR (room_id = ? AND message_id < ?))""",
-                (scope, event_id, room_id, room_id, reply_id),
+                "UPDATE notices SET completed_on_server = 1 WHERE binding_scope = ? AND event_id = ?",
+                (scope, event_id),
+            )
+
+    def mark_wake_reply(self, scope, event_id, *, room_id, reply_id):
+        """A legacy room receipt counts only after the source message and in its room."""
+        with self._db:
+            self._db.execute(
+                """UPDATE notices SET completed_on_server = 1 WHERE binding_scope = ? AND event_id = ?
+                       AND room_id = ? AND message_id < ?""",
+                (scope, event_id, room_id, reply_id),
             )
 
     def set_harness_state(self, scope, event_id, state, *, epoch=None):

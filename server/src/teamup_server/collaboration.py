@@ -3640,6 +3640,9 @@ class Collaboration:
             now_us = _utc_micros(now)
             now_iso = _rfc3339(now)
             binding = _binding_row(connection, member_id)
+            pin = binding_pinned
+            if pin is None and binding["binding_pinned"] is not None:
+                pin = bool(binding["binding_pinned"])
             currently_bound = (
                 bool(binding["bound"]) and target["harness_instance_id"] != ""
             )
@@ -3649,7 +3652,7 @@ class Collaboration:
             ) == (harness_instance_id, session_key)
             if same_session and compare_digest(target["token_digest"], digest):
                 change_wake = bool(binding["wake_connected"]) != connect_wake
-                change_pin = binding_pinned is not None and binding["binding_pinned"] != binding_pinned
+                change_pin = binding["binding_pinned"] != pin
                 if force and (change_wake or change_pin):
                     _check_binding_cooldown(binding, now_us, owner_override)
                 if change_wake:
@@ -3657,9 +3660,8 @@ class Collaboration:
                 if change_pin:
                     connection.execute(
                         "UPDATE member_bindings SET binding_pinned = ?, updated_at = ? WHERE member_id = ?",
-                        (binding_pinned, now_iso, member_id),
+                        (pin, now_iso, member_id),
                     )
-                pin = binding["binding_pinned"] if binding_pinned is None else binding_pinned
                 cooldown_until, remaining = _cooldown_projection(binding["cooldown_until_us"], now_us)
                 displaced = connection.execute(
                     "SELECT 1 FROM displaced_member_tokens WHERE member_id = ? "
@@ -3669,7 +3671,7 @@ class Collaboration:
                 return {
                     **_read_member_profile(connection, member_id),
                     "binding_epoch": binding["binding_epoch"],
-                    "binding_pinned": None if pin is None else bool(pin),
+                    "binding_pinned": pin,
                     "wake_connected": connect_wake,
                     "displaced": displaced is not None,
                     "cooldown_until": cooldown_until,
@@ -3745,7 +3747,7 @@ class Collaboration:
                 WHERE member_id = ?
                 """,
                 (
-                    int(bool(binding_pinned)),
+                    pin,
                     new_epoch,
                     int(bool(connect_wake)),
                     new_cooldown_us,
@@ -3763,7 +3765,7 @@ class Collaboration:
         return {
             **profile,
             "binding_epoch": new_epoch,
-            "binding_pinned": bool(binding_pinned),
+            "binding_pinned": pin,
             "wake_connected": bool(connect_wake),
             "displaced": currently_bound,
             "cooldown_until": cooldown_until,

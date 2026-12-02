@@ -10,7 +10,8 @@ import pytest
 
 from tests.scenarios.weekly import run as run_module
 from tests.scenarios.weekly.agents import OpencodeAgent, Spec
-from tests.scenarios.weekly.run import Run
+from tests.scenarios.weekly.binding_swap import verify_task_handoff
+from tests.scenarios.weekly.run import Failure, Run
 from tests.scenarios.weekly.scenarios import notice_refers_to_task
 from tests.scenarios.weekly.stack import Developer, Stack, _decode_frame, wait_until
 
@@ -237,3 +238,51 @@ def test_stalled_turn_with_detached_output_writer(tmp_path, monkeypatch, cancel)
         assert "exceeded" in turn.error
         assert turn.session_id == "timed-out-session"
         assert turn.output_of("teamup_register") == [{"member_id": "test-member"}]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "new_actor",
+        "wrong_task",
+        "wrong_receipt",
+        "lost_checkpoint",
+        "replayed_event",
+        "wrong_finisher",
+    ],
+)
+def test_binding_handoff_judges_task_history(change):
+    scope = {"room_id": ROOM, "task_id": TASK}
+
+    def event(number, kind, actor="verifier", note=None):
+        return {
+            "event_id": number, "task_id": TASK, "kind": kind,
+            "actor_member_id": actor, "note": note,
+        }
+
+    before = [
+        event(1, "created", actor="lead"),
+        event(2, "progress", note="Original verification checkpoint"),
+    ]
+    update = event(3, "progress", note="Both samples verified")
+    finish = event(4, "finished")
+    history = [*before, update, finish]
+    receipt = {**scope, "status": "finished"}
+    if change == "none":
+        verify_task_handoff(scope, "verifier", before, history, [receipt])
+        return
+    if change == "new_actor":
+        update["actor_member_id"] = "replacement"
+    elif change == "wrong_task":
+        update["task_id"] = OTHER
+    elif change == "wrong_receipt":
+        receipt["task_id"] = OTHER
+    elif change == "lost_checkpoint":
+        history[1] = {**before[1], "event_id": 99}
+    elif change == "replayed_event":
+        history.insert(-1, before[1])
+    elif change == "wrong_finisher":
+        finish["actor_member_id"] = "replacement"
+    with pytest.raises(Failure):
+        verify_task_handoff(scope, "verifier", before, history, [receipt])

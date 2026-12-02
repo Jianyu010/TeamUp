@@ -139,6 +139,19 @@ _LogTime = Annotated[str, Query(min_length=20, max_length=32)]
 _LogComponent = Literal["host", "gateway", "collaboration"]
 
 
+def _error_route(request: Request) -> str:
+    template = getattr(request.scope.get("route"), "path", None)
+    if template is not None:
+        return template
+    path = request.scope["path"]
+    root = request.scope.get("root_path", "").rstrip("/")
+    if root and path.startswith(root + "/"):
+        path = path[len(root):]
+    if re.fullmatch(r"/v1/inbox/[^/]+/completion", path):
+        return _COMPLETION_ROUTE
+    return path
+
+
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
@@ -644,7 +657,7 @@ class Gateway:
             response = _error(exc.code)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
-            if request.scope["route"].path in {
+            if _error_route(request) in {
                 "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH, _COMPLETION_ROUTE,
             }:
                 _no_store(response)
@@ -656,7 +669,7 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = "invalid_request"
             response = _error("invalid_request")
-            if request.scope["route"].path in {admin_updates.PATH, _COMPLETION_ROUTE}:
+            if _error_route(request) in {admin_updates.PATH, _COMPLETION_ROUTE}:
                 _no_store(response)
             return response
 

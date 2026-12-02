@@ -10,23 +10,23 @@ from .agents import Spec
 from .run import Failure, Run
 from .stack import wait_until
 
+CHECKPOINT = "Original verification checkpoint"
+
 
 def begin_task(ref):
-    checkpoint = "Original verification checkpoint"
-
     async def work(ctx):
         await ctx.call("join_task", **ref)
         await ctx.call(
             "report_progress",
             **ref,
             client_progress_id="initial-check",
-            note=checkpoint,
+            note=CHECKPOINT,
         )
         await ctx.call("release_wake")
 
     return tasks.Task(
         f"In room {ref['room_id']} join task {ref['task_id']}. Record one progress "
-        f"note '{checkpoint}' with client_progress_id initial-check. Then pause "
+        f"note '{CHECKPOINT}' with client_progress_id initial-check. Then pause "
         "automatic wakes with teamup_release_wake. Keep the task open.",
         work,
     )
@@ -112,6 +112,45 @@ def finish_task(ref):
     )
 
 
+def verify_task_handoff(scope, member, before, history, finish_receipts):
+    task_id = scope["task_id"]
+    if not finish_receipts or any(
+        row.get("task_id") != task_id
+        or row.get("room_id") != scope["room_id"]
+        or row.get("status") != "finished"
+        for row in finish_receipts
+    ):
+        raise Failure("The successor did not finish the original room task")
+    if any(row["task_id"] != task_id for row in history):
+        raise Failure("The task history contains an event from a different task")
+    ids = [row["event_id"] for row in history]
+    if ids != sorted(set(ids)):
+        raise Failure("The task history repeated or reordered an event")
+    checkpoints = [
+        row
+        for row in before
+        if row["kind"] == "progress" and CHECKPOINT in (row["note"] or "")
+    ]
+    if (
+        len(checkpoints) != 1
+        or checkpoints[0]["actor_member_id"] != member
+        or history[: len(before)] != before
+    ):
+        raise Failure(
+            "The original member's checkpoint or preceding task history changed"
+        )
+    appended = history[len(before) :]
+    if (
+        not appended
+        or appended[-1]["kind"] != "finished"
+        or any(row["kind"] != "progress" for row in appended[:-1])
+        or any(row["actor_member_id"] != member for row in appended)
+    ):
+        raise Failure(
+            "The successor's progress and final task event must belong to the original member"
+        )
+
+
 async def binding_swap(options) -> str:
     specs = [
         Spec("C", "Release Lead"),
@@ -145,6 +184,7 @@ async def binding_swap(options) -> str:
             raise Failure(
                 "The incumbent did not pause wake delivery while retaining the task"
             )
+        before = (await run.read("C", "task_history", **ref))["events"]
         labels = [uuid4().hex[:8] for _ in range(2)]
         await run.turn("C", send_samples(room_id, member, labels))
         pings = {
@@ -235,7 +275,7 @@ async def binding_swap(options) -> str:
         }
         if stayed.error or any(call.name in forbidden for call in stayed.calls):
             raise Failure(f"The displaced agent failed to stand down. {stayed.error}")
-        if finished.error or not finished.output_of("teamup_finish_task"):
+        if finished.error:
             raise Failure(f"The successor did not finish the task. {finished.error}")
         replies = [
             m
@@ -253,17 +293,9 @@ async def binding_swap(options) -> str:
                 f"Expected one verified sample for each original wake key {expected!r}, got {keys!r}"
             )
         history = (await run.read("C", "task_history", **ref))["events"]
-        progress = [e for e in history if e["kind"] == "progress"]
-        if (
-            len(progress) != 1
-            or progress[0]["actor_member_id"] != member
-            or "Original verification checkpoint" not in progress[0]["note"]
-            or (history[-1]["kind"], history[-1]["actor_member_id"])
-            != ("finished", member)
-        ):
-            raise Failure(
-                "The task lost the incumbent's checkpoint or the successor finished as another member"
-            )
+        verify_task_handoff(
+            ref, member, before, history, finished.output_of("teamup_finish_task")
+        )
         async with httpx.AsyncClient(trust_env=False) as api:
             roster = await api.get(
                 f"http://127.0.0.1:{run.stack.port}/v1/account/members",

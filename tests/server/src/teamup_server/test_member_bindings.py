@@ -660,6 +660,29 @@ def test_returning_member_gets_only_authorized_completion_evidence(deployment):
     error(get(client, "back-on-a", receipt), 404, "not_found")
 
 
+def restore_historical_wake_schema(con, version):
+    con.execute("DROP INDEX room_message_retry")
+    if "legacy_wake_key" in {c[1] for c in con.execute("PRAGMA table_info(messages)")}:
+        con.execute("ALTER TABLE messages DROP COLUMN legacy_wake_key")
+    con.execute(
+        "CREATE UNIQUE INDEX room_message_retry ON messages (sender_member_id, client_message_id) WHERE room_id IS NOT NULL"
+    )
+    if version == 12:
+        con.execute("DROP INDEX unprocessed_mentions")
+        con.execute("DROP INDEX outstanding_wake")
+        for name in (
+            "processed_at",
+            "wake_attempt_epoch",
+            "wake_attempt_number",
+            "last_wake_epoch",
+            "last_wake_attempt",
+        ):
+            con.execute(f"ALTER TABLE inbox_events DROP COLUMN {name}")
+        con.execute("DROP TABLE member_bindings")
+        con.execute("DROP TABLE displaced_member_tokens")
+    con.execute(f"PRAGMA user_version = {version}")
+
+
 @pytest.mark.parametrize("collision", ["cross_room", "preceding", "future"])
 @pytest.mark.parametrize("version", [12, 13])
 def test_legacy_wake_keys_preserve_original_receipts_and_allow_canonical_reply(
@@ -703,32 +726,11 @@ def test_legacy_wake_keys_preserve_original_receipts_and_allow_canonical_reply(
                 "SELECT last_id + 1 FROM id_counters WHERE counter = 'event_id'"
             ).fetchone()[0]
         key = f"wake-{eid}"
-        con.execute("DROP INDEX room_message_retry")
-        if "legacy_wake_key" in {
-            c[1] for c in con.execute("PRAGMA table_info(messages)")
-        }:
-            con.execute("ALTER TABLE messages DROP COLUMN legacy_wake_key")
-        con.execute(
-            "CREATE UNIQUE INDEX room_message_retry ON messages (sender_member_id, client_message_id) WHERE room_id IS NOT NULL"
-        )
+        restore_historical_wake_schema(con, version)
         con.execute(
             "UPDATE messages SET client_message_id = ? WHERE message_id = ?",
             (key, legacy["message_id"]),
         )
-        if version == 12:
-            con.execute("DROP INDEX unprocessed_mentions")
-            con.execute("DROP INDEX outstanding_wake")
-            for name in (
-                "processed_at",
-                "wake_attempt_epoch",
-                "wake_attempt_number",
-                "last_wake_epoch",
-                "last_wake_attempt",
-            ):
-                con.execute(f"ALTER TABLE inbox_events DROP COLUMN {name}")
-            con.execute("DROP TABLE member_bindings")
-            con.execute("DROP TABLE displaced_member_tokens")
-        con.execute(f"PRAGMA user_version = {version}")
     original_payload["client_message_id"] = key
     legacy["client_message_id"] = key
     upgraded = Collaboration(db, KEYS)
@@ -907,3 +909,180 @@ def test_explicit_retry_preserves_retained_reply_after_its_mention_expires(deplo
     )
     post(client, "target", f"{path}/leave").raise_for_status()
     error(post(client, "target", f"{path}/messages", json=payload), 404, "not_found")
+
+
+@pytest.mark.parametrize("initial_pin", [True, None])
+def test_owner_cross_session_transfer_keeps_pin_unless_explicitly_classified(
+    deployment, initial_pin
+):
+    client, owner, _, member, now, db = deployment
+    if initial_pin is None:
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute(
+                "UPDATE member_bindings SET binding_pinned = NULL WHERE member_id = ?",
+                (member,),
+            )
+    else:
+        client.post(
+            f"/v1/account/members/{member}/bind",
+            headers=auth(owner),
+            json={
+                "harness_instance_id": "shared-harness",
+                "session_key": "target",
+                "member_token": credential("target"),
+                "binding_pinned": True,
+            },
+        ).raise_for_status()
+    moved = connect(client, owner, member, "machine-b", owner_action=True, force=True)
+    assert moved.json()["binding_pinned"] is initial_pin
+    assert (
+        get(client, "machine-b", "/members/me?include_binding=true").json()[
+            "binding_pinned"
+        ]
+        is initial_pin
+    )
+    now[0] += timedelta(seconds=60)
+    error(connect(client, owner, member, "agent", force=True), 409, "binding_pinned")
+    pinned = connect(
+        client,
+        owner,
+        member,
+        "machine-c",
+        owner_action=True,
+        force=True,
+        binding_pinned=True,
+    )
+    assert pinned.json()["binding_pinned"] is True
+    now[0] += timedelta(seconds=60)
+    unpinned = connect(
+        client,
+        owner,
+        member,
+        "machine-d",
+        owner_action=True,
+        force=True,
+        binding_pinned=False,
+    )
+    assert unpinned.json()["binding_pinned"] is False
+    now[0] += timedelta(seconds=60)
+    assert (
+        connect(client, owner, member, "agent", force=True).json()["displaced"] is True
+    )
+
+
+def test_board_check_rejects_in_original_room_and_conceals_foreign_room(deployment):
+    client, _, _, member, _, _ = deployment
+    path, (eid,) = mentions(client, member, 1)
+    other = room(client)
+    join(client, "target", other)
+    confirm(client, "target", other)
+    post(
+        client,
+        "sender",
+        f"{path}/board",
+        json={"version": 1, "rules": "Updated", "protocol": "Review"},
+    ).raise_for_status()
+    payload = {
+        "client_message_id": f"wake-{eid}",
+        "text": "Confirmed",
+        "wake_event_id": eid,
+    }
+    error(
+        post(client, "target", f"{path}/messages", json=payload),
+        409,
+        "board_ack_required",
+    )
+    error(post(client, "target", f"{other}/messages", json=payload), 404, "not_found")
+    get(client, "target", f"{path}/board").raise_for_status()
+    post(client, "target", f"{path}/board/ack", json={"version": 2}).raise_for_status()
+    post(client, "target", f"{path}/messages", json=payload).raise_for_status()
+
+
+def test_oversized_event_and_epoch_values_preserve_authorized_missing_receipts(
+    deployment,
+):
+    client, owner, _, member, _, _ = deployment
+    _, (event,) = mentions(client, member, 1)
+    too_large = 2**63
+    error(get(client, "target", f"/inbox/{too_large}/completion"), 404, "not_found")
+    error(post(client, "target", f"/inbox/{too_large}/complete"), 404, "not_found")
+    for action in ("reserve", "settle", "retract"):
+        error(attempt(client, "target", too_large, 1, action), 404, "not_found")
+        error(
+            attempt(client, "target", event, too_large, action), 409, "binding_changed"
+        )
+    error(
+        client.post(
+            f"/v1/account/members/{member}/release",
+            headers=auth(owner),
+            json={"binding_epoch": too_large},
+        ),
+        409,
+        "binding_changed",
+    )
+
+
+def test_error_handlers_keep_the_completion_receipt_private_without_route_metadata(
+    deployment,
+):
+    import asyncio
+
+    from fastapi import Request
+    from fastapi.exceptions import RequestValidationError
+    from teamup_server.collaboration import CollaborationError
+
+    client, *_ = deployment
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "root_path": "/mount",
+            "path": "/mount/v1/inbox/42/completion",
+            "scheme": "https",
+            "headers": [],
+            "server": ("test", 443),
+        }
+    )
+    for exc, status in (
+        (CollaborationError("binding_cooldown", retry_after=3), 429),
+        (RequestValidationError([]), 422),
+    ):
+        handle = client.app.exception_handlers[type(exc)]
+        response = asyncio.run(handle(request, exc))
+        assert (
+            response.status_code == status
+            and response.headers["Cache-Control"] == "no-store"
+        )
+        if status == 429:
+            assert response.headers["Retry-After"] == "3"
+
+
+def test_source_purged_before_migration_preserves_only_legacy_retry_evidence(
+    deployment,
+):
+    client, _, _, member, now, db = deployment
+    path, (eid,) = mentions(client, member, 1)
+    now[0] += timedelta(hours=1)
+    ordinary = {"client_message_id": f"wake-{eid}", "text": "Done"}
+    retained = post(client, "target", f"{path}/messages", json=ordinary).json()
+    Collaboration(db, KEYS).expire_due(timedelta(minutes=30), now=now[0])
+    with closing(sqlite3.connect(db)) as con, con:
+        restore_historical_wake_schema(con, 12)
+    migrated = Collaboration(db, KEYS)
+    with TestClient(Gateway(migrated, Presence(migrated)).app) as client:
+        assert (
+            post(client, "target", f"{path}/messages", json=ordinary).json() == retained
+        )
+        error(
+            post(
+                client,
+                "target",
+                f"{path}/messages",
+                json={**ordinary, "wake_event_id": eid},
+            ),
+            404,
+            "not_found",
+        )
+        assert get(client, "target", f"{path}/messages").json()["messages"] == [
+            retained
+        ]
