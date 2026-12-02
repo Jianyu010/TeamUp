@@ -1904,6 +1904,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "include_wake_batches",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Wake Batches",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,

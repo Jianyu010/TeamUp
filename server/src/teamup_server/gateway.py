@@ -942,9 +942,11 @@ class Gateway:
             token: _Bearer,
             include_owner: bool = False,
             include_binding: bool = False,
+            include_wake_batches: bool = False,
         ) -> dict:
             return collaboration.get_member(
-                token, include_owner=include_owner, include_binding=include_binding
+                token, include_owner=include_owner, include_binding=include_binding,
+                include_wake_batches=include_wake_batches,
             )
 
         @app.post("/v1/members/me/release", dependencies=[Depends(_require_utf8)])

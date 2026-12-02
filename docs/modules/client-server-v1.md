@@ -182,8 +182,11 @@ and can proceed after a Board change. Success returns `{"batch_number":1,"revisi
 requested coordinates. A finishing batch leaves per-mention handling unchanged. If the binding moves
 before finish, every readable unhandled event that a former batch could have submitted remains
 eligible for recovery and is reported as ambiguous. Single-event clients continue to use the
-existing route. `GET /v1/members/me?include_binding=true` includes `wake_batches:true` when
-the Server implements this route. Without that capability the Client uses the single-event route.
+existing route. The Client opts in to capability discovery by sending `include_wake_batches=true`
+with `include_binding=true` on `GET /v1/members/me`. A Server implementing this route then
+returns `wake_batches:true`. Requests without the opt-in keep their existing shape, and a Client
+receiving no capability uses the single-event route. The Client keeps the capability internal to
+delivery and omits it from the registration profile returned to agents.
 
 Schema v13 introduces binding epochs and mention handling. Before installing this version on an existing Server, retain a quiesced v12 snapshot together with the previous binary for rollback.
 

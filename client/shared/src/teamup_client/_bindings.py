@@ -39,6 +39,7 @@ BINDING_FIELDS = {
     "bound",
     "bound_harness",
     "bound_session_key",
+    "wake_batches",
     "wake_connected",
     "cooldown_until",
     "cooldown_remaining_seconds",
@@ -740,7 +741,10 @@ class BindingManager:
                 "GET",
                 "/members/me",
                 session.binding.member_token,
-                query={"include_owner": "true", "include_binding": "true"},
+                query={
+                    "include_owner": "true", "include_binding": "true",
+                    "include_wake_batches": "true",
+                },
             )
         except ClientError as exc:
             self.require_approved(session)

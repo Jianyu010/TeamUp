@@ -3519,6 +3519,7 @@ class Collaboration:
         *,
         include_owner: bool = False,
         include_binding: bool = False,
+        include_wake_batches: bool = False,
     ) -> dict:
         with self._transaction() as connection:
             member = _member(connection, token)
@@ -3528,7 +3529,8 @@ class Collaboration:
             if include_binding:
                 binding = _binding_row(connection, member["member_id"])
                 profile.update(_binding_details(binding, _utc_micros(self._now_datetime())))
-                profile["wake_batches"] = True
+                if include_wake_batches:
+                    profile["wake_batches"] = True
             return profile
 
     def list_account_members(self, token: str) -> dict:

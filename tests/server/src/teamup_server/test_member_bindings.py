@@ -96,7 +96,9 @@ def wake_batch(client, label, epoch, number, revision, action, events=None):
 def test_binding_profile_advertises_wake_batch_capability(deployment):
     client, _, _, _, _, _ = deployment
     assert "wake_batches" not in get(client, "target", "/members/me").json()
-    binding = get(client, "target", "/members/me?include_binding=true").json()
+    assert "wake_batches" not in get(client, "target", "/members/me?include_binding=true").json()
+    assert "wake_batches" not in get(client, "target", "/members/me?include_wake_batches=true").json()
+    binding = get(client, "target", "/members/me?include_binding=true&include_wake_batches=true").json()
     assert binding["wake_batches"] is True
 
 
