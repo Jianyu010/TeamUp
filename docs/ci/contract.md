@@ -60,6 +60,8 @@ uv run --no-sync python -m tests.scenarios.perf --suite nightly --only NP-28
 uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-28
 ```
 
+On 2026-12-03, a local run on macOS arm64 with 12 logical CPUs and Python 3.13.13 processed all 276 Nightly mentions in 19.8 seconds and all 2,760 Weekly mentions in 140.5 seconds. The Weekly profiles queued 4, 12, and 180 items and edited those items in place 6, 24, and 36 times, respectively. Short-message batches reached 64 mentions and the largest long-message batch rendered 33,381 bytes.
+
 ### Deployment scenarios
 
 Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.
