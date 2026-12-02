@@ -7462,6 +7462,12 @@ class Collaboration:
         _require_current_board(room)
         return event
 
+    def mention_completion(self, token: str, event_id: int) -> dict:
+        with self._transaction() as connection:
+            member_id = _member(connection, token)["member_id"]
+            event = self._readable_mention(connection, member_id, event_id)
+            return {"event_id": event_id, "handled": event["processed_at"] is not None}
+
     def complete_event(self, token: str, event_id: int) -> None:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]

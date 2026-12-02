@@ -5,12 +5,12 @@ from types import SimpleNamespace
 import pytest
 from teamup_client._config import Binding, Install, owner_key
 from teamup_client._console_data import ConsoleReader, ConsoleSession
-from teamup_client._coordinator import Coordinator
 from teamup_client._notices import binding_scope, open_store
 from teamup_client._room_commands import RoomCommands
 from teamup_client._room_store import CommandScope, RoomScope, open_room_store
 from teamup_client._room_sync import RoomSync
 from teamup_client.ipc import ClientError
+from teamup_client.main import build_coordinator
 
 MEMBER = "00000000-0000-4000-8000-000000000001"
 REPLACEMENT = "00000000-0000-4000-8000-000000000002"
@@ -48,9 +48,11 @@ class Server:
             self.checked.set()
             if not self.member_id or self.retired:
                 raise ClientError("not_registered", "Missing member")
-            if self.owner_id and query == {"include_owner": "true"}:
+            if self.owner_id and query.get("include_owner") == "true":
                 profile["owner_id"] = self.owner_id
             return profile
+        if path == "/members/me/displacement":
+            raise ClientError("not_found", "No displacement for this credential")
         if path == "/auth/capabilities":
             assert token == "account-token" and kwargs["member_auth"] is False
             assert query == {"include_owner": "true"}
@@ -95,14 +97,14 @@ def test_registration_pins_member_across_process_restarts(tmp_path, replacement)
     async def scenario():
         socket = tmp_path / "teamup.sock"
         with open_store(socket) as notices:
-            coordinator = Coordinator(config(), Server(MEMBER), notices, None, None, {})
+            coordinator = build_coordinator(config(), Server(MEMBER), notices, None, None, {})
             result = await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             assert result["member_id"] == MEMBER
             session_id = coordinator.console_sessions()[0].id
 
         with open_store(socket) as notices:
             server = Server(replacement)
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             with pytest.raises(ClientError) as error:
                 await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             assert error.value.code == "member_identity_changed"
@@ -137,26 +139,26 @@ def test_forwarded_servers_at_the_same_url_have_independent_retirement_state(tmp
         first_server.drop_retirement_reply = True
 
         with open_store(socket) as notices:
-            coordinator = Coordinator(first, first_server, notices, None, None, {})
+            coordinator = build_coordinator(first, first_server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             with pytest.raises(ClientError) as error:
                 await coordinator.execute(BINDING.binding_key, "retire_identity", {})
             assert error.value.code == "unavailable"
 
         with open_store(socket) as notices:
-            coordinator = Coordinator(second, Server(REPLACEMENT), notices, None, None, {})
+            coordinator = build_coordinator(second, Server(REPLACEMENT), notices, None, None, {})
             profile = await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             assert profile["member_id"] == REPLACEMENT
             assert coordinator.console_retired_sessions() == []
 
         with open_store(socket) as notices:
-            coordinator = Coordinator(first, first_server, notices, None, None, {})
+            coordinator = build_coordinator(first, first_server, notices, None, None, {})
             assert coordinator.console_sessions() == ()
             receipt = await coordinator.execute(BINDING.binding_key, "retire_identity", {})
             assert receipt["member_id"] == MEMBER
 
         with open_store(socket) as notices:
-            coordinator = Coordinator(second, Server(REPLACEMENT), notices, None, None, {})
+            coordinator = build_coordinator(second, Server(REPLACEMENT), notices, None, None, {})
             profile = await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             assert profile["member_id"] == REPLACEMENT
             assert coordinator.console_retired_sessions() == []
@@ -169,7 +171,7 @@ def test_reconnect_invalidates_previous_binding_without_opening_an_event_stream(
         socket = tmp_path / "teamup.sock"
         with open_store(socket) as notices:
             server = Server(MEMBER)
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             session_id = coordinator.console_sessions()[0].id
             binding = await coordinator.confirmed_binding(session_id)
@@ -191,7 +193,7 @@ def test_durable_retirement_carries_captured_actor_and_generation_after_restart(
         server = Server(MEMBER)
         server.drop_retirement_reply = True
         with open_store(socket) as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             with pytest.raises(ClientError) as unavailable:
                 await coordinator.execute(BINDING.binding_key, "retire_identity", {})
@@ -204,7 +206,7 @@ def test_durable_retirement_carries_captured_actor_and_generation_after_restart(
 
         server.generation = "generation-b"
         with open_store(socket) as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             assert coordinator.console_sessions() == ()
             with pytest.raises(ClientError) as error:
                 await coordinator.execute(BINDING.binding_key, "retire_identity", {})
@@ -230,7 +232,7 @@ def test_signed_in_console_requires_the_confirmed_members_owner(tmp_path):
         server.owner_id = "account-a"
         server.signed_owner = "account-a"
         with open_store(socket) as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {}, signed_in_console=True)
+            coordinator = build_coordinator(config(), server, notices, None, None, {}, signed_in_console=True)
             profile = await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             assert "owner_id" not in profile
             session_id = coordinator.console_sessions()[0].id
@@ -245,7 +247,7 @@ def test_signed_in_console_requires_the_confirmed_members_owner(tmp_path):
         server.owner_id = "account-a"
         server.signed_owner = "account-b"
         with open_store(socket) as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {}, signed_in_console=True)
+            coordinator = build_coordinator(config(), server, notices, None, None, {}, signed_in_console=True)
             assert await coordinator.confirmed_binding(session_id) is None
             assert coordinator.console_sessions() == ()
             assert coordinator.console_retired_sessions() == []
@@ -256,7 +258,7 @@ def test_signed_in_console_requires_the_confirmed_members_owner(tmp_path):
 
         server.owner_id = server.signed_owner = None
         with open_store(socket) as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {}, signed_in_console=True)
+            coordinator = build_coordinator(config(), server, notices, None, None, {}, signed_in_console=True)
             assert await coordinator.confirmed_binding(session_id) is None
             assert coordinator.console_sessions() == ()
 
@@ -276,7 +278,7 @@ def test_legacy_archive_requires_authorization_from_the_signed_in_account(tmp_pa
                 config_.server_url, identity, scope, "codex",
                 {"member_id": MEMBER, "role_description": "Former member"},
             )
-            coordinator = Coordinator(config_, server, notices, None, None, {}, signed_in_console=True)
+            coordinator = build_coordinator(config_, server, notices, None, None, {}, signed_in_console=True)
             await coordinator.verify_console_bindings()
             assert coordinator.console_retired_sessions() == []
             with pytest.raises(ClientError) as error:
@@ -284,7 +286,7 @@ def test_legacy_archive_requires_authorization_from_the_signed_in_account(tmp_pa
             assert error.value.code == "not_found"
 
             server.signed_owner = "account-a"
-            coordinator = Coordinator(config_, server, notices, None, None, {}, signed_in_console=True)
+            coordinator = build_coordinator(config_, server, notices, None, None, {}, signed_in_console=True)
             await coordinator.verify_console_bindings()
             session_id = coordinator.console_retired_sessions()[0]["id"]
             assert (await coordinator.console_retired_history(session_id, after=0))["notifications"] == []
@@ -308,7 +310,7 @@ def test_late_read_is_discarded_even_if_original_member_is_reconfirmed(tmp_path)
     async def scenario():
         server = DeferredRead()
         with open_store(tmp_path / "teamup.sock") as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             session_id = coordinator.console_sessions()[0].id
             read = asyncio.create_task(coordinator.execute(BINDING.binding_key, "list_rooms", {}))
@@ -345,7 +347,7 @@ def test_binding_revocation_blocks_queued_work_even_after_reapproval(tmp_path, r
             notices.add_session(
                 BINDING.harness_instance_id, BINDING.session_key, BINDING.member_token, "approved",
             )
-            coordinator = Coordinator(cfg, server, notices, None, None, {})
+            coordinator = build_coordinator(cfg, server, notices, None, None, {})
             service = RoomCommands(store, server.request, coordinator.binding_current)
             coordinator.set_room_commands(service)
             sync = RoomSync(store, coordinator.confirmed_binding, coordinator.binding_current)
@@ -415,7 +417,7 @@ def test_automatic_binding_backoff_preserves_explicit_registration(tmp_path, mon
 
         server = DelayedServer(MEMBER)
         with open_store(tmp_path / "teamup.sock") as notices:
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             session = coordinator._sessions[BINDING.harness_instance_id, BINDING.session_key]
 
             @asynccontextmanager
@@ -460,7 +462,7 @@ def test_local_join_invalidates_the_console_inventory_revision(tmp_path):
 
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
-            coordinator = Coordinator(config(), RoomServer(MEMBER), notices, None, None, {})
+            coordinator = build_coordinator(config(), RoomServer(MEMBER), notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             before = coordinator.console_workspace_revision()
             await coordinator.execute(BINDING.binding_key, "join_room", {"room_id": room_id})
@@ -505,7 +507,7 @@ def test_console_reads_remain_retryable_across_member_verification_failure(
         server = DelayedServer()
         server.owner_id = owner_id
         with open_store(path) as notices, open_room_store(path) as store:
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             sync = RoomSync(store, coordinator.confirmed_binding, coordinator.binding_current)
             coordinator.set_room_invalidator(sync.invalidate)
@@ -557,7 +559,7 @@ def test_local_error_confirming_member_owner_suspends_console_reads(tmp_path, mo
         path = tmp_path / "teamup.sock"
         server = Server(MEMBER)
         with open_store(path) as notices, open_room_store(path) as store:
-            coordinator = Coordinator(config(), server, notices, None, None, {})
+            coordinator = build_coordinator(config(), server, notices, None, None, {})
             await coordinator.execute(BINDING.binding_key, "register", PARAMS)
             session = coordinator.console_sessions()[0]
             sync = RoomSync(store, coordinator.confirmed_binding, coordinator.binding_current)
@@ -618,7 +620,7 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
         )
         server = MemberServer()
         with open_store(tmp_path / "teamup.sock") as notices:
-            coordinator = Coordinator(cfg, server, notices, None, None, {})
+            coordinator = build_coordinator(cfg, server, notices, None, None, {})
             for binding in cfg.bindings:
                 await coordinator.execute(binding.binding_key, "register", PARAMS)
             reader = ConsoleReader(coordinator.console_sessions, server.request, coordinator)
@@ -700,3 +702,54 @@ def test_reconfirmed_room_reader_can_retry_after_an_outsiders_inflight_task_read
         assert await result == {"state": "unavailable", "tasks": [], "next_after": None}
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("lost_receipt", [False, True])
+def test_remote_transfer_resolves_pending_self_retirement_without_archiving(tmp_path, lost_receipt):
+    class TransferServer(Server):
+        transferred = False
+        retirement_writes = 0
+
+        async def request(self, method, path, token, **kwargs):
+            if path == "/members/me/retire":
+                assert kwargs["body"] == {
+                    "expected_member_id": MEMBER, "server_generation": self.generation,
+                }
+                self.retirement_writes += 1
+                self.transferred = True
+                code = "unavailable" if lost_receipt else "not_registered"
+                raise ClientError(code, "Retirement has no usable receipt")
+            if self.transferred and path in {"/members/me", "/members/me/retirement"}:
+                raise ClientError("not_registered", "The session token was displaced")
+            if self.transferred and path == "/members/me/displacement":
+                assert token == BINDING.member_token
+                return {
+                    "kind": "displaced", "member_id": MEMBER, "binding_epoch": 2,
+                    "name": "Lead", "displaced_by_harness": "claude",
+                    "displaced_by_session_key": "new-session",
+                }
+            if path == "/account/members":
+                return {"members": [{"member_id": MEMBER}]}
+            return await super().request(method, path, token, **kwargs)
+
+    async def run():
+        server = TransferServer(MEMBER)
+        socket = tmp_path / "client.sock"
+        output = SimpleNamespace(emit=lambda notice: None)
+        with open_store(socket) as notices:
+            client = build_coordinator(config(), server, notices, output, None, {})
+            await client.execute(BINDING.binding_key, "register", PARAMS)
+            with pytest.raises(ClientError) as error:
+                await client.execute(BINDING.binding_key, "retire_identity", {})
+            assert error.value.code == ("unavailable" if lost_receipt else "binding_displaced")
+        with open_store(socket) as notices:
+            client = build_coordinator(config(), server, notices, output, None, {})
+            status = await client.execute(BINDING.binding_key, "binding_status", {})
+            assert status["state"] == "displaced"
+            assert status["displaced_by"]["displaced_by_session_key"] == "new-session"
+            assert client.console_retired_sessions() == []
+            with pytest.raises(ClientError) as error:
+                await client.execute(BINDING.binding_key, "retire_identity", {})
+            assert error.value.code == "binding_displaced"
+            assert server.retirement_writes == 1
+    asyncio.run(run())

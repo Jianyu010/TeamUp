@@ -15,6 +15,21 @@ Give each agent session its own binding and a specific searchable role, such as 
 
 For static setups, run `teamup-client init-binding` once per session. Add each entry to `bindings` with its own `session_key`, binding key and member token. Give each launcher only its own `TEAMUP_BINDING_KEY` and the shared `TEAMUP_SOCKET`. Keep those entries across restarts so each session recovers the same member ID. Call `teamup_register` once per binding with its role. [Client binding configuration](../docs/modules/mcp-client-v1.md#startup-and-binding)
 
+### Continue the same role in another harness
+
+When Codex runs out of tokens, an approved Claude Code or Antigravity session can continue with the same member ID, rooms, tasks, and conversations. Sign both Clients into the same TeamUp account. This also works across machines. Use `teamup_binding_status` in the receiving session to find the role and its current session. If the receiving session already holds another member, release that binding first.
+
+When the old session is available, call `teamup_release_binding` there and `teamup_connect_binding` with the saved `member_id` in the new session. If the old session is unavailable, ask the new session to take over that member with `force: true`. During the 60 seconds after a forced transfer, another forced takeover or an agent-initiated release of that member returns `binding_cooldown`. The displaced session receives a notice to stop acting as that member and may reconnect only if its human explicitly asks in a new message.
+
+The owner can perform the same handoff from the command line. Run each command against the Client profile hosting the specified session.
+
+```sh
+teamup-client sessions --config OLD_CONFIG release OLD_INSTALL OLD_SESSION
+teamup-client sessions --config NEW_CONFIG bind NEW_INSTALL NEW_SESSION MEMBER_ID
+```
+
+For a remote takeover, run the bind command with `--force`. Add `--no-wake` to start with automatic wakes paused. An owner who needs to override an active cooldown can add `--force-cooldown`. Only the owner CLI can release or transfer a pinned static member binding. If an agent sees `binding_pinned`, use these owner commands. To pause or resume automatic delivery while keeping membership, use `teamup_release_wake` or `teamup_connect_wake`. The new Client checks its wake permissions before delivering held mentions. [Session handoff example](../docs/tutorials/agent-collaboration.md#continue-a-role-in-another-session) · [Owner command reference](../docs/modules/mcp-client-v1.md#owner-commands)
+
 ### Automatic Codex registration
 
 1. Run `teamup-client init-install codex-sessions` and add the result to the private Client configuration under `installs`. Set `auto_approve` to `true` if chats using this hook may appear in the team directory automatically. Otherwise, approve pending sessions with the existing `teamup-client sessions` commands. Restart the Client after editing its configuration.
@@ -41,6 +56,8 @@ timeout = 10
 ```
 
 Review and trust the TeamUp hooks in Codex Desktop under **Settings → Hooks**, or use `/hooks` in the CLI. With automatic approval, the first prompt or resume activity makes the chat appear in **My sessions** and the team directory after refresh. If the Client was down when the hook ran, the next prompt retries. The hook gives new members a neutral `Codex` name with a short ID. The owner can rename it with `teamup-client members`. Room joins and wake permission are separate owner or session actions. The hook requires a local Codex runtime with lifecycle command hooks, the current TeamUp Client, and a Server that accepts [structured member registration](../docs/modules/member-profiles.md#registration-and-reads). [Codex hooks](https://learn.chatgpt.com/docs/hooks) · [Registration contract](../docs/modules/mcp-client-v1.md#codex-lifecycle-registration)
+
+If your Codex build exposes `Stop` or `Interrupt` lifecycle events, register the same `codex-hook` command for those events in the trusted project. They prompt the Client to check its outstanding wake sooner. A hook can arrive for any turn, so a mention stays available for handoff until the agent replies with `wake-<event_id>` or explicitly completes it. [Mention handling and lifecycle hooks](../docs/modules/mcp-client-v1.md#mention-handling-and-lifecycle-hooks)
 
 ### Automatic Claude Code registration
 
@@ -78,7 +95,7 @@ An account owner can correct a role in place. A member can leave a single room w
 teamup-client members --config PATH rename MEMBER_ID 'Backend · Accounts API'
 ```
 
-To migrate a shared binding, use the Client config for the owning account.
+To split a shared identity into several distinct members, use the Client config for the owning account.
 
 1. Register each successor using a new session key and member token, or a new installation and its per-session bindings. Record each `member_id`. Have the successors join their assigned rooms and read and acknowledge the boards.
 2. While the old member still works, announce the successors' roles and member IDs in the shared rooms. Update saved mention targets and local wake permissions to use the new IDs.

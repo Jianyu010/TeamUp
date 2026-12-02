@@ -77,6 +77,7 @@ _ERRORS = {
     ),
 }
 _UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+_COMPLETION_ROUTE = "/v1/inbox/{event_id}/completion"
 _KEEPALIVE_SECONDS = 15
 _LOGGER = logging.getLogger(__name__)
 _TIMESTAMP_PATTERN = (
@@ -632,8 +633,8 @@ class Gateway:
             response = _error(exc.code)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
-            if request.url.path in {
-                "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH,
+            if request.scope["route"].path in {
+                "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH, _COMPLETION_ROUTE,
             }:
                 _no_store(response)
             return response
@@ -644,7 +645,7 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = "invalid_request"
             response = _error("invalid_request")
-            if request.url.path == admin_updates.PATH:
+            if request.scope["route"].path in {admin_updates.PATH, _COMPLETION_ROUTE}:
                 _no_store(response)
             return response
 
@@ -1461,6 +1462,11 @@ class Gateway:
         ) -> dict:
             collaboration.acknowledge_event(token, event_id)
             return {"event_id": event_id}
+
+        @app.get(_COMPLETION_ROUTE, dependencies=[Depends(_reject_body)])
+        def mention_completion(token: _Bearer, event_id: Annotated[int, Path(gt=0)], response: Response) -> dict:
+            _no_store(response)
+            return collaboration.mention_completion(token, event_id)
 
         @app.post("/v1/inbox/{event_id}/complete", dependencies=[Depends(_reject_body)])
         def complete_event(

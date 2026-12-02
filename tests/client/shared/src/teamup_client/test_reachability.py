@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 from teamup_client import _coordinator
+from teamup_client._binding_types import Lease
 from teamup_client._config import Binding, owner_key
-from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._harness import drivers
 from teamup_client._notices import open_store
 from teamup_client._reachability import (
@@ -16,6 +16,7 @@ from teamup_client._reachability import (
     reachability_report,
 )
 from teamup_client.ipc import ClientError
+from teamup_client.main import build_coordinator
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
@@ -79,7 +80,7 @@ class Server:
 
 
 async def coordinator(notices, server=None, driver_map=None, **options):
-    console = Coordinator(
+    console = build_coordinator(
         config(**options.pop("config", {})),
         server or Server(),
         notices,
@@ -200,7 +201,7 @@ def test_coordinator_reports_each_state_for_the_session(tmp_path):
 
 
 def test_released_claude_attachment_reports_no_driver(tmp_path, monkeypatch):
-    monkeypatch.setattr(_coordinator, "owned_socket", lambda address: True)
+    monkeypatch.setattr("teamup_client._bindings.owned_socket", lambda address: True)
 
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
@@ -339,13 +340,13 @@ def test_failed_room_notice_wakes_mark_the_session_failing(tmp_path):
                     "event_id": notice_id, "room_id": ROOM, "kind": "child_tasks_rolled_up",
                     "text": f"check {notice_id}",
                 })
-            assert await console._deliver_room_notices(BINDING, session) is False
+            assert await console.delivery._deliver_room_notices(BINDING.member_token, session) is False
             assert len(attempts) == 3
             assert console.reachability(session) == report("failing")
             notices.record_room_notice(session.scope, {
                 "event_id": 4, "room_id": ROOM, "kind": "child_tasks_rolled_up", "text": "check 4",
             })
-            await console._deliver_room_notices(BINDING, session)
+            await console.delivery._deliver_room_notices(BINDING.member_token, session)
             assert len(attempts) == 4
             assert console.reachability(session) == report("ready")
 

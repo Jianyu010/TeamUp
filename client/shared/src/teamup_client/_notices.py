@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from typing import NamedTuple
 
 from ._local import private_file
 from ._protocol import frame
@@ -41,8 +42,29 @@ _DELIVERY_COLUMNS = {
     "preview": "TEXT NOT NULL DEFAULT ''",
     # Earlier notices are never handed to a harness after an upgrade.
     "harness_state": "TEXT DEFAULT 'skipped'",
+    "delivery_epoch": "INTEGER NOT NULL DEFAULT 1",
+    "redeliver_count": "INTEGER NOT NULL DEFAULT 0",
+    "completed_on_server": "INTEGER NOT NULL DEFAULT 0",
 }
 _FIELDS = ("event_id", "room_id", "message_id", "sender_member_id")
+
+
+class CodexSlot(NamedTuple):
+    scope: str
+    epoch: int
+    kind: str
+    event_id: int
+    phase: str
+    submission_id: str | None
+    server_tracked: bool
+    notice_read: bool
+    attempt: int
+
+    @property
+    def marker(self) -> str:
+        profile = hashlib.sha256(self.scope.encode()).hexdigest()[:32]
+        prefix = "" if self.kind == "mention" else f"{self.kind}-"
+        return f"{prefix}{self.event_id}-{profile}-epoch-{self.epoch}-attempt-{self.attempt}"
 
 
 class NoticeStore:
@@ -108,6 +130,32 @@ class NoticeStore:
             for name, definition in _DELIVERY_COLUMNS.items():
                 if name not in columns:
                     db.execute(f"ALTER TABLE notices ADD COLUMN {name} {definition}")
+            # The physical Codex thread is the gate, including across Client restarts
+            # and changes of member. Each reservation names its exact binding epoch.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS codex_dispatch_slots (
+                    thread_id TEXT PRIMARY KEY,
+                    binding_scope TEXT NOT NULL,
+                    binding_epoch INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    phase TEXT NOT NULL,
+                    submission_id TEXT,
+                    server_tracked INTEGER NOT NULL,
+                    notice_read INTEGER NOT NULL DEFAULT 0,
+                    attempt INTEGER NOT NULL DEFAULT 1
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS codex_attempt_numbers (
+                    binding_scope TEXT NOT NULL,
+                    binding_epoch INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    PRIMARY KEY (binding_scope, binding_epoch, kind, event_id)
+                ) WITHOUT ROWID
+            """)
             # Display names only label desktop notices; they never authorize.
             db.execute("""
                 CREATE TABLE IF NOT EXISTS room_names (
@@ -208,6 +256,49 @@ class NoticeStore:
                     retirement_generation TEXT
                 ) WITHOUT ROWID
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS member_canonical_scopes (
+                    server_url TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    canonical_scope TEXT NOT NULL,
+                    PRIMARY KEY (server_url, member_id)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_member_bindings (
+                    server_url TEXT NOT NULL,
+                    harness_instance_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    member_id TEXT,
+                    member_token TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    binding_epoch INTEGER NOT NULL DEFAULT 1,
+                    wake_connected INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL DEFAULT 'bound'
+                        CHECK (state IN ('bound', 'unbound', 'displaced')),
+                    displaced_by TEXT,
+                    PRIMARY KEY (server_url, harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS pending_member_binds (
+                    server_url TEXT NOT NULL,
+                    harness_instance_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    member_token TEXT NOT NULL,
+                    PRIMARY KEY (server_url, harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS member_wake_permissions (
+                    server_url TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    rooms TEXT NOT NULL,
+                    senders TEXT NOT NULL,
+                    PRIMARY KEY (server_url, member_id)
+                ) WITHOUT ROWID
+            """)
 
     def _note_arrival(self, scope, event_id):
         """List a new notice as late when a read has already passed its ID."""
@@ -238,6 +329,157 @@ class NoticeStore:
                 (scope, member_id, owner_id),
             )
             return self.binding_member(scope)
+
+    def canonical_member_scope(self, server_url, member_id, fallback_scope):
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO member_canonical_scopes (server_url, member_id, canonical_scope)
+                VALUES (?, ?, ?)
+                ON CONFLICT (server_url, member_id) DO NOTHING
+                """,
+                (server_url, member_id.lower(), fallback_scope),
+            )
+            row = self._db.execute(
+                "SELECT canonical_scope FROM member_canonical_scopes "
+                "WHERE server_url = ? AND member_id = ?",
+                (server_url, member_id.lower()),
+            ).fetchone()
+            return row[0] if row is not None else fallback_scope
+
+    def migrate_scope_rows(self, source_scope, target_scope):
+        """Move pre-confirmation rows when a fresh session attaches to an existing member scope."""
+        if source_scope == target_scope:
+            return
+        with self._db:
+            for table in (
+                "notices",
+                "dm_notices",
+                "room_control_notices",
+                "local_notices",
+                "room_departure_notices",
+                "late_notices",
+                "room_names",
+                "member_roles",
+            ):
+                self._db.execute(
+                    f"UPDATE OR IGNORE {table} SET binding_scope = ? WHERE binding_scope = ?",
+                    (target_scope, source_scope),
+                )
+                self._db.execute(
+                    f"DELETE FROM {table} WHERE binding_scope = ?",
+                    (source_scope,),
+                )
+
+    def pending_bind(self, server_url, identity):
+        return self._db.execute(
+            "SELECT member_id, member_token FROM pending_member_binds WHERE "
+            "server_url = ? AND harness_instance_id = ? AND session_key = ?",
+            (server_url, *identity),
+        ).fetchone()
+
+    def start_bind(self, server_url, identity, member_id, member_token):
+        with self._db:
+            self._db.execute(
+                "INSERT INTO pending_member_binds VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (server_url, harness_instance_id, session_key) DO NOTHING",
+                (server_url, *identity, member_id, member_token),
+            )
+            return self.pending_bind(server_url, identity)
+
+    def forget_bind(self, server_url, identity, member_token):
+        with self._db:
+            self._db.execute(
+                "DELETE FROM pending_member_binds WHERE server_url = ? AND "
+                "harness_instance_id = ? AND session_key = ? AND member_token = ?",
+                (server_url, *identity, member_token),
+            )
+
+    def save_session_member_binding(
+        self,
+        server_url,
+        identity,
+        *,
+        member_id,
+        member_token,
+        scope,
+        binding_epoch=1,
+        wake_connected=True,
+        state="bound",
+        displaced_by=None,
+        canceled_retirement=None,
+    ):
+        with self._db:
+            if canceled_retirement is not None:
+                self._db.execute(
+                    "UPDATE binding_members SET retirement_generation = NULL "
+                    "WHERE binding_scope = ? AND member_id = ? AND retirement_generation = ?",
+                    (scope, member_id, canceled_retirement),
+                )
+            self._db.execute(
+                """
+                INSERT OR REPLACE INTO session_member_bindings (
+                    server_url, harness_instance_id, session_key, member_id,
+                    member_token, scope, binding_epoch, wake_connected, state, displaced_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    server_url,
+                    identity[0],
+                    identity[1],
+                    member_id.lower() if isinstance(member_id, str) else None,
+                    member_token,
+                    scope,
+                    int(binding_epoch),
+                    int(bool(wake_connected)),
+                    state,
+                    displaced_by,
+                ),
+            )
+
+    def session_member_binding(self, server_url, identity):
+        row = self._db.execute(
+            """
+            SELECT member_id, member_token, scope, binding_epoch, wake_connected, state, displaced_by
+            FROM session_member_bindings
+            WHERE server_url = ? AND harness_instance_id = ? AND session_key = ?
+            """,
+            (server_url, identity[0], identity[1]),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "member_id": row[0],
+            "member_token": row[1],
+            "scope": row[2],
+            "binding_epoch": row[3],
+            "wake_connected": bool(row[4]),
+            "state": row[5],
+            "displaced_by": row[6],
+        }
+
+    def session_member_bindings(self, server_url):
+        rows = self._db.execute(
+            """
+            SELECT harness_instance_id, session_key, member_id, member_token,
+                scope, binding_epoch, wake_connected, state, displaced_by
+            FROM session_member_bindings
+            WHERE server_url = ?
+            """,
+            (server_url,),
+        )
+        return {
+            (row[0], row[1]): {
+                "member_id": row[2],
+                "member_token": row[3],
+                "scope": row[4],
+                "binding_epoch": row[5],
+                "wake_connected": bool(row[6]),
+                "state": row[7],
+                "displaced_by": row[8],
+            }
+            for row in rows
+        }
 
     def begin_retirement(self, scope, member_id, generation):
         with self._db:
@@ -304,7 +546,7 @@ class NoticeStore:
             for row in cursor
         }
 
-    def record(self, scope, notice, preview=""):
+    def record(self, scope, notice, preview="", *, epoch=1):
         fields = {
             key: value for key, value in notice.items() if key not in ("kind", "scope")
         }
@@ -324,18 +566,46 @@ class NoticeStore:
                     """
                     INSERT INTO notices (
                         binding_scope, event_id, room_id, message_id, sender_member_id,
-                        state, attempts, preview, harness_state
+                        state, attempts, preview, harness_state, delivery_epoch
                     ) VALUES (
                         :scope, :event_id, :room_id, :message_id, :sender_member_id,
-                        'pending', 0, :preview, NULL
+                        'pending', 0, :preview, NULL, :epoch
                     )
                     ON CONFLICT (binding_scope, event_id) DO NOTHING
                     """,
-                    {"scope": scope, "preview": preview, **fields},
+                    {"scope": scope, "preview": preview, "epoch": epoch, **fields},
                 )
             if result.rowcount == 1:
                 self._note_arrival(scope, notice["event_id"])
         return result.rowcount == 1
+
+    def recover_mention(self, scope, notice, preview, epoch, ambiguous, *, retry_denied=False):
+        """Make a readable Server event available once per binding epoch."""
+        event_id = notice["event_id"]
+        added = self.record(scope, notice, preview, epoch=epoch)
+        with self._db:
+            reset = self._db.execute(
+                """UPDATE notices SET delivery_epoch = ?, harness_state = 'waiting',
+                       state = 'pending', completed_on_server = 0, redeliver_count = ?
+                   WHERE binding_scope = ? AND event_id = ? AND delivery_epoch < ?""",
+                (epoch, int(ambiguous), scope, event_id, epoch),
+            )
+            if reset.rowcount:
+                self._note_arrival(scope, event_id)
+            elif ambiguous:
+                self._db.execute(
+                    """UPDATE notices SET redeliver_count = 1
+                       WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
+                         AND redeliver_count = 0""", (scope, event_id, epoch),
+                )
+            if retry_denied:
+                self._db.execute(
+                    """UPDATE notices SET harness_state = 'waiting'
+                       WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
+                         AND harness_state = 'not_allowed' AND completed_on_server = 0""",
+                    (scope, event_id, epoch),
+                )
+        return added or bool(reset.rowcount)
 
     def record_room_notice(self, scope, notice):
         with self._db:
@@ -564,26 +834,120 @@ class NoticeStore:
         ).fetchone()
         return row and {"state": row[0], "attempts": row[1], "harness_state": row[2]}
 
-    def undecided(self, scope, limit=100):
+    def undecided(self, scope, limit=100, *, epoch=None):
         """Mentions not yet decided for the harness, oldest first."""
         cursor = self._db.execute(
             """
-            SELECT event_id, room_id, message_id, sender_member_id
+            SELECT event_id, room_id, message_id, sender_member_id, redeliver_count
             FROM notices
             WHERE binding_scope = ?
                 AND (harness_state IS NULL OR harness_state = 'waiting')
+                AND completed_on_server = 0 AND (? IS NULL OR delivery_epoch = ?)
             ORDER BY event_id LIMIT ?
             """,
-            (scope, limit),
+            (scope, epoch, epoch, limit),
         )
-        return [dict(zip(_FIELDS, row, strict=True)) for row in cursor]
+        return [
+            {**dict(zip(_FIELDS, row[:4], strict=True)), "redeliver_count": row[4]}
+            for row in cursor
+        ]
 
-    def set_harness_state(self, scope, event_id, state):
+    def codex_slot(self, thread_id) -> CodexSlot | None:
+        row = self._db.execute(
+            """SELECT binding_scope, binding_epoch, kind, event_id, phase, submission_id,
+                      server_tracked, notice_read, attempt FROM codex_dispatch_slots WHERE thread_id = ?""",
+            (thread_id,),
+        ).fetchone()
+        return CodexSlot(*row) if row else None
+
+    def begin_codex_slot(self, thread_id, scope, epoch, kind, event_id, server_tracked):
+        with self._db:
+            created = self._db.execute(
+                """INSERT INTO codex_dispatch_slots
+                       (thread_id, binding_scope, binding_epoch, kind, event_id, phase, server_tracked)
+                   VALUES (?, ?, ?, ?, ?, 'reserving', ?)
+                   ON CONFLICT (thread_id) DO NOTHING""",
+                (thread_id, scope, epoch, kind, event_id, int(server_tracked)),
+            )
+            if not created.rowcount:
+                return None
+            self._db.execute(
+                """INSERT INTO codex_attempt_numbers VALUES (?, ?, ?, ?, 1)
+                   ON CONFLICT(binding_scope, binding_epoch, kind, event_id)
+                   DO UPDATE SET attempt = attempt + 1""",
+                (scope, epoch, kind, event_id),
+            )
+            self._db.execute(
+                """UPDATE codex_dispatch_slots SET attempt = (
+                       SELECT attempt FROM codex_attempt_numbers
+                       WHERE binding_scope = ? AND binding_epoch = ? AND kind = ? AND event_id = ?
+                   ) WHERE thread_id = ?""",
+                (scope, epoch, kind, event_id, thread_id),
+            )
+            return self.codex_slot(thread_id)
+
+    def note_control_read(self, scope, epoch, event_ids):
+        with self._db:
+            self._db.executemany(
+                """UPDATE codex_dispatch_slots SET notice_read = 1
+                   WHERE binding_scope = ? AND binding_epoch = ? AND event_id = ?
+                       AND kind IN ('control', 'departure') AND phase IN ('submitting', 'in_flight')
+                       AND notice_read = 0""",
+                ((scope, epoch, event_id) for event_id in event_ids),
+            )
+
+    def update_codex_slot(self, thread_id, slot, phase, submission_id=None):
+        with self._db:
+            updated = self._db.execute(
+                """UPDATE codex_dispatch_slots SET phase = ?, submission_id = COALESCE(?, submission_id)
+                   WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
+                       AND kind = ? AND event_id = ? AND attempt = ?""",
+                (phase, submission_id, thread_id, slot.scope, slot.epoch,
+                 slot.kind, slot.event_id, slot.attempt),
+            )
+            return bool(updated.rowcount)
+
+    def clear_codex_slot(self, thread_id, slot, mention_state):
+        with self._db:
+            cleared = self._db.execute(
+                """DELETE FROM codex_dispatch_slots WHERE thread_id = ? AND binding_scope = ?
+                       AND binding_epoch = ? AND kind = ? AND event_id = ? AND attempt = ?""",
+                (thread_id, slot.scope, slot.epoch, slot.kind, slot.event_id, slot.attempt),
+            )
+            if not cleared.rowcount:
+                return
+            if slot.kind == "mention":
+                self._db.execute(
+                    """UPDATE notices SET harness_state = ? WHERE binding_scope = ?
+                       AND event_id = ? AND delivery_epoch = ?""",
+                    (mention_state, slot.scope, slot.event_id, slot.epoch),
+                )
+            elif slot.kind == "control" and mention_state in ("submitted", "failed"):
+                self._db.execute(
+                    "UPDATE room_control_notices SET harness_attempted = 1 WHERE binding_scope = ? AND event_id = ?",
+                    (slot.scope, slot.event_id),
+                )
+
+    def mention_handled(self, scope, event_id):
+        return self._db.execute(
+            "SELECT 1 FROM notices WHERE binding_scope = ? AND event_id = ? AND completed_on_server = 1",
+            (scope, event_id),
+        ).fetchone() is not None
+
+    def mark_handled(self, scope, event_id, room_id=None):
         with self._db:
             self._db.execute(
-                "UPDATE notices SET harness_state = ? "
-                "WHERE binding_scope = ? AND event_id = ?",
-                (state, scope, event_id),
+                """UPDATE notices SET completed_on_server = 1
+                   WHERE binding_scope = ? AND event_id = ? AND (? IS NULL OR room_id = ?)""",
+                (scope, event_id, room_id, room_id),
+            )
+
+    def set_harness_state(self, scope, event_id, state, *, epoch=None):
+        with self._db:
+            self._db.execute(
+                """UPDATE notices SET harness_state = ? WHERE binding_scope = ? AND event_id = ?
+                      AND (? IS NULL OR delivery_epoch = ?) AND harness_state IS NOT ?""",
+                (state, scope, event_id, epoch, epoch, state),
             )
 
     def abandon_submitting(self, scope):
@@ -660,26 +1024,53 @@ class NoticeStore:
                 (enabled,),
             )
 
-    def set_wake(self, harness_instance_id, session_key, rooms, senders):
-        # Empty rooms explicitly revoke wake, while no row uses the console default.
+    def set_wake(self, harness_instance_id, session_key, rooms, senders, *, server_url=None, member_id=None):
+        values = (json.dumps(sorted(rooms)), json.dumps(sorted(senders)))
         with self._db:
-            self._db.execute(
-                "INSERT OR REPLACE INTO wake_permissions VALUES (?, ?, ?, ?)",
-                (
-                    harness_instance_id,
-                    session_key,
-                    json.dumps(sorted(rooms)),
-                    json.dumps(sorted(senders)),
-                ),
-            )
+            if member_id is None or server_url is None:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO wake_permissions VALUES (?, ?, ?, ?)",
+                    (harness_instance_id, session_key, *values),
+                )
+            else:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO member_wake_permissions VALUES (?, ?, ?, ?)",
+                    (server_url, member_id.lower(), *values),
+                )
+                self._db.execute(
+                    "DELETE FROM wake_permissions WHERE harness_instance_id = ? AND session_key = ?",
+                    (harness_instance_id, session_key),
+                )
 
-    def wake(self, harness_instance_id, session_key):
-        row = self._db.execute(
-            "SELECT rooms, senders FROM wake_permissions "
-            "WHERE harness_instance_id = ? AND session_key = ?",
-            (harness_instance_id, session_key),
-        ).fetchone()
+    def wake(self, harness_instance_id, session_key, *, server_url=None, member_id=None):
+        if member_id is not None and server_url is not None:
+            row = self._db.execute(
+                "SELECT rooms, senders FROM member_wake_permissions WHERE server_url = ? AND member_id = ?",
+                (server_url, member_id.lower()),
+            ).fetchone()
+        else:
+            row = self._db.execute(
+                "SELECT rooms, senders FROM wake_permissions WHERE harness_instance_id = ? AND session_key = ?",
+                (harness_instance_id, session_key),
+            ).fetchone()
         return row and {"rooms": json.loads(row[0]), "senders": json.loads(row[1])}
+
+    def sync_member_wake_permission(self, server_url, member_id, harness_instance_id, session_key):
+        """Migrate a legacy or first-enrollment grant exactly once."""
+        with self._db:
+            grant = self._db.execute(
+                "SELECT rooms, senders FROM wake_permissions WHERE harness_instance_id = ? AND session_key = ?",
+                (harness_instance_id, session_key),
+            ).fetchone()
+            if grant is not None:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO member_wake_permissions VALUES (?, ?, ?, ?)",
+                    (server_url, member_id.lower(), *grant),
+                )
+                self._db.execute(
+                    "DELETE FROM wake_permissions WHERE harness_instance_id = ? AND session_key = ?",
+                    (harness_instance_id, session_key),
+                )
 
     def set_session_lease(self, harness_instance_id, session_key, kind, address):
         with self._db:

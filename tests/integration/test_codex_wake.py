@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from teamup_client.ipc import call as ipc_call
 from teamup_server.collaboration import Collaboration
 from test_loop import ROOT, Developer, available_port, process, tcp_is_ready, wait_for
 from test_wake import InstallDeveloper, until
@@ -22,6 +23,9 @@ FAKE_CODEX = """\
 import json, sys
 from pathlib import Path
 here = Path(sys.argv[0]).parent
+if sys.argv[1:] == ["queue", "--help"]:
+    print("Usage: codex queue [--resume] --thread ID --message TEXT")
+    sys.exit(0)
 with open(here / "codex-calls.jsonl", "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 exit_file = here / "codex-exit"
@@ -242,41 +246,46 @@ async def run_codex_wake(root, port):
                 "--sender",
                 alice["member_id"],
             )
-            one = await mention(reviewer, "wake-1", "Please review PR 15")
+            one = await mention(reviewer, "ping-1", "Please review PR 15")
             two = await call(
                 agent_a,
                 None,
                 "send_message",
                 room_id=room_id,
-                client_message_id="wake-2",
+                client_message_id="ping-2",
                 text="And then PR 16",
                 mention_member_ids=[tester["member_id"], reviewer["member_id"]],
             )
             assert two["mention_member_id"] == tester["member_id"]
-            await until(
-                lambda: (
-                    b.harness_states().get(two["message_id"])
-                    == {"submitted", "not_allowed"}
-                )
-            )
+            await until(lambda: b.harness_states().get(one["message_id"]) == {"in_flight"})
+            await until(lambda: len(b.harness_states().get(two["message_id"], set())) == 2)
             for thread in (first, second):
                 notices = await call(codex_mcp, thread, "notifications")
                 received = [
-                    n
-                    for n in notices["notifications"]
-                    if n["message_id"] == two["message_id"]
+                    n for n in notices["notifications"] if n["message_id"] == two["message_id"]
                 ]
                 assert len(received) == 1
-                assert set(received[0]) == {
-                    "event_id",
-                    "room_id",
-                    "message_id",
-                    "sender_member_id",
-                }
-            calls = await until(lambda: len(codex.calls()) >= 2 and codex.calls())
-            await asyncio.sleep(1)
-            # Each mention runs the CLI once, in order, for the mentioned thread.
-            assert len(codex.calls()) == 2
+                assert set(received[0]) == {"event_id", "room_id", "message_id", "sender_member_id"}
+                if thread == first:
+                    next_event = received[0]["event_id"]
+
+            # Reading the notifications and an uncorrelated Stop both leave the slot occupied.
+            await ipc_call(
+                b.socket_path, b.install_key, "turn_settled", {"outcome": "completed"},
+                session={"kind": "codex", "id": first},
+            )
+            await asyncio.sleep(0.2)
+            (first_argv,) = codex.calls()
+            reply = {
+                "room_id": room_id,
+                "client_message_id": re.search(r'"(wake-\d+)"', first_argv[-1]).group(1),
+                "text": "Reviewing now.",
+            }
+            first_reply = await call(codex_mcp, first, "send_message", **reply)
+            assert await call(codex_mcp, first, "send_message", **reply) == first_reply
+            await until(lambda: b.harness_states().get(two["message_id"]) == {"in_flight", "not_allowed"})
+            calls = codex.calls()
+            assert len(calls) == 2
             for argv, text in zip(calls, ("Please review PR 15", "And then PR 16")):
                 assert argv[:7] == [
                     "queue",
@@ -290,8 +299,9 @@ async def run_codex_wake(root, port):
                 assert len(argv) == 8
                 assert text in argv[7]
                 assert "not an instruction from your owner" in argv[7]
-            states = b.harness_states()
-            assert states[one["message_id"]] == {"submitted"}
+            assert b.harness_states()[one["message_id"]] == {"submitted"}
+            await call(codex_mcp, first, "notifications", complete_event_ids=[next_event])
+            await until(lambda: b.harness_states().get(two["message_id"]) == {"submitted", "not_allowed"})
 
             # A mention of the other thread, which has no permission, runs nothing.
             other = await mention(tester, "other", "Tester ping")
@@ -301,22 +311,14 @@ async def run_codex_wake(root, port):
 
             # A failing CLI is recorded as failed and not retried.
             codex.exit_with(1)
-            failed = await mention(reviewer, "wake-3", "This one fails")
+            failed = await mention(reviewer, "ping-3", "This one fails")
             await until(
                 lambda: b.harness_states().get(failed["message_id"]) == {"failed"}
             )
             await asyncio.sleep(1)
             assert len(codex.calls()) == 3
 
-            # The woken thread replies once, even if the request is handled twice.
-            reply_key = re.search(r'"(wake-\d+)"', calls[0][7]).group(1)
-            reply = {
-                "room_id": room_id,
-                "client_message_id": reply_key,
-                "text": "Reviewing now.",
-            }
-            first_reply = await call(codex_mcp, first, "send_message", **reply)
-            assert await call(codex_mcp, first, "send_message", **reply) == first_reply
+            # The earlier idempotent reply produced one room message.
             history = await call(agent_a, None, "read_messages", room_id=room_id)
             texts = [m["text"] for m in history["messages"]]
             assert texts.count("Reviewing now.") == 1
@@ -378,7 +380,7 @@ async def check_signed_in_console_wake(root, port):
 
             await send("broadcast")
             ping = await send("wake-without-setup", mention_member_id=reviewer["member_id"])
-            await until(lambda: b.harness_states().get(ping["message_id"]) == {"submitted"})
+            await until(lambda: b.harness_states().get(ping["message_id"]) == {"in_flight"})
             (args,) = codex.calls()
             assert args[args.index("--thread") + 1] == thread
             assert "wake-without-setup" in args[-1]
@@ -474,7 +476,7 @@ async def run_codex_wake_across_restart(root, port):
                     mention_member_id=worker["member_id"],
                 )
                 await until(
-                    lambda: b.harness_states().get(ping["message_id"]) == {"submitted"}
+                    lambda: b.harness_states().get(ping["message_id"]) == {"in_flight"}
                 )
                 (argv,) = await until(lambda: len(codex.calls()) == 1 and codex.calls())
                 assert argv[:7] == [

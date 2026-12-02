@@ -173,6 +173,11 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
             }
             assert tools.keys() == {
                 "teamup_register",
+                "teamup_binding_status",
+                "teamup_release_binding",
+                "teamup_connect_binding",
+                "teamup_release_wake",
+                "teamup_connect_wake",
                 "teamup_find_members",
                 "teamup_list_rooms",
                 "teamup_list_archived_rooms",
@@ -343,3 +348,61 @@ def test_check_in_tool_schema_has_required_status_and_optional_nullable_eta():
         "required": ["room_id", "status"],
         "additionalProperties": False,
     }
+
+
+def test_binding_tools_forward_the_calling_session_and_preserve_displacement(monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_client.ipc import ClientError
+    from teamup_mcp import main
+
+    calls = []
+
+    async def ipc(socket, binding_key, method, params, session):
+        assert (socket, binding_key) == ("test.sock", "installation")
+        if method == "mention_status":
+            return {"unread_mentions": 0}
+        calls.append((method, params, session))
+        if method == "send_message":
+            raise ClientError("binding_displaced", "Do not reconnect.")
+        return {"operation": method}
+
+    monkeypatch.setattr(main, "call", ipc)
+    member = "12345678-1234-4567-abcd-123456789abc"
+    operations = [
+        ("old", "release_wake", {}),
+        ("old", "connect_wake", {}),
+        ("old", "release_binding", {}),
+        ("new", "binding_status", {}),
+        ("new", "connect_binding", {"member_id": member, "force": True, "connect_wake": False}),
+        ("new", "notifications", {}),
+        ("new", "notifications", {"complete_event_ids": [41, 42]}),
+        ("old", "send_message", {"room_id": member, "client_message_id": "wake-41", "text": "ok"}),
+    ]
+
+    async def run():
+        server = main.create_mcp("test.sock", "installation")
+        async with create_connected_server_and_client_session(server) as session:
+            for thread, method, params in operations:
+                result = await session.call_tool("teamup_" + method, params, meta={"threadId": thread})
+                if method == "send_message":
+                    assert result.isError
+                    assert result.content[0].text == "binding_displaced: Do not reconnect."
+                else:
+                    assert not result.isError
+                    assert result.structuredContent == {"operation": method}
+
+    asyncio.run(run())
+    assert calls == [
+        (method, params, {"kind": "codex", "id": thread}) for thread, method, params in operations
+    ]
+
+
+def test_binding_guidance_requires_fresh_human_instruction_after_displacement():
+    from teamup_mcp.main import create_mcp
+
+    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text()
+    for text in (skill.lower(), create_mcp("test.sock", "installation").instructions.lower()):
+        assert "binding_displaced" in text
+        assert "new message" in text
+        assert "wake-<event_id>" in text
+        assert "complete_event_ids" in text

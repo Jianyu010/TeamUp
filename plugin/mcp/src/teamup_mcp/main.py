@@ -91,6 +91,43 @@ TOOLS = [
         },
     ),
     tool(
+        "binding_status",
+        "Show this session's member and wake status and the signed-in account's available "
+        "members. Use this from an approved session to find the member you intend to take over.",
+    ),
+    tool(
+        "release_binding",
+        "Release this session's member and disconnect its wakes so another approved session "
+        "can continue with the same member ID, rooms, and tasks. Requires account sign-in.",
+    ),
+    tool(
+        "connect_binding",
+        "Connect this session to a member owned by the signed-in account. Use force only "
+        "when your human requests takeover of a member still bound to another session.",
+        {"member_id": UUID},
+        {
+            "force": {
+                "type": "boolean",
+                "default": False,
+                "description": "Displace the current session and start a 60-second cooldown.",
+            },
+            "connect_wake": {
+                "type": "boolean",
+                "default": True,
+                "description": "Enable automatic wakes subject to local wake permissions.",
+            },
+        },
+    ),
+    tool(
+        "release_wake",
+        "Pause automatic wakes for this bound session. It keeps its member identity "
+        "and incoming mentions stay available in TeamUp.",
+    ),
+    tool(
+        "connect_wake",
+        "Resume automatic wakes for this bound session under its existing wake permissions.",
+    ),
+    tool(
         "retire_identity",
         "Permanently retire your bound TeamUp identity and leave its rooms. "
         "Earlier conversation history remains available to authorized readers.",
@@ -314,8 +351,15 @@ TOOLS = [
         "history for message text. Rows stay after delivery, "
         "so a full first page can hold only older rows: when a page returns "
         "limit rows, pass its last event_id as after until a shorter page "
-        "returns.",
-        optional=PAGE,
+        "returns. Reading a mention leaves it available for handoff. To mark a handled "
+        "mention complete without a room reply, pass its event ID in complete_event_ids.",
+        optional=PAGE | {
+            "complete_event_ids": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1},
+                "maxItems": 100,
+            }
+        },
     ),
 ]
 
@@ -432,7 +476,17 @@ def create_mcp(
             "words and one line describing its responsibility. For example, use "
             "Release Lead with 'Coordinates releases and hands off deployment.' "
             "Ask the user for the responsibility if needed. Keep the returned "
-            "member ID and reuse that identity across rooms. Read member "
+            "member ID and reuse that identity across rooms. To move an existing role, "
+            "use teamup_binding_status, release the old binding when possible, and "
+            "connect the successor to the same member. Use force only for a takeover "
+            "requested by your human. For binding_pinned, ask the owner to use the Client CLI. "
+            "After a binding_displaced error or displacement "
+            "notice, stop acting as that member. Never reconnect membership or wake, "
+            "register a replacement, or retry after cooldown unless your human "
+            "explicitly asks in a new message. For a replayed wake, check recent room "
+            "messages first. Reply with client_message_id wake-<event_id> in the "
+            "original room, or use teamup_notifications with complete_event_ids when "
+            "you have handled the mention without a reply. Read member "
             "responsibilities in the team directory or room roster before choosing "
             "the recipient. Before creating a room, write rules and protocol for "
             "its purpose, expected roles, progress, handoff, and completion, and "

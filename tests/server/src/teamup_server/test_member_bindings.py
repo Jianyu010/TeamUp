@@ -622,3 +622,39 @@ def test_future_and_other_members_wake_keys_cannot_claim_room_reply_identity(
             "not_found",
         )
     assert len(get(client, "target", f"{path}/messages").json()["messages"]) == 1
+
+
+def test_returning_member_gets_only_authorized_completion_evidence(deployment):
+    client, owner, _, member, _, _ = deployment
+    path, (eid,) = mentions(client, member, 1)
+    receipt = f"/inbox/{eid}/completion"
+    unseen = get(client, "target", receipt)
+    assert unseen.json() == {"event_id": eid, "handled": False}
+    assert unseen.headers["Cache-Control"] == "no-store"
+    assert (
+        get(client, "target", "/inbox?kinds=mention").json()["events"][0]["event_id"]
+        == eid
+    )
+    post(client, "target", f"/inbox/{eid}/ack").raise_for_status()
+    assert get(client, "target", receipt).json()["handled"] is False
+    error(get(client, "sender", receipt), 404, "not_found")
+    assert release(client, owner, credential("target")).is_success
+    connect(client, owner, member, "machine-b").raise_for_status()
+    post(client, "machine-b", f"/inbox/{eid}/complete").raise_for_status()
+    assert release(client, owner, credential("machine-b")).is_success
+    connect(client, owner, member, "back-on-a").raise_for_status()
+    error(get(client, "target", receipt), 401, "unauthorized")
+    handled = get(client, "back-on-a", receipt)
+    assert handled.json() == {"event_id": eid, "handled": True}
+    assert handled.headers["Cache-Control"] == "no-store"
+    post(
+        client,
+        "sender",
+        f"{path}/board",
+        json={"version": 1, "rules": "New rules", "protocol": "Read"},
+    ).raise_for_status()
+    denied = get(client, "back-on-a", receipt)
+    error(denied, 409, "board_ack_required")
+    assert denied.headers["Cache-Control"] == "no-store"
+    post(client, "back-on-a", f"{path}/leave").raise_for_status()
+    error(get(client, "back-on-a", receipt), 404, "not_found")

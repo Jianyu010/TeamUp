@@ -1,0 +1,1786 @@
+"""Binding authentication, session-member binding establishment, and wake leases.
+
+This module owns session authentication, account ownership verification,
+swappable `session <-> member_id` bindings, wake-listening state, and harness
+leases. It never imports `_delivery` or `_coordinator` and never invokes
+harness message-submission drivers.
+"""
+
+import asyncio
+import hashlib
+import json
+import secrets
+import sqlite3
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from functools import partial
+
+from ._binding_types import (
+    BindingTransition,
+    ConfirmedBinding,
+    DisplacedNotice,
+    Lease,
+    TransitionListener,
+    WakeTarget,
+)
+from ._config import Binding, owner_key
+from ._console_data import ConsoleSession
+from ._harness import HARNESS_KINDS, owned_socket
+from ._notices import binding_scope
+from ._protocol import is_integer, is_string, is_uuid
+from ._reachability import WakeOutcomes, reachability_report
+from ._upstream import console_account_owner, unavailable
+from .ipc import ClientError
+
+BINDING_FIELDS = {
+    "binding_epoch",
+    "binding_pinned",
+    "bound",
+    "bound_harness",
+    "bound_session_key",
+    "wake_connected",
+    "cooldown_until",
+    "cooldown_remaining_seconds",
+    "owner_id",
+}
+PERSISTED_LEASE_KINDS = frozenset({"codex", "kimi", "antigravity", "dsh"})
+SESSION_KEY = partial(is_string, limit=128)
+TOKEN = partial(is_string, limit=4096)
+ROLE = partial(is_string, limit=200)
+
+
+def valid_session(value):
+    return (
+        value is None
+        or isinstance(value, dict)
+        and set(value) == {"id", "kind"}
+        and SESSION_KEY(value["id"])
+        and value["kind"] in HARNESS_KINDS
+    )
+
+
+@dataclass
+class Session:
+    binding: Binding
+    scope: str
+    revision: int
+    kind: str | None = None
+    member_id: str | None = None
+    owner_id: str | None = None
+    retirement_generation: str | None = None
+    inconsistent: bool = False
+    unbound: bool = False
+    displaced_info: dict | None = None
+    binding_epoch: int = 1
+    wake_connected: bool = True
+    retryable_from_revision: int | None = None
+    identity_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    verification: asyncio.Lock = field(default_factory=asyncio.Lock)
+    retirement: asyncio.Lock = field(default_factory=asyncio.Lock)
+    inbox_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    registered: asyncio.Event = field(default_factory=asyncio.Event)
+    presence_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    notices_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    harness_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    reachability_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    wake_outcomes: WakeOutcomes = field(default_factory=WakeOutcomes)
+    workers: list = field(default_factory=list)
+    pending_bind: tuple[str, str] | None = field(default=None, repr=False)
+    reconcile_hold: bool = False
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.binding.harness_instance_id, self.binding.session_key
+
+
+PreUnbindHook = Callable[[WakeTarget], Awaitable[None]]
+RetirementCheck = Callable[[Session], Awaitable[bool]]
+SessionStarter = Callable[[Session], None]
+SessionStopper = Callable[[Session], None]
+
+
+class BindingManager:
+    """Authoritative Client owner of session credentials, member bindings, and leases."""
+
+    def __init__(
+        self,
+        config,
+        upstream,
+        notices,
+        notifier,
+        drivers,
+        *,
+        signed_in_console: bool = False,
+    ):
+        self.server_url = config.server_url
+        self._signed_in_console = signed_in_console and config.account_token is not None
+        self.account_token = config.account_token
+        self._account_verification = asyncio.Lock()
+        self._account_verified = False
+        self.account_owner: str | None = None
+        self.registration_token = config.account_token or config.enrollment_key
+        self.owner_key = owner_key(config)
+        server_socket = getattr(config, "server_socket", None)
+        profile = f"{self.server_url}\0{server_socket or ''}"
+        self.server_profile = (
+            config.remember_scope
+            if getattr(config, "managed_ssh", None) is not None
+            else hashlib.sha256(profile.encode()).hexdigest()
+        )
+        self.state_profile = (
+            self.server_url if server_socket is None else self.server_profile
+        )
+        self._upstream = upstream
+        self._notices = notices
+        self._notifier = notifier
+        self._drivers = drivers
+        self._static = {
+            binding.binding_key: (binding.harness_instance_id, binding.session_key)
+            for binding in config.bindings
+        }
+        self._static_bindings = {
+            binding.binding_key: binding for binding in config.bindings
+        }
+        # A reassigned static credential is a different approval. Keep a CLI
+        # rotation across restarts only while the configured credential matches.
+        self._static_record_profiles = {
+            (binding.harness_instance_id, binding.session_key): "static:"
+            + binding_scope(self.state_profile, binding)
+            for binding in config.bindings
+        }
+        self._codex_static = {
+            (binding.codex_install, binding.session_key.lower()): self._static[
+                binding.binding_key
+            ]
+            for binding in config.bindings
+            if binding.codex_install is not None
+        }
+        self._installs = {install.binding_key: install for install in config.installs}
+        self._install_harnesses = {
+            install.harness_instance_id for install in config.installs
+        }
+        self.leases: dict[tuple[str, str], Lease] = {}
+        self.sessions: dict[tuple[str, str], Session] = {}
+        self.revision = 0
+        self.retired = notices.retired_sessions(self.state_profile)
+        self.pending_retirements: dict[tuple[str, str], tuple[Session, dict]] = {}
+        self._listeners: list[TransitionListener] = []
+        self._pre_unbind_hook: PreUnbindHook | None = None
+        self._start_session: SessionStarter | None = None
+        self._stop_session: SessionStopper | None = None
+        self._on_invalidate_binding: Callable[[Session], None] | None = None
+        self._on_invalidate_rooms: Callable[[Session, str | None], None] | None = None
+        self._watching = False
+        self._sync_retirement: RetirementCheck | None = None
+        self._binding_changes = asyncio.Lock()
+
+        saved_bindings = notices.session_member_bindings(self.state_profile)
+        for binding in config.bindings:
+            identity = (binding.harness_instance_id, binding.session_key)
+            if identity not in self.retired:
+                saved = notices.session_member_binding(
+                    self._record_profile(identity), identity
+                )
+                self._add_session(binding, saved)
+        pending_sessions = set()
+        for row in notices.sessions():
+            identity = (row["harness_instance_id"], row["session_key"])
+            if identity[0] not in self._install_harnesses or identity in self.retired:
+                continue
+            if row["state"] == "approved":
+                self._add_session(
+                    self._session_binding(row), saved_bindings.get(identity)
+                )
+            elif row["state"] == "pending":
+                pending_sessions.add(identity)
+        for identity, (kind, address) in notices.session_leases().items():
+            if kind not in PERSISTED_LEASE_KINDS or not (
+                identity in self.sessions or identity in pending_sessions
+            ):
+                notices.delete_session_lease(*identity)
+                continue
+            self.identify(identity, kind)
+            notices.set_session_harness(*identity, kind)
+            self.leases[identity] = Lease(kind, address)
+
+    @property
+    def signed_in_console(self) -> bool:
+        return self._signed_in_console
+
+    def set_lifecycle_callbacks(
+        self,
+        *,
+        start_session: SessionStarter,
+        stop_session: SessionStopper,
+        invalidate_binding: Callable[[Session], None],
+        invalidate_rooms: Callable[[Session, str | None], None],
+        pre_unbind: PreUnbindHook | None = None,
+        sync_retirement: RetirementCheck | None = None,
+    ) -> None:
+        self._start_session = start_session
+        self._stop_session = stop_session
+        self._on_invalidate_binding = invalidate_binding
+        self._on_invalidate_rooms = invalidate_rooms
+        self._pre_unbind_hook = pre_unbind
+        self._sync_retirement = sync_retirement
+
+    def set_watching(self, watching: bool) -> None:
+        self._watching = watching
+
+    def subscribe_transitions(self, listener: TransitionListener) -> Callable[[], None]:
+        self._listeners.append(listener)
+
+        def unsubscribe() -> None:
+            with suppress(ValueError):
+                self._listeners.remove(listener)
+
+        return unsubscribe
+
+    def _emit(self, transition: BindingTransition) -> None:
+        for listener in tuple(self._listeners):
+            listener(transition)
+
+    @staticmethod
+    def _session_binding(row: dict) -> Binding:
+        return Binding(
+            binding_key="",
+            member_token=row["member_token"],
+            harness_instance_id=row["harness_instance_id"],
+            session_key=row["session_key"],
+            harness=row["harness"],
+        )
+
+    def _record_profile(self, identity: tuple[str, str]) -> str:
+        return self._static_record_profiles.get(identity, self.state_profile)
+
+    def _add_session(self, binding: Binding, saved: dict | None = None) -> Session:
+        if saved is not None and saved.get("member_token"):
+            binding = Binding(
+                binding_key=binding.binding_key,
+                member_token=saved["member_token"],
+                harness_instance_id=binding.harness_instance_id,
+                session_key=binding.session_key,
+                codex_install=binding.codex_install,
+                harness=binding.harness,
+            )
+        scope = (
+            saved["scope"]
+            if saved is not None and saved.get("scope")
+            else binding_scope(self.state_profile, binding)
+        )
+        member, owner, retirement = self._notices.binding_member(scope) or (
+            None,
+            None,
+            None,
+        )
+        unbound = False
+        displaced_info = None
+        epoch = 1
+        wake_connected = True
+        if saved is not None:
+            epoch = int(saved.get("binding_epoch") or 1)
+            wake_connected = bool(saved.get("wake_connected", True))
+            if saved["state"] == "unbound":
+                unbound = True
+                member = None
+                wake_connected = False
+                owner = retirement = None
+            elif saved["state"] == "displaced":
+                displaced_info = (
+                    json.loads(saved["displaced_by"])
+                    if saved.get("displaced_by")
+                    else {"member_id": saved.get("member_id")}
+                )
+                member = None
+                wake_connected = False
+                owner = retirement = None
+            elif saved.get("member_id") and member is None:
+                member = saved["member_id"]
+        if member is not None:
+            scope = self._notices.canonical_member_scope(
+                self.state_profile, member, scope
+            )
+        self.revision += 1
+        session = Session(
+            binding,
+            scope,
+            self.revision,
+            kind=binding.harness,
+            member_id=member,
+            owner_id=owner,
+            retirement_generation=retirement,
+            unbound=unbound,
+            displaced_info=displaced_info,
+            binding_epoch=epoch,
+            wake_connected=wake_connected,
+            retryable_from_revision=self.revision if member is not None else None,
+            pending_bind=self._notices.pending_bind(
+                self._record_profile(
+                    (binding.harness_instance_id, binding.session_key)
+                ),
+                (binding.harness_instance_id, binding.session_key),
+            ),
+        )
+        if (
+            member is None
+            and not unbound
+            and session.pending_bind is None
+            and displaced_info is None
+            and not self._signed_in_console
+        ):
+            session.identity_ready.set()
+        self.sessions[session.identity] = session
+        if (
+            self._watching
+            and not unbound
+            and displaced_info is None
+            and self._start_session
+        ):
+            self._start_session(session)
+        return session
+
+    def advance_binding(self, session: Session) -> None:
+        self.revision += 1
+        session.revision = self.revision
+
+    def suspend_binding(
+        self, session: Session, *, inconsistent: bool = False, retryable: bool = True
+    ) -> None:
+        had_read_scope = (
+            session.identity_ready.is_set()
+            or session.retryable_from_revision is not None
+        )
+        if inconsistent or not retryable:
+            session.retryable_from_revision = None
+        elif (
+            session.identity_ready.is_set()
+            and session.member_id is not None
+            and session.retryable_from_revision is None
+        ):
+            session.retryable_from_revision = session.revision
+        changed = inconsistent and not session.inconsistent
+        if session.identity_ready.is_set() or session.inconsistent != inconsistent:
+            self.advance_binding(session)
+        session.inconsistent = inconsistent
+        session.identity_ready.clear()
+        session.presence_ready.clear()
+        session.inbox_changed.set()
+        if changed and self._on_invalidate_binding is not None:
+            self._on_invalidate_binding(session)
+        elif not retryable and had_read_scope and self._on_invalidate_rooms is not None:
+            self._on_invalidate_rooms(session, None)
+
+    def suspended(self, session: Session) -> bool:
+        return (
+            session.retirement_generation is not None
+            or session.identity in self.pending_retirements
+        )
+
+    @staticmethod
+    def retired_error() -> ClientError:
+        return ClientError("member_retired", "This TeamUp identity has been retired")
+
+    @staticmethod
+    def retirement_pending_error() -> ClientError:
+        return ClientError(
+            "retirement_pending",
+            "This TeamUp identity is awaiting retirement confirmation",
+        )
+
+    @staticmethod
+    def member_changed_error() -> ClientError:
+        return ClientError(
+            "member_identity_changed", "The approved TeamUp member has changed"
+        )
+
+    @staticmethod
+    def unbound_error() -> ClientError:
+        return ClientError(
+            "binding_unbound",
+            "This session has no active TeamUp member binding. Call "
+            "teamup_binding_status and teamup_connect_binding, or teamup_register.",
+        )
+
+    @staticmethod
+    def displaced_error(info: dict) -> ClientError:
+        holder_h = info.get("displaced_by_harness")
+        holder_s = info.get("displaced_by_session_key")
+        holder = (
+            f"{holder_h}/{holder_s}"
+            if holder_h and holder_s
+            else holder_s or holder_h or "another session"
+        )
+        return ClientError(
+            "binding_displaced",
+            f"Your TeamUp binding is disconnected and now belongs to {holder}. "
+            "Do NOT reconnect or attempt to reclaim this binding unless your human "
+            "user explicitly instructs you in a new prompt.",
+        )
+
+    def require_approved(self, session: Session) -> None:
+        if (
+            session.identity in self.retired
+            or session.identity in self.pending_retirements
+        ):
+            raise self.retired_error()
+        if session.retirement_generation is not None:
+            raise self.retirement_pending_error()
+        if self.sessions.get(session.identity) is not session:
+            raise ClientError("not_found", "Unknown or unapproved session")
+
+    def require_binding(self, session: Session, revision: int | None = None) -> None:
+        self.require_approved(session)
+        if session.displaced_info is not None:
+            raise self.displaced_error(session.displaced_info)
+        if session.unbound:
+            raise self.unbound_error()
+        if session.inconsistent:
+            raise self.member_changed_error()
+        if not session.identity_ready.is_set() or (
+            revision is not None and revision != session.revision
+        ):
+            raise unavailable()
+
+    def require_session_binding(
+        self, identity: tuple[str, str], revision: int | None = None
+    ) -> None:
+        session = self.sessions.get(identity)
+        if session is None:
+            raise ClientError("not_found", "Unknown or unapproved session")
+        self.require_binding(session, revision)
+
+    def is_static(self, identity: tuple[str, str]) -> bool:
+        return identity in self._static.values()
+
+    def install_harnesses(self) -> set[str]:
+        return set(self._install_harnesses)
+
+    def static_identities(self) -> dict[tuple[str, str], str]:
+        return dict.fromkeys(self._static.values(), "approved")
+
+    def static_harnesses(self) -> dict[tuple[str, str], str | None]:
+        return {
+            self._static[binding.binding_key]: binding.harness
+            for binding in self._static_bindings.values()
+        }
+
+    # Account & Member Verification -----------------------------------------
+
+    async def verify_account(self) -> str | None:
+        if not self._signed_in_console:
+            return None
+        async with self._account_verification:
+            if not self._account_verified:
+                self.account_owner = await self.verify_console_account()
+                self._account_verified = True
+        return self.account_owner
+
+    async def verify_console_account(
+        self, *, include_session_status: bool = False
+    ) -> str | None:
+        if not self._signed_in_console:
+            return None
+        return await console_account_owner(
+            self._upstream.request,
+            self.account_token,
+            include_session_status=include_session_status,
+        )
+
+    async def verify_session_owner(
+        self, session: Session, owner_id: str | None
+    ) -> None:
+        if (
+            self._signed_in_console
+            and owner_id is not None
+            and await self.verify_account() != owner_id
+        ):
+            self.suspend_binding(session, inconsistent=True)
+            raise self.member_changed_error()
+
+    async def confirm_member(
+        self, session: Session, profile: dict, owner_id: str | None = None
+    ) -> dict:
+        self.require_approved(session)
+        member_id = profile.get("member_id")
+        if not isinstance(member_id, str) or not is_uuid(member_id):
+            if session.member_id is not None:
+                self.suspend_binding(session, inconsistent=session.inconsistent)
+            raise unavailable()
+        member_id = member_id.lower()
+        if session.member_id is not None and session.member_id != member_id:
+            self.suspend_binding(session, inconsistent=True)
+            raise self.member_changed_error()
+        revision = session.revision
+        await self.verify_session_owner(session, owner_id or session.owner_id)
+        self.require_approved(session)
+        if session.displaced_info is not None:
+            raise self.displaced_error(session.displaced_info)
+        if session.unbound:
+            raise self.unbound_error()
+        if revision != session.revision:
+            raise unavailable()
+        if owner_id is not None:
+            if not is_string(owner_id, 256):
+                raise unavailable()
+            if session.owner_id is not None and session.owner_id != owner_id:
+                self.suspend_binding(session, inconsistent=True)
+                raise self.member_changed_error()
+        canonical_scope = self._notices.canonical_member_scope(
+            self.state_profile, member_id, session.scope
+        )
+        if canonical_scope != session.scope:
+            previous = self._notices.binding_member(session.scope)
+            if previous is not None and previous[0] != member_id:
+                self.suspend_binding(session, inconsistent=True)
+                raise self.member_changed_error()
+            self._notices.migrate_scope_rows(session.scope, canonical_scope)
+            session.scope = canonical_scope
+        if session.member_id is None or (
+            owner_id is not None and session.owner_id is None
+        ):
+            association = self._notices.confirm_binding_member(
+                session.scope, member_id, owner_id
+            )
+            session.member_id, session.owner_id, session.retirement_generation = (
+                association
+            )
+            self.require_approved(session)
+            session.retryable_from_revision = None
+            self.advance_binding(session)
+            if member_id != session.member_id or (
+                owner_id is not None and owner_id != session.owner_id
+            ):
+                self.suspend_binding(session, inconsistent=True)
+                raise self.member_changed_error()
+        self._notices.sync_member_wake_permission(
+            self.state_profile, member_id, *session.identity
+        )
+        if is_integer(profile.get("binding_epoch"), 1):
+            session.binding_epoch = int(profile["binding_epoch"])
+        if isinstance(profile.get("wake_connected"), bool):
+            session.wake_connected = profile["wake_connected"]
+        session.unbound = False
+        session.displaced_info = None
+        if session.inconsistent:
+            if self._on_invalidate_binding is not None:
+                self._on_invalidate_binding(session)
+            session.inconsistent = False
+        if not session.identity_ready.is_set():
+            session.notices_changed.set()
+            session.harness_changed.set()
+        session.identity_ready.set()
+        session.presence_ready.set()
+        return profile
+
+    async def _sync_displacement(
+        self, session: Session, sync_retirement: RetirementCheck
+    ) -> ClientError | None:
+        if await sync_retirement(session):
+            return self.retired_error()
+        return await self.reconcile_displacement(session)
+
+    async def reconcile_displacement(self, session: Session) -> ClientError | None:
+        """Check the stale credential's own receipt before changing local authority."""
+        if (
+            session.identity in self.retired
+            or session.identity in self.pending_retirements
+        ):
+            return self.retired_error()
+        if session.displaced_info is not None:
+            return self.displaced_error(session.displaced_info)
+        if session.unbound:
+            return self.unbound_error()
+        binding = session.binding
+        try:
+            info = await self._upstream.request(
+                "GET", "/members/me/displacement", binding.member_token
+            )
+        except ClientError as exc:
+            if exc.code == "member_retired":
+                return self.retired_error()
+            if exc.code in {"not_found", "not_registered", "unauthorized"}:
+                return None
+            raise
+        if (
+            self.sessions.get(session.identity) is not session
+            or session.identity in self.pending_retirements
+            or binding is not session.binding
+        ):
+            raise unavailable()
+        kind = info.get("kind")
+        member_id = info.get("member_id")
+        epoch = info.get("binding_epoch")
+        if (
+            kind not in {"released", "displaced"}
+            or not isinstance(member_id, str)
+            or not is_uuid(member_id)
+            or not is_integer(epoch, 1)
+            or session.member_id is not None
+            and (
+                session.member_id != member_id.lower() or epoch <= session.binding_epoch
+            )
+        ):
+            raise unavailable()
+        if kind == "released":
+            self._apply_local_unbound(session, member_id.lower(), epoch)
+            return self.unbound_error()
+        self._apply_local_displacement(session, info)
+        assert session.displaced_info is not None
+        return self.displaced_error(session.displaced_info)
+
+    def _detach(
+        self,
+        session: Session,
+        member_id: str,
+        epoch: int,
+        displacement: dict | None = None,
+    ) -> None:
+        # Store the old session's receipt and cancel its superseded retirement
+        # intent together. Room and delivery state still belongs to the member.
+        self._notices.save_session_member_binding(
+            self._record_profile(session.identity),
+            session.identity,
+            member_id=member_id,
+            member_token=session.binding.member_token,
+            scope=session.scope,
+            binding_epoch=epoch,
+            wake_connected=False,
+            state="displaced" if displacement is not None else "unbound",
+            displaced_by=json.dumps(displacement) if displacement is not None else None,
+            canceled_retirement=session.retirement_generation,
+        )
+        session.unbound = displacement is None
+        session.displaced_info = displacement
+        session.wake_connected = session.inconsistent = session.reconcile_hold = False
+        session.binding_epoch = epoch
+        session.retryable_from_revision = None
+        self.advance_binding(session)
+        session.identity_ready.clear()
+        session.presence_ready.clear()
+        session.inbox_changed.set()
+        session.harness_changed.set()
+        if session.member_id is not None and self._on_invalidate_rooms is not None:
+            self._on_invalidate_rooms(session, None)
+        session.member_id = session.owner_id = session.retirement_generation = None
+        if self._stop_session is not None:
+            self._stop_session(session)
+
+    def _apply_local_unbound(
+        self, session: Session, member_id: str, binding_epoch: int
+    ) -> None:
+        self._detach(session, member_id, binding_epoch)
+        self._emit(
+            BindingTransition(
+                "released", member_id, session.scope, binding_epoch, session.identity
+            )
+        )
+
+    def _apply_local_displacement(self, session: Session, info: dict) -> None:
+        member_id = str(info["member_id"]).lower()
+        epoch = info["binding_epoch"]
+        if (
+            session.displaced_info is not None
+            and session.displaced_info.get("member_id") == member_id
+            and session.displaced_info.get("binding_epoch") == epoch
+        ):
+            return
+        name = str(info.get("name") or info.get("role_description") or member_id)
+        payload = {
+            "member_id": member_id,
+            "member_name": name,
+            "binding_epoch": epoch,
+            "displaced_by_harness": info.get("displaced_by_harness"),
+            "displaced_by_session_key": info.get("displaced_by_session_key"),
+            "cooldown_until": info.get("cooldown_until"),
+            "cooldown_remaining_seconds": int(
+                info.get("cooldown_remaining_seconds") or 0
+            ),
+            "message": self.displaced_error(info).message,
+        }
+        notice = DisplacedNotice(
+            identity=session.identity,
+            scope=session.scope,
+            member_id=member_id,
+            member_name=name,
+            displaced_by_harness=info.get("displaced_by_harness"),
+            displaced_by_session_key=info.get("displaced_by_session_key"),
+            lease=self.leases.get(session.identity),
+            cooldown_remaining_seconds=payload["cooldown_remaining_seconds"],
+        )
+        self._detach(session, member_id, epoch, payload)
+        self._emit(
+            BindingTransition(
+                "displaced",
+                member_id,
+                session.scope,
+                epoch,
+                session.identity,
+                displaced=notice,
+            )
+        )
+
+    async def read_member(
+        self,
+        session: Session,
+        sync_retirement: Callable[[Session], Awaitable[bool]],
+    ) -> dict:
+        self.require_approved(session)
+        if session.pending_bind is not None:
+            recovered = await self._recover_bind(session)
+            if recovered is not None:
+                return recovered
+        if session.displaced_info is not None:
+            raise self.displaced_error(session.displaced_info)
+        if session.unbound:
+            raise self.unbound_error()
+        binding = session.binding
+        try:
+            profile = await self._upstream.request(
+                "GET",
+                "/members/me",
+                session.binding.member_token,
+                query={"include_owner": "true", "include_binding": "true"},
+            )
+        except ClientError as exc:
+            self.require_approved(session)
+            if exc.code in {"not_registered", "unauthorized"}:
+                resolved = await self._sync_displacement(session, sync_retirement)
+                if resolved is not None:
+                    raise resolved from None
+                self.require_approved(session)
+                if session.member_id is not None:
+                    self.suspend_binding(session, inconsistent=True)
+                    raise self.member_changed_error() from None
+            elif session.member_id is not None and not session.inconsistent:
+                self.suspend_binding(session, retryable=exc.code == "unavailable")
+            raise
+        self.require_approved(session)
+        if (
+            binding is not session.binding
+            or session.unbound
+            or session.displaced_info is not None
+        ):
+            raise self.member_changed_error()
+        owner_id = profile.get("owner_id")
+        if ("owner_id" in profile or self.account_owner is not None) and not is_string(
+            owner_id, 256
+        ):
+            self.suspend_binding(session, inconsistent=session.inconsistent)
+            raise unavailable()
+        cleaned = dict(profile)
+        cleaned.pop("owner_id", None)
+        confirmed = await self.confirm_member(session, cleaned, owner_id)
+        if (
+            "binding_pinned" in profile
+            and (
+                profile["binding_pinned"] is None
+                or self.is_static(session.identity)
+                and not profile["binding_pinned"]
+            )
+            and self.account_token
+        ):
+            # An upgraded Server pins unknown legacy bindings until their original
+            # authenticated Client confirms the original session and credential.
+            try:
+                await self._upstream.request(
+                    "POST",
+                    "/members",
+                    self.account_token,
+                    body={
+                        "member_token": binding.member_token,
+                        "session_key": binding.session_key,
+                        "harness_instance_id": binding.harness_instance_id,
+                        "role_description": profile["role_description"],
+                        "binding_pinned": self.is_static(session.identity),
+                    },
+                    member_auth=False,
+                )
+            except ClientError as exc:
+                if exc.code != "unauthorized":
+                    raise
+        if session.reconcile_hold:
+            session.reconcile_hold = False
+            self._transition(session, "verified")
+        return confirmed
+
+    async def verify_member(
+        self,
+        session: Session,
+        sync_retirement: Callable[[Session], Awaitable[bool]],
+    ) -> dict:
+        async with session.verification:
+            try:
+                return await self.read_member(session, sync_retirement)
+            except (OSError, sqlite3.Error):
+                self.require_approved(session)
+                if session.member_id is not None and not session.inconsistent:
+                    self.suspend_binding(session)
+                raise
+
+    async def verify_session_member(self, identity: tuple[str, str]) -> dict:
+        session = self.sessions.get(identity)
+        if session is None or self._sync_retirement is None:
+            raise unavailable()
+        return await self.verify_member(session, self._sync_retirement)
+
+    async def register(
+        self, session: Session, params: dict, *, passive: bool = False
+    ) -> dict:
+        check = self._sync_retirement
+        if check is None:
+            raise unavailable()
+        async with self._binding_changes, session.verification:
+            try:
+                profile = await self.read_member(session, check)
+            except ClientError as exc:
+                if exc.code == "binding_unbound" and not passive:
+                    self.reset_unbound_session_for_enroll(session)
+                elif exc.code not in {"not_registered", "unauthorized"}:
+                    raise
+                self.require_approved(session)
+                if session.pending_bind is not None:
+                    raise unavailable()
+                if not self.registration_token:
+                    raise ClientError(
+                        "unauthorized", "Sign in to register this binding"
+                    )
+                binding = session.binding
+                owner_id = await self.verify_account()
+                self.require_approved(session)
+                body = {
+                    **params,
+                    "harness_instance_id": binding.harness_instance_id,
+                    "session_key": binding.session_key,
+                    "member_token": binding.member_token,
+                }
+                try:
+                    profile = await self._upstream.request(
+                        "POST",
+                        "/members",
+                        self.registration_token,
+                        body={
+                            **body,
+                            "binding_pinned": self.is_static(session.identity),
+                        },
+                        member_auth=False,
+                    )
+                except ClientError as err:
+                    if err.code == "member_retired":
+                        await check(session)
+                    if err.code != "invalid_request":
+                        raise
+                    # Earlier Servers do not recognize the pin flag. They also
+                    # have no takeover route. Upon upgrade they default to pinned.
+                    profile = await self._upstream.request(
+                        "POST",
+                        "/members",
+                        self.registration_token,
+                        body=body,
+                        member_auth=False,
+                    )
+                profile = await self.confirm_member(session, profile, owner_id)
+            if (
+                self._watching
+                and not session.workers
+                and self._start_session is not None
+            ):
+                self._start_session(session)
+            session.registered.set()
+            return {k: v for k, v in profile.items() if k not in BINDING_FIELDS}
+
+    # Caller Resolution & Leases --------------------------------------------
+
+    def identity(self, key: str, session_ref: dict | None):
+        if identity := self._static.get(key):
+            binding = self._static_bindings[key]
+            declared_mismatch = False
+            if session_ref is not None and binding.harness is not None:
+                expected_id = identity[1]
+                actual_id = session_ref["id"]
+                if binding.harness in {"codex", "antigravity", "dsh"}:
+                    expected_id, actual_id = expected_id.lower(), actual_id.lower()
+                declared_mismatch = (
+                    session_ref["kind"] != binding.harness or actual_id != expected_id
+                )
+            if session_ref is not None and (
+                session_ref["kind"] == "claude-code"
+                and session_ref["id"] != identity[1]
+                or declared_mismatch
+            ):
+                raise ClientError(
+                    "unauthorized",
+                    "This static binding belongs to a different harness session. "
+                    "Configure a per-session install with teamup-client init-install.",
+                )
+            return identity, None
+        install = self._installs.get(key)
+        if install is None:
+            raise ClientError("unauthorized", "Unknown local binding")
+        if session_ref is None:
+            raise ClientError(
+                "invalid_request", "This install needs a session ID from its harness"
+            )
+        identity = (install.harness_instance_id, session_ref["id"])
+        if (
+            session_ref["kind"] == "codex"
+            and (static := self._codex_static.get((identity[0], identity[1].lower())))
+            and identity not in self.retired
+            and self._notices.session(*identity) is None
+        ):
+            return static, None
+        return identity, install
+
+    def identify(self, identity: tuple[str, str], kind: str) -> None:
+        session = self.sessions.get(identity)
+        if session is None:
+            return
+        if session.kind is not None and session.kind != kind:
+            raise ClientError("unauthorized", "The session harness kind has changed")
+        if session.kind is None:
+            session.kind = kind
+            session.harness_changed.set()
+            session.reachability_changed.set()
+
+    async def resolve(
+        self, identity: tuple[str, str], install, session_ref: dict | None
+    ) -> Session:
+        if install is None:
+            if identity not in self.sessions:
+                raise ClientError("unauthorized", "Unknown or inactive static session")
+            if session_ref is not None:
+                self.identify(identity, session_ref["kind"])
+                if session_ref["kind"] in PERSISTED_LEASE_KINDS:
+                    self.set_lease(
+                        identity, Lease(session_ref["kind"], session_ref["id"])
+                    )
+            return self.sessions[identity]
+        assert session_ref is not None
+        self.identify(identity, session_ref["kind"])
+        row = self._notices.session(*identity)
+        if row is not None and row["harness"] not in (None, session_ref["kind"]):
+            raise ClientError("unauthorized", "The session harness kind has changed")
+        if row is None:
+            state = "approved" if install.auto_approve else "pending"
+            row = self._notices.add_session(
+                *identity, secrets.token_urlsafe(32), state, session_ref["kind"]
+            )
+            if row["state"] == "pending":
+                await self._notifier.show(
+                    "A new agent session asks to join TeamUp",
+                    identity[0],
+                    "Approve: teamup-client sessions --config <path> approve "
+                    f"{identity[0]} {identity[1]}",
+                )
+                row = self._notices.session(*identity) or row
+        elif row["harness"] is None:
+            self._notices.set_session_harness(*identity, session_ref["kind"])
+            row["harness"] = session_ref["kind"]
+        if row["state"] == "rejected":
+            raise ClientError("unauthorized", "The owner declined this session")
+        if session_ref["kind"] in PERSISTED_LEASE_KINDS:
+            self.set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
+        if row["state"] == "pending":
+            raise ClientError(
+                "session_pending",
+                "Ask the owner to run: teamup-client sessions --config <path> "
+                f"approve {identity[0]} {identity[1]}",
+            )
+        return self.sessions.get(identity) or self._add_session(
+            self._session_binding(row),
+            self._notices.session_member_binding(self.state_profile, identity),
+        )
+
+    def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
+        self.identify(identity, lease.kind)
+        if lease.kind not in PERSISTED_LEASE_KINDS or lease.token is not None:
+            self._notices.delete_session_lease(*identity)
+        current = self.leases.get(identity)
+        if (
+            current is not None
+            and (current.kind, current.address) == (lease.kind, lease.address)
+            and current.token == lease.token
+        ):
+            return current
+        if lease.kind in PERSISTED_LEASE_KINDS and lease.token is None:
+            self._notices.set_session_lease(*identity, lease.kind, lease.address)
+        self.leases[identity] = lease
+        if session := self.sessions.get(identity):
+            session.harness_changed.set()
+            session.reachability_changed.set()
+        return lease
+
+    def attach(
+        self, key: str, session_ref: dict | None, params: dict
+    ) -> Callable[[], None]:
+        if not (
+            session_ref is not None
+            and session_ref["kind"] == "claude-code"
+            and set(params) == {"address", "token"}
+            and TOKEN(params["token"])
+            and owned_socket(params["address"])
+        ):
+            raise ClientError("invalid_request", "Invalid session attachment")
+        identity, _ = self.identity(key, session_ref)
+        session = self.sessions.get(identity)
+        if identity in self.retired or identity in self.pending_retirements:
+            raise self.retired_error()
+        if session is not None and session.retirement_generation is not None:
+            raise self.retirement_pending_error()
+        if session is not None and session.inconsistent:
+            raise self.member_changed_error()
+        self.identify(identity, session_ref["kind"])
+        lease = self.set_lease(
+            identity, Lease("claude-code", params["address"], params["token"])
+        )
+
+        def release() -> None:
+            if self.leases.get(identity) is lease:
+                del self.leases[identity]
+                if active := self.sessions.get(identity):
+                    active.reachability_changed.set()
+
+        return release
+
+    # BindingView Implementation (consumed by DeliveryManager) ---------------
+
+    def wake_supported(self, session: Session) -> bool:
+        return session.kind is not None and self._drivers.get(session.kind) is not None
+
+    def wake_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
+        session = self.sessions.get(identity)
+        if (
+            session is None
+            or self.suspended(session)
+            or session.unbound
+            or session.displaced_info is not None
+            or not session.wake_connected
+            or not session.identity_ready.is_set()
+            or not self.wake_supported(session)
+        ):
+            return False
+        allowed = self._notices.wake(
+            *identity,
+            server_url=self.state_profile,
+            member_id=session.member_id,
+        )
+        if allowed is None:
+            return self._signed_in_console and self._notices.console_wake_enabled()
+        return notice["room_id"] in allowed["rooms"] and (
+            not allowed["senders"] or notice["sender_member_id"] in allowed["senders"]
+        )
+
+    def catch_up_permitted(
+        self, identity: tuple[str, str], room_id: str, drivers: dict
+    ) -> bool:
+        session = self.sessions.get(identity)
+        if session is None or session.unbound or session.displaced_info is not None:
+            return False
+        if not session.wake_connected:
+            return False
+        if session.kind is None:
+            if not drivers:
+                return False
+        elif drivers.get(session.kind) is None:
+            return False
+        allowed = self._notices.wake(
+            *identity,
+            server_url=self.state_profile,
+            member_id=session.member_id,
+        )
+        if allowed is None:
+            return self._signed_in_console and self._notices.console_wake_enabled()
+        return room_id in allowed["rooms"] and not allowed["senders"]
+
+    def wake_target(self, identity: tuple[str, str]) -> WakeTarget | None:
+        session = self.sessions.get(identity)
+        if session is None or self.suspended(session):
+            return None
+        return WakeTarget(
+            identity=identity,
+            member_id=session.member_id,
+            member_token=session.binding.member_token,
+            scope=session.scope,
+            revision=session.revision,
+            binding_epoch=session.binding_epoch,
+            wake_connected=session.wake_connected
+            and not session.unbound
+            and session.displaced_info is None,
+            lease=self.leases.get(identity),
+            session_kind=session.kind,
+        )
+
+    def record_wake_outcome(self, identity: tuple[str, str], outcome: str) -> None:
+        session = self.sessions.get(identity)
+        if session is not None:
+            session.wake_outcomes.record(asyncio.get_running_loop().time(), outcome)
+            session.reachability_changed.set()
+
+    def reachability(self, session: Session) -> dict:
+        if (
+            not session.wake_connected
+            or session.unbound
+            or session.displaced_info is not None
+        ):
+            return {"state": "disabled", "rooms": []}
+        lease = self.leases.get(session.identity)
+        return reachability_report(
+            permission=self._notices.wake(
+                *session.identity,
+                server_url=self.state_profile,
+                member_id=session.member_id,
+            ),
+            default_enabled=self._signed_in_console
+            and self._notices.console_wake_enabled(),
+            driver_attached=lease is not None
+            and self._drivers.get(lease.kind) is not None,
+            failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
+        )
+
+    # Swappable Member & Wake Binding Operations ----------------------------
+
+    def reset_unbound_session_for_enroll(self, session: Session) -> None:
+        """Prepare a previously released/displaced dynamic session to enroll a new member."""
+        if session.displaced_info is not None:
+            raise self.displaced_error(session.displaced_info)
+        if not session.unbound:
+            return
+        if self.is_static(session.identity):
+            raise self.unbound_error()
+        fresh_token = secrets.token_urlsafe(32)
+        updated_binding = Binding(
+            binding_key=session.binding.binding_key,
+            member_token=fresh_token,
+            harness_instance_id=session.binding.harness_instance_id,
+            session_key=session.binding.session_key,
+            codex_install=session.binding.codex_install,
+            harness=session.binding.harness,
+        )
+        session.binding = updated_binding
+        session.scope = binding_scope(self.state_profile, updated_binding)
+        session.member_id = None
+        session.owner_id = None
+        session.unbound = False
+        session.displaced_info = None
+        session.wake_connected = True
+        session.binding_epoch = 1
+        self._notices.save_session_member_binding(
+            self._record_profile(session.identity),
+            session.identity,
+            member_id=None,
+            member_token=fresh_token,
+            scope=session.scope,
+            binding_epoch=1,
+            wake_connected=True,
+            state="bound",
+        )
+        if self._watching and not session.workers and self._start_session is not None:
+            self._start_session(session)
+
+    async def binding_status(
+        self,
+        session: Session,
+        sync_retirement: Callable[[Session], Awaitable[bool]],
+    ) -> dict:
+        bound_member = None
+        self.require_approved(session)
+        if session.pending_bind is not None or not (
+            session.unbound or session.displaced_info is not None
+        ):
+            try:
+                profile = await self.verify_member(session, sync_retirement)
+                bound_member = {
+                    **profile,
+                    "binding_epoch": session.binding_epoch,
+                }
+            except ClientError as exc:
+                if exc.code not in {
+                    "not_registered",
+                    "binding_unbound",
+                    "binding_displaced",
+                }:
+                    raise
+        account_members: list[dict] = []
+        if self.account_token is not None:
+            listing = await self._upstream.request(
+                "GET",
+                "/account/members",
+                self.account_token,
+                member_auth=False,
+            )
+            if isinstance(listing.get("members"), list):
+                account_members = listing["members"]
+        state = (
+            "displaced"
+            if session.displaced_info is not None
+            else ("bound" if bound_member is not None else "unbound")
+        )
+        return {
+            "session": {
+                "harness_instance_id": session.identity[0],
+                "session_key": session.identity[1],
+                "harness": session.kind,
+            },
+            "state": state,
+            "bound_member": bound_member,
+            "wake_connected": bool(bound_member is not None and session.wake_connected),
+            "wake_capable": self.wake_supported(session),
+            "displaced_by": session.displaced_info,
+            "account_members": account_members,
+        }
+
+    def _account_bearer(self, session: Session, owner: bool) -> str:
+        self.require_approved(session)
+        if self.account_token is None:
+            raise ClientError(
+                "unauthorized",
+                "Sign in with a TeamUp account to change member bindings",
+            )
+        if self.is_static(session.identity) and not owner:
+            raise ClientError(
+                "binding_pinned",
+                "Only the Client owner can change a configured static binding",
+            )
+        return self.account_token
+
+    def _transition(self, session: Session, kind: str) -> None:
+        if session.member_id is not None:
+            self._emit(
+                BindingTransition(
+                    kind=kind,
+                    member_id=session.member_id,
+                    scope=session.scope,
+                    binding_epoch=session.binding_epoch,
+                    identity=session.identity,
+                    previous_lease=self.leases.get(session.identity),
+                )
+            )
+        session.harness_changed.set()
+        session.reachability_changed.set()
+
+    async def _hold(self, session: Session) -> None:
+        target = self.wake_target(session.identity)
+        self._transition(session, "hold")
+        if self._pre_unbind_hook is not None and target is not None:
+            await self._pre_unbind_hook(target)
+
+    async def _restore_after_rejection(self, session, check, failure) -> None:
+        # Outstanding transport failures must be reconciled by the next member
+        # verification. A rejection can usually restore the incumbent at once.
+        session.reconcile_hold = True
+        if isinstance(failure, ClientError) and failure.code != "unavailable":
+            with suppress(ClientError, OSError):
+                await self.read_member(session, check)
+
+    async def _recover_bind(
+        self, session: Session, expected_epoch: int | None = None
+    ) -> dict | None:
+        intent = session.pending_bind
+        if intent is None:
+            return None
+        target_id, token = intent
+        try:
+            profile = await self._upstream.request(
+                "GET",
+                "/members/me",
+                token,
+                query={"include_owner": "true", "include_binding": "true"},
+            )
+        except ClientError as exc:
+            if exc.code not in {"not_registered", "unauthorized"}:
+                raise
+            try:
+                receipt = await self._upstream.request(
+                    "GET", "/members/me/displacement", token
+                )
+            except ClientError as lookup:
+                if lookup.code in {"not_registered", "unauthorized", "not_found"}:
+                    return None
+                raise
+            if receipt.get("member_id") == target_id and receipt.get("kind") in {
+                "released",
+                "displaced",
+            }:
+                self.require_approved(session)
+                if session.pending_bind != intent or not is_integer(
+                    receipt.get("binding_epoch"), 1
+                ):
+                    raise unavailable()
+                session.binding = replace(session.binding, member_token=token)
+                session.scope = self._notices.canonical_member_scope(
+                    self.state_profile,
+                    target_id,
+                    binding_scope(self.state_profile, session.binding),
+                )
+                if receipt["kind"] == "displaced":
+                    self._apply_local_displacement(session, receipt)
+                else:
+                    self._apply_local_unbound(
+                        session, target_id, receipt["binding_epoch"]
+                    )
+                self._clear_intent(session, token)
+            return None
+        epoch = profile.get("binding_epoch")
+        if (
+            profile.get("member_id") != target_id
+            or not is_integer(epoch, 1)
+            or expected_epoch is not None
+            and epoch != expected_epoch
+            or not isinstance(profile.get("wake_connected"), bool)
+            or not is_string(profile.get("owner_id"), 256)
+            or (
+                "bound_harness" in profile
+                and profile["bound_harness"] != session.identity[0]
+            )
+            or (
+                "bound_session_key" in profile
+                and profile["bound_session_key"] != session.identity[1]
+            )
+        ):
+            raise self.member_changed_error()
+        await self.verify_session_owner(session, profile["owner_id"])
+        self.require_approved(session)
+        if session.pending_bind != intent:
+            raise unavailable()
+        previous_token = session.binding.member_token
+        same_actor = (
+            previous_token == token
+            and session.member_id == target_id
+            and session.binding_epoch == epoch
+            and not session.unbound
+            and session.displaced_info is None
+        )
+        binding = (
+            session.binding
+            if previous_token == token
+            else replace(session.binding, member_token=token)
+        )
+        # The old scope may still own another member's DMs, room permissions and
+        # unread mentions. Only a fresh credential or this member's own stored
+        # canonical scope may select the successor's feed.
+        scope = self._notices.canonical_member_scope(
+            self.state_profile,
+            target_id,
+            binding_scope(self.state_profile, binding),
+        )
+        association = self._notices.binding_member(scope)
+        # An authenticated, newly issued credential proves a prior holder's
+        # pending retirement lost the race. Its installation may no longer be
+        # configured here to observe the displacement itself.
+        canceled = (
+            association[2]
+            if association and not same_actor and previous_token != token
+            else None
+        )
+        self._notices.save_session_member_binding(
+            self._record_profile(session.identity),
+            session.identity,
+            member_id=target_id,
+            member_token=token,
+            scope=scope,
+            binding_epoch=epoch,
+            wake_connected=profile["wake_connected"],
+            canceled_retirement=canceled,
+        )
+        if same_actor:
+            # An idempotent retry must leave the captured binding object and
+            # the worker revision usable by active SSE/console requests.
+            was_connected = session.wake_connected
+            confirmed = await self.confirm_member(session, profile, profile["owner_id"])
+            self._clear_intent(session, token)
+            if was_connected != session.wake_connected or session.reconcile_hold:
+                session.reconcile_hold = False
+                self._transition(
+                    session, "verified" if session.wake_connected else "wake_changed"
+                )
+            return confirmed
+        session.binding, session.scope = binding, scope
+        session.identity_ready.clear()
+        session.unbound = False
+        session.displaced_info = None
+        session.member_id = session.owner_id = session.retirement_generation = None
+        session.inconsistent = False
+        self.advance_binding(session)
+        self._emit(BindingTransition("hold", target_id, scope, epoch, session.identity))
+        confirmed = await self.confirm_member(session, profile, profile["owner_id"])
+        self._clear_intent(session, token)
+        session.reconcile_hold = False
+        if (
+            self._stop_session is not None
+            and previous_token != token
+            and session.workers
+        ):
+            self._stop_session(session)
+        if self._watching and self._start_session is not None and not session.workers:
+            self._start_session(session)
+        session.registered.set()
+        session.inbox_changed.set()
+        self._transition(session, "verified")
+        return confirmed
+
+    def _clear_intent(self, session: Session, token: str) -> None:
+        self._notices.forget_bind(
+            self._record_profile(session.identity), session.identity, token
+        )
+        session.pending_bind = None
+
+    async def release_binding(
+        self,
+        session: Session,
+        sync_retirement: RetirementCheck,
+        *,
+        owner: bool = False,
+        owner_override: bool = False,
+    ) -> dict:
+        async with self._binding_changes, session.verification:
+            account = self._account_bearer(session, owner)
+            if owner_override and not owner:
+                raise ClientError(
+                    "unauthorized", "Only the Client owner may override a cooldown"
+                )
+            try:
+                await self.read_member(session, sync_retirement)
+            except ClientError as exc:
+                if exc.code == "not_registered":
+                    raise self.unbound_error() from None
+                raise
+            self.require_binding(session)
+            member_id = session.member_id
+            assert member_id is not None
+            # Owner release targets the captured epoch to prevent a delayed CLI
+            # action from releasing a different session after another handoff.
+            body: dict
+            if owner:
+                route = f"/account/members/{member_id}/release"
+                body = {
+                    "binding_epoch": session.binding_epoch,
+                    "owner_override": owner_override,
+                }
+            else:
+                route = "/members/me/release"
+                body = {"member_token": session.binding.member_token}
+            try:
+                await self._hold(session)
+                receipt = await self._upstream.request(
+                    "POST", route, account, member_auth=False, body=body
+                )
+                epoch = receipt.get("binding_epoch")
+                if (
+                    receipt.get("member_id") != member_id
+                    or receipt.get("released") is not True
+                    or not is_integer(epoch, 1)
+                ):
+                    raise unavailable()
+            except (ClientError, OSError, asyncio.CancelledError) as exc:
+                await self._restore_after_rejection(session, sync_retirement, exc)
+                raise
+            self._apply_local_unbound(session, member_id, epoch)
+            return receipt
+
+    async def connect_binding(
+        self,
+        session: Session,
+        member_id: str,
+        sync_retirement: RetirementCheck,
+        *,
+        force: bool = False,
+        connect_wake: bool = True,
+        owner: bool = False,
+        owner_override: bool = False,
+    ) -> dict:
+        async with self._binding_changes, session.verification:
+            account = self._account_bearer(session, owner)
+            if owner_override and not owner:
+                raise ClientError(
+                    "unauthorized", "Only the Client owner may override a cooldown"
+                )
+            target_id = member_id.lower()
+            if session.pending_bind is not None:
+                # The original request may have succeeded and then lost its
+                # binding to a newer transfer. A retry must deliver that receipt
+                # instead of creating fresh credentials and stealing it back.
+                recovered = await self._recover_bind(session)
+                if recovered is None and session.pending_bind is None:
+                    if session.displaced_info is not None:
+                        raise self.displaced_error(session.displaced_info)
+                    raise self.unbound_error()
+            if (
+                session.pending_bind is not None
+                and session.pending_bind[0] != target_id
+            ):
+                raise ClientError(
+                    "conflict", "Reconcile the outstanding binding change first"
+                )
+            if not session.unbound and session.displaced_info is None:
+                try:
+                    await self.read_member(session, sync_retirement)
+                except ClientError as exc:
+                    if exc.code not in {
+                        "not_registered",
+                        "binding_unbound",
+                    }:
+                        raise
+            if session.member_id not in (None, target_id):
+                raise ClientError(
+                    "conflict",
+                    "Release the current member before binding a different member",
+                )
+            incumbent = next(
+                (
+                    other
+                    for other in self.sessions.values()
+                    if other is not session and other.member_id == target_id
+                ),
+                None,
+            )
+            # The Server owns exclusivity. A cached incumbent can have already
+            # released or been displaced on another machine.
+            if session.pending_bind is None:
+                candidate = (
+                    session.binding.member_token
+                    if session.member_id == target_id
+                    else secrets.token_urlsafe(32)
+                )
+                session.pending_bind = self._notices.start_bind(
+                    self._record_profile(session.identity),
+                    session.identity,
+                    target_id,
+                    candidate,
+                )
+            assert session.pending_bind is not None
+            pending_id, token = session.pending_bind
+            if pending_id != target_id:
+                raise ClientError(
+                    "conflict", "Reconcile the outstanding binding change first"
+                )
+            held = incumbent if force else None
+            if (
+                session.member_id == target_id
+                and session.wake_connected
+                and not connect_wake
+            ):
+                held = session
+            body = {
+                "harness_instance_id": session.identity[0],
+                "session_key": session.identity[1],
+                "member_token": token,
+                "force": force,
+                "connect_wake": connect_wake,
+            }
+            path = f"/members/{target_id}/bind"
+            if owner:
+                path = f"/account/members/{target_id}/bind"
+                body.update(
+                    owner_override=owner_override,
+                    binding_pinned=self.is_static(session.identity),
+                )
+            try:
+                if held is not None:
+                    await self._hold(held)
+                result = await self._upstream.request(
+                    "POST", path, account, body=body, member_auth=False
+                )
+            except (ClientError, OSError, asyncio.CancelledError) as exc:
+                if isinstance(exc, ClientError) and exc.code != "unavailable":
+                    self._clear_intent(session, token)
+                if held is not None:
+                    await self._restore_after_rejection(held, sync_retirement, exc)
+                raise
+            epoch = result.get("binding_epoch")
+            if result.get("member_id") != target_id or not is_integer(epoch, 1):
+                raise unavailable()
+            if incumbent is not None:
+                # Inspect the incumbent token; never invent a displacement if
+                # the Server reports an idempotent retry or a voluntary release.
+                with suppress(ClientError, OSError):
+                    await self._sync_displacement(incumbent, sync_retirement)
+            if await self._recover_bind(session, epoch) is None:
+                raise unavailable()
+            return result
+
+    async def set_wake_connected(
+        self, session: Session, connected: bool, sync_retirement: RetirementCheck
+    ) -> dict:
+        async with self._binding_changes, session.verification:
+            await self.read_member(session, sync_retirement)
+            self.require_binding(session)
+            try:
+                if not connected:
+                    await self._hold(session)
+                receipt = await self._upstream.request(
+                    "POST",
+                    "/members/me/wake",
+                    session.binding.member_token,
+                    body={"connected": connected},
+                )
+                if (
+                    receipt.get("member_id") != session.member_id
+                    or receipt.get("binding_epoch") != session.binding_epoch
+                    or receipt.get("wake_connected") is not connected
+                ):
+                    raise unavailable()
+            except (ClientError, OSError, asyncio.CancelledError) as exc:
+                await self._restore_after_rejection(session, sync_retirement, exc)
+                raise
+            session.wake_connected = connected
+            self._notices.save_session_member_binding(
+                self._record_profile(session.identity),
+                session.identity,
+                member_id=session.member_id,
+                member_token=session.binding.member_token,
+                scope=session.scope,
+                binding_epoch=session.binding_epoch,
+                wake_connected=connected,
+            )
+            self._transition(session, "verified" if connected else "wake_changed")
+            return receipt
+
+    @staticmethod
+    def _retirement_receipt(profile):
+        return {
+            "member_id": profile["member_id"],
+            "role_description": profile["role_description"],
+            "retired": True,
+        }
+
+    def archive_session(self, session, receipt):
+        if not (
+            receipt.get("retired") is True
+            and is_uuid(receipt.get("member_id"))
+            and ROLE(receipt.get("role_description"))
+        ):
+            raise unavailable()
+        if (
+            session.member_id is not None
+            and receipt["member_id"].lower() != session.member_id
+        ):
+            self.suspend_binding(session, inconsistent=True)
+            raise self.member_changed_error()
+        if session.retirement_generation is not None and (
+            receipt.get("server_generation") != session.retirement_generation
+        ):
+            raise unavailable()
+        identity = session.identity
+        if identity not in self.retired:
+            lease = self.leases.get(identity)
+            harness = lease.kind if lease else identity[0]
+            self.pending_retirements[identity] = session, receipt
+            self.suspend_binding(session)
+            if self._on_invalidate_binding is not None:
+                self._on_invalidate_binding(session)
+            self._notices.retire_session(
+                self.state_profile, identity, session.scope, harness, receipt
+            )
+            del self.pending_retirements[identity]
+            self.leases.pop(identity, None)
+            self.retired[identity] = {
+                **self._retirement_receipt(receipt),
+                "scope": session.scope,
+                "harness": harness,
+                "owner_id": session.owner_id,
+            }
+            active = self.sessions.pop(identity, None)
+            if active is not None and self._stop_session is not None:
+                self._stop_session(active)
+        return self._retirement_receipt(receipt)
+
+    def begin_retirement(self, session: Session, generation: str) -> None:
+        association = self._notices.begin_retirement(
+            session.scope, session.member_id, generation
+        )
+        if association != (session.member_id, session.owner_id, generation):
+            raise unavailable()
+        session.retirement_generation = generation
+        self.suspend_binding(session)
+        if self._on_invalidate_rooms is not None:
+            self._on_invalidate_rooms(session, None)
+
+    def decide_session(self, identity: tuple[str, str], state: str) -> dict:
+        if identity[0] not in self._install_harnesses:
+            raise ClientError("not_found", "Unknown session")
+        session = self.sessions.get(identity)
+        if (
+            state == "rejected"
+            and session is not None
+            and self._on_invalidate_binding is not None
+        ):
+            self._on_invalidate_binding(session)
+        if not self._notices.decide_session(*identity, state):
+            raise ClientError("not_found", "Unknown session")
+        if state == "approved" and session is None:
+            row = self._notices.session(*identity)
+            self._add_session(
+                self._session_binding(row),
+                self._notices.session_member_binding(self.state_profile, identity),
+            )
+        elif state == "rejected":
+            self.leases.pop(identity, None)
+            self._notices.delete_session_lease(*identity)
+            active = self.sessions.pop(identity, None)
+            if active is not None and self._stop_session is not None:
+                self._stop_session(active)
+        return {"state": state}
+
+    def set_wake_permissions(self, identity: tuple[str, str], rooms, senders) -> dict:
+        session = self.sessions.get(identity)
+        if session is None:
+            raise ClientError("not_found", "Unknown or unapproved session")
+        self.require_approved(session)
+        if rooms and not self.wake_supported(session):
+            raise ClientError(
+                "wake_unsupported",
+                "This session has no identified, configured wake driver; notifications remain available through teamup_notifications",
+            )
+        self._notices.set_wake(
+            *identity,
+            rooms,
+            senders,
+            server_url=self.state_profile,
+            member_id=session.member_id,
+        )
+        self._transition(session, "wake_changed")
+        return {"rooms": sorted(rooms), "senders": sorted(senders)}
+
+    # Console Helpers -------------------------------------------------------
+
+    @staticmethod
+    def console_id(identity: tuple[str, str]) -> str:
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def console_session(self, session_id: str) -> Session | None:
+        return next(
+            (
+                session
+                for identity, session in self.sessions.items()
+                if self.console_id(identity) == session_id
+            ),
+            None,
+        )
+
+    def binding_snapshot(self, session: Session) -> ConfirmedBinding:
+        assert session.member_id is not None
+        return ConfirmedBinding(
+            self.console_id(session.identity),
+            session.member_id,
+            session.binding.member_token,
+            session.scope,
+            session.revision,
+            self.server_profile,
+            session.owner_id or session.scope,
+        )
+
+    def console_sessions(self) -> tuple[ConsoleSession, ...]:
+        return tuple(
+            ConsoleSession(
+                self.console_id(identity),
+                self.leases[identity].kind if identity in self.leases else identity[0],
+                identity[1],
+                session.binding.member_token,
+                session.revision,
+            )
+            for identity, session in sorted(self.sessions.items())
+            if session.identity_ready.is_set()
+            and not self.suspended(session)
+            and not session.unbound
+            and session.displaced_info is None
+        )
