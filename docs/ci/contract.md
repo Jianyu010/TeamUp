@@ -42,6 +42,24 @@ Weekly NP-27 floods several rooms while a shared member changes between two inde
 
 Weekly WE-09 uses real agents to force a same-account handoff after the original agent has seen the outstanding mentions. The judge checks the Server binding, room replies keyed by the original event IDs, task history and the displaced agent's tool calls after its notice. The original task history through the incumbent's checkpoint must remain intact. The successor may append progress to that task under the same member ID before finishing it. The existing scripted weekly mode uses the same Server, Client and MCP operations.
 
+### Codex batching load
+
+NP-28 submits room mentions to the real Server and drives the real Client through its Unix IPC interface. A local Codex app-server fixture holds an unrelated turn open and records queue adds, edits, and the exact input that reaches each started wake turn. The fixture then completes the turn. Between phases, the room leader publishes a new Board for one room and the sessions read and acknowledge it. Multi-room profiles exercise batches containing both revised and original Boards.
+
+| Profile | Nightly mentions | Weekly mentions | Target mentions per second | Codex sessions | Rooms | Board versions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single room | 24 | 240 | 12 | 1 | 1 | 1 |
+| Shared rooms | 72 | 720 | 36 | 2 | 2 | 2 |
+| Long messages | 180 | 1,800 | 90 | 3 | 4 | 3 |
+
+The benchmark requires one outstanding wake per thread at most and checks that edits preserve the submission ID, client message ID, and existing event prefix. It compares each turn to the original mentions and authorized Board content, checks increasing event IDs per thread, and requires one processed turn entry per mention. It also checks the 64-mention and 36,000 rendered byte caps, one context block per room and version, and no unprocessed mentions on the Server after completion through Client IPC. The first queue add and edit in each phase are synchronized before the paced arrivals begin. Wake latency includes the controlled time spent waiting in the fixture queue.
+
+```sh
+uv run --no-sync python -m tests.scenarios.perf --quick --only NP-28
+uv run --no-sync python -m tests.scenarios.perf --suite nightly --only NP-28
+uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-28
+```
+
 ### Deployment scenarios
 
 Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.

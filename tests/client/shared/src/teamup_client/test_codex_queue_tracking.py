@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 from contextlib import asynccontextmanager
@@ -9,6 +10,9 @@ from teamup_client import _harness, _session_hook
 
 THREAD = "00000000-0000-4000-8000-000000000007"
 TAG = "teamup-wake-42-epoch-3"
+BATCH_MARKER = "batch-42-epoch-3"
+BATCH_CLIENT_ID = f"teamup-wake-{BATCH_MARKER}"
+BATCH_TEXT = "Wake batch\nPreserve the body: 测试\n"
 
 
 def rpc_fixture(monkeypatch, dispatch):
@@ -25,6 +29,292 @@ def rpc_fixture(monkeypatch, dispatch):
 
     monkeypatch.setattr(_harness, "_codex_rpc", rpc, raising=False)
     return calls
+
+
+def queued_batch(text=BATCH_TEXT, *, submission_id="q7", client_id=BATCH_CLIENT_ID):
+    return {
+        "id": submission_id,
+        "clientUserMessageId": client_id,
+        "input": [{"type": "text", "text": text, "text_elements": []}],
+        "responsesapiClientMetadata": None,
+    }
+
+
+def test_batch_queues_behind_an_active_turn_without_inspecting_turn_status(monkeypatch):
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            return {"data": []}
+        if method == "thread/turns/list":
+            return {"data": [{"status": "inProgress"}]}
+        assert method == "thread/queue/add"
+        assert params["clientUserMessageId"] == BATCH_CLIENT_ID
+        assert params["input"] == [{"type": "text", "text": BATCH_TEXT}]
+        return {"queuedSubmission": queued_batch()}
+
+    calls = rpc_fixture(monkeypatch, dispatch)
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert driver.batch_tracking_available
+    assert driver.batch_updates_available
+    assert asyncio.run(driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT)) == {
+        "status": "in_flight",
+        "submission_id": "q7",
+    }
+    assert [method for method, _ in calls] == ["thread/queue/list", "thread/queue/add"]
+
+
+def test_batch_leaves_existing_human_queue_item_alone(monkeypatch):
+    calls = rpc_fixture(monkeypatch, lambda m, p: {"data": [{"id": "human"}]})
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert asyncio.run(driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT)) == {
+        "status": "busy"
+    }
+    assert [method for method, _ in calls] == ["thread/queue/list"]
+
+
+@pytest.mark.parametrize("update", [False, True], ids=["add", "update"])
+def test_batch_rechecks_permission_after_waiting_for_queue_preflight(monkeypatch, update):
+    async def scenario():
+        preflight_started = asyncio.Event()
+        release_preflight = asyncio.Event()
+        permitted = True
+        calls = []
+
+        @asynccontextmanager
+        async def rpc(command):
+            async def request(method, params):
+                calls.append(method)
+                assert method == "thread/queue/list"
+                preflight_started.set()
+                await release_preflight.wait()
+                return {"data": [queued_batch("previous input")] if update else []}
+
+            yield request
+
+        def can_write():
+            return permitted
+
+        monkeypatch.setattr(_harness, "_codex_rpc", rpc)
+        driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+        if update:
+            write = driver.update_batch(
+                THREAD, BATCH_MARKER, "q7", BATCH_TEXT, permitted=can_write
+            )
+            expected = "blocked"
+        else:
+            write = driver.submit_batch(
+                THREAD, BATCH_MARKER, BATCH_TEXT, permitted=can_write
+            )
+            expected = {"status": "busy"}
+        async with asyncio.timeout(2):
+            task = asyncio.create_task(write)
+            await preflight_started.wait()
+            permitted = False
+            release_preflight.set()
+            assert await task == expected
+        assert calls == ["thread/queue/list"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["unsupported", "lost", "mismatched_input"])
+def test_batch_add_does_not_retry_or_use_cli(monkeypatch, fault):
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            return {"data": []}
+        assert method == "thread/queue/add"
+        if fault == "unsupported":
+            raise _harness._UnsupportedCodexRpc
+        if fault == "lost":
+            raise TimeoutError
+        return {"queuedSubmission": queued_batch("different input")}
+
+    calls = rpc_fixture(monkeypatch, dispatch)
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert asyncio.run(driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT)) == {
+        "status": "unsupported" if fault == "unsupported" else "unknown"
+    }
+    assert driver.batch_tracking_available is (fault != "unsupported")
+    assert [method for method, _ in calls] == ["thread/queue/list", "thread/queue/add"]
+
+
+@pytest.mark.parametrize(
+    ("receipt", "outcome"),
+    [
+        ("success", "updated"),
+        ("unsupported", "unsupported"),
+        ("stale", "ambiguous"),
+        ("lost", "ambiguous"),
+        ("mismatched_input", "ambiguous"),
+        ("mismatched_id", "ambiguous"),
+        ("mismatched_marker", "ambiguous"),
+    ],
+)
+def test_batch_update_replaces_only_the_exact_queued_submission(
+    monkeypatch, receipt, outcome
+):
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            return {"data": [queued_batch("previous input")]}
+        assert method == "thread/queue/update"
+        assert params == {
+            "threadId": THREAD,
+            "queuedSubmissionId": "q7",
+            "input": [{"type": "text", "text": BATCH_TEXT}],
+        }
+        if receipt == "unsupported":
+            raise _harness._UnsupportedCodexRpc
+        if receipt == "stale":
+            raise _harness._CodexRpcError(-32602, "queued submission not found")
+        if receipt == "lost":
+            raise TimeoutError
+        return {
+            "queuedSubmission": queued_batch(
+                "previous input" if receipt == "mismatched_input" else BATCH_TEXT,
+                submission_id="q9" if receipt == "mismatched_id" else "q7",
+                client_id="another-client"
+                if receipt == "mismatched_marker"
+                else BATCH_CLIENT_ID,
+            )
+        }
+
+    calls = rpc_fixture(monkeypatch, dispatch)
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert (
+        asyncio.run(driver.update_batch(THREAD, BATCH_MARKER, "q7", BATCH_TEXT))
+        == outcome
+    )
+    assert driver.batch_tracking_available
+    assert driver.batch_updates_available is (receipt != "unsupported")
+    assert [method for method, _ in calls] == [
+        "thread/queue/list",
+        "thread/queue/update",
+    ]
+
+
+@pytest.mark.parametrize("submission_id", [None, "q-human"])
+def test_batch_update_leaves_uncorrelated_items_alone(monkeypatch, submission_id):
+    calls = rpc_fixture(
+        monkeypatch,
+        lambda m, p: {
+            "data": [queued_batch(client_id="human", submission_id="q-human")]
+        },
+    )
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert (
+        asyncio.run(
+            driver.update_batch(THREAD, BATCH_MARKER, submission_id, BATCH_TEXT)
+        )
+        == "ambiguous"
+    )
+    assert all(method == "thread/queue/list" for method, _ in calls)
+
+
+@pytest.mark.parametrize("submission_id", ["q7", None, "q-mismatch"])
+def test_batch_inspection_recovers_exact_queued_input(monkeypatch, submission_id):
+    def dispatch(method, params):
+        assert method == "thread/queue/list"
+        if "cursor" not in params:
+            return {
+                "data": [queued_batch(client_id="human", submission_id="q8")],
+                "nextCursor": "teamup-page",
+            }
+        assert params["cursor"] == "teamup-page"
+        return {"data": [queued_batch()]}
+
+    rpc_fixture(monkeypatch, dispatch)
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    expected = ("queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), "q7")
+    if submission_id == "q-mismatch":
+        expected = ("ambiguous", None, None)
+    assert (
+        asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, submission_id))
+        == expected
+    )
+
+
+@pytest.mark.parametrize("race", ["steer_before_update", "steer_during_delete"])
+def test_batch_inspection_correlates_turn_input_after_queue_consumption(
+    monkeypatch, race
+):
+    queued = race == "steer_during_delete"
+    previous_text = "prior batch only\n"
+
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            return {"data": [queued_batch(previous_text)] if queued else []}
+        if method == "thread/queue/delete":
+            assert queued and params["queuedSubmissionId"] == "q7"
+            return {"deleted": False}
+        assert method == "thread/turns/list"
+        assert params["itemsView"] == "full"
+        return {
+            "data": [
+                {
+                    "status": "completed",
+                    "items": [
+                        {
+                            "type": "agentMessage",
+                            "clientId": BATCH_CLIENT_ID,
+                            "text": BATCH_TEXT,
+                        },
+                        {
+                            "type": "userMessage",
+                            "clientId": BATCH_CLIENT_ID + "-older",
+                            "content": queued_batch()["input"],
+                        },
+                        {
+                            "type": "userMessage",
+                            "clientId": BATCH_CLIENT_ID,
+                            "content": queued_batch(previous_text)["input"],
+                        },
+                    ],
+                }
+            ]
+        }
+
+    rpc_fixture(monkeypatch, dispatch)
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert asyncio.run(
+        driver.inspect_batch(THREAD, BATCH_MARKER, "q7", retract=queued)
+    ) == (
+        "completed",
+        hashlib.sha256(previous_text.encode()).hexdigest(),
+        None,
+    )
+
+
+@pytest.mark.parametrize("kind", ["queue", "turn"])
+def test_batch_inspection_rejects_correlated_input_that_cannot_be_fingerprinted(
+    monkeypatch, kind
+):
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            return {
+                "data": [{**queued_batch(), "input": None}] if kind == "queue" else []
+            }
+        assert method == "thread/turns/list"
+        return {
+            "data": [
+                {
+                    "status": "completed",
+                    "items": [
+                        {
+                            "type": "userMessage",
+                            "clientId": BATCH_CLIENT_ID,
+                            "content": [{"type": "image"}],
+                        },
+                    ],
+                }
+            ]
+        }
+
+    rpc_fixture(monkeypatch, dispatch)
+    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, "q7")) == (
+        "ambiguous",
+        None,
+        None,
+    )
 
 
 def test_queue_add_retains_exact_receipt_and_never_enqueues_a_resume_poke(monkeypatch):
@@ -247,10 +537,13 @@ def test_lifecycle_uses_passive_registration_and_only_signals_reconciliation(
         assert set(params) == {"name", "description"}
 
 
-def test_rpc_reply_lost_after_add_is_recoverable_without_a_second_write(tmp_path):
+@pytest.mark.parametrize("operation", ["legacy_add", "batch_add", "batch_update"])
+def test_lost_rpc_reply_is_recoverable_without_a_second_write(tmp_path, operation):
     import sys
 
     script = tmp_path / "cli.py"
+    if operation == "batch_update":
+        (tmp_path / "queue").write_text(json.dumps(queued_batch("previous batch")))
     script.write_text(
         """import json, sys
 from pathlib import Path
@@ -277,10 +570,20 @@ for line in sys.stdin:
         elif method == "thread/turns/list":
             respond(req, {"data": []})
         elif method == "thread/queue/add":
-            queue.write_text(json.dumps({"id": "q8", "clientUserMessageId": req["params"]["clientUserMessageId"]}))
+            queue.write_text(json.dumps({
+                "id": "q8",
+                "clientUserMessageId": req["params"]["clientUserMessageId"],
+                "input": req["params"]["input"],
+            }))
+            sys.exit(0)
+        elif method == "thread/queue/update":
+            queued = json.loads(queue.read_text())
+            assert req["params"]["queuedSubmissionId"] == queued["id"]
+            queued["input"] = req["params"]["input"]
+            queue.write_text(json.dumps(queued))
             sys.exit(0)
         elif method == "thread/queue/delete":
-            assert req["params"]["queuedSubmissionId"] == "q8"
+            assert req["params"]["queuedSubmissionId"] == json.loads(queue.read_text())["id"]
             queue.unlink()
             respond(req, {"deleted": True})
 """
@@ -288,16 +591,50 @@ for line in sys.stdin:
     driver = _harness.CodexDriver((sys.executable, str(script)), queue_tracking=True)
 
     async def scenario():
-        assert await driver.submit_tracked(THREAD, 9, "wake") == {"status": "unknown"}
-        assert await driver.inspect_in_flight(THREAD, 9, None) == "queued"
-        assert (
-            await driver.inspect_in_flight(THREAD, 9, None, retract=True) == "retracted"
+        if operation == "legacy_add":
+            assert await driver.submit_tracked(THREAD, 9, "wake") == {
+                "status": "unknown"
+            }
+            assert await driver.inspect_in_flight(THREAD, 9, None) == "queued"
+            assert (
+                await driver.inspect_in_flight(THREAD, 9, None, retract=True)
+                == "retracted"
+            )
+            return
+        if operation == "batch_add":
+            assert await driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT) == {
+                "status": "unknown"
+            }
+            submission_id = None
+        else:
+            submission_id = "q7"
+            assert (
+                await driver.update_batch(
+                    THREAD, BATCH_MARKER, submission_id, BATCH_TEXT
+                )
+                == "ambiguous"
+            )
+        digest = hashlib.sha256(BATCH_TEXT.encode()).hexdigest()
+        observed_id = "q8" if operation == "batch_add" else "q7"
+        assert await driver.inspect_batch(THREAD, BATCH_MARKER, submission_id) == (
+            "queued",
+            digest,
+            observed_id,
         )
+        assert await driver.inspect_batch(
+            THREAD, BATCH_MARKER, submission_id, retract=True
+        ) == ("retracted", digest, observed_id)
 
     asyncio.run(scenario())
-    assert (tmp_path / "rpc.log").read_text().splitlines().count(
-        "thread/queue/add"
-    ) == 1
+    methods = (tmp_path / "rpc.log").read_text().splitlines()
+    writes = [
+        method
+        for method in methods
+        if method in {"thread/queue/add", "thread/queue/update"}
+    ]
+    assert writes == [
+        "thread/queue/update" if operation == "batch_update" else "thread/queue/add"
+    ]
 
 
 def test_definitively_unsupported_rpc_falls_back_once_and_preserves_cli_timeout(

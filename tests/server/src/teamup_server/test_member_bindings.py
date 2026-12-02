@@ -84,6 +84,214 @@ def attempt(client, label, event, epoch, action, number=1):
     )
 
 
+def wake_batch(client, label, epoch, number, revision, action, events=None):
+    payload = {
+        "binding_epoch": epoch, "batch_number": number, "revision": revision, "action": action,
+    }
+    if events is not None:
+        payload["event_ids"] = events
+    return post(client, label, "/inbox/wake-batch", json=payload)
+
+
+def test_binding_profile_advertises_wake_batch_capability(deployment):
+    client, _, _, _, _, _ = deployment
+    assert "wake_batches" not in get(client, "target", "/members/me").json()
+    binding = get(client, "target", "/members/me?include_binding=true").json()
+    assert binding["wake_batches"] is True
+
+
+@pytest.mark.parametrize("invalid", [[], [0], [True], ["1"], [2, 1], [1, 1], list(range(1, 66))])
+def test_wake_batch_rejects_invalid_manifest(deployment, invalid):
+    client, _, _, _, _, _ = deployment
+    error(wake_batch(client, "target", 1, 1, 1, "reserve", invalid), 422, "invalid_request")
+
+
+def test_wake_batch_validates_every_event_before_reserving(deployment):
+    client, _, _, member, _, _ = deployment
+    _, (first,) = mentions(client, member, 1)
+    changed_path = room(client)
+    join(client, "target", changed_path)
+    for name in ("sender", "target"):
+        confirm(client, name, changed_path)
+    send(client, changed_path, "ping", target=member).raise_for_status()
+    second = get(client, "target", "/inbox?kinds=mention").json()["events"][-1]["event_id"]
+    post(
+        client,
+        "sender",
+        f"{changed_path}/board",
+        json={"version": 1, "rules": "Updated", "protocol": "Read"},
+    ).raise_for_status()
+    error(wake_batch(client, "target", 1, 1, 1, "reserve", [first, second]), 409, "board_ack_required")
+    error(wake_batch(client, "sender", 1, 1, 1, "reserve", [first]), 404, "not_found")
+    error(wake_batch(client, "target", 1, 1, 1, "reserve", [first, second + 100]), 404, "not_found")
+    attempt(client, "target", first, 1, "reserve").raise_for_status()
+    attempt(client, "target", first, 1, "settle").raise_for_status()
+    version = get(client, "target", f"{changed_path}/board").json()["version"]
+    post(client, "target", f"{changed_path}/board/ack", json={"version": version}).raise_for_status()
+    post(client, "target", f"/inbox/{second}/complete").raise_for_status()
+    error(wake_batch(client, "target", 1, 1, 1, "reserve", [first, second]), 404, "not_found")
+    assert wake_batch(client, "target", 1, 1, 1, "reserve", [first]).json() == {
+        "batch_number": 1, "revision": 1,
+    }
+
+
+def test_wake_batch_revision_fencing_and_idempotency(deployment):
+    client, _, _, member, _, _ = deployment
+    _, (first, second, third) = mentions(client, member, 3)
+    assert wake_batch(client, "target", 1, 1, 3, "finish", []).json() == {
+        "batch_number": 1, "revision": 3,
+    }
+    error(wake_batch(client, "target", 1, 1, 1, "reserve", [first]), 409, "binding_changed")
+    for _ in range(2):
+        assert wake_batch(client, "target", 1, 2, 1, "reserve", [first]).json() == {
+            "batch_number": 2, "revision": 1,
+        }
+    error(wake_batch(client, "target", 1, 2, 1, "reserve", [second]), 409, "binding_changed")
+    error(wake_batch(client, "target", 1, 2, 2, "reserve", [second]), 409, "binding_changed")
+    wake_batch(client, "target", 1, 2, 3, "reserve", [first, second]).raise_for_status()
+    error(wake_batch(client, "target", 1, 2, 2, "reserve", [first, second]), 409, "binding_changed")
+    wake_batch(client, "target", 1, 2, 1, "finish").raise_for_status()
+    error(wake_batch(client, "target", 1, 3, 1, "reserve", [third]), 409, "wake_in_flight")
+    wake_batch(client, "target", 1, 3, 1, "finish").raise_for_status()
+    error(attempt(client, "target", third, 1, "reserve"), 409, "wake_in_flight")
+    error(wake_batch(client, "target", 2, 2, 3, "finish"), 409, "binding_changed")
+    for _ in range(2):
+        wake_batch(client, "target", 1, 2, 4, "finish").raise_for_status()
+    for number in (2, 3):
+        error(wake_batch(client, "target", 1, number, 4, "reserve", [third]), 409, "binding_changed")
+    wake_batch(client, "target", 1, 4, 1, "reserve", [third]).raise_for_status()
+
+
+def test_higher_wake_batch_revision_can_repeat_an_authorized_manifest(deployment):
+    client, _, _, member, _, _ = deployment
+    path, ids = mentions(client, member, 2)
+    wake_batch(client, "target", 1, 1, 1, "reserve", ids).raise_for_status()
+    assert wake_batch(client, "target", 1, 1, 2, "reserve", ids).json() == {
+        "batch_number": 1, "revision": 2,
+    }
+    wake_batch(client, "target", 1, 1, 1, "finish").raise_for_status()
+    error(wake_batch(client, "target", 1, 2, 1, "reserve", ids), 409, "wake_in_flight")
+    error(wake_batch(client, "target", 1, 1, 3, "reserve", ids[:1]), 409, "binding_changed")
+    post(
+        client,
+        "sender",
+        f"{path}/board",
+        json={"version": 1, "rules": "Updated", "protocol": "Read"},
+    ).raise_for_status()
+    error(wake_batch(client, "target", 1, 1, 3, "reserve", ids), 409, "board_ack_required")
+    version = get(client, "target", f"{path}/board").json()["version"]
+    post(client, "target", f"{path}/board/ack", json={"version": version}).raise_for_status()
+    wake_batch(client, "target", 1, 1, 3, "reserve", ids).raise_for_status()
+
+
+def test_wake_batch_and_legacy_attempt_share_one_slot(deployment):
+    client, _, _, member, _, _ = deployment
+    path, (first, second) = mentions(client, member, 2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        batch_response = pool.submit(wake_batch, client, "target", 1, 1, 1, "reserve", [first, second])
+        legacy_response = pool.submit(attempt, client, "target", first, 1, "reserve")
+        batch_result, legacy_result = batch_response.result(), legacy_response.result()
+    assert sorted([batch_result.status_code, legacy_result.status_code]) == [200, 409]
+    if legacy_result.is_success:
+        error(batch_result, 409, "wake_in_flight")
+        attempt(client, "target", first, 1, "settle").raise_for_status()
+        wake_batch(client, "target", 1, 1, 1, "reserve", [first, second]).raise_for_status()
+    else:
+        error(legacy_result, 409, "wake_in_flight")
+    attempt(client, "target", first, 1, "settle").raise_for_status()
+    error(attempt(client, "target", second, 1, "reserve"), 409, "wake_in_flight")
+    post(client, "target", f"/inbox/{first}/complete").raise_for_status()
+    post(client, "target", f"/inbox/{second}/complete").raise_for_status()
+    send(client, path, "new mention", target=member).raise_for_status()
+    third = get(client, "target", "/inbox?kinds=mention").json()["events"][-1]["event_id"]
+    error(attempt(client, "target", third, 1, "reserve"), 409, "wake_in_flight")
+    wake_batch(client, "target", 1, 1, 1, "finish").raise_for_status()
+    attempt(client, "target", third, 1, "reserve").raise_for_status()
+
+
+def test_wake_batch_finish_survives_board_change_and_preserves_unhandled_mentions(deployment):
+    client, owner, _, member, _, _ = deployment
+    path, ids = mentions(client, member, 2)
+    post(client, "target", "/members/me/wake", json={"connected": False}).raise_for_status()
+    error(wake_batch(client, "target", 1, 1, 1, "reserve", ids), 409, "binding_changed")
+    post(client, "target", "/members/me/wake", json={"connected": True}).raise_for_status()
+    wake_batch(client, "target", 1, 1, 1, "reserve", ids).raise_for_status()
+    post(
+        client,
+        "sender",
+        f"{path}/board",
+        json={"version": 1, "rules": "Updated", "protocol": "Read"},
+    ).raise_for_status()
+    error(wake_batch(client, "target", 1, 1, 1, "finish", ids), 422, "invalid_request")
+    wake_batch(client, "target", 1, 1, 1, "finish").raise_for_status()
+    connect(client, owner, member, "new", force=True).raise_for_status()
+    version = get(client, "new", f"{path}/board").json()["version"]
+    post(client, "new", f"{path}/board/ack", json={"version": version}).raise_for_status()
+    events = get(client, "new", "/inbox?unprocessed=true").json()["events"]
+    assert [event["event_id"] for event in events] == ids
+    assert not any(event.get("wake_ambiguous") for event in events)
+
+
+def test_rebinding_recovers_all_unhandled_members_of_the_last_possible_batch(deployment):
+    client, owner, _, member, _, _ = deployment
+    _, (unhandled, handled, extended, unused) = mentions(client, member, 4)
+    wake_batch(client, "target", 1, 1, 1, "reserve", [unhandled, handled]).raise_for_status()
+    wake_batch(client, "target", 1, 1, 2, "reserve", [unhandled, handled, extended]).raise_for_status()
+    post(client, "target", f"/inbox/{handled}/complete").raise_for_status()
+    connect(client, owner, member, "new", force=True).raise_for_status()
+    error(wake_batch(client, "target", 1, 1, 2, "finish"), 401, "unauthorized")
+    error(wake_batch(client, "new", 1, 1, 2, "finish"), 409, "binding_changed")
+    events = get(client, "new", "/inbox?unprocessed=true").json()["events"]
+    assert [(event["event_id"], event.get("wake_ambiguous", False)) for event in events] == [
+        (unhandled, True), (extended, True), (unused, False),
+    ]
+    wake_batch(client, "new", 2, 1, 1, "reserve", [unhandled, extended]).raise_for_status()
+
+
+@pytest.mark.parametrize("use_batch", [False, True], ids=["legacy-replay", "batch-replay"])
+def test_former_batch_ambiguity_survives_a_finished_replay(deployment, use_batch):
+    client, owner, _, member, now, _ = deployment
+    _, (event_id,) = mentions(client, member, 1)
+    wake_batch(client, "target", 1, 1, 1, "reserve", [event_id]).raise_for_status()
+    connect(client, owner, member, "new", force=True).raise_for_status()
+    if use_batch:
+        wake_batch(client, "new", 2, 1, 1, "reserve", [event_id]).raise_for_status()
+        wake_batch(client, "new", 2, 1, 1, "finish").raise_for_status()
+    else:
+        attempt(client, "new", event_id, 2, "reserve").raise_for_status()
+        attempt(client, "new", event_id, 2, "retract").raise_for_status()
+
+    now[0] += timedelta(seconds=60)
+    connect(client, owner, member, "third", force=True).raise_for_status()
+    (event,) = get(client, "third", "/inbox?unprocessed=true").json()["events"]
+    assert event["event_id"] == event_id
+    assert event["wake_ambiguous"] is True
+
+
+def test_schema_v13_outstanding_wake_remains_reserved_on_upgrade(deployment):
+    client, _, _, member, _, db = deployment
+    _, (first, second) = mentions(client, member, 2)
+    attempt(client, "target", first, 1, "reserve", 5).raise_for_status()
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("DROP TABLE wake_batch_slots")
+        con.execute("ALTER TABLE inbox_events DROP COLUMN former_batch_ambiguous")
+        con.execute("DROP INDEX outstanding_wake")
+        con.execute(
+            "CREATE UNIQUE INDEX outstanding_wake ON inbox_events (member_id, wake_attempt_epoch) "
+            "WHERE wake_attempt_epoch > 0"
+        )
+        con.execute("PRAGMA user_version = 13")
+    upgraded = Collaboration(db, KEYS)
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 14
+    with TestClient(Gateway(upgraded, Presence(upgraded)).app) as upgraded_client:
+        error(wake_batch(upgraded_client, "target", 1, 1, 1, "reserve", [first, second]), 409, "wake_in_flight")
+        attempt(upgraded_client, "target", first, 1, "settle", 5).raise_for_status()
+        wake_batch(upgraded_client, "target", 1, 1, 1, "reserve", [first, second]).raise_for_status()
+        wake_batch(upgraded_client, "target", 1, 1, 1, "finish").raise_for_status()
+        error(attempt(upgraded_client, "target", first, 1, "reserve", 5), 409, "binding_changed")
+
+
 def test_graceful_release_keeps_member_and_requires_two_credentials(deployment):
     client, owner, other, member, _, _ = deployment
     path, _ = mentions(client, member, 1)

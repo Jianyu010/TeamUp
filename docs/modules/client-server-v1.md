@@ -162,7 +162,34 @@ Collaboration owns the membership epoch, the processing receipt, and the last ou
 
 `POST /v1/inbox/{event_id}/wake-attempt` uses the current member bearer and JSON `{"binding_epoch":2,"attempt":1,"action":"reserve"}`. Actions are `reserve`, `settle`, and `retract`. The Server checks the active epoch and event ownership inside the write transaction. Reserving or handling a mention also requires current readability. Settling or retracting the member’s existing reservation can proceed after a Board change so a pending acknowledgment in one room does not block the member’s other rooms. Cleanup returns only the event identifier. The Client durably allocates a positive, monotonically increasing `attempt` for each distinct submission of this event in a binding epoch. Every reserve, settle and retract carries that number. Retrying an active reservation with the same number is idempotent. The Server retains the highest number and its final state for each event and epoch it serves. A delayed reserve for an obsolete or finished attempt returns 409 `binding_changed`. A delayed cleanup cannot clear a newer attempt. Cleanup received before its matching reserve fences that number against later submission. A competing reservation in the same epoch returns 409 `wake_in_flight`. A stale epoch returns 409 `binding_changed`. Settling a matching turn or definitively retracting its queued submission frees the slot without marking the mention handled. Success returns `{"event_id":42}`. With `unprocessed=true`, an event additionally reports `wake_ambiguous:true` when a former epoch could have submitted it or pre-upgrade handling is uncertain. Rebinding preserves this information even when the previous machine has disappeared.
 
+`POST /v1/inbox/wake-batch` uses the current member bearer and JSON
+`{"binding_epoch":2,"batch_number":1,"revision":1,"action":"reserve","event_ids":[42,43]}`.
+The Client allocates a positive, monotonically increasing batch number per binding epoch, then a positive,
+monotonically increasing revision per batch. Reserve takes the full manifest of 1–64 strictly increasing
+mention event IDs. The Server checks the active epoch, wake toggle, event ownership, readability and
+handling state in one write transaction. A higher revision can repeat the active manifest or
+extend it by appending IDs.
+An identical reserve retry succeeds while the events remain authorized and unhandled. Reusing a revision for different IDs, sending a stale epoch or
+revision, or reserving a finished batch returns 409 `binding_changed`. Unreadable or handled events
+reject the entire candidate with the existing mention errors. A competing batch or legacy single-wake
+reservation in the same epoch returns 409 `wake_in_flight`.
+
+Use `action:"finish"` without `event_ids` (or with an empty list) after an exact submission settles,
+is retracted, or definitively fails before submission. Finish can fence an initial reserve that never
+arrived or a newer revision of the same batch whose reserve is uncertain. Finishing an older revision
+does not clear a newer active reservation. Cleanup is idempotent, requires the same binding epoch
+and can proceed after a Board change. Success returns `{"batch_number":1,"revision":1}` with the
+requested coordinates. A finishing batch leaves per-mention handling unchanged. If the binding moves
+before finish, every readable unhandled event that a former batch could have submitted remains
+eligible for recovery and is reported as ambiguous. Single-event clients continue to use the
+existing route. `GET /v1/members/me?include_binding=true` includes `wake_batches:true` when
+the Server implements this route. Without that capability the Client uses the single-event route.
+
 Schema v13 introduces binding epochs and mention handling. Before installing this version on an existing Server, retain a quiesced v12 snapshot together with the previous binary for rollback.
+
+Schema v14 adds batch reservation tracking while preserving single-event attempts and the prior
+binding's ambiguity evidence for unhandled mentions. Before upgrading a v13 Server, retain a
+quiesced v13 snapshot and the previous Server binary for rollback.
 
 
 #### Pre-upgrade wake reply keys

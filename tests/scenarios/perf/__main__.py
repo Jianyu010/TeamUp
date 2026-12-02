@@ -10,6 +10,7 @@ from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
 
 def benchmark_registry(profile):
     from tests.scenarios.perf.binding_swap import binding_swap
+    from tests.scenarios.perf.codex_batching import CODEX_BATCH_BENCHMARKS
     from tests.scenarios.perf.console_pressure import CONSOLE_BENCHMARKS
     from tests.scenarios.perf.desktop_offline import DESKTOP_OFFLINE_BENCHMARKS
     from tests.scenarios.perf.focused_rooms import FOCUSED_BENCHMARKS
@@ -35,6 +36,7 @@ def benchmark_registry(profile):
         | SESSION_PING_BENCHMARKS
         | LEADERSHIP_BENCHMARKS
         | WARM_ROOM_BENCHMARKS
+        | CODEX_BATCH_BENCHMARKS
     )
     if profile == "weekly":
         weekly = scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS | WARM_ROOM_RECOVERY

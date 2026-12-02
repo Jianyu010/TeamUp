@@ -9,6 +9,10 @@ directory, mode, *args = sys.argv[1:]
 root = Path(directory)
 
 
+class SubmissionNotQueued(Exception):
+    pass
+
+
 def record(operation, **values):
     with (root / "harness.jsonl").open("a") as output:
         output.write(json.dumps({"operation": operation, **values}) + "\n")
@@ -19,12 +23,64 @@ def state(entry):
     return path.read_text() if path.exists() else "queued"
 
 
+def input_path(entry):
+    return root / f"input-{entry['id']}.json"
+
+
+def record_submission(operation, thread, entry, **extra):
+    record(
+        operation,
+        text=entry["input"][0]["text"],
+        thread=thread,
+        submission_id=entry["id"],
+        client_id=entry["clientUserMessageId"],
+        **extra,
+    )
+
+
 def thread_submissions(thread):
     path = root / "submissions.jsonl"
     if not path.exists():
         return []
     rows = (json.loads(line) for line in path.read_text().split("\n")[:-1])
-    return [row["entry"] for row in rows if row["thread"] == thread]
+    entries = [row["entry"] for row in rows if row["thread"] == thread]
+    for entry in entries:
+        path = input_path(entry)
+        if path.exists():
+            entry["input"] = json.loads(path.read_text())
+    return entries
+
+
+def update(thread, submission_id, new_input):
+    entry = next(
+        (
+            row
+            for row in thread_submissions(thread)
+            if row["id"] == submission_id and state(row) == "queued"
+        ),
+        None,
+    )
+    if entry is None:
+        raise SubmissionNotQueued
+    injection = root / "next-update"
+    outcome = injection.read_text() if injection.exists() else None
+    injection.unlink(missing_ok=True)
+    turn = root / f"turn-{entry['id']}"
+    if outcome == "steer-before-update":
+        turn.write_text("inProgress")
+        raise SubmissionNotQueued
+
+    path = input_path(entry)
+    staging = path.with_suffix(".tmp")
+    staging.write_text(json.dumps(new_input))
+    staging.replace(path)
+    entry["input"] = new_input
+    record_submission("queue_update", thread, entry)
+    if outcome == "update-reply-lost":
+        turn.write_text("inProgress")
+        # The next observer can see the edited input, but this request gets no receipt.
+        raise EOFError
+    return {"queuedSubmission": entry}
 
 
 def rpc(method, params):
@@ -42,13 +98,10 @@ def rpc(method, params):
             output.write(
                 json.dumps({"thread": params["threadId"], "entry": entry}) + "\n"
             )
-        record(
-            "wake",
-            text=params["input"][0]["text"],
-            thread=params["threadId"],
-            submission_id=entry["id"],
-        )
+        record_submission("wake", params["threadId"], entry)
         return {"queuedSubmission": entry}
+    if method == "thread/queue/update":
+        return update(params["threadId"], params["queuedSubmissionId"], params["input"])
     if method == "thread/queue/list":
         queued = [
             entry
@@ -59,10 +112,14 @@ def rpc(method, params):
             record("queue_list", submission_ids=[entry["id"] for entry in queued])
         return {"data": queued, "nextCursor": None}
     if method == "thread/turns/list":
+        thread = params["threadId"]
+        entries = thread_submissions(thread)
         turns = [
             {
                 "id": "unrelated",
-                "status": "completed",
+                "status": "inProgress"
+                if mode in {"batching", "load"} and not entries
+                else "completed",
                 "items": [
                     {
                         "type": "userMessage",
@@ -73,12 +130,14 @@ def rpc(method, params):
                 ],
             },
         ]
-        for entry in thread_submissions(params["threadId"]):
+        for entry in entries:
             status = state(entry)
             if status in {"queued", "deleted"}:
                 continue
-            if params.get("itemsView") == "full":
-                record("observed", state=status, submission_id=entry["id"])
+            if params.get("itemsView") == "full" and (
+                mode != "load" or status == "inProgress"
+            ):
+                record_submission("observed", thread, entry, state=status)
             turns.insert(
                 0,
                 {
@@ -130,6 +189,13 @@ elif args[0] == "app-server":
             reply["result"] = rpc(method, request.get("params", {}))
         except KeyError:
             reply["error"] = {"code": -32601, "message": f"unknown method {method}"}
+        except SubmissionNotQueued:
+            reply["error"] = {
+                "code": -32600,
+                "message": "submission is no longer queued",
+            }
+        except EOFError:
+            break
         print(json.dumps(reply), flush=True)
 else:
     sys.exit(2)

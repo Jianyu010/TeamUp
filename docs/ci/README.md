@@ -114,6 +114,8 @@ The pressure profiles vary room count, simultaneous posts, idle SSE streams, hea
 
 Nightly and weekly also run NP-19, which checks concurrent sends and directed notice delivery across sessions attached to one Client. See the profiles, reproduction commands, and observed load results. [Shared Client session load](shared-client-load.md)
 
+Nightly and weekly run NP-28 through the real Client and Server and a local Codex queue fixture. Each tier varies the mention arrival rate, session and room counts, and Board revisions. Weekly sends ten times as many mentions in each profile. The report includes unique mentions processed, queue adds and edits, peak outstanding submissions, batch sizes, payload sizes, and wake latency. [Codex batching load profiles](contract.md#codex-batching-load)
+
 ### Focused rooms
 
 The [focused room contract](../modules/focused-rooms.md) adds checks to each scheduled suite.
