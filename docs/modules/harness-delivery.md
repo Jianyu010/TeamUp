@@ -143,8 +143,8 @@ text, and leave remaining notices pending. A single eligible mention can be subm
 
 Persist the confirmed and candidate manifests and input fingerprints under the thread's dispatch
 slot. Reserve all candidate events on the Server before adding or updating, and recheck local wake
-permission after the Driver's final queue probe. Journal the start of a harness mutation to separate
-it from a reservation that was interrupted before any harness write. Observe the exact
+permission after the Driver's final queue probe. Journal the start of a harness mutation at that
+same point so a failed preflight or an interrupted reservation can be retried safely. Observe the exact
 queue or turn input to reconcile an uncertain mutation. A started turn consumes the manifest whose
 input it received. Later events stay pending if steer won the race. A lost observation keeps the
 slot fenced. Retirement and binding handoff continue to use the existing hold, exact queued item

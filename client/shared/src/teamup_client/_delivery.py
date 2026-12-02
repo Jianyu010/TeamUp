@@ -919,10 +919,14 @@ class DeliveryManager:
             if not self._batch_permitted(target, notices):
                 await self._finish_batch(target, slot, "waiting")
                 return "waiting"
-            self._notices.update_codex_slot(address, slot, "submitting")
+            def start_batch_write() -> bool:
+                return self._batch_permitted(target, notices) and self._notices.update_codex_slot(
+                    address, slot, "submitting"
+                )
+
             result = await driver.submit_batch(
                 address, slot.marker, batch.text,
-                permitted=lambda: self._batch_permitted(target, notices),
+                permitted=start_batch_write,
             )
             status = result["status"]
             if status in ("busy", "failed", "unsupported"):
@@ -1013,11 +1017,14 @@ class DeliveryManager:
             if not self._batch_permitted(target, selected):
                 self._notices.discard_codex_batch_candidate(address, candidate)
                 return
-            if not self._notices.mark_codex_batch_writing(address, candidate):
-                return
+            def start_update_write() -> bool:
+                return self._batch_permitted(target, selected) and self._notices.mark_codex_batch_writing(
+                    address, candidate
+                )
+
             status = await driver.update_batch(
                 address, slot.marker, slot.submission_id, batch.text,
-                permitted=lambda: self._batch_permitted(target, selected),
+                permitted=start_update_write,
             )
             if status == "updated":
                 confirmed = self._notices.confirm_codex_batch(address, candidate, "queued")

@@ -298,3 +298,128 @@ def test_payload_limit_can_flush_a_partial_geometric_step(tmp_path):
         assert calls[0]["event_ids"] == [1, 2, 3, 4, 5]
         assert notices.codex_slot("thread").batch_sealed
         assert [n["event_id"] for n in notices.undecided("scope", epoch=2)] == [6]
+
+
+def test_update_probe_failure_leaves_candidate_safe_to_retry(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    from teamup_client._binding_types import Lease, WakeTarget
+    from teamup_client._delivery import DeliveryManager
+
+    async def reserve(method, path, token, *, body):
+        return {field: body[field] for field in ("batch_number", "revision")}
+
+    async def failed_preflight(*args, permitted):
+        return "ambiguous"  # The adapter never reached its final pre-write callback.
+
+    async def inspect(*args, **kwargs):
+        return "queued", "original-payload", "submission"
+
+    lease = Lease("codex", "thread")
+    target = WakeTarget(
+        ("install", "thread"), "member", "secret", "scope", 1, 2, True, lease, "codex"
+    )
+    bindings = SimpleNamespace(
+        wake_target=lambda _: target, wake_allowed=lambda *_: True
+    )
+    driver = SimpleNamespace(
+        batch_updates_available=True,
+        update_batch=failed_preflight,
+        inspect_batch=inspect,
+    )
+    with _notices.open_store(tmp_path / "client.sock") as notices:
+        rows = [
+            {
+                "event_id": event,
+                "room_id": "A",
+                "message_id": event,
+                "sender_member_id": "sender",
+            }
+            for event in (1, 2)
+        ]
+        for notice in rows:
+            notices.record("scope", notice, epoch=2)
+        slot = notices.begin_codex_slot(
+            "thread", "scope", 2, "mention-batch", 1, True, ((1,), "original-payload")
+        )
+        notices.confirm_codex_batch("thread", slot, "queued", "submission")
+        worker = DeliveryManager(
+            bindings,
+            SimpleNamespace(request=reserve),
+            notices,
+            None,
+            None,
+            {"codex": driver},
+        )
+
+        async def prepare(target, session, notice):
+            return "prepared", mention(notice["event_id"], "A", 1)
+
+        worker._prepare_mention = prepare
+
+        async def race():
+            await worker._grow_queued_batch(SimpleNamespace(), target, rows[1:])
+            current = notices.codex_slot("thread")
+            assert current.candidate is not None and not current.candidate_writing
+            assert await worker._reconcile_slot(target, current)
+            assert notices.codex_slot("thread").candidate is None
+
+        asyncio.run(race())
+
+
+def test_restart_after_interrupted_add_probe_finishes_unsubmitted_reservation(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    import pytest
+    from teamup_client._binding_types import Lease, WakeTarget
+    from teamup_client._delivery import DeliveryManager
+
+    actions = []
+
+    async def request(method, path, token, *, body):
+        actions.append(body["action"])
+        return {key: body[key] for key in ("batch_number", "revision")}
+
+    async def interrupted_preflight(*args, permitted):
+        raise asyncio.CancelledError
+
+    lease = Lease("codex", "thread")
+    target = WakeTarget(
+        ("install", "thread"), "member", "secret", "scope", 1, 2, True, lease, "codex"
+    )
+    bindings = SimpleNamespace(
+        wake_target=lambda _: target, wake_allowed=lambda *_: True
+    )
+    codex = SimpleNamespace(submit_batch=interrupted_preflight)
+    path = tmp_path / "client.sock"
+    with _notices.open_store(path) as notices:
+        delivery = DeliveryManager(
+            bindings,
+            SimpleNamespace(request=request),
+            notices,
+            None,
+            None,
+            {"codex": codex},
+        )
+        batch = render_prefix([mention(1, "A", 1)])
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                delivery._submit_new_batch(target, codex, batch, [{"event_id": 1}])
+            )
+
+    with _notices.open_store(path) as notices:
+        delivery = DeliveryManager(
+            bindings,
+            SimpleNamespace(request=request),
+            notices,
+            None,
+            None,
+            {"codex": codex},
+        )
+        assert not asyncio.run(
+            delivery._reconcile_slot(target, notices.codex_slot("thread"))
+        )
+        assert notices.codex_slot("thread") is None
+        assert actions == ["reserve", "finish"]
