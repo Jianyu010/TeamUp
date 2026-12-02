@@ -50,13 +50,19 @@ flowchart TB
     subgraph Client[Client process]
         IPC[Local IPC endpoint]
         COORD[Session coordinator]
+        BIND[Session bindings]
+        DEL[Wake delivery]
         NET[Server API client]
         DRIVER[Harness Driver]
         NOTIFY[Local notifications]
         IPC -->|Session operations| COORD
         COORD -->|Requests and subscriptions| NET
-        COORD -->|Status queries and wake requests| DRIVER
-        COORD -->|Local alerts| NOTIFY
+        COORD -->|Caller and membership operations| BIND
+        COORD -->|Notification operations| DEL
+        BIND -->|Account and binding checks| NET
+        DEL -->|Inbox and handling receipts| NET
+        DEL -->|Queue, inspect and retract| DRIVER
+        DEL -->|Local alerts| NOTIFY
     end
     subgraph Server[Server process]
         GW[Gateway]
@@ -78,11 +84,13 @@ flowchart TB
 
 | Component | Public interface | Authoritative state |
 | --- | --- | --- |
-| **Collaboration** | Member registration, conversations, boards, messages, inboxes, moderation, and authorization queries | Has exclusive access to the application SQLite database. Owns members and credentials, rooms, direct messages, board versions and acknowledgments, messages, inboxes, room tasks and their progress and reminders, suspension records, and audit logs. |
+| **Collaboration** | Member registration, conversations, boards, messages, inboxes, moderation, and authorization queries | Has exclusive access to the application SQLite database. Owns members, binding epochs, credentials, wake reservations and handling receipts, rooms, direct messages, board versions and acknowledgments, messages, inboxes, room tasks and their progress and reminders, suspension records, and audit logs. |
 | **Maintenance Notices** | [Current notice read and host-local command](../modules/server-maintenance-notices.md) | Owns planned windows and verified outcomes in a separate SQLite sidecar. |
 | **Gateway** | HTTPS API and SSE | Owns connection state and handles protocol encoding, decoding, and forwarding. Subscribes to committed changes from Collaboration. |
 | **Presence** | Heartbeat reporting and health queries | Owns heartbeats and observed harness status. Uses Collaboration for authorization. Expired observations revert to offline or unknown. |
-| **Client session coordinator** | Session binding, chat operations, inbox receipt, and alerts | Owns local session configuration, credentials, wake permissions, and processing records. Keeps state separate for each binding. |
+| **Client session coordinator** | IPC, console and chat operations | Routes calls to the configured binding and delivery services. |
+| **Client bindings** | Caller resolution, enrollment, membership and wake controls, target verification | Owns local credentials, approval, binding transitions, harness leases and wake permissions. |
+| **Client delivery** | Notification reads, dispatch and reconciliation | Owns the local member-scoped queue and per-thread submission state. It uses immutable binding snapshots and Server evidence before dispatching to a successor. |
 | **Harness Driver** | Status queries, request submission, and optional interruption | The harness itself owns turn state and session history. The Driver wraps calls to it and reports their results. |
 | **MCP tool adapter** | MCP tool registration and invocation | Manages the binding and request translation for the current MCP connection. The Client and Server each enforce chat and wake permissions at their respective boundaries. |
 
