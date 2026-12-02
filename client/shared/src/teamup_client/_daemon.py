@@ -2,7 +2,7 @@ import asyncio
 import sqlite3
 from contextlib import suppress
 
-from ._coordinator import valid_session
+from ._bindings import valid_session
 from ._local import same_user
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 from .ipc import ClientError

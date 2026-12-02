@@ -7,11 +7,12 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from teamup_client._binding_types import Lease
 from teamup_client._config import Binding
-from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._notices import NoticeStore, open_store
 from teamup_client._room_control_notices import drain_room_notices, wakes_harness
 from teamup_client.ipc import ClientError
+from teamup_client.main import build_coordinator
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
@@ -87,7 +88,7 @@ def deliver(tmp_path, server, notices):
             return True
 
         with open_store(tmp_path / "teamup.sock") as store:
-            console = Coordinator(
+            console = build_coordinator(
                 config(), server, store, None, None, {"codex": driver}, signed_in_console=True
             )
             assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
@@ -95,7 +96,7 @@ def deliver(tmp_path, server, notices):
             for item in notices:
                 store.record_room_notice(session.scope, item)
             console._set_lease(IDENTITY, Lease("codex", "thread"))
-            waiting = await console._deliver_room_notices(BINDING, session)
+            waiting = await console.delivery._deliver_room_notices(BINDING.member_token, session)
             return (
                 waiting, submitted, store.pending_room_notices(session.scope),
                 store.page(session.scope, 0, 25),
@@ -350,7 +351,7 @@ def test_lease_replaced_during_candidate_read_submits_nothing(tmp_path):
 
         server = Replaced({DETAIL: ACTIVE, CANDIDATES: RANKING})
         with open_store(tmp_path / "teamup.sock") as store:
-            console = Coordinator(
+            console = build_coordinator(
                 config(), server, store, None, None,
                 {"codex": driver, "claude-code": driver}, signed_in_console=True,
             )
@@ -359,7 +360,7 @@ def test_lease_replaced_during_candidate_read_submits_nothing(tmp_path):
             notice = control("leadership_challenge", leadership_epoch=3)
             store.record_room_notice(session.scope, notice)
             console._set_lease(IDENTITY, Lease("codex", "thread"))
-            assert await console._deliver_room_notices(BINDING, session)
+            assert await console.delivery._deliver_room_notices(BINDING.member_token, session)
             assert not submitted
             assert store.pending_room_notices(session.scope) == [notice]
 

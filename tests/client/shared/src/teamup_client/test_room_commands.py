@@ -661,3 +661,29 @@ def test_keyed_leave_issued_while_absent_cannot_leave_a_later_membership(tmp_pat
         assert server.membership is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_wake_reply_can_follow_an_ordinary_post_with_the_same_key(tmp_path, explicit):
+    async def scenario():
+        server = Server()
+        socket = tmp_path / "client.sock"
+        earlier = {"client_message_id": "wake-42", "text": "Acknowledged"}
+        reply = {**earlier, "wake_event_id": 42} if explicit else {**earlier, "text": "Handled now"}
+        with open_room_store(socket) as store:
+            ordinary = await send(server.client(store), **earlier)
+        with open_room_store(socket) as store:
+            client = server.client(store)
+            current = await send(client, **reply)
+            assert current["message_id"] > ordinary["message_id"]
+            assert await send(client, **earlier) == ordinary
+            assert await send(client, **reply) == current
+            if explicit:
+                with pytest.raises(ClientError) as conflict:
+                    await send(client, **{**reply, "text": "Changed answer"})
+                assert conflict.value.code == "conflict"
+        assert len(server.attempts) == 2
+        assert server.attempts[0]["operation_id"] != server.attempts[1]["operation_id"]
+        assert "wake_event_id" not in server.attempts[0]["parameters"]
+        assert server.attempts[1]["parameters"].get("wake_event_id") == (42 if explicit else None)
+    asyncio.run(scenario())

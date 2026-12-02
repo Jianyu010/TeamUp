@@ -11,7 +11,9 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -182,7 +184,7 @@ Private knowledge you hold (share it only when asked, through the relevant TeamU
 Working rules:
 - Each user message is one task. Do what it asks with the TeamUp tools, then give a one-line final answer and stop. Do not poll, wait or repeat finished work.
 - Copy IDs and board versions from tool results or the task prompt. Never invent them.
-- Give every new message a unique client_message_id, for example "{spec.name.lower()}-<purpose>-<random digits>".
+- For a reply to a TeamUp mention, use wake-<event_id> when the wake or task asks for that reply key. For other new messages, choose a unique client_message_id.
 - Keep messages short and factual.
 - Your owner has approved every TeamUp tool call, so do not ask for permission.
 
@@ -270,26 +272,29 @@ class OpencodeAgent:
         if self.session_id:
             command += ["--session", self.session_id]
         command.append(prompt)
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=self.base / "work",
-            env=self.environment(),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        try:
-            out, err = await asyncio.wait_for(
-                process.communicate(), self.options["turn_timeout"]
+        # A detached harness helper can inherit both output descriptors. Files let
+        # us snapshot completed events without waiting for every writer to exit.
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=self.base / "work",
+                env=self.environment(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
             )
-        except (TimeoutError, asyncio.CancelledError) as stop:
-            with_group(process, signal.SIGKILL)
-            await process.wait()
-            if isinstance(stop, asyncio.CancelledError):
-                raise
-            turn.error = f"turn exceeded {self.options['turn_timeout']}s"
-            out, err = b"", b""
+            try:
+                await asyncio.wait_for(process.wait(), self.options["turn_timeout"])
+            except (TimeoutError, asyncio.CancelledError) as stop:
+                with_group(process, signal.SIGKILL)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), timeout=2)
+                if isinstance(stop, asyncio.CancelledError):
+                    raise
+                turn.error = f"turn exceeded {self.options['turn_timeout']}s"
+            out = snapshot_output(stdout)
+            err = snapshot_output(stderr)
         turn.ended = time.time()
         parse_events(turn, out.decode(errors="replace"))
         if not turn.error and process.returncode:
@@ -300,6 +305,11 @@ class OpencodeAgent:
         if not self.session_id:
             self.session_id = turn.session_id
         return turn
+
+
+def snapshot_output(stream) -> bytes:
+    fd = stream.fileno()
+    return os.pread(fd, os.fstat(fd).st_size, 0)
 
 
 def with_group(process, sig) -> None:

@@ -1,4 +1,4 @@
-"""Register a local harness session from its lifecycle event."""
+"""Report local harness lifecycle events to the Client."""
 
 import asyncio
 import hashlib
@@ -26,8 +26,10 @@ def _workspace_contains(workspace: Path | None, cwd: object) -> bool:
     try:
         root = workspace.resolve(strict=True)
         directory = directory.resolve(strict=True)
-        return root.is_dir() and directory.is_dir() and any(
-            root.samefile(parent) for parent in (directory, *directory.parents)
+        return (
+            root.is_dir()
+            and directory.is_dir()
+            and any(root.samefile(parent) for parent in (directory, *directory.parents))
         )
     except (OSError, RuntimeError, ValueError):
         return False
@@ -41,9 +43,14 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
         event = decode_json(data)
     except (OSError, ValueError, RecursionError):
         return
-    if not isinstance(event, dict) or event.get("hook_event_name") not in (
+    hook_name = event.get("hook_event_name") if isinstance(event, dict) else None
+    if hook_name not in (
         "SessionStart",
         "UserPromptSubmit",
+        "Stop",
+        "Interrupt",
+        "stop",
+        "interrupt",
     ):
         return
     if not _workspace_contains(workspace, event.get("cwd")):
@@ -70,15 +77,27 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
     )
     if install is None:
         raise ConfigError(f"The {name} hook needs a configured TeamUp installation")
+    if hook_name.lower() in {"stop", "interrupt"}:
+        # The Client rechecks its outstanding event. A hook by itself carries no
+        # information about which input the completed/interrupted turn handled.
+        method = "turn_settled"
+        params = {
+            "outcome": "interrupted"
+            if hook_name.lower() == "interrupt"
+            else "completed"
+        }
+    else:
+        method = "register_session"
+        params = {
+            "name": f"{name} {suffix}",
+            "description": f"Available for TeamUp collaboration from a local {name} session.",
+        }
     with suppress(ClientError, TimeoutError):
         async with asyncio.timeout(5):
             await call(
                 config.socket_path,
                 install.binding_key,
-                "register",
-                {
-                    "name": f"{name} {suffix}",
-                    "description": f"Available for TeamUp collaboration from a local {name} session.",
-                },
+                method,
+                params,
                 session={"kind": kind, "id": session_id},
             )

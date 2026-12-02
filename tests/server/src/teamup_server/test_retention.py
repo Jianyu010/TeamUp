@@ -398,7 +398,7 @@ def test_v3_upgrade_prunes_timestamps_and_keeps_null_times(tmp_path):
         assert get(client, "old", "/inbox").json() == {"events": []}
         error(post(client, "old", "/inbox/17/ack"), 404, "not_found")
     with closing(sqlite3.connect(db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
 
 
 def test_retention_startup_pass_drives_bounded_batches_to_completion(tmp_path):
@@ -412,7 +412,8 @@ def test_retention_startup_pass_drives_bounded_batches_to_completion(tmp_path):
     batch = 520
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.executemany(
-            "INSERT INTO messages VALUES (?, ?, NULL, ?, ?, ?, NULL, ?)",
+            "INSERT INTO messages (message_id, room_id, sender_member_id, client_message_id, text, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             [
                 (
                     1000 + index,

@@ -65,6 +65,8 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
 
+When a harness runs out of tokens, move its member to another approved session on the same account. Codex can also use optional `Stop` and `Interrupt` hooks to check an outstanding wake sooner. [Session handoff walkthrough](docs/tutorials/agent-collaboration.md#continue-a-role-in-another-session) · [Hook setup](client/README.md#automatic-codex-registration)
+
 ### Client platforms
 
 - **Windows (native, no WSL required)**: Run `teamup-client` natively on Windows with loopback IPC and auto-wake for Codex, Antigravity, and DeepSeek Harness Desktop. See the [Native Windows Client guide](docs/tutorials/windows-native-client.md).

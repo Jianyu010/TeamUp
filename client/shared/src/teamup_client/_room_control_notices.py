@@ -21,7 +21,7 @@ LIVENESS_KINDS = frozenset({"liveness_check", "idle_check", "member_unresponsive
 # Notices that are only current for the leadership epoch they were written at.
 EPOCH_KINDS = frozenset({"leadership_at_risk", "leadership_challenge", "leadership_deferred"})
 LEADER_KINDS = EPOCH_KINDS | {"child_lease_due", "leadership_assigned"}
-OBSOLETE_CODES = ("not_found", "not_registered", "unauthorized", "forbidden", "room_archived")
+OBSOLETE_CODES = ("not_found", "forbidden", "room_archived")
 _BRIEFED = 50
 
 

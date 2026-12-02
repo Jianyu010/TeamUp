@@ -36,6 +36,12 @@ The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes an
 
 The nightly report attempts to publish the summary and sets the merge freeze when the verdict is red. The report then fails the GitHub Actions run so its conclusion reflects the suite verdict.
 
+### Binding handoff evidence
+
+Weekly NP-27 floods several rooms while a shared member changes between two independently stored Client sessions. It runs both voluntary and forced handoffs, advances the Server's test clock across cooldown, and records swap latency, recovery latency and the counts of pings and unique committed replies. Each seed ping must reach the incumbent before its handoff. The successor must receive every still-unhandled ping and reply under the same member ID. Every stage has a deadline.
+
+Weekly WE-09 uses real agents to force a same-account handoff after the original agent has seen the outstanding mentions. The judge checks the Server binding, room replies keyed by the original event IDs, task history and the displaced agent's tool calls after its notice. The original task history through the incumbent's checkpoint must remain intact. The successor may append progress to that task under the same member ID before finishing it. The existing scripted weekly mode uses the same Server, Client and MCP operations.
+
 ### Deployment scenarios
 
 Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.

@@ -93,3 +93,32 @@ def test_maintenance_notice_sidecar_is_private_to_its_owner():
                     assert ".maintenance-notices.sqlite3" not in node.value, (path, node.lineno)
             if path.stem != "main":
                 assert "teamup_server.maintenance_notices.cli" not in imports(path, directory)
+
+
+def test_client_binding_and_delivery_dependencies_are_acyclic():
+    directory = PACKAGES["teamup_client"]
+    forbidden = {
+        "_bindings": {"_delivery", "_coordinator"},
+        "_delivery": {"_bindings", "_coordinator"},
+        "_binding_types": {"_bindings", "_delivery", "_coordinator", "_harness"},
+    }
+    for module, peers in forbidden.items():
+        dependencies = set(imports(directory / f"{module}.py", directory))
+        for peer in peers:
+            assert f"teamup_client.{peer}" not in dependencies, (module, peer)
+        if module == "_binding_types":
+            assert "sqlite3" not in dependencies
+
+
+def test_client_binding_and_queue_tables_belong_to_the_notice_store():
+    directory = PACKAGES["teamup_client"]
+    tables = {
+        "codex_attempt_numbers", "codex_dispatch_slots", "member_canonical_scopes",
+        "member_wake_permissions", "pending_member_binds", "session_member_bindings",
+    }
+    for path in directory.rglob("*.py"):
+        if path.stem == "_notices":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert all(table not in node.value for table in tables), (path, node.lineno)

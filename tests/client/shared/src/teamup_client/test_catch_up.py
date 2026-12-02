@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from teamup_client._binding_types import Lease
 from teamup_client._catch_up import (
     ATTACH_GRACE,
     CATCH_UP_AFTER,
@@ -16,8 +17,8 @@ from teamup_client._catch_up import (
     Contact,
 )
 from teamup_client._config import Binding, owner_key
-from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._notices import open_store
+from teamup_client.main import build_coordinator
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
@@ -92,6 +93,7 @@ class Harness:
     def __init__(self, coordinator, store, server):
         self.console, self.store, self.server = coordinator, store, server
         self.session = coordinator._sessions[IDENTITY]
+        self.contact = coordinator.delivery.contact_for(self.session.scope)
         self.prompts, self.emitted = [], []
         self.now = OFFLINE
 
@@ -114,10 +116,10 @@ class Harness:
             yield ""
 
         task = asyncio.create_task(self.console._drain_with_hints(
-            BINDING, self.session, lines(), request, self.session.contact,
+            BINDING, self.session, lines(), request, self.contact,
         ))
         async with asyncio.timeout(2):
-            while not self.session.contact.connected:
+            while not self.contact.connected:
                 await asyncio.sleep(0)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -136,18 +138,21 @@ def scenario(tmp_path, body, *, prepare=None):
                 prepare(store)
             server = Server()
             output = SimpleNamespace(emit=None)
-            console = Coordinator(
-                config(), server, store, output, None, {}, signed_in_console=True,
+            drivers = {}
+            console = build_coordinator(
+                config(), server, store, output, None, drivers, signed_in_console=True,
+                clock=lambda: harness.clock(),
             )
             assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
             harness = Harness(console, store, server)
             for room_id, name in NAMES.items():
                 store.remember_room(harness.session.scope, room_id, name)
             output.emit = harness.emitted.append
-            console._drivers = {"codex": harness.driver}
-            console._clock = lambda: harness.now
+            harness.drivers = drivers
+            harness.drivers["codex"] = harness.driver
+            harness.clock = lambda: harness.now
             if prepare is None:
-                harness.session.contact.last_contact = OFFLINE
+                harness.contact.last_contact = OFFLINE
             result = await body(harness)
             # Snapshot the store before it closes, for assertions after the run.
             harness.final_notices = harness.notices()
@@ -202,8 +207,8 @@ def test_restart_uses_the_saved_last_contact(tmp_path):
 
     async def body(h):
         # The fresh Coordinator loaded the previous run's contact from the store.
-        assert h.session.contact.last_contact == OFFLINE
-        assert not h.session.contact.connected
+        assert h.contact.last_contact == OFFLINE
+        assert not h.contact.connected
         h.attach()
         await h.reconnect(BACKLOG, at=OFFLINE + 26 * 60)
         await h.deliver()
@@ -221,8 +226,8 @@ def test_coordinator_loads_last_contact_per_binding_scope(tmp_path):
 
         store.save_contact(binding_scope("http://127.0.0.1:8000", BINDING), OFFLINE)
         store.save_contact("another-binding", OFFLINE + 5)
-        console = Coordinator(config(), Server(), store, None, None, {}, signed_in_console=True)
-        assert console._sessions[IDENTITY].contact.last_contact == OFFLINE
+        console = build_coordinator(config(), Server(), store, None, None, {}, signed_in_console=True)
+        assert console.delivery.contact_for(console._sessions[IDENTITY].scope).last_contact == OFFLINE
 
 
 def test_recent_restart_does_not_prompt(tmp_path):
@@ -237,7 +242,7 @@ def test_recent_restart_does_not_prompt(tmp_path):
 
 def test_first_connection_without_history_does_not_prompt(tmp_path):
     async def body(h):
-        h.session.contact = Contact()
+        h.contact.last_contact = None
         h.attach()
         await h.reconnect(BACKLOG, at=OFFLINE + 3600)
         await h.deliver()
@@ -393,7 +398,7 @@ def test_no_harness_within_the_grace_period_sends_nothing(tmp_path):
     h = scenario(tmp_path, body)
     # The notice stays readable through teamup_notifications.
     assert h.prompts == [] and [row["kind"] for row in h.final_notices] == ["catch_up"]
-    assert h.session.contact.pending is None
+    assert h.contact.pending is None
 
 
 def test_notice_is_recorded_before_an_unattached_harness_attaches(tmp_path):
@@ -417,7 +422,7 @@ def test_notice_is_recorded_before_an_unattached_harness_attaches(tmp_path):
 
 def test_harness_without_a_driver_sends_nothing(tmp_path):
     async def body(h):
-        h.console._drivers.pop("codex")
+        h.drivers.pop("codex")
         h.attach()
         await h.reconnect(BACKLOG, at=OFFLINE + 90)
         await h.deliver()
@@ -450,7 +455,7 @@ def test_notice_is_recorded_and_mentions_stay_individual(tmp_path):
     mention = {"event_id": 202, "room_id": ROOM_A, "message_id": 7002,
                "sender_member_id": SENDER}
     # The mention keeps its own row and its own harness delivery.
-    assert unread == 1 and undecided == [mention]
+    assert unread == 1 and undecided == [{**mention, "redeliver_count": 0}]
     catch_up = {
         "event_id": 204,
         "kind": "catch_up",
@@ -504,19 +509,19 @@ def test_catch_up_runs_inside_the_delivery_worker_after_mentions(tmp_path):
     async def body(h):
         submitted = []
 
-        async def hand_off(binding, session, notice):
+        async def hand_off(token, session, notice):
             submitted.append(("mention", notice["event_id"]))
-            return "submitted"
+            return "submitted", None
 
         async def driver(address, token, prompt):
             submitted.append(("catch_up", prompt))
             return True
 
-        h.console._hand_off = hand_off
-        h.console._drivers = {"codex": driver}
+        h.console.delivery._hand_off = hand_off
+        h.drivers["codex"] = driver
         h.attach()
         await h.reconnect(events, at=OFFLINE + 60)
-        worker = asyncio.create_task(h.console._deliver(BINDING, h.session))
+        worker = asyncio.create_task(h.console.delivery.deliver_loop(BINDING, h.session))
         try:
             async with asyncio.timeout(2):
                 while len(submitted) < 2:
@@ -558,11 +563,11 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
                 yield await lines.get()
 
         task = asyncio.create_task(h.console._drain_with_hints(
-            BINDING, h.session, stream(), h.server.request, h.session.contact,
+            BINDING, h.session, stream(), h.server.request, h.contact,
         ))
         try:
             async with asyncio.timeout(2):
-                while not h.session.contact.connected:
+                while not h.contact.connected:
                     await asyncio.sleep(0)
             h.now = OFFLINE + 100
             lines.put_nowait(": keepalive")
@@ -575,8 +580,8 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
         return h
 
     h = scenario(tmp_path, body)
-    assert h.session.contact.last_contact == OFFLINE + 100
-    assert not h.session.contact.connected
+    assert h.contact.last_contact == OFFLINE + 100
+    assert not h.contact.connected
 
 
 def test_failed_first_drain_keeps_the_offline_start(tmp_path):
@@ -601,9 +606,9 @@ def test_failed_first_drain_keeps_the_offline_start(tmp_path):
 
         with pytest.raises(OSError):
             await h.console._drain_with_hints(
-                BINDING, h.session, lines(), flaky, h.session.contact
+                BINDING, h.session, lines(), flaky, h.contact
             )
-        assert h.session.contact.last_contact == OFFLINE
+        assert h.contact.last_contact == OFFLINE
         h.server.request = flaky
         await h.reconnect(BACKLOG, at=OFFLINE + 65)
         await h.deliver()
@@ -637,7 +642,7 @@ def test_wake_revoked_after_recording_sends_no_prompt(tmp_path):
         return h
 
     h = scenario(tmp_path, body)
-    assert h.prompts == [] and h.session.contact.pending is None
+    assert h.prompts == [] and h.contact.pending is None
 
 
 def test_folded_prompt_replaces_the_unsent_notice_with_the_same_event(tmp_path):
@@ -797,9 +802,9 @@ def test_fold_is_decided_at_reconnect_time_not_after_the_drain(tmp_path):
         await h.reconnect(BACKLOG, at=OFFLINE + 60)
         # The reconnect opens at the deadline; the drain finishes after it.
         clock = iter([OFFLINE + 120, OFFLINE + 125])
-        h.console._clock = lambda: next(clock, OFFLINE + 125)
+        h.clock = lambda: next(clock, OFFLINE + 125)
         await h.reconnect([message(111, ROOM_A, 6950)], at=OFFLINE + 120)
-        h.console._clock = lambda: h.now
+        h.clock = lambda: h.now
         h.now = OFFLINE + 125
         h.attach()
         await h.deliver()

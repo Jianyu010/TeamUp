@@ -3,15 +3,17 @@
 import asyncio
 import json
 import shutil
+import sys
 from contextlib import suppress
 
 import pytest
 
 from tests.scenarios.weekly import run as run_module
-from tests.scenarios.weekly.agents import Spec
-from tests.scenarios.weekly.run import Run
+from tests.scenarios.weekly.agents import OpencodeAgent, Spec
+from tests.scenarios.weekly.binding_swap import verify_task_handoff
+from tests.scenarios.weekly.run import Failure, Run
 from tests.scenarios.weekly.scenarios import notice_refers_to_task
-from tests.scenarios.weekly.stack import Stack, _decode_frame
+from tests.scenarios.weekly.stack import Developer, Stack, _decode_frame, wait_until
 
 ROOM = "8f0e6a0e-5b0b-4b6f-9e4f-1a9c0e5b2d31"
 OTHER = "1b2c3d4e-5f60-4718-9a9b-0c1d2e3f4a5b"
@@ -180,3 +182,107 @@ def test_stack_stop_survives_a_failing_client():
     finally:
         stack.developers["A"].stop_client = original
         shutil.rmtree(stack.root, ignore_errors=True)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancellation"])
+def test_stalled_turn_with_detached_output_writer(tmp_path, monkeypatch, cancel):
+    # Run the normal subprocess reader against a CLI that stalls after a tool call.
+    monkeypatch.setenv("TEAMUP_OPENCODE", sys.executable)
+    agent = OpencodeAgent(
+        Spec("A", "Verifier"), Developer(tmp_path, "A", 1), tmp_path,
+        {"model": "unused", "base_url": "unused", "turn_timeout": 1},
+    )
+    completed = {
+        "type": "tool_use", "sessionID": "timed-out-session",
+        "part": {"tool": "tu_teamup_register", "state": {
+            "status": "completed", "input": {}, "output": '{"member_id":"test-member"}'
+        }},
+    }
+    directory = agent.base / "work"
+    (directory / "detached.py").write_text(
+        "from pathlib import Path\n"
+        "import time\n"
+        "Path('started').touch()\n"
+        "deadline = time.monotonic() + 10\n"
+        "while not Path('release').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "Path('finished').touch()\n"
+    )
+    (directory / "run").write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, 'detached.py'], start_new_session=True)\n"
+        f"print({json.dumps(completed)!r}, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+
+    async def exercise():
+        work = asyncio.create_task(agent.turn("setup", "Register"))
+        try:
+            await wait_until((directory / "started").exists, "detached child", timeout=3)
+            if cancel:
+                work.cancel()
+            done, _ = await asyncio.wait({work}, timeout=3)
+            assert work in done, "The stopped turn is waiting for a detached output writer"
+            if cancel:
+                assert work.cancelled()
+                return None
+            return work.result()
+        finally:
+            (directory / "release").touch()
+            await wait_until((directory / "finished").exists, "detached child exit", timeout=3)
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(work, timeout=3)
+
+    turn = asyncio.run(exercise())
+    if not cancel:
+        assert "exceeded" in turn.error
+        assert turn.session_id == "timed-out-session"
+        assert turn.output_of("teamup_register") == [{"member_id": "test-member"}]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "new_actor",
+        "wrong_task",
+        "wrong_receipt",
+        "lost_checkpoint",
+        "replayed_event",
+        "wrong_finisher",
+    ],
+)
+def test_binding_handoff_judges_task_history(change):
+    scope = {"room_id": ROOM, "task_id": TASK}
+
+    def event(number, kind, actor="verifier", note=None):
+        return {
+            "event_id": number, "task_id": TASK, "kind": kind,
+            "actor_member_id": actor, "note": note,
+        }
+
+    before = [
+        event(1, "created", actor="lead"),
+        event(2, "progress", note="Original verification checkpoint"),
+    ]
+    update = event(3, "progress", note="Both samples verified")
+    finish = event(4, "finished")
+    history = [*before, update, finish]
+    receipt = {**scope, "status": "finished"}
+    if change == "none":
+        verify_task_handoff(scope, "verifier", before, history, [receipt])
+        return
+    if change == "new_actor":
+        update["actor_member_id"] = "replacement"
+    elif change == "wrong_task":
+        update["task_id"] = OTHER
+    elif change == "wrong_receipt":
+        receipt["task_id"] = OTHER
+    elif change == "lost_checkpoint":
+        history[1] = {**before[1], "event_id": 99}
+    elif change == "replayed_event":
+        history.insert(-1, before[1])
+    elif change == "wrong_finisher":
+        finish["actor_member_id"] = "replacement"
+    with pytest.raises(Failure):
+        verify_task_handoff(scope, "verifier", before, history, [receipt])

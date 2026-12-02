@@ -9,7 +9,7 @@ from typing import Protocol
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from ._protocol import is_integer, is_string, is_uuid
+from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_store import CommandScope, RoomStore, StoredCommand
 from ._upstream import Request, unavailable
 from .ipc import ClientError
@@ -186,7 +186,15 @@ class RoomCommands[ActiveBinding: Binding]:
         caller_key = fields[retry_field] if retry_field is not None else None
         if kind in {"join_room", "leave_room"}:
             caller_key = fields.pop("client_request_id", None)
-        retry_key = _fingerprint(caller_key) if caller_key is not None else None
+        retry_key: str | None
+        if kind == "send_message" and "wake_event_id" in fields:
+            event_id = fields["wake_event_id"]
+            if not is_integer(event_id, 1) or wake_event_from_key(caller_key) != event_id:
+                raise ClientError("invalid_request", "wake_event_id must match the wake reply key")
+            # Preserve historical outbox receipts indexed solely by the public key.
+            retry_key = _fingerprint(["wake_event_id", fields["wake_event_id"]])
+        else:
+            retry_key = _fingerprint(caller_key) if caller_key is not None else None
         intent = _fingerprint([room_id, fields])
         async with self._queue_lock(scope):
             return await self._submit(binding, scope, kind, fields, intent, retry_key)
@@ -253,6 +261,15 @@ class RoomCommands[ActiveBinding: Binding]:
     ) -> dict | None:
         self._check_binding(binding)
         command = self._store.find_command(scope, kind, retry_key, intent)
+        if (
+            command is not None and command.intent != intent and command.receipt is not None
+            and not command.blocked and kind == "send_message" and "wake_event_id" not in fields
+            and wake_event_from_key(fields["client_message_id"]) is not None
+        ):
+            # An ordinary pre-upgrade post and its later wake reply can share a key.
+            # Let the Server resolve each distinct unmarked payload, then retain its receipt.
+            retry_key = _fingerprint(["unmarked_wake", intent])
+            command = self._store.find_command(scope, kind, retry_key, intent)
         if command is not None:
             if command.intent != intent:
                 raise ClientError(

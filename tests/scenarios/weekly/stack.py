@@ -1,7 +1,6 @@
 """Server, Client daemons and MCP sessions for one scenario.
 
-Self-contained on purpose: the weekly suite must not share fixtures with the
-nightly suite. Everything goes through public entry points: the server and
+Each weekly scenario owns its processes and state. It exercises the server and
 client command lines, the Client socket and the stdio MCP server.
 """
 
@@ -19,9 +18,12 @@ import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
+import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
+
+from tests.scenarios._leadership import accounts_cli
 
 ROOT = Path(__file__).resolve().parents[3]
 # Stands in for osascript: records each desktop notice instead of showing it.
@@ -183,6 +185,8 @@ class Developer:
         self.enrollment_key = secrets.token_urlsafe(32)
         self.binding_key = secrets.token_urlsafe(32)
         self.member_token = secrets.token_urlsafe(32)
+        self.account_token = None
+        self.install_id = "weekly"
         self.endpoint = WakeEndpoint(directory)
         self.attachment: asyncio.Task | None = None
         self.attached = asyncio.Event()
@@ -219,7 +223,25 @@ class Developer:
 
     @property
     def secrets(self) -> list[str]:
-        return [self.enrollment_key, self.binding_key, self.member_token]
+        return [self.enrollment_key, self.binding_key, self.member_token] + (
+            [self.account_token] if self.account_token else []
+        )
+
+    def sign_in_installation(self, account_token: str) -> None:
+        self.account_token = account_token
+        self.install_id = f"weekly-{self.name}"
+        config = json.loads(self.config_path.read_text())
+        del config["enrollment_key"]
+        config.update(
+            account_token=account_token,
+            bindings=[],
+            installs=[{
+                "harness_instance_id": self.install_id,
+                "binding_key": self.binding_key,
+                "auto_approve": True,
+            }],
+        )
+        self.config_path.write_text(json.dumps(config))
 
     async def start_client(self) -> None:
         child = self.client.start()
@@ -302,7 +324,7 @@ class Developer:
                     "wake",
                     "--config",
                     str(self.config_path),
-                    "weekly",
+                    self.install_id,
                     self.endpoint.session_id,
                     *(f"--room={room}" for room in room_ids),
                 ],
@@ -343,7 +365,7 @@ class Developer:
             ),
             "TEAMUP_SOCKET": str(self.socket_path),
             "TEAMUP_BINDING_KEY": self.binding_key,
-        }
+        } | ({"CLAUDE_CODE_SESSION_ID": self.endpoint.session_id} if self.account_token else {})
 
     @asynccontextmanager
     async def session(self):
@@ -372,7 +394,8 @@ async def call(session, operation: str, **arguments):
 class Stack:
     """A loopback Server plus one Developer per agent, in a private temp dir."""
 
-    def __init__(self, names: list[str]):
+    def __init__(self, names: list[str], shared_account: tuple[str, ...] = ()):
+        self.shared_account = shared_account
         self.root = Path(
             tempfile.mkdtemp(
                 prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
@@ -399,6 +422,19 @@ class Stack:
     async def start(self) -> None:
         child = self.server.start()
         await wait_until(lambda: tcp_is_ready(self.port), "server port", child=child)
+        if self.shared_account:
+            password = secrets.token_urlsafe(32)
+            await asyncio.to_thread(
+                accounts_cli, self.root / "server.db", "create", "weekly-owner", password=password
+            )
+            async with httpx.AsyncClient(trust_env=False) as api:
+                for name in self.shared_account:
+                    reply = await api.post(
+                        f"http://127.0.0.1:{self.port}/v1/auth/login",
+                        json={"username": "weekly-owner", "password": password},
+                    )
+                    reply.raise_for_status()
+                    self.developers[name].sign_in_installation(reply.json()["access_token"])
         for dev in self.developers.values():
             await dev.start_client()
 

@@ -9,6 +9,7 @@ from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
 
 
 def benchmark_registry(profile):
+    from tests.scenarios.perf.binding_swap import binding_swap
     from tests.scenarios.perf.console_pressure import CONSOLE_BENCHMARKS
     from tests.scenarios.perf.desktop_offline import DESKTOP_OFFLINE_BENCHMARKS
     from tests.scenarios.perf.focused_rooms import FOCUSED_BENCHMARKS
@@ -37,6 +38,7 @@ def benchmark_registry(profile):
     )
     if profile == "weekly":
         weekly = scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS | WARM_ROOM_RECOVERY
+        weekly["NP-27"] = ("Concurrent ping delivery across member handoffs", binding_swap)
         return dict(sorted(weekly.items()))
     return BENCHMARKS | {
         key: value for key, value in sorted(scaled.items()) if key != "NP-10"

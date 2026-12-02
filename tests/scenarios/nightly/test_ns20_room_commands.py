@@ -334,6 +334,8 @@ def test_changed_member_on_reconnect_blocks_durable_work(stack):
 
     sync_path = f"/v1/rooms/{room}/sync"
     verified_reads = len(stack.relay.calls(sync_path))
+    # The first verified session may register its static pin with the Server.
+    verified_enrollments = stack.relay.calls("/v1/members", "POST")
     with (
         stack.relay.report_member_as(reader.member_id, writer.member_id),
         stack.console(profile) as console,
@@ -346,9 +348,9 @@ def test_changed_member_on_reconnect_blocks_durable_work(stack):
         for call in stack.relay.calls("/v1/members/me")
     )
     assert len(stack.relay.calls(sync_path)) == verified_reads
+    assert stack.relay.calls("/v1/members", "POST") == verified_enrollments
     for path in (
         COMMANDS,
-        "/v1/members",
         "/v1/members/me/retire",
         f"/v1/rooms/{room}/messages",
     ):

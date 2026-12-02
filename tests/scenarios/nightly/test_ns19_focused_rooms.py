@@ -361,8 +361,16 @@ def test_expiry_and_private_continuation(ws):
         room, path = child["room_id"], room_path(child)
         expiry = child["expires_at"]
 
-        # No sweep can have run yet: expiry still wins at equality.
-        await server.restart()
+        # The new Server must complete its startup sweep before the clock
+        # advances to equality. Its lease offer makes that point observable.
+        await server.stop()
+        clock.now = team.expires - NOTICE_WINDOW
+        await server.start()
+        await until(
+            lambda: lease_notices(api, team.owner, room),
+            what="the startup lease offer before expiry",
+            timeout=10,
+        )
         clock.now = team.expires
         assert await api.reject(
             "POST",

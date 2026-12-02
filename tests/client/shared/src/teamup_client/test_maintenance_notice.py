@@ -3,9 +3,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from teamup_client._coordinator import Coordinator
 from teamup_client._notices import open_store
 from teamup_client._upstream import Upstream
+from teamup_client.main import build_coordinator
 
 SERVER = "https://teamup.example.test"
 TOKEN = "test-account-token"
@@ -41,7 +41,7 @@ def test_older_server_notice_fallback_revalidates_current_account(tmp_path, stat
                     server_url=SERVER, enrollment_key=None, account_token=TOKEN,
                     bindings=(), installs=(),
                 )
-                coordinator = Coordinator(
+                coordinator = build_coordinator(
                     config, Upstream([client], client), notices, None, None, {},
                     signed_in_console=True,
                 )

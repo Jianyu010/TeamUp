@@ -1,5 +1,6 @@
 """Process-local member heartbeat observations scoped by Collaboration."""
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import Lock
@@ -20,6 +21,7 @@ class _Heartbeat:
 
 @dataclass(frozen=True)
 class _Lease:
+    epoch: int
     latest: _Heartbeat
     start: _Heartbeat
 
@@ -34,28 +36,29 @@ class Presence:
         """Record a heartbeat; its optional reachability report expires with it."""
         with self._lock:
             receipt = _Heartbeat(monotonic_ns(), _utc_now(), reachability)
-        member_id = self._collaboration.get_member(token)["member_id"]
+        member = self._collaboration.get_member(token, include_binding=True)
+        member_id, epoch = member["member_id"], member["binding_epoch"]
         with self._lock:
             previous = self._leases.get(member_id)
-            if previous is None:
-                self._leases[member_id] = _Lease(receipt, receipt)
-            else:
+            if previous is None or previous.epoch < epoch:
+                self._leases[member_id] = _Lease(epoch, receipt, receipt)
+            elif previous.epoch == epoch:
                 gap_ns = receipt.received_ns - previous.latest.received_ns
                 if gap_ns > 0:
                     start = previous.start if gap_ns < _LEASE_NS else receipt
-                    self._leases[member_id] = _Lease(receipt, start)
+                    self._leases[member_id] = _Lease(epoch, receipt, start)
         return {"observed_at": receipt.observed_at}
 
     def snapshot(self, token: str) -> dict:
-        scope = self._collaboration.authorized_presence_scope(token)
+        scope = self._collaboration.authorized_presence_bindings(token)
         with self._lock:
             now_ns = monotonic_ns()
             as_of = _utc_now()
             members = []
-            for member_id, shared_rooms in sorted(scope.items()):
+            for member_id, binding in sorted(scope.items()):
                 lease = self._leases.get(member_id)
                 online_since, online_for_ms, reachability = None, None, None
-                if lease is None:
+                if lease is None or lease.epoch != binding.epoch:
                     state, observed_at, age_ms = "unknown", None, None
                 else:
                     age_ns = now_ns - lease.latest.received_ns
@@ -65,7 +68,10 @@ class Presence:
                     if state == "online":
                         online_since = lease.start.observed_at
                         online_for_ms = (now_ns - lease.start.received_ns) // _NS_PER_MS
-                        reachability = _scoped(lease.latest.reachability, shared_rooms)
+                        reachability = (
+                            _scoped(lease.latest.reachability, binding.rooms)
+                            if binding.wake_connected else {"state": "disabled", "rooms": []}
+                        )
                 members.append(
                     {
                         "member_id": member_id,
@@ -80,7 +86,7 @@ class Presence:
         return {"as_of": as_of, "members": members}
 
 
-def _scoped(reachability: dict | None, shared_rooms: frozenset[str]) -> dict | None:
+def _scoped(reachability: dict | None, shared_rooms: AbstractSet[str]) -> dict | None:
     """Limit a report's room list to rooms the requester shares with the member."""
     if reachability is None or reachability["rooms"] is None:
         return reachability

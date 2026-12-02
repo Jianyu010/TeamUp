@@ -258,11 +258,11 @@ def test_slow_authorization_cannot_reorder_concurrent_heartbeat_receipts(
     utc = "2026-04-01T12:00:00Z"
     initial = utc
 
-    def slow_first_lookup(token):
+    def slow_first_lookup(token, **options):
         if not authorizing.is_set():
             authorizing.set()
             assert resume.wait(5)
-        return get_member(token)
+        return get_member(token, **options)
 
     monkeypatch.setattr(collaboration, "get_member", slow_first_lookup)
     monkeypatch.setattr(presence, "monotonic_ns", lambda: tick_ns)

@@ -61,6 +61,7 @@ class ClientConfig:
     antigravity_command: tuple[str, ...] | None = None
     dsh_state: str | None = None
     managed_ssh: SSHSettings | None = None
+    codex_queue_tracking: bool | None = None
 
     @property
     def remember_scope(self) -> str | None:
@@ -126,6 +127,7 @@ def _read(path):
         "enrollment_key",
         "notify_command",
         "codex_command",
+        "codex_queue_tracking",
         "antigravity_command",
         "kimi_state",
         "console_port",
@@ -273,6 +275,9 @@ def _parse(path, data):
         or dsh_state and not Path(dsh_state).is_absolute()
     ):
         raise ConfigError("dsh_state must be an absolute path or an empty string")
+    codex_queue_tracking = data.get("codex_queue_tracking")
+    if "codex_queue_tracking" in data and type(codex_queue_tracking) is not bool:
+        raise ConfigError("codex_queue_tracking must be a boolean")
     return ClientConfig(
         server_url,
         socket_path,
@@ -289,6 +294,7 @@ def _parse(path, data):
         antigravity_command,
         dsh_state,
         managed_ssh,
+        codex_queue_tracking,
     )
 
 

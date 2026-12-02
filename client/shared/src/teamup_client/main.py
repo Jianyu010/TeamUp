@@ -10,11 +10,13 @@ import signal
 import sqlite3
 import stat
 import sys
+import time
 from contextlib import AsyncExitStack, ExitStack, nullcontext, suppress
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ._bindings import BindingManager
 from ._config import (
     ConfigError,
     canonical_profile_path,
@@ -31,6 +33,7 @@ from ._console_cache import open_console_cache
 from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
+from ._delivery import DeliveryManager
 from ._desktop import DesktopNotifier, default_command
 from ._harness import (
     default_antigravity_command,
@@ -39,6 +42,7 @@ from ._harness import (
     default_kimi_state,
     drivers,
 )
+from ._inbox import InboxWatcher
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
@@ -48,8 +52,32 @@ from ._room_commands import RoomCommands
 from ._room_store import open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import register_session
+from ._session_lifecycle import SessionLifecycle
 from ._upstream import connect, console_account_owner
 from .ipc import ClientError, call
+
+
+def build_coordinator(
+    config, upstream, notices, notice_output, notifier, drivers, *,
+    signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
+):
+    bindings = BindingManager(
+        config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
+    )
+    delivery = DeliveryManager(
+        bindings, upstream, notices, notice_output, notifier, drivers,
+        transport_ready=transport_ready, clock=clock,
+    )
+    inbox = InboxWatcher(delivery, notices, notice_output, notifier, clock)
+    lifecycle = SessionLifecycle(bindings, upstream, notices)
+    coordinator = Coordinator(bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console)
+    bindings.set_lifecycle_callbacks(
+        start_session=coordinator.start_session, stop_session=coordinator.stop_session,
+        invalidate_binding=coordinator.invalidate_binding, invalidate_rooms=coordinator.invalidate_rooms,
+        pre_unbind=delivery.prepare_unbind, sync_retirement=lifecycle.sync_retirement,
+    )
+    bindings.subscribe_transitions(delivery.on_binding_transition)
+    return coordinator
 
 
 async def _activate_client(
@@ -69,7 +97,7 @@ async def _activate_client(
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
 
-        coordinator = Coordinator(
+        coordinator = build_coordinator(
             config,
             upstream,
             notices,
@@ -80,11 +108,13 @@ async def _activate_client(
                 default_kimi_state() if kimi is None else kimi,
                 default_antigravity_command() if antigravity is None else antigravity,
                 default_dsh_state() if dsh is None else dsh,
+                codex_queue_tracking=config.codex_queue_tracking,
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
         )
+        startup.push_async_callback(coordinator.delivery.close)
         room_sync = RoomSync(
             room_store, coordinator.confirmed_binding, coordinator.binding_current,
         )
@@ -301,8 +331,15 @@ async def _owner(args):
                 raise ConfigError("Name the room to leave using its UUID")
             method = "leave_session_room"
             params["room_id"] = args.room_id
-        elif args.room_id is not None:
-            raise ConfigError("Only the leave command accepts a room ID")
+        elif args.decision == "bind":
+            if not is_uuid(args.member_id):
+                raise ConfigError("Name the member to bind using its UUID")
+            method = "bind_session"
+            params.update(member_id=args.member_id, force=args.force, connect_wake=not args.no_wake,
+                          owner_override=args.force_cooldown)
+        elif args.decision == "release":
+            method = "release_session"
+            params["owner_override"] = args.force_cooldown
         elif args.decision == "retire":
             method = "retire_session"
         else:
@@ -397,12 +434,24 @@ def main(argv=None):
         hook.add_argument("--config", required=True, type=Path)
         hook.add_argument("--install", required=True)
         hook.add_argument("--workspace", type=Path, help="Absolute collaboration workspace")
-    sessions = commands.add_parser("sessions", help="List and manage agent sessions")
-    sessions.add_argument("--config", required=True, type=Path)
-    sessions.add_argument("decision", nargs="?", choices=("approve", "reject", "leave", "retire"))
-    sessions.add_argument("harness_instance_id", nargs="?")
-    sessions.add_argument("session_key", nargs="?")
-    sessions.add_argument("room_id", nargs="?")
+    session_options = argparse.ArgumentParser(add_help=False)
+    session_options.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Required Client configuration")
+    sessions = commands.add_parser(
+        "sessions", parents=[session_options], help="List and manage agent sessions",
+    )
+    decisions = sessions.add_subparsers(dest="decision")
+    for decision in ("approve", "reject", "leave", "retire", "release", "bind"):
+        action = decisions.add_parser(decision, parents=[session_options])
+        action.add_argument("harness_instance_id")
+        action.add_argument("session_key")
+        if decision == "leave":
+            action.add_argument("room_id")
+        if decision == "bind":
+            action.add_argument("member_id")
+            action.add_argument("--force", action="store_true", help="Take over an occupied member")
+            action.add_argument("--no-wake", action="store_true", help="Leave automatic wakes paused")
+        if decision in {"release", "bind"}:
+            action.add_argument("--force-cooldown", action="store_true", help="Override the member cooldown")
     wake = commands.add_parser(
         "wake", help="Allow mentions to start turns in one session"
     )
@@ -415,6 +464,8 @@ def main(argv=None):
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
     args = parser.parse_args(argv)
+    if args.command == "sessions" and not hasattr(args, "config"):
+        sessions.error("the following arguments are required: --config")
 
     try:
         if args.command == "init-binding":

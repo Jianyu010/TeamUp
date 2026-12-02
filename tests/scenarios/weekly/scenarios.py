@@ -11,6 +11,7 @@ import httpx
 
 from . import tasks
 from .agents import Spec
+from .binding_swap import binding_swap
 from .run import Failure, Run
 
 RULES = "Keep messages short. Answer every @mention in the room."
@@ -1026,4 +1027,5 @@ SCENARIOS = [
         "WE-07", "Focused room invitation, handoff and continuation", 2, 5, 600, we07
     ),
     Scenario("WE-08", "Member replacement during a room task", 3, 7, 600, we08),
+    Scenario("WE-09", "Continue a member’s work on a second Client", 3, 8, 900, binding_swap),
 ]

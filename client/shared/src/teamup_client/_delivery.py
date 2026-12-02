@@ -1,0 +1,1217 @@
+"""Member-scoped message delivery queue, rebinding hold barrier, and wake dispatch.
+
+This module owns unprocessed mention/room-notice queueing, the rebinding
+hold-and-verification gate, per-session `max_in_flight = 1` tracking for
+queue-mode harnesses, eligibility rechecks, desktop announcements, and
+one-shot displaced-binding notifications. It never imports `_bindings` or
+`_coordinator`; it interacts with binding state solely through `BindingView`
+and `BindingTransition` in `_binding_types`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from functools import partial
+from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
+
+from ._binding_types import BindingTransition, BindingView, DisplacedNotice, WakeTarget
+from ._catch_up import Contact, select_rooms
+from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
+from ._harness import displaced_prompt, wake_prompt
+from ._notices import CodexSlot
+from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
+from ._room_control_notices import (
+    LEADER_KINDS,
+    OBSOLETE_CODES,
+    leadership_notice_is_current,
+    wake_text,
+    wakes_harness,
+)
+from ._upstream import unavailable
+from .ipc import ClientError
+
+if TYPE_CHECKING:
+    from ._binding_types import DeliverySession
+
+LOOKUP_TIMEOUT = 2
+ROOM_NAME_RETRY_DELAY = 5
+IN_FLIGHT_POLL_SECONDS = 0.5
+DEFAULT_REBIND_HOLD_SECONDS = 0.05
+BOARD_TEXT = partial(is_string, limit=8_000)
+ROLE = partial(is_string, limit=200)
+
+
+@dataclass
+class _ConcurrentHandling:
+    """Handling receipts observed while the Server's unprocessed page was in transit."""
+
+    completed: set[int] = field(default_factory=set)
+    replies: dict[tuple[int, str], int] = field(default_factory=dict)
+
+    def covers(self, event_id: int, room_id: str, source_message: int) -> bool:
+        return (
+            event_id in self.completed
+            or self.replies.get((event_id, room_id), 0) > source_message
+        )
+
+
+class DeliveryManager:
+    """Authoritative Client owner of notice queues, in-flight wake tracking, and dispatch."""
+
+    def __init__(
+        self,
+        binding_view: BindingView,
+        upstream: Any,
+        notices: Any,
+        notice_output: Any,
+        notifier: Any,
+        drivers: dict[str, Any],
+        *,
+        transport_ready: Callable[[], bool] | None = None,
+        clock: Callable[[], float] = time.time,
+        rebind_hold_seconds: float = DEFAULT_REBIND_HOLD_SECONDS,
+    ):
+        self._bindings = binding_view
+        self._upstream = upstream
+        self._notices = notices
+        self._notice_output = notice_output
+        self._notifier = notifier
+        self._drivers = drivers
+        self._transport_ready = transport_ready
+        self._clock = clock
+        self._rebind_hold_seconds = rebind_hold_seconds
+        self._scope_owners: dict[str, tuple[tuple[str, str], int]] = {}
+        self._held_scopes: dict[str, int] = {}
+        self._hold_until: dict[str, float] = {}
+        self._synced_epochs: dict[str, int] = {}
+        self._sync_generation: dict[str, object] = {}
+        self._page_handling: dict[str, _ConcurrentHandling] = {}
+        self._contacts: dict[str, Contact] = {}
+        self._name_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._room_retries: dict[str, dict[str, float]] = {}
+        self._dispatch_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+        self._sync_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._background_tasks: set[asyncio.Task] = set()
+
+    async def close(self) -> None:
+        tasks = tuple(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for scope, (identity, epoch) in tuple(self._scope_owners.items()):
+            self.forget_session(identity, scope, epoch)
+
+    def _remember_owner(
+        self, scope: str, identity: tuple[str, str], epoch: int
+    ) -> None:
+        previous = self._scope_owners.get(scope)
+        if previous is None or previous[1] <= epoch:
+            self._scope_owners[scope] = identity, epoch
+
+    def forget_session(self, identity: tuple[str, str], scope: str, epoch: int) -> None:
+        """Drop detached session caches while preserving an already active successor."""
+        owner = self._scope_owners.get(scope)
+        if owner is not None and (owner[0] != identity or owner[1] > epoch):
+            return
+        self._scope_owners.pop(scope, None)
+        self._held_scopes.pop(scope, None)
+        self._hold_until.pop(scope, None)
+        self._synced_epochs.pop(scope, None)
+        self._sync_generation.pop(scope, None)
+        self._contacts.pop(scope, None)
+        self._room_retries.pop(scope, None)
+        # Weak lock registries keep an active lock shared with all of its waiters.
+        # The lock disappears after its last user exits, even across a transfer.
+
+    def on_binding_transition(self, transition: BindingTransition) -> None:
+        scope, epoch = transition.scope, transition.binding_epoch
+        if transition.identity is not None:
+            previous = self._scope_owners.get(scope)
+            if (
+                previous is not None
+                and epoch < previous[1]
+                and transition.kind in ("hold", "verified", "wake_changed")
+            ):
+                return
+            if transition.kind in ("released", "displaced"):
+                self.forget_session(transition.identity, scope, epoch)
+            elif transition.kind in ("hold", "verified"):
+                self._remember_owner(scope, transition.identity, epoch)
+        if transition.kind == "hold":
+            self._held_scopes[scope] = max(epoch, self._held_scopes.get(scope, 0))
+        elif transition.kind == "wake_changed":
+            self._invalidate_sync(scope)
+        elif transition.kind == "verified" and epoch >= self._held_scopes.get(scope, 0):
+            self._held_scopes.pop(scope, None)
+            self._invalidate_sync(scope)
+            if self._rebind_hold_seconds > 0:
+                self._hold_until[scope] = time.monotonic() + self._rebind_hold_seconds
+        elif transition.kind == "displaced" and transition.displaced is not None:
+            task = asyncio.create_task(
+                self._deliver_displaced(transition.displaced, epoch)
+            )
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+    def _target(self, session: DeliverySession) -> WakeTarget:
+        target = self._bindings.wake_target(session.identity)
+        if target is None:
+            self._bindings.require_session_binding(session.identity)
+            raise unavailable()
+        self._remember_owner(target.scope, target.identity, target.binding_epoch)
+        return target
+
+    def _invalidate_sync(self, scope: str) -> None:
+        self._synced_epochs.pop(scope, None)
+        self._sync_generation[scope] = object()
+
+    def wake_policy_changed(self, session: DeliverySession) -> None:
+        target = self._bindings.wake_target(session.identity)
+        if target is not None:
+            self._invalidate_sync(target.scope)
+            session.harness_changed.set()
+
+    def contact_for(self, scope: str) -> Contact:
+        contact = self._contacts.get(scope)
+        if contact is None:
+            contact = self._contacts[scope] = Contact(
+                last_contact=self._notices.last_contact(scope)
+            )
+        return contact
+
+    async def prepare_unbind(self, target: WakeTarget) -> None:
+        """Drain an ongoing submission and retract only this binding's exact queued input."""
+        self._held_scopes[target.scope] = target.binding_epoch
+        lease = target.lease
+        if lease is None:
+            return
+        async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
+            slot = self._notices.codex_slot(lease.address)
+            if slot is not None and (slot.scope, slot.epoch) == (
+                target.scope,
+                target.binding_epoch,
+            ):
+                # The Server still records this attempt as ambiguous if the old
+                # harness is unavailable. A dead incumbent cannot veto takeover.
+                with suppress(ClientError, OSError, TimeoutError):
+                    await self._reconcile_slot(target, slot, retract=True)
+
+    async def _deliver_displaced(
+        self, displaced: DisplacedNotice, new_epoch: int
+    ) -> None:
+        self._notice_output.emit(
+            {
+                "kind": "binding_displaced",
+                "member_id": displaced.member_id,
+                "displaced_by_harness": displaced.displaced_by_harness,
+                "displaced_by_session_key": displaced.displaced_by_session_key,
+            }
+        )
+        lease = displaced.lease
+        if lease is None:
+            return
+        if lease.kind == "codex":
+            async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
+                slot = self._notices.codex_slot(lease.address)
+                if slot and slot.scope == displaced.scope and slot.epoch < new_epoch:
+                    inspector = getattr(
+                        self._drivers.get(lease.kind), "inspect_in_flight", None
+                    )
+                    # The successor already revoked the old credential. Retract at
+                    # the harness only, without touching the successor's Server slot.
+                    if inspector is not None:
+                        with suppress(OSError, ClientError, TimeoutError):
+                            outcome = await inspector(
+                                lease.address,
+                                slot.marker,
+                                slot.submission_id,
+                                retract=True,
+                            )
+                            if outcome in ("retracted", "completed"):
+                                state = (
+                                    "waiting" if outcome == "retracted" else "submitted"
+                                )
+                                self._notices.clear_codex_slot(
+                                    lease.address, slot, state
+                                )
+        driver_key = "codex-notice" if lease.kind == "codex" else lease.kind
+        driver = self._drivers.get(driver_key)
+        if driver is None:
+            return
+        prompt = displaced_prompt(
+            displaced.member_name,
+            displaced.member_id,
+            displaced.displaced_by_harness,
+            displaced.displaced_by_session_key,
+            cooldown_remaining_seconds=displaced.cooldown_remaining_seconds,
+        )
+        with suppress(Exception):
+            await driver(lease.address, lease.token, prompt)
+
+    async def deliver_departure(
+        self, session: DeliverySession, room_id: str, event_id: int
+    ) -> None:
+        target = self._bindings.wake_target(session.identity)
+        if (
+            target is None
+            or not session.identity_ready.is_set()
+            or target.lease is None
+        ):
+            return
+        driver = self._drivers.get(target.lease.kind)
+        if driver is None:
+            return
+        # The owner authorized a single, best-effort status message. An
+        # occupied thread keeps the typed notice in its local notifications.
+        text = f"TeamUp: Your owner removed this session from room {room_id}."
+        await self._submit(
+            target, driver, "departure", event_id, text, permitted=lambda: True
+        )
+
+    def note_session_activity(
+        self,
+        session: DeliverySession,
+        method: str,
+        params: dict,
+        result: dict | None = None,
+    ) -> None:
+        """Only a committed reply in the original room proves handling."""
+        if method == "send_message" and isinstance(result, dict):
+            key = result.get("client_message_id")
+            room = result.get("room_id")
+            reply_id = result.get("message_id")
+            event_id = wake_event_from_key(key)
+            if (
+                event_id is not None
+                and type(reply_id) is int
+                and 1 <= reply_id <= 2**63 - 1
+                and key == params.get("client_message_id")
+                and isinstance(room, str)
+                and is_uuid(room)
+                and room == params.get("room_id")
+            ):
+                scope = self._target(session).scope
+                self._notices.mark_wake_reply(
+                    scope, event_id, room_id=room, reply_id=reply_id
+                )
+                handling = self._page_handling.get(scope)
+                if handling is not None:
+                    reply_key = (event_id, room)
+                    handling.replies[reply_key] = max(
+                        reply_id, handling.replies.get(reply_key, 0)
+                    )
+                session.harness_changed.set()
+        elif method == "turn_settled":
+            session.harness_changed.set()
+        elif method in ("ack_board", "join_room"):
+            # A previous recovery scan could only include rooms readable at the time.
+            self._invalidate_sync(self._target(session).scope)
+            session.harness_changed.set()
+
+    def read_notifications(
+        self, session: DeliverySession, after: int, limit: int
+    ) -> dict:
+        target = self._target(session)
+        notices = self._notices.page(target.scope, after, limit)
+        self._notices.mark_delivered(
+            target.scope, [n["event_id"] for n in notices], after
+        )
+        controls = [
+            n["event_id"]
+            for n in notices
+            if n.get("kind") == "room_left" or wakes_harness(n.get("kind"))
+        ]
+        if controls:
+            thread_id = (
+                target.lease.address
+                if target.lease and target.lease.kind == "codex"
+                else None
+            )
+            self._notices.note_control_read(
+                target.scope, target.binding_epoch, thread_id, controls
+            )
+            session.harness_changed.set()
+        return {"notifications": notices}
+
+    def _record_completion(self, scope: str, event_id: int) -> None:
+        self._notices.mark_handled(scope, event_id)
+        handling = self._page_handling.get(scope)
+        if handling is not None:
+            handling.completed.add(event_id)
+
+    async def complete_mentions(
+        self, session: DeliverySession, event_ids: list[int]
+    ) -> None:
+        """Preserve the Server's idempotent result even if an earlier response was lost."""
+        self._bindings.require_session_binding(session.identity)
+        target = self._target(session)
+        token, scope, revision = target.member_token, target.scope, target.revision
+        for event_id in dict.fromkeys(event_ids):
+            self._bindings.require_session_binding(session.identity, revision)
+            receipt = await self._upstream.request(
+                "POST", f"/inbox/{event_id}/complete", token
+            )
+            if receipt.get("event_id") != event_id:
+                raise unavailable()
+            self._record_completion(scope, event_id)
+            session.harness_changed.set()
+
+    def unread_status(self, scope: str) -> dict:
+        counts = {"unread_mentions": self._notices.unread(scope)}
+        if departures := self._notices.unread_departures(scope):
+            counts["unread_room_departures"] = departures
+        if room_notices := self._notices.unread_room_notices(scope):
+            counts["unread_room_notices"] = room_notices
+        return counts
+
+    def enqueue_mention(
+        self, session: DeliverySession, notice: dict, preview: str
+    ) -> bool:
+        target = self._target(session)
+        if not self._notices.record(
+            target.scope, notice, preview, epoch=target.binding_epoch
+        ):
+            return False
+        self._notice_output.emit(notice)
+        session.notices_changed.set()
+        session.harness_changed.set()
+        return True
+
+    def enqueue_room_notice(self, session: DeliverySession, notice: dict) -> bool:
+        if not self._notices.record_room_notice(self._target(session).scope, notice):
+            return False
+        self._notice_output.emit(
+            {key: value for key, value in notice.items() if key != "text"}
+        )
+        session.harness_changed.set()
+        return True
+
+    async def sync_notifications(self, session: DeliverySession) -> None:
+        # An initial binding uses the ordinary inbox. At every later epoch the
+        # Server is the only source for which old, acknowledged pings still need work.
+        target = self._target(session)
+        scope, epoch = target.scope, target.binding_epoch
+        if epoch <= 1 or self._synced_epochs.get(scope) == epoch:
+            return
+        async with self._sync_locks.setdefault(scope, asyncio.Lock()):
+            if self._synced_epochs.get(scope) == epoch:
+                return
+            token, revision = target.member_token, target.revision
+            generation = self._sync_generation.setdefault(scope, object())
+            after, limit = 0, 100
+            while True:
+                self._bindings.require_session_binding(session.identity, revision)
+                handling = _ConcurrentHandling()
+                self._page_handling[scope] = handling
+                try:
+                    page = await self._upstream.request(
+                        "GET",
+                        "/inbox",
+                        token,
+                        query={
+                            "after": after,
+                            "limit": limit,
+                            "kinds": "mention",
+                            "unprocessed": "true",
+                        },
+                    )
+                finally:
+                    del self._page_handling[scope]
+                self._bindings.require_session_binding(session.identity, revision)
+                events = page.get("events")
+                if not isinstance(events, list) or len(events) > limit:
+                    raise unavailable()
+                for event in events:
+                    if not (
+                        isinstance(event, dict)
+                        and event.get("kind") == "mention"
+                        and is_integer(event.get("event_id"), after + 1, 2**63 - 1)
+                    ):
+                        raise unavailable()
+                    after = event["event_id"]
+                    message = event.get("message")
+                    if not (
+                        isinstance(message, dict)
+                        and is_uuid(message.get("room_id"))
+                        and is_uuid(message.get("sender_member_id"))
+                        and is_integer(message.get("message_id"), 1, 2**63 - 1)
+                    ):
+                        raise unavailable()
+                    if handling.covers(
+                        after, message["room_id"], message["message_id"]
+                    ):
+                        continue
+                    notice = {
+                        "event_id": after,
+                        "room_id": message["room_id"],
+                        "message_id": message["message_id"],
+                        "sender_member_id": message["sender_member_id"],
+                    }
+                    text = message.get("text")
+                    preview = clean(text, PREVIEW_LIMIT) if BOARD_TEXT(text) else ""
+                    arrived, dispatch_changed = self._notices.recover_mention(
+                        scope,
+                        notice,
+                        preview,
+                        epoch,
+                        event.get("wake_ambiguous") is True,
+                        wake_allowed=self._bindings.wake_allowed(
+                            session.identity, notice
+                        ),
+                    )
+                    if arrived:
+                        self._notice_output.emit(notice)
+                        session.notices_changed.set()
+                    if dispatch_changed:
+                        session.harness_changed.set()
+                if len(events) < limit:
+                    if self._sync_generation.get(scope) is generation:
+                        self._synced_epochs[scope] = epoch
+                    return
+
+    def remember_room(self, scope: str, room: dict) -> None:
+        if is_uuid(room.get("room_id")) and ROLE(room.get("name")):
+            self._notices.remember_room(scope, room["room_id"], room["name"])
+
+    def remember_members(self, scope: str, members: list) -> None:
+        self._notices.remember_members(
+            scope,
+            [
+                member
+                for member in members
+                if isinstance(member, dict)
+                and is_uuid(member.get("member_id"))
+                and ROLE(member.get("role_description"))
+            ],
+        )
+
+    def _require_delivery_transport(self) -> None:
+        if self._transport_ready is not None and not self._transport_ready():
+            raise unavailable()
+
+    # Desktop Announcements -------------------------------------------------
+
+    async def announce_loop(self, binding: Any, session: DeliverySession) -> None:
+        """Show one desktop notice per recorded mention, in event order."""
+        while True:
+            try:
+                await session.identity_ready.wait()
+                self._notices.abandon_unsettled(self._target(session).scope)
+                while session.identity_ready.is_set():
+                    target = self._target(session)
+                    scope, token = target.scope, target.member_token
+                    session.notices_changed.clear()
+                    while notice := self._notices.next_pending(scope):
+                        if target.member_id is not None:
+                            await self._bindings.verify_session_member(session.identity)
+                        revision = target.revision
+                        title, subtitle, body = await self._describe(
+                            token, session, notice
+                        )
+                        self._bindings.require_session_binding(
+                            session.identity, revision
+                        )
+                        self._notices.begin_attempt(scope, notice["event_id"])
+                        shown = await self._notifier.show(title, subtitle, body)
+                        self._notices.settle(scope, notice["event_id"], shown)
+                    await session.notices_changed.wait()
+            except (ClientError, OSError, sqlite3.Error):
+                await asyncio.sleep(1)
+
+    async def _describe(self, token: str, session: DeliverySession, notice: dict):
+        role, room = await self._names(token, session, notice)
+        title = clean(f"{role} mentioned you", TITLE_LIMIT)
+        return title, clean(room, TITLE_LIMIT), notice["preview"] or "New mention"
+
+    async def _names(self, token: str, session: DeliverySession, notice: dict):
+        target = self._target(session)
+        if token != target.member_token:
+            raise ClientError(
+                "binding_changed", "The session changed during name lookup"
+            )
+        scope = target.scope
+        sender = notice["sender_member_id"]
+        role = self._notices.member_role(scope, sender)
+        if role is None:
+            try:
+                async with asyncio.timeout(LOOKUP_TIMEOUT):
+                    page = await self._upstream.request(
+                        "GET", "/members", token, query={"q": ""}
+                    )
+                if isinstance(page, dict) and isinstance(page.get("members"), list):
+                    self.remember_members(scope, page["members"])
+                    role = self._notices.member_role(scope, sender)
+            except (ClientError, OSError, OverflowError, TimeoutError):
+                pass
+        room_id = notice["room_id"]
+        room_name = await self._lookup_room_name(token, session, room_id)
+        return role or "A teammate", room_name or f"Room {room_id[:8]}"
+
+    async def _lookup_room_name(
+        self, token: str, session: DeliverySession, room_id: str
+    ):
+        target = self._target(session)
+        if token != target.member_token:
+            raise ClientError(
+                "binding_changed", "The session changed during name lookup"
+            )
+        scope = target.scope
+        if name := self._notices.room_name(scope, room_id):
+            return name
+        async with self._name_locks.setdefault(scope, asyncio.Lock()):
+            if name := self._notices.room_name(scope, room_id):
+                return name
+            loop = asyncio.get_running_loop()
+            retry_at = self._room_retries.setdefault(scope, {})
+            if retry_at.get(room_id, 0) > loop.time():
+                return None
+            self._bindings.require_session_binding(session.identity, target.revision)
+            revision = target.revision
+            detail = None
+            with suppress(ClientError, OSError, OverflowError, TimeoutError):
+                async with asyncio.timeout(LOOKUP_TIMEOUT):
+                    detail = await self._upstream.request(
+                        "GET", f"/rooms/{room_id}", token
+                    )
+            self._bindings.require_session_binding(session.identity, revision)
+            if isinstance(detail, dict) and detail.get("room_id") == room_id:
+                self.remember_room(scope, detail)
+                if name := self._notices.room_name(scope, room_id):
+                    return name
+            failed_at = loop.time()
+            self._room_retries[scope] = {
+                room: deadline
+                for room, deadline in retry_at.items()
+                if deadline > failed_at
+            }
+            self._room_retries[scope][room_id] = failed_at + ROOM_NAME_RETRY_DELAY
+            return None
+
+    # Harness Wake Delivery & Queue Gating ----------------------------------
+
+    def _held(self, scope: str) -> bool:
+        return (
+            scope in self._held_scopes
+            or self._hold_until.get(scope, 0) > time.monotonic()
+        )
+
+    async def _wake_attempt(
+        self, target: WakeTarget, slot: CodexSlot, action: str
+    ) -> None:
+        receipt = await self._upstream.request(
+            "POST",
+            f"/inbox/{slot.event_id}/wake-attempt",
+            target.member_token,
+            body={
+                "binding_epoch": target.binding_epoch,
+                "attempt": slot.attempt,
+                "action": action,
+            },
+        )
+        if receipt.get("event_id") != slot.event_id:
+            raise unavailable()
+
+    async def _finish_slot(
+        self, target: WakeTarget, slot: CodexSlot, state: str
+    ) -> None:
+        # Persist the known outcome before sending the idempotent release. A
+        # restart can retry the receipt without sending the prompt a second time.
+        assert target.lease is not None
+        address = target.lease.address
+        if not self._notices.update_codex_slot(address, slot, state):
+            return
+        if slot.server_tracked and (slot.scope, slot.epoch) == (
+            target.scope,
+            target.binding_epoch,
+        ):
+            action = "settle" if state == "submitted" else "retract"
+            try:
+                await self._wake_attempt(target, slot, action)
+            except ClientError as exc:
+                if exc.code != "not_found":
+                    raise
+        self._notices.clear_codex_slot(address, slot, state)
+
+    async def _reconcile_slot(
+        self, target: WakeTarget, slot: CodexSlot, *, retract: bool = False
+    ) -> bool:
+        """Return whether the physical thread still has an outstanding TeamUp input."""
+        assert target.lease is not None
+        if slot.phase in ("submitted", "failed", "waiting"):
+            await self._finish_slot(target, slot, slot.phase)
+            return False
+        if slot.phase == "reserving":
+            # The external write never began. Retraction fences even a delayed
+            # original reserve of this number, leaving any newer attempt intact.
+            await self._finish_slot(target, slot, "waiting")
+            return False
+        inspector = getattr(
+            self._drivers.get(target.lease.kind), "inspect_in_flight", None
+        )
+        status = "unsupported"
+        if inspector is not None:
+            status = await inspector(
+                target.lease.address, slot.marker, slot.submission_id, retract=retract
+            )
+        different_binding = (slot.scope, slot.epoch) != (
+            target.scope,
+            target.binding_epoch,
+        )
+        if status == "retracted" or (different_binding and status == "failed_turn"):
+            await self._finish_slot(target, slot, "waiting")
+            return False
+        known_handled = slot.notice_read or (
+            slot.kind == "mention"
+            and self._notices.mention_handled(slot.scope, slot.event_id)
+        )
+        if (
+            not known_handled
+            and status == "unsupported"
+            and slot.server_tracked
+            and slot.kind == "mention"
+            and slot.scope == target.scope
+            and slot.epoch < target.binding_epoch
+        ):
+            # A different machine may have handled this ping before the member
+            # returned to its original thread. Absence from the readable inbox
+            # could also mean that the room or Board changed.
+            try:
+                receipt = await self._upstream.request(
+                    "GET",
+                    f"/inbox/{slot.event_id}/completion",
+                    target.member_token,
+                )
+            except (ClientError, OSError):
+                return True
+            known_handled = (
+                receipt.get("event_id") == slot.event_id
+                and receipt.get("handled") is True
+            )
+            if known_handled:
+                self._record_completion(slot.scope, slot.event_id)
+        if status == "completed" or (
+            known_handled and status in ("unsupported", "failed_turn")
+        ):
+            await self._finish_slot(target, slot, "submitted")
+            return False
+        return True
+
+    async def _settle_in_flight(self, session: DeliverySession) -> bool:
+        target = self._bindings.wake_target(session.identity)
+        if target is None or target.lease is None:
+            return False
+        address = target.lease.address
+        if self._notices.codex_slot(address) is None:
+            return False
+        async with self._dispatch_locks.setdefault(address, asyncio.Lock()):
+            slot = self._notices.codex_slot(address)
+            return slot is not None and await self._reconcile_slot(target, slot)
+
+    async def _submit(
+        self,
+        target: WakeTarget,
+        driver,
+        kind: str,
+        event_id: int,
+        text: str,
+        *,
+        permitted: Callable[[], bool],
+        server_tracked: bool = False,
+    ) -> str:
+        """Serialize every external work submission against hold, including control prompts."""
+        assert target.lease is not None
+        lease = target.lease
+        async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
+            if not self._can_submit(target) or not permitted():
+                return "waiting"
+            if getattr(driver, "delivery_mode", "steer") != "queue":
+                self._mark_attempt(target, kind, event_id)
+                if kind == "control":
+                    self._notices.mark_room_notice_attempted(target.scope, event_id)
+                accepted = await driver(lease.address, lease.token, text)
+                return (
+                    "unknown"
+                    if accepted is None
+                    else ("submitted" if accepted else "failed")
+                )
+
+            slot = self._notices.begin_codex_slot(
+                lease.address,
+                target.scope,
+                target.binding_epoch,
+                kind,
+                event_id,
+                server_tracked,
+            )
+            if slot is None:
+                return "busy"
+            if server_tracked:
+                try:
+                    await self._wake_attempt(target, slot, "reserve")
+                except ClientError as exc:
+                    if exc.code in ("not_found", "wake_in_flight", "binding_changed"):
+                        state = "failed" if exc.code == "not_found" else "waiting"
+                        self._notices.clear_codex_slot(lease.address, slot, state)
+                        return "busy" if state == "waiting" else state
+                    raise
+            if not self._can_submit(target) or not permitted():
+                await self._finish_slot(target, slot, "waiting")
+                return "waiting"
+            if not self._notices.update_codex_slot(lease.address, slot, "submitting"):
+                return "waiting"
+            self._mark_attempt(target, kind, event_id)
+            result = await driver.submit_tracked(lease.address, slot.marker, text)
+            status = result.get("status")
+            if status == "untracked_notice" and kind == "catch-up":
+                self._notices.clear_codex_slot(lease.address, slot, "waiting")
+                return "skipped"
+            if status == "busy" or status == "failed":
+                await self._finish_slot(
+                    target, slot, "waiting" if status == "busy" else "failed"
+                )
+                return status
+            self._notices.update_codex_slot(
+                lease.address, slot, "in_flight", result.get("submission_id")
+            )
+            return "in_flight"
+
+    def _can_submit(self, target: WakeTarget) -> bool:
+        if self._held(target.scope):
+            return False
+        self._require_delivery_transport()
+        current = self._bindings.wake_target(target.identity)
+        return current == target and current.wake_connected
+
+    def _mark_attempt(self, target: WakeTarget, kind: str, event_id: int) -> None:
+        if kind == "mention":
+            self._notices.set_harness_state(
+                target.scope, event_id, "submitting", epoch=target.binding_epoch
+            )
+
+    async def deliver_loop(self, binding: Any, session: DeliverySession) -> None:
+        poll_delay = IN_FLIGHT_POLL_SECONDS
+        while True:
+            try:
+                await session.identity_ready.wait()
+                self._notices.abandon_submitting(self._target(session).scope)
+                while session.identity_ready.is_set():
+                    session.harness_changed.clear()
+                    actor = self._target(session)
+                    scope, token = actor.scope, actor.member_token
+                    if self._held(scope):
+                        deadline = self._hold_until.get(scope, 0)
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            await asyncio.sleep(remaining)
+                        else:
+                            await session.harness_changed.wait()
+                        continue
+                    await self.sync_notifications(session)
+                    busy = await self._settle_in_flight(session)
+                    pending = self._notices.undecided(scope, epoch=actor.binding_epoch)
+                    blocked = busy
+                    for notice in pending:
+                        self._bindings.require_session_binding(session.identity)
+                        self._require_delivery_transport()
+                        target = self._bindings.wake_target(session.identity)
+                        if target is None or not target.wake_connected:
+                            state = "waiting"
+                        elif not self._bindings.wake_allowed(session.identity, notice):
+                            state = "not_allowed"
+                        elif blocked or target.lease is None:
+                            state = "waiting"
+                        else:
+                            state, _ = await self._hand_off(token, session, notice)
+                            if state in ("submitted", "in_flight", "failed", "unknown"):
+                                self._bindings.record_wake_outcome(
+                                    session.identity,
+                                    "submitted" if state == "in_flight" else state,
+                                )
+                        if state in ("in_flight", "busy"):
+                            busy = True
+                            blocked = True
+                            if state == "busy":
+                                state = "waiting"
+                        elif state == "waiting":
+                            blocked = True
+                        self._notices.set_harness_state(
+                            scope, notice["event_id"], state, epoch=actor.binding_epoch
+                        )
+                    if not busy:
+                        control_waiting = await self._deliver_room_notices(
+                            token, session
+                        )
+                        catch_up_waiting = await self.deliver_catch_up(token, session)
+                        control_waiting = control_waiting or catch_up_waiting
+                    else:
+                        control_waiting = False
+                    current = self._bindings.wake_target(session.identity)
+                    lease = current.lease if current is not None else None
+                    if lease is not None and (
+                        busy or self._notices.codex_slot(lease.address)
+                    ):
+                        try:
+                            await asyncio.wait_for(
+                                session.harness_changed.wait(), poll_delay
+                            )
+                            poll_delay = IN_FLIGHT_POLL_SECONDS
+                        except TimeoutError:
+                            poll_delay = min(8, poll_delay * 2)
+                    elif control_waiting and lease is not None:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(session.harness_changed.wait(), 5)
+                    elif blocked or not pending:
+                        await session.harness_changed.wait()
+            except (ClientError, OSError, sqlite3.Error):
+                await asyncio.sleep(1)
+
+    async def _hand_off(
+        self, token: str, session: DeliverySession, notice: dict
+    ) -> tuple[str, str | None]:
+        target = self._bindings.wake_target(session.identity)
+        if target is None or not target.wake_connected or target.lease is None:
+            return "waiting", None
+        lease = target.lease
+        driver = self._drivers.get(lease.kind)
+        if driver is None:
+            return "failed", None
+        profile = (
+            await self._bindings.verify_session_member(session.identity)
+            if target.member_id is not None
+            or getattr(driver, "delivery_mode", "steer") == "queue"
+            else {}
+        )
+        if (
+            target.binding_epoch > 1
+            and profile.get("binding_epoch") != target.binding_epoch
+        ):
+            raise unavailable()
+        if self._target(session) != target or target.member_token != token:
+            session.harness_changed.set()
+            return "waiting", None
+        revision = target.revision
+        room = notice["room_id"]
+        try:
+            role, room_name = await self._names(token, session, notice)
+            page = await self._read_for_delivery(
+                target,
+                f"/rooms/{room}/messages",
+                query={
+                    "after": notice["message_id"] - 1,
+                    "limit": 1,
+                    "delivery": "true",
+                },
+            )
+            board = page.get("delivery_board")
+            if board is None:
+                board = await self._read_for_delivery(target, f"/rooms/{room}/board")
+        except ClientError as exc:
+            if exc.code == "binding_changed" or not self._can_submit(target):
+                return "waiting", None
+            if exc.code in (
+                "unavailable",
+                "not_registered",
+                "unauthorized",
+                "binding_displaced",
+                "binding_unbound",
+                "member_identity_changed",
+            ):
+                # A remote takeover may have committed before its hint reached us.
+                # Let the worker verify authority again before deciding this notice.
+                raise
+            return "failed", None
+        except OverflowError:
+            return "failed", None
+        if not self._can_submit(target):
+            return "waiting", None
+        self._bindings.require_session_binding(session.identity, revision)
+        messages = page.get("messages") if isinstance(page, dict) else None
+        message = next(
+            (
+                item
+                for item in messages or []
+                if isinstance(item, dict)
+                and item.get("message_id") == notice["message_id"]
+                and BOARD_TEXT(item.get("text"))
+            ),
+            None,
+        )
+        if message is None or not (
+            isinstance(board, dict)
+            and is_integer(board.get("version"), 1)
+            and isinstance(board.get("rules"), str)
+            and isinstance(board.get("protocol"), str)
+        ):
+            return "failed", None
+        self._require_delivery_transport()
+        if self._held(target.scope):
+            return "waiting", None
+        if not self._bindings.wake_allowed(session.identity, notice):
+            return "not_allowed", None
+        refreshed = self._bindings.wake_target(session.identity)
+        if (
+            refreshed is None
+            or refreshed.lease is not lease
+            or not refreshed.wake_connected
+        ):
+            return "waiting", None
+        handling_supported = is_integer(profile.get("binding_epoch"), 1)
+        prompt = wake_prompt(
+            notice,
+            role,
+            room_name,
+            message,
+            board,
+            redelivered=int(notice.get("redeliver_count") or 0) > 0,
+            handling_supported=handling_supported,
+        )
+        event_id = notice["event_id"]
+        if self._notices.mention_handled(target.scope, event_id):
+            return "skipped", None
+
+        def still_pending_and_allowed():
+            return not self._notices.mention_handled(
+                target.scope, event_id
+            ) and self._bindings.wake_allowed(session.identity, notice)
+
+        state = await self._submit(
+            refreshed,
+            driver,
+            "mention",
+            event_id,
+            prompt,
+            permitted=still_pending_and_allowed,
+            server_tracked=handling_supported,
+        )
+        return state, None
+
+    async def _deliver_room_notices(self, token: str, session: DeliverySession) -> bool:
+        self._bindings.require_session_binding(session.identity)
+        target = self._target(session)
+        scope = target.scope
+        if (
+            target.member_token != token
+            or self._held(scope)
+            or not target.wake_connected
+        ):
+            return True
+        lease = target.lease
+        acting_by_room: dict[str, str | None] = {}
+        for notice in self._notices.pending_room_notices(scope):
+            if self._bindings.wake_target(session.identity) != target or self._held(
+                scope
+            ):
+                return True
+            event_id = notice["event_id"]
+            room_id = notice["room_id"]
+            if not wakes_harness(notice["kind"]):
+                self._notices.mark_room_notice_attempted(scope, event_id)
+                continue
+            wake_scope = {"room_id": room_id, "sender_member_id": None}
+            if not self._bindings.wake_allowed(session.identity, wake_scope):
+                self._notices.mark_room_notice_attempted(scope, event_id)
+                continue
+            if lease is None:
+                return True
+            driver = self._drivers.get(lease.kind)
+            if driver is None:
+                self._notices.mark_room_notice_attempted(scope, event_id)
+                continue
+            try:
+                if target.member_id is not None:
+                    await self._bindings.verify_session_member(session.identity)
+                revision = target.revision
+                room = await self._read_for_delivery(target, f"/rooms/{room_id}")
+            except ClientError as exc:
+                if (
+                    exc.code != "not_found"
+                    or self._bindings.wake_target(session.identity) != target
+                ):
+                    return True
+                self._notices.mark_room_notice_attempted(scope, event_id)
+                continue
+            except OSError:
+                return True
+            guarded = notice["kind"] in LEADER_KINDS
+            ranking = None
+            acting = None
+            if guarded:
+                try:
+                    ranking = await self._read_for_delivery(
+                        target, f"/rooms/{room_id}/leadership/candidates"
+                    )
+                except ClientError as exc:
+                    if exc.code not in OBSOLETE_CODES:
+                        return True
+                except OSError:
+                    return True
+            if ranking is None and notice["kind"] == "child_lease_due":
+                try:
+                    if room_id not in acting_by_room:
+                        acting_by_room[room_id] = await self._acting_member(
+                            target, room_id
+                        )
+                    acting = acting_by_room[room_id]
+                except ClientError as exc:
+                    if exc.code not in OBSOLETE_CODES:
+                        return True
+                except OSError:
+                    return True
+            self._bindings.require_session_binding(session.identity, revision)
+            self._require_delivery_transport()
+            refreshed = self._bindings.wake_target(session.identity)
+            if refreshed != target:
+                return True
+            current = (
+                room.get("archived_at") is None
+                and self._bindings.wake_allowed(session.identity, wake_scope)
+                and (
+                    "expires_at" not in notice
+                    or room.get("expires_at") == notice["expires_at"]
+                )
+                and (
+                    acting == target.member_id
+                    if acting is not None
+                    else not guarded or leadership_notice_is_current(ranking, notice)
+                )
+            )
+            if current:
+                state = await self._submit(
+                    refreshed,
+                    driver,
+                    "control",
+                    event_id,
+                    wake_text(notice, ranking),
+                    permitted=partial(
+                        self._bindings.wake_allowed, session.identity, wake_scope
+                    ),
+                )
+                if state in ("waiting", "busy"):
+                    return True
+                self._bindings.record_wake_outcome(
+                    session.identity, "submitted" if state == "in_flight" else state
+                )
+            self._notices.mark_room_notice_attempted(scope, event_id)
+        return False
+
+    async def _read_for_delivery(self, target: WakeTarget, path: str, **kwargs) -> dict:
+        if not self._can_submit(target):
+            raise ClientError(
+                "binding_changed", "The wake target changed during delivery"
+            )
+        return await self._upstream.request("GET", path, target.member_token, **kwargs)
+
+    async def _acting_member(self, target: WakeTarget, room_id: str) -> str | None:
+        page = await self._read_for_delivery(target, "/rooms")
+        rooms = page.get("rooms") if isinstance(page, dict) else None
+        for summary in rooms if isinstance(rooms, list) else ():
+            if isinstance(summary, dict) and summary.get("room_id") == room_id:
+                leadership = summary.get("leadership")
+                if isinstance(leadership, dict) and is_uuid(
+                    leadership.get("acting_member_id")
+                ):
+                    return leadership["acting_member_id"]
+        return None
+
+    def record_catch_up(
+        self, session: DeliverySession, catch_up_notice_fn: Callable
+    ) -> None:
+        target = self._target(session)
+        contact = self.contact_for(target.scope)
+        pending = contact.pending
+        assert pending is not None
+        admits = partial(
+            self._bindings.catch_up_permitted, session.identity, drivers=self._drivers
+        )
+        rooms = select_rooms(pending.rooms, admits)
+        event_id = max(
+            (
+                entry.last_event_id
+                for room_id, entry in pending.rooms.items()
+                if admits(room_id)
+            ),
+            default=0,
+        )
+        if not rooms or not event_id:
+            contact.pending = None
+            return
+        names = {
+            room_id: self._notices.room_name(target.scope, room_id)
+            for room_id, _ in rooms
+        }
+        notice = catch_up_notice_fn(event_id, pending, rooms, names)
+        try:
+            recorded = self._notices.record_local_notice(
+                target.scope, notice, replaces=pending.replaces
+            )
+        except sqlite3.Error:
+            recorded = False
+        if not recorded:
+            contact.pending = None
+            return
+        pending.notice = notice
+        self._notice_output.emit(
+            {key: val for key, val in notice.items() if key != "text"}
+        )
+        session.harness_changed.set()
+
+    async def deliver_catch_up(self, token: str, session: DeliverySession) -> bool:
+        target = self._target(session)
+        contact = self.contact_for(target.scope)
+        pending = contact.pending
+        if pending is None or pending.notice is None:
+            return False
+        if self._clock() > pending.deadline:
+            contact.pending = None
+            return False
+        lease = target.lease if target.wake_connected else None
+        if lease is None:
+            return False
+        driver = self._drivers.get(lease.kind)
+        if driver is None:
+            contact.pending = None
+            return False
+        if target.member_id is not None:
+            await self._bindings.verify_session_member(session.identity)
+        self._bindings.require_session_binding(session.identity)
+        refreshed = self._bindings.wake_target(session.identity)
+        if (
+            contact.pending is not pending
+            or refreshed is None
+            or refreshed.lease is not lease
+        ):
+            return False
+        self._require_delivery_transport()
+        notice = pending.notice
+
+        def permitted():
+            return self._clock() <= pending.deadline and all(
+                self._bindings.wake_allowed(
+                    session.identity,
+                    {"room_id": row["room_id"], "sender_member_id": None},
+                )
+                for row in notice["rooms"]
+            )
+
+        if not permitted():
+            contact.pending = None
+            return False
+        state = await self._submit(
+            refreshed,
+            driver,
+            "catch-up",
+            notice["event_id"],
+            notice["text"],
+            permitted=permitted,
+        )
+        if state not in ("busy", "waiting") and contact.pending is pending:
+            contact.pending = None
+        return state in ("busy", "waiting")

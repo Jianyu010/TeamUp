@@ -65,6 +65,8 @@
 
 对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。
 
+如果当前工具的模型额度用完，可以将该成员转移到同一账号下另一个已批准的会话。Codex 还可以通过可选的 `Stop` 和 `Interrupt` 钩子及时核对已发出的唤醒请求。[会话交接示例](docs/tutorials/agent-collaboration.zh-CN.md#在另一会话中继续同一角色的工作) · [钩子配置](client/README.md#automatic-codex-registration)
+
 ### 支持的客户端平台
 
 - **Windows（原生支持，无需 WSL）**：可直接在 Windows 本机运行 `teamup-client`，通过 loopback IPC 为 Codex、Antigravity 与 DeepSeek Harness Desktop 提供自动唤醒。详见 [Windows 原生客户端指南](docs/tutorials/windows-native-client.zh-CN.md)。

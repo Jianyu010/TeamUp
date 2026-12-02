@@ -3,8 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 from teamup_client._config import Binding
-from teamup_client._coordinator import Coordinator
 from teamup_client.ipc import ClientError
+from teamup_client.main import build_coordinator
 
 ROOM = "00000000-0000-4000-8000-000000000003"
 TASK = "00000000-0000-4000-8000-000000000004"
@@ -15,6 +15,15 @@ MEMBERS = [
 
 
 class Notices:
+    def session_member_binding(self, server_profile, identity):
+        return None
+
+    def pending_bind(self, server_url, identity):
+        return None
+
+    def session_member_bindings(self, server_profile):
+        return {}
+
     def binding_member(self, _scope):
         return None
 
@@ -60,7 +69,7 @@ def coordinator():
     )
     upstream = Upstream()
     return (
-        Coordinator(config, upstream, Notices(), None, None, {}),
+        build_coordinator(config, upstream, Notices(), None, None, {}),
         upstream,
     )
 

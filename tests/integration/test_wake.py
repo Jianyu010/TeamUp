@@ -226,7 +226,7 @@ async def run_wake(root, port):
                 alice["member_id"],
             )
             sent = time.time()
-            ping = await mention(reviewer, "wake-1", "Please review PR #14")
+            ping = await mention(reviewer, "ping-1", "Please review PR #14")
             [frames] = await until(lambda: first.received)
             assert time.time() - sent < 5
             auth, user = frames

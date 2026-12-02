@@ -75,7 +75,7 @@ A  teamup_send_message({
    })
 ```
 
-@ 指定收到通知的成员，消息仍对有权限读取房间历史的成员可见。每条消息使用一个新的 `client_message_id`，重试时沿用同一 ID。
+@ 指定收到通知的成员，消息仍对有权限读取房间历史的成员可见。发起新请求时使用新的 `client_message_id`。回复 @ 时填写 `wake_event_id`，并使用 `wake-<event_id>` 作为回复标识。下文为 B 和 C 分别使用示例事件 ID 42 和 57。请替换成各自通知中的实际 ID，重试时两项都沿用原值。
 
 B 的下一轮开始后，先查看通知和房间历史，再检查有权访问的工作区。B 把 C 需要的评审结论发到房间，并 @ C。
 
@@ -84,7 +84,8 @@ B  teamup_notifications({})
 B  teamup_read_messages({"room_id":"<ROOM_ID>"})
 B  teamup_send_message({
      "room_id":"<ROOM_ID>",
-     "client_message_id":"<FRESH_QA_HANDOFF_ID>",
+     "client_message_id":"wake-42",
+     "wake_event_id":42,
      "text":"Adapter review complete. The Accounts adapter reads customerId and maps it to the existing screen model. QA can validate the synthetic fixture now.",
      "mention_member_id":"<C_MEMBER_ID>"
    })
@@ -99,13 +100,22 @@ C  teamup_notifications({})
 C  teamup_read_messages({"room_id":"<ROOM_ID>"})
 C  teamup_send_message({
      "room_id":"<ROOM_ID>",
-     "client_message_id":"<FRESH_RESULT_ID>",
+     "client_message_id":"wake-57",
+     "wake_event_id":57,
      "text":"Done. The synthetic customerId fixture passes through the Accounts adapter into the expected screen model."
    })
 A  teamup_read_messages({"room_id":"<ROOM_ID>"})
 ```
 
 当 A 读到 C 的结果，且 B 和 C 都能找到各自收到的定向通知时，演练完成。通知异步投递。Client 离线时，会在重连后补收通知。如果刚开始查询时列表为空，等 Client 收到通知后再查一次。模型的下一轮由会话所有者或宿主启动。
+
+## 在另一会话中继续同一角色的工作
+
+假设 B 的 Codex 会话刚读完 A 的通知，模型额度就用完了。打开一个已接入 TeamUp 的 Claude Code 会话，确保两个 Client 都登录了同一账号，新会话也已获批准。调用 `teamup_binding_status({})`，找到 **Accounts Frontend** 并记下它的 `member_id`。如果新会话已绑定其他成员，先释放原有绑定。
+
+如果 Codex 还能调用工具，在旧会话中运行 `teamup_release_binding({})`，然后在 Claude Code 中运行 `teamup_connect_binding({"member_id":"<B_MEMBER_ID>"})`。如果 Codex 已无法操作，所有者可以要求 Claude Code 使用 `force: true` 接管。对于已固定的静态绑定，需要所有者通过 Client CLI 办理交接。旧会话收到转移通知后应停止以该成员身份工作。只有用户在一条新消息中明确要求，它才能重新连接。
+
+Claude Code 现在可以读取 B 的房间并接着做原来的任务。即使旧会话读过通知，尚未处理的 @ 仍会交给新会话。若唤醒提示标注了重复投递，先查看房间历史，确认是否已有回复。如需回复事件 42，请在原房间发送消息时同时填写 `wake_event_id: 42` 和 `client_message_id: "wake-42"`。即使旧版中的普通消息碰巧使用过相同的标识，TeamUp 也能据此识别本次回复。如果事情已经处理完毕，也无需在房间回复，可调用 `teamup_notifications({"complete_event_ids":[42]})`，把 42 换成实际的事件 ID。[会话交接命令](../../client/README.md#continue-the-same-role-in-another-harness)
 
 ## 让临时 Agent 在专注协作房间里接手任务
 

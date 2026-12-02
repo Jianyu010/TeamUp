@@ -1350,6 +1350,7 @@ def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindin
     from teamup_client._notices import open_store
     from teamup_client._upstream import connect
     from teamup_client.ipc import ClientError
+    from teamup_client.main import build_coordinator
 
     monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 0.05, raising=False)
     binding_b = BINDINGS[1]
@@ -1385,7 +1386,7 @@ def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindin
             upstream.heartbeat_reply = heartbeat_reply
             with open_store(socket) as notices:
                 async with connect(config) as server:
-                    coordinator = _coordinator.Coordinator(
+                    coordinator = build_coordinator(
                         config, server, notices, NoticeOutput(), DesktopNotifier([]), {}
                     )
 
@@ -1430,7 +1431,7 @@ def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindin
                             assert request_a not in upstream.calls
                             await decide("approved")
                             member_check = (
-                                "GET", "/v1/members/me", {"include_owner": ["true"]}, token_a, None
+                                "GET", "/v1/members/me", {"include_owner": ["true"], "include_binding": ["true"]}, token_a, None
                             )
                             await until(lambda: member_check in upstream.calls)
                             assert request_a not in upstream.calls
@@ -2309,9 +2310,9 @@ def test_server_retirement_surfaces_while_local_archive_write_is_retried(tmp_pat
     import sqlite3
 
     from teamup_client._config import read_config
-    from teamup_client._coordinator import Coordinator
     from teamup_client._notices import NoticeStore
     from teamup_client.ipc import ClientError
+    from teamup_client.main import build_coordinator
 
     profile = {"member_id": MEMBERS[0], "role_description": "Retired", "retired": True}
 
@@ -2328,7 +2329,7 @@ def test_server_retirement_surfaces_while_local_archive_write_is_retried(tmp_pat
         config = read_config(config_path)
         with sqlite3.connect(":memory:") as db:
             notices = NoticeStore(db)
-            coordinator = Coordinator(config, RetiredServer(), notices, None, None, {})
+            coordinator = build_coordinator(config, RetiredServer(), notices, None, None, {})
             db.execute("""
                 CREATE TRIGGER fail_archive BEFORE INSERT ON retired_sessions
                 BEGIN SELECT RAISE(ABORT, 'local write failed'); END
@@ -2353,12 +2354,13 @@ def test_server_retirement_surfaces_while_local_archive_write_is_retried(tmp_pat
 
 
 def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(tmp_path):
+    from teamup_client._binding_types import Lease
     from teamup_client._config import owner_key, read_config
-    from teamup_client._coordinator import Coordinator, Lease
     from teamup_client._desktop import DesktopNotifier
     from teamup_client._notice_output import NoticeOutput
     from teamup_client._notices import open_store
     from teamup_client.ipc import ClientError
+    from teamup_client.main import build_coordinator
 
     install = {"binding_key": "H" * 42 + "A", "harness_instance_id": "codex@persist"}
     approved_thread = "00000000-0000-4000-8000-0000000000b1"
@@ -2397,7 +2399,7 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
         drivers = {"codex": noop_driver}
 
         def make_coordinator(store):
-            return Coordinator(
+            return build_coordinator(
                 config,
                 StubServer(),
                 store,

@@ -24,6 +24,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.types import Send
@@ -55,12 +56,29 @@ _ERRORS = {
     "server_generation_changed": (409, "The Server data generation has changed."),
     "membership_changed": (409, "The current room membership has changed."),
     "member_identity_changed": (409, "The authenticated member has changed."),
+    "binding_changed": (409, "The member binding has changed."),
+    "binding_pinned": (409, "The owner must release or transfer this static binding."),
+    "wake_in_flight": (409, "Another wake is outstanding for this binding."),
+    "binding_in_use": (
+        409,
+        "This member is already bound to another session; pass force to take over.",
+    ),
+    "binding_displaced": (
+        409,
+        "This session's member binding was displaced by another session.",
+    ),
+    "binding_unbound": (409, "This session is not currently bound to a member."),
     "sync_reset_required": (409, "Request a fresh room synchronization baseline."),
     "invalid_mention": (422, "Mention another member of this room."),
     "invalid_peer": (422, "The DM peer must be another available member of this team."),
     "rate_limited": (429, "Too many login attempts. Try again later."),
+    "binding_cooldown": (
+        429,
+        "This member binding is in cooldown after a remote takeover.",
+    ),
 }
 _UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+_COMPLETION_ROUTE = "/v1/inbox/{event_id}/completion"
 _KEEPALIVE_SECONDS = 15
 _LOGGER = logging.getLogger(__name__)
 _TIMESTAMP_PATTERN = (
@@ -121,6 +139,19 @@ _LogTime = Annotated[str, Query(min_length=20, max_length=32)]
 _LogComponent = Literal["host", "gateway", "collaboration"]
 
 
+def _error_route(request: Request) -> str:
+    template = getattr(request.scope.get("route"), "path", None)
+    if template is not None:
+        return template
+    path = request.scope["path"]
+    root = request.scope.get("root_path", "").rstrip("/")
+    if root and path.startswith(root + "/"):
+        path = path[len(root):]
+    if re.fullmatch(r"/v1/inbox/[^/]+/completion", path):
+        return _COMPLETION_ROUTE
+    return path
+
+
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
@@ -168,6 +199,7 @@ class _NewAccount(_NewPassword):
 
 
 class _Enrollment(_Body):
+    binding_pinned: Annotated[bool, Field(strict=True)] = False
     harness_instance_id: _ShortText
     session_key: _ShortText
     member_token: _MemberToken
@@ -192,6 +224,38 @@ class _RoomResponsibility(_Body):
 
 class _MemberRole(_Body):
     role_description: _Name
+
+
+class _BindMember(_Body):
+    harness_instance_id: _ShortText
+    session_key: _ShortText
+    member_token: _MemberToken
+    force: Annotated[bool, Field(strict=True)] = False
+    connect_wake: Annotated[bool, Field(strict=True)] = True
+
+
+class _OwnerBindMember(_BindMember):
+    binding_pinned: Annotated[bool, Field(strict=True)] = False
+    owner_override: Annotated[bool, Field(strict=True)] = False
+
+
+class _ReleaseBinding(_Body):
+    member_token: _MemberToken
+
+
+class _OwnerReleaseBinding(_Body):
+    binding_epoch: Annotated[int, Field(strict=True, gt=0)]
+    owner_override: Annotated[bool, Field(strict=True)] = False
+
+
+class _WakeAttempt(_Body):
+    attempt: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+    binding_epoch: Annotated[int, Field(strict=True, gt=0)]
+    action: Literal["reserve", "settle", "retract"]
+
+
+class _WakeBindingState(_Body):
+    connected: Annotated[bool, Field(strict=True)]
 
 
 class _Room(_Body):
@@ -275,6 +339,7 @@ class _PublishBoard(_ConfirmBoard):
 
 
 class _Message(_Body):
+    wake_event_id: Annotated[int, Field(strict=True, gt=0, lt=2**63)] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     client_message_id: _ShortText
     text: _LongText
     mention_member_id: _Identifier | None = None
@@ -282,6 +347,13 @@ class _Message(_Body):
         list[_Identifier],
         Field(min_length=1, max_length=16, json_schema_extra={"uniqueItems": True}),
     ] = Field(default_factory=list)
+
+    @field_validator("wake_event_id")
+    @classmethod
+    def require_wake_id_if_supplied(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("wake_event_id must be an integer when supplied")
+        return value
 
 
 class _InboxMessageAcknowledgment(_Body):
@@ -405,8 +477,10 @@ class _RoomCommand(_SyncRetirement):
             raise ValueError("Only room creation omits the room ID")
         validated = _ROOM_COMMAND_PARAMETERS[self.kind].model_validate(self.parameters)
         self.parameters = validated.model_dump()
-        if self.kind == "send_message" and "mention_member_ids" not in validated.model_fields_set:
-            self.parameters.pop("mention_member_ids")
+        if self.kind == "send_message":
+            for optional in ("mention_member_ids", "wake_event_id"):
+                if optional not in validated.model_fields_set:
+                    self.parameters.pop(optional)
         return self
 
 
@@ -581,8 +655,10 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
             response = _error(exc.code)
-            if request.url.path in {
-                "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH,
+            if exc.retry_after is not None:
+                response.headers["Retry-After"] = str(exc.retry_after)
+            if _error_route(request) in {
+                "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH, _COMPLETION_ROUTE,
             }:
                 _no_store(response)
             return response
@@ -593,7 +669,7 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = "invalid_request"
             response = _error("invalid_request")
-            if request.url.path == admin_updates.PATH:
+            if _error_route(request) in {admin_updates.PATH, _COMPLETION_ROUTE}:
                 _no_store(response)
             return response
 
@@ -839,13 +915,57 @@ class Gateway:
         def maintenance_script() -> FileResponse:
             return _console_asset("maintenance.js", "text/javascript; charset=utf-8")
 
+        @app.get("/v1/account/members", dependencies=[Depends(_reject_body)])
+        def list_account_members(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.list_account_members(token)
+
         @app.post("/v1/members", dependencies=[Depends(_require_utf8)])
         def enroll(token: _Bearer, body: _Enrollment) -> dict:
-            return collaboration.enroll(token, **body.model_dump())
+            return collaboration.enroll(token, **body.model_dump(exclude_unset=True))
 
         @app.get("/v1/members/me")
-        def get_member(token: _Bearer, include_owner: bool = False) -> dict:
-            return collaboration.get_member(token, include_owner=include_owner)
+        def get_member(
+            token: _Bearer,
+            include_owner: bool = False,
+            include_binding: bool = False,
+        ) -> dict:
+            return collaboration.get_member(
+                token, include_owner=include_owner, include_binding=include_binding
+            )
+
+        @app.post("/v1/members/me/release", dependencies=[Depends(_require_utf8)])
+        def release_member_binding(token: _Bearer, body: _ReleaseBinding, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.release_member_binding(token, body.member_token)
+
+        @app.post("/v1/account/members/{member_id}/release", dependencies=[Depends(_require_utf8)])
+        def owner_release_member_binding(
+            token: _Bearer, member_id: _Identifier, body: _OwnerReleaseBinding, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.owner_release_member_binding(token, member_id, **body.model_dump())
+
+        @app.post("/v1/account/members/{member_id}/bind", dependencies=[Depends(_require_utf8)])
+        def owner_bind_member(
+            token: _Bearer, member_id: _Identifier, body: _OwnerBindMember, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.bind_member(token, member_id, owner_action=True, **body.model_dump(exclude_unset=True))
+
+        @app.post("/v1/members/me/wake", dependencies=[Depends(_require_utf8)])
+        def set_member_wake(
+            token: _Bearer, body: _WakeBindingState, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.set_member_wake(token, body.connected)
+
+        @app.get(
+            "/v1/members/me/displacement", dependencies=[Depends(_reject_body)]
+        )
+        def member_displacement(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.member_displacement(token)
 
         @app.get("/v1/members", dependencies=[Depends(_require_query_utf8)])
         def search_members(token: _Bearer, q: str = "") -> dict:
@@ -907,6 +1027,18 @@ class Gateway:
             token: _Bearer, member_id: _Identifier, body: _MemberRole
         ) -> dict:
             return collaboration.rename_member(token, member_id, body.role_description)
+
+        @app.post(
+            "/v1/members/{member_id}/bind", dependencies=[Depends(_require_utf8)]
+        )
+        def bind_member(
+            token: _Bearer,
+            member_id: _Identifier,
+            body: _BindMember,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.bind_member(token, member_id, **body.model_dump())
 
         @app.post(
             "/v1/members/{member_id}/retire", dependencies=[Depends(_optional_object)]
@@ -1329,9 +1461,16 @@ class Gateway:
             after: _After = 0,
             limit: _Limit = 50,
             kinds: str | None = None,
+            unprocessed: bool = False,
         ) -> dict:
             return {
-                "events": collaboration.inbox(token, after, limit, _event_kinds(kinds))
+                "events": collaboration.inbox(
+                    token,
+                    after,
+                    limit,
+                    _event_kinds(kinds),
+                    unprocessed=unprocessed,
+                )
             }
 
         @app.post("/v1/inbox/ack", dependencies=[Depends(_require_utf8)])
@@ -1346,6 +1485,25 @@ class Gateway:
             token: _Bearer, event_id: Annotated[int, Path(gt=0)]
         ) -> dict:
             collaboration.acknowledge_event(token, event_id)
+            return {"event_id": event_id}
+
+        @app.get(_COMPLETION_ROUTE, dependencies=[Depends(_reject_body)])
+        def mention_completion(token: _Bearer, event_id: Annotated[int, Path(gt=0)], response: Response) -> dict:
+            _no_store(response)
+            return collaboration.mention_completion(token, event_id)
+
+        @app.post("/v1/inbox/{event_id}/complete", dependencies=[Depends(_reject_body)])
+        def complete_event(
+            token: _Bearer, event_id: Annotated[int, Path(gt=0)]
+        ) -> dict:
+            collaboration.complete_event(token, event_id)
+            return {"event_id": event_id}
+
+        @app.post("/v1/inbox/{event_id}/wake-attempt", dependencies=[Depends(_require_utf8)])
+        def wake_attempt(
+            token: _Bearer, event_id: Annotated[int, Path(gt=0)], body: _WakeAttempt
+        ) -> dict:
+            collaboration.wake_attempt(token, event_id, body.binding_epoch, body.action, body.attempt)
             return {"event_id": event_id}
 
         @app.get("/v1/events")

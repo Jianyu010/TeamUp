@@ -5,10 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from teamup_client._binding_types import Lease
 from teamup_client._config import Binding, owner_key
-from teamup_client._coordinator import Coordinator, Lease
 from teamup_client._notices import open_store
 from teamup_client.ipc import ClientError
+from teamup_client.main import build_coordinator
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
@@ -56,7 +57,7 @@ async def set_wake(coordinator, rooms, senders):
 
 async def member_profile(method, path, token, *, query):
     assert (method, path, token) == ("GET", "/members/me", BINDING.member_token)
-    assert query == {"include_owner": "true"}
+    assert query == {"include_owner": "true", "include_binding": "true"}
     return PROFILE
 
 
@@ -68,7 +69,7 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
     async def scenario():
         socket = tmp_path / "teamup.sock"
         with open_store(socket) as notices:
-            console = Coordinator(
+            console = build_coordinator(
                 config(), SimpleNamespace(request=member_profile),
                 notices, None, None, DRIVERS, signed_in_console=True,
             )
@@ -89,7 +90,7 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
             await set_wake(console, [ROOM], [SENDER])
             assert console._wake_allowed(session, NOTICE)
         with open_store(socket) as notices:
-            console = Coordinator(
+            console = build_coordinator(
                 config(), SimpleNamespace(request=member_profile),
                 notices, None, None, DRIVERS, signed_in_console=True,
             )
@@ -107,7 +108,7 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
             )
             await set_wake(console, [], [])
         with open_store(socket) as notices:
-            console = Coordinator(
+            console = build_coordinator(
                 config(), SimpleNamespace(request=member_profile),
                 notices, None, None, DRIVERS, signed_in_console=True,
             )
@@ -124,8 +125,8 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
 def test_headless_and_legacy_still_need_an_explicit_room_permission(tmp_path):
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
-            headless = Coordinator(config(), None, notices, None, None, DRIVERS)
-            legacy = Coordinator(
+            headless = build_coordinator(config(), None, notices, None, None, DRIVERS)
+            legacy = build_coordinator(
                 config(legacy=True),
                 None,
                 notices,
@@ -178,7 +179,7 @@ def test_handoff_rechecks_changed_wake_permission_after_server_read(tmp_path):
             return True
 
         with open_store(socket) as notices:
-            console = Coordinator(
+            console = build_coordinator(
                 config(),
                 Server(),
                 notices,
@@ -195,11 +196,11 @@ def test_handoff_rechecks_changed_wake_permission_after_server_read(tmp_path):
             notices.remember_room(session.scope, ROOM, "Release coordination")
             notices.record(session.scope, NOTICE)
             console._set_lease(IDENTITY, Lease("codex", "thread"))
-            handoff = asyncio.create_task(console._hand_off(BINDING, session, NOTICE))
+            handoff = asyncio.create_task(console.delivery._hand_off(BINDING.member_token, session, NOTICE))
             await started.wait()
             await console.console_wake_settings(False)
             release.set()
-            assert await handoff == "not_allowed"
+            assert (await handoff)[0] == "not_allowed"
             assert not submitted
             assert (
                 notices.state(session.scope, NOTICE["event_id"])["harness_state"]
@@ -242,7 +243,7 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room
             return True
 
         with open_store(tmp_path / "teamup.sock") as notices:
-            console = Coordinator(
+            console = build_coordinator(
                 config(),
                 Server(),
                 notices,
@@ -262,11 +263,11 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room
                     {**NOTICE, "event_id": event_id, "message_id": event_id},
                 )
             console._set_lease(IDENTITY, Lease("codex", "thread"))
-            worker = asyncio.create_task(console._deliver(BINDING, session))
+            worker = asyncio.create_task(console.delivery.deliver_loop(BINDING, session))
             try:
                 expected_name = room_name or f"Room {ROOM[:8]}"
-                _, subtitle, _ = await console._describe(
-                    BINDING, session, {**NOTICE, "preview": "Mention 1"}
+                _, subtitle, _ = await console.delivery._describe(
+                    BINDING.member_token, session, {**NOTICE, "preview": "Mention 1"}
                 )
                 assert subtitle == expected_name
                 await asyncio.wait_for(complete.wait(), timeout=5)
@@ -296,7 +297,7 @@ def test_unidentified_or_unconfigured_harness_cannot_enable_wake(tmp_path):
             return PROFILE
 
         with open_store(tmp_path / "unidentified.sock") as notices:
-            console = Coordinator(
+            console = build_coordinator(
                 config, SimpleNamespace(request=profile), notices, None, None, DRIVERS,
                 signed_in_console=True,
             )
@@ -327,7 +328,7 @@ def test_unidentified_or_unconfigured_harness_cannot_enable_wake(tmp_path):
         declared = Binding("binding", "member-token", "agent", "session", harness="codex")
         config.bindings = (declared,)
         with open_store(tmp_path / "no-driver.sock") as notices:
-            console = Coordinator(config, None, notices, None, None, {})
+            console = build_coordinator(config, None, notices, None, None, {})
             with pytest.raises(ClientError) as unsupported:
                 await console.execute(owner_key(config), "set_wake", {
                     "harness_instance_id": identity[0], "session_key": identity[1],
@@ -346,7 +347,7 @@ def test_unidentified_or_unconfigured_harness_cannot_enable_wake(tmp_path):
 def test_inactive_static_session_cannot_resurrect_a_persisted_lease(tmp_path):
     async def scenario():
         with open_store(tmp_path / "inactive.sock") as notices:
-            console = Coordinator(config(), None, notices, None, None, DRIVERS)
+            console = build_coordinator(config(), None, notices, None, None, DRIVERS)
             console._sessions.pop(IDENTITY)
             with pytest.raises(ClientError) as inactive:
                 await console.execute(
@@ -372,7 +373,7 @@ def test_install_path_identifies_restored_session_before_persisting(tmp_path):
         )
         with open_store(tmp_path / "legacy-install.sock") as notices:
             notices.add_session("codex@mac", "session", "dynamic-token", "approved")
-            console = Coordinator(dynamic, None, notices, None, None, DRIVERS)
+            console = build_coordinator(dynamic, None, notices, None, None, DRIVERS)
             session = console._sessions[IDENTITY]
             assert session.kind is None
             await console.execute(
@@ -393,7 +394,7 @@ def test_declared_codex_binding_accepts_thread_uuid_case_changes(tmp_path):
             account_token=None, bindings=(binding,), installs=(),
         )
         with open_store(tmp_path / "case.sock") as notices:
-            console = Coordinator(static, None, notices, None, None, DRIVERS)
+            console = build_coordinator(static, None, notices, None, None, DRIVERS)
             await console.execute(
                 "binding", "notifications", {},
                 {"id": thread.upper(), "kind": "codex"},

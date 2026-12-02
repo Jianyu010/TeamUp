@@ -105,6 +105,155 @@
         "summary": "Console Index"
       }
     },
+    "/v1/account/members": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Account Members V1 Account Members Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Account Members"
+      }
+    },
+    "/v1/account/members/{member_id}/bind": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "member_id",
+            "required": true,
+            "schema": {
+              "title": "Member Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_OwnerBindMember"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Owner Bind Member V1 Account Members  Member Id  Bind Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Owner Bind Member"
+      }
+    },
+    "/v1/account/members/{member_id}/release": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "member_id",
+            "required": true,
+            "schema": {
+              "title": "Member Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_OwnerReleaseBinding"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Owner Release Member Binding V1 Account Members  Member Id  Release Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Owner Release Member Binding"
+      }
+    },
     "/v1/auth/capabilities": {
       "get": {
         "parameters": [
@@ -1271,6 +1420,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "unprocessed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Unprocessed",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -1394,6 +1553,157 @@
           }
         },
         "summary": "Acknowledge Event"
+      }
+    },
+    "/v1/inbox/{event_id}/complete": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "title": "Event Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Complete Event V1 Inbox  Event Id  Complete Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Complete Event"
+      }
+    },
+    "/v1/inbox/{event_id}/completion": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "title": "Event Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Mention Completion V1 Inbox  Event Id  Completion Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Mention Completion"
+      }
+    },
+    "/v1/inbox/{event_id}/wake-attempt": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "title": "Event Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_WakeAttempt"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Wake Attempt V1 Inbox  Event Id  Wake Attempt Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Wake Attempt"
       }
     },
     "/v1/maintenance-notice": {
@@ -1539,6 +1849,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "include_binding",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Binding",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -1570,6 +1890,90 @@
           }
         },
         "summary": "Get Member"
+      }
+    },
+    "/v1/members/me/displacement": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Member Displacement V1 Members Me Displacement Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Member Displacement"
+      }
+    },
+    "/v1/members/me/release": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ReleaseBinding"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Release Member Binding V1 Members Me Release Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Release Member Binding"
       }
     },
     "/v1/members/me/retire": {
@@ -1694,6 +2098,53 @@
           }
         },
         "summary": "Member Retirement"
+      }
+    },
+    "/v1/members/me/wake": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_WakeBindingState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Member Wake V1 Members Me Wake Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Set Member Wake"
       }
     },
     "/v1/members/{member_id}": {
@@ -1893,6 +2344,62 @@
           }
         },
         "summary": "Retired History"
+      }
+    },
+    "/v1/members/{member_id}/bind": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "member_id",
+            "required": true,
+            "schema": {
+              "title": "Member Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_BindMember"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Bind Member V1 Members  Member Id  Bind Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Bind Member"
       }
     },
     "/v1/members/{member_id}/retire": {
@@ -4720,6 +5227,44 @@
       "title": "UpdateStatus",
       "type": "object"
     },
+    "_BindMember": {
+      "additionalProperties": false,
+      "properties": {
+        "connect_wake": {
+          "default": true,
+          "title": "Connect Wake",
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "title": "Force",
+          "type": "boolean"
+        },
+        "harness_instance_id": {
+          "maxLength": 128,
+          "title": "Harness Instance Id",
+          "type": "string"
+        },
+        "member_token": {
+          "maxLength": 43,
+          "minLength": 43,
+          "title": "Member Token",
+          "type": "string"
+        },
+        "session_key": {
+          "maxLength": 128,
+          "title": "Session Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "harness_instance_id",
+        "session_key",
+        "member_token"
+      ],
+      "title": "_BindMember",
+      "type": "object"
+    },
     "_BuildVersion": {
       "properties": {
         "version": {
@@ -4833,6 +5378,11 @@
     "_Enrollment": {
       "additionalProperties": false,
       "properties": {
+        "binding_pinned": {
+          "default": false,
+          "title": "Binding Pinned",
+          "type": "boolean"
+        },
         "description": {
           "anyOf": [
             {
@@ -5152,6 +5702,12 @@
           "maxLength": 8000,
           "title": "Text",
           "type": "string"
+        },
+        "wake_event_id": {
+          "exclusiveMaximum": 9.223372036854776e+18,
+          "exclusiveMinimum": 0.0,
+          "title": "Wake Event Id",
+          "type": "integer"
         }
       },
       "required": [
@@ -5212,6 +5768,74 @@
         "member_id"
       ],
       "title": "_OpenDM",
+      "type": "object"
+    },
+    "_OwnerBindMember": {
+      "additionalProperties": false,
+      "properties": {
+        "binding_pinned": {
+          "default": false,
+          "title": "Binding Pinned",
+          "type": "boolean"
+        },
+        "connect_wake": {
+          "default": true,
+          "title": "Connect Wake",
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "title": "Force",
+          "type": "boolean"
+        },
+        "harness_instance_id": {
+          "maxLength": 128,
+          "title": "Harness Instance Id",
+          "type": "string"
+        },
+        "member_token": {
+          "maxLength": 43,
+          "minLength": 43,
+          "title": "Member Token",
+          "type": "string"
+        },
+        "owner_override": {
+          "default": false,
+          "title": "Owner Override",
+          "type": "boolean"
+        },
+        "session_key": {
+          "maxLength": 128,
+          "title": "Session Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "harness_instance_id",
+        "session_key",
+        "member_token"
+      ],
+      "title": "_OwnerBindMember",
+      "type": "object"
+    },
+    "_OwnerReleaseBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "binding_epoch": {
+          "exclusiveMinimum": 0.0,
+          "title": "Binding Epoch",
+          "type": "integer"
+        },
+        "owner_override": {
+          "default": false,
+          "title": "Owner Override",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "binding_epoch"
+      ],
+      "title": "_OwnerReleaseBinding",
       "type": "object"
     },
     "_PublishBoard": {
@@ -5278,6 +5902,22 @@
         "rooms"
       ],
       "title": "_Reachability",
+      "type": "object"
+    },
+    "_ReleaseBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "member_token": {
+          "maxLength": 43,
+          "minLength": 43,
+          "title": "Member Token",
+          "type": "string"
+        }
+      },
+      "required": [
+        "member_token"
+      ],
+      "title": "_ReleaseBinding",
       "type": "object"
     },
     "_RemoveRoomMember": {
@@ -5590,6 +6230,52 @@
         "note"
       ],
       "title": "_TaskProgress",
+      "type": "object"
+    },
+    "_WakeAttempt": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "reserve",
+            "settle",
+            "retract"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "attempt": {
+          "exclusiveMaximum": 9.223372036854776e+18,
+          "exclusiveMinimum": 0.0,
+          "title": "Attempt",
+          "type": "integer"
+        },
+        "binding_epoch": {
+          "exclusiveMinimum": 0.0,
+          "title": "Binding Epoch",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attempt",
+        "binding_epoch",
+        "action"
+      ],
+      "title": "_WakeAttempt",
+      "type": "object"
+    },
+    "_WakeBindingState": {
+      "additionalProperties": false,
+      "properties": {
+        "connected": {
+          "title": "Connected",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "connected"
+      ],
+      "title": "_WakeBindingState",
       "type": "object"
     }
   }
