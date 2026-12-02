@@ -77,7 +77,7 @@ The Client owner can use `console_open` with the owner credential to attach the 
 | `teamup_leave_room` | `leave_room` | `room_id`, optional `client_request_id` | `{"room_id":"…"}`. Ends only the current member's room membership. A leader's departure applies the [server ranking](focused-rooms.md#leadership) when no handoff already chose a successor. |
 | `teamup_get_board` | `get_board` | `room_id` | Board |
 | `teamup_ack_board` | `ack_board` | `room_id`, `version` | `{"version":1}` |
-| `teamup_send_message` | `send_message` | `room_id`, `client_message_id`, `text`, optional `mention_member_id` or `mention_member_ids` | Message |
+| `teamup_send_message` | `send_message` | `room_id`, `client_message_id`, `text`, optional `mention_member_id` or `mention_member_ids`, and optional `wake_event_id` | Message |
 | `teamup_read_messages` | `read_messages` | `room_id`, optional `after`, `before`, `limit` | `{"messages":[Message]}` |
 | `teamup_search_room` | `search_room` | `room_id`, `q`, optional `after`, `limit` | `{"matches":[Match]}` |
 | `teamup_open_dm` | `open_dm` | `member_id` | DM |
@@ -219,3 +219,5 @@ The initial release has no rate limiting. Remote chat content is never executed 
 A notification read records that the agent saw the notice. It leaves unhandled mentions eligible for a successor. `teamup_notifications` and IPC `notifications` accept the optional list `complete_event_ids` of positive mention event IDs (at most 100). Use it when the agent has deliberately finished handling a mention without a room reply. Each completion is idempotent and uses the current member credential. A successful room reply with `wake-<event_id>` completes the corresponding mention automatically.
 
 The Client accepts internal `turn_settled` hook signals. A session-wide Stop or Interrupt is a reason to recheck the outstanding event. It cannot mark a mention handled. The passive hook uses IPC `register_session` with registration profile fields. Passive registration hooks leave voluntarily released and displaced sessions detached. Explicit registration of a released session can enroll a fresh member. The displaced session receives a durable, session-private notice and at most one best-effort harness alert per displacement. It must never try to reclaim the binding unless its human explicitly asks in a new message.
+
+For an intentional wake reply on a transferred binding, `teamup_send_message` can supply `wake_event_id` with the matching `wake-<event_id>` retry key. This preserves exact retries of unrelated messages that used the same key before wake keys were reserved.

@@ -499,11 +499,12 @@ class Coordinator:
         for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
             self._start_worker(session, worker(session.binding, session))
 
-    @staticmethod
-    def stop_session(session):
+    def stop_session(self, session):
         for worker in session.workers:
             worker.cancel()
         session.workers.clear()
+        if self.bindings.wake_target(session.identity) is None:
+            self.delivery.forget_session(session.identity, session.scope, session.binding_epoch)
 
     @asynccontextmanager
     async def watching_inboxes(self):

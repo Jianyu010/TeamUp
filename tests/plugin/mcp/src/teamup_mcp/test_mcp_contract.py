@@ -362,12 +362,13 @@ def test_binding_tools_forward_the_calling_session_and_preserve_displacement(mon
         if method == "mention_status":
             return {"unread_mentions": 0}
         calls.append((method, params, session))
-        if method == "send_message":
+        if session["id"] == "old" and method == "send_message":
             raise ClientError("binding_displaced", "Do not reconnect.")
         return {"operation": method}
 
     monkeypatch.setattr(main, "call", ipc)
     member = "12345678-1234-4567-abcd-123456789abc"
+    reply = {"room_id": member, "client_message_id": "wake-41", "text": "ok"}
     operations = [
         ("old", "release_wake", {}),
         ("old", "connect_wake", {}),
@@ -376,7 +377,9 @@ def test_binding_tools_forward_the_calling_session_and_preserve_displacement(mon
         ("new", "connect_binding", {"member_id": member, "force": True, "connect_wake": False}),
         ("new", "notifications", {}),
         ("new", "notifications", {"complete_event_ids": [41, 42]}),
-        ("old", "send_message", {"room_id": member, "client_message_id": "wake-41", "text": "ok"}),
+        ("new", "send_message", reply),
+        ("new", "send_message", {**reply, "wake_event_id": 41}),
+        ("old", "send_message", reply),
     ]
 
     async def run():
@@ -384,7 +387,7 @@ def test_binding_tools_forward_the_calling_session_and_preserve_displacement(mon
         async with create_connected_server_and_client_session(server) as session:
             for thread, method, params in operations:
                 result = await session.call_tool("teamup_" + method, params, meta={"threadId": thread})
-                if method == "send_message":
+                if thread == "old" and method == "send_message":
                     assert result.isError
                     assert result.content[0].text == "binding_displaced: Do not reconnect."
                 else:
@@ -406,3 +409,22 @@ def test_binding_guidance_requires_fresh_human_instruction_after_displacement():
         assert "new message" in text
         assert "wake-<event_id>" in text
         assert "complete_event_ids" in text
+        assert "wake_event_id" in text
+
+
+def test_room_message_accepts_an_optional_bounded_wake_event_id():
+    from jsonschema import Draft202012Validator
+    from teamup_mcp.main import TOOLS
+
+    schemas = {tool.name: tool.inputSchema for tool in TOOLS}
+    validator = Draft202012Validator(schemas["teamup_send_message"])
+    room = "12345678-1234-4567-abcd-123456789abc"
+    payload = {"room_id": room, "client_message_id": "wake-42", "text": "done"}
+    assert validator.is_valid(payload)
+    for event_id in (1, 42, 2**63 - 1):
+        assert validator.is_valid({
+            **payload, "client_message_id": f"wake-{event_id}", "wake_event_id": event_id,
+        })
+    for invalid in (0, -1, 2**63, True, 0.5, "42", None):
+        assert not validator.is_valid({**payload, "wake_event_id": invalid})
+    assert "wake_event_id" not in schemas["teamup_send_dm"]["properties"]

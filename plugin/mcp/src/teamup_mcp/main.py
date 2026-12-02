@@ -275,6 +275,13 @@ TOOLS = [
         {
             "mention_member_id": {"type": ["string", "null"], "format": "uuid"},
             "mention_member_ids": {**ADDRESSED, "minItems": 1, "maxItems": 16},
+            "wake_event_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2**63 - 1,
+                "description": "The mention being answered. For event 42, send 42 with "
+                "client_message_id wake-42. Omit this field for ordinary room messages.",
+            },
         },
     ),
     tool("read_messages", "Read room messages after a message ID.", ROOM, HISTORY),
@@ -484,8 +491,9 @@ def create_mcp(
             "notice, stop acting as that member. Never reconnect membership or wake, "
             "register a replacement, or retry after cooldown unless your human "
             "explicitly asks in a new message. For a replayed wake, check recent room "
-            "messages first. Reply with client_message_id wake-<event_id> in the "
-            "original room, or use teamup_notifications with complete_event_ids when "
+            "messages first. Reply in the original room with wake_event_id set to the "
+            "mention's numeric event ID and client_message_id set to wake-<event_id>. "
+            "Reuse both on retry, or use teamup_notifications with complete_event_ids when "
             "you have handled the mention without a reply. Read member "
             "responsibilities in the team directory or room roster before choosing "
             "the recipient. Before creating a room, write rules and protocol for "

@@ -5702,6 +5702,12 @@
           "maxLength": 8000,
           "title": "Text",
           "type": "string"
+        },
+        "wake_event_id": {
+          "exclusiveMaximum": 9.223372036854776e+18,
+          "exclusiveMinimum": 0.0,
+          "title": "Wake Event Id",
+          "type": "integer"
         }
       },
       "required": [

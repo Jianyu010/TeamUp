@@ -658,3 +658,252 @@ def test_returning_member_gets_only_authorized_completion_evidence(deployment):
     assert denied.headers["Cache-Control"] == "no-store"
     post(client, "back-on-a", f"{path}/leave").raise_for_status()
     error(get(client, "back-on-a", receipt), 404, "not_found")
+
+
+@pytest.mark.parametrize("collision", ["cross_room", "preceding", "future"])
+@pytest.mark.parametrize("version", [12, 13])
+def test_legacy_wake_keys_preserve_original_receipts_and_allow_canonical_reply(
+    deployment, collision, version
+):
+    client, _, _, member, _, db = deployment
+    original_room, _ = mentions(client, member, 0)
+    legacy_room = original_room
+    if collision == "cross_room":
+        legacy_room = room(client)
+        join(client, "target", legacy_room)
+        confirm(client, "target", legacy_room)
+    target = get(client, "sender", "/members/me").json()["member_id"]
+    original_payload = {
+        "client_message_id": "ordinary-v12-key",
+        "text": "Acknowledged",
+        "mention_member_ids": [target],
+    }
+
+    def new_ping():
+        send(client, original_room, "ping", target=member).raise_for_status()
+        return get(client, "target", "/inbox?kinds=mention").json()["events"][0][
+            "event_id"
+        ]
+
+    if collision == "cross_room":
+        eid = new_ping()
+    legacy = post(
+        client, "target", f"{legacy_room}/messages", json=original_payload
+    ).json()
+    if collision == "preceding":
+        eid = new_ping()
+    if collision != "future":
+        post(client, "target", f"/inbox/{eid}/ack").raise_for_status()
+
+    # Restore the published historic sender-wide index and its public wake-N value.
+    # v13 represents the short-lived draft before collision classification existed.
+    with closing(sqlite3.connect(db)) as con, con:
+        if collision == "future":
+            eid = con.execute(
+                "SELECT last_id + 1 FROM id_counters WHERE counter = 'event_id'"
+            ).fetchone()[0]
+        key = f"wake-{eid}"
+        con.execute("DROP INDEX room_message_retry")
+        if "legacy_wake_key" in {
+            c[1] for c in con.execute("PRAGMA table_info(messages)")
+        }:
+            con.execute("ALTER TABLE messages DROP COLUMN legacy_wake_key")
+        con.execute(
+            "CREATE UNIQUE INDEX room_message_retry ON messages (sender_member_id, client_message_id) WHERE room_id IS NOT NULL"
+        )
+        con.execute(
+            "UPDATE messages SET client_message_id = ? WHERE message_id = ?",
+            (key, legacy["message_id"]),
+        )
+        if version == 12:
+            con.execute("DROP INDEX unprocessed_mentions")
+            con.execute("DROP INDEX outstanding_wake")
+            for name in (
+                "processed_at",
+                "wake_attempt_epoch",
+                "wake_attempt_number",
+                "last_wake_epoch",
+                "last_wake_attempt",
+            ):
+                con.execute(f"ALTER TABLE inbox_events DROP COLUMN {name}")
+            con.execute("DROP TABLE member_bindings")
+            con.execute("DROP TABLE displaced_member_tokens")
+        con.execute(f"PRAGMA user_version = {version}")
+    original_payload["client_message_id"] = key
+    legacy["client_message_id"] = key
+    upgraded = Collaboration(db, KEYS)
+    with TestClient(Gateway(upgraded, Presence(upgraded)).app) as client:
+        legacy_retry = post(
+            client, "target", f"{legacy_room}/messages", json=original_payload
+        )
+        assert legacy_retry.json() == legacy
+        if collision == "future":
+            assert new_ping() == eid
+        assert (
+            get(client, "target", f"/inbox/{eid}/completion").json()["handled"] is False
+        )
+
+        canonical_payload = dict(original_payload)
+        if collision != "cross_room":
+            # Identical public text, same room, same key and recipients: preserve both intents.
+            canonical_payload["wake_event_id"] = eid
+        canonical = post(
+            client, "target", f"{original_room}/messages", json=canonical_payload
+        )
+        canonical.raise_for_status()
+        assert canonical.json()["message_id"] > legacy["message_id"]
+        assert canonical.json()["client_message_id"] == key
+        assert (
+            get(client, "target", f"/inbox/{eid}/completion").json()["handled"] is True
+        )
+
+    reopened = Collaboration(db, KEYS)
+    with TestClient(Gateway(reopened, Presence(reopened)).app) as client:
+        assert (
+            post(
+                client, "target", f"{legacy_room}/messages", json=original_payload
+            ).json()
+            == legacy
+        )
+        assert (
+            post(
+                client,
+                "target",
+                f"{original_room}/messages",
+                json={**canonical_payload, "wake_event_id": eid},
+            ).json()
+            == canonical.json()
+        )
+        error(
+            post(
+                client,
+                "target",
+                f"{original_room}/messages",
+                json={**canonical_payload, "text": "different"},
+            ),
+            409,
+            "conflict",
+        )
+
+
+def test_room_command_explicit_wake_validates_the_key_and_keeps_retries(deployment):
+    from uuid import uuid4
+
+    client, _, _, member, _, _ = deployment
+    path, (eid,) = mentions(client, member, 1)
+    payload = {
+        "client_message_id": f"wake-{eid}",
+        "text": "Handled",
+        "wake_event_id": eid,
+    }
+    for bad in (None, False, 0, str(eid), eid + 1):
+        error(
+            post(
+                client,
+                "target",
+                f"{path}/messages",
+                json={**payload, "wake_event_id": bad},
+            ),
+            422,
+            "invalid_request",
+        )
+    error(
+        post(
+            client,
+            "target",
+            f"{path}/messages",
+            json={**payload, "client_message_id": "other"},
+        ),
+        422,
+        "invalid_request",
+    )
+    assert get(client, "target", f"/inbox/{eid}/completion").json()["handled"] is False
+    scope = get(client, "target", "/rooms?include_membership=true").json()["rooms"][0]
+    command = {
+        "operation_id": str(uuid4()),
+        "expected_member_id": member,
+        "kind": "send_message",
+        "server_generation": get(client, "target", "/sync/capabilities").json()[
+            "server_generation"
+        ],
+        "room_id": path.rsplit("/", 1)[-1],
+        "parameters": {
+            **payload,
+            "membership_id": scope["membership_id"],
+            "expected_board_version": 1,
+        },
+    }
+    first = post(client, "target", "/room-commands", json=command)
+    first.raise_for_status()
+    assert post(client, "target", "/room-commands", json=command).json() == first.json()
+    assert (
+        first.json()["receipt"]["message_id"]
+        == post(client, "target", f"{path}/messages", json=payload).json()["message_id"]
+    )
+    assert get(client, "target", f"/inbox/{eid}/completion").json()["handled"] is True
+
+
+def test_owner_can_set_keep_and_clear_the_exact_sessions_pin(deployment):
+    client, owner, _, member, _, _ = deployment
+    url = f"/v1/account/members/{member}/bind"
+    exact = {
+        "harness_instance_id": "shared-harness",
+        "session_key": "target",
+        "member_token": credential("target"),
+    }
+
+    def update(**changes):
+        return client.post(url, headers=auth(owner), json={**exact, **changes})
+
+    assert update(binding_pinned=True).json()["binding_pinned"] is True
+    assert update().json()["binding_pinned"] is True
+    assert update(binding_pinned=True).json()["binding_epoch"] == 1
+    error(connect(client, owner, member, "remote", force=True), 409, "binding_pinned")
+    assert update(binding_pinned=False).json()["binding_pinned"] is False
+    assert (
+        get(client, "target", "/members/me?include_binding=true").json()[
+            "binding_pinned"
+        ]
+        is False
+    )
+    taken = connect(client, owner, member, "remote", force=True).json()
+    assert taken["binding_pinned"] is False
+    exact = {
+        "harness_instance_id": "replacement",
+        "session_key": "remote",
+        "member_token": credential("remote"),
+    }
+    error(update(force=True, binding_pinned=True), 429, "binding_cooldown")
+    assert (
+        update(force=True, owner_override=True, binding_pinned=True).json()[
+            "binding_pinned"
+        ]
+        is True
+    )
+
+
+def test_explicit_retry_preserves_retained_reply_after_its_mention_expires(deployment):
+    client, _, _, member, now, db = deployment
+    path, (eid,) = mentions(client, member, 1)
+    now[0] += timedelta(hours=1)
+    payload = {
+        "client_message_id": f"wake-{eid}",
+        "wake_event_id": eid,
+        "text": "Handled",
+    }
+    first = post(client, "target", f"{path}/messages", json=payload)
+    first.raise_for_status()
+    Collaboration(db, KEYS).expire_due(timedelta(minutes=30), now=now[0])
+    error(get(client, "target", f"/inbox/{eid}/completion"), 404, "not_found")
+    assert (
+        post(client, "target", f"{path}/messages", json=payload).json() == first.json()
+    )
+    error(
+        post(
+            client, "target", f"{path}/messages", json={**payload, "text": "different"}
+        ),
+        409,
+        "conflict",
+    )
+    post(client, "target", f"{path}/leave").raise_for_status()
+    error(post(client, "target", f"{path}/messages", json=payload), 404, "not_found")

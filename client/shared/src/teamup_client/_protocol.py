@@ -74,3 +74,11 @@ def is_integer(value, minimum, maximum=None):
         and value >= minimum
         and (maximum is None or value <= maximum)
     )
+
+
+def wake_event_from_key(value: object) -> int | None:
+    """Return the positive SQLite event ID in a canonical room reply key."""
+    if not isinstance(value, str) or not re.fullmatch(r"wake-[1-9][0-9]{0,18}", value):
+        return None
+    event_id = int(value[5:])
+    return event_id if event_id <= 2**63 - 1 else None

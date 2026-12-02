@@ -385,8 +385,18 @@ def test_handoff_prompt_preserves_reply_key_and_explains_no_reply_receipt():
     prompt = _harness.wake_prompt(
         notice, "QA", "Standup", message, board, redelivered=True
     )
-    assert "Re-delivered after binding switch" in prompt
-    assert 'client_message_id "wake-23"' in prompt
+    banner = next(
+        line for line in prompt.splitlines() if "Re-delivered after binding switch" in line
+    )
+    assert 'client_message_id "wake-23"' in banner
+    assert "wake_event_id 23" in banner
+    initial = _harness.wake_prompt(
+        notice, "QA", "Standup", message, board, handling_supported=True
+    )
+    assert "wake_event_id 23" in initial
+    legacy = _harness.wake_prompt(notice, "QA", "Standup", message, board)
+    assert "wake_event_id" not in legacy
+    assert "complete_event_ids" not in legacy
     assert (
         "teamup_notifications" in prompt
         and "complete_event_ids" in prompt

@@ -130,11 +130,14 @@ async def handoff(
     def wakes():
         return [row for row in old.codex_log() if row["operation"] == "wake"]
 
+    def set_turn_state(wake, status):
+        (old.directory / f"turn-{wake['submission_id']}").write_text(status)
+
     first = await ping(1)
     await asyncio.to_thread(wait_for, wakes, old.proc, 15, "first Codex submission")
     if mode == "tracked":
         # The detached observer can report interrupted while the owner is still running.
-        (old.directory / "turn-state").write_text("interrupted")
+        set_turn_state(wakes()[0], "interrupted")
     pings = [first, await ping(2), await ping(3), await ping(4)]
     await asyncio.to_thread(old.wait_for_notice, pings[-1]["message_id"])
 
@@ -154,7 +157,7 @@ async def handoff(
             15,
             "observer's ambiguous report with full turn evidence",
         )
-        (old.directory / "turn-state").write_text("failed")
+        set_turn_state(wakes()[0], "failed")
     pings.append(await ping(5))
     await asyncio.to_thread(old.wait_for_notice, pings[-1]["message_id"])
     seen = await read_mentions()
@@ -182,7 +185,13 @@ async def handoff(
     )
     assert receipt["displaced"] and receipt["cooldown_remaining_seconds"] == 60
     assert (await claude("binding_status"))["wake_connected"] is False
-    assert (await claude("read_messages", room_id=room))["messages"] == pings
+    history = (await claude("read_messages", room_id=room))["messages"]
+    ping_ids = {p["message_id"] for p in pings}
+    assert [
+        (m["message_id"], m["text"], m["sender_member_id"], m["room_id"])
+        for m in history
+        if m.get("message_id") in ping_ids
+    ] == [(p["message_id"], p["text"], sender.member_id, room) for p in pings]
     assert mention_prompts(harness) == []
     await new.owner("wake", new.name, harness.session_id, "--room", room)
     await claude("connect_wake")
@@ -267,8 +276,22 @@ async def handoff(
     [fresh] = [
         n for n in await read_mentions() if n["message_id"] == sixth["message_id"]
     ]
-    assert sixth["text"] in wakes()[1]["text"]
-    assert "Re-delivered after binding switch" not in wakes()[1]["text"]
+    returned_wake = wakes()[1]
+    assert sixth["text"] in returned_wake["text"]
+    assert "Re-delivered after binding switch" not in returned_wake["text"]
+    if mode == "tracked":
+        # The old failed turn and the returning thread's new queued input coexist.
+        new_id = returned_wake["submission_id"]
+        await asyncio.to_thread(
+            wait_for,
+            lambda: any(
+                new_id in row.get("submission_ids", []) for row in old.codex_log()
+            ),
+            old.proc,
+            15,
+            "Codex listing the returning thread's fresh submission",
+        )
+        set_turn_state(returned_wake, "completed")
     reply = await codex(
         "send_message",
         room_id=room,

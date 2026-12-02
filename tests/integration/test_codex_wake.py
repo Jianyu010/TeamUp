@@ -247,6 +247,15 @@ async def run_codex_wake(root, port):
                 alice["member_id"],
             )
             one = await mention(reviewer, "ping-1", "Please review PR 15")
+            await until(lambda: b.harness_states().get(one["message_id"]) == {"in_flight"})
+            first_page = await call(codex_mcp, first, "notifications")
+            assert any(n["message_id"] == one["message_id"] for n in first_page["notifications"])
+            await ipc_call(
+                b.socket_path, b.install_key, "turn_settled", {"outcome": "completed"},
+                session={"kind": "codex", "id": first},
+            )
+
+            # The next ping makes the worker observe the occupied slot after the read and Stop.
             two = await call(
                 agent_a,
                 None,
@@ -257,8 +266,9 @@ async def run_codex_wake(root, port):
                 mention_member_ids=[tester["member_id"], reviewer["member_id"]],
             )
             assert two["mention_member_id"] == tester["member_id"]
-            await until(lambda: b.harness_states().get(one["message_id"]) == {"in_flight"})
-            await until(lambda: len(b.harness_states().get(two["message_id"], set())) == 2)
+            await until(
+                lambda: b.harness_states().get(two["message_id"]) == {"waiting", "not_allowed"}
+            )
             for thread in (first, second):
                 notices = await call(codex_mcp, thread, "notifications")
                 received = [
@@ -269,13 +279,7 @@ async def run_codex_wake(root, port):
                 if thread == first:
                     next_event = received[0]["event_id"]
 
-            # Reading the notifications and an uncorrelated Stop both leave the slot occupied.
-            await ipc_call(
-                b.socket_path, b.install_key, "turn_settled", {"outcome": "completed"},
-                session={"kind": "codex", "id": first},
-            )
-            await asyncio.sleep(0.2)
-            (first_argv,) = codex.calls()
+            (first_argv,) = await until(codex.calls)
             reply = {
                 "room_id": room_id,
                 "client_message_id": re.search(r'"(wake-\d+)"', first_argv[-1]).group(1),

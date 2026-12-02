@@ -10,6 +10,7 @@ MEMBER_ID = "109e4cdd-e64e-44a5-a64b-6e0c1ff6d7b2"
 @pytest.mark.parametrize(
     ("arguments", "method", "fields"),
     [
+        (["approve", "install", "thread"], "decide_session", {"state": "approved"}),
         (
             ["release", "install", "thread"],
             "release_session",
@@ -22,9 +23,13 @@ MEMBER_ID = "109e4cdd-e64e-44a5-a64b-6e0c1ff6d7b2"
         ),
     ],
 )
-def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments, method, fields):
+@pytest.mark.parametrize("config_first", [True, False])
+def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments, method, fields, config_first):
     config = SimpleNamespace(socket_path=tmp_path / "client.sock", account_token="login", enrollment_key=None)
-    monkeypatch.setattr(main, "read_config", lambda path: config)
+    def read_config(path):
+        assert path == tmp_path / "profile"
+        return config
+    monkeypatch.setattr(main, "read_config", read_config)
 
     async def call(socket, key, operation, params):
         assert socket == config.socket_path and key == main.owner_key(config)
@@ -33,7 +38,8 @@ def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments
         return {"ok": True}
 
     monkeypatch.setattr(main, "call", call)
-    main.main(["sessions", "--config", str(tmp_path / "profile"), *arguments])
+    config_arg = ["--config", str(tmp_path / "profile")]
+    main.main(["sessions", *(config_arg + arguments if config_first else arguments + config_arg)])
     assert json.loads(capsys.readouterr().out) == {"ok": True}
 
 
@@ -65,3 +71,42 @@ def test_agent_ipc_checks_binding_authority_and_event_ids_before_network(tmp_pat
         with pytest.raises(ClientError) as exc:
             asyncio.run(coordinator.execute("agent", method, params))
         assert exc.value.code == "invalid_request"
+
+
+def test_send_forwards_explicit_wake_event_and_rejects_mismatches(tmp_path):
+    import asyncio
+
+    from teamup_client._config import Binding
+    from teamup_client._notices import open_store
+    from teamup_client.ipc import ClientError
+
+    config = SimpleNamespace(
+        server_url="http://localhost", account_token=None, enrollment_key=None,
+        installs=(), bindings=(Binding("agent", "token", "install", "thread"),),
+    )
+    calls = []
+
+    async def request(method, path, token, *, body):
+        assert (method, path, token) == ("POST", f"/rooms/{MEMBER_ID}/messages", "token")
+        calls.append(body)
+        return {"room_id": MEMBER_ID, "message_id": 100, **body}
+
+    async def exercise():
+        with open_store(tmp_path / "client.sock") as notices:
+            client = main.build_coordinator(
+                config, SimpleNamespace(request=request), notices, None, None, {}
+            )
+            params = {"room_id": MEMBER_ID, "client_message_id": "wake-42", "text": "done"}
+            for key, event in (("wake-42", 41), ("wake-042", 42), ("wake-0", 0),
+                               ("wake-42", True), ("wake-42", 2**63)):
+                with pytest.raises(ClientError) as exc:
+                    await client.execute("agent", "send_message", {
+                        **params, "client_message_id": key, "wake_event_id": event,
+                    })
+                assert exc.value.code == "invalid_request"
+            assert not calls
+            await client.execute("agent", "send_message", {**params, "wake_event_id": 42})
+            await client.execute("agent", "send_message", params)
+            assert calls == [{"client_message_id": "wake-42", "text": "done", "wake_event_id": 42},
+                             {"client_message_id": "wake-42", "text": "done"}]
+    asyncio.run(exercise())

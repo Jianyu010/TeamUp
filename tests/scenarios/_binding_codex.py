@@ -3,6 +3,7 @@
 import json
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 directory, mode, *args = sys.argv[1:]
 root = Path(directory)
@@ -13,9 +14,17 @@ def record(operation, **values):
         output.write(json.dumps({"operation": operation, **values}) + "\n")
 
 
-def snapshot():
-    current = root / "turn-state"
-    return current.read_text() if current.exists() else "queued"
+def state(entry):
+    path = root / f"turn-{entry['id']}"
+    return path.read_text() if path.exists() else "queued"
+
+
+def thread_submissions(thread):
+    path = root / "submissions.jsonl"
+    if not path.exists():
+        return []
+    rows = (json.loads(line) for line in path.read_text().split("\n")[:-1])
+    return [row["entry"] for row in rows if row["thread"] == thread]
 
 
 def rpc(method, params):
@@ -24,21 +33,31 @@ def rpc(method, params):
         return {"userAgent": "fixture", "platformFamily": "unix", "platformOs": "linux"}
     if method == "thread/queue/add":
         entry = {
-            "id": "submission-" + params["clientUserMessageId"],
+            # The bundled CLI allocates a receipt even for a repeated client ID.
+            "id": str(uuid4()),
             "clientUserMessageId": params["clientUserMessageId"],
             "input": params["input"],
         }
-        (root / "submitted.json").write_text(json.dumps(entry))
-        record("wake", text=params["input"][0]["text"], thread=params["threadId"])
+        with (root / "submissions.jsonl").open("a") as output:
+            output.write(
+                json.dumps({"thread": params["threadId"], "entry": entry}) + "\n"
+            )
+        record(
+            "wake",
+            text=params["input"][0]["text"],
+            thread=params["threadId"],
+            submission_id=entry["id"],
+        )
         return {"queuedSubmission": entry}
-    path = root / "submitted.json"
-    entry = json.loads(path.read_text()) if path.exists() else None
-    state = snapshot()
     if method == "thread/queue/list":
-        return {
-            "data": [entry] if entry and state == "queued" else [],
-            "nextCursor": None,
-        }
+        queued = [
+            entry
+            for entry in thread_submissions(params["threadId"])
+            if state(entry) == "queued"
+        ]
+        if queued:
+            record("queue_list", submission_ids=[entry["id"] for entry in queued])
+        return {"data": queued, "nextCursor": None}
     if method == "thread/turns/list":
         turns = [
             {
@@ -54,14 +73,17 @@ def rpc(method, params):
                 ],
             },
         ]
-        if entry and state != "queued":
+        for entry in thread_submissions(params["threadId"]):
+            status = state(entry)
+            if status in {"queued", "deleted"}:
+                continue
             if params.get("itemsView") == "full":
-                record("observed", state=state)
+                record("observed", state=status, submission_id=entry["id"])
             turns.insert(
                 0,
                 {
-                    "id": "active-wake",
-                    "status": state,
+                    "id": "turn-" + entry["id"],
+                    "status": status,
                     "items": [
                         {
                             "type": "userMessage",
@@ -74,12 +96,11 @@ def rpc(method, params):
             )
         return {"data": turns, "nextCursor": None}
     if method == "thread/queue/delete":
-        deleted = bool(
-            entry and state == "queued" and entry["id"] == params["queuedSubmissionId"]
-        )
-        if deleted:
-            path.unlink()
-        return {"deleted": deleted}
+        for entry in thread_submissions(params["threadId"]):
+            if entry["id"] == params["queuedSubmissionId"] and state(entry) == "queued":
+                (root / f"turn-{entry['id']}").write_text("deleted")
+                return {"deleted": True}
+        return {"deleted": False}
     if method == "thread/read":
         return {"thread": {"id": params["threadId"], "status": {"type": "idle"}}}
     raise KeyError(method)

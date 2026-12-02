@@ -48,7 +48,7 @@ class Server:
             self.checked.set()
             if not self.member_id or self.retired:
                 raise ClientError("not_registered", "Missing member")
-            if self.owner_id and query.get("include_owner") == "true":
+            if self.owner_id and (query or {}).get("include_owner") == "true":
                 profile["owner_id"] = self.owner_id
             return profile
         if path == "/members/me/displacement":
@@ -290,6 +290,11 @@ def test_legacy_archive_requires_authorization_from_the_signed_in_account(tmp_pa
             await coordinator.verify_console_bindings()
             session_id = coordinator.console_retired_sessions()[0]["id"]
             assert (await coordinator.console_retired_history(session_id, after=0))["notifications"] == []
+            # A workspace inventory grant cannot authorize a legacy history read after revocation.
+            server.signed_owner = "account-b"
+            with pytest.raises(ClientError) as denied:
+                await coordinator.console_retired_history(session_id, after=0)
+            assert denied.value.code == "not_found"
 
     asyncio.run(scenario())
 
@@ -752,4 +757,29 @@ def test_remote_transfer_resolves_pending_self_retirement_without_archiving(tmp_
                 await client.execute(BINDING.binding_key, "retire_identity", {})
             assert error.value.code == "binding_displaced"
             assert server.retirement_writes == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("query", [
+    {"conversation": MEMBER}, {"kind": "room"}, {"before": 3},
+    {"kind": "other", "conversation": MEMBER},
+    {"kind": "room", "conversation": "../private"},
+    {"kind": "dm", "conversation": MEMBER, "before": 0},
+    {"after": 0, "kind": "room", "conversation": MEMBER},
+])
+def test_retired_history_rejects_invalid_selector_before_reading(tmp_path, query):
+    async def run():
+        cfg = config()
+        server = Server(MEMBER)
+        identity = BINDING.harness_instance_id, BINDING.session_key
+        with open_store(tmp_path / "client.sock") as notices:
+            notices.retire_session(
+                cfg.server_url, identity, binding_scope(cfg.server_url, BINDING), "codex",
+                {"member_id": MEMBER, "role_description": "Former member"},
+            )
+            client = build_coordinator(cfg, server, notices, None, None, {})
+            with pytest.raises(ClientError) as invalid:
+                await client.console_retired_history(client._console_id(identity), **query)
+            assert invalid.value.code == "invalid_request"
+            assert server.calls == []
     asyncio.run(run())

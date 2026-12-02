@@ -412,7 +412,8 @@ def test_retention_startup_pass_drives_bounded_batches_to_completion(tmp_path):
     batch = 520
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.executemany(
-            "INSERT INTO messages VALUES (?, ?, NULL, ?, ?, ?, NULL, ?)",
+            "INSERT INTO messages (message_id, room_id, sender_member_id, client_message_id, text, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             [
                 (
                     1000 + index,

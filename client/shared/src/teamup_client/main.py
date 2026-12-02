@@ -434,11 +434,14 @@ def main(argv=None):
         hook.add_argument("--config", required=True, type=Path)
         hook.add_argument("--install", required=True)
         hook.add_argument("--workspace", type=Path, help="Absolute collaboration workspace")
-    sessions = commands.add_parser("sessions", help="List and manage agent sessions")
-    sessions.add_argument("--config", required=True, type=Path)
+    session_options = argparse.ArgumentParser(add_help=False)
+    session_options.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Required Client configuration")
+    sessions = commands.add_parser(
+        "sessions", parents=[session_options], help="List and manage agent sessions",
+    )
     decisions = sessions.add_subparsers(dest="decision")
     for decision in ("approve", "reject", "leave", "retire", "release", "bind"):
-        action = decisions.add_parser(decision)
+        action = decisions.add_parser(decision, parents=[session_options])
         action.add_argument("harness_instance_id")
         action.add_argument("session_key")
         if decision == "leave":
@@ -461,6 +464,8 @@ def main(argv=None):
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
     args = parser.parse_args(argv)
+    if args.command == "sessions" and not hasattr(args, "config"):
+        sessions.error("the following arguments are required: --config")
 
     try:
         if args.command == "init-binding":

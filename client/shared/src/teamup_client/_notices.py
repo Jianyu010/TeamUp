@@ -579,10 +579,11 @@ class NoticeStore:
                 self._note_arrival(scope, notice["event_id"])
         return result.rowcount == 1
 
-    def recover_mention(self, scope, notice, preview, epoch, ambiguous, *, retry_denied=False):
-        """Make a readable Server event available once per binding epoch."""
+    def recover_mention(self, scope, notice, preview, epoch, ambiguous, *, wake_allowed=False):
+        """Return whether the notice arrived and whether its dispatch state changed."""
         event_id = notice["event_id"]
         added = self.record(scope, notice, preview, epoch=epoch)
+        dispatch_changed = False
         with self._db:
             reset = self._db.execute(
                 """UPDATE notices SET delivery_epoch = ?, harness_state = 'waiting',
@@ -593,19 +594,22 @@ class NoticeStore:
             if reset.rowcount:
                 self._note_arrival(scope, event_id)
             elif ambiguous:
-                self._db.execute(
+                tagged = self._db.execute(
                     """UPDATE notices SET redeliver_count = 1
                        WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
                          AND redeliver_count = 0""", (scope, event_id, epoch),
                 )
-            if retry_denied:
-                self._db.execute(
+                dispatch_changed = bool(tagged.rowcount)
+            if wake_allowed:
+                requeued = self._db.execute(
                     """UPDATE notices SET harness_state = 'waiting'
                        WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
                          AND harness_state = 'not_allowed' AND completed_on_server = 0""",
                     (scope, event_id, epoch),
                 )
-        return added or bool(reset.rowcount)
+                dispatch_changed |= bool(requeued.rowcount)
+        arrived = added or bool(reset.rowcount)
+        return arrived, arrived or dispatch_changed
 
     def record_room_notice(self, scope, notice):
         with self._db:
@@ -935,12 +939,13 @@ class NoticeStore:
             (scope, event_id),
         ).fetchone() is not None
 
-    def mark_handled(self, scope, event_id, room_id=None):
+    def mark_handled(self, scope, event_id, *, room_id=None, reply_id=None):
         with self._db:
             self._db.execute(
                 """UPDATE notices SET completed_on_server = 1
-                   WHERE binding_scope = ? AND event_id = ? AND (? IS NULL OR room_id = ?)""",
-                (scope, event_id, room_id, room_id),
+                   WHERE binding_scope = ? AND event_id = ?
+                       AND (? IS NULL OR (room_id = ? AND message_id < ?))""",
+                (scope, event_id, room_id, room_id, reply_id),
             )
 
     def set_harness_state(self, scope, event_id, state, *, epoch=None):

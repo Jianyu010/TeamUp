@@ -1,6 +1,7 @@
 """Consume Server inbox hints and acknowledge events after local persistence."""
 
 import asyncio
+import logging
 import sqlite3
 from contextlib import suppress
 
@@ -46,9 +47,24 @@ class InboxWatcher:
         room_notices = asyncio.create_task(
             self._watch_room_notices(binding, session, room_wake, request, room_changed)
         )
+        failure = None
+
+        def watcher_finished(task):
+            nonlocal failure
+            if not task.cancelled() and (error := task.exception()) is not None:
+                failure = error
+                logging.getLogger(__name__).warning(
+                    "Reconnecting the inbox after a notice watcher failed (%s)", type(error).__name__,
+                )
+                wake.set()
+
+        for watcher in (reminders, room_notices):
+            watcher.add_done_callback(watcher_finished)
         try:
             while True:
                 wake.clear()
+                if failure is not None:
+                    raise unavailable() from failure
                 await self._drain(binding.member_token, session, request, backlog, room_changed)
                 if backlog is not None:
                     assert contact is not None
@@ -103,7 +119,7 @@ class InboxWatcher:
                     request, binding.member_token, self._notifier.show
                 ):
                     return
-            except (ClientError, OSError, OverflowError):
+            except (ClientError, OSError, OverflowError, sqlite3.Error):
                 with suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=5)
             else:

@@ -24,6 +24,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.types import Send
@@ -325,6 +326,7 @@ class _PublishBoard(_ConfirmBoard):
 
 
 class _Message(_Body):
+    wake_event_id: Annotated[int, Field(strict=True, gt=0, lt=2**63)] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     client_message_id: _ShortText
     text: _LongText
     mention_member_id: _Identifier | None = None
@@ -332,6 +334,13 @@ class _Message(_Body):
         list[_Identifier],
         Field(min_length=1, max_length=16, json_schema_extra={"uniqueItems": True}),
     ] = Field(default_factory=list)
+
+    @field_validator("wake_event_id")
+    @classmethod
+    def require_wake_id_if_supplied(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("wake_event_id must be an integer when supplied")
+        return value
 
 
 class _InboxMessageAcknowledgment(_Body):
@@ -455,8 +464,10 @@ class _RoomCommand(_SyncRetirement):
             raise ValueError("Only room creation omits the room ID")
         validated = _ROOM_COMMAND_PARAMETERS[self.kind].model_validate(self.parameters)
         self.parameters = validated.model_dump()
-        if self.kind == "send_message" and "mention_member_ids" not in validated.model_fields_set:
-            self.parameters.pop("mention_member_ids")
+        if self.kind == "send_message":
+            for optional in ("mention_member_ids", "wake_event_id"):
+                if optional not in validated.model_fields_set:
+                    self.parameters.pop(optional)
         return self
 
 
@@ -927,7 +938,7 @@ class Gateway:
             token: _Bearer, member_id: _Identifier, body: _OwnerBindMember, response: Response
         ) -> dict:
             _no_store(response)
-            return collaboration.bind_member(token, member_id, owner_action=True, **body.model_dump())
+            return collaboration.bind_member(token, member_id, owner_action=True, **body.model_dump(exclude_unset=True))
 
         @app.post("/v1/members/me/wake", dependencies=[Depends(_require_utf8)])
         def set_member_wake(

@@ -1,6 +1,8 @@
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
+import pytest
 from teamup_client._inbox import InboxWatcher
 from teamup_client._task_notices import drain_task_reminders
 from teamup_client.ipc import ClientError
@@ -112,7 +114,8 @@ def test_slow_reminder_does_not_block_the_room_inbox_stream():
     asyncio.run(scenario())
 
 
-def test_transient_oserror_does_not_end_the_reminder_watcher(monkeypatch):
+@pytest.mark.parametrize("failure", [ConnectionResetError, sqlite3.OperationalError])
+def test_transient_error_does_not_end_the_reminder_watcher(monkeypatch, failure):
     async def scenario():
         wake = asyncio.Event()
         calls = 0
@@ -122,7 +125,7 @@ def test_transient_oserror_does_not_end_the_reminder_watcher(monkeypatch):
             calls += 1
             if calls == 1:
                 wake.set()
-                raise ConnectionResetError("transient connection failure")
+                raise failure("transient failure")
             return False
 
         monkeypatch.setattr("teamup_client._inbox.drain_task_reminders", drain)
@@ -197,3 +200,30 @@ def test_task_reminder_watcher_coalesces_hint_bursts():
             await asyncio.gather(watcher, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_side_watcher_failure_surfaces_without_an_inbox_hint(monkeypatch):
+    async def run():
+        watcher = InboxWatcher(None, None, None, None, None)
+
+        async def read(*args):
+            return
+
+        async def faulty(*args):
+            raise RuntimeError("unexpected reminder failure")
+
+        async def idle_lines():
+            await asyncio.Event().wait()
+            yield ""
+
+        monkeypatch.setattr(watcher, "_drain", read)
+        monkeypatch.setattr(watcher, "_watch_room_notices", read)
+        monkeypatch.setattr(watcher, "watch_task_reminders", faulty)
+        with pytest.raises(ClientError) as fault:
+            await asyncio.wait_for(watcher.drain_with_hints(
+                SimpleNamespace(member_token="token"), SimpleNamespace(inbox_changed=asyncio.Event()),
+                idle_lines(), None, None, None,
+            ), 1)
+        assert fault.value.code == "unavailable"
+        assert isinstance(fault.value.__cause__, RuntimeError)
+    asyncio.run(run())

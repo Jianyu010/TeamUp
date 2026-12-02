@@ -3,7 +3,8 @@
 import sqlite3
 
 from ._bindings import Session
-from ._protocol import is_string, is_uuid
+from ._console_data import MAX_BEFORE
+from ._protocol import is_integer, is_string, is_uuid
 from ._upstream import unavailable
 from .ipc import ClientError
 
@@ -186,6 +187,19 @@ class SessionLifecycle:
         conversation: str | None = None,
         before: int | None = None,
     ) -> dict:
+        if after is not None:
+            valid = (
+                is_integer(after, 0, MAX_BEFORE - 1) and kind is None
+                and conversation is None and before is None
+            )
+        elif conversation is None:
+            valid = kind is None and before is None
+        else:
+            valid = kind in ("room", "dm") and is_uuid(conversation) and (
+                before is None or is_integer(before, 1, MAX_BEFORE)
+            )
+        if not valid:
+            raise ClientError("invalid_request", "Invalid retired history selector")
         record = next(
             (row for identity, row in self.bindings.retired.items() if self.bindings.console_id(identity) == session_id),
             None,
@@ -193,6 +207,7 @@ class SessionLifecycle:
         if record is None:
             raise ClientError("not_found", "Unknown retired session")
         if self.bindings.signed_in_console and record.get("owner_id") is None:
+            # The cached inventory entry does not establish its current account owner.
             await self.authorize_legacy_archive(record["scope"], record["member_id"])
         if not self.visible_retired(record):
             raise ClientError("not_found", "Unknown retired session")

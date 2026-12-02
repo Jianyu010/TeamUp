@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from functools import partial
 
-from ._protocol import is_integer, is_string, is_uuid
+from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 
 ROLE = partial(is_string, limit=200)
 BOARD_TEXT = partial(is_string, limit=8_000)
@@ -181,6 +181,7 @@ OPERATIONS = {
         "/rooms/{room_id}/messages",
         {**ROOM, "client_message_id": MESSAGE_KEY, "text": BOARD_TEXT},
         {
+            "wake_event_id": partial(is_integer, minimum=1, maximum=2**63 - 1),
             "mention_member_id": _mention,
             "mention_member_ids": partial(_addresses, minimum=1, maximum=16),
         },
@@ -275,5 +276,9 @@ def valid_params(operation, params):
             validator(params[name])
             for name, validator in (operation.required | operation.optional).items()
             if name in params
+        )
+        and (
+            "wake_event_id" not in params
+            or wake_event_from_key(params["client_message_id"]) == params["wake_event_id"]
         )
     )

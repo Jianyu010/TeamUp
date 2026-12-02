@@ -2139,6 +2139,7 @@ class Collaboration:
             self._migrate_leadership_roles(connection)
             _migrate_reachability(connection)
             self._migrate_room_log(connection)
+            self._migrate_legacy_wake_keys(connection)
             if version < 13:
                 self._migrate_member_bindings(connection)
                 connection.execute("PRAGMA user_version = 13")
@@ -2266,6 +2267,37 @@ class Collaboration:
         )
 
     @staticmethod
+    def _migrate_legacy_wake_keys(connection: sqlite3.Connection) -> None:
+        """Keep historic ordinary sends retryable even if their key names a future wake."""
+        if any(row["name"] == "legacy_wake_key" for row in connection.execute("PRAGMA table_info(messages)")):
+            return
+        connection.execute(
+            "ALTER TABLE messages ADD COLUMN legacy_wake_key INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (legacy_wake_key IN (0, 1))"
+        )
+        # Only a later reply in the original room by the mention recipient is
+        # positive evidence. Classify all other canonical-looking keys once,
+        # including numeric suffixes whose event does not yet exist.
+        connection.execute("""
+            UPDATE messages AS old SET legacy_wake_key = 1
+            WHERE old.room_id IS NOT NULL
+                AND old.client_message_id GLOB 'wake-[1-9]*'
+                AND substr(old.client_message_id, 6) NOT GLOB '*[^0-9]*'
+                AND NOT EXISTS (
+                    SELECT 1 FROM inbox_events AS e JOIN messages AS source ON source.message_id = e.message_id
+                    WHERE e.event_id = CAST(substr(old.client_message_id, 6) AS INTEGER)
+                        AND old.client_message_id = 'wake-' || e.event_id
+                        AND e.kind = 'mention' AND e.member_id = old.sender_member_id
+                        AND source.room_id = old.room_id AND source.message_id < old.message_id
+                )
+        """)
+        connection.execute("DROP INDEX room_message_retry")
+        connection.execute("""
+            CREATE UNIQUE INDEX room_message_retry ON messages (sender_member_id, client_message_id, legacy_wake_key)
+            WHERE room_id IS NOT NULL
+        """)
+
+    @staticmethod
     def _migrate_member_bindings(connection: sqlite3.Connection) -> None:
         """Install swappable binding metadata and mention-processing tracking."""
         for statement in _MEMBER_BINDING_SCHEMA:
@@ -2286,7 +2318,7 @@ class Collaboration:
                     SELECT COALESCE(reply.created_at, '') FROM messages AS original
                     JOIN messages AS reply ON reply.room_id = original.room_id
                         AND reply.sender_member_id = e.member_id
-                        AND reply.client_message_id = 'wake-' || e.event_id
+                        AND reply.client_message_id = 'wake-' || e.event_id AND reply.legacy_wake_key = 0
                         AND reply.message_id > e.message_id
                     WHERE original.message_id = e.message_id
                 )) WHERE e.kind = 'mention'
@@ -2310,6 +2342,8 @@ class Collaboration:
             CREATE UNIQUE INDEX IF NOT EXISTS outstanding_wake ON inbox_events (member_id, wake_attempt_epoch)
             WHERE wake_attempt_epoch > 0
         """)
+        # v12 did not distinguish static and dynamic setups. Keep the pin
+        # unclassified until the current credential classifies its own binding.
         connection.execute(
             """
             INSERT OR IGNORE INTO member_bindings (
@@ -3564,9 +3598,9 @@ class Collaboration:
         connect_wake: bool = True,
         owner_action: bool = False,
         owner_override: bool = False,
-        binding_pinned: bool = False,
+        binding_pinned: bool | None = None,
     ) -> dict:
-        if (owner_override or binding_pinned) and not owner_action:
+        if (owner_override or binding_pinned is not None) and not owner_action:
             raise CollaborationError("invalid_request")
         if (
             not isinstance(harness_instance_id, str)
@@ -3614,10 +3648,18 @@ class Collaboration:
                 target["session_key"],
             ) == (harness_instance_id, session_key)
             if same_session and compare_digest(target["token_digest"], digest):
-                if bool(binding["wake_connected"]) != connect_wake:
-                    if force:
-                        _check_binding_cooldown(binding, now_us, owner_override)
+                change_wake = bool(binding["wake_connected"]) != connect_wake
+                change_pin = binding_pinned is not None and binding["binding_pinned"] != binding_pinned
+                if force and (change_wake or change_pin):
+                    _check_binding_cooldown(binding, now_us, owner_override)
+                if change_wake:
                     self._set_wake(connection, member_id, connect_wake, now_iso)
+                if change_pin:
+                    connection.execute(
+                        "UPDATE member_bindings SET binding_pinned = ?, updated_at = ? WHERE member_id = ?",
+                        (binding_pinned, now_iso, member_id),
+                    )
+                pin = binding["binding_pinned"] if binding_pinned is None else binding_pinned
                 cooldown_until, remaining = _cooldown_projection(binding["cooldown_until_us"], now_us)
                 displaced = connection.execute(
                     "SELECT 1 FROM displaced_member_tokens WHERE member_id = ? "
@@ -3627,6 +3669,7 @@ class Collaboration:
                 return {
                     **_read_member_profile(connection, member_id),
                     "binding_epoch": binding["binding_epoch"],
+                    "binding_pinned": None if pin is None else bool(pin),
                     "wake_connected": connect_wake,
                     "displaced": displaced is not None,
                     "cooldown_until": cooldown_until,
@@ -3702,7 +3745,7 @@ class Collaboration:
                 WHERE member_id = ?
                 """,
                 (
-                    int(binding_pinned),
+                    int(bool(binding_pinned)),
                     new_epoch,
                     int(bool(connect_wake)),
                     new_cooldown_us,
@@ -3720,6 +3763,7 @@ class Collaboration:
         return {
             **profile,
             "binding_epoch": new_epoch,
+            "binding_pinned": bool(binding_pinned),
             "wake_connected": bool(connect_wake),
             "displaced": currently_bound,
             "cooldown_until": cooldown_until,
@@ -6294,6 +6338,7 @@ class Collaboration:
         text: str,
         mention_member_id: str | None = None,
         mention_member_ids: list[str] | None = None,
+        wake_event_id: int | None = None,
     ) -> dict:
         with self._transaction(write=True) as connection:
             sender = _member(connection, token)["member_id"]
@@ -6308,33 +6353,57 @@ class Collaboration:
                 ):
                     raise CollaborationError("invalid_request")
                 targets = mention_member_ids
-            existing = connection.execute(
+            if wake_event_id is not None and (
+                type(wake_event_id) is not int or not 1 <= wake_event_id <= _SQLITE_MAX_ID
+                or client_message_id != f"wake-{wake_event_id}"
+            ):
+                raise CollaborationError("invalid_request")
+
+            # The explicit discriminator selects the actual wake even when the
+            # historic ordinary send had the same room, text and ordered mentions.
+            previous = connection.execute(
                 f"""
-                SELECT {_MESSAGE}, {_ADDITIONAL_MENTIONS} FROM messages AS m
-                WHERE sender_member_id = ? AND client_message_id = ?
-                    AND m.room_id IS NOT NULL
+                SELECT {_MESSAGE}, {_ADDITIONAL_MENTIONS}, m.legacy_wake_key FROM messages AS m
+                WHERE sender_member_id = ? AND client_message_id = ? AND m.room_id IS NOT NULL
+                ORDER BY m.legacy_wake_key DESC
                 """,
                 (sender, client_message_id),
-            ).fetchone()
-            if existing is not None:
-                message = _room_message(existing)
-                primary = message["mention_member_id"]
-                stored_targets = message.get(
-                    "mention_member_ids", [primary] if primary else []
-                )
-                if (message["room_id"], message["text"], stored_targets) != (
-                    room_id,
-                    text,
-                    targets,
-                ):
-                    raise CollaborationError("conflict")
-                return message
-            message, visible_recipients = self._write_room_message(
-                connection, room_id, room, sender, client_message_id, text, targets,
-                self._now_datetime(),
             )
+            for row in previous:
+                if row["legacy_wake_key"] and wake_event_id is not None:
+                    continue
+                message = _room_message(row)
+                primary = message["mention_member_id"]
+                stored_targets = message.get("mention_member_ids", [primary] if primary else [])
+                if (message["room_id"], message["text"], stored_targets) == (room_id, text, targets):
+                    return message
+                if not row["legacy_wake_key"]:
+                    raise CollaborationError("conflict")
+
+            wake_event = None
+            if wake := _WAKE_REPLY_KEY.fullmatch(client_message_id):
+                wake_event = self._wake_reply_event(connection, sender, room_id, int(wake.group(1)))
+            now = self._now_datetime()
+            message, visible_recipients = self._write_room_message(
+                connection, room_id, room, sender, client_message_id, text, targets, now,
+            )
+            if wake_event is not None and wake_event["processed_at"] is None:
+                _mark_mention_processed(connection, wake_event, sender, _rfc3339(now))
         self._notify(visible_recipients)
         return message
+
+    def _wake_reply_event(
+        self, connection: sqlite3.Connection, sender: str, room_id: str, event_id: int,
+    ) -> sqlite3.Row:
+        try:
+            event = self._readable_mention(connection, sender, event_id)
+        except CollaborationError as exc:
+            if exc.code == "board_ack_required":
+                raise CollaborationError("not_found") from None
+            raise
+        if event["room_id"] != room_id:
+            raise CollaborationError("conflict")
+        return event
 
     def _write_room_message(
         self,
@@ -6347,17 +6416,6 @@ class Collaboration:
         targets: list[str],
         now: datetime,
     ) -> tuple[dict, list[str]]:
-        wake = _WAKE_REPLY_KEY.fullmatch(client_message_id)
-        wake_event = None
-        if wake is not None:
-            try:
-                wake_event = self._readable_mention(connection, sender, int(wake.group(1)))
-            except CollaborationError as exc:
-                if exc.code == "board_ack_required":
-                    raise CollaborationError("not_found") from None
-                raise
-            if wake_event["room_id"] != room_id:
-                raise CollaborationError("conflict")
         recipients = [
             row["member_id"]
             for row in connection.execute(
@@ -6409,8 +6467,6 @@ class Collaboration:
         _record_activity(
             connection, room_id, "message", sender, created_at, message_id
         )
-        if wake_event is not None and wake_event["processed_at"] is None:
-            _mark_mention_processed(connection, wake_event, sender, created_at)
         self._liveness.room_message(connection, room_id, sender, message_id, targets, stamp)
         for recipient in recipients:
             connection.execute(

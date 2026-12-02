@@ -11,20 +11,20 @@ and `BindingTransition` in `_binding_types`.
 from __future__ import annotations
 
 import asyncio
-import re
 import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from ._binding_types import BindingTransition, BindingView, DisplacedNotice, WakeTarget
 from ._catch_up import Contact, select_rooms
 from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
 from ._harness import displaced_prompt, wake_prompt
 from ._notices import CodexSlot
-from ._protocol import is_integer, is_string, is_uuid
+from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_control_notices import (
     LEADER_KINDS,
     OBSOLETE_CODES,
@@ -44,7 +44,6 @@ IN_FLIGHT_POLL_SECONDS = 0.5
 DEFAULT_REBIND_HOLD_SECONDS = 0.05
 BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
-_WAKE_CLIENT_KEY = re.compile(r"wake-([1-9][0-9]{0,18})")
 
 
 class DeliveryManager:
@@ -72,15 +71,18 @@ class DeliveryManager:
         self._transport_ready = transport_ready
         self._clock = clock
         self._rebind_hold_seconds = rebind_hold_seconds
+        self._scope_owners: dict[str, tuple[tuple[str, str], int]] = {}
         self._held_scopes: dict[str, int] = {}
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
-        self._sync_generation: dict[str, int] = {}
+        self._sync_generation: dict[str, object] = {}
         self._contacts: dict[str, Contact] = {}
-        self._name_locks: dict[str, asyncio.Lock] = {}
+        self._name_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._room_retries: dict[str, dict[str, float]] = {}
-        self._dispatch_locks: dict[str, asyncio.Lock] = {}
-        self._sync_locks: dict[str, asyncio.Lock] = {}
+        self._dispatch_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+        self._sync_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._background_tasks: set[asyncio.Task] = set()
 
     async def close(self) -> None:
@@ -88,9 +90,45 @@ class DeliveryManager:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for scope, (identity, epoch) in tuple(self._scope_owners.items()):
+            self.forget_session(identity, scope, epoch)
+
+    def _remember_owner(
+        self, scope: str, identity: tuple[str, str], epoch: int
+    ) -> None:
+        previous = self._scope_owners.get(scope)
+        if previous is None or previous[1] <= epoch:
+            self._scope_owners[scope] = identity, epoch
+
+    def forget_session(self, identity: tuple[str, str], scope: str, epoch: int) -> None:
+        """Drop detached session caches while preserving an already active successor."""
+        owner = self._scope_owners.get(scope)
+        if owner is not None and (owner[0] != identity or owner[1] > epoch):
+            return
+        self._scope_owners.pop(scope, None)
+        self._held_scopes.pop(scope, None)
+        self._hold_until.pop(scope, None)
+        self._synced_epochs.pop(scope, None)
+        self._sync_generation.pop(scope, None)
+        self._contacts.pop(scope, None)
+        self._room_retries.pop(scope, None)
+        # Weak lock registries keep an active lock shared with all of its waiters.
+        # The lock disappears after its last user exits, even across a transfer.
 
     def on_binding_transition(self, transition: BindingTransition) -> None:
         scope, epoch = transition.scope, transition.binding_epoch
+        if transition.identity is not None:
+            previous = self._scope_owners.get(scope)
+            if (
+                previous is not None
+                and epoch < previous[1]
+                and transition.kind in ("hold", "verified", "wake_changed")
+            ):
+                return
+            if transition.kind in ("released", "displaced"):
+                self.forget_session(transition.identity, scope, epoch)
+            elif transition.kind in ("hold", "verified"):
+                self._remember_owner(scope, transition.identity, epoch)
         if transition.kind == "hold":
             self._held_scopes[scope] = max(epoch, self._held_scopes.get(scope, 0))
         elif transition.kind == "wake_changed":
@@ -112,11 +150,12 @@ class DeliveryManager:
         if target is None:
             self._bindings.require_session_binding(session.identity)
             raise unavailable()
+        self._remember_owner(target.scope, target.identity, target.binding_epoch)
         return target
 
     def _invalidate_sync(self, scope: str) -> None:
         self._synced_epochs.pop(scope, None)
-        self._sync_generation[scope] = self._sync_generation.get(scope, 0) + 1
+        self._sync_generation[scope] = object()
 
     def wake_policy_changed(self, session: DeliverySession) -> None:
         target = self._bindings.wake_target(session.identity)
@@ -232,18 +271,21 @@ class DeliveryManager:
         if method == "send_message" and isinstance(result, dict):
             key = result.get("client_message_id")
             room = result.get("room_id")
+            reply_id = result.get("message_id")
+            event_id = wake_event_from_key(key)
             if (
-                isinstance(key, str)
+                event_id is not None
+                and is_integer(reply_id, 1, 2**63 - 1)
                 and key == params.get("client_message_id")
                 and is_uuid(room)
                 and room == params.get("room_id")
-                and (match := _WAKE_CLIENT_KEY.fullmatch(key))
             ):
-                event_id = int(match.group(1))
-                if event_id <= 2**63 - 1:
-                    self._notices.mark_handled(
-                        self._target(session).scope, event_id, room
-                    )
+                self._notices.mark_handled(
+                    self._target(session).scope,
+                    event_id,
+                    room_id=room,
+                    reply_id=reply_id,
+                )
                 session.harness_changed.set()
         elif method == "turn_settled":
             session.harness_changed.set()
@@ -335,7 +377,7 @@ class DeliveryManager:
             if self._synced_epochs.get(scope) == epoch:
                 return
             token, revision = target.member_token, target.revision
-            generation = self._sync_generation.get(scope, 0)
+            generation = self._sync_generation.setdefault(scope, object())
             after, limit = 0, 100
             while True:
                 self._bindings.require_session_binding(session.identity, revision)
@@ -378,21 +420,23 @@ class DeliveryManager:
                     }
                     text = message.get("text")
                     preview = clean(text, PREVIEW_LIMIT) if BOARD_TEXT(text) else ""
-                    if self._notices.recover_mention(
+                    arrived, dispatch_changed = self._notices.recover_mention(
                         scope,
                         notice,
                         preview,
                         epoch,
                         event.get("wake_ambiguous") is True,
-                        retry_denied=self._bindings.wake_allowed(
+                        wake_allowed=self._bindings.wake_allowed(
                             session.identity, notice
                         ),
-                    ):
+                    )
+                    if arrived:
                         self._notice_output.emit(notice)
                         session.notices_changed.set()
+                    if dispatch_changed:
                         session.harness_changed.set()
                 if len(events) < limit:
-                    if self._sync_generation.get(scope, 0) == generation:
+                    if self._sync_generation.get(scope) is generation:
                         self._synced_epochs[scope] = epoch
                     return
 
@@ -863,6 +907,7 @@ class DeliveryManager:
             or not refreshed.wake_connected
         ):
             return "waiting", None
+        handling_supported = is_integer(profile.get("binding_epoch"), 1)
         prompt = wake_prompt(
             notice,
             role,
@@ -870,6 +915,7 @@ class DeliveryManager:
             message,
             board,
             redelivered=int(notice.get("redeliver_count") or 0) > 0,
+            handling_supported=handling_supported,
         )
         state = await self._submit(
             refreshed,
@@ -878,7 +924,7 @@ class DeliveryManager:
             notice["event_id"],
             prompt,
             permitted=partial(self._bindings.wake_allowed, session.identity, notice),
-            server_tracked=is_integer(profile.get("binding_epoch"), 1),
+            server_tracked=handling_supported,
         )
         return state, None
 
@@ -886,11 +932,19 @@ class DeliveryManager:
         self._bindings.require_session_binding(session.identity)
         target = self._target(session)
         scope = target.scope
-        if self._held(scope) or not target.wake_connected:
+        if (
+            target.member_token != token
+            or self._held(scope)
+            or not target.wake_connected
+        ):
             return True
         lease = target.lease
         acting_by_room: dict[str, str | None] = {}
         for notice in self._notices.pending_room_notices(scope):
+            if self._bindings.wake_target(session.identity) != target or self._held(
+                scope
+            ):
+                return True
             event_id = notice["event_id"]
             room_id = notice["room_id"]
             if not wakes_harness(notice["kind"]):
@@ -910,9 +964,12 @@ class DeliveryManager:
                 if target.member_id is not None:
                     await self._bindings.verify_session_member(session.identity)
                 revision = target.revision
-                room = await self._upstream.request("GET", f"/rooms/{room_id}", token)
+                room = await self._read_for_room_notice(target, f"/rooms/{room_id}")
             except ClientError as exc:
-                if exc.code not in ("not_found", "not_registered", "unauthorized"):
+                if (
+                    exc.code != "not_found"
+                    or self._bindings.wake_target(session.identity) != target
+                ):
                     return True
                 self._notices.mark_room_notice_attempted(scope, event_id)
                 continue
@@ -923,8 +980,8 @@ class DeliveryManager:
             acting = None
             if guarded:
                 try:
-                    ranking = await self._upstream.request(
-                        "GET", f"/rooms/{room_id}/leadership/candidates", token
+                    ranking = await self._read_for_room_notice(
+                        target, f"/rooms/{room_id}/leadership/candidates"
                     )
                 except ClientError as exc:
                     if exc.code not in OBSOLETE_CODES:
@@ -935,7 +992,7 @@ class DeliveryManager:
                 try:
                     if room_id not in acting_by_room:
                         acting_by_room[room_id] = await self._acting_member(
-                            token, room_id
+                            target, room_id
                         )
                     acting = acting_by_room[room_id]
                 except ClientError as exc:
@@ -946,7 +1003,7 @@ class DeliveryManager:
             self._bindings.require_session_binding(session.identity, revision)
             self._require_delivery_transport()
             refreshed = self._bindings.wake_target(session.identity)
-            if refreshed is None or refreshed.lease is not lease:
+            if refreshed != target:
                 return True
             current = (
                 room.get("archived_at") is None
@@ -980,8 +1037,15 @@ class DeliveryManager:
             self._notices.mark_room_notice_attempted(scope, event_id)
         return False
 
-    async def _acting_member(self, token: str, room_id: str) -> str | None:
-        page = await self._upstream.request("GET", "/rooms", token)
+    async def _read_for_room_notice(self, target: WakeTarget, path: str) -> dict:
+        if not self._can_submit(target):
+            raise ClientError(
+                "binding_changed", "The wake target changed during delivery"
+            )
+        return await self._upstream.request("GET", path, target.member_token)
+
+    async def _acting_member(self, target: WakeTarget, room_id: str) -> str | None:
+        page = await self._read_for_room_notice(target, "/rooms")
         rooms = page.get("rooms") if isinstance(page, dict) else None
         for summary in rooms if isinstance(rooms, list) else ():
             if isinstance(summary, dict) and summary.get("room_id") == room_id:

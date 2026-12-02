@@ -249,10 +249,13 @@ def test_handoff_recovers_seen_ping_and_marks_only_ambiguous_input(tmp_path):
             (n["event_id"], bool(n["redeliver_count"]))
             for n in rig.store.undecided("scope", epoch=2)
         ] == [(7, True), (8, False)]
+        # The old session already read through 8. On handoff, the recovered
+        # entries cross that cursor exactly once under the late-notice contract.
         assert [
             v["event_id"]
             for v in rig.manager.read_notifications(rig.session, 8, 10)["notifications"]
         ] == [7, 8]
+        assert rig.manager.read_notifications(rig.session, 8, 10)["notifications"] == []
 
     asyncio.run(run())
 
@@ -325,16 +328,27 @@ def test_hold_during_reservation_fences_submission_and_rollback_retries(tmp_path
     asyncio.run(run())
 
 
-def test_uncertain_turn_reply_for_other_room_cannot_free_fallback_slot(tmp_path):
+def test_only_a_later_reply_in_the_original_room_frees_the_fallback_slot(tmp_path):
     async def run():
         rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
         rig.queue.status = "unsupported"
-        rig.manager.enqueue_mention(rig.session, notice(9), "")
-        await rig.hand_off(9)
-        for room, busy in ((str(UUID(int=99)), True), (ROOM, False)):
-            message = {"client_message_id": "wake-9", "room_id": room}
+        mention = {**notice(190), "message_id": 17}
+        rig.manager.enqueue_mention(rig.session, mention, "")
+        await rig.manager._hand_off("token", rig.session, mention)
+
+        # An old ordinary post with the same wake key can produce an exact
+        # retry receipt without handling the later mention.
+        for room, receipt_id, busy in (
+            (str(UUID(int=99)), 20, True),
+            (ROOM, 16, True),
+            (ROOM, 17, True),
+            (ROOM, None, True),
+            (ROOM, 18, False),
+        ):
+            params = {"client_message_id": "wake-190", "room_id": room, "text": "done"}
+            receipt = {**params, "message_id": receipt_id}
             rig.manager.note_session_activity(
-                rig.session, "send_message", message, message
+                rig.session, "send_message", params, receipt
             )
             assert await rig.manager._settle_in_flight(rig.session) is busy
 
@@ -360,8 +374,18 @@ def test_recovered_denied_ping_is_rechecked_only_if_readable_and_unhandled(tmp_p
         await rig.manager.complete_mentions(rig.session, [6])
         # 5 became inaccessible, and 6 is already handled. 4 is still recoverable.
         rig.server.events = [recovered(4)]
+        allowed = False
+        rig.view.wake_allowed = lambda *args: allowed
         rig.manager.wake_policy_changed(rig.session)
         await rig.manager.sync_notifications(rig.session)
+        assert rig.store.undecided("scope", epoch=3) == []
+
+        allowed = True
+        rig.manager.wake_policy_changed(rig.session)
+        # A manual read can refresh the recovery page after the worker has gone idle.
+        rig.session.harness_changed.clear()
+        await rig.manager.sync_notifications(rig.session)
+        assert rig.session.harness_changed.is_set()
         assert [row["event_id"] for row in rig.store.undecided("scope", epoch=3)] == [4]
 
     asyncio.run(run())
@@ -511,5 +535,103 @@ def test_returned_thread_can_read_its_old_fallback_control_slot(tmp_path):
         assert await rig.manager._settle_in_flight(rig.session)
         rig.manager.read_notifications(rig.session, 0, 50)
         assert not await rig.manager._settle_in_flight(rig.session)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("during", ["verification", "room_read"])
+def test_room_notice_survives_credential_rotation(tmp_path, during):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        control = {
+            "event_id": 20,
+            "kind": "idle_check",
+            "room_id": ROOM,
+            "text": "Please check in.",
+        }
+        rig.manager.enqueue_room_notice(rig.session, control)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original_verify = rig.view.verify_session_member
+        original_request = rig.server.request
+        room_reads = []
+
+        async def verify(identity):
+            if during == "verification" and not resume.is_set():
+                entered.set()
+                await resume.wait()
+            return await original_verify(identity)
+
+        async def request(method, path, token, **kwargs):
+            if path == f"/rooms/{ROOM}":
+                room_reads.append(token)
+                if during == "room_read" and not resume.is_set():
+                    entered.set()
+                    await resume.wait()
+                if token != rig.view.target.member_token:
+                    raise ClientError("unauthorized", "Old credential")
+            return await original_request(method, path, token, **kwargs)
+
+        rig.view.verify_session_member = verify
+        rig.server.request = request
+        attempt = asyncio.create_task(
+            rig.manager._deliver_room_notices("token", rig.session)
+        )
+        await asyncio.wait_for(entered.wait(), 2)
+        rig.view.target = replace(
+            rig.view.target, member_token="next", binding_epoch=2, revision=2
+        )
+        resume.set()
+        assert await attempt
+        assert rig.store.pending_room_notices("scope") == [control]
+        assert room_reads == ([] if during == "verification" else ["token"])
+        assert not await rig.manager._deliver_room_notices("next", rig.session)
+        assert len(rig.queue.sent) == 1
+
+    asyncio.run(run())
+
+
+def test_session_cleanup_preserves_live_locks_and_newer_binding_fences(tmp_path):
+    async def run():
+        import gc
+        import weakref
+
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        manager = rig.manager
+        manager.enqueue_mention(rig.session, notice(99), "")
+        manager.contact_for("scope")
+        manager.on_binding_transition(
+            BindingTransition("hold", MEMBER, "scope", 1, IDENTITY)
+        )
+        held = manager._dispatch_locks.setdefault("thread", asyncio.Lock())
+        ref = weakref.ref(held)
+        async with held:
+            old = rig.view.target
+            rig.view.target = None
+            manager.forget_session(IDENTITY, "scope", 1)
+            assert not manager._can_submit(old)
+            assert "scope" not in manager._contacts
+            assert "scope" not in manager._held_scopes
+            competing = manager._dispatch_locks.setdefault("thread", asyncio.Lock())
+            assert competing is held
+            assert competing.locked()
+            del competing
+        del held
+        gc.collect()
+        assert ref() is None and "thread" not in manager._dispatch_locks
+
+        new_id = ("new", "session")
+        manager.on_binding_transition(
+            BindingTransition("hold", MEMBER, "scope", 2, new_id)
+        )
+        manager.forget_session(IDENTITY, "scope", 2)
+        assert manager._held("scope")
+        manager.on_binding_transition(
+            BindingTransition("verified", MEMBER, "scope", 2, new_id)
+        )
+        assert not manager._held("scope")
+        manager.on_binding_transition(
+            BindingTransition("hold", MEMBER, "scope", 1, IDENTITY)
+        )
+        assert not manager._held("scope")
 
     asyncio.run(run())
