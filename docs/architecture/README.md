@@ -90,7 +90,7 @@ flowchart TB
 | **Presence** | Heartbeat reporting and health queries | Owns heartbeats and observed harness status. Uses Collaboration for authorization. Expired observations revert to offline or unknown. |
 | **Client session coordinator** | IPC, console and chat operations | Routes calls to the configured binding and delivery services. |
 | **Client bindings** | Caller resolution, enrollment, membership and wake controls, target verification | Owns local credentials, approval, binding transitions, harness leases and wake permissions. |
-| **Client delivery** | Notification reads, dispatch and reconciliation | Owns the local member-scoped queue and per-thread submission state. It uses immutable binding snapshots and Server evidence before dispatching to a successor. |
+| **Client delivery** | Notification reads, dispatch and reconciliation | Owns the local member-scoped queue, per-thread submission state, and the local wake status shown in Workspace. It uses immutable binding snapshots and Server evidence before dispatching to a successor. |
 | **Harness Driver** | Status queries, request submission, and optional interruption | The harness itself owns turn state and session history. The Driver wraps calls to it and reports their results. |
 | **MCP tool adapter** | MCP tool registration and invocation | Manages the binding and request translation for the current MCP connection. The Client and Server each enforce chat and wake permissions at their respective boundaries. |
 

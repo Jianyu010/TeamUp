@@ -132,8 +132,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .node strong, .node small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node small, .muted, #chat-status, #team-status { color: var(--muted); font-size: 12px; }
 #sessions .node:not(:hover,:focus-visible) .member-owner,
-#sessions .session-ready:not(:hover,:focus-visible,[aria-expanded="true"]) > span > small { display: none; }
+#sessions .session-ready:not(:hover,:focus-visible,[aria-expanded="true"]) > span > small:not(.wake-unconfirmed) { display: none; }
 #sessions .session-ready > span > small, .member-owner { color: var(--muted); font-size: 11px; }
+#sessions .session-ready > span > .wake-unconfirmed { color: #ebc487; }
 .empty { color: var(--muted); padding: 12px; text-align: center; }
 .detail {
   left: var(--rail); right: 0; opacity: 0; pointer-events: none; padding: 13px;

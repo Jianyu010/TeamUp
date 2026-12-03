@@ -448,7 +448,8 @@ class ConsoleSession:
             if (revision == self._view_revision and workspace_revision == reader.workspace_revision()
                     and (poll or not reused)):
                 return self._workspace_response(
-                    snapshot, self.cache.admission(grant, self.remember_scope),
+                    reader.workspace_with_wake_status(snapshot),
+                    self.cache.admission(grant, self.remember_scope),
                 )
         return self._cached_view("/api/workspace", "", grant)
 
@@ -1218,7 +1219,7 @@ class Handler(BaseHTTPRequestHandler):
                 + CONSOLE_REQUEST_SECONDS
                 - WORKSPACE_RESPONSE_RESERVE_SECONDS
             )
-            return self._reader.workspace(directory_deadline=directory_deadline)
+            return self._reader.live_workspace(directory_deadline=directory_deadline)
         if path == "/api/retired":
             return self._retired_operation(params)
         if path == "/api/team" and set(params) == {"session"}:

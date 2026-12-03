@@ -14,7 +14,9 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 import websockets
@@ -268,7 +270,7 @@ async def _codex_queue_item(request, address, client_id, submission_id):
     return None
 
 
-def _codex_batch_text(content):
+def _codex_plain_text(content):
     if isinstance(content, list) and len(content) == 1:
         part = content[0]
         if (
@@ -278,11 +280,25 @@ def _codex_batch_text(content):
             and part.get("text_elements", []) == []
         ):
             return part["text"]
-    raise ValueError("Expected a single plain text Codex batch input")
 
 
-def _codex_batch_digest(content):
-    return hashlib.sha256(_codex_batch_text(content).encode()).hexdigest()
+def _codex_batch_text(content):
+    text = _codex_plain_text(content)
+    if text is None:
+        raise ValueError("Expected a single plain text Codex batch input")
+    return text
+
+
+class CodexObservation(NamedTuple):
+    status: str
+    digest: str | None = None
+    submission_id: str | None = None
+    digest_without_final_lf: str | None = None
+
+
+def _cli_user_message_id(client_id):
+    # The queue CLI can let Codex assign the ID instead of supplying a TeamUp marker.
+    return client_id is None or (is_uuid(client_id) and UUID(client_id).version == 7)
 
 
 class CodexDriver:
@@ -522,15 +538,16 @@ class CodexDriver:
         )
 
     async def inspect_in_flight(
-        self, address, event_id, submission_id, *, retract=False
+        self, address, event_id, submission_id, *, retract=False, control_digest=None,
     ):
-        status, _, _ = await self._inspect_tracked(
-            address, event_id, submission_id, retract=retract, batch=False
+        observation = await self._inspect_tracked(
+            address, event_id, submission_id, retract=retract, batch=False,
+            control_digest=control_digest,
         )
-        return status
+        return observation.status
 
     async def inspect_batch(self, address, marker, submission_id, *, retract=False):
-        """Return status, input fingerprint and the ID seen in the queue."""
+        """Report queue identity and fingerprints of the correlated input."""
         return await self._inspect_tracked(
             address, marker, submission_id, retract=retract, batch=True
         )
@@ -547,12 +564,14 @@ class CodexDriver:
         except (_UnsupportedCodexRpc, _CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             return False
 
-    async def _inspect_tracked(self, address, marker, submission_id, *, retract, batch):
-        unsupported = ("ambiguous" if retract else "unsupported"), None, None
+    async def _inspect_tracked(
+        self, address, marker, submission_id, *, retract, batch, control_digest=None,
+    ):
+        unsupported = CodexObservation("ambiguous" if retract else "unsupported")
         if not self.queue_tracking:
             return unsupported
         if not is_uuid(address):
-            return "ambiguous", None, None
+            return CodexObservation("ambiguous")
         client_id = f"teamup-wake-{marker}"
         home = None
         queue_read = False
@@ -566,10 +585,15 @@ class CodexDriver:
                 )
                 queue_read = True
                 if queued is not None:
-                    digest = _codex_batch_digest(queued.get("input")) if batch else None
+                    digest = None
+                    if batch or control_digest is not None:
+                        text = _codex_batch_text(queued.get("input"))
+                        digest = hashlib.sha256(text.encode()).hexdigest()
                     queued_id = queued["id"]
                     if not retract:
-                        return "queued", digest, queued_id
+                        if control_digest is not None and control_digest != digest:
+                            return CodexObservation("ambiguous")
+                        return CodexObservation("queued", digest, queued_id)
                     receipt = await request(
                         "thread/queue/delete",
                         {
@@ -578,7 +602,7 @@ class CodexDriver:
                         },
                     )
                     if receipt.get("deleted") is True:
-                        return "retracted", digest, queued_id
+                        return CodexObservation("retracted", digest, queued_id)
                     # Queue consumption may have raced the delete. Inspect its turn.
                 async for turn in _codex_items(
                     request, "thread/turns/list", address, limit=8, itemsView="full"
@@ -586,15 +610,23 @@ class CodexDriver:
                     items = turn.get("items")
                     if not isinstance(items, list):
                         continue
-                    matches = [
+                    user_items = [
                         item
                         for item in items
-                        if (
-                            isinstance(item, dict)
-                            and item.get("type") == "userMessage"
-                            and item.get("clientId") == client_id
-                        )
+                        if isinstance(item, dict) and item.get("type") == "userMessage"
                     ]
+                    matches = [item for item in user_items if item.get("clientId") == client_id]
+                    if not matches and control_digest is not None and submission_id is None:
+                        matches = [
+                            item for item in user_items
+                            if _cli_user_message_id(item.get("clientId"))
+                            and (text := _codex_plain_text(item.get("content"))) is not None
+                            and hashlib.sha256(text.encode()).hexdigest() == control_digest
+                        ]
+                        if matches:
+                            queue = _codex_items(request, "thread/queue/list", address, limit=1)
+                            if await anext(queue, None) is not None:
+                                return CodexObservation("ambiguous")
                     if not matches:
                         continue
                     # An observer can report 'interrupted' for a turn still running
@@ -604,25 +636,29 @@ class CodexDriver:
                         "failed": "failed_turn",
                         "inProgress": "in_progress",
                     }.get(turn.get("status"), "ambiguous")
-                    if batch and len(matches) != 1:
-                        return "ambiguous", None, None
-                    digest = (
-                        _codex_batch_digest(matches[0].get("content"))
-                        if batch and status != "ambiguous"
-                        else None
-                    )
-                    return status, digest, None
+                    if status == "ambiguous" or (not batch and control_digest is None):
+                        return CodexObservation(status)
+                    if len(matches) != 1:
+                        return CodexObservation("ambiguous")
+                    text = _codex_batch_text(matches[0].get("content"))
+                    digest = hashlib.sha256(text.encode()).hexdigest()
+                    if control_digest is not None and control_digest != digest:
+                        return CodexObservation("ambiguous")
+                    without_final_lf = None
+                    if batch and status == "completed" and text.endswith("\n"):
+                        without_final_lf = hashlib.sha256(text[:-1].encode()).hexdigest()
+                    return CodexObservation(status, digest, digest_without_final_lf=without_final_lf)
                 if self._homes and not batch and submission_id is None:
                     queue = _codex_items(request, "thread/queue/list", address, limit=1)
                     if await anext(queue, None) is None:
-                        return "untracked_empty", None, None
+                        return CodexObservation("untracked_empty")
         except _UnsupportedCodexRpc:
             if not queue_read:
                 self._unobservable_homes.add(home)
                 return unsupported
         except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             pass
-        return "ambiguous", None, None
+        return CodexObservation("ambiguous")
 
 
 async def submit_codex(command, address, token, text, *, resume=True, home=None):

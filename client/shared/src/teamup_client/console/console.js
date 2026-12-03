@@ -831,6 +831,11 @@ function renderWorkspace() {
       if (session.state === "ready") detail.textContent = owner + " · " + label;
       else button.firstElementChild.insertBefore(node("small", owner, "member-owner"), detail);
     }
+    if (session.wake_unconfirmed === true) {
+      const warning = node("small", "Wake unconfirmed", "wake-unconfirmed");
+      warning.title = "TeamUp is waiting for confirmation of a previous Codex wake.";
+      button.firstElementChild.append(warning);
+    }
     button.dataset.session = session.id;
     return button;
   });

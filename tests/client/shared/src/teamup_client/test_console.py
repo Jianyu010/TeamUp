@@ -78,6 +78,24 @@ def sessions():
     )
 
 
+def test_workspace_projects_unconfirmed_wake_without_changing_binding_state():
+    async def scenario():
+        wake_unconfirmed = {"primary", "review"}
+        reader = ConsoleReader(sessions, Upstream(), wake_unconfirmed=wake_unconfirmed.__contains__)
+        inventory = await reader.workspace()
+        live = reader.workspace_with_wake_status(inventory)
+        by_id = {session["id"]: session for session in live["sessions"]}
+        assert by_id["primary"]["state"] == "ready"
+        assert by_id["primary"]["wake_unconfirmed"] is True
+        assert "wake_unconfirmed" not in by_id["review"]
+        assert all("wake_unconfirmed" not in session for session in inventory["sessions"])
+        wake_unconfirmed.clear()
+        live = reader.workspace_with_wake_status(inventory)
+        assert all("wake_unconfirmed" not in session for session in live["sessions"])
+
+    asyncio.run(scenario())
+
+
 def test_workspace_and_room_reads_keep_session_scope_and_board_ack():
     async def scenario():
         request = Upstream()

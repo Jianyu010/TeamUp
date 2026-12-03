@@ -47,10 +47,12 @@ _DELIVERY_COLUMNS = {
     "completed_on_server": "INTEGER NOT NULL DEFAULT 0",
 }
 _FIELDS = ("event_id", "room_id", "message_id", "sender_member_id")
-_BATCH_SLOT_COLUMNS = {
+_CODEX_SLOT_COLUMNS = {
     "batch_revision": "INTEGER NOT NULL DEFAULT 0",
     "batch_sealed": "INTEGER NOT NULL DEFAULT 0",
     "candidate_writing": "INTEGER NOT NULL DEFAULT 0",
+    "control_digest": "TEXT",
+    "unresolved_since": "REAL",
     "confirmed": "TEXT",
     "candidate": "TEXT",
 }
@@ -77,6 +79,8 @@ class CodexSlot(NamedTuple):
     batch_revision: int = 0
     batch_sealed: bool = False
     candidate_writing: bool = False
+    control_digest: str | None = None
+    unresolved_since: float | None = None
     confirmed: BatchManifest | None = None
     candidate: BatchManifest | None = None
 
@@ -177,7 +181,10 @@ class NoticeStore:
                 ) WITHOUT ROWID
             """)
             slot_columns = {row[1] for row in db.execute("PRAGMA table_info(codex_dispatch_slots)")}
-            for name, definition in _BATCH_SLOT_COLUMNS.items():
+            if "control_digest" not in slot_columns:
+                # Older clients allowed a different thread at the same epoch to set this flag.
+                db.execute("UPDATE codex_dispatch_slots SET notice_read = 0 WHERE notice_read = 1")
+            for name, definition in _CODEX_SLOT_COLUMNS.items():
                 if name not in slot_columns:
                     db.execute(f"ALTER TABLE codex_dispatch_slots ADD COLUMN {name} {definition}")
             # Display names only label desktop notices; they never authorize.
@@ -712,6 +719,23 @@ class NoticeStore:
             )
         ]
 
+    def legacy_liveness_check(self, scope, event_id) -> dict | None:
+        """Return the persisted check if its room and text identify one local notice."""
+        row = self._db.execute(
+            """SELECT notice.payload FROM room_control_notices AS notice
+               WHERE notice.binding_scope = ? AND notice.event_id = ?
+                 AND notice.kind = 'liveness_check'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM room_control_notices AS other
+                     WHERE other.room_id = notice.room_id
+                       AND (other.binding_scope != notice.binding_scope
+                            OR other.event_id != notice.event_id)
+                       AND json_extract(other.payload, '$.text') = json_extract(notice.payload, '$.text')
+                 )""",
+            (scope, event_id),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
     def mark_room_notice_attempted(self, scope, event_id):
         with self._db:
             self._db.execute(
@@ -897,7 +921,7 @@ class NoticeStore:
         row = self._db.execute(
             """SELECT binding_scope, binding_epoch, kind, event_id, phase, submission_id,
                       server_tracked, notice_read, attempt, batch_revision, batch_sealed,
-                      candidate_writing,
+                      candidate_writing, control_digest, unresolved_since,
                       confirmed, candidate
                FROM codex_dispatch_slots WHERE thread_id = ?""",
             (thread_id,),
@@ -999,24 +1023,37 @@ class NoticeStore:
         )
 
     def note_control_read(self, scope, epoch, thread_id, event_ids):
+        if thread_id is None:
+            return
         with self._db:
             self._db.executemany(
                 """UPDATE codex_dispatch_slots SET notice_read = 1
-                   WHERE binding_scope = ? AND event_id = ?
-                       AND (binding_epoch = ? OR (thread_id = ? AND binding_epoch < ?))
+                   WHERE thread_id = ? AND binding_scope = ? AND event_id = ? AND binding_epoch <= ?
                        AND kind IN ('control', 'departure') AND phase IN ('submitting', 'in_flight')
                        AND notice_read = 0""",
-                ((scope, event_id, epoch, thread_id, epoch) for event_id in event_ids),
+                ((thread_id, scope, event_id, epoch) for event_id in event_ids),
             )
 
-    def update_codex_slot(self, thread_id, slot, phase, submission_id=None):
+    def note_codex_wait(self, thread_id, slot, since):
+        with self._db:
+            self._db.execute(
+                """UPDATE codex_dispatch_slots SET unresolved_since = ?
+                   WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
+                       AND kind = ? AND event_id = ? AND attempt = ? AND batch_revision = ?""",
+                (since, thread_id, slot.scope, slot.epoch,
+                 slot.kind, slot.event_id, slot.attempt, slot.batch_revision),
+            )
+
+    def update_codex_slot(self, thread_id, slot, phase, submission_id=None, *, control_digest=None):
         with self._db:
             updated = self._db.execute(
-                """UPDATE codex_dispatch_slots SET phase = ?, submission_id = COALESCE(?, submission_id)
+                """UPDATE codex_dispatch_slots
+                   SET phase = ?, submission_id = COALESCE(?, submission_id),
+                       control_digest = COALESCE(?, control_digest)
                    WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
-                       AND kind = ? AND event_id = ? AND attempt = ?""",
-                (phase, submission_id, thread_id, slot.scope, slot.epoch,
-                 slot.kind, slot.event_id, slot.attempt),
+                       AND kind = ? AND event_id = ? AND attempt = ? AND batch_revision = ?""",
+                (phase, submission_id, control_digest, thread_id, slot.scope, slot.epoch,
+                 slot.kind, slot.event_id, slot.attempt, slot.batch_revision),
             )
             return bool(updated.rowcount)
 
@@ -1024,8 +1061,10 @@ class NoticeStore:
         with self._db:
             cleared = self._db.execute(
                 """DELETE FROM codex_dispatch_slots WHERE thread_id = ? AND binding_scope = ?
-                       AND binding_epoch = ? AND kind = ? AND event_id = ? AND attempt = ?""",
-                (thread_id, slot.scope, slot.epoch, slot.kind, slot.event_id, slot.attempt),
+                       AND binding_epoch = ? AND kind = ? AND event_id = ?
+                       AND attempt = ? AND batch_revision = ?""",
+                (thread_id, slot.scope, slot.epoch, slot.kind, slot.event_id, slot.attempt,
+                 slot.batch_revision),
             )
             if not cleared.rowcount:
                 return

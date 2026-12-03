@@ -297,11 +297,13 @@ class ConsoleReader:
         lifecycle: SessionLifecycle | None = None,
         *,
         room_sync: RoomSync | None = None,
+        wake_unconfirmed: Callable[[str], bool] | None = None,
     ):
         self._sessions = sessions
         self._request = request
         self._lifecycle = lifecycle
         self._room_sync = room_sync
+        self._wake_unconfirmed = wake_unconfirmed
         self._reads = asyncio.Semaphore(8)
         self._history_directories: OrderedDict[
             ConsoleSession, tuple[str, dict[str, _MessageMember]]
@@ -668,6 +670,22 @@ class ConsoleReader:
         if self._lifecycle is not None:
             result["retired_sessions"] = self._lifecycle.console_retired_sessions()
         return result
+
+    def workspace_with_wake_status(self, workspace: dict) -> dict:
+        """Add current local delivery evidence to an authorized live response."""
+        if self._wake_unconfirmed is None:
+            return workspace
+        sessions = [
+            {**session, "wake_unconfirmed": True}
+            if session["state"] == "ready" and session["harness"] == "codex"
+            and self._wake_unconfirmed(session["id"])
+            else session
+            for session in workspace["sessions"]
+        ]
+        return {**workspace, "sessions": sessions}
+
+    async def live_workspace(self, *, directory_deadline: float | None = None) -> dict:
+        return self.workspace_with_wake_status(await self.workspace(directory_deadline=directory_deadline))
 
     async def session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None
