@@ -20,14 +20,14 @@
       ],
       "server": [
         {
-          "version": "0.3.3.dev1",
-          "commit": "d7f6430dfc428987d302beff7c58d8a806bba412",
+          "version": "0.3.4.dev1",
+          "commit": "5d95b812a9c54c3650efde50ca2111ab07ff499f",
           "platform": "linux",
           "architecture": "x86_64",
-          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.3.3.dev1/teamup-server-0.3.3.dev1-linux-x86_64.tar.gz",
-          "sha256": "e4505ee830df44913acd28b680618a63e5072ee7918d55fde59c68d94caa2c65",
-          "size_bytes": 4001873,
-          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.3.dev1"
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.3.4.dev1/teamup-server-0.3.4.dev1-linux-x86_64.tar.gz",
+          "sha256": "b3c353fcbdbb55a13d0e7627d29076c6444f8d8b17665324922dd3ed2a7a600f",
+          "size_bytes": 4003452,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.3.4.dev1"
         }
       ]
     }
