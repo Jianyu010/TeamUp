@@ -52,7 +52,7 @@ NP-28 submits room mentions to the real Server and drives the real Client throug
 | Shared rooms | 72 | 720 | 36 | 2 | 2 | 2 |
 | Long messages | 180 | 1,800 | 90 | 3 | 4 | 3 |
 
-The benchmark requires one outstanding wake per thread at most and checks that edits preserve the submission ID, client message ID, and existing event prefix. It compares each turn to the original mentions and authorized Board content, checks increasing event IDs per thread, and requires one processed turn entry per mention. It also checks the 64-mention and 36,000 rendered byte caps, one context block per room and version, and no unprocessed mentions on the Server after completion through Client IPC. The first queue add and edit in each phase are synchronized before the paced arrivals begin. Wake latency includes the controlled time spent waiting in the fixture queue.
+The benchmark requires one outstanding wake per thread at most and checks that edits preserve the submission ID, client message ID, and existing event ID prefix. It compares each turn to the original mentions and authorized Board content. It checks one group per room and Board version, the count and increasing event IDs within each group, groups in first appearance order, and increasing event ID ranges across turns on a thread. Every mention must appear in exactly one processed turn. It also checks the 64-mention and 36,000 rendered byte caps and an empty unprocessed inbox on the Server after completion through Client IPC. The first queue add and edit in each phase are synchronized before the paced arrivals begin. Wake latency includes the controlled time spent waiting in the fixture queue.
 
 ```sh
 uv run --no-sync python -m tests.scenarios.perf --quick --only NP-28
@@ -61,6 +61,8 @@ uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-28
 ```
 
 On 2026-12-03, a local run on macOS arm64 with 12 logical CPUs and Python 3.13.13 processed all 276 Nightly mentions in 19.8 seconds and all 2,760 Weekly mentions in 140.5 seconds. The Weekly profiles queued 4, 12, and 180 items and edited those items in place 6, 24, and 36 times, respectively. Short-message batches reached 64 mentions and the largest long-message batch rendered 33,381 bytes.
+
+With the grouped prompt format, the same environment processed all 276 Nightly mentions in 20.4 seconds and all 2,760 Weekly mentions in 135.4 seconds. The Weekly profiles reached 64 mentions for short messages and 35,867 rendered bytes for long messages. The four NS-36 cases passed against the grouped format, covering steer races and binding handoff.
 
 ### Deployment scenarios
 

@@ -1203,7 +1203,7 @@ class DeliveryManager:
         self, target: WakeTarget, session: DeliverySession, notices: list[dict],
         *, first: WakeMention | None = None,
     ) -> tuple[WakeBatch, list[dict]]:
-        # Read small windows concurrently, then render in original event order.
+        # Read small windows concurrently, then select in original event order.
         builder = BatchBuilder()
         if first is not None:
             builder.append(first)

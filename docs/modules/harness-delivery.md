@@ -134,10 +134,14 @@ if the harness takes the current one. Codex builds that support tracked add but 
 still batch a pending prefix before the first add. CLI-only and older-Server fallback retain
 single-event tracking. Claude uses its cross-session socket and does not participate in in-place batching.
 
-Preserve increasing event ID order for the eligible pending mentions observed by the worker. Each
-mention retains its verbatim body, sender, event ID, original message ID and separate reply/completion
-key. Emit one context block per (room ID, Board version), in first appearance order, and reference
-it from every matching mention. Each block uses the authorized delivery Board read for its mentions.
+Select and journal eligible pending mentions in increasing event ID order. For the input rendered
+by the Client for Codex, group the selected mentions by (room ID, Board version). List groups in
+first appearance order and mentions in increasing event ID order within each group. Each group
+starts with `Room:` and `mention_count:`. Each mention contains `Event:` with the event ID and
+original message ID, `From:` with the sender, the redelivery notice when applicable, and `Message:`
+followed by the verbatim body. End the group with the authorized `Room board v<version>:` and its
+rules and protocol. State the reply and completion convention once in the prompt header. Each reply
+uses its group's room ID and its own event ID and `wake-<event_id>` key.
 Use a maximum of 64 mentions and an estimated 12,000 input tokens, counting the actual rendered
 text, and leave remaining notices pending. A single eligible mention can be submitted whole.
 
@@ -150,6 +154,9 @@ input it received. Later events stay pending if steer won the race. A lost obser
 slot fenced. Retirement and binding handoff continue to use the existing hold, exact queued item
 retraction, wake permissions and new-epoch inbox recovery. Neither an RPC acknowledgment nor turn
 completion marks any mention handled. Each reply or explicit completion handles one event.
+
+Queued input from an earlier Client version is reconciled using its saved fingerprint. The next
+authorized update renders the full candidate using the installed Client's prompt format.
 
 Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
 
