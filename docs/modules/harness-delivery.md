@@ -139,7 +139,9 @@ by the Client for Codex, group the selected mentions by (room ID, Board version)
 first appearance order and mentions in increasing event ID order within each group. Each group
 starts with `Room:` and `mention_count:`. Each mention contains `Event:` with the event ID and
 original message ID, `From:` with the sender, the redelivery notice when applicable, and `Message:`
-followed by the verbatim body. End the group with the authorized `Room board v<version>:` and its
+followed by the verbatim body. Put a Markdown divider (`---`) on its own line between consecutive
+mentions in a group, with blank lines on both sides so Codex Desktop renders a visible break.
+End the group with the authorized `Room board v<version>:` and its
 rules and protocol. State the reply and completion convention once in the prompt header. Each reply
 uses its group's room ID and its own event ID and `wake-<event_id>` key.
 Use a maximum of 64 mentions and an estimated 12,000 input tokens, counting the actual rendered

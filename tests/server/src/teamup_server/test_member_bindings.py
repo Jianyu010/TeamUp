@@ -898,7 +898,7 @@ def restore_historical_wake_schema(con, version):
 def test_legacy_wake_keys_preserve_original_receipts_and_allow_canonical_reply(
     deployment, collision, version
 ):
-    client, _, _, member, _, db = deployment
+    client, _, _, member, now, db = deployment
     original_room, _ = mentions(client, member, 0)
     legacy_room = original_room
     if collision == "cross_room":
@@ -943,7 +943,7 @@ def test_legacy_wake_keys_preserve_original_receipts_and_allow_canonical_reply(
         )
     original_payload["client_message_id"] = key
     legacy["client_message_id"] = key
-    upgraded = Collaboration(db, KEYS)
+    upgraded = Collaboration(db, KEYS, clock=lambda: now[0])
     with TestClient(Gateway(upgraded, Presence(upgraded)).app) as client:
         legacy_retry = post(
             client, "target", f"{legacy_room}/messages", json=original_payload
@@ -969,7 +969,7 @@ def test_legacy_wake_keys_preserve_original_receipts_and_allow_canonical_reply(
             get(client, "target", f"/inbox/{eid}/completion").json()["handled"] is True
         )
 
-    reopened = Collaboration(db, KEYS)
+    reopened = Collaboration(db, KEYS, clock=lambda: now[0])
     with TestClient(Gateway(reopened, Presence(reopened)).app) as client:
         assert (
             post(
