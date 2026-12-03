@@ -44,7 +44,7 @@ def test_mentions_group_by_room_and_board_version_with_exact_bodies():
         "teamup_notifications complete_event_ids.\n\n"
         "Room: A (room_id A)\nmention_count: 2\n\n"
         "Event: 10, message msg-110\nFrom: Sender (member sender-id)\n"
-        f"Message:\n{bodies[0]}\n\n"
+        f"Message:\n{bodies[0]}\n\n---\n\n"
         "Event: 12, message msg-112\nFrom: Sender (member sender-id)\n"
         "[Re-delivered after binding switch — check recent room messages first.]\n"
         f"Message:\n{bodies[2]}\n\n"

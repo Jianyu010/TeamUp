@@ -28,7 +28,7 @@ ROOM_GROUP = re.compile(
 EVENT = r"^Event: (\d+), message msg-(\d+)$"
 MENTION = re.compile(
     EVENT + r"\nFrom: (.+) \(member (.+)\)\n"
-    r"Message:\n([\s\S]+?)(?=\n\nEvent: |\Z)",
+    r"Message:\n([\s\S]+?)(?=\n\n---\n\nEvent: |\Z)",
     re.MULTILINE,
 )
 

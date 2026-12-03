@@ -44,6 +44,7 @@ def assert_input(record, pings):
     text = record["text"]
     assert text.count(BOARD_RULE) == 1
     assert text.count(f"mention_count: {len(pings)}\n") == 1
+    assert text.count("\n\n---\n\nEvent: ") == len(pings) - 1
     assert text.index("Room board v") > text.rindex("Event: ")
     assert text.count('client_message_id "wake-<event_id>"') == 1
     assert re.findall(r"^Event: (\d+), message msg-(\d+)$", text, re.MULTILINE) == [

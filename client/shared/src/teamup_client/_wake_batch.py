@@ -13,6 +13,7 @@ _HEADER = (
     "and wake_event_id. If you finish without a reply, acknowledge that event with\n"
     "teamup_notifications complete_event_ids.\n\n"
 )
+_MENTION_SEPARATOR = "---\n\n"
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class _RoomGroup:
 
     def render(self) -> str:
         heading = f"{self.room}\nmention_count: {len(self.entries)}\n\n"
-        return "".join((heading, *self.entries, self.board))
+        return heading + _MENTION_SEPARATOR.join(self.entries) + self.board
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,10 @@ class BatchBuilder:
         else:
             group = previous
             count = len(group.entries)
-            growth = len(entry.encode()) + len(str(count + 1)) - len(str(count))
+            growth = (
+                len(entry.encode()) + len(_MENTION_SEPARATOR)
+                + len(str(count + 1)) - len(str(count))
+            )
         size = self.size + growth
         if self.event_ids and size > MAX_BYTES:
             self.full = True
