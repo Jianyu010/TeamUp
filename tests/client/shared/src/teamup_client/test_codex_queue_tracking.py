@@ -108,9 +108,11 @@ def test_codex_queue_operations_use_the_thread_home(codex_profiles):
             assert await codex.update_batch(address, BATCH_MARKER, "q7", updated) == "updated"
         for home, address in zip(homes, threads, strict=True):
             queue = home / "queue"
-            assert json.loads(queue.read_text()) == queued_batch(updated) | {
+            assert json.loads(queue.read_text()) == {
+                "id": "q7",
+                "clientUserMessageId": BATCH_CLIENT_ID,
                 "input": [{"type": "text", "text": updated}],
-            } if False else json.loads(queue.read_text())["input"][0]["text"] == updated
+            }
             digest = hashlib.sha256(updated.encode()).hexdigest()
             assert await codex.inspect_batch(address, BATCH_MARKER, "q7") == ("queued", digest, "q7")
             assert await codex.inspect_batch(address, BATCH_MARKER, "q7", retract=True) == (
