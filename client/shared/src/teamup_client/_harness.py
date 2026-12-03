@@ -119,7 +119,11 @@ async def _reap_codex(process):
     await process.wait()
 
 
-async def _codex_help(command, subcommand):
+def _codex_environment(home):
+    return {**os.environ, "CODEX_HOME": os.fspath(home)} if home is not None else None
+
+
+async def _codex_help(command, subcommand, *, home=None):
     process = await asyncio.create_subprocess_exec(
         *command,
         subcommand,
@@ -127,6 +131,7 @@ async def _codex_help(command, subcommand):
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        env=_codex_environment(home),
     )
     try:
         async with asyncio.timeout(CODEX_RPC_TIMEOUT):
@@ -137,7 +142,7 @@ async def _codex_help(command, subcommand):
 
 
 @asynccontextmanager
-async def _codex_rpc(command):
+async def _codex_rpc(command, *, home=None):
     """Use a short-lived stdio observer and bound the entire probe, including pagination."""
     extra = (
         {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -154,6 +159,7 @@ async def _codex_rpc(command):
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        env=_codex_environment(home),
         # Full turn items may include tool output much larger than asyncio's 64 KiB default.
         limit=16 * 1024 * 1024,
         **extra,
@@ -208,7 +214,7 @@ async def _codex_rpc(command):
                 )
             except OSError:
                 # Distinguish a CLI without stdio RPC from a temporary observer failure.
-                code, help_text = await _codex_help(command, "app-server")
+                code, help_text = await _codex_help(command, "app-server", home=home)
                 if (code == 0 and "--listen" not in help_text) or (
                     code == 2 and "unrecognized subcommand" in help_text.casefold()
                 ):
@@ -285,20 +291,56 @@ class CodexDriver:
     delivery_mode = "queue"
     max_in_flight = 1
 
-    def __init__(self, command, *, queue_tracking=False):
+    def __init__(self, command, *, queue_tracking=False, homes=()):
         self._command = tuple(command)
+        self._homes = tuple(Path(home) for home in homes)
+        self._thread_homes: dict[str, Path] = {}
         self.queue_tracking = bool(queue_tracking)
-        self._rpc_available = self.queue_tracking
-        self._rpc_updates_available = True
+        self._rpc_homes = set(self._homes or (None,)) if self.queue_tracking else set()
+        self._update_homes = self._rpc_homes.copy()
         self._cli_resume: bool | None = None
+
+    async def _thread_in_home(self, address, home):
+        if not home.is_dir():
+            return None
+        try:
+            async with _codex_rpc(self._command, home=home) as request:
+                receipt = await request("thread/read", {"threadId": address})
+                thread = receipt.get("thread")
+                if isinstance(thread, dict) and thread.get("id") == address:
+                    return True
+        except _CodexRpcError as exc:
+            detail = str(exc).casefold()
+            if address in detail and (
+                detail.startswith("thread not loaded:") or "no rollout found for thread" in detail
+            ):
+                return False
+        except (_UnsupportedCodexRpc, OSError, TypeError, ValueError, RecursionError):
+            pass
+        return None
+
+    async def _home_for(self, address):
+        if not self._homes:
+            return None
+        key = address.lower()
+        home = self._thread_homes.get(key)
+        if home is None:
+            matches = await asyncio.gather(
+                *(self._thread_in_home(key, home) for home in self._homes)
+            )
+            if None in matches or matches.count(True) != 1:
+                raise OSError("Could not verify a unique Codex home for the thread")
+            home = self._homes[matches.index(True)]
+            home = self._thread_homes.setdefault(key, home)
+        return home
 
     @property
     def batch_tracking_available(self):
-        return bool(self._command) and self._rpc_available
+        return bool(self._command) and bool(self._rpc_homes)
 
     @property
     def batch_updates_available(self):
-        return self.batch_tracking_available and self._rpc_updates_available
+        return self.batch_tracking_available and bool(self._rpc_homes & self._update_homes)
 
     async def __call__(self, address, token, text):
         if not self._command or not is_uuid(address):
@@ -309,8 +351,9 @@ class CodexDriver:
             return False
 
     async def _queue_cli(self, address, text, *, resume=True):
+        home = await self._home_for(address)
         if resume and self._cli_resume is None:
-            code, help_text = await _codex_help(self._command, "queue")
+            code, help_text = await _codex_help(self._command, "queue", home=home)
             self._cli_resume = code == 0 and bool(
                 re.search(r"(?<![\w-])--resume(?![\w-])", help_text)
             )
@@ -320,15 +363,28 @@ class CodexDriver:
             None,
             text,
             resume=resume and self._cli_resume is True,
+            home=home,
         )
 
+    async def submit_notice(self, address, token, text):
+        if not self._command or not is_uuid(address):
+            return False
+        try:
+            return await self._queue_cli(address, text, resume=False)
+        except (OSError, ValueError):
+            return False
+
     async def _submit_rpc(self, address, marker, text, *, batch, permitted=None):
-        if not self._rpc_available:
+        if not self.batch_tracking_available:
             return {"status": "unsupported"}
         client_id = f"teamup-wake-{marker}"
         writing = False
+        home = None
         try:
-            async with _codex_rpc(self._command) as request:
+            home = await self._home_for(address)
+            if home not in self._rpc_homes:
+                return {"status": "unsupported"}
+            async with _codex_rpc(self._command, home=home) as request:
                 queue = _codex_items(request, "thread/queue/list", address, limit=1)
                 if await anext(queue, None) is not None:
                     return {"status": "busy"}
@@ -362,7 +418,7 @@ class CodexDriver:
                 return {"status": "in_flight", "submission_id": submission_id}
         except _UnsupportedCodexRpc:
             # Explicit method rejection cannot have enqueued this call.
-            self._rpc_available = False
+            self._rpc_homes.discard(home)
             return {"status": "unsupported"}
         except _CodexRpcError as error:
             if error.code == -32602 or "no rollout found" in str(error).lower():
@@ -395,8 +451,12 @@ class CodexDriver:
             return "ambiguous"
         client_id = f"teamup-wake-{marker}"
         writing = False
+        home = None
         try:
-            async with _codex_rpc(self._command) as request:
+            home = await self._home_for(address)
+            if home not in self._rpc_homes or home not in self._update_homes:
+                return "unsupported"
+            async with _codex_rpc(self._command, home=home) as request:
                 queued = await _codex_queue_item(
                     request, address, client_id, submission_id
                 )
@@ -424,9 +484,9 @@ class CodexDriver:
                     return "updated"
         except _UnsupportedCodexRpc:
             if writing:
-                self._rpc_updates_available = False
+                self._update_homes.discard(home)
                 return "unsupported"
-            self._rpc_available = False
+            self._rpc_homes.discard(home)
         except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             pass
         return "ambiguous"
@@ -472,13 +532,18 @@ class CodexDriver:
         )
 
     async def _inspect_tracked(self, address, marker, submission_id, *, retract, batch):
-        if not self._rpc_available:
-            return ("ambiguous" if retract else "unsupported"), None, None
+        unsupported = ("ambiguous" if retract else "unsupported"), None, None
+        if not self.batch_tracking_available:
+            return unsupported
         if not is_uuid(address):
             return "ambiguous", None, None
         client_id = f"teamup-wake-{marker}"
+        home = None
         try:
-            async with _codex_rpc(self._command) as request:
+            home = await self._home_for(address)
+            if home not in self._rpc_homes:
+                return unsupported
+            async with _codex_rpc(self._command, home=home) as request:
                 queued = await _codex_queue_item(
                     request, address, client_id, submission_id
                 )
@@ -529,15 +594,19 @@ class CodexDriver:
                         else None
                     )
                     return status, digest, None
+                if self._homes and not batch and submission_id is None:
+                    queue = _codex_items(request, "thread/queue/list", address, limit=1)
+                    if await anext(queue, None) is None:
+                        return "untracked_empty", None, None
         except _UnsupportedCodexRpc:
-            self._rpc_available = False
-            return ("ambiguous" if retract else "unsupported"), None, None
+            self._rpc_homes.discard(home)
+            return unsupported
         except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             pass
         return "ambiguous", None, None
 
 
-async def submit_codex(command, address, token, text, *, resume=True):
+async def submit_codex(command, address, token, text, *, resume=True, home=None):
     """Queue one user message on a Codex thread through the Codex CLI.
 
     Returns True when the CLI queued it, False when it did not, and None when
@@ -559,6 +628,7 @@ async def submit_codex(command, address, token, text, *, resume=True):
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            env=_codex_environment(home),
         )
     except (OSError, ValueError):
         return False
@@ -828,13 +898,15 @@ def drivers(
     dsh_state="",
     *,
     codex_queue_tracking=None,
+    codex_homes=(),
 ):
     """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
     available: dict[str, object] = {"claude-code": submit_claude_code}
     if codex_command:
         track = default_codex_queue_tracking(codex_command, codex_queue_tracking)
-        available["codex"] = CodexDriver(codex_command, queue_tracking=track)
-        available["codex-notice"] = partial(submit_codex, tuple(codex_command), resume=False)
+        codex = CodexDriver(codex_command, queue_tracking=track, homes=codex_homes)
+        available["codex"] = codex
+        available["codex-notice"] = codex.submit_notice
     if kimi_state:
         try:
             _kimi_endpoint(kimi_state)

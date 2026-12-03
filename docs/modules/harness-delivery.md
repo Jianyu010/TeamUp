@@ -158,6 +158,27 @@ completion marks any mention handled. Each reply or explicit completion handles 
 Queued input from an earlier Client version is reconciled using its saved fingerprint. The next
 authorized update renders the full candidate using the installed Client's prompt format.
 
+The local Client owner can configure `codex_homes` as a list of distinct absolute Codex home
+directories when one Client serves multiple Codex profiles. An omitted or empty list inherits
+the launch environment. With configured homes, the Codex Driver asks the configured binary's
+`thread/read` in each home for the exact UUID before routing it. It uses the route only when
+one home confirms the ID and every other home reports the thread missing. A missing, duplicate
+or indeterminate match leaves delivery pending. The Driver keeps the resolved route in memory
+until the Client restarts, so observations, mutations, CLI fallback and displacement notices
+for the thread use the same `CODEX_HOME`. Configure the actual multi-profile Codex executable
+or a launcher that honors that environment variable for both app-server and queue commands.
+Restart the Client after moving a thread between homes.
+
+On 2026-12-03, the bundled Codex `0.171.0-alpha.13.2` resolved one existing thread in each
+of two Desktop homes. With two disposable homes and a loopback model fixture, the same binary
+queued a batch behind an active turn, edited it in place, and preserved the exact input in
+both a drained turn and a steered turn for each home.
+
+During migration from the CLI wrapper, an existing single-event slot without a submission
+receipt may be cleared after its reply or acknowledgment is confirmed and a routed queue read
+finds no item. A nonempty queue or an unhandled event keeps the gate occupied. The Client only
+retracts a queue item with an exact TeamUp receipt or marker.
+
 Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
 
 When the experimental interface is unsupported, use the same binary's `codex queue` once. Use `--resume` only when that CLI supports it. Reserve the slot across uncertain results and restarts. A rebind retracts only the specific TeamUp item if it is still queued. A successor verifies the Server epoch, wake toggle, device permissions, and target lease and recovers unprocessed mentions before dispatch. An ambiguous event from the former session carries a banner with its original `wake-<event_id>` key. No probe or resume step may enqueue a second copy.

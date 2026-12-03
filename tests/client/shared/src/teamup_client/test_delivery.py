@@ -180,13 +180,14 @@ def test_read_stop_and_completed_turn_do_not_handle_a_mention(tmp_path):
     asyncio.run(run())
 
 
-def test_restart_with_unknown_submission_holds_one_slot(tmp_path):
+@pytest.mark.parametrize("inspected", ["unsupported", "untracked_empty"])
+def test_restart_with_unknown_submission_holds_one_slot(tmp_path, inspected):
     async def run():
         path = tmp_path / "notices"
         db = sqlite3.connect(path)
         rig = Rig(NoticeStore(db))
         rig.queue.submit_result = "unknown"
-        rig.queue.status = "unsupported"
+        rig.queue.status = inspected
         for event in (4, 5):
             rig.manager.enqueue_mention(rig.session, notice(event), "")
         await rig.hand_off(4)

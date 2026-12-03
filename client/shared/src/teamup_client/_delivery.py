@@ -783,7 +783,7 @@ class DeliveryManager:
         )
         if (
             not known_handled
-            and status == "unsupported"
+            and status in ("unsupported", "untracked_empty")
             and slot.server_tracked
             and slot.kind == "mention"
             and slot.scope == target.scope
@@ -807,7 +807,7 @@ class DeliveryManager:
             if known_handled:
                 self._record_completion(slot.scope, slot.event_id)
         if status == "completed" or (
-            known_handled and status in ("unsupported", "failed_turn")
+            known_handled and status in ("unsupported", "failed_turn", "untracked_empty")
         ):
             await self._finish_slot(target, slot, "submitted")
             return False
@@ -1032,6 +1032,8 @@ class DeliveryManager:
                     self._notices.seal_codex_batch(address, confirmed)
             elif status in ("unsupported", "blocked"):
                 self._notices.discard_codex_batch_candidate(address, candidate)
+                if status == "unsupported":
+                    self._notices.seal_codex_batch(address, candidate)
 
     def _can_submit(self, target: WakeTarget) -> bool:
         if self._held(target.scope):

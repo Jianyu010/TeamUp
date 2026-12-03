@@ -62,6 +62,7 @@ class ClientConfig:
     dsh_state: str | None = None
     managed_ssh: SSHSettings | None = None
     codex_queue_tracking: bool | None = None
+    codex_homes: tuple[str, ...] = ()
 
     @property
     def remember_scope(self) -> str | None:
@@ -128,6 +129,7 @@ def _read(path):
         "notify_command",
         "codex_command",
         "codex_queue_tracking",
+        "codex_homes",
         "antigravity_command",
         "kimi_state",
         "console_port",
@@ -278,6 +280,7 @@ def _parse(path, data):
     codex_queue_tracking = data.get("codex_queue_tracking")
     if "codex_queue_tracking" in data and type(codex_queue_tracking) is not bool:
         raise ConfigError("codex_queue_tracking must be a boolean")
+    codex_homes = _codex_homes(data)
     return ClientConfig(
         server_url,
         socket_path,
@@ -295,6 +298,7 @@ def _parse(path, data):
         dsh_state,
         managed_ssh,
         codex_queue_tracking,
+        codex_homes,
     )
 
 
@@ -337,6 +341,19 @@ def _argv(data, name):
     ):
         raise ConfigError(f"{name} must be a list of strings")
     return tuple(command)
+
+
+def _codex_homes(data):
+    homes = _argv(data, "codex_homes") or ()
+    if any(not Path(home).is_absolute() for home in homes):
+        raise ConfigError("codex_homes must contain absolute paths")
+    try:
+        resolved = tuple(str(Path(home).resolve()) for home in homes)
+    except (OSError, RuntimeError):
+        raise ConfigError("codex_homes could not be resolved") from None
+    if len(set(resolved)) != len(resolved):
+        raise ConfigError("codex_homes must contain distinct paths")
+    return resolved
 
 
 def owner_key(config):

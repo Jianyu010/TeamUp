@@ -109,6 +109,7 @@ async def _activate_client(
                 default_antigravity_command() if antigravity is None else antigravity,
                 default_dsh_state() if dsh is None else dsh,
                 codex_queue_tracking=config.codex_queue_tracking,
+                codex_homes=config.codex_homes,
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,
