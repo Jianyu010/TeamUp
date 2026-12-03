@@ -103,6 +103,8 @@ class Queue:
 
     async def submit_tracked(self, address, event, text):
         self.sent.append((event, text))
+        if self.submit_result == "unknown" or self.status in ("unsupported", "untracked_empty"):
+            return {"status": self.submit_result, "submission_id": None}
         return {"status": self.submit_result, "submission_id": "codex-item"}
 
     async def inspect_in_flight(self, address, event, submission, *, retract=False):
@@ -202,6 +204,20 @@ def test_restart_with_unknown_submission_holds_one_slot(tmp_path, inspected):
         assert not await after.manager._settle_in_flight(after.session)
         await after.hand_off(5)
         assert [int(marker.split("-")[0]) for marker, _ in rig.queue.sent] == [4, 5]
+
+    asyncio.run(run())
+
+
+def test_unsupported_observation_keeps_a_slot_with_a_tracked_receipt(tmp_path):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig.manager.enqueue_mention(rig.session, notice(4), "")
+        await rig.hand_off(4)
+        await rig.manager.complete_mentions(rig.session, [4])
+        rig.queue.status = "unsupported"
+        assert await rig.manager._settle_in_flight(rig.session)
+        rig.queue.status = "completed"
+        assert not await rig.manager._settle_in_flight(rig.session)
 
     asyncio.run(run())
 

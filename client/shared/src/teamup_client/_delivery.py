@@ -762,9 +762,20 @@ class DeliveryManager:
             # original reserve of this number, leaving any newer attempt intact.
             await self._finish_slot(target, slot, "waiting")
             return False
-        inspector = getattr(
-            self._drivers.get(target.lease.kind), "inspect_in_flight", None
+        driver = self._drivers.get(target.lease.kind)
+        known_handled = slot.notice_read or (
+            slot.kind == "mention"
+            and self._notices.mention_handled(slot.scope, slot.event_id)
         )
+        untracked = slot.submission_id is None
+        queue_empty = getattr(driver, "untracked_queue_empty", None)
+        if (
+            untracked and known_handled and queue_empty is not None
+            and await queue_empty(target.lease.address)
+        ):
+            await self._finish_slot(target, slot, "submitted")
+            return False
+        inspector = getattr(driver, "inspect_in_flight", None)
         status = "unsupported"
         if inspector is not None:
             status = await inspector(
@@ -777,12 +788,9 @@ class DeliveryManager:
         if status == "retracted" or (different_binding and status == "failed_turn"):
             await self._finish_slot(target, slot, "waiting")
             return False
-        known_handled = slot.notice_read or (
-            slot.kind == "mention"
-            and self._notices.mention_handled(slot.scope, slot.event_id)
-        )
         if (
             not known_handled
+            and untracked
             and status in ("unsupported", "untracked_empty")
             and slot.server_tracked
             and slot.kind == "mention"
@@ -807,7 +815,9 @@ class DeliveryManager:
             if known_handled:
                 self._record_completion(slot.scope, slot.event_id)
         if status == "completed" or (
-            known_handled and status in ("unsupported", "failed_turn", "untracked_empty")
+            known_handled and (
+                status == "failed_turn" or (untracked and status in ("unsupported", "untracked_empty"))
+            )
         ):
             await self._finish_slot(target, slot, "submitted")
             return False

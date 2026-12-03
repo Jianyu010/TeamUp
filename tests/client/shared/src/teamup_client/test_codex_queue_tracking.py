@@ -32,9 +32,11 @@ home = Path(os.environ["CODEX_HOME"])
 address = (home / "thread").read_text()
 queue = home / "queue"
 if sys.argv[1] == "queue":
+    has_resume = not (home / "no-resume").exists()
     if sys.argv[2:] == ["--help"]:
-        print("queue --resume --thread ID")
+        print("queue --resume --thread ID" if has_resume else "queue --thread ID")
     else:
+        assert ("--resume" in sys.argv) == has_resume or sys.argv[-1] == "displaced"
         assert sys.argv[sys.argv.index("--thread") + 1] == address
         (home / "cli").write_text(sys.argv[sys.argv.index("--message") + 1])
     sys.exit(0)
@@ -70,10 +72,14 @@ for line in sys.stdin:
                 item["input"] = params["input"]
                 queue.write_text(json.dumps(item, ensure_ascii=False))
                 result = {"queuedSubmission": item}
+            elif method == "thread/queue/delete" and (home / "no-delete").exists():
+                error = {"code": -32601, "message": "method not found"}
             elif method == "thread/queue/delete":
                 assert json.loads(queue.read_text())["id"] == params["queuedSubmissionId"]
                 queue.unlink()
                 result = {"deleted": True}
+            elif method == "thread/turns/list" and (home / "no-turns").exists():
+                error = {"code": -32601, "message": "method not found"}
             elif method == "thread/turns/list":
                 result = {"data": []}
             else:
@@ -152,6 +158,38 @@ def test_codex_cli_fallback_stays_in_the_verified_profile(codex_profiles):
     asyncio.run(run())
 
 
+def test_profiles_probe_cli_resume_independently(codex_profiles):
+    command, homes, threads = codex_profiles
+    (homes[1] / "no-resume").touch()
+    driver = _harness.CodexDriver(command, homes=homes)
+
+    async def run():
+        for address in threads:
+            assert (await driver.submit_tracked(address, 42, "fallback"))["status"] == "in_flight"
+
+    asyncio.run(run())
+
+
+def test_unsupported_delete_keeps_queued_batch_observable(codex_profiles):
+    command, homes, threads = codex_profiles
+    (homes[1] / "no-delete").touch()
+    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+
+    async def run():
+        address = threads[1]
+        added = await driver.submit_batch(address, BATCH_MARKER, BATCH_TEXT)
+        submission_id = added["submission_id"]
+        await driver.inspect_batch(address, BATCH_MARKER, submission_id, retract=True)
+        assert await driver.inspect_batch(address, BATCH_MARKER, submission_id) == (
+            "queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), submission_id
+        )
+        assert await driver.update_batch(address, BATCH_MARKER, submission_id, "updated") == (
+            "updated"
+        )
+
+    asyncio.run(run())
+
+
 def test_upgrading_old_cli_slots_waits_for_an_empty_routed_queue(codex_profiles):
     command, homes, threads = codex_profiles
     driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
@@ -160,9 +198,13 @@ def test_upgrading_old_cli_slots_waits_for_an_empty_routed_queue(codex_profiles)
 
     async def run():
         assert await driver.inspect_in_flight(threads[1], "legacy", None) == "ambiguous"
+        assert not await driver.untracked_queue_empty(threads[1])
         queue.unlink()
         assert await driver.inspect_in_flight(threads[1], "legacy", None) == "untracked_empty"
         assert await driver.inspect_in_flight(threads[1], "legacy", "q7") == "ambiguous"
+        (homes[1] / "no-turns").touch()
+        assert await driver.inspect_in_flight(threads[1], "legacy", None) == "ambiguous"
+        assert await driver.untracked_queue_empty(threads[1])
 
     asyncio.run(run())
 

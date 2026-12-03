@@ -298,7 +298,8 @@ class CodexDriver:
         self.queue_tracking = bool(queue_tracking)
         self._rpc_homes = set(self._homes or (None,)) if self.queue_tracking else set()
         self._update_homes = self._rpc_homes.copy()
-        self._cli_resume: bool | None = None
+        self._unobservable_homes: set[Path | None] = set()
+        self._cli_resume: dict[Path | None, bool] = {}
 
     async def _thread_in_home(self, address, home):
         if not home.is_dir():
@@ -352,9 +353,9 @@ class CodexDriver:
 
     async def _queue_cli(self, address, text, *, resume=True):
         home = await self._home_for(address)
-        if resume and self._cli_resume is None:
+        if resume and home not in self._cli_resume:
             code, help_text = await _codex_help(self._command, "queue", home=home)
-            self._cli_resume = code == 0 and bool(
+            self._cli_resume[home] = code == 0 and bool(
                 re.search(r"(?<![\w-])--resume(?![\w-])", help_text)
             )
         return await submit_codex(
@@ -362,7 +363,7 @@ class CodexDriver:
             address,
             None,
             text,
-            resume=resume and self._cli_resume is True,
+            resume=resume and self._cli_resume[home],
             home=home,
         )
 
@@ -379,6 +380,7 @@ class CodexDriver:
             return {"status": "unsupported"}
         client_id = f"teamup-wake-{marker}"
         writing = False
+        checking_turns = False
         home = None
         try:
             home = await self._home_for(address)
@@ -389,9 +391,11 @@ class CodexDriver:
                 if await anext(queue, None) is not None:
                     return {"status": "busy"}
                 if not batch:
+                    checking_turns = True
                     turns = await request(
                         "thread/turns/list", {"threadId": address, "limit": 1}
                     )
+                    checking_turns = False
                     if any(t.get("status") == "inProgress" for t in _page_items(turns)):
                         return {"status": "busy"}
                 if permitted is not None and not permitted():
@@ -418,7 +422,8 @@ class CodexDriver:
                 return {"status": "in_flight", "submission_id": submission_id}
         except _UnsupportedCodexRpc:
             # Explicit method rejection cannot have enqueued this call.
-            self._rpc_homes.discard(home)
+            if not checking_turns:
+                self._rpc_homes.discard(home)
             return {"status": "unsupported"}
         except _CodexRpcError as error:
             if error.code == -32602 or "no rollout found" in str(error).lower():
@@ -486,7 +491,6 @@ class CodexDriver:
             if writing:
                 self._update_homes.discard(home)
                 return "unsupported"
-            self._rpc_homes.discard(home)
         except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             pass
         return "ambiguous"
@@ -531,22 +535,36 @@ class CodexDriver:
             address, marker, submission_id, retract=retract, batch=True
         )
 
+    async def untracked_queue_empty(self, address):
+        """Check a handled slot without a receipt independently of turn history."""
+        if not self._homes or not self.queue_tracking or not is_uuid(address):
+            return False
+        try:
+            home = await self._home_for(address)
+            async with _codex_rpc(self._command, home=home) as request:
+                queue = _codex_items(request, "thread/queue/list", address, limit=1)
+                return await anext(queue, None) is None
+        except (_UnsupportedCodexRpc, _CodexRpcError, OSError, ValueError, TypeError, RecursionError):
+            return False
+
     async def _inspect_tracked(self, address, marker, submission_id, *, retract, batch):
         unsupported = ("ambiguous" if retract else "unsupported"), None, None
-        if not self.batch_tracking_available:
+        if not self.queue_tracking:
             return unsupported
         if not is_uuid(address):
             return "ambiguous", None, None
         client_id = f"teamup-wake-{marker}"
         home = None
+        queue_read = False
         try:
             home = await self._home_for(address)
-            if home not in self._rpc_homes:
+            if home in self._unobservable_homes:
                 return unsupported
             async with _codex_rpc(self._command, home=home) as request:
                 queued = await _codex_queue_item(
                     request, address, client_id, submission_id
                 )
+                queue_read = True
                 if queued is not None:
                     digest = _codex_batch_digest(queued.get("input")) if batch else None
                     queued_id = queued["id"]
@@ -599,8 +617,9 @@ class CodexDriver:
                     if await anext(queue, None) is None:
                         return "untracked_empty", None, None
         except _UnsupportedCodexRpc:
-            self._rpc_homes.discard(home)
-            return unsupported
+            if not queue_read:
+                self._unobservable_homes.add(home)
+                return unsupported
         except (_CodexRpcError, OSError, ValueError, TypeError, RecursionError):
             pass
         return "ambiguous", None, None

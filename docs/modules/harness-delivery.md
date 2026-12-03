@@ -174,10 +174,10 @@ of two Desktop homes. With two disposable homes and a loopback model fixture, th
 queued a batch behind an active turn, edited it in place, and preserved the exact input in
 both a drained turn and a steered turn for each home.
 
-During migration from the CLI wrapper, an existing single-event slot without a submission
-receipt may be cleared after its reply or acknowledgment is confirmed and a routed queue read
-finds no item. A nonempty queue or an unhandled event keeps the gate occupied. The Client only
-retracts a queue item with an exact TeamUp receipt or marker.
+During migration from the CLI wrapper, the Client can clear a single-event slot without a
+submission receipt once the event is handled and an independent routed queue read finds no
+item. This also applies if the receipt was lost. A nonempty queue or an unhandled event keeps
+the gate occupied. The Client only retracts a queue item with an exact TeamUp receipt or marker.
 
 Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
 
