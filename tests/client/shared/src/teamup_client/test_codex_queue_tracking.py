@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from teamup_client import _harness, _session_hook
+from teamup_client._harness import CodexObservation
 
 THREAD = "00000000-0000-4000-8000-000000000007"
 TAG = "teamup-wake-42-epoch-3"
@@ -114,8 +115,10 @@ def test_codex_queue_operations_use_the_thread_home(codex_profiles):
                 "input": [{"type": "text", "text": updated}],
             }
             digest = hashlib.sha256(updated.encode()).hexdigest()
-            assert await codex.inspect_batch(address, BATCH_MARKER, "q7") == ("queued", digest, "q7")
-            assert await codex.inspect_batch(address, BATCH_MARKER, "q7", retract=True) == (
+            assert await codex.inspect_batch(address, BATCH_MARKER, "q7") == CodexObservation(
+                "queued", digest, "q7"
+            )
+            assert await codex.inspect_batch(address, BATCH_MARKER, "q7", retract=True) == CodexObservation(
                 "retracted", digest, "q7"
             )
             assert not queue.exists()
@@ -182,7 +185,7 @@ def test_unsupported_delete_keeps_queued_batch_observable(codex_profiles):
         added = await driver.submit_batch(address, BATCH_MARKER, BATCH_TEXT)
         submission_id = added["submission_id"]
         await driver.inspect_batch(address, BATCH_MARKER, submission_id, retract=True)
-        assert await driver.inspect_batch(address, BATCH_MARKER, submission_id) == (
+        assert await driver.inspect_batch(address, BATCH_MARKER, submission_id) == CodexObservation(
             "queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), submission_id
         )
         assert await driver.update_batch(address, BATCH_MARKER, submission_id, "updated") == (
@@ -419,9 +422,9 @@ def test_batch_inspection_recovers_exact_queued_input(monkeypatch, submission_id
 
     rpc_fixture(monkeypatch, dispatch)
     driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
-    expected = ("queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), "q7")
+    expected = CodexObservation("queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), "q7")
     if submission_id == "q-mismatch":
-        expected = ("ambiguous", None, None)
+        expected = CodexObservation("ambiguous")
     assert (
         asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, submission_id))
         == expected
@@ -472,10 +475,10 @@ def test_batch_inspection_correlates_turn_input_after_queue_consumption(
     driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(
         driver.inspect_batch(THREAD, BATCH_MARKER, "q7", retract=queued)
-    ) == (
+    ) == CodexObservation(
         "completed",
         hashlib.sha256(previous_text.encode()).hexdigest(),
-        None,
+        digest_without_final_lf=hashlib.sha256(previous_text[:-1].encode()).hexdigest(),
     )
 
 
@@ -506,11 +509,7 @@ def test_batch_inspection_rejects_correlated_input_that_cannot_be_fingerprinted(
 
     rpc_fixture(monkeypatch, dispatch)
     driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
-    assert asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, "q7")) == (
-        "ambiguous",
-        None,
-        None,
-    )
+    assert asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, "q7")) == CodexObservation("ambiguous")
 
 
 def test_queue_add_retains_exact_receipt_and_never_enqueues_a_resume_poke(monkeypatch):
@@ -812,14 +811,14 @@ for line in sys.stdin:
             )
         digest = hashlib.sha256(BATCH_TEXT.encode()).hexdigest()
         observed_id = "q8" if operation == "batch_add" else "q7"
-        assert await driver.inspect_batch(THREAD, BATCH_MARKER, submission_id) == (
+        assert await driver.inspect_batch(THREAD, BATCH_MARKER, submission_id) == CodexObservation(
             "queued",
             digest,
             observed_id,
         )
         assert await driver.inspect_batch(
             THREAD, BATCH_MARKER, submission_id, retract=True
-        ) == ("retracted", digest, observed_id)
+        ) == CodexObservation("retracted", digest, observed_id)
 
     asyncio.run(scenario())
     methods = (tmp_path / "rpc.log").read_text().splitlines()

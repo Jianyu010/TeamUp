@@ -1,17 +1,23 @@
 import asyncio
 import sqlite3
+import time
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
+from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from teamup_client import _harness
 from teamup_client._binding_types import BindingTransition, Lease, WakeTarget
 from teamup_client._delivery import DeliveryManager
 from teamup_client._notices import NoticeStore
+from teamup_client._room_control_notices import wake_text
 from teamup_client.ipc import ClientError
 
 ROOM, MEMBER, SENDER = (str(UUID(int=n)) for n in (1, 2, 3))
 IDENTITY = ("harness", "session")
+CODEX_ASSIGNED_ID = "018fac78-993a-7f74-8e8f-9bdcd9d98111"
 
 
 def notice(event):
@@ -75,6 +81,8 @@ class Server:
             event = int(path.split("/")[2])
             self.actions.append((event, body["action"], body["binding_epoch"]))
             return {"event_id": event}
+        if path == "/inbox/wake-batch":
+            return {key: body[key] for key in ("batch_number", "revision")}
         if path.endswith("/complete"):
             event = int(path.split("/")[2])
             self.actions.append((event, "complete"))
@@ -107,14 +115,14 @@ class Queue:
             return {"status": self.submit_result, "submission_id": None}
         return {"status": self.submit_result, "submission_id": "codex-item"}
 
-    async def inspect_in_flight(self, address, event, submission, *, retract=False):
+    async def inspect_in_flight(self, address, event, submission, *, retract=False, control_digest=None):
         if retract and self.status == "queued":
             return "retracted"
         return self.status
 
 
 class Rig:
-    def __init__(self, store, *, view=None, server=None, queue=None):
+    def __init__(self, store, *, view=None, server=None, queue=None, clock=time.time):
         self.view = view or BindingView()
         self.store = store
         self.server = server or Server()
@@ -144,11 +152,241 @@ class Rig:
             SimpleNamespace(emit=lambda n: None),
             None,
             {"codex": self.queue},
+            clock=clock,
             rebind_hold_seconds=0,
         )
 
     async def hand_off(self, event):
         return await self.manager._hand_off("token", self.session, notice(event))
+
+
+@pytest.fixture
+def wake_history(monkeypatch, tmp_path):
+    thread = str(UUID(int=4))
+    turns, queued, adds = [], [], []
+
+    @asynccontextmanager
+    async def rpc(command, *, home=None):
+        async def request(method, params):
+            assert params["threadId"] == thread
+            if method == "thread/read":
+                return {"thread": {"id": thread}}
+            if method == "thread/queue/list":
+                return {"data": queued[:]}
+            if method == "thread/turns/list":
+                return {"data": turns[:]}
+            assert method == "thread/queue/add"
+            entry = {
+                "id": f"submission-{len(adds) + 1}",
+                "clientUserMessageId": params["clientUserMessageId"],
+                "input": params["input"],
+            }
+            adds.append(entry)
+            queued.append(entry)
+            return {"queuedSubmission": entry}
+
+        yield request
+
+    monkeypatch.setattr(_harness, "_codex_rpc", rpc)
+    view = BindingView()
+    view.target = replace(view.target, lease=Lease("codex", thread))
+    driver = _harness.CodexDriver(("codex",), queue_tracking=True, homes=(tmp_path,))
+    return SimpleNamespace(
+        thread=thread, turns=turns, queued=queued, adds=adds, driver=driver, view=view,
+    )
+
+
+def codex_turn(text, *, client_id=None, status="completed"):
+    return {
+        "status": status,
+        "items": [{
+            "type": "userMessage",
+            "clientId": client_id,
+            "content": [{"type": "text", "text": text}],
+        }],
+    }
+
+
+@pytest.mark.parametrize(
+    "kind, client_id",
+    [("control", None), ("control", CODEX_ASSIGNED_ID), ("mention-batch", None)],
+)
+def test_restart_settles_completed_wake_and_dispatches_next_mention(
+    tmp_path, wake_history, kind, client_id,
+):
+    harness = wake_history
+    path = tmp_path / "notices"
+    control = {
+        "event_id": 30, "kind": "liveness_check", "room_id": ROOM,
+        "text": "TeamUp check-in · msg-27 from Sender is still waiting for you.",
+        "message_id": 27, "sender_member_id": SENDER,
+    }
+    text = wake_text(control, None) if kind == "control" else "Saved batch\n\n"
+    with closing(sqlite3.connect(path)) as db:
+        store = NoticeStore(db)
+        if kind == "control":
+            store.record_room_notice("scope", control)
+            store.mark_room_notice_attempted("scope", 30)
+            slot = store.begin_codex_slot(harness.thread, "scope", 1, kind, 30, False)
+            store.update_codex_slot(harness.thread, slot, "in_flight")
+            turn = codex_turn(text, client_id=client_id, status="inProgress")
+        else:
+            store.record("scope", notice(30), "", epoch=1)
+            slot = store.begin_codex_slot(
+                harness.thread, "scope", 1, kind, 30, True,
+                ((30,), sha256(text.encode()).hexdigest()),
+            )
+            store.confirm_codex_batch(harness.thread, slot, "in_flight", "saved-receipt")
+            turn = codex_turn(
+                text + "\n", status="inProgress", client_id=f"teamup-wake-{slot.marker}",
+            )
+        store.record("scope", notice(31), "", epoch=1)
+        harness.turns.append(turn)
+
+    async def run():
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            assert await rig.manager._settle_in_flight(rig.session)
+            assert (await rig.hand_off(31))[0] == "busy"
+            assert not harness.adds
+            turn["status"] = "completed"
+            assert not await rig.manager._settle_in_flight(rig.session)
+            assert store.codex_slot(harness.thread) is None
+            assert [row["event_id"] for row in store.undecided("scope", epoch=1)] == [31]
+            if kind == "control":
+                assert store.unread_room_notices("scope") == 1
+            else:
+                assert not store.mention_handled("scope", 30)
+                assert store.state("scope", 30)["harness_state"] == "submitted"
+            assert (await rig.hand_off(31))[0] == "in_flight"
+            assert (await rig.hand_off(31))[0] == "busy"
+            [entry] = harness.adds
+            next_slot = store.codex_slot(harness.thread)
+            assert entry["clientUserMessageId"] == f"teamup-wake-{next_slot.marker}"
+            assert "wake-31" in entry["input"][0]["text"]
+            assert next_slot.epoch == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("history", ["empty", "unrelated", "duplicate-notice", "different-client-id"])
+def test_legacy_control_needs_its_own_input_in_the_bound_thread(tmp_path, wake_history, history):
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            store = NoticeStore(db)
+            harness = wake_history
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            control = {
+                "event_id": 30, "kind": "liveness_check", "room_id": ROOM,
+                "text": "TeamUp check-in · msg-27 from Sender is still waiting for you.",
+                "message_id": 27,
+            }
+            store.record_room_notice("scope", control)
+            slot = store.begin_codex_slot(harness.thread, "scope", 1, "control", 30, False)
+            store.update_codex_slot(harness.thread, slot, "in_flight")
+            if history == "unrelated":
+                harness.turns.append(codex_turn(wake_text({**control, "text": "Something else"}, None)))
+            elif history == "duplicate-notice":
+                store.record_room_notice("scope", {**control, "event_id": 20})
+                harness.turns.append(codex_turn(wake_text(control, None)))
+            elif history == "different-client-id":
+                harness.turns.append(codex_turn(wake_text(control, None), client_id="unrelated"))
+            assert await rig.manager._settle_in_flight(rig.session)
+            assert not store.codex_slot(harness.thread).notice_read
+
+    asyncio.run(run())
+
+
+def test_read_control_notice_preserves_a_running_control_turn(tmp_path, wake_history, monkeypatch):
+    async def run():
+        harness = wake_history
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            control = {"event_id": 30, "kind": "idle_check", "room_id": ROOM, "text": "Check."}
+            store.record_room_notice("scope", control)
+
+            async def submit_cli(address, marker, text):
+                slot = store.codex_slot(address)
+                assert slot.phase == "submitting" and slot.marker == marker
+                assert slot.control_digest == sha256(text.encode()).hexdigest()
+                harness.turns.append(codex_turn(text, client_id=CODEX_ASSIGNED_ID, status="inProgress"))
+                return {"status": "in_flight", "submission_id": None}
+
+            monkeypatch.setattr(rig.queue, "submit_tracked", submit_cli)
+            assert await rig.manager._submit(
+                rig.view.target, rig.queue, "control", 30, wake_text(control, None),
+                permitted=lambda: True,
+            ) == "in_flight"
+            rig.manager.read_notifications(rig.session, 0, 50, codex_thread=harness.thread)
+            assert store.codex_slot(harness.thread).notice_read
+            assert await rig.manager._settle_in_flight(rig.session)
+
+    asyncio.run(run())
+
+
+def test_upgrade_discards_legacy_read_flag_and_preserves_control_notice(tmp_path):
+    path = tmp_path / "notices"
+    with closing(sqlite3.connect(path)) as db:
+        store = NoticeStore(db)
+        control = {"event_id": 30, "kind": "idle_check", "room_id": ROOM, "text": "Check."}
+        store.record_room_notice("scope", control)
+        slot = store.begin_codex_slot("thread", "scope", 1, "control", 30, False)
+        store.update_codex_slot("thread", slot, "in_flight")
+        store.mark_delivered("scope", [30], 0)
+        db.execute("UPDATE codex_dispatch_slots SET notice_read = 1")
+        db.execute("ALTER TABLE codex_dispatch_slots DROP COLUMN control_digest")
+        db.commit()
+    with closing(sqlite3.connect(path)) as db:
+        store = NoticeStore(db)
+        migrated = store.codex_slot("thread")
+        assert migrated.marker == slot.marker and migrated.phase == "in_flight"
+        assert not migrated.notice_read
+        assert store.page("scope", 0, 50) == [control]
+        assert store.unread_room_notices("scope") == 0
+
+
+@pytest.mark.parametrize("change", ["edit", "two-newlines", "conflicting-revisions"])
+def test_unproven_batch_stays_fenced_and_visible_after_restart(tmp_path, wake_history, change):
+    harness = wake_history
+    path = tmp_path / "notices"
+    clock = 100.0
+    text = "Original batch\n\n"
+
+    async def run():
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: clock)
+            for event in (30, 31):
+                store.record("scope", notice(event), "", epoch=1)
+            slot = store.begin_codex_slot(
+                harness.thread, "scope", 1, "mention-batch", 30, True,
+                ((30,), sha256(text.encode()).hexdigest()),
+            )
+            slot = store.confirm_codex_batch(harness.thread, slot, "in_flight", "saved-receipt")
+            changed = {"edit": "Edited batch\n\n", "two-newlines": text + "\n\n"}
+            if change == "conflicting-revisions":
+                observed = text + "\n"
+                candidate = store.stage_codex_batch(
+                    harness.thread, slot, (30, 31), sha256(observed.encode()).hexdigest(),
+                )
+                store.mark_codex_batch_writing(harness.thread, candidate)
+            else:
+                observed = changed[change]
+            harness.turns.append(codex_turn(observed, client_id=f"teamup-wake-{slot.marker}"))
+            assert await rig.manager._settle_in_flight(rig.session)
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: clock + 61)
+            assert rig.manager.wake_unconfirmed(rig.session.identity)
+            assert await rig.manager._settle_in_flight(rig.session)
+            assert (await rig.hand_off(31))[0] == "busy"
+            assert not harness.adds
+            assert not store.mention_handled("scope", 30)
+            assert store.codex_slot(harness.thread).marker == slot.marker
+
+    asyncio.run(run())
 
 
 def test_read_stop_and_completed_turn_do_not_handle_a_mention(tmp_path):
@@ -285,7 +523,7 @@ def test_fallback_control_and_mentions_share_one_slot(tmp_path):
         control = {"event_id": control_id, "kind": "idle_check", "room_id": ROOM}
         rig.manager.enqueue_room_notice(rig.session, control)
         # Reading before submission cannot release a later queue attempt.
-        rig.manager.read_notifications(rig.session, 0, 50)
+        rig.manager.read_notifications(rig.session, 0, 50, codex_thread="thread")
         state = await rig.manager._submit(
             rig.view.target,
             rig.queue,
@@ -298,9 +536,9 @@ def test_fallback_control_and_mentions_share_one_slot(tmp_path):
         rig.manager.enqueue_mention(rig.session, notice(31), "")
         assert (await rig.hand_off(31))[0] == "busy"
         assert await rig.manager._settle_in_flight(rig.session)
-        rig.manager.read_notifications(rig.session, control_id, 50)
+        rig.manager.read_notifications(rig.session, control_id, 50, codex_thread="thread")
         assert await rig.manager._settle_in_flight(rig.session)
-        rig.manager.read_notifications(rig.session, 0, 50)
+        rig.manager.read_notifications(rig.session, 0, 50, codex_thread="thread")
         assert not await rig.manager._settle_in_flight(rig.session)
         assert (await rig.hand_off(31))[0] == "in_flight"
         assert rig.queue.sent[0][0].startswith("control-30-")
@@ -543,7 +781,8 @@ def test_explicit_handling_frees_matched_failed_turn_but_not_ambiguous_observati
     asyncio.run(run())
 
 
-def test_returned_thread_can_read_its_old_fallback_control_slot(tmp_path):
+@pytest.mark.parametrize("other_epoch", [1, 2])
+def test_returned_thread_can_read_its_old_fallback_control_slot(tmp_path, other_epoch):
     async def run():
         rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
         rig.queue.status = "unsupported"
@@ -554,12 +793,12 @@ def test_returned_thread_can_read_its_old_fallback_control_slot(tmp_path):
             original, rig.queue, "control", 20, "Control status", permitted=lambda: True
         )
         rig.view.target = replace(
-            original, binding_epoch=2, lease=Lease("codex", "other-thread")
+            original, binding_epoch=other_epoch, lease=Lease("codex", "other-thread")
         )
-        rig.manager.read_notifications(rig.session, 0, 50)
+        rig.manager.read_notifications(rig.session, 0, 50, codex_thread="other-thread")
         rig.view.target = replace(original, binding_epoch=3)
         assert await rig.manager._settle_in_flight(rig.session)
-        rig.manager.read_notifications(rig.session, 0, 50)
+        rig.manager.read_notifications(rig.session, 0, 50, codex_thread="thread")
         assert not await rig.manager._settle_in_flight(rig.session)
 
     asyncio.run(run())

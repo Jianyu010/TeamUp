@@ -58,7 +58,7 @@ def test_desktop_serves_saved_views_then_revalidates(tmp_path):
     import httpx
     from teamup_client._console import serve_console
 
-    class Reader:
+    class Reader(WorkspaceReader):
         revoked = False
 
         def workspace_revision(self):
@@ -138,7 +138,7 @@ def test_renewal_keeps_previous_deadline_until_workspace_cutover(tmp_path):
 
 
 def test_workspace_cutover_rejects_delayed_task_page(tmp_path):
-    class Reader:
+    class Reader(WorkspaceReader):
         joined = True
 
         def workspace_revision(self):
@@ -198,6 +198,9 @@ class WorkspaceReader:
 
     async def workspace(self, *, directory_deadline, require_confirmed_bindings=False):
         return {"rooms": [{"id": "one", "memberships": []}], "sessions": []}
+
+    def workspace_with_wake_status(self, workspace):
+        return workspace
 
 
 async def open_workspace(cache, reader):

@@ -17,13 +17,14 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from ._binding_types import BindingTransition, BindingView, DisplacedNotice, WakeTarget
 from ._catch_up import Contact, select_rooms
 from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
-from ._harness import displaced_prompt, wake_prompt
+from ._harness import CodexObservation, displaced_prompt, wake_prompt
 from ._notices import CodexSlot
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_control_notices import (
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
+WAKE_UNCONFIRMED_SECONDS = 60
 DEFAULT_REBIND_HOLD_SECONDS = 0.05
 BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
@@ -60,6 +62,19 @@ class _ConcurrentHandling:
             event_id in self.completed
             or self.replies.get((event_id, room_id), 0) > source_message
         )
+
+
+def _observed_revision(slot: CodexSlot, observation: CodexObservation) -> str | None:
+    digests = (observation.digest, observation.digest_without_final_lf)
+    confirmed = slot.confirmed is not None and slot.confirmed[1] in digests
+    candidate = slot.candidate is not None and slot.candidate[1] in digests
+    if confirmed == candidate:
+        return None
+    if confirmed:
+        return "confirmed"
+    # A reservation can persist before the process ever calls the harness.
+    initial_write = slot.confirmed is None and slot.phase in ("submitting", "in_flight")
+    return "candidate" if initial_write or slot.candidate_writing else None
 
 
 class DeliveryManager:
@@ -232,12 +247,9 @@ class DeliveryManager:
                     with suppress(OSError, ClientError, TimeoutError):
                         if slot.kind == "mention-batch":
                             await self._retract_displaced_batch(driver, lease.address, slot)
-                        elif (inspector := getattr(driver, "inspect_in_flight", None)) is not None:
-                            outcome = await inspector(
-                                lease.address,
-                                slot.marker,
-                                slot.submission_id,
-                                retract=True,
+                        else:
+                            outcome = await self._inspect_single_slot(
+                                driver, lease.address, slot, retract=True
                             )
                             if outcome in ("retracted", "completed"):
                                 state = (
@@ -264,16 +276,15 @@ class DeliveryManager:
         inspector = getattr(driver, "inspect_batch", None)
         if inspector is None:
             return
-        status, digest, _ = await inspector(address, slot.marker, slot.submission_id, retract=True)
+        observation = await inspector(address, slot.marker, slot.submission_id, retract=True)
         self._batch_checks.pop(address, None)
-        if status == "retracted":
+        if observation.status == "retracted":
             self._notices.clear_codex_slot(address, slot, "waiting")
-        elif status == "completed":
-            if slot.candidate is not None and slot.candidate[1] == digest:
+        elif observation.status == "completed":
+            revision = _observed_revision(slot, observation)
+            if revision == "candidate":
                 slot = self._notices.confirm_codex_batch(address, slot, "submitted")
-                if slot is None:
-                    return
-            if slot.confirmed is not None and slot.confirmed[1] == digest:
+            if revision is not None and slot is not None:
                 self._notices.clear_codex_slot(address, slot, "submitted")
 
     async def deliver_departure(
@@ -337,7 +348,7 @@ class DeliveryManager:
             session.harness_changed.set()
 
     def read_notifications(
-        self, session: DeliverySession, after: int, limit: int
+        self, session: DeliverySession, after: int, limit: int, *, codex_thread: str | None = None,
     ) -> dict:
         target = self._target(session)
         notices = self._notices.page(target.scope, after, limit)
@@ -349,14 +360,9 @@ class DeliveryManager:
             for n in notices
             if n.get("kind") == "room_left" or wakes_harness(n.get("kind"))
         ]
-        if controls:
-            thread_id = (
-                target.lease.address
-                if target.lease and target.lease.kind == "codex"
-                else None
-            )
+        if controls and codex_thread is not None:
             self._notices.note_control_read(
-                target.scope, target.binding_epoch, thread_id, controls
+                target.scope, target.binding_epoch, codex_thread, controls
             )
             session.harness_changed.set()
         return {"notifications": notices}
@@ -623,6 +629,27 @@ class DeliveryManager:
             or self._hold_until.get(scope, 0) > time.monotonic()
         )
 
+    def wake_unconfirmed(self, identity: tuple[str, str]) -> bool:
+        target = self._bindings.wake_target(identity)
+        if target is None or target.lease is None or target.lease.kind != "codex":
+            return False
+        slot = self._notices.codex_slot(target.lease.address)
+        return (
+            slot is not None and slot.unresolved_since is not None
+            and slot.phase in ("submitting", "in_flight", "queued")
+            and self._clock() - slot.unresolved_since >= WAKE_UNCONFIRMED_SECONDS
+        )
+
+    def _keep_codex_slot(self, address: str, slot: CodexSlot, status: str = "ambiguous") -> bool:
+        since = slot.unresolved_since
+        if status in ("queued", "in_progress"):
+            since = None
+        elif since is None:
+            since = self._clock()
+        if since != slot.unresolved_since:
+            self._notices.note_codex_wait(address, slot, since)
+        return True
+
     async def _wake_attempt(
         self, target: WakeTarget, slot: CodexSlot, action: str
     ) -> None:
@@ -683,24 +710,25 @@ class DeliveryManager:
             return False
         inspector = getattr(self._drivers.get(lease.kind), "inspect_batch", None)
         if inspector is None:
-            return True
-        status, digest, submission_id = await inspector(
+            return self._keep_codex_slot(lease.address, slot)
+        observation = await inspector(
             lease.address, slot.marker, slot.submission_id, retract=retract
         )
+        status, submission_id = observation.status, observation.submission_id
         if status == "retracted":
             await self._finish_batch(target, slot, "waiting")
             return False
-        confirmed = slot.confirmed is not None and slot.confirmed[1] == digest
-        candidate = slot.candidate is not None and slot.candidate[1] == digest
-        if not confirmed and not candidate:
+        revision = _observed_revision(slot, observation)
+        if revision is None:
             # An observer may miss a turn that was just steered. Never release a
             # different submission in the gap between queue and turn reads.
             if slot.phase == "queued":
                 self._notices.update_codex_slot(lease.address, slot, "in_flight")
-            return True
-        if candidate:
+            return self._keep_codex_slot(lease.address, slot)
+        if revision == "candidate":
             slot = self._notices.confirm_codex_batch(
-                lease.address, slot, status, submission_id
+                lease.address, slot, "submitted" if status == "completed" else status,
+                submission_id,
             )
             if slot is None:
                 return True
@@ -724,7 +752,7 @@ class DeliveryManager:
         phase = "queued" if status == "queued" else "in_flight"
         if slot.phase != phase or (submission_id is not None and slot.submission_id is None):
             self._notices.update_codex_slot(lease.address, slot, phase, submission_id)
-        return True
+        return self._keep_codex_slot(lease.address, slot, status)
 
     async def _finish_slot(
         self, target: WakeTarget, slot: CodexSlot, state: str
@@ -747,6 +775,22 @@ class DeliveryManager:
                     raise
         self._notices.clear_codex_slot(address, slot, state)
 
+    async def _inspect_single_slot(self, driver, address: str, slot: CodexSlot, *, retract: bool) -> str:
+        inspector = getattr(driver, "inspect_in_flight", None)
+        if inspector is None:
+            return "unsupported"
+        control_digest = slot.control_digest
+        if slot.kind == "control" and slot.submission_id is None and control_digest is None:
+            notice = self._notices.legacy_liveness_check(slot.scope, slot.event_id)
+            if notice is not None:
+                message_id = notice.get("message_id")
+                if is_integer(message_id, 1) and f"msg-{message_id} from " in notice["text"]:
+                    control_digest = sha256(wake_text(notice, None).encode()).hexdigest()
+        return await inspector(
+            address, slot.marker, slot.submission_id, retract=retract,
+            control_digest=control_digest,
+        )
+
     async def _reconcile_slot(
         self, target: WakeTarget, slot: CodexSlot, *, retract: bool = False
     ) -> bool:
@@ -763,7 +807,7 @@ class DeliveryManager:
             await self._finish_slot(target, slot, "waiting")
             return False
         driver = self._drivers.get(target.lease.kind)
-        known_handled = slot.notice_read or (
+        mention_handled = (
             slot.kind == "mention"
             and self._notices.mention_handled(slot.scope, slot.event_id)
         )
@@ -774,18 +818,14 @@ class DeliveryManager:
         )
         queue_empty = getattr(driver, "untracked_queue_empty", None)
         empty_queue = (
-            untracked and (known_handled or check_remote_handling) and queue_empty is not None
+            untracked and (slot.notice_read or mention_handled or check_remote_handling)
+            and queue_empty is not None
             and await queue_empty(target.lease.address)
         )
-        if empty_queue and known_handled:
+        if empty_queue and mention_handled:
             await self._finish_slot(target, slot, "submitted")
             return False
-        inspector = getattr(driver, "inspect_in_flight", None)
-        status = "unsupported"
-        if inspector is not None:
-            status = await inspector(
-                target.lease.address, slot.marker, slot.submission_id, retract=retract
-            )
+        status = await self._inspect_single_slot(driver, target.lease.address, slot, retract=retract)
         different_binding = (slot.scope, slot.epoch) != (
             target.scope,
             target.binding_epoch,
@@ -796,7 +836,7 @@ class DeliveryManager:
         untracked_observation = untracked and (
             status in ("unsupported", "untracked_empty") or (empty_queue and status == "ambiguous")
         )
-        if not known_handled and check_remote_handling and untracked_observation:
+        if not mention_handled and check_remote_handling and untracked_observation:
             # A different machine may have handled this ping before the member
             # returned to its original thread. Absence from the readable inbox
             # could also mean that the room or Board changed.
@@ -807,19 +847,20 @@ class DeliveryManager:
                     target.member_token,
                 )
             except (ClientError, OSError):
-                return True
-            known_handled = (
+                return self._keep_codex_slot(target.lease.address, slot)
+            mention_handled = (
                 receipt.get("event_id") == slot.event_id
                 and receipt.get("handled") is True
             )
-            if known_handled:
+            if mention_handled:
                 self._record_completion(slot.scope, slot.event_id)
         if status == "completed" or (
-            known_handled and (status == "failed_turn" or untracked_observation)
+            (slot.notice_read or mention_handled)
+            and (status == "failed_turn" or untracked_observation)
         ):
             await self._finish_slot(target, slot, "submitted")
             return False
-        return True
+        return self._keep_codex_slot(target.lease.address, slot, status)
 
     async def _settle_in_flight(self, session: DeliverySession) -> bool:
         target = self._bindings.wake_target(session.identity)
@@ -882,7 +923,13 @@ class DeliveryManager:
             if not self._can_submit(target) or not permitted():
                 await self._finish_slot(target, slot, "waiting")
                 return "waiting"
-            if not self._notices.update_codex_slot(lease.address, slot, "submitting"):
+            control_digest = None
+            if kind == "control":
+                text += f"\n\n[TeamUp wake reference: {slot.marker}]"
+                control_digest = sha256(text.encode()).hexdigest()
+            if not self._notices.update_codex_slot(
+                lease.address, slot, "submitting", control_digest=control_digest,
+            ):
                 return "waiting"
             self._mark_attempt(target, kind, event_id)
             result = await driver.submit_tracked(lease.address, slot.marker, text)

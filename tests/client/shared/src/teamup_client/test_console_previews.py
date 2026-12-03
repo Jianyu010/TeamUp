@@ -332,6 +332,9 @@ class PreviewReader:
     def workspace_revision(self):
         return 0
 
+    def workspace_with_wake_status(self, workspace):
+        return workspace
+
     async def verify_console_account(self, **options):
         if self.auth_error:
             raise ClientError(self.auth_error, "Account unavailable")

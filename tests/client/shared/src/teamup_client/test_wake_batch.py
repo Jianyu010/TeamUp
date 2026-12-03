@@ -1,4 +1,6 @@
+import pytest
 from teamup_client import _notices, _wake_batch
+from teamup_client._harness import CodexObservation
 
 
 def render_prefix(mentions):
@@ -111,7 +113,8 @@ def test_batch_journal_keeps_exact_old_and_new_manifests_across_restart(tmp_path
         assert next_slot is not None and next_slot.attempt == slot.attempt + 1
 
 
-def test_steer_wins_lost_update_and_only_the_appended_tail_remains_pending(tmp_path):
+@pytest.mark.parametrize("extra_lf", [False, True])
+def test_steer_wins_lost_update_and_only_the_appended_tail_remains_pending(tmp_path, extra_lf):
     import asyncio
     from types import SimpleNamespace
 
@@ -125,7 +128,9 @@ def test_steer_wins_lost_update_and_only_the_appended_tail_remains_pending(tmp_p
         return {field: body[field] for field in ("batch_number", "revision")}
 
     async def inspect(address, marker, submission_id, *, retract):
-        return "completed", "old-input", None
+        if extra_lf:
+            return CodexObservation("completed", "old-plus-lf", digest_without_final_lf="old-input")
+        return CodexObservation("completed", "old-input")
 
     target = WakeTarget(
         ("install", "thread"),
@@ -186,7 +191,7 @@ def test_restart_drops_unsent_candidate_but_preserves_its_revision(tmp_path):
     from teamup_client._delivery import DeliveryManager
 
     async def inspect(*args, **kwargs):
-        return "queued", "old", "submission"
+        return CodexObservation("queued", "old", "submission")
 
     target = WakeTarget(
         ("install", "thread"),
@@ -233,7 +238,7 @@ def test_lost_add_receipt_recovers_queue_id_and_exact_batch(tmp_path):
     from teamup_client._delivery import DeliveryManager
 
     async def inspect(*args, **kwargs):
-        return "queued", "actual-input", "discovered-submission"
+        return CodexObservation("queued", "actual-input", "discovered-submission")
 
     target = WakeTarget(
         ("install", "thread"),
@@ -344,7 +349,7 @@ def test_update_probe_failure_leaves_candidate_safe_to_retry(tmp_path):
         return "ambiguous"  # The adapter never reached its final pre-write callback.
 
     async def inspect(*args, **kwargs):
-        return "queued", "original-payload", "submission"
+        return CodexObservation("queued", "original-payload", "submission")
 
     lease = Lease("codex", "thread")
     target = WakeTarget(

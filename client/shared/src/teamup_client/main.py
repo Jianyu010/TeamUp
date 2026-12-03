@@ -126,6 +126,7 @@ async def _activate_client(
         await coordinator.verify_console_bindings()
         reader = ConsoleReader(
             coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
+            wake_unconfirmed=coordinator.console_wake_unconfirmed,
         )
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))

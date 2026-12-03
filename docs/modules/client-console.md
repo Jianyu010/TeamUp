@@ -155,6 +155,11 @@ names and identifiers. Active task participants appear first, followed by
 joined-room sessions and then the remaining registered sessions. Labels determine
 order within each group.
 
+The Client's live Workspace response includes optional `wake_unconfirmed: true` on a
+registered Codex session when a persisted dispatch slot has gone 60 seconds without
+confirmed progress. The console shows **Wake unconfirmed** on that session card.
+The field is optional for older Clients and affects display only.
+
 Refresh keeps the selected session visible. Changing search or scope clears the
 selected session and returns the panel to the top. The All sessions entry remains
 available when no registered sessions exist. Room inventory, member-name

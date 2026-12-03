@@ -251,7 +251,12 @@ class Coordinator:
                 await self.delivery.complete_mentions(session, event_ids)
             await self.delivery.sync_notifications(session)
             self.bindings.require_binding(session, revision)
-            return self.delivery.read_notifications(session, params.get("after", 0), params.get("limit", 50))
+            codex_thread = (
+                session_ref["id"] if session_ref is not None and session_ref["kind"] == "codex" else None
+            )
+            return self.delivery.read_notifications(
+                session, params.get("after", 0), params.get("limit", 50), codex_thread=codex_thread,
+            )
         if method == "mention_status":
             return self.delivery.unread_status(session.scope)
         if method == "turn_settled":
@@ -478,6 +483,10 @@ class Coordinator:
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
         return self.bindings.console_sessions()
+
+    def console_wake_unconfirmed(self, session_id: str) -> bool:
+        session = self.bindings.console_session(session_id)
+        return session is not None and self.delivery.wake_unconfirmed(session.identity)
 
     # Workers ----------------------------------------------------------------
 

@@ -160,6 +160,14 @@ completion marks any mention handled. Each reply or explicit completion handles 
 Queued input from an earlier Client version is reconciled using its saved fingerprint. The next
 authorized update renders the full candidate using the installed Client's prompt format.
 
+For a tracked batch, the Driver provides the exact fingerprint of the matching plain-text
+user item. A completed turn can also provide a fingerprint with one final LF removed. The
+Client settles only when these fingerprints identify one saved manifest and the mutation
+for that revision could have started. This accommodates a final LF added to persisted turn
+input. Queue reads, queue updates, and nonterminal turn observations use the exact input.
+An edited payload or conflicting manifests keep the slot occupied. The same evidence rule
+applies during binding displacement.
+
 The local Client owner can configure `codex_homes` as a list of distinct absolute Codex home
 directories when one Client serves multiple Codex profiles. An omitted or empty list inherits
 the launch environment. With configured homes, the Codex Driver asks the configured binary's
@@ -185,4 +193,41 @@ Before Codex submission, reserve the event or batch under the current Server bin
 
 When the experimental interface is unsupported, use the same binary's `codex queue` once. Use `--resume` only when that CLI supports it. Reserve the slot across uncertain results and restarts. A rebind retracts only the specific TeamUp item if it is still queued. A successor verifies the Server epoch, wake toggle, device permissions, and target lease and recovers unprocessed mentions before dispatch. An ambiguous event from the former session carries a banner with its original `wake-<event_id>` key. No probe or resume step may enqueue a second copy.
 
-On a fallback-only Codex build, explicitly reading an informational control notice can release its own local slot. Uncorrelatable catch-up summaries remain available through local notifications. The displaced-session status message uses a non-resuming submission.
+The Client appends a local dispatch reference to new Codex room control prompts and journals
+the fingerprint before submission. If the submission receipt is missing, a successful routed
+empty-queue read and a completed turn with the exact plain-text input can settle that slot.
+For slots created before control fingerprints, the Client can reconstruct a reply-timer
+`liveness_check` from the stored notice keyed by the slot's binding and event ID. The notice
+must carry its original message reference and its room and text must identify a unique local
+notice. The Driver checks the exact user input in that thread, with either no client ID or a
+Codex-generated UUIDv7 in history. An exact notice read from the bound Codex thread remains a
+fallback while no matching queued or running input is observable. On upgrade, old read flags
+without thread evidence are cleared. The local notices remain readable. Settlement
+leaves notice reads, mention handling, and Server binding authority to their existing owners.
+Uncorrelatable catch-up summaries remain available through local notifications. The displaced
+session status message uses a non-resuming submission.
+
+An unresolved slot stays fenced and keeps its first unresolved observation time across
+Client restarts. After 60 seconds without confirmed progress, the Client Workspace shows
+**Wake unconfirmed** on the bound session. Observing a matching queued or running
+submission clears the timer. The status provides local visibility and has no effect on
+wake permissions, Server presence, or dispatch.
+
+### Wake recovery verification
+
+On 2026-12-04, read-only Client and Codex records from TeamUp `0.3.4.dev3` at
+`2d5bd9c18dedee5e857d685e6d3e38c249abd7a9` showed three occupied slots with
+empty queues. Events 490495 and 522106 had exact completed CLI check-in prompts.
+Event 628514 had the expected client ID, and removing one final LF from its
+completed input matched the saved batch digest. All three slots settled when
+replayed through the bundled Codex `0.171.0-alpha.13.2` using isolated copies of
+their journal rows and Codex history.
+
+In disposable Codex homes, hold a turn open with a loopback Responses fixture.
+Queue one legacy check with the CLI. For the batch case, queue the exact text
+with a tracked ID, steer the busy turn with that ID and one final LF added,
+and remove the queued copy. Observe the running input and confirm the gate stays
+occupied. Then finish the turn, reopen the Client store, and verify that the
+next eligible mention starts one turn in the same thread. An edited batch
+keeps the slot occupied after restart. The local Responses fixture substitutes
+for the model, and the replay uses fixture TeamUp receipts.
