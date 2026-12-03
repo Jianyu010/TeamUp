@@ -768,11 +768,16 @@ class DeliveryManager:
             and self._notices.mention_handled(slot.scope, slot.event_id)
         )
         untracked = slot.submission_id is None
+        check_remote_handling = (
+            untracked and slot.server_tracked and slot.kind == "mention"
+            and slot.scope == target.scope and slot.epoch < target.binding_epoch
+        )
         queue_empty = getattr(driver, "untracked_queue_empty", None)
-        if (
-            untracked and known_handled and queue_empty is not None
+        empty_queue = (
+            untracked and (known_handled or check_remote_handling) and queue_empty is not None
             and await queue_empty(target.lease.address)
-        ):
+        )
+        if empty_queue and known_handled:
             await self._finish_slot(target, slot, "submitted")
             return False
         inspector = getattr(driver, "inspect_in_flight", None)
@@ -788,15 +793,10 @@ class DeliveryManager:
         if status == "retracted" or (different_binding and status == "failed_turn"):
             await self._finish_slot(target, slot, "waiting")
             return False
-        if (
-            not known_handled
-            and untracked
-            and status in ("unsupported", "untracked_empty")
-            and slot.server_tracked
-            and slot.kind == "mention"
-            and slot.scope == target.scope
-            and slot.epoch < target.binding_epoch
-        ):
+        untracked_observation = untracked and (
+            status in ("unsupported", "untracked_empty") or (empty_queue and status == "ambiguous")
+        )
+        if not known_handled and check_remote_handling and untracked_observation:
             # A different machine may have handled this ping before the member
             # returned to its original thread. Absence from the readable inbox
             # could also mean that the room or Board changed.
@@ -815,9 +815,7 @@ class DeliveryManager:
             if known_handled:
                 self._record_completion(slot.scope, slot.event_id)
         if status == "completed" or (
-            known_handled and (
-                status == "failed_turn" or (untracked and status in ("unsupported", "untracked_empty"))
-            )
+            known_handled and (status == "failed_turn" or untracked_observation)
         ):
             await self._finish_slot(target, slot, "submitted")
             return False

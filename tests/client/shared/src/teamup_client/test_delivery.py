@@ -469,12 +469,21 @@ def test_owner_departure_cannot_submit_behind_an_occupied_codex_slot(tmp_path):
     asyncio.run(run())
 
 
-def test_returning_to_original_fallback_thread_needs_positive_server_handling(tmp_path):
+@pytest.mark.parametrize("inspectable_queue", [False, True])
+def test_returning_to_original_fallback_thread_needs_positive_server_handling(
+    tmp_path, inspectable_queue
+):
     async def run():
         machine_a = Rig(NoticeStore(sqlite3.connect(tmp_path / "a")))
         machine_a.queue.status = "unsupported"
         machine_a.manager.enqueue_mention(machine_a.session, notice(40), "")
         await machine_a.hand_off(40)
+        if inspectable_queue:
+            async def empty_queue(address):
+                return True
+
+            machine_a.queue.untracked_queue_empty = empty_queue
+            machine_a.queue.status = "ambiguous"
         machine_b = Rig(
             NoticeStore(sqlite3.connect(tmp_path / "b")), server=machine_a.server
         )
