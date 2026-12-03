@@ -762,9 +762,25 @@ class DeliveryManager:
             # original reserve of this number, leaving any newer attempt intact.
             await self._finish_slot(target, slot, "waiting")
             return False
-        inspector = getattr(
-            self._drivers.get(target.lease.kind), "inspect_in_flight", None
+        driver = self._drivers.get(target.lease.kind)
+        known_handled = slot.notice_read or (
+            slot.kind == "mention"
+            and self._notices.mention_handled(slot.scope, slot.event_id)
         )
+        untracked = slot.submission_id is None
+        check_remote_handling = (
+            untracked and slot.server_tracked and slot.kind == "mention"
+            and slot.scope == target.scope and slot.epoch < target.binding_epoch
+        )
+        queue_empty = getattr(driver, "untracked_queue_empty", None)
+        empty_queue = (
+            untracked and (known_handled or check_remote_handling) and queue_empty is not None
+            and await queue_empty(target.lease.address)
+        )
+        if empty_queue and known_handled:
+            await self._finish_slot(target, slot, "submitted")
+            return False
+        inspector = getattr(driver, "inspect_in_flight", None)
         status = "unsupported"
         if inspector is not None:
             status = await inspector(
@@ -777,18 +793,10 @@ class DeliveryManager:
         if status == "retracted" or (different_binding and status == "failed_turn"):
             await self._finish_slot(target, slot, "waiting")
             return False
-        known_handled = slot.notice_read or (
-            slot.kind == "mention"
-            and self._notices.mention_handled(slot.scope, slot.event_id)
+        untracked_observation = untracked and (
+            status in ("unsupported", "untracked_empty") or (empty_queue and status == "ambiguous")
         )
-        if (
-            not known_handled
-            and status == "unsupported"
-            and slot.server_tracked
-            and slot.kind == "mention"
-            and slot.scope == target.scope
-            and slot.epoch < target.binding_epoch
-        ):
+        if not known_handled and check_remote_handling and untracked_observation:
             # A different machine may have handled this ping before the member
             # returned to its original thread. Absence from the readable inbox
             # could also mean that the room or Board changed.
@@ -807,7 +815,7 @@ class DeliveryManager:
             if known_handled:
                 self._record_completion(slot.scope, slot.event_id)
         if status == "completed" or (
-            known_handled and status in ("unsupported", "failed_turn")
+            known_handled and (status == "failed_turn" or untracked_observation)
         ):
             await self._finish_slot(target, slot, "submitted")
             return False
@@ -1032,6 +1040,8 @@ class DeliveryManager:
                     self._notices.seal_codex_batch(address, confirmed)
             elif status in ("unsupported", "blocked"):
                 self._notices.discard_codex_batch_candidate(address, candidate)
+                if status == "unsupported":
+                    self._notices.seal_codex_batch(address, candidate)
 
     def _can_submit(self, target: WakeTarget) -> bool:
         if self._held(target.scope):
@@ -1203,7 +1213,7 @@ class DeliveryManager:
         self, target: WakeTarget, session: DeliverySession, notices: list[dict],
         *, first: WakeMention | None = None,
     ) -> tuple[WakeBatch, list[dict]]:
-        # Read small windows concurrently, then render in original event order.
+        # Read small windows concurrently, then select in original event order.
         builder = BatchBuilder()
         if first is not None:
             builder.append(first)

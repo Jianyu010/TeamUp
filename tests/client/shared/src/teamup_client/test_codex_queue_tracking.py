@@ -15,11 +15,207 @@ BATCH_CLIENT_ID = f"teamup-wake-{BATCH_MARKER}"
 BATCH_TEXT = "Wake batch\nPreserve the body: 测试\n"
 
 
+@pytest.fixture
+def codex_profiles(tmp_path):
+    import sys
+
+    homes = [tmp_path / "primary", tmp_path / "secondary"]
+    threads = [THREAD, "00000000-0000-4000-8000-000000000008"]
+    for home, address in zip(homes, threads, strict=True):
+        home.mkdir()
+        (home / "thread").write_text(address)
+    script = tmp_path / "codex.py"
+    script.write_text(
+        """import json, os, sys
+from pathlib import Path
+home = Path(os.environ["CODEX_HOME"])
+address = (home / "thread").read_text()
+queue = home / "queue"
+if sys.argv[1] == "queue":
+    has_resume = not (home / "no-resume").exists()
+    if sys.argv[2:] == ["--help"]:
+        print("queue --resume --thread ID" if has_resume else "queue --thread ID")
+    else:
+        assert ("--resume" in sys.argv) == has_resume or sys.argv[-1] == "displaced"
+        assert sys.argv[sys.argv.index("--thread") + 1] == address
+        (home / "cli").write_text(sys.argv[sys.argv.index("--message") + 1])
+    sys.exit(0)
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    params = request["params"]
+    result, error = {}, None
+    if method != "initialize":
+        if method == "thread/read":
+            if (home / "unavailable").exists():
+                error = {"code": -32603, "message": "temporary failure"}
+            elif params["threadId"] == address:
+                result = {"thread": {"id": address}}
+            else:
+                error = {"code": -32600, "message": "thread not loaded: " + params["threadId"]}
+        else:
+            assert params["threadId"] == address
+            if method == "thread/queue/list" and (home / "no-queue-rpc").exists():
+                error = {"code": -32601, "message": "method not found"}
+            elif method == "thread/queue/list":
+                result = {"data": [json.loads(queue.read_text())] if queue.exists() else []}
+            elif method == "thread/queue/add":
+                item = {"id": "q7", "clientUserMessageId": params["clientUserMessageId"],
+                        "input": params["input"]}
+                queue.write_text(json.dumps(item, ensure_ascii=False))
+                result = {"queuedSubmission": item}
+            elif method == "thread/queue/update":
+                item = json.loads(queue.read_text())
+                assert params["queuedSubmissionId"] == item["id"]
+                item["input"] = params["input"]
+                queue.write_text(json.dumps(item, ensure_ascii=False))
+                result = {"queuedSubmission": item}
+            elif method == "thread/queue/delete" and (home / "no-delete").exists():
+                error = {"code": -32601, "message": "method not found"}
+            elif method == "thread/queue/delete":
+                assert json.loads(queue.read_text())["id"] == params["queuedSubmissionId"]
+                queue.unlink()
+                result = {"deleted": True}
+            elif method == "thread/turns/list" and (home / "no-turns").exists():
+                error = {"code": -32601, "message": "method not found"}
+            elif method == "thread/turns/list":
+                result = {"data": []}
+            else:
+                raise AssertionError(method)
+    payload = {"error": error} if error else {"result": result}
+    print(json.dumps({"id": request["id"], **payload}), flush=True)
+"""
+    )
+    return (sys.executable, str(script)), homes, threads
+
+
+def test_codex_queue_operations_use_the_thread_home(codex_profiles):
+    command, homes, threads = codex_profiles
+    driver = _harness.drivers(
+        command, codex_homes=tuple(homes), codex_queue_tracking=True
+    )
+
+    async def run():
+        codex = driver["codex"]
+        updated = BATCH_TEXT + "second mention"
+        for address in threads:
+            assert await codex.submit_batch(address, BATCH_MARKER, BATCH_TEXT) == {
+                "status": "in_flight",
+                "submission_id": "q7",
+            }
+            assert await codex.update_batch(address, BATCH_MARKER, "q7", updated) == "updated"
+        for home, address in zip(homes, threads, strict=True):
+            queue = home / "queue"
+            assert json.loads(queue.read_text()) == {
+                "id": "q7",
+                "clientUserMessageId": BATCH_CLIENT_ID,
+                "input": [{"type": "text", "text": updated}],
+            }
+            digest = hashlib.sha256(updated.encode()).hexdigest()
+            assert await codex.inspect_batch(address, BATCH_MARKER, "q7") == ("queued", digest, "q7")
+            assert await codex.inspect_batch(address, BATCH_MARKER, "q7", retract=True) == (
+                "retracted", digest, "q7"
+            )
+            assert not queue.exists()
+            assert await driver["codex-notice"](address, None, "displaced")
+            assert (home / "cli").read_text() == "displaced"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("other", ["missing", "duplicate", "unavailable"])
+def test_codex_only_routes_to_a_unique_verified_home(codex_profiles, other):
+    command, homes, threads = codex_profiles
+    if other == "duplicate":
+        (homes[1] / "thread").write_text(threads[0])
+    if other == "unavailable":
+        (homes[1] / "unavailable").touch()
+    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+    address = "00000000-0000-4000-8000-000000000009" if other == "missing" else threads[0]
+    assert asyncio.run(driver.submit_batch(address, BATCH_MARKER, BATCH_TEXT)) == {
+        "status": "busy"
+    }
+    assert all(not (home / "queue").exists() for home in homes)
+
+
+def test_codex_cli_fallback_stays_in_the_verified_profile(codex_profiles):
+    command, homes, threads = codex_profiles
+    (homes[1] / "no-queue-rpc").touch()
+    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+
+    async def run():
+        assert await driver.submit_tracked(threads[1], 42, "fallback") == {
+            "status": "in_flight",
+            "submission_id": None,
+        }
+        assert (homes[1] / "cli").read_text() == "fallback"
+        assert not (homes[0] / "cli").exists()
+        assert await driver.submit_batch(threads[0], BATCH_MARKER, BATCH_TEXT) == {
+            "status": "in_flight",
+            "submission_id": "q7",
+        }
+
+    asyncio.run(run())
+
+
+def test_profiles_probe_cli_resume_independently(codex_profiles):
+    command, homes, threads = codex_profiles
+    (homes[1] / "no-resume").touch()
+    driver = _harness.CodexDriver(command, homes=homes)
+
+    async def run():
+        for address in threads:
+            assert (await driver.submit_tracked(address, 42, "fallback"))["status"] == "in_flight"
+
+    asyncio.run(run())
+
+
+def test_unsupported_delete_keeps_queued_batch_observable(codex_profiles):
+    command, homes, threads = codex_profiles
+    (homes[1] / "no-delete").touch()
+    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+
+    async def run():
+        address = threads[1]
+        added = await driver.submit_batch(address, BATCH_MARKER, BATCH_TEXT)
+        submission_id = added["submission_id"]
+        await driver.inspect_batch(address, BATCH_MARKER, submission_id, retract=True)
+        assert await driver.inspect_batch(address, BATCH_MARKER, submission_id) == (
+            "queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), submission_id
+        )
+        assert await driver.update_batch(address, BATCH_MARKER, submission_id, "updated") == (
+            "updated"
+        )
+
+    asyncio.run(run())
+
+
+def test_upgrading_old_cli_slots_waits_for_an_empty_routed_queue(codex_profiles):
+    command, homes, threads = codex_profiles
+    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+    queue = homes[1] / "queue"
+    queue.write_text(json.dumps(queued_batch(client_id="other-input")))
+
+    async def run():
+        assert await driver.inspect_in_flight(threads[1], "legacy", None) == "ambiguous"
+        assert not await driver.untracked_queue_empty(threads[1])
+        queue.unlink()
+        assert await driver.inspect_in_flight(threads[1], "legacy", None) == "untracked_empty"
+        assert await driver.inspect_in_flight(threads[1], "legacy", "q7") == "ambiguous"
+        (homes[1] / "no-turns").touch()
+        assert await driver.inspect_in_flight(threads[1], "legacy", None) == "ambiguous"
+        assert await driver.untracked_queue_empty(threads[1])
+
+    asyncio.run(run())
+
+
 def rpc_fixture(monkeypatch, dispatch):
     calls = []
 
     @asynccontextmanager
-    async def rpc(command):
+    async def rpc(command, *, home=None):
         async def call(method, params):
             assert params["threadId"] == THREAD
             calls.append((method, params))
@@ -80,7 +276,7 @@ def test_batch_rechecks_permission_after_waiting_for_queue_preflight(monkeypatch
         calls = []
 
         @asynccontextmanager
-        async def rpc(command):
+        async def rpc(command, *, home=None):
             async def request(method, params):
                 calls.append(method)
                 assert method == "thread/queue/list"
@@ -760,6 +956,28 @@ def test_codex_queue_tracking_is_an_optional_boolean(tmp_path, value):
     else:
         with pytest.raises(ConfigError, match="codex_queue_tracking"):
             read_config(cfg)
+
+
+def test_codex_home_configuration_accepts_unique_absolute_paths(tmp_path):
+    from teamup_client._config import ConfigError, read_config
+
+    path = tmp_path / "client.json"
+    base = {
+        "server_url": "http://127.0.0.1:7891",
+        "socket_path": str(tmp_path / "sock"),
+        "bindings": [],
+    }
+    first, second = tmp_path / "primary", tmp_path / "second profile"
+    path.write_text(json.dumps(base))
+    path.chmod(0o600)
+    assert read_config(path).codex_homes == ()
+    for homes in ([], [str(first), str(second)]):
+        path.write_text(json.dumps({**base, "codex_homes": homes}))
+        assert read_config(path).codex_homes == tuple(homes)
+    for homes in (None, str(first), ["relative"], [str(first), str(first)], [17]):
+        path.write_text(json.dumps({**base, "codex_homes": homes}))
+        with pytest.raises(ConfigError, match="codex_homes"):
+            read_config(path)
 
 
 def test_cancelled_rpc_reaps_observer_after_ambiguous_queue_add(monkeypatch, tmp_path):

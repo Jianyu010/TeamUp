@@ -103,6 +103,8 @@ class Queue:
 
     async def submit_tracked(self, address, event, text):
         self.sent.append((event, text))
+        if self.submit_result == "unknown" or self.status in ("unsupported", "untracked_empty"):
+            return {"status": self.submit_result, "submission_id": None}
         return {"status": self.submit_result, "submission_id": "codex-item"}
 
     async def inspect_in_flight(self, address, event, submission, *, retract=False):
@@ -180,13 +182,14 @@ def test_read_stop_and_completed_turn_do_not_handle_a_mention(tmp_path):
     asyncio.run(run())
 
 
-def test_restart_with_unknown_submission_holds_one_slot(tmp_path):
+@pytest.mark.parametrize("inspected", ["unsupported", "untracked_empty"])
+def test_restart_with_unknown_submission_holds_one_slot(tmp_path, inspected):
     async def run():
         path = tmp_path / "notices"
         db = sqlite3.connect(path)
         rig = Rig(NoticeStore(db))
         rig.queue.submit_result = "unknown"
-        rig.queue.status = "unsupported"
+        rig.queue.status = inspected
         for event in (4, 5):
             rig.manager.enqueue_mention(rig.session, notice(event), "")
         await rig.hand_off(4)
@@ -201,6 +204,20 @@ def test_restart_with_unknown_submission_holds_one_slot(tmp_path):
         assert not await after.manager._settle_in_flight(after.session)
         await after.hand_off(5)
         assert [int(marker.split("-")[0]) for marker, _ in rig.queue.sent] == [4, 5]
+
+    asyncio.run(run())
+
+
+def test_unsupported_observation_keeps_a_slot_with_a_tracked_receipt(tmp_path):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig.manager.enqueue_mention(rig.session, notice(4), "")
+        await rig.hand_off(4)
+        await rig.manager.complete_mentions(rig.session, [4])
+        rig.queue.status = "unsupported"
+        assert await rig.manager._settle_in_flight(rig.session)
+        rig.queue.status = "completed"
+        assert not await rig.manager._settle_in_flight(rig.session)
 
     asyncio.run(run())
 
@@ -452,12 +469,21 @@ def test_owner_departure_cannot_submit_behind_an_occupied_codex_slot(tmp_path):
     asyncio.run(run())
 
 
-def test_returning_to_original_fallback_thread_needs_positive_server_handling(tmp_path):
+@pytest.mark.parametrize("inspectable_queue", [False, True])
+def test_returning_to_original_fallback_thread_needs_positive_server_handling(
+    tmp_path, inspectable_queue
+):
     async def run():
         machine_a = Rig(NoticeStore(sqlite3.connect(tmp_path / "a")))
         machine_a.queue.status = "unsupported"
         machine_a.manager.enqueue_mention(machine_a.session, notice(40), "")
         await machine_a.hand_off(40)
+        if inspectable_queue:
+            async def empty_queue(address):
+                return True
+
+            machine_a.queue.untracked_queue_empty = empty_queue
+            machine_a.queue.status = "ambiguous"
         machine_b = Rig(
             NoticeStore(sqlite3.connect(tmp_path / "b")), server=machine_a.server
         )

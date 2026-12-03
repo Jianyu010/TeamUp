@@ -43,11 +43,13 @@ async def wait_for_records(client, operation, count, *, state=None):
 def assert_input(record, pings):
     text = record["text"]
     assert text.count(BOARD_RULE) == 1
+    assert text.count(f"mention_count: {len(pings)}\n") == 1
+    assert text.index("Room board v") > text.rindex("Event: ")
+    assert text.count('client_message_id "wake-<event_id>"') == 1
     assert re.findall(r"^Event: (\d+), message msg-(\d+)$", text, re.MULTILINE) == [
         (str(ping["event_id"]), str(ping["message_id"])) for ping in pings
     ]
     for ping in pings:
-        assert f'client_message_id "wake-{ping["event_id"]}"' in text
         assert f"\n{ping['text']}\n" in text
     assert text.count(f"(member {pings[0]['sender_member_id']})") == len(pings)
 

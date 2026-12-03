@@ -20,16 +20,15 @@ from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 BENCHMARK = "NP-28"
 MAX_MENTIONS = 64
 MAX_RENDERED_BYTES = 36_000
-CONTEXT = re.compile(
-    r"^Context (\d+)\nRoom: (.+) \(room_id (.+)\)\nRoom board v(\d+):\n"
-    r"Rules: (.+)\nProtocol: (.+)$",
+ROOM_GROUP = re.compile(
+    r"^Room: (.+) \(room_id (.+)\)\nmention_count: (\d+)\n\n"
+    r"([\s\S]+?)\n\nRoom board v(\d+):\nRules: (.+)\nProtocol: (.+)$",
     re.MULTILINE,
 )
+EVENT = r"^Event: (\d+), message msg-(\d+)$"
 MENTION = re.compile(
-    r"^Context (\d+)\nFrom: (.+) \(member (.+)\)\n"
-    r"Event: (\d+), message msg-(\d+)\n"
-    r'Reply: client_message_id "wake-(\d+)", wake_event_id (\d+)\n\n'
-    r"Message:\n([\s\S]+?)\n\n(?=Context |\Z)",
+    EVENT + r"\nFrom: (.+) \(member (.+)\)\n"
+    r"Message:\n([\s\S]+?)(?=\n\nEvent: |\Z)",
     re.MULTILINE,
 )
 
@@ -269,47 +268,48 @@ class Exercise:
 
     def verify_input(self, row):
         text = row["text"]
-        context, sep, payload = text.partition("\nMentions in delivery order:\n")
-        assert sep, (
-            "Codex received a wake without the batch renderer's context and entries"
-        )
-        boards = [match.groups() for match in CONTEXT.finditer(context)]
-        entries = [match.groups() for match in MENTION.finditer(payload)]
+        groups = list(ROOM_GROUP.finditer(text))
+        assert groups, "Codex received a wake without room groups"
+        assert text.count('client_message_id "wake-<event_id>"') == 1
         payload_size = len(text.encode())
-        assert 1 <= len(entries) <= MAX_MENTIONS
-        assert payload_size <= MAX_RENDERED_BYTES or len(entries) == 1
-        expected_context = {}
+        group_keys = set()
+        first_events = []
         events = []
-        for context_id, role, sender, event, message, key, reply, body in entries:
-            event, message = int(event), int(message)
-            ping = self.pings[message]
-            assert ping.session.thread == row["thread"]
-            assert event == self.notices[message] and int(key) == int(reply) == event
-            assert role == self.sender.role and sender == self.sender.member_id
-            assert body == ping.text
-            room = ping.room
-            expected = expected_context.setdefault((room.id, room.version), room)
-            assert boards[int(context_id) - 1] == (
-                context_id,
-                expected.name,
-                expected.id,
-                str(expected.version),
-                expected.board["rules"],
-                expected.board["protocol"],
-            )
-            assert event not in self.processed
-            assert event > self.last_event.get(row["thread"], 0)
-            self.last_event[row["thread"]] = event
-            self.processed.add(event)
-            events.append(event)
-            self.wake_latency.append(ms(time.perf_counter() - ping.started))
-        assert [(r.id, r.version) for r in expected_context.values()] == [
-            (room_id, int(version)) for _, _, room_id, version, _, _ in boards
-        ], "duplicate, unused, or misordered Board context"
-        self.shared_contexts += len(entries) - len(boards)
-        if len({room.version for room in expected_context.values()}) > 1:
+        for group in groups:
+            name, room_id, count, payload, version, rules, protocol = group.groups()
+            key = room_id, int(version)
+            assert key not in group_keys, "duplicate room and Board version group"
+            group_keys.add(key)
+            entries = [match.groups() for match in MENTION.finditer(payload)]
+            assert len(entries) == int(count) > 0
+            group_events = []
+            for event_id, message_id, role, sender, body in entries:
+                event, message = int(event_id), int(message_id)
+                ping = self.pings[message]
+                assert ping.session.thread == row["thread"]
+                assert event == self.notices[message]
+                assert role == self.sender.role and sender == self.sender.member_id
+                assert body == ping.text
+                room = ping.room
+                assert key == (room.id, room.version) and name == room.name
+                assert rules == room.board["rules"] and protocol == room.board["protocol"]
+                assert event not in self.processed
+                self.processed.add(event)
+                group_events.append(event)
+                self.wake_latency.append(ms(time.perf_counter() - ping.started))
+            assert group_events == sorted(group_events)
+            first_events.append(group_events[0])
+            events.extend(group_events)
+        assert first_events == sorted(first_events)
+        events.sort()
+        assert 1 <= len(events) <= MAX_MENTIONS
+        assert payload_size <= MAX_RENDERED_BYTES or len(events) == 1
+        assert events[0] > self.last_event.get(row["thread"], 0)
+        self.last_event[row["thread"]] = events[-1]
+        self.shared_contexts += len(events) - len(groups)
+        if len({version for _, version in group_keys}) > 1:
             self.mixed_version_batches += 1
-        self.batch_sizes.append(len(entries))
+        self.batch_sizes.append(len(events))
         self.payload_bytes.append(payload_size)
         return events
 
@@ -373,7 +373,9 @@ class Exercise:
                 continue
             submission = row["submission_id"]
             identity = (row["thread"], row["client_id"])
-            events = tuple(int(match[4]) for match in MENTION.finditer(row["text"]))
+            events = tuple(
+                sorted(int(event) for event, _ in re.findall(EVENT, row["text"], re.MULTILINE))
+            )
             if row["operation"] == "wake":
                 assert submission not in added and row["client_id"] not in client_ids
                 added[submission] = identity

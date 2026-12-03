@@ -134,10 +134,14 @@ if the harness takes the current one. Codex builds that support tracked add but 
 still batch a pending prefix before the first add. CLI-only and older-Server fallback retain
 single-event tracking. Claude uses its cross-session socket and does not participate in in-place batching.
 
-Preserve increasing event ID order for the eligible pending mentions observed by the worker. Each
-mention retains its verbatim body, sender, event ID, original message ID and separate reply/completion
-key. Emit one context block per (room ID, Board version), in first appearance order, and reference
-it from every matching mention. Each block uses the authorized delivery Board read for its mentions.
+Select and journal eligible pending mentions in increasing event ID order. For the input rendered
+by the Client for Codex, group the selected mentions by (room ID, Board version). List groups in
+first appearance order and mentions in increasing event ID order within each group. Each group
+starts with `Room:` and `mention_count:`. Each mention contains `Event:` with the event ID and
+original message ID, `From:` with the sender, the redelivery notice when applicable, and `Message:`
+followed by the verbatim body. End the group with the authorized `Room board v<version>:` and its
+rules and protocol. State the reply and completion convention once in the prompt header. Each reply
+uses its group's room ID and its own event ID and `wake-<event_id>` key.
 Use a maximum of 64 mentions and an estimated 12,000 input tokens, counting the actual rendered
 text, and leave remaining notices pending. A single eligible mention can be submitted whole.
 
@@ -150,6 +154,30 @@ input it received. Later events stay pending if steer won the race. A lost obser
 slot fenced. Retirement and binding handoff continue to use the existing hold, exact queued item
 retraction, wake permissions and new-epoch inbox recovery. Neither an RPC acknowledgment nor turn
 completion marks any mention handled. Each reply or explicit completion handles one event.
+
+Queued input from an earlier Client version is reconciled using its saved fingerprint. The next
+authorized update renders the full candidate using the installed Client's prompt format.
+
+The local Client owner can configure `codex_homes` as a list of distinct absolute Codex home
+directories when one Client serves multiple Codex profiles. An omitted or empty list inherits
+the launch environment. With configured homes, the Codex Driver asks the configured binary's
+`thread/read` in each home for the exact UUID before routing it. It uses the route only when
+one home confirms the ID and every other home reports the thread missing. A missing, duplicate
+or indeterminate match leaves delivery pending. The Driver keeps the resolved route in memory
+until the Client restarts, so observations, mutations, CLI fallback and displacement notices
+for the thread use the same `CODEX_HOME`. Configure the actual multi-profile Codex executable
+or a launcher that honors that environment variable for both app-server and queue commands.
+Restart the Client after moving a thread between homes.
+
+On 2026-12-03, the bundled Codex `0.171.0-alpha.13.2` resolved one existing thread in each
+of two Desktop homes. With two disposable homes and a loopback model fixture, the same binary
+queued a batch behind an active turn, edited it in place, and preserved the exact input in
+both a drained turn and a steered turn for each home.
+
+During migration from the CLI wrapper, the Client can clear a single-event slot without a
+submission receipt once the event is handled and an independent routed queue read finds no
+item. This also applies if the receipt was lost. A nonempty queue or an unhandled event keeps
+the gate occupied. The Client only retracts a queue item with an exact TeamUp receipt or marker.
 
 Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
 
