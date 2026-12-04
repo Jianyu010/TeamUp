@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { apply, inject, startWakeBridge } from '../../../../../client/shared/harnesses/dsh-wake-plugin/index.js';
@@ -40,6 +42,10 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
     assert.deepEqual(inject, ['sessionController']);
     apply(context, { statePath });
     dispose = await setup;
+    const deadline = Date.now() + 3000;
+    while (!existsSync(statePath) && Date.now() < deadline) {
+      await delay(10);
+    }
     const state = JSON.parse(readFileSync(statePath, 'utf8'));
     const response = await fetch(new URL('/health', state.url), {
       headers: { authorization: `Bearer ${state.token}` },
@@ -51,6 +57,36 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
     await assert.rejects(fetch(new URL('/health', state.url)));
   } finally {
     await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Cordis disposal during startup closes the wake listener and removes its state', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-dispose-'));
+  const statePath = join(dir, 'teamup-wake.state.json');
+  let disposer;
+  let listener;
+  const listen = Server.prototype.listen;
+  t.mock.method(Server.prototype, 'listen', function (...args) {
+    listener = this;
+    return listen.apply(this, args);
+  });
+  const context = {
+    sessionController: { async prompt() {} },
+    effect(install) { disposer = install(); },
+  };
+
+  try {
+    apply(context, { statePath });
+    assert.equal(existsSync(statePath), false);
+    assert.equal(typeof disposer, 'function');
+    await disposer();
+
+    assert.equal(existsSync(statePath), false);
+    assert.equal(listener.listening, false);
+  } finally {
+    const cleanup = await disposer;
+    await cleanup?.();
     rmSync(dir, { recursive: true, force: true });
   }
 });
