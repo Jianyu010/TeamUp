@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from teamup_client import _coordinator
 from teamup_client._config import Binding, Install, owner_key
 from teamup_client._console_data import ConsoleReader, ConsoleSession
 from teamup_client._notices import binding_scope, open_store
@@ -449,6 +450,74 @@ def test_automatic_binding_backoff_preserves_explicit_registration(tmp_path, mon
                     "member_id"
                 ] == MEMBER
                 await asyncio.wait_for(streaming.wait(), 1)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_closed_stream_resets_backoff_only_after_staying_open(tmp_path, monkeypatch, stable):
+    async def scenario():
+        attempts = []
+        waiting = asyncio.Event()
+        real_timeout = asyncio.timeout
+
+        class ClosingServer(Server):
+            async def request(self, method, path, token, **kwargs):
+                # Empty pages keep the inbox, reminder and room-notice readers idle
+                # so only the Server closing the stream can end this watcher.
+                if path == "/inbox":
+                    return {"events": []}
+                if path == "/task-reminders":
+                    return {"reminders": []}
+                if path == "/room-notices":
+                    return {"notices": []}
+                return await super().request(method, path, token, **kwargs)
+
+            @asynccontextmanager
+            async def events(self, token):
+                self.stream_opened = True
+
+                async def lines():
+                    # The Server accepts the stream, then closes it. A stable one
+                    # stays open briefly first; stability is a monkeypatched zero.
+                    if stable:
+                        await asyncio.sleep(0.002)
+                    return
+                    yield ""
+
+                yield lines()
+
+        server = ClosingServer(MEMBER)
+        with open_store(tmp_path / "teamup.sock") as notices:
+            # The reminder poller needs a notifier object; empty pages never call it.
+            coordinator = build_coordinator(config(), server, notices, None, SimpleNamespace(show=None), {})
+            session = coordinator._sessions[BINDING.harness_instance_id, BINDING.session_key]
+            if stable:
+                monkeypatch.setattr(_coordinator, "STREAM_STABLE_SECONDS", 0)
+
+            @asynccontextmanager
+            async def observe_timeout(seconds):
+                if asyncio.current_task() is watcher:
+                    attempts.append(seconds)
+                    if len(attempts) >= 7:
+                        waiting.set()
+                    # Report the wait as elapsed instead of sleeping through it.
+                    raise TimeoutError
+                async with real_timeout(seconds):
+                    yield
+
+            monkeypatch.setattr(asyncio, "timeout", observe_timeout)
+            watcher = asyncio.create_task(coordinator._watch(BINDING, session))
+            try:
+                await asyncio.wait_for(waiting.wait(), 3)
+                # A stream the Server closed at once keeps the grown delay; one that
+                # stayed open for the stable window starts the backoff over.
+                expected = [0.25] * 7 if stable else [0.25, 0.5, 1, 2, 4, 5, 5]
+                assert attempts[:7] == expected
+                assert server.stream_opened
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
