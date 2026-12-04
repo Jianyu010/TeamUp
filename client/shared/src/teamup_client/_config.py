@@ -63,6 +63,7 @@ class ClientConfig:
     managed_ssh: SSHSettings | None = None
     codex_queue_tracking: bool | None = None
     codex_homes: tuple[str, ...] = ()
+    zcode_state: str | None = None
 
     @property
     def remember_scope(self) -> str | None:
@@ -134,6 +135,7 @@ def _read(path):
         "kimi_state",
         "console_port",
         "dsh_state",
+        "zcode_state",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -281,6 +283,13 @@ def _parse(path, data):
     if "codex_queue_tracking" in data and type(codex_queue_tracking) is not bool:
         raise ConfigError("codex_queue_tracking must be a boolean")
     codex_homes = _codex_homes(data)
+    zcode_state = data.get("zcode_state")
+    if zcode_state is not None and (
+        not is_string(zcode_state, require_content=False)
+        or "\0" in zcode_state
+        or zcode_state and not Path(zcode_state).is_absolute()
+    ):
+        raise ConfigError("zcode_state must be an absolute path or an empty string")
     return ClientConfig(
         server_url,
         socket_path,
@@ -299,6 +308,7 @@ def _parse(path, data):
         managed_ssh,
         codex_queue_tracking,
         codex_homes,
+        zcode_state,
     )
 
 

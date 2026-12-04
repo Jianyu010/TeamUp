@@ -144,13 +144,14 @@ def test_client_script(venvs):
     assert binding.returncode == 0 and "binding_key" in binding.stdout
 
 
-def test_mcp_script(venvs):
-    bare = run(venvs["mcp"], "teamup-mcp")
+@pytest.mark.parametrize("script", ["teamup-mcp", "teamup-mcp-zcode"])
+def test_mcp_script(venvs, script):
+    bare = run(venvs["mcp"], script)
     assert bare.returncode != 0 and "TEAMUP_SOCKET" in bare.stderr
 
     async def tools():
         params = StdioServerParameters(
-            command=str(venvs["mcp"] / "teamup-mcp"),
+            command=str(venvs["mcp"] / script),
             env=clean_env()
             | {"TEAMUP_SOCKET": "/tmp/tu-no-such.sock", "TEAMUP_BINDING_KEY": "x" * 43},
         )

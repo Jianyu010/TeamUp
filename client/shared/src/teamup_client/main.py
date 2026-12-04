@@ -40,6 +40,7 @@ from ._harness import (
     default_codex_command,
     default_dsh_state,
     default_kimi_state,
+    default_zcode_state,
     drivers,
 )
 from ._inbox import InboxWatcher
@@ -110,6 +111,7 @@ async def _activate_client(
                 default_dsh_state() if dsh is None else dsh,
                 codex_queue_tracking=config.codex_queue_tracking,
                 codex_homes=config.codex_homes,
+                zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,

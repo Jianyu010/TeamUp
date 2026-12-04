@@ -1,5 +1,12 @@
 # Harness Delivery Design
 
+The [ZCode integration contract](zcode-mcp.md) adds a persisted `zcode` lease and
+a local extension bridge to the official `sessions.sendToSession` SDK. The
+extension requires ZCode's owner grant; TeamUp still checks its own room/sender
+permissions. Accepted, rejected and unknown submissions retain their distinct
+outcomes. See the [setup guide](../tutorials/zcode-teamup.md) for deployment and
+the separate live-acceptance requirement.
+
 **Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code Driver, Codex Driver, and Kimi Driver are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Codex correlates queued messages and turns by event identifier. Per-minute rate limiting remains pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
 
 ## Goal
