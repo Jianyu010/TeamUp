@@ -182,12 +182,14 @@ export function apply(ctx, config = {}) {
     ? config.statePath
     : defaultStatePath();
   ctx.effect(() => {
-    const ready = startWakeBridge(ctx.sessionController, { statePath }).catch((err) => {
-      ctx.logger?.warn?.('[teamup-dsh-wake] failed to start wake bridge:', err?.message || err);
-    });
-    return async () => {
-      const bridge = await ready;
-      await bridge?.close();
-    };
+    let bridge;
+    const ready = startWakeBridge(ctx.sessionController, { statePath })
+      .then((instance) => {
+        bridge = instance;
+      })
+      .catch((err) => {
+        ctx.logger?.warn?.('[teamup-dsh-wake] failed to start wake bridge:', err?.message || err);
+      });
+    return () => bridge ? bridge.close() : ready.then(() => bridge?.close());
   });
 }

@@ -52,8 +52,12 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
     });
     assert.deepEqual(await response.json(), { ok: true });
 
-    await dispose();
-    assert.equal(existsSync(statePath), false);
+    const stopped = dispose();
+    try {
+      assert.equal(existsSync(statePath), false);
+    } finally {
+      await stopped;
+    }
     await assert.rejects(fetch(new URL('/health', state.url)));
   } finally {
     await dispose?.();
