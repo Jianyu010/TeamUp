@@ -1,10 +1,59 @@
 import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-import { startWakeBridge } from '../../../../client/windows/dsh-wake-plugin/index.js';
+import { apply, inject, startWakeBridge } from '../../../../../client/shared/harnesses/dsh-wake-plugin/index.js';
+
+const bundleDirectory = new URL('../../../../../client/shared/harnesses/dsh-wake-plugin/', import.meta.url);
+
+test('npm packs the DSH bundle mount and its plugin entry point', () => {
+  const manifest = JSON.parse(readFileSync(new URL('package.json', bundleDirectory), 'utf8'));
+  assert.equal(manifest.name, 'teamup-dsh-wake');
+  assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
+  assert.equal(manifest.exports['.'], './index.js');
+  const patch = readFileSync(new URL(manifest.dsh.bundle.patch, bundleDirectory), 'utf8');
+  assert.match(patch, /^- insert:\r?\n    - id: teamup-dsh-wake\r?\n      name: teamup-dsh-wake\r?\n$/);
+
+  const report = JSON.parse(execSync('npm pack --dry-run --json', {
+    cwd: fileURLToPath(bundleDirectory),
+    encoding: 'utf8',
+  }));
+  const { files } = Array.isArray(report) ? report[0] : report[manifest.name];
+  assert.deepEqual(files.map(({ path }) => path).sort(), ['cordis.patch.yml', 'index.js', 'package.json']);
+});
+
+test('the Cordis apply hook publishes state and disposes its listener', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-apply-'));
+  const statePath = join(dir, 'teamup-wake.state.json');
+  let setup;
+  let dispose;
+  const context = {
+    sessionController: { async prompt() {} },
+    effect(install) { setup = install(); },
+  };
+
+  try {
+    assert.deepEqual(inject, ['sessionController']);
+    apply(context, { statePath });
+    dispose = await setup;
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    const response = await fetch(new URL('/health', state.url), {
+      headers: { authorization: `Bearer ${state.token}` },
+    });
+    assert.deepEqual(await response.json(), { ok: true });
+
+    await dispose();
+    assert.equal(existsSync(statePath), false);
+    await assert.rejects(fetch(new URL('/health', state.url)));
+  } finally {
+    await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('startWakeBridge authenticates, queues prompts into sessionController, and cleans up state', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-test-'));

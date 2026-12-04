@@ -190,26 +190,7 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
 
 ### 5.3 DeepSeek Harness Desktop (DSH)
 
-**How it works**: This repository ships a zero-dependency DSH Desktop Cordis plugin at [client/windows/dsh-wake-plugin/](../../client/windows/dsh-wake-plugin/index.js). When DSH Desktop starts, the plugin listens on `127.0.0.1` with a fresh 256-bit Bearer token and writes `~/.dsh/teamup-wake.state.json`. When a mention arrives, `teamup-client` sends `POST /wake`, and the plugin calls `ctx.sessionController.prompt({ sessionId, mode: "queue", content: [...] })` to queue the message directly inside the open DSH Desktop session.
-
-1. **Install the plugin into your local DSH Desktop profile**:
-   ```powershell
-   $dst = "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\teamup-dsh-wake"
-   New-Item -ItemType Directory -Force -Path $dst | Out-Null
-   Copy-Item -Force "client\windows\dsh-wake-plugin\package.json", "client\windows\dsh-wake-plugin\index.js" $dst
-   ```
-2. **Mount the plugin** by appending to `C:\Users\<USER>\.dsh\profiles\desktop\cordis.patch.yml`:
-   ```yaml
-   - insert:
-       - id: teamup-dsh-wake
-         name: teamup-dsh-wake
-   ```
-3. **Restart DeepSeek Harness Desktop** and confirm `C:\Users\<USER>\.dsh\teamup-wake.state.json` is created.
-4. **Configure TeamUp MCP in DSH Desktop** pointing to local `teamup-mcp.exe` with:
-   - `TEAMUP_SOCKET`: `C:\Users\<USER>\AppData\Local\TeamUp\client.sock`
-   - `TEAMUP_BINDING_KEY`: `<win-dsh binding_key>`
-   - `TEAMUP_DSH_SESSION`: `<target DSH session ID>`
-5. Call `teamup_register` from the DSH session and match `session_key` + `harness: "dsh"` in `client.json`.
+Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reopen DSH Desktop and restart the local TeamUp Client after the plugin creates its state file. For the `win-dsh` binding in the example above, point DSH's MCP configuration at the local `teamup-mcp.exe`, use the `win-dsh` binding key, and set `TEAMUP_DSH_SESSION` to the binding's `session_key`. [DSH Desktop setup and verification](dsh-desktop-wake.md)
 
 ---
 
@@ -236,5 +217,5 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
 
 - **`TeamUp Client is unavailable`**: Verify `teamup-client serve` is running locally, `%LOCALAPPDATA%\TeamUp\client.sock` exists, and `TEAMUP_SOCKET` matches `client.json`.
 - **Antigravity wake fails**: Ensure `teamup-client` inherited `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (launch it as an Antigravity Sidecar).
-- **DSH Desktop wake fails**: Ensure DeepSeek Harness Desktop is open and `C:\Users\<USER>\.dsh\teamup-wake.state.json` exists with `"lifecycleStatus": "running"`.
+- If DSH wake fails, confirm the bundle is installed and restart the local TeamUp Client after Desktop creates its state file. [DSH Desktop troubleshooting](dsh-desktop-wake.md#connect-and-test-a-session)
 - **Presence shows `Unknown`**: Make sure at least one of your sessions has joined a shared room with the teammates whose presence you want to see.
