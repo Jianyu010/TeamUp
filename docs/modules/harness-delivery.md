@@ -55,7 +55,7 @@ Each session entry can set `wake` allowlists for `rooms` and `senders`. Both mus
 
 1. **Notice registration.** Use the existing flow to persist the Notice, acknowledge the Server event, and send a desktop alert if configured. Set the new `harness_state` to `queued` if wake permission matches and the session is online, `waiting` if it matches and the session is offline, or `not_allowed` if permission does not match.
 2. **Eligibility check.** Before delivery, read the current Board and the message as the recipient member. Confirm that the recipient still belongs to the room and has acknowledged the Board. On failure, record `failed` and keep the notification available for manual retrieval.
-3. **Ordered submission and queue gating.** Maintain one member-scoped queue (`(server_profile, member_id)`) in `_delivery.py`, separated from session authentication and binding establishment in `_bindings.py`. Queue-mode harnesses (`codex`) enforce `max_in_flight = 1`: before submitting, the Driver probes `codex app-server` (`thread/queue/list`) when available and holds subsequent wakes in TeamUp while a TeamUp item is queued or active. Subsequent eligible mentions can extend a queued Codex batch. Steer-mode harnesses (`claude-code`) deliver without artificial queueing while respecting rebinding holds. When a binding switches, `_delivery.py` enters a rebinding hold barrier, retracts any unstarted Codex queued item (`thread/queue/delete`) or leaves unhandled events recoverable with their individual `wake-<event_id>` deduplication banners, verifies the new `binding_epoch` and live harness `Lease`, recovers cross-machine `unprocessed` mentions, and resumes ordered delivery to the new session. Displaced sessions receive a single no-fight-back system notice and are barred by a 60-second Server cooldown after remote takeover.
+3. **Ordered submission and queue gating.** Maintain one member-scoped queue (`(server_profile, member_id)`) in `_delivery.py`, separated from session authentication and binding establishment in `_bindings.py`. Queue-mode harnesses (`codex`) enforce `max_in_flight = 1`: before submitting, the Driver probes `codex app-server` (`thread/queue/list`) when available and holds subsequent wakes in TeamUp while a TeamUp item is queued or active. Subsequent eligible mentions can extend a queued Codex batch. Steer-mode harnesses (`claude-code`) deliver without artificial queueing while respecting rebinding holds. A steer-mode Driver that declares `merged_prompts` receives the undecided mentions behind the first one in the same request (see [Steer-mode prompt merging](#2026-12-04-steer-mode-prompt-merging)). When a binding switches, `_delivery.py` enters a rebinding hold barrier, retracts any unstarted Codex queued item (`thread/queue/delete`) or leaves unhandled events recoverable with their individual `wake-<event_id>` deduplication banners, verifies the new `binding_epoch` and live harness `Lease`, recovers cross-machine `unprocessed` mentions, and resumes ordered delivery to the new session. Displaced sessions receive a single no-fight-back system notice and are barred by a 60-second Server cooldown after remote takeover.
 4. **Outcome.** Persist the Driver result. A timeout keeps the Codex slot occupied while the Client checks the exact queued input or turn. The binding handoff recovers unresolved events. Reading or submitting a notice leaves it available for a successor until the member handles it.
 5. **Reply.** The Agent replies in the original `room_id` and sets `client_message_id` to `wake-<event_id>`. An exact retry returns the original reply. If another session already committed different text under this key, read the existing reply after the Server reports a conflict.
 
@@ -231,3 +231,22 @@ occupied. Then finish the turn, reopen the Client store, and verify that the
 next eligible mention starts one turn in the same thread. An edited batch
 keeps the slot occupied after restart. The local Responses fixture substitutes
 for the model, and the replay uses fixture TeamUp receipts.
+
+## 2026-12-04 Steer-mode prompt merging
+
+A steer-mode harness that can take several mentions in one request declares
+`merged_prompts` on its Driver. When the delivery loop hands the first undecided
+mention to such a Driver, it also passes the undecided mentions that follow it.
+The Client prepares them with the same eligibility and wake permission checks
+as a Codex batch, marks the ones the member may not wake `not_allowed`, stops at
+the first one that still has to wait, and renders the rest with the shared batch
+builder: one header, then the mentions grouped by room with their event IDs,
+senders, message references, bodies and room Board. The Client sends the result
+as one request and records one outcome for every included mention. An accepted
+request is `submitted`, a refusal is `failed`, and a transport failure or
+timeout after sending is `unknown`. Event handling still requires the member's
+explicit completion or a matching room reply for each event ID.
+
+Merging requires a Server binding that tracks handling. Without it, or when only
+the first mention is eligible, the Client sends that mention alone and leaves
+the others undecided. Drivers without the property keep one request per mention.

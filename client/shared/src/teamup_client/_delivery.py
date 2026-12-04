@@ -995,6 +995,27 @@ class DeliveryManager:
                     self._notices.seal_codex_batch(address, confirmed)
             return "in_flight"
 
+    async def _submit_merged(
+        self, target: WakeTarget, driver, batch: WakeBatch, notices: list[dict]
+    ) -> str:
+        """Send pending mentions as one request; every included notice gets its outcome."""
+        assert target.lease is not None
+        lease = target.lease
+        async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
+            if not self._can_submit(target) or not self._batch_permitted(target, notices):
+                return "waiting"
+            for notice in notices:
+                self._mark_attempt(target, "mention", notice["event_id"])
+            accepted = await driver(lease.address, lease.token, batch.text)
+            state = (
+                "unknown" if accepted is None else ("submitted" if accepted else "failed")
+            )
+            for notice in notices:
+                self._notices.set_harness_state(
+                    target.scope, notice["event_id"], state, epoch=target.binding_epoch
+                )
+            return state
+
     def _batch_permitted(self, target: WakeTarget, notices: list[dict]) -> bool:
         if self._transport_ready is not None and not self._transport_ready():
             return False
@@ -1143,17 +1164,22 @@ class DeliveryManager:
                             state = "waiting"
                         else:
                             driver = self._drivers.get(target.lease.kind)
-                            if getattr(driver, "batch_tracking_available", False):
-                                state, _ = await self._hand_off(
+                            if (
+                                getattr(driver, "batch_tracking_available", False)
+                                or getattr(driver, "merged_prompts", False)
+                            ):
+                                state, dispatched_with = await self._hand_off(
                                     token, session, notice, following=pending[index + 1:]
                                 )
                             else:
-                                state, _ = await self._hand_off(token, session, notice)
+                                state, dispatched_with = await self._hand_off(token, session, notice)
                             if state == "in_flight":
                                 slot = self._notices.codex_slot(target.lease.address)
                                 if slot is not None and slot.kind == "mention-batch":
                                     manifest = slot.confirmed or slot.candidate
                                     dispatched = manifest[0] if manifest else ()
+                            elif dispatched_with and state in ("submitted", "failed", "unknown"):
+                                dispatched = dispatched_with
                             if state in ("submitted", "in_flight", "failed", "unknown"):
                                 self._bindings.record_wake_outcome(
                                     session.identity,
@@ -1200,7 +1226,12 @@ class DeliveryManager:
     async def _hand_off(
         self, token: str, session: DeliverySession, notice: dict,
         *, following: list[dict] | None = None,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, tuple[int, ...] | None]:
+        """Hand one mention to its harness.
+
+        The second element lists the ``following`` mentions that were sent in the
+        same request and already received the first mention's outcome.
+        """
         target = self._bindings.wake_target(session.identity)
         if target is None or not target.wake_connected or target.lease is None:
             return "waiting", None
@@ -1208,9 +1239,10 @@ class DeliveryManager:
         driver = self._drivers.get(lease.kind)
         if driver is None:
             return "failed", None
+        merged = following is not None and getattr(driver, "merged_prompts", False)
         profile = (
             await self._bindings.verify_session_member(session.identity)
-            if target.member_id is not None
+            if target.member_id is not None or merged
             or getattr(driver, "delivery_mode", "steer") == "queue"
             else {}
         )
@@ -1236,6 +1268,14 @@ class DeliveryManager:
             state = await self._submit_new_batch(target, driver, batch, selected)
             if state != "fallback":
                 return state, None
+        if merged and following is not None and handling_supported:
+            batch, selected = await self._build_batch(
+                target, session, [notice, *following], first=mention
+            )
+            if len(selected) > 1:
+                state = await self._submit_merged(target, driver, batch, selected)
+                if state != "waiting":
+                    return state, tuple(item["event_id"] for item in selected[1:])
         prompt = wake_prompt(
             notice,
             mention.sender_role,
