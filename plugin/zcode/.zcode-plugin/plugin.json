@@ -1,0 +1,15 @@
+{
+  "name": "teamup-zcode",
+  "version": "0.1.0",
+  "description": "Wake an authorized ZCode session for TeamUp collaboration.",
+  "extension": {
+    "engines": { "zcode": "^1.3.0" },
+    "main": "./extension.js",
+    "activationEvents": ["onAvailable"],
+    "grants": ["sessions.write"],
+    "protocols": { "sessions": 1 },
+    "contributes": {
+      "commands": [{ "id": "authorize", "title": "Authorize TeamUp wake" }]
+    }
+  }
+}

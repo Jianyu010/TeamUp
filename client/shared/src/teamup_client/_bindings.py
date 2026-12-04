@@ -45,7 +45,7 @@ BINDING_FIELDS = {
     "cooldown_remaining_seconds",
     "owner_id",
 }
-PERSISTED_LEASE_KINDS = frozenset({"codex", "kimi", "antigravity", "dsh"})
+PERSISTED_LEASE_KINDS = frozenset({"codex", "kimi", "antigravity", "dsh", "zcode"})
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
 ROLE = partial(is_string, limit=200)

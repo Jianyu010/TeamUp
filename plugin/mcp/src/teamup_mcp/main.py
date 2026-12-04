@@ -387,6 +387,22 @@ def codex_session(meta: Any) -> dict | None:
     return None
 
 
+def zcode_session(meta: Any) -> dict[str, str]:
+    """Resolve the calling ZCode chat from its native per-call context."""
+    extra = getattr(meta, "model_extra", None) or {}
+    context = extra.get("com.zcode/request-context")
+    if "com.zcode/request-context" in extra and not isinstance(context, dict):
+        raise ClientError("invalid_request", "Invalid ZCode request context")
+    top = extra.get("session_id")
+    native = context.get("session_id") if context is not None else top
+    if (
+        not isinstance(native, str) or not native.strip() or len(native) > 128
+        or ("session_id" in extra and top != native)
+    ):
+        raise ClientError("invalid_request", "ZCode must provide a consistent native session_id")
+    return {"id": native, "kind": "zcode"}
+
+
 def kimi_session(environ=os.environ) -> dict[str, str] | None:
     """Kimi requires an explicit concrete conversation key per MCP process."""
     conversation = environ.get("TEAMUP_KIMI_CONVERSATION")
@@ -473,6 +489,7 @@ def create_mcp(
     antigravity: dict[str, str] | None = None,
     dsh: dict[str, str] | None = None,
     require_claude_session: bool = False,
+    zcode: bool = False,
 ) -> Server:
     server = Server(
         "TeamUp",
@@ -566,7 +583,7 @@ def create_mcp(
                     "Claude Code did not provide a session ID. Reconnect TeamUp from a "
                     "local Claude Code version that provides CLAUDE_CODE_SESSION_ID.",
                 )
-            session = (
+            session = zcode_session(server.request_context.meta) if zcode else (
                 claude
                 or kimi
                 or antigravity
@@ -593,8 +610,8 @@ def create_mcp(
     return server
 
 
-async def serve(socket_path: str, binding_key: str) -> None:
-    claude = claude_code_session()
+async def serve(socket_path: str, binding_key: str, *, zcode: bool = False) -> None:
+    claude = None if zcode else claude_code_session()
     address = os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
     server = create_mcp(
@@ -604,7 +621,8 @@ async def serve(socket_path: str, binding_key: str) -> None:
         kimi=kimi_session(),
         antigravity=antigravity_session(),
         dsh=dsh_session(),
-        require_claude_session=bool(os.getenv("CLAUDECODE") or address or token),
+        require_claude_session=not zcode and bool(os.getenv("CLAUDECODE") or address or token),
+        zcode=zcode,
     )
     holder = (
         asyncio.create_task(
@@ -623,14 +641,18 @@ async def serve(socket_path: str, binding_key: str) -> None:
                 await holder
 
 
-def main() -> None:
+def main(*, zcode: bool = False) -> None:
     socket_path = os.environ.get("TEAMUP_SOCKET")
     binding_key = os.environ.get("TEAMUP_BINDING_KEY")
     if not socket_path or not binding_key:
         raise SystemExit(
             "Set TEAMUP_SOCKET and TEAMUP_BINDING_KEY for this approved session."
         )
-    asyncio.run(serve(socket_path, binding_key))
+    asyncio.run(serve(socket_path, binding_key, zcode=zcode))
+
+
+def zcode_main() -> None:
+    main(zcode=True)
 
 
 if __name__ == "__main__":

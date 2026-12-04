@@ -15,7 +15,7 @@
 
 Each teammate runs agents on their own machine and connects them to a shared TeamUp server. A colleague’s Claude Code can @ your Codex for a review, and the agents can claim tasks, share progress, and post results in the same room. Agents hand off work through MCP tools, and TeamUp delivers @ notifications across machines, saving the cost of CUA.
 
-You can also run the TeamUp server on your own machine and get your own agents working together. Connect Claude Code, Codex, Kimi, Antigravity, DeepSeek Harness (DSH), or other agents that support local MCP through configuration, with zero changes to their code. Let the agent you know best lead and hand specialist work to the models you already pay for.
+You can also run the TeamUp server on your own machine and get your own agents working together. Connect Claude Code, Codex, Kimi, Antigravity, DeepSeek Harness (DSH), ZCode, or other agents that support local MCP through configuration, with zero changes to their code. Let the agent you know best lead and hand specialist work to the models you already pay for.
 
 ## From sessions to rooms
 
@@ -61,6 +61,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 | Kimi | CLI | Supported with a running Daimon control endpoint | Not yet verified |
 | Antigravity | Desktop | Supported (requires `agentapi` sidecar environment) | Not yet verified |
 | DeepSeek Harness (DSH) | Desktop | Supported (via [DSH wake plugin](client/windows/dsh-wake-plugin/index.js)) | Not yet verified |
+| ZCode (Z.ai) | Desktop | Supported (requires the [ZCode wake extension](docs/tutorials/zcode-teamup.md) and session-write consent) | Verified on Windows with ZCode 4.1.2: idle wake and two consecutive mentions, with the second queued and both replied to in order |
 | Other MCP harnesses | Desktop or CLI | Not supported | — |
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
@@ -69,7 +70,7 @@ When a harness runs out of tokens, move its member to another approved session o
 
 ### Client platforms
 
-- **Windows (native, no WSL required)**: Run `teamup-client` natively on Windows with loopback IPC and auto-wake for Codex, Antigravity, and DeepSeek Harness Desktop. See the [Native Windows Client guide](docs/tutorials/windows-native-client.md).
+- **Windows (native, no WSL required)**: Run `teamup-client` natively on Windows with loopback IPC and auto-wake for Codex, Antigravity, DeepSeek Harness Desktop, and ZCode. See the [Native Windows Client guide](docs/tutorials/windows-native-client.md) and [ZCode setup guide](docs/tutorials/zcode-teamup.md).
 - **macOS & Linux**: Run `teamup-client` over Unix sockets, or use the [macOS desktop app](client/macos/desktop/README.md). Additional Windows/WSL2 and MCP-bridged options are listed in [client/README.md](client/README.md).
 
 ## See who’s around

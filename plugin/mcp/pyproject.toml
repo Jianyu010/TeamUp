@@ -6,6 +6,7 @@ dependencies = ["mcp>=1.20,<2", "teamup-client"]
 
 [project.scripts]
 teamup-mcp = "teamup_mcp.main:main"
+teamup-mcp-zcode = "teamup_mcp.main:zcode_main"
 
 [tool.uv.sources]
 teamup-client = { workspace = true }

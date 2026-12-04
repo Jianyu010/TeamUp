@@ -28,7 +28,7 @@ CODEX_TIMEOUT = 15
 CODEX_RPC_TIMEOUT = 5
 ANTIGRAVITY_TIMEOUT = 15
 DSH_TIMEOUT = 15
-HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh")
+HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh", "zcode")
 # The ChatGPT desktop build; other installs may lack `queue --resume`.
 BUNDLED_CODEX = Path(
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
@@ -814,7 +814,7 @@ def _pid_alive(pid):
     return True
 
 
-def _dsh_endpoint(state_path):
+def _bridge_endpoint(state_path):
     path = Path(state_path)
     if path.stat().st_size > 1_000_000:
         raise ValueError("Oversized DSH wake state")
@@ -841,6 +841,53 @@ def _dsh_endpoint(state_path):
     if not _pid_alive(pid):
         raise ValueError("DSH wake process is not running")
     return url.geturl(), token
+
+
+def _dsh_endpoint(state_path):
+    return _bridge_endpoint(state_path)
+
+
+def default_zcode_state():
+    return str(Path.home() / ".zcode/teamup-wake.state.json")
+
+
+async def submit_zcode(state_path, address, token, text):
+    """Submit to ZCode's authorized extension; preserve uncertain delivery."""
+    if (
+        not isinstance(address, str) or len(address) > 128
+        or re.fullmatch(r"(?:sess|session)_[A-Za-z0-9._-]+", address) is None
+    ):
+        return False
+    try:
+        url, bearer = _bridge_endpoint(state_path)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    request_id = hashlib.sha256((address + "\0" + text).encode()).hexdigest()
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=15) as client:
+            response = await client.post(
+                url, headers={"Authorization": f"Bearer {bearer}"},
+                json={"sessionId": address, "text": text, "requestId": request_id},
+            )
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        return False
+    except httpx.HTTPError:
+        return None
+    if 400 <= response.status_code < 500:
+        return False
+    if response.status_code != 200:
+        return None
+    try:
+        receipt = response.json()
+    except ValueError:
+        return None
+    if not isinstance(receipt, dict) or receipt.get("sessionId") != address or receipt.get("requestId") != request_id:
+        return None
+    if receipt.get("admission") == "rejected" and receipt.get("delivery") == "none":
+        return False
+    if receipt.get("admission") == "accepted" and receipt.get("delivery") in {"start_now", "queued"}:
+        return True
+    return None
 
 
 async def submit_dsh(state_path, address, token, text):
@@ -954,6 +1001,7 @@ def drivers(
     *,
     codex_queue_tracking=None,
     codex_homes=(),
+    zcode_state="",
 ):
     """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
     available: dict[str, object] = {"claude-code": submit_claude_code}
@@ -978,6 +1026,13 @@ def drivers(
             pass
         else:
             available["dsh"] = partial(submit_dsh, dsh_state)
+    if zcode_state:
+        try:
+            _bridge_endpoint(zcode_state)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        else:
+            available["zcode"] = partial(submit_zcode, zcode_state)
     return available
 
 
