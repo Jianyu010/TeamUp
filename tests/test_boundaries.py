@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "teamup_server": ROOT / "server/src/teamup_server",
     "teamup_client": ROOT / "client/shared/src/teamup_client",
+    "teamup_harnesses": ROOT / "client/shared/harnesses/teamup_harnesses",
     "teamup_mcp": ROOT / "plugin/mcp/src/teamup_mcp",
 }
 
@@ -33,10 +34,28 @@ def test_production_imports_follow_published_package_boundaries():
             for imported in imports(path, directory):
                 target, _, _ = imported.partition(".")
                 if target in PACKAGES and target != package:
-                    assert package == "teamup_mcp" and (
-                        imported == "teamup_client.ipc"
-                        or imported.startswith("teamup_client.ipc.")
-                    ), (path, imported)
+                    allowed = (
+                        (
+                            package == "teamup_mcp"
+                            and (
+                                imported == "teamup_client.ipc"
+                                or imported.startswith("teamup_client.ipc.")
+                            )
+                        )
+                        or (
+                            package == "teamup_client"
+                            and path == directory / "main.py"
+                            and target == "teamup_harnesses"
+                        )
+                        or (
+                            package == "teamup_harnesses"
+                            and (
+                                imported == "teamup_client.wake_driver"
+                                or imported.startswith("teamup_client.wake_driver.")
+                            )
+                        )
+                    )
+                    assert allowed, (path, imported)
                 if target == "sqlite3" and package == "teamup_server":
                     assert (
                         path.stem in {"collaboration", "_room_changes"}

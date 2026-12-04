@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from test_loop import (
     tool,
     wait_for,
 )
+
+from tests._source import CLIENT_PYTHONPATH
 
 
 class FakeClaudeCode:
@@ -78,7 +81,7 @@ class InstallDeveloper(Developer):
         result = subprocess.run(
             [sys.executable, "-m", "teamup_client.main", *args],
             cwd=ROOT,
-            env=os.environ | {"PYTHONPATH": str(ROOT / "client/shared/src")},
+            env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
             capture_output=True,
             text=True,
             check=False,
@@ -96,6 +99,24 @@ async def until(predicate, timeout=8):
         while not (value := predicate()):
             await asyncio.sleep(0.05)
     return value
+
+
+def harness_states(developer):
+    path = developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+        return dict(db.execute("SELECT message_id, harness_state FROM notices"))
+
+
+async def register_sender(sender, room_name):
+    owner = await tool(
+        sender, "register", name="Backend",
+        description="Owns backend behavior and service handoffs.",
+    )
+    room = await tool(sender, "create_room", name=room_name)
+    room_id = room["room_id"]
+    board = await tool(sender, "get_board", room_id=room_id)
+    await tool(sender, "ack_board", room_id=room_id, version=board["version"])
+    return owner, room_id
 
 
 async def run_wake(root, port):

@@ -16,9 +16,9 @@ if sys.platform != "win32":
     import fcntl
 
 from ._connection import SSHSettings
-from ._harness import HARNESS_KINDS
 from ._local import LocalError, lock_endpoint, private_file
 from ._protocol import decode_json, is_secret, is_string, is_uuid
+from .wake_driver import HARNESS_KINDS
 
 
 class ConfigError(Exception):

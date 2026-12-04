@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from teamup_client import _harness
+from teamup_harnesses import dsh
 
 DSH_SESSION_ID = "152ad3a8-7be4-4330-9753-8a969e72d752"
 TOKEN = "private-dsh-wake-control-token-example"
@@ -33,20 +33,20 @@ def _write_state(path: Path, port: int, **overrides) -> str:
 def test_dsh_driver_rejects_invalid_addresses_and_remote_endpoints(tmp_path):
     state_file = _write_state(tmp_path / "teamup-wake.state.json", 9)
     for bad_id in ("", "--help", "../escape", "a b", "session/1"):
-        assert asyncio.run(_harness.submit_dsh(state_file, bad_id, None, "hi")) is False
+        assert asyncio.run(dsh.submit_dsh(state_file, bad_id, None, "hi")) is False
 
     remote = _write_state(
         tmp_path / "remote.json",
         9,
         url="http://example.com:9/wake",
     )
-    assert asyncio.run(_harness.submit_dsh(remote, DSH_SESSION_ID, None, "hi")) is False
+    assert asyncio.run(dsh.submit_dsh(remote, DSH_SESSION_ID, None, "hi")) is False
     for bad_pid in (0, -1, 10**20):
         bad_pid_state = _write_state(tmp_path / f"bad-pid-{bad_pid}.json", 9, pid=bad_pid)
-        assert asyncio.run(_harness.submit_dsh(bad_pid_state, DSH_SESSION_ID, None, "hi")) is False
-    assert asyncio.run(_harness.submit_dsh("", DSH_SESSION_ID, None, "hi")) is False
+        assert asyncio.run(dsh.submit_dsh(bad_pid_state, DSH_SESSION_ID, None, "hi")) is False
+    assert asyncio.run(dsh.submit_dsh("", DSH_SESSION_ID, None, "hi")) is False
     assert (
-        asyncio.run(_harness.submit_dsh(str(tmp_path / "missing.json"), DSH_SESSION_ID, None, "hi"))
+        asyncio.run(dsh.submit_dsh(str(tmp_path / "missing.json"), DSH_SESSION_ID, None, "hi"))
         is False
     )
 
@@ -83,15 +83,15 @@ def test_dsh_driver_submits_and_handles_errors_and_timeouts(tmp_path, monkeypatc
     thread.start()
     try:
         state_file = _write_state(tmp_path / "teamup-wake.state.json", port)
-        assert asyncio.run(_harness.submit_dsh(state_file, DSH_SESSION_ID, None, "hello dsh")) is True
+        assert asyncio.run(dsh.submit_dsh(state_file, DSH_SESSION_ID, None, "hello dsh")) is True
         assert received == [{"sessionId": DSH_SESSION_ID, "text": "hello dsh"}]
 
         mode["behavior"] = "not_found"
-        assert asyncio.run(_harness.submit_dsh(state_file, DSH_SESSION_ID, None, "hello")) is False
+        assert asyncio.run(dsh.submit_dsh(state_file, DSH_SESSION_ID, None, "hello")) is False
 
         mode["behavior"] = "timeout"
-        monkeypatch.setattr(_harness, "DSH_TIMEOUT", 0.05)
-        assert asyncio.run(_harness.submit_dsh(state_file, DSH_SESSION_ID, None, "hello")) is None
+        monkeypatch.setattr(dsh, "DSH_TIMEOUT", 0.05)
+        assert asyncio.run(dsh.submit_dsh(state_file, DSH_SESSION_ID, None, "hello")) is None
     finally:
         server.shutdown()
         thread.join(timeout=5)
@@ -167,7 +167,7 @@ setInterval(() => {{}}, 10000);
         assert state_path.exists()
 
         ok = asyncio.run(
-            _harness.submit_dsh(
+            dsh.submit_dsh(
                 str(state_path), DSH_SESSION_ID, None, "Hello DSH Desktop session!"
             )
         )

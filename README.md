@@ -59,7 +59,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 | Codex | CLI | Supported | Queue command verified; TeamUp delivery not yet verified |
 | Kimi | Desktop | Supported | Verified on Kimi Desktop 3.2.29: a dedicated idle conversation started a turn and replied |
 | Kimi | CLI | Supported with a running Daimon control endpoint | Not yet verified |
-| Antigravity | Desktop | Supported (requires `agentapi` sidecar environment) | Not yet verified |
+| Antigravity | Desktop | Supported (requires `agentapi` sidecar environment) | [Verified on macOS](docs/modules/antigravity-wake.md#observed-on-macos): an idle conversation starts a turn |
 | DeepSeek Harness (DSH) | Desktop | Supported (via [DSH wake plugin](client/windows/dsh-wake-plugin/index.js)) | Not yet verified |
 | Other MCP harnesses | Desktop or CLI | Not supported | — |
 

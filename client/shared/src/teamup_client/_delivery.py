@@ -17,15 +17,20 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
-from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakValueDictionary
 
-from ._binding_types import BindingTransition, BindingView, DisplacedNotice, WakeTarget
+from ._binding_types import (
+    BindingTransition,
+    BindingView,
+    DispatchKey,
+    DisplacedNotice,
+    Lease,
+    WakeTarget,
+)
 from ._catch_up import Contact, select_rooms
 from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
-from ._harness import CodexObservation, displaced_prompt, wake_prompt
-from ._notices import CodexSlot
+from ._notices import DispatchSlot
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_control_notices import (
     LEADER_KINDS,
@@ -36,7 +41,16 @@ from ._room_control_notices import (
 )
 from ._upstream import unavailable
 from ._wake_batch import MAX_MENTIONS, BatchBuilder, WakeBatch, WakeMention
+from ._wake_prompt import displaced_prompt, wake_prompt
 from .ipc import ClientError
+from .wake_driver import (
+    BatchWakeDriver,
+    EditableBatchWakeDriver,
+    TrackedWakeDriver,
+    WakeDriver,
+    WakeObservation,
+    wake_input_digest,
+)
 
 if TYPE_CHECKING:
     from ._binding_types import DeliverySession
@@ -64,7 +78,7 @@ class _ConcurrentHandling:
         )
 
 
-def _observed_revision(slot: CodexSlot, observation: CodexObservation) -> str | None:
+def _observed_revision(slot: DispatchSlot, observation: WakeObservation) -> str | None:
     digests = (observation.digest, observation.digest_without_final_lf)
     confirmed = slot.confirmed is not None and slot.confirmed[1] in digests
     candidate = slot.candidate is not None and slot.candidate[1] in digests
@@ -87,7 +101,7 @@ class DeliveryManager:
         notices: Any,
         notice_output: Any,
         notifier: Any,
-        drivers: dict[str, Any],
+        drivers: dict[str, WakeDriver],
         *,
         transport_ready: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.time,
@@ -111,10 +125,10 @@ class DeliveryManager:
         self._contacts: dict[str, Contact] = {}
         self._name_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._room_retries: dict[str, dict[str, float]] = {}
-        self._dispatch_locks: WeakValueDictionary[str, asyncio.Lock] = (
+        self._dispatch_locks: WeakValueDictionary[DispatchKey, asyncio.Lock] = (
             WeakValueDictionary()
         )
-        self._batch_checks: dict[str, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
+        self._batch_checks: dict[DispatchKey, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
         self._sync_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._background_tasks: set[asyncio.Task] = set()
 
@@ -194,7 +208,7 @@ class DeliveryManager:
         target = self._bindings.wake_target(session.identity)
         if target is not None:
             if target.lease is not None:
-                self._batch_checks.pop(target.lease.address, None)
+                self._batch_checks.pop(target.lease.dispatch_key, None)
             self._invalidate_sync(target.scope)
             session.harness_changed.set()
 
@@ -212,8 +226,8 @@ class DeliveryManager:
         lease = target.lease
         if lease is None:
             return
-        async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
-            slot = self._notices.codex_slot(lease.address)
+        async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
+            slot = self._notices.dispatch_slot(lease.dispatch_key)
             if slot is not None and (slot.scope, slot.epoch) == (
                 target.scope,
                 target.binding_epoch,
@@ -237,16 +251,18 @@ class DeliveryManager:
         lease = displaced.lease
         if lease is None:
             return
-        if lease.kind == "codex":
-            async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
-                slot = self._notices.codex_slot(lease.address)
+        driver = self._drivers.get(lease.kind)
+        if driver is None:
+            return
+        if getattr(driver, "delivery_mode", "steer") == "queue":
+            async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
+                slot = self._notices.dispatch_slot(lease.dispatch_key)
                 if slot and slot.scope == displaced.scope and slot.epoch < new_epoch:
                     # The successor already revoked the old credential. Retract at
                     # the harness only, without touching the successor's Server slot.
-                    driver = self._drivers.get(lease.kind)
                     with suppress(OSError, ClientError, TimeoutError):
                         if slot.kind == "mention-batch":
-                            await self._retract_displaced_batch(driver, lease.address, slot)
+                            await self._retract_displaced_batch(driver, lease, slot)
                         else:
                             outcome = await self._inspect_single_slot(
                                 driver, lease.address, slot, retract=True
@@ -255,13 +271,12 @@ class DeliveryManager:
                                 state = (
                                     "waiting" if outcome == "retracted" else "submitted"
                                 )
-                                self._notices.clear_codex_slot(
-                                    lease.address, slot, state
+                                self._notices.clear_dispatch_slot(
+                                    lease.dispatch_key, slot, state
                                 )
-        driver_key = "codex-notice" if lease.kind == "codex" else lease.kind
-        driver = self._drivers.get(driver_key)
-        if driver is None:
-            return
+            driver = getattr(driver, "submit_notice", None)
+            if driver is None:
+                return
         prompt = displaced_prompt(
             displaced.member_name,
             displaced.member_id,
@@ -272,20 +287,25 @@ class DeliveryManager:
         with suppress(Exception):
             await driver(lease.address, lease.token, prompt)
 
-    async def _retract_displaced_batch(self, driver, address: str, slot: CodexSlot) -> None:
+    async def _retract_displaced_batch(
+        self, driver: WakeDriver, lease: Lease, slot: DispatchSlot
+    ) -> None:
         inspector = getattr(driver, "inspect_batch", None)
         if inspector is None:
             return
-        observation = await inspector(address, slot.marker, slot.submission_id, retract=True)
-        self._batch_checks.pop(address, None)
+        observation = await inspector(
+            lease.address, slot.marker, slot.submission_id, retract=True
+        )
+        dispatch_key = lease.dispatch_key
+        self._batch_checks.pop(dispatch_key, None)
         if observation.status == "retracted":
-            self._notices.clear_codex_slot(address, slot, "waiting")
+            self._notices.clear_dispatch_slot(dispatch_key, slot, "waiting")
         elif observation.status == "completed":
             revision = _observed_revision(slot, observation)
             if revision == "candidate":
-                slot = self._notices.confirm_codex_batch(address, slot, "submitted")
+                slot = self._notices.confirm_batch(dispatch_key, slot, "submitted")
             if revision is not None and slot is not None:
-                self._notices.clear_codex_slot(address, slot, "submitted")
+                self._notices.clear_dispatch_slot(dispatch_key, slot, "submitted")
 
     async def deliver_departure(
         self, session: DeliverySession, room_id: str, event_id: int
@@ -631,27 +651,29 @@ class DeliveryManager:
 
     def wake_unconfirmed(self, identity: tuple[str, str]) -> bool:
         target = self._bindings.wake_target(identity)
-        if target is None or target.lease is None or target.lease.kind != "codex":
+        if target is None or target.lease is None:
             return False
-        slot = self._notices.codex_slot(target.lease.address)
+        slot = self._notices.dispatch_slot(target.lease.dispatch_key)
         return (
             slot is not None and slot.unresolved_since is not None
             and slot.phase in ("submitting", "in_flight", "queued")
             and self._clock() - slot.unresolved_since >= WAKE_UNCONFIRMED_SECONDS
         )
 
-    def _keep_codex_slot(self, address: str, slot: CodexSlot, status: str = "ambiguous") -> bool:
+    def _keep_dispatch_slot(
+        self, dispatch_key: DispatchKey, slot: DispatchSlot, status: str = "ambiguous"
+    ) -> bool:
         since = slot.unresolved_since
         if status in ("queued", "in_progress"):
             since = None
         elif since is None:
             since = self._clock()
         if since != slot.unresolved_since:
-            self._notices.note_codex_wait(address, slot, since)
+            self._notices.note_dispatch_wait(dispatch_key, slot, since)
         return True
 
     async def _wake_attempt(
-        self, target: WakeTarget, slot: CodexSlot, action: str
+        self, target: WakeTarget, slot: DispatchSlot, action: str
     ) -> None:
         receipt = await self._upstream.request(
             "POST",
@@ -667,7 +689,7 @@ class DeliveryManager:
             raise unavailable()
 
     async def _wake_batch_attempt(
-        self, target: WakeTarget, slot: CodexSlot, action: str
+        self, target: WakeTarget, slot: DispatchSlot, action: str
     ) -> None:
         coordinates = {"batch_number": slot.attempt, "revision": slot.batch_revision}
         body: dict[str, Any] = {
@@ -683,11 +705,11 @@ class DeliveryManager:
             raise unavailable()
 
     async def _finish_batch(
-        self, target: WakeTarget, slot: CodexSlot, state: str
+        self, target: WakeTarget, slot: DispatchSlot, state: str
     ) -> None:
         assert target.lease is not None
-        address = target.lease.address
-        if not self._notices.update_codex_slot(address, slot, state):
+        dispatch_key = target.lease.dispatch_key
+        if not self._notices.update_dispatch_slot(dispatch_key, slot, state):
             return
         if (slot.scope, slot.epoch) == (target.scope, target.binding_epoch):
             try:
@@ -696,11 +718,11 @@ class DeliveryManager:
                 if exc.code != "not_found":
                     raise
                 # An older Server restored from before the feature has no batch to finish.
-        self._batch_checks.pop(address, None)
-        self._notices.clear_codex_slot(address, slot, state)
+        self._batch_checks.pop(dispatch_key, None)
+        self._notices.clear_dispatch_slot(dispatch_key, slot, state)
 
     async def _reconcile_batch(
-        self, target: WakeTarget, slot: CodexSlot, *, retract: bool
+        self, target: WakeTarget, slot: DispatchSlot, *, retract: bool
     ) -> bool:
         assert target.lease is not None
         lease = target.lease
@@ -710,7 +732,7 @@ class DeliveryManager:
             return False
         inspector = getattr(self._drivers.get(lease.kind), "inspect_batch", None)
         if inspector is None:
-            return self._keep_codex_slot(lease.address, slot)
+            return self._keep_dispatch_slot(lease.dispatch_key, slot)
         observation = await inspector(
             lease.address, slot.marker, slot.submission_id, retract=retract
         )
@@ -723,11 +745,11 @@ class DeliveryManager:
             # An observer may miss a turn that was just steered. Never release a
             # different submission in the gap between queue and turn reads.
             if slot.phase == "queued":
-                self._notices.update_codex_slot(lease.address, slot, "in_flight")
-            return self._keep_codex_slot(lease.address, slot)
+                self._notices.update_dispatch_slot(lease.dispatch_key, slot, "in_flight")
+            return self._keep_dispatch_slot(lease.dispatch_key, slot)
         if revision == "candidate":
-            slot = self._notices.confirm_codex_batch(
-                lease.address, slot, "submitted" if status == "completed" else status,
+            slot = self._notices.confirm_batch(
+                lease.dispatch_key, slot, "submitted" if status == "completed" else status,
                 submission_id,
             )
             if slot is None:
@@ -735,7 +757,7 @@ class DeliveryManager:
         elif status == "queued" and slot.candidate is not None and not slot.candidate_writing:
             # The server reserve may have run, but the harness update could not
             # have started. Keep the fencing revision for the next candidate.
-            self._notices.discard_codex_batch_candidate(lease.address, slot)
+            self._notices.discard_batch_candidate(lease.dispatch_key, slot)
         if status == "completed":
             await self._finish_batch(target, slot, "submitted")
             return False
@@ -751,17 +773,17 @@ class DeliveryManager:
             return False
         phase = "queued" if status == "queued" else "in_flight"
         if slot.phase != phase or (submission_id is not None and slot.submission_id is None):
-            self._notices.update_codex_slot(lease.address, slot, phase, submission_id)
-        return self._keep_codex_slot(lease.address, slot, status)
+            self._notices.update_dispatch_slot(lease.dispatch_key, slot, phase, submission_id)
+        return self._keep_dispatch_slot(lease.dispatch_key, slot, status)
 
     async def _finish_slot(
-        self, target: WakeTarget, slot: CodexSlot, state: str
+        self, target: WakeTarget, slot: DispatchSlot, state: str
     ) -> None:
         # Persist the known outcome before sending the idempotent release. A
         # restart can retry the receipt without sending the prompt a second time.
         assert target.lease is not None
-        address = target.lease.address
-        if not self._notices.update_codex_slot(address, slot, state):
+        dispatch_key = target.lease.dispatch_key
+        if not self._notices.update_dispatch_slot(dispatch_key, slot, state):
             return
         if slot.server_tracked and (slot.scope, slot.epoch) == (
             target.scope,
@@ -773,9 +795,9 @@ class DeliveryManager:
             except ClientError as exc:
                 if exc.code != "not_found":
                     raise
-        self._notices.clear_codex_slot(address, slot, state)
+        self._notices.clear_dispatch_slot(dispatch_key, slot, state)
 
-    async def _inspect_single_slot(self, driver, address: str, slot: CodexSlot, *, retract: bool) -> str:
+    async def _inspect_single_slot(self, driver, address: str, slot: DispatchSlot, *, retract: bool) -> str:
         inspector = getattr(driver, "inspect_in_flight", None)
         if inspector is None:
             return "unsupported"
@@ -785,14 +807,14 @@ class DeliveryManager:
             if notice is not None:
                 message_id = notice.get("message_id")
                 if is_integer(message_id, 1) and f"msg-{message_id} from " in notice["text"]:
-                    control_digest = sha256(wake_text(notice, None).encode()).hexdigest()
+                    control_digest = wake_input_digest(wake_text(notice, None))
         return await inspector(
             address, slot.marker, slot.submission_id, retract=retract,
             control_digest=control_digest,
         )
 
     async def _reconcile_slot(
-        self, target: WakeTarget, slot: CodexSlot, *, retract: bool = False
+        self, target: WakeTarget, slot: DispatchSlot, *, retract: bool = False
     ) -> bool:
         """Return whether the physical thread still has an outstanding TeamUp input."""
         if slot.kind == "mention-batch":
@@ -847,7 +869,7 @@ class DeliveryManager:
                     target.member_token,
                 )
             except (ClientError, OSError):
-                return self._keep_codex_slot(target.lease.address, slot)
+                return self._keep_dispatch_slot(target.lease.dispatch_key, slot)
             mention_handled = (
                 receipt.get("event_id") == slot.event_id
                 and receipt.get("handled") is True
@@ -860,23 +882,23 @@ class DeliveryManager:
         ):
             await self._finish_slot(target, slot, "submitted")
             return False
-        return self._keep_codex_slot(target.lease.address, slot, status)
+        return self._keep_dispatch_slot(target.lease.dispatch_key, slot, status)
 
     async def _settle_in_flight(self, session: DeliverySession) -> bool:
         target = self._bindings.wake_target(session.identity)
         if target is None or target.lease is None:
             return False
-        address = target.lease.address
-        if self._notices.codex_slot(address) is None:
+        dispatch_key = target.lease.dispatch_key
+        if self._notices.dispatch_slot(dispatch_key) is None:
             return False
-        async with self._dispatch_locks.setdefault(address, asyncio.Lock()):
-            slot = self._notices.codex_slot(address)
+        async with self._dispatch_locks.setdefault(dispatch_key, asyncio.Lock()):
+            slot = self._notices.dispatch_slot(dispatch_key)
             return slot is not None and await self._reconcile_slot(target, slot)
 
     async def _submit(
         self,
         target: WakeTarget,
-        driver,
+        driver: WakeDriver,
         kind: str,
         event_id: int,
         text: str,
@@ -887,7 +909,7 @@ class DeliveryManager:
         """Serialize every external work submission against hold, including control prompts."""
         assert target.lease is not None
         lease = target.lease
-        async with self._dispatch_locks.setdefault(lease.address, asyncio.Lock()):
+        async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
             if not self._can_submit(target) or not permitted():
                 return "waiting"
             if getattr(driver, "delivery_mode", "steer") != "queue":
@@ -901,8 +923,8 @@ class DeliveryManager:
                     else ("submitted" if accepted else "failed")
                 )
 
-            slot = self._notices.begin_codex_slot(
-                lease.address,
+            slot = self._notices.begin_dispatch_slot(
+                lease.dispatch_key,
                 target.scope,
                 target.binding_epoch,
                 kind,
@@ -917,7 +939,7 @@ class DeliveryManager:
                 except ClientError as exc:
                     if exc.code in ("not_found", "wake_in_flight", "binding_changed"):
                         state = "failed" if exc.code == "not_found" else "waiting"
-                        self._notices.clear_codex_slot(lease.address, slot, state)
+                        self._notices.clear_dispatch_slot(lease.dispatch_key, slot, state)
                         return "busy" if state == "waiting" else state
                     raise
             if not self._can_submit(target) or not permitted():
@@ -926,37 +948,39 @@ class DeliveryManager:
             control_digest = None
             if kind == "control":
                 text += f"\n\n[TeamUp wake reference: {slot.marker}]"
-                control_digest = sha256(text.encode()).hexdigest()
-            if not self._notices.update_codex_slot(
-                lease.address, slot, "submitting", control_digest=control_digest,
+                control_digest = wake_input_digest(text)
+            if not self._notices.update_dispatch_slot(
+                lease.dispatch_key, slot, "submitting", control_digest=control_digest,
             ):
                 return "waiting"
             self._mark_attempt(target, kind, event_id)
-            result = await driver.submit_tracked(lease.address, slot.marker, text)
+            result = await cast(TrackedWakeDriver, driver).submit_tracked(
+                lease.address, slot.marker, text
+            )
             status = result.get("status")
             if status == "untracked_notice" and kind == "catch-up":
-                self._notices.clear_codex_slot(lease.address, slot, "waiting")
+                self._notices.clear_dispatch_slot(lease.dispatch_key, slot, "waiting")
                 return "skipped"
             if status == "busy" or status == "failed":
                 await self._finish_slot(
                     target, slot, "waiting" if status == "busy" else "failed"
                 )
                 return status
-            self._notices.update_codex_slot(
-                lease.address, slot, "in_flight", result.get("submission_id")
+            self._notices.update_dispatch_slot(
+                lease.dispatch_key, slot, "in_flight", result.get("submission_id")
             )
             return "in_flight"
 
     async def _submit_new_batch(
-        self, target: WakeTarget, driver, batch: WakeBatch, notices: list[dict]
+        self, target: WakeTarget, driver: BatchWakeDriver, batch: WakeBatch, notices: list[dict]
     ) -> str:
         assert target.lease is not None
-        address = target.lease.address
-        async with self._dispatch_locks.setdefault(address, asyncio.Lock()):
+        dispatch_key = target.lease.dispatch_key
+        async with self._dispatch_locks.setdefault(dispatch_key, asyncio.Lock()):
             if not self._batch_permitted(target, notices):
                 return "waiting"
-            slot = self._notices.begin_codex_slot(
-                address, target.scope, target.binding_epoch, "mention-batch",
+            slot = self._notices.begin_dispatch_slot(
+                dispatch_key, target.scope, target.binding_epoch, "mention-batch",
                 batch.event_ids[0], True, (batch.event_ids, batch.digest),
             )
             if slot is None:
@@ -965,22 +989,22 @@ class DeliveryManager:
                 await self._wake_batch_attempt(target, slot, "reserve")
             except ClientError as exc:
                 if exc.code in ("not_found", "board_ack_required", "forbidden"):
-                    self._notices.clear_codex_slot(address, slot, "waiting")
+                    self._notices.clear_dispatch_slot(dispatch_key, slot, "waiting")
                     return "fallback"
                 if exc.code in ("wake_in_flight", "binding_changed"):
-                    self._notices.clear_codex_slot(address, slot, "waiting")
+                    self._notices.clear_dispatch_slot(dispatch_key, slot, "waiting")
                     return "busy"
                 raise
             if not self._batch_permitted(target, notices):
                 await self._finish_batch(target, slot, "waiting")
                 return "waiting"
             def start_batch_write() -> bool:
-                return self._batch_permitted(target, notices) and self._notices.update_codex_slot(
-                    address, slot, "submitting"
+                return self._batch_permitted(target, notices) and self._notices.update_dispatch_slot(
+                    dispatch_key, slot, "submitting"
                 )
 
             result = await driver.submit_batch(
-                address, slot.marker, batch.text,
+                target.lease.address, slot.marker, batch.text,
                 permitted=start_batch_write,
             )
             status = result["status"]
@@ -988,11 +1012,11 @@ class DeliveryManager:
                 await self._finish_batch(target, slot, "waiting")
                 return "fallback" if status == "unsupported" else status
             if status == "in_flight":
-                confirmed = self._notices.confirm_codex_batch(
-                    address, slot, "in_flight", result["submission_id"]
+                confirmed = self._notices.confirm_batch(
+                    dispatch_key, slot, "in_flight", result["submission_id"]
                 )
                 if confirmed is not None and batch.full:
-                    self._notices.seal_codex_batch(address, confirmed)
+                    self._notices.seal_batch(dispatch_key, confirmed)
             return "in_flight"
 
     def _batch_permitted(self, target: WakeTarget, notices: list[dict]) -> bool:
@@ -1013,9 +1037,9 @@ class DeliveryManager:
         driver = self._drivers.get(lease.kind)
         if driver is None or not getattr(driver, "batch_updates_available", False):
             return
-        address = lease.address
-        async with self._dispatch_locks.setdefault(address, asyncio.Lock()):
-            slot = self._notices.codex_slot(address)
+        dispatch_key = lease.dispatch_key
+        async with self._dispatch_locks.setdefault(dispatch_key, asyncio.Lock()):
+            slot = self._notices.dispatch_slot(dispatch_key)
             if (
                 slot is None or slot.kind != "mention-batch" or not slot.submission_id
                 or (slot.scope, slot.epoch) != (target.scope, target.binding_epoch)
@@ -1024,7 +1048,6 @@ class DeliveryManager:
             ):
                 return
             sent = slot.confirmed[0]
-            threshold = 1 << len(sent).bit_length()
             if (
                 not pending or pending[0]["event_id"] <= sent[-1]
                 or len(sent) == MAX_MENTIONS
@@ -1036,26 +1059,25 @@ class DeliveryManager:
                 slot.marker, slot.batch_revision,
                 tuple(notice["event_id"] for notice in pending[:MAX_MENTIONS]),
             )
-            previous = self._batch_checks.get(address)
+            previous = self._batch_checks.get(dispatch_key)
             now = time.monotonic()
             if previous is not None and previous[0] == key and now - previous[1] < 8:
                 return
-            self._batch_checks[address] = (key, now)
+            self._batch_checks[dispatch_key] = (key, now)
             prior = self._notices.batch_notices(target.scope, target.binding_epoch, sent)
             if tuple(notice["event_id"] for notice in prior) != sent:
                 return
             batch, selected = await self._build_batch(target, session, prior + pending)
             if batch.full and batch.event_ids == sent:
-                self._notices.seal_codex_batch(address, slot)
+                self._notices.seal_batch(dispatch_key, slot)
                 return
             if (
-                batch.event_ids[:len(sent)] != sent or len(batch.event_ids) <= len(sent)
-                or (not batch.full and len(batch.event_ids) < threshold)
+                not batch.can_extend(sent)
                 or not self._batch_permitted(target, selected)
             ):
                 return
-            candidate = self._notices.stage_codex_batch(
-                address, slot, batch.event_ids, batch.digest
+            candidate = self._notices.stage_batch(
+                dispatch_key, slot, batch.event_ids, batch.digest
             )
             if candidate is None:
                 return
@@ -1067,28 +1089,28 @@ class DeliveryManager:
                     "binding_changed", "wake_in_flight",
                 ):
                     raise
-                self._notices.discard_codex_batch_candidate(address, candidate)
+                self._notices.discard_batch_candidate(dispatch_key, candidate)
                 return
             if not self._batch_permitted(target, selected):
-                self._notices.discard_codex_batch_candidate(address, candidate)
+                self._notices.discard_batch_candidate(dispatch_key, candidate)
                 return
             def start_update_write() -> bool:
-                return self._batch_permitted(target, selected) and self._notices.mark_codex_batch_writing(
-                    address, candidate
+                return self._batch_permitted(target, selected) and self._notices.mark_batch_writing(
+                    dispatch_key, candidate
                 )
 
-            status = await driver.update_batch(
-                address, slot.marker, slot.submission_id, batch.text,
+            status = await cast(EditableBatchWakeDriver, driver).update_batch(
+                lease.address, slot.marker, slot.submission_id, batch.text,
                 permitted=start_update_write,
             )
             if status == "updated":
-                confirmed = self._notices.confirm_codex_batch(address, candidate, "queued")
+                confirmed = self._notices.confirm_batch(dispatch_key, candidate, "queued")
                 if confirmed is not None and batch.full:
-                    self._notices.seal_codex_batch(address, confirmed)
+                    self._notices.seal_batch(dispatch_key, confirmed)
             elif status in ("unsupported", "blocked"):
-                self._notices.discard_codex_batch_candidate(address, candidate)
+                self._notices.discard_batch_candidate(dispatch_key, candidate)
                 if status == "unsupported":
-                    self._notices.seal_codex_batch(address, candidate)
+                    self._notices.seal_batch(dispatch_key, candidate)
 
     def _can_submit(self, target: WakeTarget) -> bool:
         if self._held(target.scope):
@@ -1150,7 +1172,7 @@ class DeliveryManager:
                             else:
                                 state, _ = await self._hand_off(token, session, notice)
                             if state == "in_flight":
-                                slot = self._notices.codex_slot(target.lease.address)
+                                slot = self._notices.dispatch_slot(target.lease.dispatch_key)
                                 if slot is not None and slot.kind == "mention-batch":
                                     manifest = slot.confirmed or slot.candidate
                                     dispatched = manifest[0] if manifest else ()
@@ -1180,7 +1202,7 @@ class DeliveryManager:
                     current = self._bindings.wake_target(session.identity)
                     lease = current.lease if current is not None else None
                     if lease is not None and (
-                        busy or self._notices.codex_slot(lease.address)
+                        busy or self._notices.dispatch_slot(lease.dispatch_key)
                     ):
                         try:
                             await asyncio.wait_for(
@@ -1228,12 +1250,14 @@ class DeliveryManager:
         handling_supported = is_integer(profile.get("binding_epoch"), 1)
         if (
             following is not None and handling_supported and profile.get("wake_batches") is True
-            and lease.kind == "codex" and getattr(driver, "batch_tracking_available", False)
+            and getattr(driver, "batch_tracking_available", False)
         ):
             batch, selected = await self._build_batch(
                 target, session, [notice, *following], first=mention
             )
-            state = await self._submit_new_batch(target, driver, batch, selected)
+            state = await self._submit_new_batch(
+                target, cast(BatchWakeDriver, driver), batch, selected
+            )
             if state != "fallback":
                 return state, None
         prompt = wake_prompt(

@@ -1,7 +1,8 @@
-"""Render Codex wakes grouped by room and authorized Board version."""
+"""Render and budget Wake batches grouped by room and authorized Board version."""
 
 from dataclasses import dataclass
-from hashlib import sha256
+
+from .wake_driver import wake_input_digest
 
 MAX_MENTIONS = 64
 # A local estimate of three UTF-8 bytes per token avoids a tokenizer download.
@@ -59,9 +60,18 @@ class WakeBatch:
     text: str
     full: bool
 
+    def can_extend(self, confirmed: tuple[int, ...]) -> bool:
+        count = len(confirmed)
+        next_checkpoint = 1 << count.bit_length()
+        return (
+            self.event_ids[:count] == confirmed
+            and len(self.event_ids) > count
+            and (self.full or len(self.event_ids) >= next_checkpoint)
+        )
+
     @property
     def digest(self) -> str:
-        return sha256(self.text.encode()).hexdigest()
+        return wake_input_digest(self.text)
 
 
 class BatchBuilder:

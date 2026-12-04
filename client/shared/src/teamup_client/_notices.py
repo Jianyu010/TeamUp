@@ -47,7 +47,7 @@ _DELIVERY_COLUMNS = {
     "completed_on_server": "INTEGER NOT NULL DEFAULT 0",
 }
 _FIELDS = ("event_id", "room_id", "message_id", "sender_member_id")
-_CODEX_SLOT_COLUMNS = {
+_DISPATCH_SLOT_COLUMNS = {
     "batch_revision": "INTEGER NOT NULL DEFAULT 0",
     "batch_sealed": "INTEGER NOT NULL DEFAULT 0",
     "candidate_writing": "INTEGER NOT NULL DEFAULT 0",
@@ -66,7 +66,7 @@ def _decode_manifest(text: str | None) -> BatchManifest | None:
     return tuple(events), digest
 
 
-class CodexSlot(NamedTuple):
+class DispatchSlot(NamedTuple):
     scope: str
     epoch: int
     kind: str
@@ -184,7 +184,7 @@ class NoticeStore:
             if "control_digest" not in slot_columns:
                 # Older clients allowed a different thread at the same epoch to set this flag.
                 db.execute("UPDATE codex_dispatch_slots SET notice_read = 0 WHERE notice_read = 1")
-            for name, definition in _CODEX_SLOT_COLUMNS.items():
+            for name, definition in _DISPATCH_SLOT_COLUMNS.items():
                 if name not in slot_columns:
                     db.execute(f"ALTER TABLE codex_dispatch_slots ADD COLUMN {name} {definition}")
             # Display names only label desktop notices; they never authorize.
@@ -917,7 +917,7 @@ class NoticeStore:
             for row in rows
         ]
 
-    def codex_slot(self, thread_id) -> CodexSlot | None:
+    def dispatch_slot(self, thread_id) -> DispatchSlot | None:
         row = self._db.execute(
             """SELECT binding_scope, binding_epoch, kind, event_id, phase, submission_id,
                       server_tracked, notice_read, attempt, batch_revision, batch_sealed,
@@ -926,9 +926,9 @@ class NoticeStore:
                FROM codex_dispatch_slots WHERE thread_id = ?""",
             (thread_id,),
         ).fetchone()
-        return CodexSlot(*row[:-2], *map(_decode_manifest, row[-2:])) if row else None
+        return DispatchSlot(*row[:-2], *map(_decode_manifest, row[-2:])) if row else None
 
-    def begin_codex_slot(self, thread_id, scope, epoch, kind, event_id, server_tracked, candidate=None):
+    def begin_dispatch_slot(self, thread_id, scope, epoch, kind, event_id, server_tracked, candidate=None):
         counter_event = 0 if candidate is not None else event_id
         with self._db:
             created = self._db.execute(
@@ -955,9 +955,9 @@ class NoticeStore:
                    ) WHERE thread_id = ?""",
                 (scope, epoch, kind, counter_event, thread_id),
             )
-            return self.codex_slot(thread_id)
+            return self.dispatch_slot(thread_id)
 
-    def stage_codex_batch(self, thread_id, slot, event_ids, digest):
+    def stage_batch(self, thread_id, slot, event_ids, digest):
         with self._db:
             changed = self._db.execute(
                 """UPDATE codex_dispatch_slots
@@ -967,9 +967,9 @@ class NoticeStore:
                 (json.dumps((event_ids, digest)), thread_id, slot.scope, slot.epoch,
                  slot.attempt, slot.batch_revision),
             )
-            return self.codex_slot(thread_id) if changed.rowcount else None
+            return self.dispatch_slot(thread_id) if changed.rowcount else None
 
-    def confirm_codex_batch(self, thread_id, slot, phase, submission_id=None):
+    def confirm_batch(self, thread_id, slot, phase, submission_id=None):
         if slot.candidate is None:
             return slot
         with self._db:
@@ -985,9 +985,9 @@ class NoticeStore:
             if not changed.rowcount:
                 return None
             self._set_batch_states(slot, slot.candidate[0], "in_flight")
-            return self.codex_slot(thread_id)
+            return self.dispatch_slot(thread_id)
 
-    def discard_codex_batch_candidate(self, thread_id, slot):
+    def discard_batch_candidate(self, thread_id, slot):
         with self._db:
             self._db.execute(
                 """UPDATE codex_dispatch_slots SET candidate = NULL, candidate_writing = 0
@@ -996,7 +996,7 @@ class NoticeStore:
                 (thread_id, slot.scope, slot.epoch, slot.attempt, slot.batch_revision),
             )
 
-    def mark_codex_batch_writing(self, thread_id, slot):
+    def mark_batch_writing(self, thread_id, slot):
         with self._db:
             changed = self._db.execute(
                 """UPDATE codex_dispatch_slots SET candidate_writing = 1
@@ -1006,7 +1006,7 @@ class NoticeStore:
             )
             return bool(changed.rowcount)
 
-    def seal_codex_batch(self, thread_id, slot):
+    def seal_batch(self, thread_id, slot):
         with self._db:
             self._db.execute(
                 """UPDATE codex_dispatch_slots SET batch_sealed = 1
@@ -1034,7 +1034,7 @@ class NoticeStore:
                 ((thread_id, scope, event_id, epoch) for event_id in event_ids),
             )
 
-    def note_codex_wait(self, thread_id, slot, since):
+    def note_dispatch_wait(self, thread_id, slot, since):
         with self._db:
             self._db.execute(
                 """UPDATE codex_dispatch_slots SET unresolved_since = ?
@@ -1044,7 +1044,7 @@ class NoticeStore:
                  slot.kind, slot.event_id, slot.attempt, slot.batch_revision),
             )
 
-    def update_codex_slot(self, thread_id, slot, phase, submission_id=None, *, control_digest=None):
+    def update_dispatch_slot(self, thread_id, slot, phase, submission_id=None, *, control_digest=None):
         with self._db:
             updated = self._db.execute(
                 """UPDATE codex_dispatch_slots
@@ -1057,7 +1057,7 @@ class NoticeStore:
             )
             return bool(updated.rowcount)
 
-    def clear_codex_slot(self, thread_id, slot, mention_state):
+    def clear_dispatch_slot(self, thread_id, slot, mention_state):
         with self._db:
             cleared = self._db.execute(
                 """DELETE FROM codex_dispatch_slots WHERE thread_id = ? AND binding_scope = ?

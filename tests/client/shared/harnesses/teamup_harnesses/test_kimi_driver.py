@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 import websockets
-from teamup_client import _harness
 from teamup_client._config import ConfigError, _parse
+from teamup_harnesses import drivers, kimi
 
 CONVERSATION = "agent:main:main:conversation:c92fbe21-1b58-4255-8a20-5b6d141af733"
 TOKEN = "private-control-token"
@@ -59,7 +59,7 @@ def test_kimi_driver_authenticates_and_submits_over_control_rpc(tmp_path):
         try:
             port = server.sockets[0].getsockname()[1]
             profile = state(tmp_path / "runner.state.json", port)
-            assert await _harness.submit_kimi(
+            assert await kimi.submit_kimi(
                 profile, CONVERSATION, None, "$(touch x) -- 'hi'",
             ) is True
             [request] = requests
@@ -94,8 +94,8 @@ def test_kimi_driver_maps_definitive_and_unknown_failures(tmp_path, monkeypatch,
         try:
             port = server.sockets[0].getsockname()[1]
             profile = state(tmp_path / "runner.state.json", port)
-            monkeypatch.setattr(_harness, "KIMI_TIMEOUT", 0.05)
-            result = await _harness.submit_kimi(profile, CONVERSATION, None, "x")
+            monkeypatch.setattr(kimi, "KIMI_TIMEOUT", 0.05)
+            result = await kimi.submit_kimi(profile, CONVERSATION, None, "x")
             assert result is (False if failure == "rpc_error" else None)
             assert received.is_set()
         finally:
@@ -108,38 +108,38 @@ def test_kimi_driver_maps_definitive_and_unknown_failures(tmp_path, monkeypatch,
 def test_kimi_driver_rejects_invalid_addresses_and_endpoints(tmp_path):
     profile = state(tmp_path / "runner.state.json", 9)
     for address in ("home", "conv-379a1b409e0ff5b3f6beb279", "--help", "a:conversation:", "a b"):
-        assert asyncio.run(_harness.submit_kimi(profile, address, None, "x")) is False
-    assert asyncio.run(_harness.submit_kimi("", CONVERSATION, None, "x")) is False
+        assert asyncio.run(kimi.submit_kimi(profile, address, None, "x")) is False
+    assert asyncio.run(kimi.submit_kimi("", CONVERSATION, None, "x")) is False
     assert asyncio.run(
-        _harness.submit_kimi(str(tmp_path / "missing"), CONVERSATION, None, "x")
+        kimi.submit_kimi(str(tmp_path / "missing"), CONVERSATION, None, "x")
     ) is False
     remote = state(
         tmp_path / "remote.json", 9,
         url="ws://example.com:9/control", host="example.com",
     )
-    assert asyncio.run(_harness.submit_kimi(remote, CONVERSATION, None, "x")) is False
+    assert asyncio.run(kimi.submit_kimi(remote, CONVERSATION, None, "x")) is False
 
 
 @pytest.mark.macos
 def test_kimi_desktop_state_default(tmp_path, monkeypatch):
     desktop = tmp_path / "desktop"
-    monkeypatch.setattr(_harness, "KIMI_DESKTOP_STATE", desktop)
-    monkeypatch.setattr(_harness, "KIMI_CLI_STATE", tmp_path / "missing")
+    monkeypatch.setattr(kimi, "KIMI_DESKTOP_STATE", desktop)
+    monkeypatch.setattr(kimi, "KIMI_CLI_STATE", tmp_path / "missing")
     desktop.write_text("{}")
-    assert _harness.default_kimi_state("darwin") == str(desktop)
+    assert kimi.default_kimi_state("darwin") == str(desktop)
     desktop.unlink()
-    assert _harness.default_kimi_state("darwin") == ""
+    assert kimi.default_kimi_state("darwin") == ""
 
 
 def test_kimi_state_defaults_and_driver_registration(tmp_path, monkeypatch):
     cli = tmp_path / "cli"
     cli.write_text("{}")
-    monkeypatch.setattr(_harness, "KIMI_CLI_STATE", cli)
-    assert _harness.default_kimi_state("linux") == str(cli)
+    monkeypatch.setattr(kimi, "KIMI_CLI_STATE", cli)
+    assert kimi.default_kimi_state("linux") == str(cli)
     valid = state(tmp_path / "valid.json", 9)
-    assert set(_harness.drivers((), valid)) == {"claude-code", "kimi"}
-    assert set(_harness.drivers((), str(tmp_path / "stale.json"))) == {"claude-code"}
-    assert set(_harness.drivers((), "")) == {"claude-code"}
+    assert set(drivers((), valid)) == {"claude-code", "kimi"}
+    assert set(drivers((), str(tmp_path / "stale.json"))) == {"claude-code"}
+    assert set(drivers((), "")) == {"claude-code"}
 
 
 def test_kimi_state_and_harness_are_validated():

@@ -16,20 +16,20 @@ members = ["client/shared", "server", "plugin/mcp"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["macos: tests specific to macOS, run manually outside CI"]
-pythonpath = [".", "client/shared/src", "server/src", "plugin/mcp/src"]
+pythonpath = [".", "client/shared/src", "client/shared/harnesses", "server/src", "plugin/mcp/src"]
 
 [tool.ruff]
 target-version = "py312"
 
 [tool.mypy]
 python_version = "3.12"
-mypy_path = ["server/src", "client/shared/src", "plugin/mcp/src"]
-packages = ["teamup_server", "teamup_client", "teamup_mcp"]
+mypy_path = ["server/src", "client/shared/src", "client/shared/harnesses", "plugin/mcp/src"]
+packages = ["teamup_server", "teamup_client", "teamup_harnesses", "teamup_mcp"]
 explicit_package_bases = true
 warn_unused_ignores = true
 
 [tool.coverage.run]
-source = ["teamup_server", "teamup_client", "teamup_mcp"]
+source = ["teamup_server", "teamup_client", "teamup_harnesses", "teamup_mcp"]
 
 [tool.coverage.report]
 fail_under = 48

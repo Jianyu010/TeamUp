@@ -8,12 +8,14 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from teamup_client import _harness
 from teamup_client._binding_types import BindingTransition, Lease, WakeTarget
 from teamup_client._delivery import DeliveryManager
 from teamup_client._notices import NoticeStore
 from teamup_client._room_control_notices import wake_text
+from teamup_client._wake_prompt import wake_prompt
 from teamup_client.ipc import ClientError
+from teamup_client.wake_driver import WakeObservation, wake_input_digest
+from teamup_harnesses import codex as codex_adapter
 
 ROOM, MEMBER, SENDER = (str(UUID(int=n)) for n in (1, 2, 3))
 IDENTITY = ("harness", "session")
@@ -187,10 +189,10 @@ def wake_history(monkeypatch, tmp_path):
 
         yield request
 
-    monkeypatch.setattr(_harness, "_codex_rpc", rpc)
+    monkeypatch.setattr(codex_adapter, "_codex_rpc", rpc)
     view = BindingView()
     view.target = replace(view.target, lease=Lease("codex", thread))
-    driver = _harness.CodexDriver(("codex",), queue_tracking=True, homes=(tmp_path,))
+    driver = codex_adapter.CodexDriver(("codex",), queue_tracking=True, homes=(tmp_path,))
     return SimpleNamespace(
         thread=thread, turns=turns, queued=queued, adds=adds, driver=driver, view=view,
     )
@@ -227,16 +229,16 @@ def test_restart_settles_completed_wake_and_dispatches_next_mention(
         if kind == "control":
             store.record_room_notice("scope", control)
             store.mark_room_notice_attempted("scope", 30)
-            slot = store.begin_codex_slot(harness.thread, "scope", 1, kind, 30, False)
-            store.update_codex_slot(harness.thread, slot, "in_flight")
+            slot = store.begin_dispatch_slot(harness.thread, "scope", 1, kind, 30, False)
+            store.update_dispatch_slot(harness.thread, slot, "in_flight")
             turn = codex_turn(text, client_id=client_id, status="inProgress")
         else:
             store.record("scope", notice(30), "", epoch=1)
-            slot = store.begin_codex_slot(
+            slot = store.begin_dispatch_slot(
                 harness.thread, "scope", 1, kind, 30, True,
                 ((30,), sha256(text.encode()).hexdigest()),
             )
-            store.confirm_codex_batch(harness.thread, slot, "in_flight", "saved-receipt")
+            store.confirm_batch(harness.thread, slot, "in_flight", "saved-receipt")
             turn = codex_turn(
                 text + "\n", status="inProgress", client_id=f"teamup-wake-{slot.marker}",
             )
@@ -252,7 +254,7 @@ def test_restart_settles_completed_wake_and_dispatches_next_mention(
             assert not harness.adds
             turn["status"] = "completed"
             assert not await rig.manager._settle_in_flight(rig.session)
-            assert store.codex_slot(harness.thread) is None
+            assert store.dispatch_slot(harness.thread) is None
             assert [row["event_id"] for row in store.undecided("scope", epoch=1)] == [31]
             if kind == "control":
                 assert store.unread_room_notices("scope") == 1
@@ -262,7 +264,7 @@ def test_restart_settles_completed_wake_and_dispatches_next_mention(
             assert (await rig.hand_off(31))[0] == "in_flight"
             assert (await rig.hand_off(31))[0] == "busy"
             [entry] = harness.adds
-            next_slot = store.codex_slot(harness.thread)
+            next_slot = store.dispatch_slot(harness.thread)
             assert entry["clientUserMessageId"] == f"teamup-wake-{next_slot.marker}"
             assert "wake-31" in entry["input"][0]["text"]
             assert next_slot.epoch == 1
@@ -283,8 +285,8 @@ def test_legacy_control_needs_its_own_input_in_the_bound_thread(tmp_path, wake_h
                 "message_id": 27,
             }
             store.record_room_notice("scope", control)
-            slot = store.begin_codex_slot(harness.thread, "scope", 1, "control", 30, False)
-            store.update_codex_slot(harness.thread, slot, "in_flight")
+            slot = store.begin_dispatch_slot(harness.thread, "scope", 1, "control", 30, False)
+            store.update_dispatch_slot(harness.thread, slot, "in_flight")
             if history == "unrelated":
                 harness.turns.append(codex_turn(wake_text({**control, "text": "Something else"}, None)))
             elif history == "duplicate-notice":
@@ -293,7 +295,7 @@ def test_legacy_control_needs_its_own_input_in_the_bound_thread(tmp_path, wake_h
             elif history == "different-client-id":
                 harness.turns.append(codex_turn(wake_text(control, None), client_id="unrelated"))
             assert await rig.manager._settle_in_flight(rig.session)
-            assert not store.codex_slot(harness.thread).notice_read
+            assert not store.dispatch_slot(harness.thread).notice_read
 
     asyncio.run(run())
 
@@ -308,7 +310,7 @@ def test_read_control_notice_preserves_a_running_control_turn(tmp_path, wake_his
             store.record_room_notice("scope", control)
 
             async def submit_cli(address, marker, text):
-                slot = store.codex_slot(address)
+                slot = store.dispatch_slot(address)
                 assert slot.phase == "submitting" and slot.marker == marker
                 assert slot.control_digest == sha256(text.encode()).hexdigest()
                 harness.turns.append(codex_turn(text, client_id=CODEX_ASSIGNED_ID, status="inProgress"))
@@ -320,7 +322,7 @@ def test_read_control_notice_preserves_a_running_control_turn(tmp_path, wake_his
                 permitted=lambda: True,
             ) == "in_flight"
             rig.manager.read_notifications(rig.session, 0, 50, codex_thread=harness.thread)
-            assert store.codex_slot(harness.thread).notice_read
+            assert store.dispatch_slot(harness.thread).notice_read
             assert await rig.manager._settle_in_flight(rig.session)
 
     asyncio.run(run())
@@ -332,15 +334,15 @@ def test_upgrade_discards_legacy_read_flag_and_preserves_control_notice(tmp_path
         store = NoticeStore(db)
         control = {"event_id": 30, "kind": "idle_check", "room_id": ROOM, "text": "Check."}
         store.record_room_notice("scope", control)
-        slot = store.begin_codex_slot("thread", "scope", 1, "control", 30, False)
-        store.update_codex_slot("thread", slot, "in_flight")
+        slot = store.begin_dispatch_slot("thread", "scope", 1, "control", 30, False)
+        store.update_dispatch_slot("thread", slot, "in_flight")
         store.mark_delivered("scope", [30], 0)
         db.execute("UPDATE codex_dispatch_slots SET notice_read = 1")
         db.execute("ALTER TABLE codex_dispatch_slots DROP COLUMN control_digest")
         db.commit()
     with closing(sqlite3.connect(path)) as db:
         store = NoticeStore(db)
-        migrated = store.codex_slot("thread")
+        migrated = store.dispatch_slot("thread")
         assert migrated.marker == slot.marker and migrated.phase == "in_flight"
         assert not migrated.notice_read
         assert store.page("scope", 0, 50) == [control]
@@ -360,18 +362,18 @@ def test_unproven_batch_stays_fenced_and_visible_after_restart(tmp_path, wake_hi
             rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: clock)
             for event in (30, 31):
                 store.record("scope", notice(event), "", epoch=1)
-            slot = store.begin_codex_slot(
+            slot = store.begin_dispatch_slot(
                 harness.thread, "scope", 1, "mention-batch", 30, True,
                 ((30,), sha256(text.encode()).hexdigest()),
             )
-            slot = store.confirm_codex_batch(harness.thread, slot, "in_flight", "saved-receipt")
+            slot = store.confirm_batch(harness.thread, slot, "in_flight", "saved-receipt")
             changed = {"edit": "Edited batch\n\n", "two-newlines": text + "\n\n"}
             if change == "conflicting-revisions":
                 observed = text + "\n"
-                candidate = store.stage_codex_batch(
+                candidate = store.stage_batch(
                     harness.thread, slot, (30, 31), sha256(observed.encode()).hexdigest(),
                 )
-                store.mark_codex_batch_writing(harness.thread, candidate)
+                store.mark_batch_writing(harness.thread, candidate)
             else:
                 observed = changed[change]
             harness.turns.append(codex_turn(observed, client_id=f"teamup-wake-{slot.marker}"))
@@ -384,9 +386,90 @@ def test_unproven_batch_stays_fenced_and_visible_after_restart(tmp_path, wake_hi
             assert (await rig.hand_off(31))[0] == "busy"
             assert not harness.adds
             assert not store.mention_handled("scope", 30)
-            assert store.codex_slot(harness.thread).marker == slot.marker
+            assert store.dispatch_slot(harness.thread).marker == slot.marker
 
     asyncio.run(run())
+
+
+def test_batch_capability_uses_shared_policy_and_a_harness_scoped_slot(tmp_path):
+    class BatchBindingView(BindingView):
+        async def verify_session_member(self, identity):
+            return {**await super().verify_session_member(identity), "wake_batches": True}
+
+    class BatchServer(Server):
+        async def request(self, method, path, token, *, query=None, body=None):
+            if path == "/inbox/wake-batch":
+                self.actions.append((body["action"], body.get("event_ids")))
+                return {key: body[key] for key in ("batch_number", "revision")}
+            return await super().request(method, path, token, query=query, body=body)
+
+    class BatchQueue(Queue):
+        batch_tracking_available = True
+
+        async def submit_batch(self, address, marker, text, *, permitted):
+            assert address == "thread" and permitted()
+            self.sent.append(text)
+            return {"status": "in_flight", "submission_id": "new-item"}
+
+        async def inspect_batch(self, address, marker, submission_id, *, retract=False):
+            assert address == "thread" and submission_id == "new-item"
+            return WakeObservation("completed", wake_input_digest(self.sent[-1]), submission_id)
+
+    async def run():
+        store = NoticeStore(sqlite3.connect(tmp_path / "notices"))
+        legacy = store.begin_dispatch_slot("example:thread", "legacy", 1, "mention", 1, False)
+        view = BatchBindingView()
+        view.target = replace(view.target, lease=Lease("example", "thread"), session_kind="example")
+        queue = BatchQueue()
+        rig = Rig(store, view=view, server=BatchServer(), queue=queue)
+        rig.manager._drivers = {"example": queue}
+        for event in (4, 5):
+            rig.manager.enqueue_mention(rig.session, notice(event), "")
+        state, _ = await rig.manager._hand_off(
+            "token", rig.session, notice(4), following=[notice(5)]
+        )
+        assert state == "in_flight"
+        assert rig.server.actions == [("reserve", [4, 5])]
+        assert len(queue.sent) == 1 and "mention_count: 2" in queue.sent[0]
+        dispatch_key = view.target.lease.dispatch_key
+        assert store.dispatch_slot(dispatch_key).confirmed[0] == (4, 5)
+        assert not await rig.manager._settle_in_flight(rig.session)
+        assert rig.server.actions == [("reserve", [4, 5]), ("finish", None)]
+        assert store.dispatch_slot(dispatch_key) is None
+        assert store.dispatch_slot("example:thread") == legacy
+
+    asyncio.run(run())
+
+
+def test_handoff_prompt_preserves_reply_key_and_explains_no_reply_receipt():
+    notice = {
+        "event_id": 23,
+        "message_id": 87,
+        "room_id": ROOM,
+        "sender_member_id": ROOM,
+    }
+    message = {"text": "Please review."}
+    board = {"version": 1, "rules": "", "protocol": ""}
+    prompt = wake_prompt(
+        notice, "QA", "Standup", message, board, redelivered=True
+    )
+    banner = next(
+        line for line in prompt.splitlines() if "Re-delivered after binding switch" in line
+    )
+    assert 'client_message_id "wake-23"' in banner
+    assert "wake_event_id 23" in banner
+    initial = wake_prompt(
+        notice, "QA", "Standup", message, board, handling_supported=True
+    )
+    assert "wake_event_id 23" in initial
+    legacy = wake_prompt(notice, "QA", "Standup", message, board)
+    assert "wake_event_id" not in legacy
+    assert "complete_event_ids" not in legacy
+    assert (
+        "teamup_notifications" in prompt
+        and "complete_event_ids" in prompt
+        and "[23]" in prompt
+    )
 
 
 def test_read_stop_and_completed_turn_do_not_handle_a_mention(tmp_path):

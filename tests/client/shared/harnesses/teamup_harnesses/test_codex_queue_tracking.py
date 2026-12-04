@@ -6,8 +6,10 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
-from teamup_client import _harness, _session_hook
-from teamup_client._harness import CodexObservation
+from teamup_client import _session_hook
+from teamup_client.wake_driver import WakeObservation
+from teamup_harnesses import codex as codex_adapter
+from teamup_harnesses import drivers
 
 THREAD = "00000000-0000-4000-8000-000000000007"
 TAG = "teamup-wake-42-epoch-3"
@@ -94,7 +96,7 @@ for line in sys.stdin:
 
 def test_codex_queue_operations_use_the_thread_home(codex_profiles):
     command, homes, threads = codex_profiles
-    driver = _harness.drivers(
+    driver = drivers(
         command, codex_homes=tuple(homes), codex_queue_tracking=True
     )
 
@@ -115,14 +117,14 @@ def test_codex_queue_operations_use_the_thread_home(codex_profiles):
                 "input": [{"type": "text", "text": updated}],
             }
             digest = hashlib.sha256(updated.encode()).hexdigest()
-            assert await codex.inspect_batch(address, BATCH_MARKER, "q7") == CodexObservation(
+            assert await codex.inspect_batch(address, BATCH_MARKER, "q7") == WakeObservation(
                 "queued", digest, "q7"
             )
-            assert await codex.inspect_batch(address, BATCH_MARKER, "q7", retract=True) == CodexObservation(
+            assert await codex.inspect_batch(address, BATCH_MARKER, "q7", retract=True) == WakeObservation(
                 "retracted", digest, "q7"
             )
             assert not queue.exists()
-            assert await driver["codex-notice"](address, None, "displaced")
+            assert await codex.submit_notice(address, None, "displaced")
             assert (home / "cli").read_text() == "displaced"
 
     asyncio.run(run())
@@ -135,7 +137,7 @@ def test_codex_only_routes_to_a_unique_verified_home(codex_profiles, other):
         (homes[1] / "thread").write_text(threads[0])
     if other == "unavailable":
         (homes[1] / "unavailable").touch()
-    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+    driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
     address = "00000000-0000-4000-8000-000000000009" if other == "missing" else threads[0]
     assert asyncio.run(driver.submit_batch(address, BATCH_MARKER, BATCH_TEXT)) == {
         "status": "busy"
@@ -146,7 +148,7 @@ def test_codex_only_routes_to_a_unique_verified_home(codex_profiles, other):
 def test_codex_cli_fallback_stays_in_the_verified_profile(codex_profiles):
     command, homes, threads = codex_profiles
     (homes[1] / "no-queue-rpc").touch()
-    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+    driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
 
     async def run():
         assert await driver.submit_tracked(threads[1], 42, "fallback") == {
@@ -166,7 +168,7 @@ def test_codex_cli_fallback_stays_in_the_verified_profile(codex_profiles):
 def test_profiles_probe_cli_resume_independently(codex_profiles):
     command, homes, threads = codex_profiles
     (homes[1] / "no-resume").touch()
-    driver = _harness.CodexDriver(command, homes=homes)
+    driver = codex_adapter.CodexDriver(command, homes=homes)
 
     async def run():
         for address in threads:
@@ -178,14 +180,14 @@ def test_profiles_probe_cli_resume_independently(codex_profiles):
 def test_unsupported_delete_keeps_queued_batch_observable(codex_profiles):
     command, homes, threads = codex_profiles
     (homes[1] / "no-delete").touch()
-    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+    driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
 
     async def run():
         address = threads[1]
         added = await driver.submit_batch(address, BATCH_MARKER, BATCH_TEXT)
         submission_id = added["submission_id"]
         await driver.inspect_batch(address, BATCH_MARKER, submission_id, retract=True)
-        assert await driver.inspect_batch(address, BATCH_MARKER, submission_id) == CodexObservation(
+        assert await driver.inspect_batch(address, BATCH_MARKER, submission_id) == WakeObservation(
             "queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), submission_id
         )
         assert await driver.update_batch(address, BATCH_MARKER, submission_id, "updated") == (
@@ -197,7 +199,7 @@ def test_unsupported_delete_keeps_queued_batch_observable(codex_profiles):
 
 def test_upgrading_old_cli_slots_waits_for_an_empty_routed_queue(codex_profiles):
     command, homes, threads = codex_profiles
-    driver = _harness.CodexDriver(command, queue_tracking=True, homes=homes)
+    driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
     queue = homes[1] / "queue"
     queue.write_text(json.dumps(queued_batch(client_id="other-input")))
 
@@ -226,7 +228,7 @@ def rpc_fixture(monkeypatch, dispatch):
 
         yield call
 
-    monkeypatch.setattr(_harness, "_codex_rpc", rpc, raising=False)
+    monkeypatch.setattr(codex_adapter, "_codex_rpc", rpc, raising=False)
     return calls
 
 
@@ -251,7 +253,7 @@ def test_batch_queues_behind_an_active_turn_without_inspecting_turn_status(monke
         return {"queuedSubmission": queued_batch()}
 
     calls = rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert driver.batch_tracking_available
     assert driver.batch_updates_available
     assert asyncio.run(driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT)) == {
@@ -263,7 +265,7 @@ def test_batch_queues_behind_an_active_turn_without_inspecting_turn_status(monke
 
 def test_batch_leaves_existing_human_queue_item_alone(monkeypatch):
     calls = rpc_fixture(monkeypatch, lambda m, p: {"data": [{"id": "human"}]})
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT)) == {
         "status": "busy"
     }
@@ -292,8 +294,8 @@ def test_batch_rechecks_permission_after_waiting_for_queue_preflight(monkeypatch
         def can_write():
             return permitted
 
-        monkeypatch.setattr(_harness, "_codex_rpc", rpc)
-        driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+        monkeypatch.setattr(codex_adapter, "_codex_rpc", rpc)
+        driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
         if update:
             write = driver.update_batch(
                 THREAD, BATCH_MARKER, "q7", BATCH_TEXT, permitted=can_write
@@ -322,13 +324,13 @@ def test_batch_add_does_not_retry_or_use_cli(monkeypatch, fault):
             return {"data": []}
         assert method == "thread/queue/add"
         if fault == "unsupported":
-            raise _harness._UnsupportedCodexRpc
+            raise codex_adapter._UnsupportedCodexRpc
         if fault == "lost":
             raise TimeoutError
         return {"queuedSubmission": queued_batch("different input")}
 
     calls = rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.submit_batch(THREAD, BATCH_MARKER, BATCH_TEXT)) == {
         "status": "unsupported" if fault == "unsupported" else "unknown"
     }
@@ -361,9 +363,9 @@ def test_batch_update_replaces_only_the_exact_queued_submission(
             "input": [{"type": "text", "text": BATCH_TEXT}],
         }
         if receipt == "unsupported":
-            raise _harness._UnsupportedCodexRpc
+            raise codex_adapter._UnsupportedCodexRpc
         if receipt == "stale":
-            raise _harness._CodexRpcError(-32602, "queued submission not found")
+            raise codex_adapter._CodexRpcError(-32602, "queued submission not found")
         if receipt == "lost":
             raise TimeoutError
         return {
@@ -377,7 +379,7 @@ def test_batch_update_replaces_only_the_exact_queued_submission(
         }
 
     calls = rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert (
         asyncio.run(driver.update_batch(THREAD, BATCH_MARKER, "q7", BATCH_TEXT))
         == outcome
@@ -398,7 +400,7 @@ def test_batch_update_leaves_uncorrelated_items_alone(monkeypatch, submission_id
             "data": [queued_batch(client_id="human", submission_id="q-human")]
         },
     )
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert (
         asyncio.run(
             driver.update_batch(THREAD, BATCH_MARKER, submission_id, BATCH_TEXT)
@@ -421,10 +423,10 @@ def test_batch_inspection_recovers_exact_queued_input(monkeypatch, submission_id
         return {"data": [queued_batch()]}
 
     rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
-    expected = CodexObservation("queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), "q7")
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
+    expected = WakeObservation("queued", hashlib.sha256(BATCH_TEXT.encode()).hexdigest(), "q7")
     if submission_id == "q-mismatch":
-        expected = CodexObservation("ambiguous")
+        expected = WakeObservation("ambiguous")
     assert (
         asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, submission_id))
         == expected
@@ -472,10 +474,10 @@ def test_batch_inspection_correlates_turn_input_after_queue_consumption(
         }
 
     rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(
         driver.inspect_batch(THREAD, BATCH_MARKER, "q7", retract=queued)
-    ) == CodexObservation(
+    ) == WakeObservation(
         "completed",
         hashlib.sha256(previous_text.encode()).hexdigest(),
         digest_without_final_lf=hashlib.sha256(previous_text[:-1].encode()).hexdigest(),
@@ -508,8 +510,8 @@ def test_batch_inspection_rejects_correlated_input_that_cannot_be_fingerprinted(
         }
 
     rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
-    assert asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, "q7")) == CodexObservation("ambiguous")
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
+    assert asyncio.run(driver.inspect_batch(THREAD, BATCH_MARKER, "q7")) == WakeObservation("ambiguous")
 
 
 def test_queue_add_retains_exact_receipt_and_never_enqueues_a_resume_poke(monkeypatch):
@@ -522,7 +524,7 @@ def test_queue_add_retains_exact_receipt_and_never_enqueues_a_resume_poke(monkey
         return {"data": []}
 
     calls = rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.submit_tracked(THREAD, "42-epoch-3", "wake prompt")) == {
         "status": "in_flight",
         "submission_id": "q7",
@@ -539,7 +541,7 @@ def test_defers_to_existing_user_input(monkeypatch, existing):
         return {"data": [{"id": "running", "status": "inProgress"}]}
 
     rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.submit_tracked(THREAD, 42, "msg")) == {"status": "busy"}
 
 
@@ -558,7 +560,7 @@ def test_retracts_only_its_submission_beyond_first_queue_page(monkeypatch):
         return {"deleted": True}
 
     rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert (
         asyncio.run(driver.inspect_in_flight(THREAD, "42-epoch-3", "q7", retract=True))
         == "retracted"
@@ -605,7 +607,7 @@ def test_matches_only_exact_paged_user_turn(monkeypatch, status, expected):
         }
 
     rpc_fixture(monkeypatch, dispatch)
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.inspect_in_flight(THREAD, "42-epoch-3", None)) == expected
 
 
@@ -614,7 +616,7 @@ def test_empty_or_unrelated_history_keeps_delivery_outstanding(monkeypatch, turn
     rpc_fixture(
         monkeypatch, lambda m, p: {"data": [] if m == "thread/queue/list" else turns}
     )
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.inspect_in_flight(THREAD, 7, None)) == "ambiguous"
 
 
@@ -634,7 +636,7 @@ def test_transient_failure_preserves_submission_boundary(monkeypatch, fault, sta
             raise TimeoutError
         return {"data": []}
 
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert asyncio.run(driver.submit_tracked(THREAD, 42, "msg")) == {"status": status}
     assert len([m for m, _ in calls if m == "thread/queue/add"]) == int(
         fault == "thread/queue/add"
@@ -665,7 +667,7 @@ def test_fallback_probes_resume_and_submits_once(
         "if args == ['queue', '--help']:\n"
         f" print('Usage: codex queue --thread ID --message TEXT' + {' --resume' if supports_resume else ''!r})\n"
     )
-    driver = _harness.CodexDriver((sys.executable, str(script)), queue_tracking=False)
+    driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=False)
     assert (driver.delivery_mode, driver.max_in_flight) == ("queue", 1)
     result = asyncio.run(driver.submit_tracked(THREAD, tag, "wake prompt"))
     assert result["status"] == outcome
@@ -783,7 +785,7 @@ for line in sys.stdin:
             respond(req, {"deleted": True})
 """
     )
-    driver = _harness.CodexDriver((sys.executable, str(script)), queue_tracking=True)
+    driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=True)
 
     async def scenario():
         if operation == "legacy_add":
@@ -811,14 +813,14 @@ for line in sys.stdin:
             )
         digest = hashlib.sha256(BATCH_TEXT.encode()).hexdigest()
         observed_id = "q8" if operation == "batch_add" else "q7"
-        assert await driver.inspect_batch(THREAD, BATCH_MARKER, submission_id) == CodexObservation(
+        assert await driver.inspect_batch(THREAD, BATCH_MARKER, submission_id) == WakeObservation(
             "queued",
             digest,
             observed_id,
         )
         assert await driver.inspect_batch(
             THREAD, BATCH_MARKER, submission_id, retract=True
-        ) == CodexObservation("retracted", digest, observed_id)
+        ) == WakeObservation("retracted", digest, observed_id)
 
     asyncio.run(scenario())
     methods = (tmp_path / "rpc.log").read_text().splitlines()
@@ -859,8 +861,8 @@ else:
             print(json.dumps({"id":req["id"], "error":{"code":-32601,"message":"method not found"}}), flush=True)
 """
     )
-    monkeypatch.setattr(_harness, "CODEX_TIMEOUT", 0.2)
-    driver = _harness.CodexDriver((sys.executable, str(script)), queue_tracking=True)
+    monkeypatch.setattr(codex_adapter, "CODEX_TIMEOUT", 0.2)
+    driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=True)
     assert asyncio.run(driver.submit_tracked(THREAD, 9, "wake")) == {
         "status": "unknown"
     }
@@ -875,11 +877,11 @@ def test_killed_cli_cannot_report_a_definite_rejection(monkeypatch):
     monkeypatch.setattr(
         asyncio, "create_subprocess_exec", AsyncMock(return_value=killed_process)
     )
-    assert asyncio.run(_harness.submit_codex(("codex",), THREAD, None, "wake")) is None
+    assert asyncio.run(codex_adapter.submit_codex(("codex",), THREAD, None, "wake")) is None
 
 
 def test_unavailable_and_invalid_legacy_driver_targets_reject_without_help(tmp_path):
-    driver = _harness.CodexDriver((str(tmp_path / "missing"),), queue_tracking=False)
+    driver = codex_adapter.CodexDriver((str(tmp_path / "missing"),), queue_tracking=False)
     assert asyncio.run(driver(THREAD, None, "wake")) is False
     assert asyncio.run(driver("invalid thread", None, "wake")) is False
 
@@ -898,42 +900,13 @@ assert sys.argv[1] == "queue" and "--message" in sys.argv
 Path(__file__).with_suffix(".called").write_text(sys.argv[-1])
 """
     )
-    driver = _harness.CodexDriver((sys.executable, str(script)), queue_tracking=False)
+    driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=False)
     assert (
         asyncio.run(driver.submit_tracked(THREAD, 17, "wake"))["status"] == "in_flight"
     )
     assert script.with_suffix(".called").read_text() == "wake"
 
 
-def test_handoff_prompt_preserves_reply_key_and_explains_no_reply_receipt():
-    notice = {
-        "event_id": 23,
-        "message_id": 87,
-        "room_id": THREAD,
-        "sender_member_id": THREAD,
-    }
-    message = {"text": "Please review."}
-    board = {"version": 1, "rules": "", "protocol": ""}
-    prompt = _harness.wake_prompt(
-        notice, "QA", "Standup", message, board, redelivered=True
-    )
-    banner = next(
-        line for line in prompt.splitlines() if "Re-delivered after binding switch" in line
-    )
-    assert 'client_message_id "wake-23"' in banner
-    assert "wake_event_id 23" in banner
-    initial = _harness.wake_prompt(
-        notice, "QA", "Standup", message, board, handling_supported=True
-    )
-    assert "wake_event_id 23" in initial
-    legacy = _harness.wake_prompt(notice, "QA", "Standup", message, board)
-    assert "wake_event_id" not in legacy
-    assert "complete_event_ids" not in legacy
-    assert (
-        "teamup_notifications" in prompt
-        and "complete_event_ids" in prompt
-        and "[23]" in prompt
-    )
 
 
 @pytest.mark.parametrize("value", [False, True, None, "true", 1])
@@ -1006,7 +979,7 @@ for line in sys.stdin:
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    driver = _harness.CodexDriver(
+    driver = codex_adapter.CodexDriver(
         (sys.executable, str(script), str(started)), queue_tracking=True
     )
 
@@ -1024,9 +997,9 @@ for line in sys.stdin:
 
 
 def test_old_completed_turn_cannot_release_a_new_attempt_of_the_same_event(monkeypatch):
-    from teamup_client._notices import CodexSlot
+    from teamup_client._notices import DispatchSlot
 
-    slot = CodexSlot(
+    slot = DispatchSlot(
         "current-profile", 4, "mention", 23, "submitting", None, True, False, 2
     )
     previous = (
@@ -1045,7 +1018,7 @@ def test_old_completed_turn_cannot_release_a_new_attempt_of_the_same_event(monke
         monkeypatch,
         lambda method, params: {"data": turns if method == "thread/turns/list" else []},
     )
-    driver = _harness.CodexDriver(("scratch-cli",), queue_tracking=True)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
     assert (
         asyncio.run(driver.inspect_in_flight(THREAD, slot.marker, None)) == "ambiguous"
     )

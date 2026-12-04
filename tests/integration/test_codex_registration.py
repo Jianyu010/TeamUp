@@ -11,8 +11,10 @@ from uuid import uuid4
 
 import pytest
 from test_codex_wake import call
-from test_loop import ROOT, available_port, process, tcp_is_ready, wait_for
+from test_loop import available_port, process, tcp_is_ready, wait_for
 from test_wake import InstallDeveloper
+
+from tests._source import CLIENT_PYTHONPATH
 
 
 async def hook(
@@ -40,7 +42,7 @@ async def hook(
         "--install",
         install,
         *workspace_args,
-        env=os.environ | {"PYTHONPATH": str(ROOT / "client/shared/src")},
+        env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

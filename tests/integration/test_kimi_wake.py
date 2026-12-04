@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import secrets
-import sqlite3
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import websockets
 from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
-from test_wake import InstallDeveloper, until
+from test_wake import InstallDeveloper, harness_states, register_sender, until
 
 
 def conversation():
@@ -75,24 +74,6 @@ def configure(root, port, control_state):
     ]
     bob.config_path.write_text(json.dumps(data))
     return alice, bob, first, second, second_key
-
-
-def harness_states(bob):
-    path = bob.socket_path.with_name(f"{bob.socket_path.name}.notices.sqlite3")
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
-        return dict(db.execute("SELECT message_id, harness_state FROM notices"))
-
-
-async def register_sender(sender, room_name):
-    owner = await tool(
-        sender, "register", name="Backend",
-        description="Owns backend behavior and service handoffs.",
-    )
-    room = await tool(sender, "create_room", name=room_name)
-    room_id = room["room_id"]
-    board = await tool(sender, "get_board", room_id=room_id)
-    await tool(sender, "ack_board", room_id=room_id, version=board["version"])
-    return owner, room_id
 
 
 async def run_kimi_wake(root, port):

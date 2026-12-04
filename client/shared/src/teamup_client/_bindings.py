@@ -26,12 +26,12 @@ from ._binding_types import (
 )
 from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
-from ._harness import HARNESS_KINDS, owned_socket
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
 from ._reachability import WakeOutcomes, reachability_report
 from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
+from .wake_driver import HARNESS_KINDS, owned_socket
 
 BINDING_FIELDS = {
     "binding_epoch",
