@@ -70,6 +70,7 @@ Desktop alerts and session requests share the Client's room-name lookup. If the 
 | `claude-code` | Writes one JSON line with `type: user` to the session socket. [Method](claude-code-wake.md) | An idle desktop session starts a turn. | Whether the socket requires `CLAUDE_CODE_MESSAGING_TOKEN`, busy sessions, and differences between `-p` and desktop sessions. |
 | `codex` | Uses the configured binary’s experimental app-server queue. Falls back to its `queue` command when the queue interface is unavailable. [Method](codex-wake.md) | TeamUp wakes an idle, loaded desktop thread. Desktop tool calls carry `_meta.threadId`. The CLI can queue for a busy chat when called directly and exits with code 1 for an unknown thread. | TeamUp wake for a busy or unloaded thread. |
 | `kimi` | Reads the running Daimon's private control endpoint and calls `conversations.send` over authenticated loopback WebSocket. A matching JSON-RPC success maps to `submitted`; a definitive RPC error maps to `failed`; a transport failure or timeout after sending maps to `unknown`. | Kimi Desktop 3.2.29: a dedicated conversation started a turn and returned the requested probe response. | CLI daemon and busy-conversation behavior. |
+| `grok-bot` | Posts `{"sessionId", "text"}` with a bearer token to a loopback wake bridge inside the Grok Bot session, read from `grok_bot_state` ([MCP–Client v1](mcp-client-v1.md)). The same validation and outcome mapping as `dsh`. | Nothing yet: contract and unit tests only. | **Pending verification: Grok Bot 1.4.0 has no public wake interface.** Its local execution daemon uses a sealed credential, so the bridge has to be provided from inside a Grok Bot session (for example by its MCP server) before this Driver can be exercised. |
 
 A successful socket write or queue submission records a harness handoff. A matching turn can settle the Codex slot. Event handling requires the member’s explicit completion or a matching room reply. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 
@@ -250,3 +251,35 @@ explicit completion or a matching room reply for each event ID.
 Merging requires a Server binding that tracks handling. Without it, or when only
 the first mention is eligible, the Client sends that mention alone and leaves
 the others undecided. Drivers without the property keep one request per mention.
+
+## 2026-12-04 Grok Bot driver (pending verification)
+
+Grok Bot (Electron, 1.4.0) keeps its local execution daemon behind a sealed
+credential file and publishes no wake or IPC interface. TeamUp therefore does not
+talk to that daemon. The `grok-bot` Driver follows the same shape as `dsh`: a
+wake bridge running inside the Grok Bot session listens on loopback and writes a
+state file, and the Client only reads that file and posts to it.
+
+- The state file is `grok_bot_state` from the Client configuration, else
+  `$GROK_BOT_HOME/teamup-wake.state.json` or `~/.grokbot/teamup-wake.state.json`.
+  The Client accepts the same fields and limits as the DSH wake plugin:
+  `version: 1`, `lifecycleStatus: "running"`, an `http://127.0.0.1:<port>/wake`
+  (or `localhost` / `::1`) URL whose port matches `port`, a token of at least 32
+  bytes, and a live `pid`. A non-loopback host, oversized file, or dead process
+  makes the submission `failed` before anything is sent.
+- The Client posts `{"sessionId": <session id>, "text": <prompt or merged
+  batch>}` with `Authorization: Bearer <token>`. HTTP 200 with
+  `{"ok": true, "sessionId": <session id>}` is `submitted`; any other status,
+  body, or an unusable state file is `failed`; a transport failure or timeout
+  after sending is `unknown`.
+- The target session comes from `TEAMUP_GROK_BOT_SESSION` (or
+  `GROK_BOT_SESSION_ID`) in the MCP launch environment, with
+  `harness: "grok-bot"` declared on a static binding, exactly like `dsh`.
+- The Driver declares `merged_prompts`, so pending mentions arrive in one
+  request as described above. The bridge must deliver the text to a session that
+  runs the TeamUp MCP server, because a merged batch is answered through
+  `complete_event_ids` or a `wake-<event_id>` reply.
+
+Status: contract and unit tests with a fixture bridge only. No run against a
+real Grok Bot session has been made; until one is, treat this Driver as
+unverified.

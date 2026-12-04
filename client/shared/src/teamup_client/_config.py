@@ -60,6 +60,7 @@ class ClientConfig:
     console_port: int = 0
     antigravity_command: tuple[str, ...] | None = None
     dsh_state: str | None = None
+    grok_bot_state: str | None = None
     managed_ssh: SSHSettings | None = None
     codex_queue_tracking: bool | None = None
     codex_homes: tuple[str, ...] = ()
@@ -134,6 +135,7 @@ def _read(path):
         "kimi_state",
         "console_port",
         "dsh_state",
+        "grok_bot_state",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -148,6 +150,18 @@ def _socket_path(value, name="socket_path"):
     if not socket_path.is_absolute() or not socket_path.name:
         raise ConfigError(f"{name} must be an absolute path")
     return socket_path
+
+
+def _state_path(data, name):
+    """An optional harness state-file path: omitted, "", or an absolute path."""
+    value = data.get(name)
+    if value is not None and (
+        not is_string(value, require_content=False)
+        or "\0" in value
+        or value and not Path(value).is_absolute()
+    ):
+        raise ConfigError(f"{name} must be an absolute path or an empty string")
+    return value
 
 
 def _parse(path, data):
@@ -270,13 +284,8 @@ def _parse(path, data):
     console_port = data.get("console_port", 0)
     if type(console_port) is not int or (console_port != 0 and not (1024 <= console_port <= 65535)):
         raise ConfigError("console_port must be 0 or an integer between 1024 and 65535")
-    dsh_state = data.get("dsh_state")
-    if dsh_state is not None and (
-        not is_string(dsh_state, require_content=False)
-        or "\0" in dsh_state
-        or dsh_state and not Path(dsh_state).is_absolute()
-    ):
-        raise ConfigError("dsh_state must be an absolute path or an empty string")
+    dsh_state = _state_path(data, "dsh_state")
+    grok_bot_state = _state_path(data, "grok_bot_state")
     codex_queue_tracking = data.get("codex_queue_tracking")
     if "codex_queue_tracking" in data and type(codex_queue_tracking) is not bool:
         raise ConfigError("codex_queue_tracking must be a boolean")
@@ -296,6 +305,7 @@ def _parse(path, data):
         console_port,
         antigravity_command,
         dsh_state,
+        grok_bot_state,
         managed_ssh,
         codex_queue_tracking,
         codex_homes,

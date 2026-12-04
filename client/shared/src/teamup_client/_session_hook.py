@@ -14,6 +14,7 @@ HARNESS_NAMES = {
     "claude-code": "Claude",
     "antigravity": "Antigravity",
     "dsh": "DSH",
+    "grok-bot": "Grok Bot",
 }
 
 

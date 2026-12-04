@@ -417,6 +417,17 @@ def dsh_session(environ=os.environ) -> dict[str, str] | None:
     return None
 
 
+def grok_bot_session(environ=os.environ) -> dict[str, str] | None:
+    """Grok Bot identifies a session by the ID its wake bridge was started with."""
+    session_id = (
+        environ.get("TEAMUP_GROK_BOT_SESSION")
+        or environ.get("GROK_BOT_SESSION_ID")
+    )
+    if session_id:
+        return {"id": session_id, "kind": "grok-bot"}
+    return None
+
+
 async def hold_attachment(
     socket_path: str,
     binding_key: str,
@@ -472,6 +483,7 @@ def create_mcp(
     kimi: dict[str, str] | None = None,
     antigravity: dict[str, str] | None = None,
     dsh: dict[str, str] | None = None,
+    grok_bot: dict[str, str] | None = None,
     require_claude_session: bool = False,
 ) -> Server:
     server = Server(
@@ -571,6 +583,7 @@ def create_mcp(
                 or kimi
                 or antigravity
                 or dsh
+                or grok_bot
                 or codex_session(server.request_context.meta)
             )
             result = await call(
@@ -604,6 +617,7 @@ async def serve(socket_path: str, binding_key: str) -> None:
         kimi=kimi_session(),
         antigravity=antigravity_session(),
         dsh=dsh_session(),
+        grok_bot=grok_bot_session(),
         require_claude_session=bool(os.getenv("CLAUDECODE") or address or token),
     )
     holder = (

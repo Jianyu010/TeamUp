@@ -428,3 +428,39 @@ def test_room_message_accepts_an_optional_bounded_wake_event_id():
     for invalid in (0, -1, 2**63, True, 0.5, "42", None):
         assert not validator.is_valid({**payload, "wake_event_id": invalid})
     assert "wake_event_id" not in schemas["teamup_send_dm"]["properties"]
+
+
+def test_grok_bot_session_is_read_from_the_environment_and_forwarded(monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_mcp import main
+
+    assert main.grok_bot_session({}) is None
+    assert main.grok_bot_session({"GROK_BOT_SESSION_ID": "bot-1"}) == {
+        "id": "bot-1", "kind": "grok-bot",
+    }
+    assert main.grok_bot_session(
+        {"TEAMUP_GROK_BOT_SESSION": "bot-2", "GROK_BOT_SESSION_ID": "bot-1"}
+    ) == {"id": "bot-2", "kind": "grok-bot"}
+
+    calls = []
+
+    async def ipc(socket, binding_key, method, params, session):
+        calls.append((method, session))
+        if method == "mention_status":
+            return {"unread_mentions": 0}
+        return {"operation": method}
+
+    monkeypatch.setattr(main, "call", ipc)
+    server = main.create_mcp(
+        "test.sock", "installation", grok_bot={"id": "bot-1", "kind": "grok-bot"}
+    )
+
+    async def run():
+        async with create_connected_server_and_client_session(server) as session:
+            result = await session.call_tool("teamup_binding_status", {})
+            assert not result.isError
+
+    asyncio.run(run())
+    assert [session for _, session in calls if _ != "mention_status"] == [
+        {"id": "bot-1", "kind": "grok-bot"}
+    ]

@@ -28,7 +28,7 @@ CODEX_TIMEOUT = 15
 CODEX_RPC_TIMEOUT = 5
 ANTIGRAVITY_TIMEOUT = 15
 DSH_TIMEOUT = 15
-HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh")
+HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh", "grok-bot")
 # The ChatGPT desktop build; other installs may lack `queue --resume`.
 BUNDLED_CODEX = Path(
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
@@ -45,6 +45,11 @@ KIMI_CONVERSATION = re.compile(
 )
 DSH_STATE = Path.home() / ".dsh/teamup-wake.state.json"
 DSH_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Grok Bot publishes no wake interface; its Driver talks to a loopback wake bridge
+# that follows the DSH wake-plugin state-file contract (pending verification).
+GROK_BOT_TIMEOUT = 15
+GROK_BOT_STATE = Path.home() / ".grokbot/teamup-wake.state.json"
+GROK_BOT_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def owned_socket(address):
@@ -783,6 +788,15 @@ def default_dsh_state(environ=None):
     return str(candidate) if candidate.is_file() else ""
 
 
+def default_grok_bot_state(environ=None):
+    env = os.environ if environ is None else environ
+    grok_bot_home = env.get("GROK_BOT_HOME")
+    candidate = (
+        Path(grok_bot_home) / "teamup-wake.state.json" if grok_bot_home else GROK_BOT_STATE
+    )
+    return str(candidate) if candidate.is_file() else ""
+
+
 def _pid_alive(pid):
     """True when process `pid` is currently running."""
     if pid <= 0 or pid > 2**31 - 1:
@@ -814,10 +828,15 @@ def _pid_alive(pid):
     return True
 
 
-def _dsh_endpoint(state_path):
+def _loopback_endpoint(state_path, label):
+    """Read and validate a wake bridge state file written inside a harness session.
+
+    The bridge must listen on loopback at `/wake` with a bearer token of at least
+    32 bytes, and the process that wrote the file must still be running.
+    """
     path = Path(state_path)
     if path.stat().st_size > 1_000_000:
-        raise ValueError("Oversized DSH wake state")
+        raise ValueError(f"Oversized {label} wake state")
     data = json.loads(path.read_text(encoding="utf-8"))
     url_raw = data["url"]
     token = data["token"]
@@ -837,26 +856,34 @@ def _dsh_endpoint(state_path):
         and url.port == port
         and type(pid) is int and 0 < pid <= 2**31 - 1
     ):
-        raise ValueError("Invalid DSH wake endpoint")
+        raise ValueError(f"Invalid {label} wake endpoint")
     if not _pid_alive(pid):
-        raise ValueError("DSH wake process is not running")
+        raise ValueError(f"{label} wake process is not running")
     return url.geturl(), token
 
 
-async def submit_dsh(state_path, address, token, text):
-    """Queue one user message into a live DeepSeek Harness Desktop session.
+def _dsh_endpoint(state_path):
+    return _loopback_endpoint(state_path, "DSH")
 
-    Returns True when the DSH Desktop wake plugin accepted it, False on a
-    definitive error, and None when the outcome is unknown after sending.
+
+def _grok_bot_endpoint(state_path):
+    return _loopback_endpoint(state_path, "Grok Bot")
+
+
+async def _submit_loopback(state_path, address, text, *, session, endpoint, timeout):
+    """Queue one user message through a harness session's loopback wake bridge.
+
+    Returns True when the bridge accepted it, False on a definitive error, and
+    None when the outcome is unknown after sending.
     """
-    if not state_path or DSH_SESSION.fullmatch(address) is None:
+    if not state_path or session.fullmatch(address) is None:
         return False
     try:
-        url, bearer = _dsh_endpoint(state_path)
+        url, bearer = endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return False
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
             response = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {bearer}"},
@@ -876,6 +903,33 @@ async def submit_dsh(state_path, address, token, text):
         isinstance(payload, dict)
         and payload.get("ok") is True
         and payload.get("sessionId") == address
+    )
+
+
+async def submit_dsh(state_path, address, token, text):
+    """Queue one user message into a live DeepSeek Harness Desktop session."""
+    return await _submit_loopback(
+        state_path,
+        address,
+        text,
+        session=DSH_SESSION,
+        endpoint=_dsh_endpoint,
+        timeout=DSH_TIMEOUT,
+    )
+
+
+async def submit_grok_bot(state_path, address, token, text):
+    """Queue one user message into a live Grok Bot session through its wake bridge.
+
+    Pending verification: no Grok Bot build has been exercised with this bridge.
+    """
+    return await _submit_loopback(
+        state_path,
+        address,
+        text,
+        session=GROK_BOT_SESSION,
+        endpoint=_grok_bot_endpoint,
+        timeout=GROK_BOT_TIMEOUT,
     )
 
 
@@ -963,6 +1017,7 @@ def drivers(
     kimi_state="",
     antigravity_command=(),
     dsh_state="",
+    grok_bot_state="",
     *,
     codex_queue_tracking=None,
     codex_homes=(),
@@ -990,6 +1045,15 @@ def drivers(
             pass
         else:
             available["dsh"] = MergedPromptDriver(partial(submit_dsh, dsh_state))
+    if grok_bot_state:
+        try:
+            _grok_bot_endpoint(grok_bot_state)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            pass
+        else:
+            available["grok-bot"] = MergedPromptDriver(
+                partial(submit_grok_bot, grok_bot_state)
+            )
     return available
 
 

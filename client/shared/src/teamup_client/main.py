@@ -39,6 +39,7 @@ from ._harness import (
     default_antigravity_command,
     default_codex_command,
     default_dsh_state,
+    default_grok_bot_state,
     default_kimi_state,
     drivers,
 )
@@ -93,6 +94,7 @@ async def _activate_client(
         kimi = config.kimi_state
         antigravity = config.antigravity_command
         dsh = config.dsh_state
+        grok_bot = config.grok_bot_state
 
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
@@ -108,6 +110,7 @@ async def _activate_client(
                 default_kimi_state() if kimi is None else kimi,
                 default_antigravity_command() if antigravity is None else antigravity,
                 default_dsh_state() if dsh is None else dsh,
+                default_grok_bot_state() if grok_bot is None else grok_bot,
                 codex_queue_tracking=config.codex_queue_tracking,
                 codex_homes=config.codex_homes,
             ),
