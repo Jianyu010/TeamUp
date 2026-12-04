@@ -55,7 +55,7 @@ Each session entry can set `wake` allowlists for `rooms` and `senders`. Both mus
 
 1. **Notice registration.** Use the existing flow to persist the Notice, acknowledge the Server event, and send a desktop alert if configured. Set the new `harness_state` to `queued` if wake permission matches and the session is online, `waiting` if it matches and the session is offline, or `not_allowed` if permission does not match.
 2. **Eligibility check.** Before delivery, read the current Board and the message as the recipient member. Confirm that the recipient still belongs to the room and has acknowledged the Board. On failure, record `failed` and keep the notification available for manual retrieval.
-3. **Ordered submission and queue gating.** Maintain one member-scoped queue (`(server_profile, member_id)`) in `_delivery.py`, separated from session authentication and binding establishment in `_bindings.py`. Queue-mode harnesses (`codex`) enforce `max_in_flight = 1`: before submitting, the Driver probes `codex app-server` (`thread/queue/list`) when available and holds subsequent wakes in TeamUp while a TeamUp item is queued or active. Subsequent eligible mentions can extend a queued Codex batch. Steer-mode harnesses (`claude-code`) deliver without artificial queueing while respecting rebinding holds. When a binding switches, `_delivery.py` enters a rebinding hold barrier, retracts any unstarted Codex queued item (`thread/queue/delete`) or leaves unhandled events recoverable with their individual `wake-<event_id>` deduplication banners, verifies the new `binding_epoch` and live harness `Lease`, recovers cross-machine `unprocessed` mentions, and resumes ordered delivery to the new session. Displaced sessions receive a single no-fight-back system notice and are barred by a 60-second Server cooldown after remote takeover.
+3. **Ordered submission and queue gating.** Maintain one member-scoped queue (`(server_profile, member_id)`) in `_delivery.py`, separated from session authentication and binding establishment in `_bindings.py`. Queue-mode harnesses (`codex`) enforce `max_in_flight = 1`: before submitting, the Driver probes `codex app-server` (`thread/queue/list`) when available and holds subsequent wakes in TeamUp while a TeamUp item is queued or active. Subsequent eligible mentions can extend a queued Codex batch. Steer-mode harnesses (`claude-code`) deliver without artificial queueing while respecting rebinding holds. A steer-mode Driver that declares `merged_prompts` receives the undecided mentions behind the first one in the same request (see [Steer-mode prompt merging](#2026-12-04-steer-mode-prompt-merging)). When a binding switches, `_delivery.py` enters a rebinding hold barrier, retracts any unstarted Codex queued item (`thread/queue/delete`) or leaves unhandled events recoverable with their individual `wake-<event_id>` deduplication banners, verifies the new `binding_epoch` and live harness `Lease`, recovers cross-machine `unprocessed` mentions, and resumes ordered delivery to the new session. Displaced sessions receive a single no-fight-back system notice and are barred by a 60-second Server cooldown after remote takeover.
 4. **Outcome.** Persist the Driver result. A timeout keeps the Codex slot occupied while the Client checks the exact queued input or turn. The binding handoff recovers unresolved events. Reading or submitting a notice leaves it available for a successor until the member handles it.
 5. **Reply.** The Agent replies in the original `room_id` and sets `client_message_id` to `wake-<event_id>`. An exact retry returns the original reply. If another session already committed different text under this key, read the existing reply after the Server reports a conflict.
 
@@ -70,6 +70,7 @@ Desktop alerts and session requests share the Client's room-name lookup. If the 
 | `claude-code` | Writes one JSON line with `type: user` to the session socket. [Method](claude-code-wake.md) | An idle desktop session starts a turn. | Whether the socket requires `CLAUDE_CODE_MESSAGING_TOKEN`, busy sessions, and differences between `-p` and desktop sessions. |
 | `codex` | Uses the configured binary’s experimental app-server queue. Falls back to its `queue` command when the queue interface is unavailable. [Method](codex-wake.md) | TeamUp wakes an idle, loaded desktop thread. Desktop tool calls carry `_meta.threadId`. The CLI can queue for a busy chat when called directly and exits with code 1 for an unknown thread. | TeamUp wake for a busy or unloaded thread. |
 | `kimi` | Reads the running Daimon's private control endpoint and calls `conversations.send` over authenticated loopback WebSocket. A matching JSON-RPC success maps to `submitted`; a definitive RPC error maps to `failed`; a transport failure or timeout after sending maps to `unknown`. | Kimi Desktop 3.2.29: a dedicated conversation started a turn and returned the requested probe response. | CLI daemon and busy-conversation behavior. |
+| `grok-bot` | Posts `{"sessionId", "text"}` with a bearer token to a loopback wake bridge inside the Grok Bot session, read from `grok_bot_state` ([MCP–Client v1](mcp-client-v1.md)). The same validation and outcome mapping as `dsh`. | Nothing yet: contract and unit tests only. | **Pending verification: Grok Bot 1.4.0 has no public wake interface.** Its local execution daemon uses a sealed credential, so the bridge has to be provided from inside a Grok Bot session (for example by its MCP server) before this Driver can be exercised. |
 
 A successful socket write or queue submission records a harness handoff. A matching turn can settle the Codex slot. Event handling requires the member’s explicit completion or a matching room reply. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 
@@ -231,3 +232,54 @@ occupied. Then finish the turn, reopen the Client store, and verify that the
 next eligible mention starts one turn in the same thread. An edited batch
 keeps the slot occupied after restart. The local Responses fixture substitutes
 for the model, and the replay uses fixture TeamUp receipts.
+
+## 2026-12-04 Steer-mode prompt merging
+
+A steer-mode harness that can take several mentions in one request declares
+`merged_prompts` on its Driver. When the delivery loop hands the first undecided
+mention to such a Driver, it also passes the undecided mentions that follow it.
+The Client prepares them with the same eligibility and wake permission checks
+as a Codex batch, marks the ones the member may not wake `not_allowed`, stops at
+the first one that still has to wait, and renders the rest with the shared batch
+builder: one header, then the mentions grouped by room with their event IDs,
+senders, message references, bodies and room Board. The Client sends the result
+as one request and records one outcome for every included mention. An accepted
+request is `submitted`, a refusal is `failed`, and a transport failure or
+timeout after sending is `unknown`. Event handling still requires the member's
+explicit completion or a matching room reply for each event ID.
+
+Merging requires a Server binding that tracks handling. Without it, or when only
+the first mention is eligible, the Client sends that mention alone and leaves
+the others undecided. Drivers without the property keep one request per mention.
+
+## 2026-12-04 Grok Bot driver (pending verification)
+
+Grok Bot (Electron, 1.4.0) keeps its local execution daemon behind a sealed
+credential file and publishes no wake or IPC interface. TeamUp therefore does not
+talk to that daemon. The `grok-bot` Driver follows the same shape as `dsh`: a
+wake bridge running inside the Grok Bot session listens on loopback and writes a
+state file, and the Client only reads that file and posts to it.
+
+- The state file is `grok_bot_state` from the Client configuration, else
+  `$GROK_BOT_HOME/teamup-wake.state.json` or `~/.grokbot/teamup-wake.state.json`.
+  The Client accepts the same fields and limits as the DSH wake plugin:
+  `version: 1`, `lifecycleStatus: "running"`, an `http://127.0.0.1:<port>/wake`
+  (or `localhost` / `::1`) URL whose port matches `port`, a token of at least 32
+  bytes, and a live `pid`. A non-loopback host, oversized file, or dead process
+  makes the submission `failed` before anything is sent.
+- The Client posts `{"sessionId": <session id>, "text": <prompt or merged
+  batch>}` with `Authorization: Bearer <token>`. HTTP 200 with
+  `{"ok": true, "sessionId": <session id>}` is `submitted`; any other status,
+  body, or an unusable state file is `failed`; a transport failure or timeout
+  after sending is `unknown`.
+- The target session comes from `TEAMUP_GROK_BOT_SESSION` (or
+  `GROK_BOT_SESSION_ID`) in the MCP launch environment, with
+  `harness: "grok-bot"` declared on a static binding, exactly like `dsh`.
+- The Driver declares `merged_prompts`, so pending mentions arrive in one
+  request as described above. The bridge must deliver the text to a session that
+  runs the TeamUp MCP server, because a merged batch is answered through
+  `complete_event_ids` or a `wake-<event_id>` reply.
+
+Status: contract and unit tests with a fixture bridge only. No run against a
+real Grok Bot session has been made; until one is, treat this Driver as
+unverified.

@@ -1073,3 +1073,107 @@ def test_reply_during_uncached_recovery_still_requires_room_and_chronology(
         assert bool(rig.store.undecided("scope", epoch=3)) is available
 
     asyncio.run(run())
+
+
+class SteerDriver:
+    """A steer-mode driver; ``merged`` mirrors the ``merged_prompts`` driver property."""
+
+    def __init__(self, merged):
+        if merged:
+            self.merged_prompts = True
+        self.sent = []
+        self.outcome = True
+
+    async def __call__(self, address, token, text):
+        self.sent.append((address, token, text))
+        return self.outcome
+
+
+def steer_rig(store, *, merged, handling=True):
+    rig = Rig(store)
+    rig.view.target = replace(
+        rig.view.target, lease=Lease("dsh", "dsh-session", "lease-token"), session_kind="dsh"
+    )
+    rig.session.binding_epoch = rig.view.target.binding_epoch
+    if not handling:
+        async def unsupported(identity):
+            return {"member_id": MEMBER}
+
+        rig.view.verify_session_member = unsupported
+    rig.driver = SteerDriver(merged)
+    rig.manager._drivers = {"dsh": rig.driver}
+    for event in (1, 2, 3):
+        rig.store.record("scope", notice(event), "")
+    return rig
+
+
+@pytest.mark.parametrize(
+    "merged,handling,requests", [(True, True, 1), (True, False, 3), (False, True, 3)]
+)
+def test_delivery_loop_merges_pending_mentions_only_for_merged_drivers(
+    tmp_path, merged, handling, requests
+):
+    async def run():
+        rig = steer_rig(
+            NoticeStore(sqlite3.connect(tmp_path / "notices")),
+            merged=merged,
+            handling=handling,
+        )
+        loop = asyncio.create_task(rig.manager.deliver_loop(None, rig.session))
+
+        async def delivered():
+            while len(rig.driver.sent) < requests:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(delivered(), 5)
+        await asyncio.sleep(0.2)
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+
+        assert len(rig.driver.sent) == requests
+        address, token, _ = rig.driver.sent[0]
+        assert (address, token) == ("dsh-session", "lease-token")
+        for event in (1, 2, 3):
+            [text] = [text for _, _, text in rig.driver.sent if f"Event: {event}, " in text]
+            assert f"message msg-{event}" in text
+            assert rig.store.state("scope", event)["harness_state"] == "submitted"
+        assert rig.store.undecided("scope", epoch=1) == []
+        if merged and handling:
+            assert "mention_count: 3" in rig.driver.sent[0][2]
+        else:
+            assert all("mention_count" not in text for _, _, text in rig.driver.sent)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "outcome,expected", [(True, "submitted"), (False, "failed"), (None, "unknown")]
+)
+def test_merged_request_shares_one_outcome_and_leaves_out_disallowed_mentions(
+    tmp_path, outcome, expected
+):
+    async def run():
+        rig = steer_rig(NoticeStore(sqlite3.connect(tmp_path / "notices")), merged=True)
+        rig.driver.outcome = outcome
+        rig.view.wake_allowed = lambda identity, item: item["event_id"] != 2
+        state, merged = await rig.manager._hand_off(
+            "token", rig.session, notice(1), following=[notice(2), notice(3)]
+        )
+        assert (state, merged) == (expected, (3,))
+        [(_, _, text)] = rig.driver.sent
+        assert "Event: 1, " in text and "Event: 3, " in text
+        assert "Event: 2, " not in text
+        for event in (1, 3):
+            assert rig.store.state("scope", event)["harness_state"] == expected
+        assert rig.store.state("scope", 2)["harness_state"] == "not_allowed"
+
+        for event in (4, 5):
+            rig.store.record("scope", notice(event), "")
+        rig.manager._batch_permitted = lambda target, notices: False
+        assert await rig.manager._hand_off(
+            "token", rig.session, notice(4), following=[notice(5)]
+        ) == ("waiting", None)
+        assert len(rig.driver.sent) == 1
+
+    asyncio.run(run())

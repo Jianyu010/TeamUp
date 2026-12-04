@@ -97,6 +97,24 @@ def test_dsh_driver_submits_and_handles_errors_and_timeouts(tmp_path, monkeypatc
         thread.join(timeout=5)
 
 
+def test_dsh_driver_declares_prompt_merging_and_other_drivers_do_not(tmp_path, monkeypatch):
+    state_file = _write_state(tmp_path / "teamup-wake.state.json", 9)
+    seen = []
+
+    async def submit(state, address, token, text):
+        seen.append((state, address, token, text))
+        return True
+
+    monkeypatch.setattr(_harness, "submit_dsh", submit)
+    driver = _harness.drivers("", dsh_state=state_file)["dsh"]
+    assert driver.merged_prompts is True
+    assert asyncio.run(driver(DSH_SESSION_ID, None, "hello")) is True
+    assert seen == [(state_file, DSH_SESSION_ID, None, "hello")]
+    plain = _harness.drivers("", dsh_state=str(tmp_path / "missing.json"))
+    assert "dsh" not in plain
+    assert not hasattr(plain["claude-code"], "merged_prompts")
+
+
 def _find_node() -> str | None:
     found = shutil.which("node")
     if found:
