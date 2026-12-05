@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+DispatchKey = str | bytes
+
 
 @dataclass(frozen=True, eq=False)
 class Lease:
@@ -13,6 +15,11 @@ class Lease:
     kind: str
     address: str
     token: str | None = field(default=None, repr=False)
+
+    @property
+    def dispatch_key(self) -> DispatchKey:
+        # SQLite distinguishes these BLOB keys from every legacy Codex text key.
+        return self.address if self.kind == "codex" else f"{self.kind}:{self.address}".encode()
 
 
 @dataclass(frozen=True)

@@ -23,6 +23,8 @@ from test_loop import (
 )
 from test_wake import until
 
+from tests._source import CLIENT_PYTHONPATH
+
 DSH_INSTANCE = "dsh@desktop"
 PLUGIN = ROOT / "client/shared/harnesses/dsh-wake-plugin"
 
@@ -44,7 +46,7 @@ def grant_dsh_wake(client, session_id, room_id, sender_id):
             "--room", room_id, "--sender", sender_id,
         ],
         cwd=ROOT,
-        env=os.environ | {"PYTHONPATH": str(ROOT / "client/shared/src")},
+        env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
         check=False,
         capture_output=True,
         text=True,

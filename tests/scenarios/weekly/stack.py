@@ -23,6 +23,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
 
+from tests._source import CLIENT_PYTHONPATH, CLIENT_SOURCES
 from tests.scenarios._leadership import accounts_cli
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -67,13 +68,13 @@ async def wait_until(predicate, what: str, timeout: float = 20, child=None):
 class Daemon:
     """One long-running TeamUp process (server or client) with a log file."""
 
-    def __init__(self, module: str, source: str, args, log: Path, env=None):
-        self.module, self.source, self.args = module, source, [*map(str, args)]
+    def __init__(self, module: str, sources: tuple[str, ...], args, log: Path, env=None):
+        self.module, self.sources, self.args = module, sources, [*map(str, args)]
         self.log, self.env = log, env or {}
         self.child: subprocess.Popen | None = None
 
     def start(self) -> subprocess.Popen:
-        paths = [str(ROOT / self.source)]
+        paths = [str(ROOT / source) for source in self.sources]
         if existing := os.environ.get("PYTHONPATH"):
             paths.append(existing)
         env = os.environ | {"PYTHONPATH": os.pathsep.join(paths)} | self.env
@@ -216,7 +217,7 @@ class Developer:
         )
         self.client = Daemon(
             "teamup_client.main",
-            "client/shared/src",
+            CLIENT_SOURCES,
             ["serve", "--config", self.config_path],
             directory / "client.log",
         )
@@ -335,7 +336,7 @@ class Developer:
                 | {
                     "PYTHONPATH": os.pathsep.join(
                         [
-                            str(ROOT / "client/shared/src"),
+                            CLIENT_PYTHONPATH,
                             os.environ.get("PYTHONPATH", ""),
                         ]
                     ).strip(os.pathsep)
@@ -409,7 +410,7 @@ class Stack:
         keys = {name: dev.enrollment_key for name, dev in self.developers.items()}
         self.server = Daemon(
             "teamup_server.main",
-            "server/src",
+            ("server/src",),
             ["--db", self.root / "server.db", "--port", self.port],
             self.root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},

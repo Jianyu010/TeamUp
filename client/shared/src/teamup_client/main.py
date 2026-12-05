@@ -16,6 +16,12 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from teamup_harnesses import drivers
+from teamup_harnesses.antigravity import default_antigravity_command
+from teamup_harnesses.codex import default_codex_command
+from teamup_harnesses.dsh import default_dsh_state
+from teamup_harnesses.kimi import default_kimi_state
+
 from ._bindings import BindingManager
 from ._config import (
     ConfigError,
@@ -35,13 +41,6 @@ from ._coordinator import Coordinator
 from ._daemon import handle
 from ._delivery import DeliveryManager
 from ._desktop import DesktopNotifier, default_command
-from ._harness import (
-    default_antigravity_command,
-    default_codex_command,
-    default_dsh_state,
-    default_kimi_state,
-    drivers,
-)
 from ._inbox import InboxWatcher
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile

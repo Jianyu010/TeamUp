@@ -13,7 +13,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-ROOT = Path(__file__).resolve().parents[2]
+from tests._source import CLIENT_PYTHONPATH, ROOT
+
 # Stands in for osascript: records each desktop notice instead of showing it.
 RECORDER = (
     "import json, sys, time\n"
@@ -55,7 +56,9 @@ def process(module, source, args, log, env=None):
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
-            env=os.environ | {"PYTHONPATH": str(ROOT / source)} | (env or {}),
+            env=os.environ | {
+                "PYTHONPATH": CLIENT_PYTHONPATH if module == "teamup_client.main" else str(ROOT / source),
+            } | (env or {}),
             stdout=output,
             stderr=output,
         )
@@ -157,7 +160,7 @@ class Developer:
         result = subprocess.run(
             [sys.executable, "-m", "teamup_client.main", "wake", "--config", str(self.config_path),
              "desktop", self.harness.session_id, *(f"--room={room}" for room in rooms)],
-            cwd=ROOT, env=os.environ | {"PYTHONPATH": str(ROOT / "client/shared/src")},
+            cwd=ROOT, env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
             capture_output=True, text=True, check=False, timeout=60,
         )
         assert result.returncode == 0, result.stderr

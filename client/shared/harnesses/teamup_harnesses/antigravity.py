@@ -1,0 +1,89 @@
+"""Google Antigravity Desktop sidecar adapter."""
+
+import asyncio
+import os
+import shutil
+import subprocess
+import sys
+from contextlib import suppress
+from functools import partial
+from pathlib import Path
+
+from teamup_client.wake_driver import WakeDriver, is_uuid
+
+ANTIGRAVITY_TIMEOUT = 15
+
+
+def _is_windows_shell_wrapper(path, platform):
+    return platform == "win32" and str(path).lower().endswith((".bat", ".cmd"))
+
+
+def default_antigravity_command(platform=sys.platform, environ=None):
+    env = os.environ if environ is None else environ
+    exe = env.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if exe and not _is_windows_shell_wrapper(exe, platform) and Path(exe).is_file():
+        if Path(exe).name.lower() in {"language_server.exe", "language_server"}:
+            return (exe, "agentapi")
+        return (exe,)
+    if platform == "win32" and env.get("LOCALAPPDATA"):
+        bundled_ls = (
+            Path(env["LOCALAPPDATA"])
+            / "Programs/antigravity/resources/bin/language_server.exe"
+        )
+        if bundled_ls.is_file():
+            return (str(bundled_ls), "agentapi")
+    found = shutil.which("agentapi")
+    if found and not _is_windows_shell_wrapper(found, platform):
+        return (found,)
+    if platform != "win32":
+        bundled = Path.home() / ".gemini/antigravity/bin/agentapi"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return (str(bundled),)
+    return ()
+
+
+async def submit_antigravity(command, address, token, text):
+    """Send one user message into an existing Antigravity Desktop conversation.
+
+    Returns True when agentapi accepted it, False when it failed, and None when
+    it timed out and the result is unknown.
+    """
+    if not command or not is_uuid(address) or _is_windows_shell_wrapper(command[0], sys.platform):
+        return False
+    extra = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32"
+        else {}
+    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            "send-message",
+            "--title=TeamUp mention",
+            address,
+            text,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            **extra,
+        )
+    except (OSError, ValueError):
+        return False
+    try:
+        async with asyncio.timeout(ANTIGRAVITY_TIMEOUT):
+            return await process.wait() == 0
+    except TimeoutError:
+        return None
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+def sidecar_driver(command) -> WakeDriver | None:
+    if not command or _is_windows_shell_wrapper(command[0], sys.platform):
+        return None
+    if not (os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")):
+        return None
+    return partial(submit_antigravity, tuple(command))

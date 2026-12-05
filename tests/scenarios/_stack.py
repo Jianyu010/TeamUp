@@ -26,12 +26,13 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-ROOT = Path(__file__).resolve().parents[2]
+from tests._source import CLIENT_SOURCES, ROOT
+
 CLIENT_PACKAGE = "client/shared"
 SOURCES = {
-    "server": ("teamup_server.main", "server/src"),
-    "client": ("teamup_client.main", f"{CLIENT_PACKAGE}/src"),
-    "mcp": ("teamup_mcp.main", "plugin/mcp/src"),
+    "server": ("teamup_server.main", ("server/src",)),
+    "client": ("teamup_client.main", CLIENT_SOURCES),
+    "mcp": ("teamup_mcp.main", ("plugin/mcp/src", f"{CLIENT_PACKAGE}/src")),
 }
 SCRIPTS = {"server": "teamup-server", "client": "teamup-client", "mcp": "teamup-mcp"}
 # Stands in for osascript: records each desktop notice instead of showing it.
@@ -84,10 +85,8 @@ def command(tool, bin_dir=None):
     """The argv prefix and extra env for a TeamUp tool, from source or installed."""
     if bin_dir is not None:
         return [str(Path(bin_dir) / SCRIPTS[tool])], {}
-    module, source = SOURCES[tool]
-    paths = [ROOT / source]
-    if tool == "mcp":
-        paths.append(ROOT / SOURCES["client"][1])
+    module, sources = SOURCES[tool]
+    paths = [ROOT / source for source in sources]
     return [sys.executable, "-m", module], {
         "PYTHONPATH": os.pathsep.join(map(str, paths))
     }

@@ -23,6 +23,8 @@ from test_loop import (
     wait_for,
 )
 
+from tests._source import CLIENT_PYTHONPATH
+
 
 def password_command(args, password, prompts=1, env=None):
     master, slave = pty.openpty()
@@ -85,7 +87,7 @@ def login(developer, username, password):
             username,
         ],
         password,
-        env={"PYTHONPATH": str(ROOT / "client/shared/src")},
+        env={"PYTHONPATH": CLIENT_PYTHONPATH},
     )
 
 
