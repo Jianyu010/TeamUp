@@ -27,6 +27,16 @@ _QUEUE_RECEIPTS = {
     "observe": _OBSERVED,
     "retract": _OBSERVED | {"retracted"},
 }
+_QUEUE_REJECTIONS = {
+    (400, "invalid_session_id"): "failed",
+    (400, "invalid_queue_request"): "failed",
+    (400, "invalid_text"): "failed",
+    (400, "Invalid JSON payload"): "failed",
+    (401, "unauthorized"): "failed",
+    (404, "not_found"): "unsupported",
+    (405, "method_not_allowed"): "failed",
+    (413, "Request body too large"): "failed",
+}
 
 
 @dataclass(frozen=True)
@@ -191,15 +201,19 @@ class DshQueueDriver:
             return WakeObservation("busy")
         except httpx.HTTPError:
             return WakeObservation("unknown")
-        if response.status_code != 200:
-            return WakeObservation("unknown")
         try:
             receipt = response.json()
         except (ValueError, RecursionError):
             return WakeObservation("unknown")
+        if not isinstance(receipt, dict):
+            return WakeObservation("unknown")
+        if response.status_code != 200:
+            error = receipt.get("error")
+            if receipt.keys() == {"ok", "error"} and receipt["ok"] is False and isinstance(error, str):
+                return WakeObservation(_QUEUE_REJECTIONS.get((response.status_code, error), "unknown"))
+            return WakeObservation("unknown")
         if (
-            not isinstance(receipt, dict)
-            or receipt.get("sessionId") != address
+            receipt.get("sessionId") != address
             or receipt.get("requestId") != request_id
             or not isinstance(receipt.get("status"), str)
         ):

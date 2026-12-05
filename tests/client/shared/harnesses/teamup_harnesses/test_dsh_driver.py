@@ -129,11 +129,14 @@ def tracked_bridge(tmp_path):
             reply = replies.popleft()
             if reply is None:
                 return
-            self.send_response(200)
+            if isinstance(reply, tuple):
+                status, payload = reply
+            else:
+                status = 200
+                payload = {"sessionId": request["sessionId"], "requestId": request["requestId"], **reply}
+            self.send_response(status)
             self.end_headers()
-            self.wfile.write(json.dumps({
-                "sessionId": request["sessionId"], "requestId": request["requestId"], **reply,
-            }).encode())
+            self.wfile.write(payload if isinstance(payload, bytes) else json.dumps(payload).encode())
 
         def log_message(self, *_args):
             pass
@@ -266,6 +269,65 @@ def test_tracked_dsh_recognizes_only_action_specific_receipts(tracked_bridge):
 
     asyncio.run(run())
     assert [request["action"] for request in received] == ["submit"] * 3 + ["edit"] * 3
+
+
+def test_tracked_dsh_classifies_explicit_prewrite_bridge_errors(tracked_bridge):
+    state, _, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    refusals = [
+        (400, "invalid_session_id"),
+        (400, "invalid_queue_request"),
+        (400, "invalid_text"),
+        (400, "Invalid JSON payload"),
+        (401, "unauthorized"),
+        (405, "method_not_allowed"),
+        (413, "Request body too large"),
+    ]
+    replies.extend((status, {"ok": False, "error": error}) for status, error in refusals)
+    replies.append((400, {"ok": False, "error": "invalid_text"}))
+    missing_route = (404, {"ok": False, "error": "not_found"})
+    replies.extend([missing_route] * 5)
+
+    async def run():
+        for _ in refusals:
+            assert await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt") == {"status": "failed"}
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=lambda: True,
+        ) == "blocked"
+        assert await driver.submit_batch(
+            DSH_SESSION_ID, MARKER, "prompt", permitted=lambda: True,
+        ) == {"status": "unsupported"}
+        assert await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt") == {"status": "busy"}
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=lambda: True,
+        ) == "unsupported"
+        for retract in (False, True):
+            observed = await driver.inspect_batch(DSH_SESSION_ID, MARKER, ITEM_ID, retract=retract)
+            assert observed.status == "unknown" and observed.submission_id is None
+
+    asyncio.run(run())
+
+
+def test_tracked_dsh_keeps_opaque_http_responses_unknown(tracked_bridge):
+    state, _, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    opaque_responses = [
+        (404, b"<html>not found</html>"),
+        (404, {"error": "not_found"}),
+        (404, {"ok": False, "error": "not_found", "requestId": REQUEST_ID}),
+        (400, {"ok": False, "error": ["invalid_text"]}),
+        (400, {"ok": False, "error": "unauthorized"}),
+        (500, {"ok": False, "error": "invalid_text"}),
+    ]
+    replies.extend(opaque_responses)
+
+    async def run():
+        for _ in opaque_responses:
+            assert await driver.submit_batch(
+                DSH_SESSION_ID, MARKER, "prompt", permitted=lambda: True,
+            ) == {"status": "unknown"}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("bad_item_id", ["wrong/item", "x" * 129])

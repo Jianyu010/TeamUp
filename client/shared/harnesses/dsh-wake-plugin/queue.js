@@ -138,6 +138,21 @@ async function observeTurn(controller, { sessionId, requestId, itemId }, signal)
   return observation;
 }
 
+async function waitForMutation(operation, signal) {
+  let onAbort;
+  const deadline = new Promise((resolve) => {
+    onAbort = () => resolve();
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    // A deadline ends the bridge wait. DSH can still finish the mutation.
+    return await Promise.race([deadline, operation]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function handleQueueRequest(controller, request, signal) {
   const { action, sessionId, text } = request;
   try {
@@ -154,7 +169,7 @@ export async function handleQueueRequest(controller, request, signal) {
     const mutation = action === 'edit' ? { kind: 'edit', content: textContent(text) } : { kind: 'remove' };
     signal.throwIfAborted();
     try {
-      const reply = await controller.updateQueue({ sessionId, itemId, action: mutation });
+      const reply = await waitForMutation(controller.updateQueue({ sessionId, itemId, action: mutation }), signal);
       if (reply?.accepted !== true) return UNKNOWN;
       return action === 'edit'
         ? { status: 'updated', itemId, digest: digestText(text) }

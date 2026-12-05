@@ -28,11 +28,11 @@ const input = (id = itemId, rpcId = requestId) => [
   'user/message', { id, role: 'user', source: { kind: 'user', rpcId }, content: blocks() },
 ];
 
-async function fixture(t, controller) {
+async function fixture(t, controller, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-queue-'));
   const statePath = join(dir, 'teamup-wake.state.json');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const bridge = await startWakeBridge(controller, { statePath });
+  const bridge = await startWakeBridge(controller, { statePath, ...options });
   t.after(() => bridge.close());
   const state = JSON.parse(readFileSync(statePath, 'utf8'));
   const url = new URL('/wake/queue', bridge.url);
@@ -176,6 +176,49 @@ test('a native queue claim wins a concurrent edit or retraction without a replac
   assert.equal(attempts, 2);
 });
 
+for (const lateOutcome of ['accepts', 'rejects']) {
+  test(`a timed out edit stays unknown when the native mutation later ${lateOutcome}`, async (t) => {
+    const edited = 'An edit that outlives the bridge deadline';
+    let releaseMutation;
+    const pending = new Promise((resolve) => { releaseMutation = resolve; });
+    let content = blocks();
+    let writes = 0;
+    let nativeFinished = false;
+    const { queue } = await fixture(t, {
+      async prompt() { assert.fail('unexpected prompt'); },
+      async state() { return { cursor: -1, queue: [queued({ content })] }; },
+      async events() { assert.fail('unexpected history read'); },
+      async updateQueue(request) {
+        writes += 1;
+        // Let the unpatched bridge finish and fail this assertion instead of hanging.
+        const watchdog = setTimeout(releaseMutation, 1000);
+        try {
+          await pending;
+        } finally {
+          nativeFinished = true;
+          clearTimeout(watchdog);
+        }
+        if (lateOutcome === 'rejects') throw new Error('late rejection');
+        content = request.action.content;
+        return { accepted: true };
+      },
+    }, { promptTimeoutMs: 25 });
+
+    try {
+      assert.deepEqual(await queue('edit', { itemId, text: edited }), result('unknown'));
+      assert.equal(writes, 1);
+      assert.equal(nativeFinished, false);
+      assert.deepEqual(await queue('observe', { itemId }), evidence('queued'));
+      releaseMutation();
+      const observed = lateOutcome === 'accepts' ? edited : text;
+      assert.deepEqual(await queue('observe', { itemId }), evidence('queued', observed));
+      assert.equal(writes, 1);
+    } finally {
+      releaseMutation();
+    }
+  });
+}
+
 test('a fixed history cut links the exact input to its turn and terminal reason', async (t) => {
   let records = journal(start(1), input(), end(1, 'error'), start(2), input('different', otherRequestId), end(2, 'completed'));
   const requests = [];
@@ -212,4 +255,34 @@ test('a fixed history cut links the exact input to its turn and terminal reason'
   records = journal(start(1), input(), end(1, 'completed'));
   records[1].event.seq = 5;
   assert.deepEqual(await queue('observe', { itemId }), result('unknown'));
+});
+
+test('a capped contiguous suffix settles only a complete matching turn', async (t) => {
+  const unrelated = ['session/title', { title: 'An unrelated change' }];
+  const window = (prefixCount, terminal) => journal(
+    ...Array(prefixCount).fill(unrelated),
+    start(1), input(), terminal,
+    ...Array(15 - prefixCount).fill(unrelated),
+  );
+  let records = window(2, end(1, 'completed'));
+  const boundaries = [];
+  const { queue } = await fixture(t, {
+    async prompt() { assert.fail('unexpected prompt'); },
+    async state() { return { cursor: records.length - 1, queue: null }; },
+    async events({ beforeSeq, throughSeq }) {
+      const cursor = throughSeq ?? records.length - 1;
+      const last = beforeSeq ?? cursor + 1;
+      const first = Math.max(0, last - 2);
+      boundaries.push(first);
+      return { cursor, records: records.slice(first, last), hasMore: first > 0 };
+    },
+    async updateQueue() { assert.fail('unexpected mutation'); },
+  });
+
+  assert.deepEqual(await queue('observe', { itemId }), evidence('completed'));
+  assert.deepEqual(boundaries, [16, 14, 12, 10, 8, 6, 4, 2]);
+  records = window(1, end(1, 'completed'));
+  assert.deepEqual(await queue('observe', { itemId }), result('unknown'));
+  records = window(2, unrelated);
+  assert.deepEqual(await queue('observe', { itemId }), evidence('in_progress'));
 });
