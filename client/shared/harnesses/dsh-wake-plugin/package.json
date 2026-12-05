@@ -1,11 +1,17 @@
 {
   "name": "teamup-dsh-wake",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness Desktop plugin exposing an authenticated loopback /wake endpoint for TeamUp @ auto-wake.",
   "main": "./index.js",
   "exports": {
     ".": "./index.js"
+  },
+  "files": ["index.js", "cordis.patch.yml"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

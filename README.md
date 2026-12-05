@@ -60,7 +60,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 | Kimi | Desktop | Supported | Verified on Kimi Desktop 3.2.29: a dedicated idle conversation started a turn and replied |
 | Kimi | CLI | Supported with a running Daimon control endpoint | Not yet verified |
 | Antigravity | Desktop | Supported (requires `agentapi` sidecar environment) | Not yet verified |
-| DeepSeek Harness (DSH) | Desktop | Supported (via [DSH wake plugin](client/windows/dsh-wake-plugin/index.js)) | Not yet verified |
+| DeepSeek Harness (DSH) | Desktop | Supported with the [DSH wake bundle](docs/tutorials/dsh-desktop-wake.md) | macOS Desktop turn with a local test model. Windows Desktop verification pending. |
 | Other MCP harnesses | Desktop or CLI | Not supported | — |
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
