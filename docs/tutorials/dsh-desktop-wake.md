@@ -4,6 +4,8 @@
 
 The `teamup-dsh-wake` bundle lets a local TeamUp Client queue a room mention into a DeepSeek Harness Desktop session. Set up TeamUp on the [same Mac](macos-teammate-quickstart.md) or [native Windows PC](windows-native-client.md) as DSH Desktop. The installation uses the `dsh` command bundled with Desktop `0.2.2-rc.5` and requires a TeamUp checkout and npm to build the archive. You can build the archive on another machine and copy it to your DSH machine.
 
+For tracked batching, update both the Wake bundle and TeamUp Client. Reopen DSH Desktop after installation and restart TeamUp Client once the state file is ready. Older bundles deliver one mention at a time.
+
 ## Install the bundle
 
 Open DSH Desktop once to initialize its `desktop` profile, then quit it fully. Run the commands for your operating system from the TeamUp checkout. If Desktop is installed elsewhere, adjust the path to its bundled command. The [Desktop-owned profile](../modules/mcp-client-v1.md#wake-delivery) records the archive's absolute path, so keep the archive in that location while the bundle is installed.
@@ -18,7 +20,7 @@ bundle_dir="$dsh_home/teamup-wake-bundles"
 mkdir -p "$bundle_dir"
 npm pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination "$bundle_dir"
 dsh="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.1.tgz"
+"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.2.tgz"
 ```
 
 ### Windows PowerShell
@@ -29,7 +31,7 @@ $bundleDir = Join-Path $dshHome 'teamup-wake-bundles'
 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 npm.cmd pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination $bundleDir
 $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd'
-& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.1.tgz')
+& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.2.tgz')
 ```
 
 ## Connect and test a session
