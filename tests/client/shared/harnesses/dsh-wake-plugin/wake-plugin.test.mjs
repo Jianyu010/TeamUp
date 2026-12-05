@@ -25,7 +25,7 @@ test('npm packs the DSH bundle mount and its plugin entry point', () => {
     encoding: 'utf8',
   }));
   const { files } = Array.isArray(report) ? report[0] : report[manifest.name];
-  assert.deepEqual(files.map(({ path }) => path).sort(), ['cordis.patch.yml', 'index.js', 'package.json']);
+  assert.deepEqual(files.map(({ path }) => path).sort(), ['cordis.patch.yml', 'index.js', 'package.json', 'queue.js']);
 });
 
 test('the Cordis apply hook publishes state and disposes its listener', async () => {

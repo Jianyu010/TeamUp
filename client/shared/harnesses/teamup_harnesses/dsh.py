@@ -5,14 +5,35 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from teamup_client.wake_driver import WakeDriver, WakeObservation, wake_input_digest
 
 DSH_TIMEOUT = 15
 DSH_STATE = Path.home() / ".dsh/teamup-wake.state.json"
 DSH_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+TRACKED_QUEUE = "tracked-queue-v1"
+_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_OBSERVED = {"queued", "in_progress", "completed", "failed_turn"}
+_QUEUE_RECEIPTS = {
+    "submit": {"accepted", "failed"},
+    "edit": {"updated", "blocked"},
+    "observe": _OBSERVED,
+    "retract": _OBSERVED | {"retracted"},
+}
+
+
+@dataclass(frozen=True)
+class _DshEndpoint:
+    url: str
+    token: str = field(repr=False)
+    tracked: bool
 
 
 def default_dsh_state(environ=None):
@@ -53,7 +74,7 @@ def _pid_alive(pid):
     return True
 
 
-def _dsh_endpoint(state_path):
+def _dsh_endpoint(state_path: str) -> _DshEndpoint:
     path = Path(state_path)
     if path.stat().st_size > 1_000_000:
         raise ValueError("Oversized DSH wake state")
@@ -62,6 +83,8 @@ def _dsh_endpoint(state_path):
     token = data["token"]
     port = data["port"]
     pid = data["pid"]
+    if not isinstance(url_raw, str):
+        raise TypeError("DSH wake endpoint URL must be a string")
     url = urlsplit(url_raw)
     if not (
         data.get("version") == 1
@@ -79,7 +102,9 @@ def _dsh_endpoint(state_path):
         raise ValueError("Invalid DSH wake endpoint")
     if not _pid_alive(pid):
         raise ValueError("DSH wake process is not running")
-    return url.geturl(), token
+    capabilities = data.get("capabilities")
+    tracked = isinstance(capabilities, list) and TRACKED_QUEUE in capabilities
+    return _DshEndpoint(url.geturl(), token, tracked)
 
 
 async def submit_dsh(state_path, address, token, text):
@@ -91,14 +116,14 @@ async def submit_dsh(state_path, address, token, text):
     if not state_path or DSH_SESSION.fullmatch(address) is None:
         return False
     try:
-        url, bearer = _dsh_endpoint(state_path)
+        endpoint = _dsh_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return False
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
             response = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {bearer}"},
+                endpoint.url,
+                headers={"Authorization": f"Bearer {endpoint.token}"},
                 json={"sessionId": address, "text": text},
             )
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
@@ -116,3 +141,155 @@ async def submit_dsh(state_path, address, token, text):
         and payload.get("ok") is True
         and payload.get("sessionId") == address
     )
+
+
+class DshQueueDriver:
+    """Submit and observe one exact TeamUp occurrence in a DSH Desktop queue."""
+
+    delivery_mode = "queue"
+    batch_tracking_available = True
+    batch_updates_available = True
+
+    def __init__(self, state_path: str):
+        self._state_path = state_path
+
+    async def __call__(self, address: str, token: str | None, text: str) -> bool | None:
+        return await submit_dsh(self._state_path, address, token, text)
+
+    async def _queue_request(
+        self, address: str, marker: str, action: str, *,
+        item_id: str | None = None, text: str | None = None,
+        permitted: Callable[[], bool] | None = None,
+    ) -> WakeObservation:
+        if DSH_SESSION.fullmatch(address) is None or (
+            item_id is not None and (not isinstance(item_id, str) or not _ITEM_ID.fullmatch(item_id))
+        ):
+            return WakeObservation("failed")
+        try:
+            endpoint = _dsh_endpoint(self._state_path)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return WakeObservation("busy")
+        if not endpoint.tracked:
+            return WakeObservation("unsupported")
+
+        request_id = f"teamup-wake-{wake_input_digest(marker)}"
+        body = {"action": action, "sessionId": address, "requestId": request_id}
+        if item_id is not None:
+            body["itemId"] = item_id
+        if text is not None:
+            body["text"] = text
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
+                request = client.build_request(
+                    "POST", endpoint.url + "/queue",
+                    headers={"Authorization": f"Bearer {endpoint.token}"}, json=body,
+                )
+                if permitted is not None and not permitted():
+                    return WakeObservation("busy")
+                response = await client.send(request)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            return WakeObservation("busy")
+        except httpx.HTTPError:
+            return WakeObservation("unknown")
+        if response.status_code != 200:
+            return WakeObservation("unknown")
+        try:
+            receipt = response.json()
+        except (ValueError, RecursionError):
+            return WakeObservation("unknown")
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("sessionId") != address
+            or receipt.get("requestId") != request_id
+            or not isinstance(receipt.get("status"), str)
+        ):
+            return WakeObservation("unknown")
+
+        status = receipt["status"]
+        if status not in _QUEUE_RECEIPTS[action]:
+            return WakeObservation("unknown")
+        native_id = receipt.get("itemId")
+        digest = receipt.get("digest")
+        if native_id is not None and (
+            not isinstance(native_id, str) or not _ITEM_ID.fullmatch(native_id)
+            or (item_id is not None and native_id != item_id)
+        ):
+            return WakeObservation("unknown")
+        if digest is not None and (not isinstance(digest, str) or not _DIGEST.fullmatch(digest)):
+            return WakeObservation("unknown")
+        return WakeObservation(status, digest, native_id)
+
+    async def _submit(
+        self, address: str, marker: str, text: str, *, permitted: Callable[[], bool] | None = None,
+    ) -> dict[str, str | None]:
+        result = await self._queue_request(address, marker, "submit", text=text, permitted=permitted)
+        if result.status == "accepted" and result.digest in (None, wake_input_digest(text)):
+            return {"status": "in_flight", "submission_id": result.submission_id}
+        if result.status in ("busy", "failed", "unsupported"):
+            return {"status": result.status}
+        return {"status": "unknown"}
+
+    async def submit_tracked(self, address: str, marker: str, text: str) -> dict[str, str | None]:
+        result = await self._submit(address, marker, text)
+        return {"status": "busy"} if result["status"] == "unsupported" else result
+
+    async def submit_batch(
+        self, address: str, marker: str, text: str, *, permitted: Callable[[], bool],
+    ) -> dict[str, str | None]:
+        return await self._submit(address, marker, text, permitted=permitted)
+
+    async def update_batch(
+        self, address: str, marker: str, submission_id: str, text: str, *,
+        permitted: Callable[[], bool],
+    ) -> str:
+        if not submission_id:
+            return "blocked"
+        result = await self._queue_request(
+            address, marker, "edit", item_id=submission_id, text=text, permitted=permitted,
+        )
+        if result.status in ("busy", "blocked", "failed"):
+            return "blocked"
+        if result.status == "unsupported":
+            return "unsupported"
+        if (
+            result.status == "updated"
+            and result.submission_id == submission_id
+            and result.digest == wake_input_digest(text)
+        ):
+            return "updated"
+        return "unknown"
+
+    async def inspect_batch(
+        self, address: str, marker: str, submission_id: str | None, *, retract: bool = False,
+    ) -> WakeObservation:
+        result = await self._queue_request(
+            address, marker, "retract" if retract else "observe", item_id=submission_id,
+        )
+        return result if result.submission_id and result.digest else WakeObservation("unknown")
+
+    async def inspect_in_flight(
+        self, address: str, marker: str, submission_id: str | None, *,
+        retract: bool = False, control_digest: str | None = None,
+    ) -> str:
+        if retract and control_digest is not None:
+            # Verify the stored control text before authorizing queue removal.
+            observed = await self.inspect_batch(address, marker, submission_id)
+            if observed.digest != control_digest:
+                return "unknown"
+            if observed.status != "queued":
+                return observed.status
+            submission_id = observed.submission_id
+        observed = await self.inspect_batch(address, marker, submission_id, retract=retract)
+        if control_digest is not None and observed.digest != control_digest:
+            return "unknown"
+        return observed.status
+
+
+def dsh_driver(state_path: str) -> WakeDriver | None:
+    if not state_path:
+        return None
+    try:
+        endpoint = _dsh_endpoint(state_path)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return DshQueueDriver(state_path) if endpoint.tracked else partial(submit_dsh, state_path)

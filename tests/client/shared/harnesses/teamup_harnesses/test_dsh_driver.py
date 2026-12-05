@@ -7,13 +7,19 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from teamup_harnesses import dsh
+import pytest
+from teamup_harnesses import drivers, dsh
 
 DSH_SESSION_ID = "152ad3a8-7be4-4330-9753-8a969e72d752"
 TOKEN = "private-dsh-wake-control-token-example"
+MARKER = "mention-batch-42-epoch-3-attempt-1"
+REQUEST_ID = "teamup-wake-" + sha256(MARKER.encode()).hexdigest()
+ITEM_ID = "native-item-1"
 
 
 def _write_state(path: Path, port: int, **overrides) -> str:
@@ -44,6 +50,10 @@ def test_dsh_driver_rejects_invalid_addresses_and_remote_endpoints(tmp_path):
     for bad_pid in (0, -1, 10**20):
         bad_pid_state = _write_state(tmp_path / f"bad-pid-{bad_pid}.json", 9, pid=bad_pid)
         assert asyncio.run(dsh.submit_dsh(bad_pid_state, DSH_SESSION_ID, None, "hi")) is False
+    for bad_url in (42, ["/wake"]):
+        bad_url_state = _write_state(tmp_path / "bad-url.json", 9, url=bad_url)
+        assert "dsh" not in drivers((), dsh_state=bad_url_state)
+        assert asyncio.run(dsh.submit_dsh(bad_url_state, DSH_SESSION_ID, None, "hi")) is False
     assert asyncio.run(dsh.submit_dsh("", DSH_SESSION_ID, None, "hi")) is False
     assert (
         asyncio.run(dsh.submit_dsh(str(tmp_path / "missing.json"), DSH_SESSION_ID, None, "hi"))
@@ -83,7 +93,8 @@ def test_dsh_driver_submits_and_handles_errors_and_timeouts(tmp_path, monkeypatc
     thread.start()
     try:
         state_file = _write_state(tmp_path / "teamup-wake.state.json", port)
-        assert asyncio.run(dsh.submit_dsh(state_file, DSH_SESSION_ID, None, "hello dsh")) is True
+        driver = drivers((), dsh_state=state_file)["dsh"]
+        assert asyncio.run(driver(DSH_SESSION_ID, None, "hello dsh")) is True
         assert received == [{"sessionId": DSH_SESSION_ID, "text": "hello dsh"}]
 
         mode["behavior"] = "not_found"
@@ -95,6 +106,240 @@ def test_dsh_driver_submits_and_handles_errors_and_timeouts(tmp_path, monkeypatc
     finally:
         server.shutdown()
         thread.join(timeout=5)
+
+
+def test_legacy_dsh_state_selects_direct_driver(tmp_path):
+    state = _write_state(tmp_path / "state.json", 9)
+    driver = drivers((), dsh_state=state)["dsh"]
+    assert getattr(driver, "delivery_mode", "steer") == "steer"
+    assert "dsh" not in drivers((), dsh_state=str(tmp_path / "missing.json"))
+
+
+@pytest.fixture
+def tracked_bridge(tmp_path):
+    received = []
+    replies = deque()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/wake/queue"
+            assert self.headers["Authorization"] == f"Bearer {TOKEN}"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append(request)
+            reply = replies.popleft()
+            if reply is None:
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "sessionId": request["sessionId"], "requestId": request["requestId"], **reply,
+            }).encode())
+
+        def log_message(self, *_args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            state = _write_state(
+                tmp_path / "state.json", server.server_port, capabilities=["tracked-queue-v1"],
+            )
+            yield state, received, replies
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def test_tracked_dsh_uses_one_request_through_add_observe_edit_and_retract(tracked_bridge):
+    state, received, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    assert driver.delivery_mode == "queue"
+    assert driver.batch_tracking_available and driver.batch_updates_available
+    assert not hasattr(driver, "submit_notice")
+    first, second = "first mention", "first and second mentions"
+    first_digest, second_digest = (sha256(text.encode()).hexdigest() for text in (first, second))
+    replies.extend([
+        {"status": "accepted"},
+        {"status": "queued", "digest": first_digest, "itemId": ITEM_ID},
+        {"status": "updated", "digest": second_digest, "itemId": ITEM_ID},
+        {"status": "retracted", "digest": second_digest, "itemId": ITEM_ID},
+    ])
+
+    def permitted():
+        return len(received) in (0, 2)
+
+    async def run():
+        assert await driver.submit_batch(DSH_SESSION_ID, MARKER, first, permitted=permitted) == {
+            "status": "in_flight", "submission_id": None,
+        }
+        observation = await driver.inspect_batch(DSH_SESSION_ID, MARKER, None)
+        assert (observation.status, observation.submission_id, observation.digest) == (
+            "queued", ITEM_ID, first_digest,
+        )
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, second, permitted=permitted,
+        ) == "updated"
+        assert (await driver.inspect_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, retract=True,
+        )).status == "retracted"
+
+    asyncio.run(run())
+    common = {"sessionId": DSH_SESSION_ID, "requestId": REQUEST_ID}
+    assert received == [
+        {**common, "action": "submit", "text": first},
+        {**common, "action": "observe"},
+        {**common, "action": "edit", "itemId": ITEM_ID, "text": second},
+        {**common, "action": "retract", "itemId": ITEM_ID},
+    ]
+
+
+def test_tracked_dsh_leaves_unproven_effects_unknown(tracked_bridge):
+    state, received, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    digest = sha256(b"prompt").hexdigest()
+
+    async def run():
+        denied = await driver.submit_batch(DSH_SESSION_ID, MARKER, "prompt", permitted=lambda: False)
+        assert denied["status"] == "busy"
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=lambda: False,
+        ) == "blocked"
+        assert received == []
+
+        replies.append(None)
+        lost = await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt")
+        assert lost["status"] == "unknown"
+        replies.append({"status": "updated", "requestId": "other-request"})
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=lambda: True,
+        ) == "unknown"
+        replies.extend([
+            {"status": "blocked"},
+            {"status": "completed", "itemId": "another-item", "digest": digest},
+            {"status": "completed", "itemId": ITEM_ID},
+            {"status": "completed", "itemId": ITEM_ID, "digest": digest},
+            {"status": "completed", "itemId": ITEM_ID, "digest": digest},
+        ])
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=lambda: True,
+        ) == "blocked"
+        for _ in range(2):
+            assert (await driver.inspect_batch(DSH_SESSION_ID, MARKER, ITEM_ID)).status == "unknown"
+        assert await driver.inspect_in_flight(
+            DSH_SESSION_ID, MARKER, ITEM_ID, control_digest=sha256(b"different").hexdigest(),
+        ) == "unknown"
+        assert await driver.inspect_in_flight(
+            DSH_SESSION_ID, MARKER, ITEM_ID, control_digest=digest,
+        ) == "completed"
+
+    asyncio.run(run())
+    assert [request["action"] for request in received] == [
+        "submit", "edit", "edit", "observe", "observe", "observe", "observe",
+    ]
+
+
+def test_tracked_dsh_recognizes_only_action_specific_receipts(tracked_bridge):
+    state, received, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    replies.extend([
+        {"status": "failed"},
+        {"status": "unsupported"},
+        {"status": "accepted", "itemId": ITEM_ID},
+        {"status": "failed"},
+        {"status": "updated"},
+        {"status": "updated", "itemId": ITEM_ID, "digest": sha256(b"other").hexdigest()},
+    ])
+
+    async def run():
+        assert (await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt"))["status"] == "failed"
+        assert (await driver.submit_batch(
+            DSH_SESSION_ID, MARKER, "prompt", permitted=lambda: True,
+        ))["status"] == "unknown"
+        assert await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt") == {
+            "status": "in_flight", "submission_id": ITEM_ID,
+        }
+        for _ in range(3):
+            assert await driver.update_batch(
+                DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=lambda: True,
+            ) == "unknown"
+
+    asyncio.run(run())
+    assert [request["action"] for request in received] == ["submit"] * 3 + ["edit"] * 3
+
+
+@pytest.mark.parametrize("bad_item_id", ["wrong/item", "x" * 129])
+def test_tracked_dsh_keeps_malformed_positive_item_ids_unknown(tracked_bridge, bad_item_id):
+    state, received, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    replies.extend([
+        {"status": "accepted", "itemId": bad_item_id},
+        {"status": "queued", "itemId": bad_item_id, "digest": sha256(b"prompt").hexdigest()},
+    ])
+
+    def permitted():
+        pytest.fail("Invalid native ID must be rejected before any write")
+
+    async def run():
+        assert await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt") == {"status": "unknown"}
+        observation = await driver.inspect_batch(DSH_SESSION_ID, MARKER, None)
+        assert observation.status == "unknown" and observation.submission_id is None
+        observation = await driver.inspect_batch(DSH_SESSION_ID, MARKER, bad_item_id, retract=True)
+        assert observation.status == "unknown"
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, bad_item_id, "prompt", permitted=permitted,
+        ) == "blocked"
+
+    asyncio.run(run())
+    assert [request["action"] for request in received] == ["submit", "observe"]
+
+
+def test_tracked_dsh_requires_matching_control_digest_before_retraction(tracked_bridge):
+    state, received, replies = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    expected = sha256(b"prompt").hexdigest()
+    replies.extend([
+        {"status": "queued", "itemId": ITEM_ID, "digest": sha256(b"other").hexdigest()},
+        {"status": "queued", "itemId": ITEM_ID, "digest": expected},
+        {"status": "retracted", "itemId": ITEM_ID, "digest": expected},
+    ])
+
+    async def run():
+        assert await driver.inspect_in_flight(
+            DSH_SESSION_ID, MARKER, None, retract=True, control_digest=expected,
+        ) == "unknown"
+        assert await driver.inspect_in_flight(
+            DSH_SESSION_ID, MARKER, None, retract=True, control_digest=expected,
+        ) == "retracted"
+
+    asyncio.run(run())
+    assert [request["action"] for request in received] == ["observe", "observe", "retract"]
+    assert received[-1]["itemId"] == ITEM_ID
+
+
+def test_tracked_dsh_capability_loss_precedes_write_permission_check(tracked_bridge):
+    state, received, _ = tracked_bridge
+    driver = drivers((), dsh_state=state)["dsh"]
+    state_path = Path(state)
+    record = json.loads(state_path.read_text())
+    del record["capabilities"]
+    state_path.write_text(json.dumps(record))
+
+    def permitted():
+        pytest.fail("Capability must be resolved before attempting a write")
+
+    async def run():
+        assert (await driver.submit_batch(
+            DSH_SESSION_ID, MARKER, "prompt", permitted=permitted,
+        ))["status"] == "unsupported"
+        assert (await driver.submit_tracked(DSH_SESSION_ID, MARKER, "prompt"))["status"] == "busy"
+        assert await driver.update_batch(
+            DSH_SESSION_ID, MARKER, ITEM_ID, "prompt", permitted=permitted,
+        ) == "unsupported"
+        assert (await driver.inspect_batch(DSH_SESSION_ID, MARKER, ITEM_ID)).status == "unknown"
+
+    asyncio.run(run())
+    assert received == []
 
 
 def _find_node() -> str | None:
