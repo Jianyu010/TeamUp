@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import sys
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -28,7 +29,7 @@ TASK_OBSERVATION_SECONDS = 2
 TASK_OBSERVATION_PAGES = 2
 DIRECTORY_OBSERVATION_SECONDS = 3
 PRESENCE_OBSERVATION_SECONDS = 2
-VERSION_OBSERVATION_SECONDS = 2
+VERSION_OBSERVATION_SECONDS = 10 if sys.platform == "win32" else 2
 MAX_BEFORE = 1 << 63  # The Server treats this as an unbounded latest-page read.
 
 # The reserved sender of TeamUp system lines; never a directory member.

@@ -1,0 +1,43 @@
+const { lstat, readFile, readdir, realpath } = require("node:fs/promises");
+const { basename, dirname, join, resolve } = require("node:path");
+
+function transport(config) {
+  const url = new URL(config.server_url);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Server");
+  return JSON.stringify([
+    url.href, config.server_socket ?? null, config.ca_file ?? null,
+    config.managed_ssh ? [config.managed_ssh.host, config.managed_ssh.remote_port] : null,
+  ]);
+}
+
+class ProfileCatalog {
+  constructor(root) {
+    this.root = resolve(root);
+    this.transport = null;
+  }
+
+  async discover() {
+    let children;
+    try { children = await readdir(this.root, { withFileTypes: true }); }
+    catch (error) { if (error.code === "ENOENT") return []; throw error; }
+    const candidates = [join(this.root, "client.json"), ...children
+      .filter(entry => entry.isDirectory() && !entry.isSymbolicLink())
+      .map(entry => join(this.root, entry.name, "client.json")).sort()];
+    const profiles = [];
+    for (const candidate of candidates) {
+      try {
+        const stat = await lstat(candidate);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) continue;
+        const config = JSON.parse(await readFile(candidate, "utf8"));
+        const server = transport(config);
+        const path = await realpath(candidate);
+        profiles.push({ key: path, config: path, transport: server,
+          name: dirname(candidate) === this.root ? "Windows Client" : basename(dirname(candidate)) });
+      } catch { /* An incomplete config publication must not hide healthy Clients. */ }
+    }
+    if (this.transport === null && profiles.length) this.transport = profiles[0].transport;
+    return profiles.filter(profile => profile.transport === this.transport);
+  }
+}
+
+module.exports = { ProfileCatalog, transport };

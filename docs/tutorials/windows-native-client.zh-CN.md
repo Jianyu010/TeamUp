@@ -130,6 +130,23 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
 
 ---
 
+### 在一个窗口查看多个原生 Client
+
+已有多个本机 Client 配置时，可以使用[原生 Windows 桌面窗口](../../client/windows/native-desktop/README.md)统一查看。先按上文启动各个 Client，再运行：
+
+```powershell
+cd client/windows/native-desktop
+npm ci
+$env:TEAMUP_DESKTOP_CLIENT = (Get-Command teamup-client.exe).Source
+npm start
+```
+
+默认配置目录为 `%LOCALAPPDATA%/TeamUp`，支持根目录和每个直接子目录里的 `client.json`。每个 Client 应使用独立的 IPC socket。窗口会重新发现新增配置，并在下一次成功刷新时显示新批准的会话。刷新间隔为五秒，切回窗口也会触发刷新。
+
+连接同一服务端的会话显示在同一个窗口中，身份和权限各自保留。新增配置后仍需通过该 Client 的正常流程登录、批准并注册会话。WSL 中的会话不会自动成为原生 Windows 会话。
+
+---
+
 ## 5. 各桌面客户端接入与 `@` 自动唤醒配置
 
 ### 5.1 Codex Desktop
