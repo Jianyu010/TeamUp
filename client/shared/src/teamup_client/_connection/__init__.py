@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import sys
+import time
 from collections.abc import Awaitable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -82,10 +83,11 @@ def _save_intent(path, intent):
 class Connection:
     """Reconcile one profile's saved intent while its Client holds the socket lock."""
 
-    def __init__(self, path, transport: Transport, *, retry_delay=2):
+    def __init__(self, path, transport: Transport, *, retry_delay=2, stable_seconds=30):
         self._path = path
         self._transport = transport
         self._retry_delay = retry_delay
+        self._stable_seconds = stable_seconds
         self._lock = asyncio.Lock()
         self._intent = _read_intent(path)
         self._ready = False
@@ -150,11 +152,12 @@ class Connection:
     async def _supervise(self):
         delay = self._retry_delay
         while True:
+            ready_at = None
             try:
                 async with self._transport.open() as exited:
+                    ready_at = time.monotonic()
                     self._ready = True
                     self._error = None
-                    delay = self._retry_delay
                     await exited
                 self._error = "transport_unavailable"
             except TransportError as error:
@@ -163,6 +166,11 @@ class Connection:
                     raise
                 self._error = error.code
             finally:
+                # Only a transport that stayed up resets the backoff. One that died
+                # right after becoming ready keeps the grown delay, so a flapping
+                # tunnel is not reconnected every retry delay forever.
+                if ready_at is not None and time.monotonic() - ready_at >= self._stable_seconds:
+                    delay = self._retry_delay
                 self._ready = False
             await asyncio.sleep(delay)
             delay = min(30, delay * 2)

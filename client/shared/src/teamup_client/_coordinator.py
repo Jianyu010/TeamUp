@@ -3,6 +3,7 @@
 import asyncio
 import secrets
 import sqlite3
+import time
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from random import uniform
@@ -19,6 +20,8 @@ REACHABILITY_RENEWAL_SPACING = 1
 MEMBER_REJECTION_RETRY_SECONDS = 5
 MEMBER_REJECTION_MAX_RETRY_SECONDS = 60
 MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identity_changed"})
+# A stream must stay open this long before its reconnect delay starts over.
+STREAM_STABLE_SECONDS = 30
 
 
 class Coordinator:
@@ -542,8 +545,13 @@ class Coordinator:
                     if binding is not session.binding:
                         return
                     async with self._upstream.events(binding.member_token) as lines:
+                        opened = time.monotonic()
                         await self._watch_stream(binding, session, lines)
-                    delay = 0.25
+                    # Only a stream that stayed open resets the backoff. One the Server
+                    # closed right after accepting keeps the grown delay, so a failing
+                    # Server is not reconnected four times a second per binding.
+                    if time.monotonic() - opened >= STREAM_STABLE_SECONDS:
+                        delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
                 if exc.code == "not_registered" and session.member_id is not None:

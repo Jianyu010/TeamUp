@@ -74,6 +74,41 @@ def test_unexpected_transport_exit_retries_only_while_connected(tmp_path):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("stable_seconds, expected", [(60, [0.01, 0.02, 0.04]), (0, [0.01, 0.01, 0.01])])
+def test_transport_backoff_resets_only_after_staying_ready(tmp_path, monkeypatch, stable_seconds, expected):
+    async def exercise():
+        transport = Transport()
+        delays = []
+        real_sleep = asyncio.sleep
+
+        async def observed_sleep(delay, *args):
+            if asyncio.current_task() is connection._runner:
+                delays.append(delay)
+            await real_sleep(delay, *args)
+
+        async def eventually(condition):
+            for _ in range(500):
+                if condition():
+                    return
+                await real_sleep(0.002)
+            raise AssertionError("the supervisor did not retry in time")
+
+        monkeypatch.setattr(asyncio, "sleep", observed_sleep)
+        # Each transport exits as soon as it becomes ready. With a long stable
+        # window the delay keeps doubling; with a zero window every exit resets it.
+        async with Connection(
+            tmp_path / "intent.json", transport, retry_delay=0.01, stable_seconds=stable_seconds
+        ) as connection:
+            for _ in range(3):
+                lease = await next_lease(transport)
+                lease.set_result(1)
+            await eventually(lambda: len(delays) >= 3)
+            assert delays[:3] == expected
+            assert transport.stops == 3
+
+    asyncio.run(exercise())
+
+
 def test_setup_failure_is_reported_as_a_fixed_code(tmp_path):
     async def exercise():
         transport = Transport()
