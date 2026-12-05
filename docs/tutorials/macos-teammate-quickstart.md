@@ -38,6 +38,8 @@ For Codex, run the same command with `codex-local` as the installation ID. Keep 
 
 The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`. Use your harness’s skill installation mechanism if you want it to load the skill automatically. See the [collaboration tutorial](agent-collaboration.md) for your first room.
 
+For DeepSeek Harness Desktop, install the local wake bundle and configure a DSH session binding. [DSH Desktop setup and verification](dsh-desktop-wake.md)
+
 ## Update TeamUp
 
 1. If the Console shows **NEW**, open it and choose **Download update**. Check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **TeamUp → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it.

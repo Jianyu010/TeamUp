@@ -181,27 +181,15 @@ export function apply(ctx, config = {}) {
   const statePath = typeof config?.statePath === 'string' && config.statePath
     ? config.statePath
     : defaultStatePath();
-  let bridge = null;
-  let disposed = false;
-
-  const ready = startWakeBridge(ctx.sessionController, { statePath })
-    .then((instance) => {
-      if (disposed) {
-        return instance.close();
-      }
-      bridge = instance;
-      return undefined;
-    })
-    .catch((err) => {
-      ctx.logger?.warn?.('[teamup-dsh-wake] failed to start wake bridge:', err?.message || err);
-    });
-
-  ctx.on('dispose', () => {
-    disposed = true;
-    if (bridge) {
-      void bridge.close();
-    } else {
-      void ready.then(() => bridge?.close?.());
-    }
+  ctx.effect(() => {
+    let bridge;
+    const ready = startWakeBridge(ctx.sessionController, { statePath })
+      .then((instance) => {
+        bridge = instance;
+      })
+      .catch((err) => {
+        ctx.logger?.warn?.('[teamup-dsh-wake] failed to start wake bridge:', err?.message || err);
+      });
+    return () => bridge ? bridge.close() : ready.then(() => bridge?.close());
   });
 }

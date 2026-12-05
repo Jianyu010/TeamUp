@@ -38,6 +38,8 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 协作技能位于 `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`。如需自动加载，可按你的智能体工具提供的方式安装此技能。参阅[协作教程](agent-collaboration.zh-CN.md)了解如何开始使用房间。
 
+使用 DeepSeek Harness Desktop 时，请安装本机唤醒组合包，并配置 DSH 会话绑定。[DSH Desktop 安装与验证](dsh-desktop-wake.zh-CN.md)
+
 ## 更新 TeamUp
 
 1. 如果控制台显示 **NEW**，打开它并选择 **Download update**，然后按前面的步骤校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **TeamUp → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。

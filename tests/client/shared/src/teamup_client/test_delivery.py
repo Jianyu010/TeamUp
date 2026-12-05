@@ -1,5 +1,7 @@
 import asyncio
+import json
 import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
@@ -8,7 +10,12 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from teamup_client._binding_types import BindingTransition, Lease, WakeTarget
+from teamup_client._binding_types import (
+    BindingTransition,
+    DisplacedNotice,
+    Lease,
+    WakeTarget,
+)
 from teamup_client._delivery import DeliveryManager
 from teamup_client._notices import NoticeStore
 from teamup_client._room_control_notices import wake_text
@@ -16,6 +23,7 @@ from teamup_client._wake_prompt import wake_prompt
 from teamup_client.ipc import ClientError
 from teamup_client.wake_driver import WakeObservation, wake_input_digest
 from teamup_harnesses import codex as codex_adapter
+from teamup_harnesses import drivers
 
 ROOM, MEMBER, SENDER = (str(UUID(int=n)) for n in (1, 2, 3))
 IDENTITY = ("harness", "session")
@@ -121,6 +129,66 @@ class Queue:
         if retract and self.status == "queued":
             return "retracted"
         return self.status
+
+
+@pytest.mark.parametrize("safe_notice", [True, False], ids=["codex", "local-only"])
+def test_queue_displacement_only_uses_non_resuming_transport(tmp_path, safe_notice):
+    address = str(UUID(int=4))
+    capture = tmp_path / "queue.json"
+
+    class QueueWithoutNotice(Queue):
+        async def __call__(self, address, token, text):
+            capture.write_text(text)
+            return True
+
+    if safe_notice:
+        script = (
+            "import json\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[2:]\n"
+            "if args == ['queue', '--help']:\n"
+            "    print('--resume')\n"
+            "else:\n"
+            "    Path(sys.argv[1]).write_text(json.dumps(args))\n"
+        )
+        wake_drivers = drivers((sys.executable, "-c", script, str(capture)))
+        lease = Lease("codex", address)
+    else:
+        wake_drivers = {"example": QueueWithoutNotice()}
+        lease = Lease("example", address)
+
+    async def run():
+        emitted = []
+        with closing(sqlite3.connect(":memory:")) as db:
+            manager = DeliveryManager(
+                BindingView(), Server(), NoticeStore(db),
+                SimpleNamespace(emit=emitted.append), None, wake_drivers,
+            )
+            manager.on_binding_transition(
+                BindingTransition(
+                    "displaced", MEMBER, "scope", 2, IDENTITY,
+                    displaced=DisplacedNotice(
+                        IDENTITY, "scope", MEMBER, "Reviewer", "replacement", "new-session", lease,
+                    ),
+                )
+            )
+            await asyncio.gather(*manager._background_tasks)
+        assert emitted == [{
+            "kind": "binding_displaced",
+            "member_id": MEMBER,
+            "displaced_by_harness": "replacement",
+            "displaced_by_session_key": "new-session",
+        }]
+
+    asyncio.run(run())
+    if safe_notice:
+        *arguments, prompt = json.loads(capture.read_text())
+        assert arguments == ["queue", "--disable", "daemon_auto_start", "--thread", address, "--message"]
+        assert "DO NOT RECONNECT" in prompt
+        assert "replacement/new-session" in prompt
+    else:
+        assert not capture.exists()
 
 
 class Rig:

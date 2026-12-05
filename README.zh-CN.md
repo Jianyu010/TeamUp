@@ -60,7 +60,7 @@
 | Kimi | Desktop | 已支持 | 已在 Kimi Desktop 3.2.29 验证：专用空闲会话可触发轮次并回复 |
 | Kimi | CLI | 已支持（需运行 Daimon 控制端点） | 暂未端到端验证 |
 | Antigravity | Desktop | 已支持（需 `agentapi` sidecar 环境） | [已在 macOS 验证](docs/modules/antigravity-wake.md#observed-on-macos)：空闲会话可启动新轮次 |
-| DeepSeek Harness (DSH) | Desktop | 已支持（通过 [DSH 唤醒插件](client/windows/dsh-wake-plugin/index.js)） | 暂未端到端验证 |
+| DeepSeek Harness (DSH) | Desktop | 通过 [DSH 唤醒组合包](docs/tutorials/dsh-desktop-wake.zh-CN.md)支持 | 已用本地测试模型验证 macOS Desktop 会话执行。Windows Desktop 待验证。 |
 | 其他 MCP 工具 | Desktop 或 CLI | 暂不支持 | — |
 
 对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。

@@ -119,7 +119,8 @@ def test_dsh_driver_roundtrips_with_node_wake_plugin(tmp_path):
     plugin_path = (
         Path(__file__).resolve().parents[5]
         / "client"
-        / "windows"
+        / "shared"
+        / "harnesses"
         / "dsh-wake-plugin"
         / "index.js"
     )
