@@ -171,11 +171,15 @@ async def handoff(
             15,
             "quota-exhausted turn observation",
         )
-    assert len(wakes()) == 1
-    assert (
-        wakes()[0]["thread"] == thread
-        and f'client_message_id "wake-{event_ids[0]}"' in wakes()[0]["text"]
-    )
+    [initial_wake] = wakes()
+    assert initial_wake["thread"] == thread
+    prompt = initial_wake["text"]
+    if mode == "tracked":
+        assert 'client_message_id "wake-<event_id>"' in prompt
+        assert f"Event: {event_ids[0]}, message msg-{first['message_id']}\n" in prompt
+        assert f"Message:\n{first['text']}\n" in prompt
+    else:
+        assert f'client_message_id "wake-{event_ids[0]}"' in prompt
 
     # Machine B has no access to A's notice database, Codex queue, or disconnection hook.
     await asyncio.to_thread(old.power_off)
