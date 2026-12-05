@@ -946,6 +946,18 @@ async def submit_antigravity(command, address, token, text):
             await process.wait()
 
 
+class MergedPromptDriver:
+    """A steer-mode submit function whose harness takes several mentions in one request."""
+
+    merged_prompts = True
+
+    def __init__(self, submit):
+        self._submit = submit
+
+    async def __call__(self, address: str, token: str, text: str) -> bool | None:
+        return await self._submit(address, token, text)
+
+
 def drivers(
     codex_command,
     kimi_state="",
@@ -977,7 +989,7 @@ def drivers(
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             pass
         else:
-            available["dsh"] = partial(submit_dsh, dsh_state)
+            available["dsh"] = MergedPromptDriver(partial(submit_dsh, dsh_state))
     return available
 
 
