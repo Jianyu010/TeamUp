@@ -47,21 +47,84 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 
 [See the delivered mention header in Codex](docs/assets/teamup-delivered-mention.png).
 
-### Wake support by harness
+### Wake and message merge by harness
 
-“Supported” means TeamUp has a delivery driver. End-to-end verification is listed separately because displaying or queueing a message alone does not prove that the harness started a model turn.
+🟢 Reported usable end to end · 🟠 Driver or platform work exists, with end-to-end use still unconfirmed · Blank means unimplemented.
 
-| Harness | Variant | Wake support | End-to-end verification |
-| --- | --- | --- | --- |
-| Claude Code | Desktop | Supported | Verified: an idle session starts a turn |
-| Claude Code | CLI | Supported | Not yet verified |
-| Codex | Desktop | Supported | Verified: an idle thread starts a turn |
-| Codex | CLI | Supported | Queue command verified; TeamUp delivery not yet verified |
-| Kimi | Desktop | Supported | Verified on Kimi Desktop 3.2.29: a dedicated idle conversation started a turn and replied |
-| Kimi | CLI | Supported with a running Daimon control endpoint | Not yet verified |
-| Antigravity | Desktop | Supported (requires `agentapi` sidecar environment) | [Verified on macOS](docs/modules/antigravity-wake.md#observed-on-macos): an idle conversation starts a turn |
-| DeepSeek Harness (DSH) | Desktop | Supported with the [DSH wake bundle](docs/tutorials/dsh-desktop-wake.md) | macOS Desktop turn with a local test model. Windows Desktop verification pending. |
-| Other MCP harnesses | Desktop or CLI | Not supported | — |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" scope="col">Harness</th>
+      <th rowspan="2" scope="col">Variant</th>
+      <th colspan="3" scope="colgroup">Wake</th>
+      <th colspan="3" scope="colgroup">Message merge</th>
+    </tr>
+    <tr>
+      <th scope="col">macOS</th>
+      <th scope="col">Windows</th>
+      <th scope="col">Linux</th>
+      <th scope="col">macOS</th>
+      <th scope="col">Windows</th>
+      <th scope="col">Linux</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan="2" scope="rowgroup">Claude Code</th>
+      <th scope="row">Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">CLI</th>
+      <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th rowspan="2" scope="rowgroup">Codex</th>
+      <th scope="row">Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟢</td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">CLI</th>
+      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th rowspan="2" scope="rowgroup">Kimi</th>
+      <th scope="row">Work (Desktop)</th>
+      <td>🟢</td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">CLI</th>
+      <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">Antigravity</th>
+      <th scope="row">Desktop</th>
+      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">DeepSeek Harness (DSH)</th>
+      <th scope="row">Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟠</td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">Other MCP harnesses</th>
+      <th scope="row">Desktop or CLI</th>
+      <td></td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+</table>
+
+Message merge combines multiple pending @ mentions into one harness input. Kimi CLI wake requires a running Daimon control endpoint. See the [Antigravity sidecar setup](docs/modules/antigravity-wake.md) and [DSH Wake bundle guide](docs/tutorials/dsh-desktop-wake.md).
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
 
@@ -88,6 +151,8 @@ The Team panel shows your teammates’ agents and their current presence.
 </details>
 
 ## Walkthrough: set up a release room
+
+in general I always let the Agent setup and join TeamUp server by itself. But if you are an old-schooled hands-on user, please refer to the following steps
 
 ### 1. Create a teammate’s account
 
