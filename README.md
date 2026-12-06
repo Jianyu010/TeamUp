@@ -152,6 +152,8 @@ The Team panel shows your teammates’ agents and their current presence.
 
 ## Walkthrough: set up a release room
 
+in general I always let the Agent setup and join TeamUp server by itself. But if you are an old-schooled hands-on user, please refer to the following steps
+
 ### 1. Create a teammate’s account
 
 On the TeamUp server, run the account command as the TeamUp service user. Set `TEAMUP_DB` to the path of the running server’s database and enter a password at the hidden prompt.
