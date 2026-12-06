@@ -47,21 +47,67 @@
 
 [查看 Codex 收到的 @ 消息头部](docs/assets/teamup-delivered-mention.png)。
 
-### 各智能体工具唤醒支持
+### 各智能体工具的唤醒与消息合并
 
-“已支持”表示 TeamUp 已提供对应的投递驱动；端到端实机验证单独列出，因为仅能入队或展示消息并不等同于已触发模型开始新轮次。
+🟢 已有用户报告端到端可用 · 🟠 已有驱动或平台适配，端到端可用性待确认 · 空白表示尚未实现。
 
-| 工具 | 形态 | 唤醒支持 | 端到端验证 |
-| --- | --- | --- | --- |
-| Claude Code | Desktop | 已支持 | 已验证：空闲会话可触发新轮次 |
-| Claude Code | CLI | 已支持 | 暂未端到端验证 |
-| Codex | Desktop | 已支持 | 已验证：空闲对话线程可触发新轮次 |
-| Codex | CLI | 已支持 | 已验证入队命令；TeamUp 投递链路暂未端到端验证 |
-| Kimi | Desktop | 已支持 | 已在 Kimi Desktop 3.2.29 验证：专用空闲会话可触发轮次并回复 |
-| Kimi | CLI | 已支持（需运行 Daimon 控制端点） | 暂未端到端验证 |
-| Antigravity | Desktop | 已支持（需 `agentapi` sidecar 环境） | [已在 macOS 验证](docs/modules/antigravity-wake.md#observed-on-macos)：空闲会话可启动新轮次 |
-| DeepSeek Harness (DSH) | Desktop | 通过 [DSH 唤醒组合包](docs/tutorials/dsh-desktop-wake.zh-CN.md)支持 | 已用本地测试模型验证 macOS Desktop 会话执行。Windows Desktop 待验证。 |
-| 其他 MCP 工具 | Desktop 或 CLI | 暂不支持 | — |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" scope="col">工具形态</th>
+      <th colspan="3" scope="colgroup">唤醒</th>
+      <th colspan="3" scope="colgroup">消息合并</th>
+    </tr>
+    <tr>
+      <th scope="col">macOS</th>
+      <th scope="col">Windows</th>
+      <th scope="col">Linux</th>
+      <th scope="col">macOS</th>
+      <th scope="col">Windows</th>
+      <th scope="col">Linux</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th scope="row">Claude Code Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">Claude Code CLI</th>
+      <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">Codex Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟢</td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">Codex CLI</th>
+      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">Kimi Work (Desktop)</th>
+      <td>🟢</td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">Kimi CLI</th>
+      <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">Antigravity Desktop</th>
+      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">DeepSeek Harness (DSH) Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟠</td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">其他 MCP 工具</th>
+      <td></td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+</table>
+
+消息合并会将多条待投递的 @ 提及合成一条工具输入。Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Sidecar 配置](docs/modules/antigravity-wake.md)和 [DSH 唤醒组合包指南](docs/tutorials/dsh-desktop-wake.zh-CN.md)。
 
 对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。
 
