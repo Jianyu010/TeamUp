@@ -1,0 +1,16 @@
+{
+  "name": "teamup-desktop-windows-native",
+  "productName": "TeamUp",
+  "version": "0.2.1",
+  "private": true,
+  "description": "Unified desktop console for native Windows TeamUp Clients",
+  "license": "Apache-2.0",
+  "main": "main.cjs",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"../../../tests/client/windows/native-desktop/**/*.test.cjs\"",
+    "package:win": "node package-win.mjs"
+  },
+  "devDependencies": { "@electron/packager": "20.3.0", "electron": "45.5.0" }
+}

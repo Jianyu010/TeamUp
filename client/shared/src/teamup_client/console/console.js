@@ -40,6 +40,10 @@ const state = {
   connected: false,
 };
 const refreshInterval = 5000;
+const slowDesktopReads = new Set([
+  "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
+  "/api/task-events", "/api/room-archive",
+]);
 const transcriptCatchUpDelay = 250;
 const desktop = location.protocol === "teamup:";
 const warmRooms = () => desktop && state.workspace.room_previews_supported === true;
@@ -104,7 +108,8 @@ async function read(path, params, action) {
       },
       body: action?.body ? JSON.stringify(action.body) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(action?.timeout ?? 21000),
+      signal: AbortSignal.timeout(action?.timeout ??
+        (desktop && !action && slowDesktopReads.has(path) ? 70000 : 21000)),
     });
     result = await response.json();
   } catch {
@@ -1962,7 +1967,7 @@ for (const type of ["pointerdown", "click", "focusin"]) {
 }
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (!clientStartup.hidden || (!stage.hidden && state.workspace.workspace_poll_supported)) refresh();
+  if (!clientStartup.hidden || (!stage.hidden && (desktop || state.workspace.workspace_poll_supported))) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;

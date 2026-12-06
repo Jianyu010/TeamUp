@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
@@ -36,6 +37,11 @@ from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uui
 from .ipc import ClientError
 
 CONSOLE_REQUEST_SECONDS = 18
+ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
+ROOM_READ_PATHS = {
+    "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
+    "/api/task-events", "/api/room-archive",
+}
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
 WORKSPACE_INVENTORY_SECONDS = 30
@@ -1152,7 +1158,12 @@ class Handler(BaseHTTPRequestHandler):
     def _run(self, operation, *, write=False, desktop=False, after_response=None):
         future = asyncio.run_coroutine_threadsafe(operation, self._loop)
         try:
-            data = future.result(timeout=CONSOLE_REQUEST_SECONDS)
+            timeout = (
+                ROOM_REQUEST_SECONDS
+                if not write and urlsplit(self.path).path in ROOM_READ_PATHS
+                else CONSOLE_REQUEST_SECONDS
+            )
+            data = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
             self._json(503, {"state": "unavailable"})
@@ -1397,7 +1408,7 @@ async def desktop_console(profile):
                 if endpoint is None:
                     try:
                         endpoint = await listeners.enter_async_context(serve_console(
-                            reader, sign_in=sign_in, desktop=True, remember_scope=remember_scope,
+                            reader, sign_in=sign_in, desktop=sys.platform != "win32", remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
                         ))

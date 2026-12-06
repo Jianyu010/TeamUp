@@ -75,12 +75,53 @@ for the installation command and runtime selection.
 
 Windows forwards the shared renderer's sign-in through the existing authenticated loopback `GET /api/login` and `POST /api/login` routes. It sends only the published username and password fields. The macOS Keychain preference is unavailable on Windows. Wake settings and room archive reads and actions use the same named console routes and authorization as the browser.
 
+## Native Windows desktop
+
+The native shell in `client/windows/native-desktop/` attaches to already running,
+authorized Windows Clients through `teamup-client console-endpoint --config PATH`
+and the published authenticated loopback Console API. It does not require WSL.
+The existing MCP-based Windows launcher remains available separately.
+
+The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
+read rediscovers `client.json` in that directory and its immediate, non-linked
+subdirectories. The selected Server transport is pinned for the window's lifetime;
+profiles for a different transport are not combined. A profile that is added or
+removed is reflected by the next successful five-second Console refresh, without
+restarting the app. Window focus requests a full refresh. Changes to approved
+sessions within a running Client also use its full Workspace read, rather than
+the macOS offline inventory cache. Registration and approval remain Client-owned.
+
+The main process merges room summaries by room ID and assigns opaque session IDs
+scoped to the source profile and member identity. It routes each read or mutation
+back to that exact Client and original session. A removed profile, changed
+transport, unavailable source, or replaced member identity cannot supply an old
+actor route. Before forwarding a mutation it rechecks the selected source's live
+Workspace. The Client and Server remain the authorization authorities; the
+projection does not grant room access or borrow another session's permission.
+Launch credentials and config paths stay in the main process. Unknown operations
+and requests from another renderer origin are rejected before any forwarding.
+
+Each source inventory has a bounded read deadline, so an unavailable Client does
+not indefinitely delay other profiles. Failed sources appear unavailable and do
+not retain actor routes. An all-source failure clears those routes and reports
+unavailable; the visible Console retries. The native shell does not expose a
+combined login or wake-policy mutation. Sign in and approve sessions through each
+Client's existing owner interfaces before attaching.
+
+On Windows, room-pane reads can wait up to 60 seconds for authorized history,
+roster, Board, task, or archive data; the bridge and renderer allow 65 and 70
+seconds respectively. Other Console operations retain their deadlines. Upstream
+Windows GETs allow 30 seconds of read inactivity. A GET interrupted by a closed
+transport may retry once with the same credential and query after rechecking the
+transport gate. Mutations, timeouts, and Server authorization denials are not
+retried. A failed sync remains fail-closed under the [room sync contract](room-sync.md).
+
 ### Attachment to an active Client
 
-The provider is the Client runtime and the caller is the macOS launcher. The launcher can request a desktop Console from an active Client for the selected private profile, including a Client started with plain `teamup-client serve`. The running Client owns the Console and continues serving agent IPC, inboxes, and notifications throughout the attachment.
+The provider is the Client runtime and the callers are the macOS launcher and native Windows shell. The launcher can request a desktop Console from an active Client for the selected private profile, including a Client started with plain `teamup-client serve`. The running Client owns the Console and continues serving agent IPC, inboxes, and notifications throughout the attachment.
 
 - The owner-only `console_open` request uses the existing v1 envelope with `params: {"profile": "<canonical absolute config path>"}` and omits `session`. The Client verifies the same-user peer and existing owner credential, then compares the requested path with the canonical profile path it captured at startup. An invalid owner credential returns `unauthorized`. Invalid parameters or a profile mismatch return `invalid_request`. [Client Unix socket protocol](mcp-client-v1.md#unix-socket-protocol)
-- The successful result is `{"endpoint": "<desktop Console endpoint>"}` using the existing two-line desktop format. Concurrent and repeated requests to the same live Client reuse one desktop Console and credential. The Client closes the Console when it shuts down. Listener startup failure returns `unavailable` and can be retried. An already active Client supplies its current session to the Console. Existing workspace permissions, wake policy, and Server checks for Admin access continue to apply.
+- The successful result is `{"endpoint": "<desktop Console endpoint>"}` using the existing two-line desktop format on Unix. Windows returns the existing one-line authenticated loopback endpoint, without a Unix login socket or macOS offline grant. Concurrent and repeated requests to the same live Client reuse one Console and credential. The Client closes the Console when it shuts down. Listener startup failure returns `unavailable` and can be retried. An already active Client supplies its current session to the Console. Existing workspace permissions, wake policy, and Server checks for Admin access continue to apply.
 - The launcher calls `teamup-client console-endpoint --config PATH` through the installed runtime. This helper reads the private profile, derives the existing owner credential, calls `console_open`, and writes the endpoint only to a private pipe. The launcher validates the endpoint and checks that its Console is ready before passing it to Electron. When there is no active Client, the launcher keeps the existing startup and sign-in flow.
 - Current agent tools, the Server protocol, and older Clients keep their existing interfaces. If the owner command is unavailable in the installed runtime or the live Client lacks attachment support, the launcher reports that an upgrade is required. If a live Client rejects the profile or its Console is unavailable, the launcher reports the failure. In each case the launcher leaves that Client running.
 

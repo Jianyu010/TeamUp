@@ -1,0 +1,68 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { mkdtemp, mkdir, writeFile, rm, symlink } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { ProfileCatalog } = require('../../../../client/windows/native-desktop/profile-catalog.cjs');
+const { Workspaces } = require('../../../../client/windows/native-desktop/workspaces.cjs');
+
+async function setup(t) {
+  const root = await mkdtemp(join(tmpdir(), 'teamup-catalog-'));
+  t.after(() => rm(root, {recursive:true,force:true}));
+  async function profile(folder, url='http://127.0.0.1:8765') {
+    const path = join(root, folder, 'client.json');
+    await mkdir(join(root,folder), {recursive:true});
+    await writeFile(path, JSON.stringify({server_url:url,account_token:'never-project-this'}));
+    return path;
+  }
+  return {root,profile,catalog:new ProfileCatalog(root)};
+}
+
+test('new profiles and sessions appear in the next full refresh without relaunching', async t => {
+  const {root,profile,catalog}=await setup(t);
+  await profile('');
+  const states=new Map();
+  const call=async(p)=>Response.json({sessions:states.get(p.name)??[],rooms:[]});
+  const workspaces=new Workspaces(()=>catalog.discover(),call);
+  assert.equal((await workspaces.workspace()).sessions.length,0);
+  await profile('new-worker');
+  states.set('new-worker',[{id:'local',member_id:'worker',state:'ready',label:'New worker'}]);
+  const first=await workspaces.workspace();
+  assert.equal(first.sessions[0].label,'New worker');
+  const id=first.sessions[0].id;
+  states.get('new-worker').push({id:'second',member_id:'worker-2',state:'ready',label:'Second session'});
+  const second=await workspaces.workspace();
+  assert.equal(second.sessions.length,2);
+  assert.equal(second.sessions[0].id,id);
+  assert.equal(JSON.stringify(second).includes('never-project-this'),false);
+  await rm(join(root,'new-worker'),{recursive:true});
+  const response=await workspaces.handle(new Request('teamup://console/api/room?session='+id),
+    new URL('teamup://console/api/room?session='+id));
+  assert.equal(response.status,404);
+  assert.equal((await workspaces.workspace()).sessions.length,0);
+});
+
+test('the Server remains pinned when the primary profile disappears or changes transport', async t => {
+  const {root,profile,catalog}=await setup(t);
+  const primary=await profile('');
+  await profile('same-server');
+  await profile('foreign','http://127.0.0.1:9999');
+  assert.equal((await catalog.discover()).length,2);
+  await rm(primary);
+  assert.deepEqual((await catalog.discover()).map(p=>p.name),['same-server']);
+  await profile('same-server','http://127.0.0.1:9999');
+  assert.deepEqual(await catalog.discover(),[]);
+  await writeFile(join(root,'client.json'),'{incomplete');
+  assert.deepEqual(await catalog.discover(),[]);
+});
+
+test('linked profile directories and nested histories are not discovered', async t => {
+  const {root,profile,catalog}=await setup(t);
+  await profile('');
+  await profile('backups/older');
+  const outside=await mkdtemp(join(tmpdir(),'teamup-outside-'));
+  t.after(()=>rm(outside,{recursive:true,force:true}));
+  await writeFile(join(outside,'client.json'),JSON.stringify({server_url:'http://127.0.0.1:8765'}));
+  await symlink(outside,join(root,'linked'),process.platform==='win32'?'junction':'dir');
+  assert.equal((await catalog.discover()).length,1);
+});

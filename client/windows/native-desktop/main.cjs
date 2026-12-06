@@ -1,0 +1,72 @@
+const { app, BrowserWindow, dialog, Menu, protocol, session } = require("electron");
+const { join } = require("node:path");
+const { CONSOLE_URL, createConsoleHandler } = require("./console-protocol.cjs");
+const { ProfileCatalog } = require("./profile-catalog.cjs");
+const { NativeClients } = require("./native-client.cjs");
+const { Workspaces } = require("./workspaces.cjs");
+
+const localData = process.env.LOCALAPPDATA || join(app.getPath("home"), "AppData", "Local");
+const root = process.env.TEAMUP_DESKTOP_PROFILES || join(localData, "TeamUp");
+const executable = process.env.TEAMUP_DESKTOP_CLIENT || "teamup-client.exe";
+const assets = app.isPackaged ? join(__dirname, "console") : join(__dirname, "../../shared/src/teamup_client/console");
+const catalog = new ProfileCatalog(root);
+const clients = new NativeClients(executable);
+const workspaces = new Workspaces(async () => {
+  const profiles = await catalog.discover();
+  clients.retain(profiles);
+  return profiles;
+}, (profile, request, target) => clients.call(profile, request, target));
+
+app.setName("TeamUp");
+app.setPath("userData", join(app.getPath("appData"), "TeamUpNativeDesktop"));
+protocol.registerSchemesAsPrivileged([{
+  scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+}]);
+let window;
+let opening;
+
+async function openConsole() {
+  const consoleSession = session.fromPartition("teamup-native-unified");
+  consoleSession.setPermissionCheckHandler(() => false);
+  consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  if (await consoleSession.protocol.isProtocolHandled("teamup")) consoleSession.protocol.unhandle("teamup");
+  consoleSession.protocol.handle("teamup", createConsoleHandler(assets, () => null, () => {},
+    (request, target) => workspaces.handle(request, target)));
+  const win = new BrowserWindow({ title: "TeamUp", width: 1280, height: 860, minWidth: 720, minHeight: 520,
+    show: false, icon: join(assets, "jet-pair.png"),
+    webPreferences: { session: consoleSession, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+  window = win;
+  win.once("closed", () => { window = null; });
+  win.webContents.on("will-navigate", event => event.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.once("ready-to-show", () => win.show());
+  await win.loadURL(CONSOLE_URL);
+}
+
+function showConsole() {
+  if (window) {
+    if (window.isMinimized()) window.restore();
+    window.show(); window.focus();
+  } else if (!opening) {
+    opening = openConsole().catch(() => {
+      dialog.showErrorBox("TeamUp", "Could not open the local Console. Check the native Client installation.");
+      app.quit();
+    }).finally(() => { opening = null; });
+  }
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", showConsole);
+  app.on("window-all-closed", () => app.quit());
+  app.whenReady().then(() => {
+    app.setAppUserModelId("org.teamup.native.desktop");
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      { label: "File", submenu: [{ role: "quit" }] },
+      { label: "Edit", submenu: [{ role: "copy" }, { role: "paste" }, { role: "selectAll" }] },
+      { label: "View", submenu: [{ role: "reload" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }] },
+      { label: "Window", submenu: [{ role: "minimize" }, { role: "close" }] },
+    ]));
+    showConsole();
+  });
+}
