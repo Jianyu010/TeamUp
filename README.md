@@ -54,6 +54,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 <table>
   <thead>
     <tr>
+      <th rowspan="2" scope="col">Harness</th>
       <th rowspan="2" scope="col">Variant</th>
       <th colspan="3" scope="colgroup">Wake</th>
       <th colspan="3" scope="colgroup">Message merge</th>
@@ -69,39 +70,55 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
   </thead>
   <tbody>
     <tr>
-      <th scope="row">Claude Code Desktop</th>
+      <th rowspan="2" scope="rowgroup">Claude Code</th>
+      <th scope="row">Desktop</th>
       <td>🟢</td><td>🟢</td><td></td><td></td><td></td><td></td>
     </tr>
     <tr>
-      <th scope="row">Claude Code CLI</th>
+      <th scope="row">CLI</th>
       <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Codex Desktop</th>
+      <th rowspan="2" scope="rowgroup">Codex</th>
+      <th scope="row">Desktop</th>
       <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟢</td><td></td>
     </tr>
     <tr>
-      <th scope="row">Codex CLI</th>
+      <th scope="row">CLI</th>
       <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Kimi Work (Desktop)</th>
+      <th rowspan="2" scope="rowgroup">Kimi</th>
+      <th scope="row">Work (Desktop)</th>
       <td>🟢</td><td></td><td></td><td></td><td></td><td></td>
     </tr>
     <tr>
-      <th scope="row">Kimi CLI</th>
+      <th scope="row">CLI</th>
       <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Antigravity Desktop</th>
+      <th scope="rowgroup">Antigravity</th>
+      <th scope="row">Desktop</th>
       <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">DeepSeek Harness (DSH) Desktop</th>
+      <th scope="rowgroup">DeepSeek Harness (DSH)</th>
+      <th scope="row">Desktop</th>
       <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟠</td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Other MCP harnesses</th>
+      <th scope="rowgroup">Other MCP harnesses</th>
+      <th scope="row">Desktop or CLI</th>
       <td></td><td></td><td></td><td></td><td></td><td></td>
     </tr>
   </tbody>

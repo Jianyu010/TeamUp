@@ -54,7 +54,8 @@
 <table>
   <thead>
     <tr>
-      <th rowspan="2" scope="col">工具形态</th>
+      <th rowspan="2" scope="col">工具</th>
+      <th rowspan="2" scope="col">形态</th>
       <th colspan="3" scope="colgroup">唤醒</th>
       <th colspan="3" scope="colgroup">消息合并</th>
     </tr>
@@ -69,39 +70,55 @@
   </thead>
   <tbody>
     <tr>
-      <th scope="row">Claude Code Desktop</th>
+      <th rowspan="2" scope="rowgroup">Claude Code</th>
+      <th scope="row">Desktop</th>
       <td>🟢</td><td>🟢</td><td></td><td></td><td></td><td></td>
     </tr>
     <tr>
-      <th scope="row">Claude Code CLI</th>
+      <th scope="row">CLI</th>
       <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Codex Desktop</th>
+      <th rowspan="2" scope="rowgroup">Codex</th>
+      <th scope="row">Desktop</th>
       <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟢</td><td></td>
     </tr>
     <tr>
-      <th scope="row">Codex CLI</th>
+      <th scope="row">CLI</th>
       <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Kimi Work (Desktop)</th>
+      <th rowspan="2" scope="rowgroup">Kimi</th>
+      <th scope="row">Work (Desktop)</th>
       <td>🟢</td><td></td><td></td><td></td><td></td><td></td>
     </tr>
     <tr>
-      <th scope="row">Kimi CLI</th>
+      <th scope="row">CLI</th>
       <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">Antigravity Desktop</th>
+      <th scope="rowgroup">Antigravity</th>
+      <th scope="row">Desktop</th>
       <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">DeepSeek Harness (DSH) Desktop</th>
+      <th scope="rowgroup">DeepSeek Harness (DSH)</th>
+      <th scope="row">Desktop</th>
       <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟠</td><td></td>
     </tr>
+  </tbody>
+  <tbody>
     <tr>
-      <th scope="row">其他 MCP 工具</th>
+      <th scope="rowgroup">其他 MCP 工具</th>
+      <th scope="row">Desktop 或 CLI</th>
       <td></td><td></td><td></td><td></td><td></td><td></td>
     </tr>
   </tbody>
