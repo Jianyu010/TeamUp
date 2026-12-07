@@ -12,6 +12,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 from teamup_harnesses import drivers, dsh
 
@@ -113,6 +114,51 @@ def test_legacy_dsh_state_selects_direct_driver(tmp_path):
     driver = drivers((), dsh_state=state)["dsh"]
     assert getattr(driver, "delivery_mode", "steer") == "steer"
     assert "dsh" not in drivers((), dsh_state=str(tmp_path / "missing.json"))
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["direct", "tracked"])
+def test_dsh_rechecks_permission_before_streaming_private_body(tmp_path, monkeypatch, tracked):
+    async def scenario():
+        connecting = asyncio.Event()
+        connected = asyncio.Event()
+        permitted = True
+        received = []
+
+        class Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                connecting.set()
+                await connected.wait()
+                async for chunk in request.stream:
+                    received.append(chunk)
+                return httpx.Response(200, json={"ok": True, "sessionId": DSH_SESSION_ID})
+
+        state = _write_state(
+            tmp_path / "state.json", 9,
+            capabilities=["tracked-queue-v1"] if tracked else [],
+        )
+        create_client = httpx.AsyncClient
+        monkeypatch.setattr(dsh.httpx, "AsyncClient", lambda **options: create_client(
+            transport=Transport(), **options,
+        ))
+        driver = drivers((), dsh_state=state)["dsh"]
+
+        if tracked:
+            submission = driver.submit_tracked(
+                DSH_SESSION_ID, MARKER, "private message", permitted=lambda: permitted,
+            )
+            expected = {"status": "busy"}
+        else:
+            submission = driver(DSH_SESSION_ID, None, "private message", permitted=lambda: permitted)
+            expected = False
+        async with asyncio.timeout(2):
+            task = asyncio.create_task(submission)
+            await connecting.wait()
+            permitted = False
+            connected.set()
+            assert await task == expected
+        assert received == []
+
+    asyncio.run(scenario())
 
 
 @pytest.fixture

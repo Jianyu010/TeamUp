@@ -26,7 +26,10 @@ HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh")
 
 
 class WakeDriver(Protocol):
-    async def __call__(self, address: str, token: str | None, text: str) -> bool | None:
+    async def __call__(
+        self, address: str, token: str | None, text: str, *,
+        permitted: Callable[[], bool] | None = None,
+    ) -> bool | None:
         """Return accepted, definitively failed, or unknown after submission."""
         ...
 
@@ -37,7 +40,9 @@ class TrackedWakeDriver(WakeDriver, Protocol):
     delivery_mode: str
 
     async def submit_tracked(
-        self, address: str, marker: str, text: str
+        self, address: str, marker: str, text: str, *,
+        permitted: Callable[[], bool] | None = None,
+        fallback_text: str | None = None,
     ) -> Mapping[str, str | None]: ...
 
     async def inspect_in_flight(

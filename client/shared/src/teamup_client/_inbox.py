@@ -199,11 +199,7 @@ class InboxWatcher:
                     if self.record_departure(scope, event_id, room_id):
                         room_changed(room_id, departed=True)
                 elif event["kind"] == "dm":
-                    # A DM notice is typed and body-free: no desktop or wake
-                    # pipeline, and no session authorization change.
-                    notice = _dm_notice(event)
-                    if self._notices.record(scope, notice):
-                        self._notice_output.emit(notice)
+                    self.delivery.enqueue_dm(session, _dm_notice(event))
                 elif event["kind"] == "mention":
                     notice = _notice(event)
                     text = event["message"].get("text")

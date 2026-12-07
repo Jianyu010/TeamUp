@@ -42,7 +42,7 @@ def default_antigravity_command(platform=sys.platform, environ=None):
     return ()
 
 
-async def submit_antigravity(command, address, token, text):
+async def submit_antigravity(command, address, token, text, *, permitted=None):
     """Send one user message into an existing Antigravity Desktop conversation.
 
     Returns True when agentapi accepted it, False when it failed, and None when
@@ -55,6 +55,8 @@ async def submit_antigravity(command, address, token, text):
         if sys.platform == "win32"
         else {}
     )
+    if permitted is not None and not permitted():
+        return False
     try:
         process = await asyncio.create_subprocess_exec(
             *command,

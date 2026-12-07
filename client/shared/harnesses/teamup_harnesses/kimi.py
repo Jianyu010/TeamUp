@@ -52,7 +52,7 @@ def _kimi_endpoint(state_path):
     return url.geturl(), token
 
 
-async def submit_kimi(state_path, address, token, text):
+async def submit_kimi(state_path, address, token, text, *, permitted=None):
     """Submit to the running Kimi daemon's authenticated loopback control RPC."""
     if not state_path or KIMI_CONVERSATION.fullmatch(address) is None:
         return False
@@ -71,6 +71,8 @@ async def submit_kimi(state_path, address, token, text):
                 proxy=None,
             ) as socket:
                 request_id = f"teamup-{os.urandom(8).hex()}"
+                if permitted is not None and not permitted():
+                    return False
                 await socket.send(json.dumps({
                     "jsonrpc": "2.0",
                     "id": request_id,

@@ -1,13 +1,12 @@
-"""Orchestrator: runs agent turns, plays the wake, judges from TeamUp state.
+"""Run agent turns and judge from TeamUp state and public delivery outputs.
 
-The TeamUp Client has no opencode wake driver (only claude-code and codex), so
-the orchestrator plays the wake. It watches each agent's Client through the
-desktop-notice recorder, a public Client surface that does not mark anything
-read, and starts that agent's next opencode turn when a new notice appears.
-The real Claude Code and Codex wake drivers are therefore NOT exercised here.
+Room-mention scenarios resume OpenCode when the desktop recorder sees an alert.
+DM scenarios resume OpenCode with the exact input delivered to its harness socket
+by the production Claude Code driver.
 """
 
 import asyncio
+import re
 import time
 from pathlib import Path
 
@@ -25,13 +24,13 @@ class BudgetExceeded(Failure):
 
 
 class Run:
-    def __init__(self, scenario_id: str, specs: list[Spec], options: dict, *, shared_account=()):
+    def __init__(self, scenario_id: str, specs: list[Spec], options: dict, *, accounts=()):
         self.id = scenario_id
         self.specs = {spec.name: spec for spec in specs}
         self.options = options
         self.max_turns = options["max_turns"]
         self.deadline = time.monotonic() + options["max_seconds"]
-        self.stack = Stack(list(self.specs), shared_account)
+        self.stack = Stack(list(self.specs), accounts)
         self.agents: dict = {}
         self.turns: list[Turn] = []
         self.started_turns = 0
@@ -161,6 +160,22 @@ class Run:
             await self.stack.developers[name].grant_wake(*rooms)
 
     # --- the wake ---------------------------------------------------------------
+
+    async def dm_prompt(self, name: str, message: dict) -> str:
+        """Wait for the private frame that will resume the idle agent."""
+        endpoint = self.stack.developers[name].endpoint
+        try:
+            prompt = await asyncio.wait_for(endpoint.dm_prompts.get(), timeout=20)
+        except TimeoutError:
+            raise Failure(f"{name} received no private DM prompt") from None
+        if (
+            message["dm_id"] not in prompt
+            or message["sender_member_id"] not in prompt
+            or not re.search(rf"\bmsg-{message['message_id']}\b", prompt)
+            or message["text"] not in prompt
+        ):
+            raise Failure(f"{name}'s wake prompt did not contain the DM references and body")
+        return prompt
 
     async def drain(self, done, watch=None, settle: float = 4.0) -> None:
         """Wake agents on new notices until `done()` returns (True, _).

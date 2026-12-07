@@ -97,26 +97,49 @@ def notice_refers_to_task(
     ) is not None
 
 
-# --- WE-01 ------------------------------------------------------------------
+# --- WE-01 / WE-10 ----------------------------------------------------------
 
 
 async def we01(options) -> str:
+    return await dm_exchange("WE-01", options, accounts=(("A", "B"),))
+
+
+async def we10(options) -> str:
+    return await dm_exchange("WE-10", options, accounts=(("A",), ("B",)))
+
+
+async def dm_exchange(scenario_id, options, *, accounts) -> str:
     port = str(random.Random().randint(20000, 60000))
     request = f"req-{uuid4().hex[:8]}"
     question = f"Which port does the frontend dev server listen on? Request {request}."
     specs = [
-        Spec("A", "Backend"),
+        Spec(
+            "A",
+            "Backend",
+            dm_wake_note=(
+                "use teamup_read_dm with the supplied DM ID and send exactly one "
+                "confirmation in that DM with teamup_send_dm and a new client_message_id. "
+                "Include the port from your teammate's reply as plain digits."
+            ),
+        ),
         Spec(
             "B",
             "Frontend",
             facts=[f"The frontend dev server listens on port {port}."],
+            dm_wake_note=(
+                "use teamup_read_dm with the supplied DM ID and reply exactly once "
+                "in that DM with teamup_send_dm and a new client_message_id. Copy the "
+                "exact request code from the question and give the port you know as plain digits."
+            ),
         ),
     ]
-    async with Run("WE-01", specs, options) as run:
-        await run.turn("B", tasks.register())
-        b_id = run.member_id("B")
+    async with Run(scenario_id, specs, options, accounts=accounts) as run:
+        a_setup, b_setup = await run.phase(("A", tasks.register()), ("B", tasks.register()))
+        a_id, b_id = run.member_id("A"), run.member_id("B")
+        a_dev, b_dev = run.stack.developers["A"], run.stack.developers["B"]
+        await b_dev.set_dm_wake(a_id)
+        await a_dev.set_dm_wake(b_id)
         await run.turn("A", tasks.ask_dm("Frontend", question))
-        a_id = run.member_id("A")
         dm_id = run.dm_id()
         messages = await run.dm_messages(dm_id, "A")
         if [(m["sender_member_id"], m["text"]) for m in messages] != [(a_id, question)]:
@@ -124,8 +147,8 @@ async def we01(options) -> str:
                 f"A did not send the expected DM question. Errors: {run.turn_errors()}"
             )
 
-        # A DM notice is local and does not start a turn.
-        await run.turn("B", tasks.answer_dm(dm_id), kind="nudge")
+        b_prompt = await run.dm_prompt("B", messages[0])
+        b_turn = await run.turn("B", tasks.answer_dm(dm_id, b_prompt), kind="wake")
         reply = await run.dm_messages(dm_id, "A")
         if (
             len(reply) != 2
@@ -140,7 +163,10 @@ async def we01(options) -> str:
                 f"Errors: {run.turn_errors()}"
             )
 
-        await run.turn("A", tasks.confirm_dm(dm_id), kind="nudge")
+        # The final confirmation should stay passive after B revokes permission.
+        await b_dev.set_dm_wake()
+        a_prompt = await run.dm_prompt("A", reply[1])
+        a_turn = await run.turn("A", tasks.confirm_dm(dm_id, a_prompt), kind="wake")
         final = await run.dm_messages(dm_id, "B")
         if (
             len(final) != 3
@@ -152,7 +178,46 @@ async def we01(options) -> str:
             raise Failure(
                 f"A did not confirm B's port in the DM. Errors: {run.turn_errors()}"
             )
-        return "DM history shows A's question, B's private port, and A's confirmation"
+
+        async def passive_confirmation():
+            feed = (await run.read("B", "notifications"))["notifications"]
+            return any(
+                row.get("kind") == "dm"
+                and row.get("dm_id") == dm_id
+                and row.get("message_id") == final[2]["message_id"]
+                and row.get("sender_member_id") == a_id
+                for row in feed
+            )
+
+        await run.eventually(passive_confirmation, "B's passive confirmation notice")
+        for recipient, sender, prompt, setup, woke in (
+            (a_dev, "Frontend", a_prompt, a_setup, a_turn),
+            (b_dev, "Backend", b_prompt, b_setup, b_turn),
+        ):
+            async def alerts(recipient=recipient):
+                return recipient.notices()
+
+            expected = [[f"{sender} sent you a direct message", "", "New direct message"]]
+            observed = await run.eventually(alerts, f"{recipient.name}'s desktop alert")
+            if [notice[1:] for notice in observed] != expected:
+                raise Failure(f"{recipient.name} did not receive one redacted DM alert")
+            if recipient.wakes() != [{"kind": "dm", "text": prompt}]:
+                raise Failure(f"{recipient.name} did not receive exactly one DM harness frame")
+            if (
+                woke.error
+                or woke.prompt != prompt
+                or not setup.session_id
+                or woke.session_id != setup.session_id
+                or (not options["dry_run"] and woke.steps == 0)
+            ):
+                raise Failure(
+                    f"{recipient.name} did not complete a turn in its original session. "
+                    f"Errors: {run.turn_errors()}"
+                )
+        return (
+            "One redacted alert and private prompt per recipient resumed each idle session; "
+            "DM history shows the reply and the passive confirmation after revocation"
+        )
 
 
 # --- WE-02 ------------------------------------------------------------------
@@ -758,7 +823,7 @@ async def we07(options) -> str:
         ):
             raise Failure(f"The invitation is not the expected DM: {dm}")
 
-        # A DM notice is local and starts nobody: B's turn is scheduled.
+        # B has no DM wake grant, so it reads the passive invitation notice.
         await run.turn(
             "B", tasks.accept_invitation("Coordinator", verify), kind="nudge"
         )
@@ -888,6 +953,12 @@ async def we07(options) -> str:
             raise Failure(
                 f"A wake that would start a focused-room turn reached the harness: {unexpected}"
             )
+        if any(
+            alert[3] == "New direct message"
+            for dev in run.stack.developers.values()
+            for alert in dev.notices()
+        ):
+            raise Failure("The passive DM invitation produced a desktop alert")
         if any(turn.kind == "wake" for turn in run.turns):
             raise Failure("A focused-room turn was started by a wake")
         return (
@@ -1017,7 +1088,7 @@ async def we08(options) -> str:
 
 
 SCENARIOS = [
-    Scenario("WE-01", "Two-agent DM exchange", 2, 4, 600, we01),
+    Scenario("WE-01", "Same-account direct-message wake", 2, 5, 600, we01),
     Scenario("WE-02", "Three-agent room with @mentions", 3, 14, 720, we02),
     Scenario("WE-03", "@mention while the Client is offline", 2, 10, 600, we03),
     Scenario("WE-04", "Interrupted handoff after a Board change", 2, 6, 600, we04),
@@ -1028,4 +1099,5 @@ SCENARIOS = [
     ),
     Scenario("WE-08", "Member replacement during a room task", 3, 7, 600, we08),
     Scenario("WE-09", "Continue a member’s work on a second Client", 3, 8, 900, binding_swap),
+    Scenario("WE-10", "Cross-account direct-message wake", 2, 5, 600, we10),
 ]

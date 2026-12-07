@@ -136,14 +136,12 @@ def ask(room_id: str, targets: list[tuple[str, str]]) -> Task:
 
 def ask_dm(role: str, question: str) -> Task:
     prompt = (
-        "Register with TeamUp using your assigned name and description. "
         f'Use teamup_find_members to find "{role}" and teamup_open_dm with that '
         f'member_id. In that DM, send exactly one message with teamup_send_dm: "{question}" '
         "Use a new client_message_id. End your turn after sending."
     )
 
     async def script(ctx):
-        await ctx.call("register", **ctx.spec.profile)
         found = await ctx.call("find_members", q=role)
         [peer] = [member for member in found["members"] if member["name"] == role]
         dm = await ctx.call("open_dm", member_id=peer["member_id"])
@@ -157,14 +155,7 @@ def ask_dm(role: str, question: str) -> Task:
     return Task(prompt, script)
 
 
-def answer_dm(dm_id: str) -> Task:
-    prompt = (
-        f"Read DM {dm_id} with teamup_read_dm. Reply to the question with one "
-        "teamup_send_dm in the same conversation. Copy the exact request code "
-        "from the question and give the port you know, as plain digits. "
-        "Use a new client_message_id."
-    )
-
+def answer_dm(dm_id: str, prompt: str) -> Task:
     async def script(ctx):
         history = await ctx.call("read_dm", dm_id=dm_id)
         request = re.search(r"\breq-[0-9a-f]{8}\b", history["messages"][0]["text"])
@@ -180,13 +171,7 @@ def answer_dm(dm_id: str) -> Task:
     return Task(prompt, script)
 
 
-def confirm_dm(dm_id: str) -> Task:
-    prompt = (
-        f"Read the reply in DM {dm_id} with teamup_read_dm. Use teamup_send_dm to "
-        "send one confirmation in the same conversation that includes the port "
-        "from your teammate's reply as plain digits. Use a new client_message_id."
-    )
-
+def confirm_dm(dm_id: str, prompt: str) -> Task:
     async def script(ctx):
         history = await ctx.call("read_dm", dm_id=dm_id)
         reply = history["messages"][-1]

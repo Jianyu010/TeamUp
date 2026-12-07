@@ -5,7 +5,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -117,7 +117,35 @@ def _dsh_endpoint(state_path: str) -> _DshEndpoint:
     return _DshEndpoint(url.geturl(), token, tracked)
 
 
-async def submit_dsh(state_path, address, token, text):
+class _BlockedSubmission(Exception):
+    pass
+
+
+class _GuardedBody(httpx.AsyncByteStream):
+    def __init__(self, content: bytes, permitted: Callable[[], bool]):
+        self._content = content
+        self._permitted = permitted
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        # HTTPX consumes the body after connecting. A denied request can have
+        # sent headers, but never sends the DM or other request data.
+        if not self._permitted():
+            raise _BlockedSubmission
+        yield self._content
+
+
+async def _post(client, url, token, body, permitted):
+    request = client.build_request(
+        "POST", url, headers={"Authorization": f"Bearer {token}"}, json=body,
+    )
+    if permitted is not None:
+        if not permitted():
+            raise _BlockedSubmission
+        request.stream = _GuardedBody(request.content, permitted)
+    return await client.send(request)
+
+
+async def submit_dsh(state_path, address, token, text, *, permitted=None):
     """Queue one user message into a live DeepSeek Harness Desktop session.
 
     Returns True when the DSH Desktop wake plugin accepted it, False on a
@@ -131,12 +159,11 @@ async def submit_dsh(state_path, address, token, text):
         return False
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
-            response = await client.post(
-                endpoint.url,
-                headers={"Authorization": f"Bearer {endpoint.token}"},
-                json={"sessionId": address, "text": text},
+            response = await _post(
+                client, endpoint.url, endpoint.token,
+                {"sessionId": address, "text": text}, permitted,
             )
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+    except (_BlockedSubmission, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
         return False
     except (httpx.TimeoutException, httpx.HTTPError):
         return None
@@ -163,8 +190,11 @@ class DshQueueDriver:
     def __init__(self, state_path: str):
         self._state_path = state_path
 
-    async def __call__(self, address: str, token: str | None, text: str) -> bool | None:
-        return await submit_dsh(self._state_path, address, token, text)
+    async def __call__(
+        self, address: str, token: str | None, text: str, *,
+        permitted: Callable[[], bool] | None = None,
+    ) -> bool | None:
+        return await submit_dsh(self._state_path, address, token, text, permitted=permitted)
 
     async def _queue_request(
         self, address: str, marker: str, action: str, *,
@@ -190,14 +220,10 @@ class DshQueueDriver:
             body["text"] = text
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
-                request = client.build_request(
-                    "POST", endpoint.url + "/queue",
-                    headers={"Authorization": f"Bearer {endpoint.token}"}, json=body,
+                response = await _post(
+                    client, endpoint.url + "/queue", endpoint.token, body, permitted,
                 )
-                if permitted is not None and not permitted():
-                    return WakeObservation("busy")
-                response = await client.send(request)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        except (_BlockedSubmission, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             return WakeObservation("busy")
         except httpx.HTTPError:
             return WakeObservation("unknown")
@@ -243,8 +269,12 @@ class DshQueueDriver:
             return {"status": result.status}
         return {"status": "unknown"}
 
-    async def submit_tracked(self, address: str, marker: str, text: str) -> dict[str, str | None]:
-        result = await self._submit(address, marker, text)
+    async def submit_tracked(
+        self, address: str, marker: str, text: str, *,
+        permitted: Callable[[], bool] | None = None,
+        fallback_text: str | None = None,
+    ) -> dict[str, str | None]:
+        result = await self._submit(address, marker, text, permitted=permitted)
         return {"status": "busy"} if result["status"] == "unsupported" else result
 
     async def submit_batch(
