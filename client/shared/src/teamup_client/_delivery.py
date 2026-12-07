@@ -1009,17 +1009,30 @@ class DeliveryManager:
             if kind in ("control", "dm"):
                 text += f"\n\n[TeamUp wake reference: {slot.marker}]"
                 control_digest = wake_input_digest(text)
-            if not self._notices.update_dispatch_slot(
-                lease.dispatch_key, slot, "submitting", control_digest=control_digest,
-            ):
-                return "waiting"
-            self._mark_attempt(target, kind, event_id)
+            def begin_private_write() -> bool:
+                if not can_write() or not self._notices.update_dispatch_slot(
+                    lease.dispatch_key, slot, "submitting", control_digest=control_digest,
+                ):
+                    return False
+                self._mark_attempt(target, kind, event_id)
+                return True
+
             tracked = cast(TrackedWakeDriver, driver)
             if dm_reference is None:
+                if not begin_private_write():
+                    return "waiting"
                 result = await tracked.submit_tracked(lease.address, slot.marker, text)
             else:
+                def begin_fallback_write() -> bool:
+                    # CLI submission has no correlation ID. Persist the conservative
+                    # outcome before spawning it, so an interrupted Client never retries it.
+                    return can_write() and self._notices.clear_dispatch_slot(
+                        lease.dispatch_key, slot, "unknown"
+                    )
+
                 result = await tracked.submit_tracked(
-                    lease.address, slot.marker, text, permitted=can_write, fallback_text=dm_reference,
+                    lease.address, slot.marker, text, permitted=begin_private_write,
+                    fallback_text=dm_reference, begin_fallback_write=begin_fallback_write,
                 )
             status = result.get("status")
             if status in ("submitted", "unknown_untracked"):

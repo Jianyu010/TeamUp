@@ -438,7 +438,10 @@ class CodexDriver:
             pass
         return "ambiguous"
 
-    async def submit_tracked(self, address, event_id, text, *, permitted=None, fallback_text=None):
+    async def submit_tracked(
+        self, address, event_id, text, *,
+        permitted=None, fallback_text=None, begin_fallback_write=None,
+    ):
         if not self._command or not is_uuid(address):
             return {"status": "failed"}
         receipt = await self._submit_rpc(
@@ -450,11 +453,13 @@ class CodexDriver:
         # Catch-up summaries lack a per-event receipt in CLI-only mode.
         if str(event_id).startswith("catch-up-"):
             return {"status": "untracked_notice"}
+
+        allow_cli_write = begin_fallback_write if begin_fallback_write is not None else permitted
         try:
             accepted = await self._queue_cli(
                 address, fallback_text if fallback_text is not None else text,
                 resume=not str(event_id).startswith("departure-"),
-                permitted=permitted,
+                permitted=allow_cli_write,
             )
         except FileNotFoundError:
             return {"status": "failed"}
@@ -577,11 +582,11 @@ class CodexDriver:
                         return WakeObservation("ambiguous")
                     text = _codex_batch_text(matches[0].get("content"))
                     digest = wake_input_digest(text)
-                    if control_digest is not None and control_digest != digest:
-                        return WakeObservation("ambiguous")
                     without_final_lf = None
-                    if batch and status == "completed" and text.endswith("\n"):
+                    if (batch or marker.startswith("dm-")) and status == "completed" and text.endswith("\n"):
                         without_final_lf = wake_input_digest(text[:-1])
+                    if control_digest is not None and control_digest not in (digest, without_final_lf):
+                        return WakeObservation("ambiguous")
                     return WakeObservation(status, digest, digest_without_final_lf=without_final_lf)
                 if self._homes and not batch and submission_id is None:
                     queue = _codex_items(request, "thread/queue/list", address, limit=1)

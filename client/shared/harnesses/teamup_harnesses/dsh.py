@@ -139,8 +139,6 @@ async def _post(client, url, token, body, permitted):
         "POST", url, headers={"Authorization": f"Bearer {token}"}, json=body,
     )
     if permitted is not None:
-        if not permitted():
-            raise _BlockedSubmission
         request.stream = _GuardedBody(request.content, permitted)
     return await client.send(request)
 
@@ -273,6 +271,7 @@ class DshQueueDriver:
         self, address: str, marker: str, text: str, *,
         permitted: Callable[[], bool] | None = None,
         fallback_text: str | None = None,
+        begin_fallback_write: Callable[[], bool] | None = None,
     ) -> dict[str, str | None]:
         result = await self._submit(address, marker, text, permitted=permitted)
         return {"status": "busy"} if result["status"] == "unsupported" else result

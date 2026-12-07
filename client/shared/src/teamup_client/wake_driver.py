@@ -43,7 +43,10 @@ class TrackedWakeDriver(WakeDriver, Protocol):
         self, address: str, marker: str, text: str, *,
         permitted: Callable[[], bool] | None = None,
         fallback_text: str | None = None,
-    ) -> Mapping[str, str | None]: ...
+        begin_fallback_write: Callable[[], bool] | None = None,
+    ) -> Mapping[str, str | None]:
+        """Submit privately, or fence an untracked transport before sending its safe reference."""
+        ...
 
     async def inspect_in_flight(
         self, address: str, marker: str, submission_id: str | None, *,

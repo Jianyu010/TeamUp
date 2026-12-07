@@ -1121,7 +1121,7 @@ class NoticeStore:
                  slot.batch_revision),
             )
             if not cleared.rowcount:
-                return
+                return False
             if slot.kind in ("mention", "dm"):
                 table = _delivery_table(slot.kind)
                 self._db.execute(
@@ -1139,6 +1139,7 @@ class NoticeStore:
                     "UPDATE room_control_notices SET harness_attempted = 1 WHERE binding_scope = ? AND event_id = ?",
                     (slot.scope, slot.event_id),
                 )
+            return True
 
     def mention_handled(self, scope, event_id):
         return self._db.execute(

@@ -567,7 +567,12 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
                         assert first["text"] in prompt and dm_id in prompt
                         assert f"msg-{one['message_id']}" in prompt
 
-                        (root / f"turn-{sent['entry']['id']}").write_text("completed")
+                        # Desktop can record the correlated prompt with one extra final LF.
+                        submission_id = sent["entry"]["id"]
+                        (root / f"input-{submission_id}.json").write_text(
+                            json.dumps([{"type": "text", "text": prompt + "\n"}])
+                        )
+                        (root / f"turn-{submission_id}").write_text("completed")
                         await until(lambda: len(inputs()) == 2)
                         assert f"msg-{two['message_id']}" in inputs()[1]["entry"]["input"][0]["text"]
 

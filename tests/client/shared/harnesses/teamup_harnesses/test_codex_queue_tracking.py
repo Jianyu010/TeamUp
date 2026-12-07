@@ -368,19 +368,29 @@ def test_tracked_wake_rechecks_permission_after_preflight(monkeypatch, queue_tra
 
 @pytest.mark.parametrize("accepted,status", [(True, "submitted"), (None, "unknown_untracked")])
 def test_codex_cli_fallback_exposes_only_reference_text(monkeypatch, accepted, status):
+    started = []
+
     async def help_probe(command, subcommand, *, home=None):
         return 0, "--resume"
 
     async def submit(command, address, token, text, *, resume, home):
         assert text == "Read DM message 42"
+        assert started == ["reference"]
         return accepted
 
     monkeypatch.setattr(codex_adapter, "_codex_help", help_probe)
     monkeypatch.setattr(codex_adapter, "submit_codex", submit)
     driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=False)
+    def private_write():
+        pytest.fail("The CLI fallback cannot begin a private write")
+
+    def reference_write():
+        started.append("reference")
+        return True
+
     assert asyncio.run(driver.submit_tracked(
-        THREAD, "dm-42", "private message", permitted=lambda: True,
-        fallback_text="Read DM message 42",
+        THREAD, "dm-42", "private message", permitted=private_write,
+        fallback_text="Read DM message 42", begin_fallback_write=reference_write,
     )) == {"status": status}
 
 
