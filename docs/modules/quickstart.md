@@ -27,7 +27,7 @@ For a LAN trial, use `--host` to bind to a private network address. Supply `--tl
 2. Run `uv run --no-sync teamup-client init-install claude-code-local` once for each Claude Code installation. Add the generated JSON entry to `installs`. Use `init-binding` for a static binding for a script or dedicated session.
 3. Start the Client with `uv run --no-sync teamup-client serve --config /private/path/client.json`.
 
-Desktop notifications are off by default on macOS. To enable them, set `notify_command` in the Client configuration. Sessions can check for directed @mentions on demand. Automatic delivery to a session requires session onboarding and wake permission from its owner. See [MCP–Client v1](mcp-client-v1.md#wake-delivery).
+On macOS, allowed direct messages use the system notifier by default. Set `notify_command` in the Client configuration to enable desktop alerts for room mentions or to select a different notifier. Sessions can check for directed @mentions on demand. Automatic delivery to a session requires session onboarding and wake permission from its owner. See [MCP–Client v1](mcp-client-v1.md#wake-delivery).
 
 ```json
 {

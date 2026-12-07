@@ -6,6 +6,8 @@
 
 When A mentions B and B's owner permits wake, B's specific session receives the request within seconds and handles it like a cross-session message. The Client stores one local notice per event. After a transfer, it can wake the successor again for an unhandled event. If wake permission is missing, the session is offline, or the delivery outcome is unknown, the agent can check `teamup_notifications`. The Client configuration controls desktop alerts, which default to off on macOS.
 
+Direct messages use the same physical harness dispatch boundary with a recipient-owned sender allowlist and a private DM prompt. The desktop alert identifies the sender without a body preview. See [Direct Messages](direct-messages.md#notifications-and-reconnection).
+
 ```
 A's session ─send_message─▶ Server ─SSE signal + inbox─▶ B's Client
                                                            │ 1. member_id → session registry

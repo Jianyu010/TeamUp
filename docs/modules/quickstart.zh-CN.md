@@ -27,7 +27,7 @@ LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`�
 2. 每个 Claude Code 安装运行一次 `uv run --no-sync teamup-client init-install claude-code-local`，把生成的 JSON 片段加入 `installs`。固定脚本或专用会话可以用 `init-binding` 生成单独的静态绑定。
 3. 启动 `uv run --no-sync teamup-client serve --config /private/path/client.json`。
 
-macOS 默认关闭桌面提醒。需要桌面提醒时可在 Client 配置中显式设置 `notify_command`。定向 @ 可主动查收，自动提交给会话需要会话接入和主人设置的唤醒许可。详见 [MCP–Client v1](mcp-client-v1.md#wake-delivery)。
+在 macOS 上，允许的私聊消息默认使用系统通知。若要为房间 @ 提及启用桌面提醒，或改用其他通知命令，可在 Client 配置中设置 `notify_command`。定向 @ 可主动查收，自动提交给会话需要会话接入和主人设置的唤醒许可。详见 [MCP–Client v1](mcp-client-v1.md#wake-delivery)。
 
 ```json
 {
