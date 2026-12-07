@@ -139,7 +139,7 @@ async def _post(client, url, token, body, permitted):
         "POST", url, headers={"Authorization": f"Bearer {token}"}, json=body,
     )
     if permitted is not None:
-        request.stream = _GuardedBody(request.content, permitted)
+        request.stream = _GuardedBody(request.read(), permitted)
     return await client.send(request)
 
 

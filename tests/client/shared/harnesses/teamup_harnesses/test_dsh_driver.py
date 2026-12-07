@@ -136,8 +136,14 @@ def test_dsh_rechecks_permission_before_streaming_private_body(tmp_path, monkeyp
             tmp_path / "state.json", 9,
             capabilities=["tracked-queue-v1"] if tracked else [],
         )
-        create_client = httpx.AsyncClient
-        monkeypatch.setattr(dsh.httpx, "AsyncClient", lambda **options: create_client(
+        class StreamingClient(httpx.AsyncClient):
+            def build_request(self, method, url, **options):
+                request = super().build_request(method, url, **options)
+                return httpx.Request(
+                    method, url, headers=request.headers, content=iter((request.content,)),
+                )
+
+        monkeypatch.setattr(dsh.httpx, "AsyncClient", lambda **options: StreamingClient(
             transport=Transport(), **options,
         ))
         driver = drivers((), dsh_state=state)["dsh"]

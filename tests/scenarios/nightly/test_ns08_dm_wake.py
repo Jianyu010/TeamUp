@@ -110,8 +110,13 @@ async def verify_dm_delivery(
         before = "Private message before the grant."
         _, initial = await send_dm(sender, recipient_id, "before", before)
         await asyncio.to_thread(recipient_dev.wait_for_notice, initial["message_id"])
-        assert recipient_dev.desktop_notices() == []
-        assert harness_prompts(recipient_harness) == []
+        async def unexpected_delivery():
+            while not (recipient_dev.desktop_notices() or harness_prompts(recipient_harness)):
+                await asyncio.sleep(0.02)
+
+        # Receipt is persisted before the desktop subprocess or harness write.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(unexpected_delivery(), timeout=0.5)
 
         await asyncio.to_thread(
             allow_dm_sender, recipient_dev, recipient_index, sender_member["member_id"]
