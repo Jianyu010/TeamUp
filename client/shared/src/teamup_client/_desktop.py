@@ -1,4 +1,4 @@
-"""Local desktop notices for received mentions. They never start a model turn."""
+"""Local desktop alerts. They never start a model turn."""
 
 import asyncio
 import re
@@ -11,8 +11,17 @@ from contextlib import suppress
 _LINUX = (
     "sh",
     "-c",
-    'exec notify-send --app-name=TeamUp -- "$1" "$2: $3"',
+    'exec notify-send --app-name=TeamUp -- "$1" "${2:+$2: }$3"',
     "teamup-notify",
+)
+_MAC_DM = (
+    "/usr/bin/osascript", "-e",
+    (
+        "on run argv\n"
+        "display notification (item 3 of argv) with title (item 1 of argv)\n"
+        "end run"
+    ),
+    "--",
 )
 TITLE_LIMIT = 80
 PREVIEW_LIMIT = 140
@@ -23,6 +32,10 @@ def default_command(platform=sys.platform):
     if platform.startswith("linux") and shutil.which("notify-send"):
         return _LINUX
     return ()
+
+
+def default_dm_command(platform=sys.platform):
+    return _MAC_DM if platform == "darwin" else default_command(platform)
 
 
 def clean(text, limit):
@@ -39,16 +52,18 @@ def clean(text, limit):
 
 
 class DesktopNotifier:
-    def __init__(self, command):
+    def __init__(self, command, *, dm_command=None):
         self._command = tuple(command)
+        self._dm_command = self._command if dm_command is None else tuple(dm_command)
 
-    async def show(self, title, subtitle, body):
+    async def show(self, title, subtitle, body, *, dm=False):
         """Return True only when the notifier command exits successfully."""
-        if not self._command:
+        command = self._dm_command if dm else self._command
+        if not command:
             return False
         try:
             process = await asyncio.create_subprocess_exec(
-                *self._command,
+                *command,
                 title,
                 subtitle,
                 body,

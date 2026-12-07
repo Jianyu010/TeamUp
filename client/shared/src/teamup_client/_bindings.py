@@ -1051,6 +1051,19 @@ class BindingManager:
     def wake_supported(self, session: Session) -> bool:
         return session.kind is not None and self._drivers.get(session.kind) is not None
 
+    def dm_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
+        sender = notice.get("sender_member_id")
+        if notice.get("kind") != "dm" or not isinstance(sender, str):
+            return False
+        session = self.sessions.get(identity)
+        if session is None or session.pending_bind is not None or session.reconcile_hold:
+            return False
+        try:
+            self.require_binding(session)
+        except ClientError:
+            return False
+        return sender.lower() in self._notices.dm_wake_senders(session.scope)
+
     def wake_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         session = self.sessions.get(identity)
         if (
@@ -1063,6 +1076,8 @@ class BindingManager:
             or not self.wake_supported(session)
         ):
             return False
+        if notice.get("kind") == "dm":
+            return self.dm_allowed(identity, notice)
         allowed = self._notices.wake(
             *identity,
             server_url=self.state_profile,
@@ -1744,6 +1759,22 @@ class BindingManager:
         )
         self._transition(session, "wake_changed")
         return {"rooms": sorted(rooms), "senders": sorted(senders)}
+
+    def set_dm_wake_permissions(self, session: Session, senders: list[str]) -> dict:
+        self.require_approved(session)
+        if session.displaced_info is not None:
+            raise self.displaced_error(session.displaced_info)
+        if session.unbound:
+            raise self.unbound_error()
+        if session.inconsistent:
+            raise self.member_changed_error()
+        if session.pending_bind is not None or session.reconcile_hold:
+            raise unavailable()
+        senders = sorted({sender.lower() for sender in senders})
+        self._notices.set_dm_wake_senders(session.scope, senders)
+        session.notices_changed.set()
+        session.harness_changed.set()
+        return {"senders": senders}
 
     # Console Helpers -------------------------------------------------------
 

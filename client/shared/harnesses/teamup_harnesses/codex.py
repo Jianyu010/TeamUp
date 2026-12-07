@@ -284,21 +284,23 @@ class CodexDriver:
     def batch_updates_available(self):
         return self.batch_tracking_available and bool(self._rpc_homes & self._update_homes)
 
-    async def __call__(self, address, token, text):
+    async def __call__(self, address, token, text, *, permitted=None):
         if not self._command or not is_uuid(address):
             return False
         try:
-            return await self._queue_cli(address, text)
+            return await self._queue_cli(address, text, permitted=permitted)
         except (OSError, ValueError):
             return False
 
-    async def _queue_cli(self, address, text, *, resume=True):
+    async def _queue_cli(self, address, text, *, resume=True, permitted=None):
         home = await self._home_for(address)
         if resume and home not in self._cli_resume:
             code, help_text = await _codex_help(self._command, "queue", home=home)
             self._cli_resume[home] = code == 0 and bool(
                 re.search(r"(?<![\w-])--resume(?![\w-])", help_text)
             )
+        if permitted is not None and not permitted():
+            raise PermissionError("Wake submission permission changed")
         return await submit_codex(
             self._command,
             address,
@@ -436,24 +438,37 @@ class CodexDriver:
             pass
         return "ambiguous"
 
-    async def submit_tracked(self, address, event_id, text):
+    async def submit_tracked(
+        self, address, event_id, text, *,
+        permitted=None, fallback_text=None, begin_fallback_write=None,
+    ):
         if not self._command or not is_uuid(address):
             return {"status": "failed"}
-        receipt = await self._submit_rpc(address, event_id, text, batch=False)
+        receipt = await self._submit_rpc(
+            address, event_id, text, batch=False, permitted=permitted,
+        )
         if receipt["status"] != "unsupported":
             return receipt
 
         # Catch-up summaries lack a per-event receipt in CLI-only mode.
         if str(event_id).startswith("catch-up-"):
             return {"status": "untracked_notice"}
+
+        allow_cli_write = begin_fallback_write if begin_fallback_write is not None else permitted
         try:
             accepted = await self._queue_cli(
-                address, text, resume=not str(event_id).startswith("departure-")
+                address, fallback_text if fallback_text is not None else text,
+                resume=not str(event_id).startswith("departure-"),
+                permitted=allow_cli_write,
             )
         except FileNotFoundError:
             return {"status": "failed"}
         except OSError:
-            return {"status": "busy"}  # Only the read-only help probe can raise here.
+            return {"status": "busy"}  # Any failure here precedes CLI submission.
+        if fallback_text is not None:
+            if accepted is None:
+                return {"status": "unknown_untracked"}
+            return {"status": "submitted" if accepted else "failed"}
         if accepted is None:
             return {"status": "unknown"}
         return (
@@ -567,11 +582,11 @@ class CodexDriver:
                         return WakeObservation("ambiguous")
                     text = _codex_batch_text(matches[0].get("content"))
                     digest = wake_input_digest(text)
-                    if control_digest is not None and control_digest != digest:
-                        return WakeObservation("ambiguous")
                     without_final_lf = None
-                    if batch and status == "completed" and text.endswith("\n"):
+                    if (batch or marker.startswith("dm-")) and status == "completed" and text.endswith("\n"):
                         without_final_lf = wake_input_digest(text[:-1])
+                    if control_digest is not None and control_digest not in (digest, without_final_lf):
+                        return WakeObservation("ambiguous")
                     return WakeObservation(status, digest, digest_without_final_lf=without_final_lf)
                 if self._homes and not batch and submission_id is None:
                     queue = _codex_items(request, "thread/queue/list", address, limit=1)

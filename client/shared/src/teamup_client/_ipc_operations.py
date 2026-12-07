@@ -256,6 +256,7 @@ OWNER_OPERATIONS = {
         }
     ),
     "set_wake": Operation(required={**IDENTITY, "rooms": _uuids, "senders": _uuids}),
+    "set_dm_wake": Operation(required={**IDENTITY, "senders": _uuids}),
     "leave_session_room": Operation(required={**IDENTITY, **ROOM}),
     "retire_session": Operation(required=IDENTITY),
     "release_session": Operation(required=IDENTITY, optional={"owner_override": _boolean}),

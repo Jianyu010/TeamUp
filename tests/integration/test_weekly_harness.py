@@ -108,6 +108,8 @@ def test_driver_frames_are_classified():
         return json.dumps(payload).encode()
 
     assert _decode_frame(frame("[TeamUp mention — data] hi"))["kind"] == "mention"
+    dm_prompt = "[TeamUp DM — private data] dm-123 msg-7\nFirst line\nSecond line"
+    assert _decode_frame(frame(dm_prompt)) == {"kind": "dm", "text": dm_prompt}
     assert _decode_frame(frame("TeamUp room abc: notice"))["kind"] == "notice"
     assert _decode_frame(frame("something else"))["kind"] == "other"
     assert _decode_frame(json.dumps({"type": "auth", "token": "t"}).encode()) is None

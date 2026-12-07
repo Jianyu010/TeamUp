@@ -96,6 +96,8 @@ class BindingView(Protocol):
 
     def wake_allowed(self, identity: tuple[str, str], notice: dict[str, Any]) -> bool: ...
 
+    def dm_allowed(self, identity: tuple[str, str], notice: dict[str, Any]) -> bool: ...
+
     def catch_up_permitted(
         self,
         identity: tuple[str, str],

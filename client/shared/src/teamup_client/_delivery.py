@@ -41,7 +41,7 @@ from ._room_control_notices import (
 )
 from ._upstream import unavailable
 from ._wake_batch import MAX_MENTIONS, BatchBuilder, WakeBatch, WakeMention
-from ._wake_prompt import displaced_prompt, wake_prompt
+from ._wake_prompt import displaced_prompt, dm_prompt, wake_prompt
 from .ipc import ClientError
 from .wake_driver import (
     BatchWakeDriver,
@@ -360,6 +360,21 @@ class DeliveryManager:
                         reply_id, handling.replies.get(reply_key, 0)
                     )
                 session.harness_changed.set()
+        elif method == "send_dm" and isinstance(result, dict):
+            event_id = wake_event_from_key(result.get("client_message_id"))
+            dm_id, reply_id = result.get("dm_id"), result.get("message_id")
+            if (
+                event_id is not None
+                and params.get("client_message_id") == result.get("client_message_id")
+                and dm_id == params.get("dm_id")
+                and is_uuid(dm_id)
+                and is_integer(reply_id, 1, 2**63 - 1)
+            ):
+                target = self._target(session)
+                self._notices.note_dm_reply(
+                    target.scope, target.binding_epoch, event_id, dm_id, reply_id
+                )
+                session.harness_changed.set()
         elif method == "turn_settled":
             session.harness_changed.set()
         elif method in ("ack_board", "join_room"):
@@ -378,7 +393,7 @@ class DeliveryManager:
         controls = [
             n["event_id"]
             for n in notices
-            if n.get("kind") == "room_left" or wakes_harness(n.get("kind"))
+            if n.get("kind") in ("room_left", "dm") or wakes_harness(n.get("kind"))
         ]
         if controls and codex_thread is not None:
             self._notices.note_control_read(
@@ -430,6 +445,17 @@ class DeliveryManager:
         session.notices_changed.set()
         session.harness_changed.set()
         return True
+
+    def enqueue_dm(self, session: DeliverySession, notice: dict) -> None:
+        target = self._target(session)
+        allowed = self._bindings.dm_allowed(target.identity, notice)
+        if self._notices.record(
+            target.scope, notice, epoch=target.binding_epoch, deliver_dm=allowed
+        ):
+            self._notice_output.emit(notice)
+            if allowed:
+                session.notices_changed.set()
+                session.harness_changed.set()
 
     def enqueue_room_notice(self, session: DeliverySession, notice: dict) -> bool:
         if not self._notices.record_room_notice(self._target(session).scope, notice):
@@ -546,7 +572,7 @@ class DeliveryManager:
     # Desktop Announcements -------------------------------------------------
 
     async def announce_loop(self, binding: Any, session: DeliverySession) -> None:
-        """Show one desktop notice per recorded mention, in event order."""
+        """Show one desktop notice per eligible event, in event order."""
         while True:
             try:
                 await session.identity_ready.wait()
@@ -555,7 +581,8 @@ class DeliveryManager:
                     target = self._target(session)
                     scope, token = target.scope, target.member_token
                     session.notices_changed.clear()
-                    while notice := self._notices.next_pending(scope):
+                    while notice := self._notices.next_pending(scope, epoch=target.binding_epoch):
+                        kind = notice.get("kind")
                         if target.member_id is not None:
                             await self._bindings.verify_session_member(session.identity)
                         revision = target.revision
@@ -565,19 +592,35 @@ class DeliveryManager:
                         self._bindings.require_session_binding(
                             session.identity, revision
                         )
-                        self._notices.begin_attempt(scope, notice["event_id"])
-                        shown = await self._notifier.show(title, subtitle, body)
-                        self._notices.settle(scope, notice["event_id"], shown)
+                        event_id = notice["event_id"]
+                        if kind == "dm" and not self._bindings.dm_allowed(target.identity, notice):
+                            self._notices.settle(scope, event_id, False, kind=kind)
+                            continue
+                        self._notices.begin_attempt(scope, event_id, kind=kind)
+                        if kind == "dm":
+                            shown = await self._notifier.show(title, subtitle, body, dm=True)
+                        else:
+                            shown = await self._notifier.show(title, subtitle, body)
+                        self._notices.settle(scope, event_id, shown, kind=kind)
                     await session.notices_changed.wait()
             except (ClientError, OSError, sqlite3.Error):
                 await asyncio.sleep(1)
 
     async def _describe(self, token: str, session: DeliverySession, notice: dict):
+        if notice.get("kind") == "dm":
+            role = await self._sender_role(token, session, notice)
+            return clean(f"{role} sent you a direct message", TITLE_LIMIT), "", "New direct message"
         role, room = await self._names(token, session, notice)
         title = clean(f"{role} mentioned you", TITLE_LIMIT)
         return title, clean(room, TITLE_LIMIT), notice["preview"] or "New mention"
 
     async def _names(self, token: str, session: DeliverySession, notice: dict):
+        role = await self._sender_role(token, session, notice)
+        room_id = notice["room_id"]
+        room_name = await self._lookup_room_name(token, session, room_id)
+        return role, room_name or f"Room {room_id[:8]}"
+
+    async def _sender_role(self, token: str, session: DeliverySession, notice: dict) -> str:
         target = self._target(session)
         if token != target.member_token:
             raise ClientError(
@@ -597,9 +640,7 @@ class DeliveryManager:
                     role = self._notices.member_role(scope, sender)
             except (ClientError, OSError, OverflowError, TimeoutError):
                 pass
-        room_id = notice["room_id"]
-        room_name = await self._lookup_room_name(token, session, room_id)
-        return role or "A teammate", room_name or f"Room {room_id[:8]}"
+        return role or "A teammate"
 
     async def _lookup_room_name(
         self, token: str, session: DeliverySession, room_id: str
@@ -876,7 +917,7 @@ class DeliveryManager:
             )
             if mention_handled:
                 self._record_completion(slot.scope, slot.event_id)
-        if status == "completed" or (
+        if status == "completed" or (slot.kind == "dm" and status == "failed_turn") or (
             (slot.notice_read or mention_handled)
             and (status == "failed_turn" or untracked_observation)
         ):
@@ -893,7 +934,15 @@ class DeliveryManager:
             return False
         async with self._dispatch_locks.setdefault(dispatch_key, asyncio.Lock()):
             slot = self._notices.dispatch_slot(dispatch_key)
-            return slot is not None and await self._reconcile_slot(target, slot)
+            if slot is None:
+                return False
+            retract = False
+            if slot.kind == "dm":
+                sender = self._notices.dm_sender(slot.scope, slot.event_id)
+                retract = (slot.scope, slot.epoch) != (target.scope, target.binding_epoch) or (
+                    not self._bindings.dm_allowed(target.identity, {"kind": "dm", "sender_member_id": sender})
+                )
+            return await self._reconcile_slot(target, slot, retract=retract)
 
     async def _submit(
         self,
@@ -905,18 +954,29 @@ class DeliveryManager:
         *,
         permitted: Callable[[], bool],
         server_tracked: bool = False,
+        dm_reference: str | None = None,
     ) -> str:
         """Serialize every external work submission against hold, including control prompts."""
         assert target.lease is not None
         lease = target.lease
+
+        def can_write() -> bool:
+            return permitted() and self._can_submit(target)
+
         async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
-            if not self._can_submit(target) or not permitted():
+            if not can_write():
                 return "waiting"
             if getattr(driver, "delivery_mode", "steer") != "queue":
                 self._mark_attempt(target, kind, event_id)
                 if kind == "control":
                     self._notices.mark_room_notice_attempted(target.scope, event_id)
-                accepted = await driver(lease.address, lease.token, text)
+                if dm_reference is None:
+                    accepted = await driver(lease.address, lease.token, text)
+                else:
+                    prompt = dm_reference if lease.kind == "antigravity" else text
+                    accepted = await driver(lease.address, lease.token, prompt, permitted=can_write)
+                    if accepted is False and not can_write():
+                        return "waiting"
                 return (
                     "unknown"
                     if accepted is None
@@ -942,22 +1002,43 @@ class DeliveryManager:
                         self._notices.clear_dispatch_slot(lease.dispatch_key, slot, state)
                         return "busy" if state == "waiting" else state
                     raise
-            if not self._can_submit(target) or not permitted():
+            if not can_write():
                 await self._finish_slot(target, slot, "waiting")
                 return "waiting"
             control_digest = None
-            if kind == "control":
+            if kind in ("control", "dm"):
                 text += f"\n\n[TeamUp wake reference: {slot.marker}]"
                 control_digest = wake_input_digest(text)
-            if not self._notices.update_dispatch_slot(
-                lease.dispatch_key, slot, "submitting", control_digest=control_digest,
-            ):
-                return "waiting"
-            self._mark_attempt(target, kind, event_id)
-            result = await cast(TrackedWakeDriver, driver).submit_tracked(
-                lease.address, slot.marker, text
-            )
+            def begin_private_write() -> bool:
+                if not can_write() or not self._notices.update_dispatch_slot(
+                    lease.dispatch_key, slot, "submitting", control_digest=control_digest,
+                ):
+                    return False
+                self._mark_attempt(target, kind, event_id)
+                return True
+
+            tracked = cast(TrackedWakeDriver, driver)
+            if dm_reference is None:
+                if not begin_private_write():
+                    return "waiting"
+                result = await tracked.submit_tracked(lease.address, slot.marker, text)
+            else:
+                def begin_fallback_write() -> bool:
+                    # CLI submission has no correlation ID. Persist the conservative
+                    # outcome before spawning it, so an interrupted Client never retries it.
+                    return can_write() and self._notices.clear_dispatch_slot(
+                        lease.dispatch_key, slot, "unknown"
+                    )
+
+                result = await tracked.submit_tracked(
+                    lease.address, slot.marker, text, permitted=begin_private_write,
+                    fallback_text=dm_reference, begin_fallback_write=begin_fallback_write,
+                )
             status = result.get("status")
+            if status in ("submitted", "unknown_untracked"):
+                state = "submitted" if status == "submitted" else "unknown"
+                self._notices.clear_dispatch_slot(lease.dispatch_key, slot, state)
+                return state
             if status == "untracked_notice" and kind == "catch-up":
                 self._notices.clear_dispatch_slot(lease.dispatch_key, slot, "waiting")
                 return "skipped"
@@ -1120,9 +1201,9 @@ class DeliveryManager:
         return current == target and current.wake_connected
 
     def _mark_attempt(self, target: WakeTarget, kind: str, event_id: int) -> None:
-        if kind == "mention":
+        if kind in ("mention", "dm"):
             self._notices.set_harness_state(
-                target.scope, event_id, "submitting", epoch=target.binding_epoch
+                target.scope, event_id, "submitting", epoch=target.binding_epoch, kind=kind
             )
 
     async def deliver_loop(self, binding: Any, session: DeliverySession) -> None:
@@ -1189,7 +1270,8 @@ class DeliveryManager:
                         elif state == "waiting":
                             blocked = True
                         self._notices.set_harness_state(
-                            scope, notice["event_id"], state, epoch=actor.binding_epoch
+                            scope, notice["event_id"], state,
+                            epoch=actor.binding_epoch, kind=notice.get("kind"),
                         )
                     if not busy:
                         control_waiting = await self._deliver_room_notices(
@@ -1244,6 +1326,8 @@ class DeliveryManager:
         if self._target(session) != target or target.member_token != token:
             session.harness_changed.set()
             return "waiting", None
+        if notice.get("kind") == "dm":
+            return await self._hand_off_dm(target, session, driver, notice), None
         state, mention = await self._prepare_mention(target, session, notice)
         if mention is None:
             return state, None
@@ -1280,6 +1364,48 @@ class DeliveryManager:
         )
         return state, None
 
+    async def _hand_off_dm(self, target, session, driver, notice) -> str:
+        message_id, dm_id = notice["message_id"], notice["dm_id"]
+        try:
+            role = await self._sender_role(target.member_token, session, notice)
+            page = await self._read_for_delivery(
+                target, f"/dms/{dm_id}/messages",
+                query={"after": message_id - 1, "limit": 1},
+            )
+        except ClientError as error:
+            if error.code == "not_found":
+                return "failed"
+            if error.code == "binding_changed":
+                return "waiting"
+            raise
+
+        messages = page.get("messages")
+        if not isinstance(messages, list) or len(messages) != 1:
+            return "failed"
+        message = messages[0]
+        if (
+            not isinstance(message, dict)
+            or message.get("message_id") != message_id
+            or message.get("dm_id") != dm_id
+            or message.get("sender_member_id") != notice["sender_member_id"]
+            or not BOARD_TEXT(message.get("text"))
+        ):
+            return "failed"
+
+        def permitted():
+            return (
+                (self._transport_ready is None or self._transport_ready())
+                and self._bindings.wake_allowed(target.identity, notice)
+            )
+
+        role = clean(role, 200)
+        return await self._submit(
+            target, driver, "dm", notice["event_id"],
+            dm_prompt(notice, role, message["text"]),
+            permitted=permitted,
+            dm_reference=dm_prompt(notice, role, None),
+        )
+
     async def _build_batch(
         self, target: WakeTarget, session: DeliverySession, notices: list[dict],
         *, first: WakeMention | None = None,
@@ -1292,6 +1418,12 @@ class DeliveryManager:
         start = len(selected)
         while start < len(notices) and not builder.full:
             window = notices[start:start + 8]
+            for index, notice in enumerate(window):
+                if notice.get("kind") == "dm":
+                    window = window[:index]
+                    break
+            if not window:
+                break
             outcomes = await asyncio.gather(
                 *(self._prepare_mention(target, session, notice) for notice in window)
             )

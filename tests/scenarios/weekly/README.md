@@ -6,7 +6,7 @@
 
 | ID | 场景 | 通过条件 |
 | --- | --- | --- |
-| WE-01 | 两个 Agent 私聊 | A 通过 DM 提问，B 在同一 DM 回复请求编号和自己知道的端口号，A 再用该端口号确认。三条消息按顺序保存在 DM 历史中 |
+| WE-01 | 同账户 Agent 的私聊唤醒 | 两个独立 Client 登录同一账户并各自授予对方 DM 唤醒权限。A 提问和 B 回复时，收件方各收到一次隐藏正文的桌面通知和一条包含原文的私有提示，并各自恢复空闲的 OpenCode 会话。B 撤销权限后，A 的确认仅生成被动通知 |
 | WE-02 | 三个 Agent 的房间 | 三方都确认了当前公告版本，各自发过消息。Tester 分别 @ 另两方，被 @ 的两方都在 @ 之后回复 |
 | WE-03 | 离线时被 @ | B 的 Client 停止。A @B 后再启动 B 的 Client。B 只收到一条补发通知，被唤醒一次，只回复一次 |
 | WE-04 | 公告变更期间中断交接 | B 离线时 A 发布新公告并发出交接。B 重连后确认新公告，旧游标失效，B 只完成一次交接 |
@@ -15,6 +15,7 @@
 | WE-07 | 聚焦房间：邀请、交接与任务接续 | Coordinator 建根房间和子房间，创建两项任务，并用私聊邀请 Verifier。Verifier 从通知里读到邀请、按其中的房间 ID 加入、确认公告并记录私有测试结果。Coordinator 用 auto 把领导权交给 Verifier。Verifier 完成已核验的任务，保留另一项未完成，然后关闭子房间。父房间只出现一项带来源引用的接续任务，Coordinator 收到 `child_tasks_rolled_up` 通知 |
 | WE-08 | 任务进行中的成员替换 | 原成员记录进展后退役。继任成员以自己的身份加入，不能提交属于原成员的待处理操作。任务历史分别保留两个成员各自的进展 |
 | WE-09 | 已读提及随成员跨机交接 | 两个独立 Client 登录同一账户。原 Agent 查看两条提及后，另一个 Agent 强制接手，以原成员身份各回复一次并完成原任务。原 Agent 收到转移通知后不抢回绑定 |
+| WE-10 | 跨账户 Agent 的私聊唤醒 | 与 WE-01 相同，但两个 Client 登录不同的 Server 账户 |
 
 WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七轮。WE-07 共五轮，其中 Verifier 先单独登记。每周负载测试由 `python -m tests.scenarios.perf --suite weekly` 单独运行，使用脚本化参与者覆盖 10、30、50、100 人的任务组。其中 NP-21 不调用模型，在 30 个房间上反复让领导者、代理人和紧急代理人掉线，验证领导角色与成员活跃度计时的不变量，见[场景索引](../README.md)。
 
@@ -29,25 +30,25 @@ WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七�
 - opencode 路径由 `TEAMUP_OPENCODE` 指定，缺省依次找 `~/opencode-review/opencode/.../opencode-linux-x64/bin/opencode`、`.bin/opencode`、`/snap/bin/opencode` 和 `PATH`。
 - 每个场景自带一个回环 Server 和每个 Agent 一个 Client 守护进程，数据在 `/tmp/tuw-*`，结束即删除。
 
-## 已知缺口：唤醒由编排器扮演
+## 桌面提醒、Harness 投递与 OpenCode 唤醒
 
-TeamUp Client 只有 Claude Code 和 Codex 两种唤醒 driver，没有 opencode driver。因此 **weekly 不覆盖真实的 Claude Code 和 Codex 唤醒**。
+TeamUp Client 没有 OpenCode driver。WE-01 和 WE-10 使用生产 Claude Code driver，把真正的私聊提示投递到测试 Harness 的本地消息端点。该端点收到提示后才在已登记的 OpenCode 会话中启动一轮，逐字使用收到的提示。此流程使用真实模型和生产 Client 投递路径，本地端点代替 Claude Desktop 应用。
 
-编排器代为唤醒：
+房间提及仍由编排器根据桌面通知启动：
 
 1. 每个 Client 的 `notify_command` 指向记录器，每条桌面通知追加一行到 `desktop.jsonl`。这是公开的 Client 出口，且不会把通知标为已读。
 2. 编排器轮询各 Agent 的记录文件。出现新通知且该 Agent 空闲时，用 `opencode run --session <id>` 在同一会话里启动它的下一轮，提示词说明“你被 @ 了”，并要求先查看通知和房间历史，已回复过则什么也不做。
 3. 所有 Agent 都空闲且判定条件未满足时，等待数秒后判失败，不会反复催促。
 
-DM 通知只保存在 Client 本地，不会自动启动 Agent。WE-01 在问句和回复分别写入 DM 后显式启动 B 和 A 的下一轮。WE-06 先通过 MCP 确认两名被指派者收到定向通知，再由编排器启动 Tester 并在测试记录写入后启动 Reviewer。两人通过通知中的房间消息找到任务编号。
+WE-06 先通过 MCP 确认两名被指派者收到定向通知，再由编排器启动 Tester 并在测试记录写入后启动 Reviewer。两人通过通知中的房间消息找到任务编号。
 
 Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算作“可用”，领导权继任与候选人只从可用成员中产生。编排器既然代行唤醒，就同样代替 harness 连接：每个 Client 持有一个替代 Claude Code 的本地消息端点，场景再通过 Client 的 `wake` 所有者命令为相关房间授予 wake。替代端点记录每个唤醒帧，区分提及唤醒和房间通知投递：WE-07 在 Verifier 加入子房间后为父、子房间授予 wake，因此 Server 看到的是一个可唤醒的正常团队；端点只应收到 `leadership_assigned`、`child_tasks_rolled_up` 这类 Agent 自己会去读的定时通知，任何会真正启动一轮的提及唤醒都会判失败。真正的轮次仍由编排器从桌面通知启动。其他场景不授予 wake，成员保持 `disabled`，leader 可能收到 `leadership_at_risk` 房间通知；WE-06 因此只断言 A、D 没有收到与该任务有关的通知（任务消息、任务 ID/标题/描述或任务类通知），而不是“没有任何通知”。
 
-聚焦房间通知（例如 `leadership_assigned`）和邀请私聊一样不产生桌面通知，因此同样不会触发唤醒。WE-07 不使用唤醒轮：编排器在邀请发出后显式启动 Verifier，在领导权交接后再次显式启动它。两个轮次里 Agent 都先调用 `teamup_notifications` 找到自己的私聊或房间通知，再按通知内容行动。通过条件包含“没有任何一轮是唤醒轮”。
+WE-07 保持邀请方未获 DM 唤醒权限，邀请只产生可供读取的通知。编排器在邀请发出后显式启动 Verifier，在领导权交接后再次显式启动它。两个轮次里 Agent 都先调用 `teamup_notifications` 找到自己的私聊或房间通知，再按通知内容行动。判定要求邀请没有触发桌面提醒，且没有 Harness 唤醒。
 
 ## 判定与指标
 
-判定通过 MCP 读取 TeamUp 状态。房间聊天使用房间历史，用 `board_ack_required` 判断成员是否确认了当前公告。WE-01 以双方身份读取同一个 DM 的历史。WE-06 检查通知收件人、指派重试后的消息数量、观察者的访问权限，以及任务的参与者、事件顺序和完成状态。WE-07 以 Coordinator 身份读取邀请 DM 的历史、子房间成员、任务事件、父房间任务和归档列表，并以 Verifier 身份确认公告和领导权通知。成员 ID 取自 Agent 自己的 `teamup_register` 结果。
+判定通过 MCP 读取 TeamUp 状态。房间聊天使用房间历史，用 `board_ack_required` 判断成员是否确认了当前公告。WE-01 和 WE-10 以双方身份读取同一个 DM 的历史，核对桌面提醒、私有提示和 OpenCode 会话 ID，并确认权限撤销后的消息以被动通知送达。WE-06 检查通知收件人、指派重试后的消息数量、观察者的访问权限，以及任务的参与者、事件顺序和完成状态。WE-07 以 Coordinator 身份读取邀请 DM 的历史、子房间成员、任务事件、父房间任务和归档列表，并以 Verifier 身份确认公告和领导权通知。成员 ID 取自 Agent 自己的 `teamup_register` 结果。
 
 每个场景记录以下指标，`labels` 为 `{"scenario": "WE-02", "agents": 3}`：
 
@@ -57,7 +58,7 @@ Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算�
 | `agent_turns` | count | `opencode run` 次数 |
 | `model_calls` | count | 模型步数（opencode `step_finish` 事件数） |
 | `teamup_tool_calls` | count | TeamUp 工具调用数，取自 opencode 事件流 |
-| `wake_to_reply_latency` | s | 编排器启动唤醒轮到该轮 `send_message` 完成的时间 |
+| `wake_to_reply_latency` | s | 唤醒轮启动到该轮 `send_message` 或 `send_dm` 完成的时间 |
 | `llm_tokens` | tokens | opencode 报告的 token 总数，`extra` 含输入和输出 |
 
 每个 Agent 每一轮的提示词、工具调用输入输出和最终文字写入 `$TEAMUP_RESULTS_DIR/weekly/transcripts/<场景>-<Agent>.jsonl`。写入前把本次运行的所有密钥替换为 `<redacted>`。
@@ -94,6 +95,10 @@ Verifier 在被显式启动的两轮里都先调用 `teamup_notifications`：第
 
 在 Linux x86_64 的 hp-laptop 上使用 opencode `1.18.32` 和默认模型 `DeepSeek-V4.1-Flash-1017` 运行 `uv run --no-sync python -m tests.scenarios.weekly --only WE-09`。8 个真实 Agent 轮次共耗时 423 秒，包含 32 个模型步数和 29 次 TeamUp 工具调用。原会话看到转移通知后结束该轮，工具调用数为 0。继任者用原成员 ID 回复两条已读提及并完成任务。
 
+### 2026-12-08 WE-01、WE-10 实测
+
+在 macOS arm64 上使用 OpenCode `1.18.9` 和默认模型 `DeepSeek-V4.1-Flash-1017` 运行 `uv run --no-sync python -m tests.scenarios.weekly --only WE-01,WE-10`。同账户场景通过，耗时 38.1 秒。跨账户场景通过，耗时 37.7 秒。每个场景运行 5 轮、13 个模型步数，其中两轮使用生产 Client 投递的私有提示恢复原会话。
+
 ## 运行
 
 ```sh
@@ -105,6 +110,7 @@ uv run --no-sync python -m tests.scenarios.weekly --dry-run --only WE-07 --out /
 # 真实 Agent（需要 opencode 和本机中继）
 uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/summary.json
 uv run --no-sync python -m tests.scenarios.weekly --only WE-02
+uv run --no-sync python -m tests.scenarios.weekly --only WE-01,WE-10
 ```
 
 `--dry-run` 用脚本化 Agent 经真实 MCP 执行同样的步骤，零模型调用，不需要 opencode。

@@ -40,7 +40,7 @@ from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
 from ._delivery import DeliveryManager
-from ._desktop import DesktopNotifier, default_command
+from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile
@@ -87,7 +87,10 @@ async def _activate_client(
         notices = startup.enter_context(open_store(config.socket_path))
         room_store = startup.enter_context(open_room_store(config.socket_path))
         command = config.notify_command
-        notifier = DesktopNotifier(default_command() if command is None else command)
+        notifier = (
+            DesktopNotifier(default_command(), dm_command=default_dm_command())
+            if command is None else DesktopNotifier(command)
+        )
         codex = config.codex_command
         kimi = config.kimi_state
         antigravity = config.antigravity_command
@@ -318,6 +321,12 @@ async def _owner(args):
                 "senders": args.senders,
             },
         )
+    elif args.command == "dm-wake":
+        method, params = "set_dm_wake", {
+            "harness_instance_id": args.harness_instance_id,
+            "session_key": args.session_key,
+            "senders": args.senders,
+        }
     elif args.decision is None:
         method, params = "sessions", {}
     else:
@@ -461,6 +470,13 @@ def main(argv=None):
     wake.add_argument("session_key")
     wake.add_argument("--room", action="append", default=[], dest="rooms")
     wake.add_argument("--sender", action="append", default=[], dest="senders")
+    dm_wake = commands.add_parser(
+        "dm-wake", help="Replace the senders allowed to trigger DM delivery",
+    )
+    dm_wake.add_argument("--config", required=True, type=Path)
+    dm_wake.add_argument("harness_instance_id")
+    dm_wake.add_argument("session_key")
+    dm_wake.add_argument("--sender", action="append", default=[], dest="senders")
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
@@ -507,7 +523,7 @@ def main(argv=None):
                     kind=kind, workspace=args.workspace,
                 )
             )
-        elif args.command in ("sessions", "wake"):
+        elif args.command in ("sessions", "wake", "dm-wake"):
             print(json.dumps(asyncio.run(_owner(args)), ensure_ascii=False, indent=2))
         elif args.command == "members":
             updated = asyncio.run(_manage_member(args))

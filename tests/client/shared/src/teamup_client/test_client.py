@@ -1019,6 +1019,13 @@ def mention_event(event_id, message_id, text="Please review the schema"):
     }
 
 
+def test_macos_default_dm_notifier_is_separate_from_room_alerts():
+    from teamup_client._desktop import default_command, default_dm_command
+
+    assert default_command("darwin") == ()
+    assert default_dm_command("darwin")[0] == "/usr/bin/osascript"
+
+
 @pytest.mark.macos
 def test_macos_does_not_select_osascript_by_default(monkeypatch, tmp_path):
     from teamup_client._desktop import default_command
@@ -1639,6 +1646,33 @@ def test_dm_notices_never_enter_the_mention_delivery_pipeline():
     store.abandon_submitting("s")
     store.abandon_unsettled("s")
     assert store.page("s", 0, 50) == [dm_notice]
+
+
+def test_allowed_dm_notice_queues_body_free_delivery_once():
+    import sqlite3
+
+    from teamup_client._notices import NoticeStore
+
+    connection = sqlite3.connect(":memory:")
+    store = NoticeStore(connection)
+    notice = {
+        "event_id": 1, "kind": "dm", "dm_id": DM, "message_id": 2,
+        "sender_member_id": MEMBERS[1],
+    }
+    assert store.record("s", notice, epoch=3, deliver_dm=True)
+    assert not store.record("s", notice, epoch=3, deliver_dm=True)
+    assert store.next_pending("s") == notice
+    assert store.undecided("s", epoch=2) == []
+    assert store.undecided("s", epoch=3) == [notice]
+    store.begin_attempt("s", 1, kind="dm")
+    store.settle("s", 1, True, kind="dm")
+    store.set_harness_state("s", 1, "submitted", epoch=3, kind="dm")
+
+    reopened = NoticeStore(connection)
+    assert reopened.next_pending("s") is None
+    assert reopened.undecided("s", epoch=3) == []
+    assert reopened.page("s", 0, 10) == [notice]
+    assert reopened.unread("s") == 0
 
 
 def test_dm_notices_stay_out_of_desktop_wake_and_mention_counts():

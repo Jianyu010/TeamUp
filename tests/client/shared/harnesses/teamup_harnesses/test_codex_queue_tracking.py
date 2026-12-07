@@ -317,6 +317,83 @@ def test_batch_rechecks_permission_after_waiting_for_queue_preflight(monkeypatch
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("queue_tracking", [False, True], ids=["cli", "rpc"])
+def test_tracked_wake_rechecks_permission_after_preflight(monkeypatch, queue_tracking):
+    async def scenario():
+        preflight_started = asyncio.Event()
+        release_preflight = asyncio.Event()
+        permitted = True
+
+        async def wait_for_owner():
+            preflight_started.set()
+            await release_preflight.wait()
+
+        @asynccontextmanager
+        async def rpc(command, *, home=None):
+            async def request(method, params):
+                if method == "thread/turns/list":
+                    await wait_for_owner()
+                assert method in {"thread/queue/list", "thread/turns/list"}
+                return {"data": []}
+
+            yield request
+
+        async def help_probe(command, subcommand, *, home=None):
+            await wait_for_owner()
+            return 0, "--resume"
+
+        async def spawn(*args, **kwargs):
+            pytest.fail("Codex received private text after permission was revoked")
+
+        monkeypatch.setattr(codex_adapter, "_codex_rpc", rpc)
+        monkeypatch.setattr(codex_adapter, "_codex_help", help_probe)
+        monkeypatch.setattr(codex_adapter.asyncio, "create_subprocess_exec", spawn)
+        driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=queue_tracking)
+        async with asyncio.timeout(2):
+            submit = asyncio.create_task(driver.submit_tracked(
+                THREAD, "dm-42", "private text", permitted=lambda: permitted,
+            ))
+            await asyncio.wait(
+                {submit, asyncio.create_task(preflight_started.wait())},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if submit.done():
+                await submit
+            permitted = False
+            release_preflight.set()
+            assert await submit == {"status": "busy"}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("accepted,status", [(True, "submitted"), (None, "unknown_untracked")])
+def test_codex_cli_fallback_exposes_only_reference_text(monkeypatch, accepted, status):
+    started = []
+
+    async def help_probe(command, subcommand, *, home=None):
+        return 0, "--resume"
+
+    async def submit(command, address, token, text, *, resume, home):
+        assert text == "Read DM message 42"
+        assert started == ["reference"]
+        return accepted
+
+    monkeypatch.setattr(codex_adapter, "_codex_help", help_probe)
+    monkeypatch.setattr(codex_adapter, "submit_codex", submit)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=False)
+    def private_write():
+        pytest.fail("The CLI fallback cannot begin a private write")
+
+    def reference_write():
+        started.append("reference")
+        return True
+
+    assert asyncio.run(driver.submit_tracked(
+        THREAD, "dm-42", "private message", permitted=private_write,
+        fallback_text="Read DM message 42", begin_fallback_write=reference_write,
+    )) == {"status": status}
+
+
 @pytest.mark.parametrize("fault", ["unsupported", "lost", "mismatched_input"])
 def test_batch_add_does_not_retry_or_use_cli(monkeypatch, fault):
     def dispatch(method, params):
