@@ -3,7 +3,18 @@
   "channels": {
     "stable": {
       "client": [],
-      "server": []
+      "server": [
+        {
+          "version": "0.4.3",
+          "commit": "813f4b8d61e3d88c369f14ea2137a66c703258dc",
+          "platform": "linux",
+          "architecture": "x86_64",
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.4.3/teamup-server-0.4.3-linux-x86_64.tar.gz",
+          "sha256": "145220dd450aa6f0171fec22077e17e7570f945d7ec3dd97e905de55d6e57779",
+          "size_bytes": 4003875,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.4.3"
+        }
+      ]
     },
     "development": {
       "client": [
