@@ -2,7 +2,18 @@
   "schema_version": 1,
   "channels": {
     "stable": {
-      "client": [],
+      "client": [
+        {
+          "version": "0.4.3",
+          "commit": "813f4b8d61e3d88c369f14ea2137a66c703258dc",
+          "platform": "macos",
+          "architecture": "arm64",
+          "url": "https://github.com/Jianyu010/TeamUp/releases/download/v0.4.3/TeamUp-0.4.3-macos-arm64.zip",
+          "sha256": "d7ee53ed5f08106068639aec65f27496dbc7e12c97a33d01b0862e283485dbb7",
+          "size_bytes": 150409120,
+          "release_notes_url": "https://github.com/Jianyu010/TeamUp/releases/tag/v0.4.3"
+        }
+      ],
       "server": [
         {
           "version": "0.4.3",
