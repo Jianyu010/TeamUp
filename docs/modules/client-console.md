@@ -98,6 +98,10 @@ After an account-based console signs in, TeamUp enables automatic wake for appro
 
 The Client publishes `GET /api/wake-settings` and `POST /api/wake-settings` on the Local Client Console. The read reports `{"state":"ready","enabled":true}` or the current false value. The write accepts `{"enabled":false}` or true and returns the saved value. Both require the launch credential and an active account-based console, and writes also require the exact loopback Origin. A legacy workspace reports `{"state":"unavailable"}` for this control. The Client owns the setting and stores it alongside local wake policies. Desktop forwards only the named routes through its existing bridge.
 
+### Silent account renewal on macOS
+
+An active signed-in macOS Workspace with a verified Server transport uses its existing online account checks to renew the session through the [account login contract](account-login-v1.md#silent-workspace-renewal-275). The Client coalesces renewal attempts and checks at most once per minute after a successful attempt or a 404 from a Server that lacks the renewal route. After a Server rollback removes the route, a live account check still keeps the Workspace online until the existing deadline. A transport failure follows the existing reconnect flow, which can retry before expiry. At or after expiry the Workspace follows its existing sign-in and offline-view rules. Restart follows the existing sign-in flow, including Remember Me when configured. Member traffic and cached offline views do not trigger renewal.
+
 ### Remember me on macOS
 
 The TeamUp.app sign-in form offers an unchecked **Remember me on this Mac** checkbox. On a successful sign-in requested by this form, the Electron main process can save the username, password and authenticated transport scope as an encrypted generic-password item in the current macOS user's Keychain, scoped to the local profile. A successful sign-in with the checkbox clear removes the saved item. The app menu's **Forget Saved Credentials** action removes it immediately. A sign-in already active in the running Client can continue until that Client exits.

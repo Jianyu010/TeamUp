@@ -184,6 +184,11 @@ class _Login(_Body):
     username: Annotated[str, StringConstraints(strict=True)]
     password: Annotated[str, StringConstraints(strict=True)]
     purpose: Literal["console"] | None = None
+    renewal_secret: _MemberToken | None = None
+
+
+class _SessionRenewal(_Body):
+    renewal_secret: _MemberToken
 
 
 class _NewPassword(_Body):
@@ -671,7 +676,8 @@ class Gateway:
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             if _error_route(request) in {
-                "/v1/auth/capabilities", "/v1/maintenance-notice", admin_updates.PATH, _COMPLETION_ROUTE,
+                "/v1/auth/capabilities", "/v1/auth/session/renew",
+                "/v1/maintenance-notice", admin_updates.PATH, _COMPLETION_ROUTE,
             }:
                 _no_store(response)
             return response
@@ -682,7 +688,7 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = "invalid_request"
             response = _error("invalid_request")
-            if _error_route(request) in {admin_updates.PATH, _COMPLETION_ROUTE}:
+            if _error_route(request) in {admin_updates.PATH, _COMPLETION_ROUTE, "/v1/auth/session/renew"}:
                 _no_store(response)
             return response
 
@@ -730,8 +736,14 @@ class Gateway:
         @app.post("/v1/auth/login", dependencies=[Depends(_require_utf8)])
         def login(body: _Login) -> dict:
             return collaboration.login(
-                body.username, body.password, body.purpose or "enrollment"
+                body.username, body.password, body.purpose or "enrollment",
+                renewal_secret=body.renewal_secret,
             )
+
+        @app.post("/v1/auth/session/renew", dependencies=[Depends(_require_utf8)])
+        def renew_account_session(token: _Bearer, body: _SessionRenewal, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.renew_account_session(token, body.renewal_secret)
 
         @app.post("/v1/auth/console-session", dependencies=[Depends(_reject_body)])
         def issue_console_session(token: _Bearer, response: Response) -> dict:

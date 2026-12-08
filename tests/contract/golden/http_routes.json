@@ -57,6 +57,7 @@
   "POST /v1/account/members/{member_id}/release",
   "POST /v1/auth/console-session",
   "POST /v1/auth/login",
+  "POST /v1/auth/session/renew",
   "POST /v1/console/accounts",
   "POST /v1/console/accounts/{username}/disable",
   "POST /v1/console/accounts/{username}/password",

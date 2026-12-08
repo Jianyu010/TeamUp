@@ -1220,15 +1220,20 @@ class BindingManager:
                 }:
                     raise
         account_members: list[dict] = []
+        account_members_status = "sign_in_required"
         if self.account_token is not None:
-            listing = await self._upstream.request(
-                "GET",
-                "/account/members",
-                self.account_token,
-                member_auth=False,
-            )
-            if isinstance(listing.get("members"), list):
+            try:
+                listing = await self._upstream.request(
+                    "GET", "/account/members", self.account_token, member_auth=False,
+                )
+            except ClientError as exc:
+                if exc.code not in {"unauthorized", "session_expired", "session_revoked"}:
+                    raise
+            else:
+                if not isinstance(listing.get("members"), list):
+                    raise unavailable()
                 account_members = listing["members"]
+                account_members_status = "ready"
         state = (
             "displaced"
             if session.displaced_info is not None
@@ -1246,6 +1251,7 @@ class BindingManager:
             "wake_capable": self.wake_supported(session),
             "displaced_by": session.displaced_info,
             "account_members": account_members,
+            "account_members_status": account_members_status,
         }
 
     def _account_bearer(self, session: Session, owner: bool) -> str:

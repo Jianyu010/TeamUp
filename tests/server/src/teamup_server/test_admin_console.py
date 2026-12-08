@@ -258,3 +258,65 @@ def test_server_deploy_grant_is_explicit_persistent_and_protects_operator(tmp_pa
         grant("revoke-server-deploy")
         grant("revoke-server-deploy")
         assert client.get(capabilities, headers=deploy).json()["server_updates"] is False
+
+
+def test_workspace_session_renewal_is_scoped_and_survives_original_expiry(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from secrets import token_urlsafe
+
+    db = tmp_path / "teamup.db"
+    clock = 1_800_000_000
+    monkeypatch.setattr("teamup_server.collaboration.time", lambda: clock)
+    owner = Collaboration(db, {})
+    owner.create_account("alice", PASSWORD)
+    secret = token_urlsafe(32)
+    path = "/v1/auth/session/renew"
+    with TestClient(create_app(db)) as client:
+        base = {"username": "alice", "password": PASSWORD}
+        response = client.post("/v1/auth/login", json={**base, "renewal_secret": secret})
+        assert response.status_code == 200
+        session = response.json()
+        assert set(session) == {"access_token", "expires_at"}
+        token = session["access_token"]
+
+        def renew(bearer=token, proof=secret):
+            return client.post(path, headers=auth(bearer), json={"renewal_secret": proof})
+
+        assert renew(proof=token_urlsafe(32)).status_code == 401
+        assert renew(client.post("/v1/auth/login", json=base).json()["access_token"]).status_code == 401
+        assert client.post("/v1/auth/login", json={
+            **base, "purpose": "console", "renewal_secret": secret,
+        }).status_code == 422
+        assert renew().json() == {"expires_at": session["expires_at"]}
+
+        clock = session["expires_at"] - 3600
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: renew(), range(2)))
+        deadline = clock + 8 * 3600
+        for result in results:
+            assert result.status_code == 200
+            assert result.headers["cache-control"] == "no-store"
+            assert result.json() == {"expires_at": deadline}
+
+        clock = session["expires_at"]
+        assert client.get("/v1/auth/capabilities", headers=auth(token)).status_code == 200
+        assert renew().json() == {"expires_at": deadline}
+        clock = deadline
+        expired = renew()
+        assert expired.status_code == 401
+        assert expired.json()["error"]["code"] == "session_expired"
+        assert expired.headers["cache-control"] == "no-store"
+
+        live = client.post("/v1/auth/login", json={**base, "renewal_secret": secret}).json()
+        clock = live["expires_at"] - 1
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(renew, live["access_token"])
+            reset = pool.submit(owner.reset_account_password, "alice", NEW_PASSWORD)
+            reset.result()
+            during_reset = pending.result()
+        assert during_reset.status_code in {200, 401}
+        if during_reset.status_code == 401:
+            assert during_reset.json()["error"]["code"] == "session_revoked"
+        revoked = renew(live["access_token"])
+        assert revoked.status_code == 401
+        assert revoked.json()["error"]["code"] == "session_revoked"

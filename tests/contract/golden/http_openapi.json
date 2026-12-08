@@ -377,6 +377,53 @@
         "summary": "Login"
       }
     },
+    "/v1/auth/session/renew": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_SessionRenewal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Renew Account Session V1 Auth Session Renew Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Renew Account Session"
+      }
+    },
     "/v1/console/accounts": {
       "get": {
         "parameters": [
@@ -5697,6 +5744,19 @@
           ],
           "title": "Purpose"
         },
+        "renewal_secret": {
+          "anyOf": [
+            {
+              "maxLength": 43,
+              "minLength": 43,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Renewal Secret"
+        },
         "username": {
           "title": "Username",
           "type": "string"
@@ -6145,6 +6205,22 @@
         "description"
       ],
       "title": "_RoomResponsibility",
+      "type": "object"
+    },
+    "_SessionRenewal": {
+      "additionalProperties": false,
+      "properties": {
+        "renewal_secret": {
+          "maxLength": 43,
+          "minLength": 43,
+          "title": "Renewal Secret",
+          "type": "string"
+        }
+      },
+      "required": [
+        "renewal_secret"
+      ],
+      "title": "_SessionRenewal",
       "type": "object"
     },
     "_SyncGeneration": {

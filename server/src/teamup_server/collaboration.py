@@ -106,6 +106,7 @@ _WAKE_REPLY_KEY = re.compile(r"wake-([1-9][0-9]*)")
 _BINDING_COOLDOWN_MICROS = 60_000_000
 _USERNAME = re.compile(r"[a-z][a-z0-9_-]{2,63}")
 _SESSION_SECONDS = 8 * 3600
+_SESSION_RENEWAL_WINDOW_SECONDS = 3600
 _DM_EXPIRY_BATCH = 500
 _LOGIN_WINDOW_SECONDS = 60
 _LOGIN_CHECKS_PER_WINDOW = 60
@@ -1984,6 +1985,14 @@ class Collaboration:
             if version in (0, 1):
                 for statement in _ACCOUNT_SCHEMA:
                     connection.execute(statement)
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS account_session_renewals (
+                    token_digest BLOB NOT NULL PRIMARY KEY REFERENCES account_sessions(token_digest),
+                    secret_digest BLOB NOT NULL
+                ) WITHOUT ROWID
+                """
+            )
             if version in (1, 2):
                 for statement in _HISTORY_SCHEMA:
                     connection.execute(statement)
@@ -3013,11 +3022,19 @@ class Collaboration:
             checks.append(check)
             return check
 
-    def login(self, username: str, password: str, purpose: str = "enrollment") -> dict:
+    def login(
+        self, username: str, password: str, purpose: str = "enrollment", *,
+        renewal_secret: str | None = None,
+    ) -> dict:
         _validate_username(username)
         _validate_password(password)
         if purpose not in _SESSION_PURPOSES:
             raise CollaborationError("invalid_request")
+        renewal_digest = None
+        if renewal_secret is not None:
+            renewal_digest = _credential_digest(renewal_secret)
+            if purpose != "enrollment" or renewal_digest is None:
+                raise CollaborationError("invalid_request")
         try:
             check = self._start_password_check(username)
             with self._transaction() as connection:
@@ -3038,7 +3055,9 @@ class Collaboration:
                     raise CollaborationError("unauthorized") from None
             if account is None:
                 raise CollaborationError("unauthorized")
-            session = self._issue_account_session(account["owner_id"], digest, purpose)
+            session = self._issue_account_session(
+                account["owner_id"], digest, purpose, renewal_digest
+            )
         except CollaborationError as error:
             with self._metrics_lock:
                 if error.code == "rate_limited":
@@ -3051,7 +3070,7 @@ class Collaboration:
         return session
 
     def _issue_account_session(
-        self, owner_id: str, password_digest: str, purpose: str
+        self, owner_id: str, password_digest: str, purpose: str, renewal_digest: bytes | None
     ) -> dict:
         with self._transaction(write=True) as connection:
             if not connection.execute(
@@ -3063,8 +3082,35 @@ class Collaboration:
             ).fetchone():
                 raise CollaborationError("unauthorized")
             return self._insert_account_session(
-                connection, owner_id, purpose, int(time()) + _SESSION_SECONDS
+                connection, owner_id, purpose, int(time()) + _SESSION_SECONDS, renewal_digest
             )
+
+    def renew_account_session(self, token: str, renewal_secret: str) -> dict:
+        token_digest = _credential_digest(token)
+        secret_digest = _credential_digest(renewal_secret)
+        if secret_digest is None:
+            raise CollaborationError("invalid_request")
+        with self._transaction(write=True) as connection:
+            renewal = connection.execute(
+                "SELECT secret_digest FROM account_session_renewals WHERE token_digest = ?",
+                (token_digest,),
+            ).fetchone()
+            if renewal is None or not compare_digest(renewal["secret_digest"], secret_digest):
+                raise CollaborationError("unauthorized")
+            now = int(time())
+            session = self._enrollment_session(
+                connection, token_digest, include_session_status=True, now=now,
+            )
+            if session is None:
+                raise CollaborationError("unauthorized")
+            expires_at = session["expires_at"]
+            if expires_at - now <= _SESSION_RENEWAL_WINDOW_SECONDS:
+                expires_at = now + _SESSION_SECONDS
+                connection.execute(
+                    "UPDATE account_sessions SET expires_at = ? WHERE token_digest = ?",
+                    (expires_at, token_digest),
+                )
+            return {"expires_at": expires_at}
 
     def issue_console_session(self, token: str) -> dict:
         with self._transaction(write=True) as connection:
@@ -3087,6 +3133,7 @@ class Collaboration:
         owner_id: str,
         purpose: str,
         expires_at: int,
+        renewal_digest: bytes | None = None,
     ) -> dict:
         while True:
             raw = token_bytes(32)
@@ -3110,6 +3157,11 @@ class Collaboration:
             """,
             (digest, owner_id, expires_at, purpose),
         )
+        if renewal_digest is not None:
+            connection.execute(
+                "INSERT INTO account_session_renewals (token_digest, secret_digest) VALUES (?, ?)",
+                (digest, renewal_digest),
+            )
         return {
             "access_token": urlsafe_b64encode(raw).decode("ascii").rstrip("="),
             "expires_at": expires_at,
@@ -3125,7 +3177,8 @@ class Collaboration:
 
     @staticmethod
     def _enrollment_session(
-        connection: sqlite3.Connection, digest: bytes | None, *, include_session_status: bool = False
+        connection: sqlite3.Connection, digest: bytes | None, *,
+        include_session_status: bool = False, now: int | None = None,
     ) -> sqlite3.Row | None:
         session = connection.execute(
             """
@@ -3141,7 +3194,7 @@ class Collaboration:
             raise CollaborationError("unauthorized")
         if session["disabled"] or session["expires_at"] == 0:
             raise CollaborationError("session_revoked" if include_session_status else "unauthorized")
-        if session["expires_at"] <= int(time()):
+        if session["expires_at"] <= (int(time()) if now is None else now):
             raise CollaborationError("session_expired" if include_session_status else "unauthorized")
         return session
 
