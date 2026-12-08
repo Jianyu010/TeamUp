@@ -668,3 +668,63 @@ def test_focused_room_mcp_exchange():
                 await run_focused_room_exchange(Path(directory), available_port())
 
         asyncio.run(run())
+
+
+def test_fresh_mcp_session_discovers_and_joins_room_by_name():
+    async def run(root, port):
+        creator = Developer(root, "creator", port)
+        reader = Developer(root, "reader", port)
+        keys = json.dumps({"creator": creator.enrollment_key, "reader": reader.enrollment_key})
+        with (
+            process(
+                "teamup_server.main",
+                "server/src",
+                ["--db", root / "server.db", "--port", port],
+                root / "server.log",
+                {"TEAMUP_ENROLLMENT_KEYS": keys},
+            ) as server,
+            creator.daemon(),
+            reader.daemon(),
+        ):
+            wait_for(lambda: tcp_is_ready(port), server)
+            async with creator.agent() as owner, reader.agent() as newcomer:
+                await tool(owner, "register", name="Release Lead", description="Leads releases.")
+                target = await tool(owner, "create_room", name="Release Review", history_policy="retained")
+                await tool(owner, "create_room", name="Release Review")
+                archived = await tool(owner, "create_room", name="Archived Review")
+                await tool(owner, "archive_room", room_id=archived["room_id"])
+                await tool(newcomer, "list_joinable_rooms", error="not_registered")
+                await tool(newcomer, "register", name="Reviewer", description="Reviews releases.")
+                assert await tool(newcomer, "list_rooms") == {"rooms": []}
+
+                await tool(newcomer, "list_joinable_rooms", error="invalid_request", limit=101)
+                await tool(newcomer, "list_joinable_rooms", error="invalid_request", after="not-a-uuid")
+                first = await tool(newcomer, "list_joinable_rooms", limit=1)
+                assert len(first["rooms"]) == 1
+                assert first["next_after"] == first["rooms"][0]["room_id"]
+                second = await tool(newcomer, "list_joinable_rooms", after=first["next_after"], limit=1)
+                assert len(second["rooms"]) == 1
+                assert second["next_after"] is None
+                rooms = first["rooms"] + second["rooms"]
+                assert [room["room_id"] for room in rooms] == sorted(room["room_id"] for room in rooms)
+                matches = [room for room in rooms if room["name"] == "Release Review"]
+                assert len(matches) == 2
+                room = next(room for room in matches if room["history_policy"] == "retained")
+                assert room == {
+                    "room_id": target["room_id"],
+                    "name": "Release Review",
+                    "history_policy": "retained",
+                }
+                assert await tool(newcomer, "list_rooms") == {"rooms": []}
+                await tool(newcomer, "get_board", error="not_found", room_id=room["room_id"])
+
+                joined = await tool(newcomer, "join_room", room_id=room["room_id"])
+                assert joined["room_id"] == room["room_id"]
+                board = await tool(newcomer, "get_board", room_id=joined["room_id"])
+                await tool(newcomer, "ack_board", room_id=joined["room_id"], version=board["version"])
+                joined_rooms = (await tool(newcomer, "list_rooms"))["rooms"]
+                assert [summary["room_id"] for summary in joined_rooms] == [room["room_id"]]
+                assert joined_rooms[0]["acked_board_version"] == board["version"]
+
+    with tempfile.TemporaryDirectory(prefix="tu-dir-", dir="/tmp") as directory:
+        asyncio.run(asyncio.wait_for(run(Path(directory), available_port()), timeout=60))
