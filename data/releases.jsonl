@@ -13,3 +13,4 @@
 {"tag":"v0.4.1","version":"0.4.1","kind":"patch","sha":"22ff1bf84c499288f656c5e7bc3d165ed3e67a4e","base":"v0.4.0","published_at":"2026-12-06T18:54:41Z","prs":[274],"commits":1}
 {"tag":"v0.4.2","version":"0.4.2","kind":"patch","sha":"632f7caf6e46e5e55674fb2a85007318d72fb361","base":"v0.4.1","published_at":"2026-12-07T19:17:07Z","prs":[277],"commits":1}
 {"tag":"v0.4.3","version":"0.4.3","kind":"patch","sha":"813f4b8d61e3d88c369f14ea2137a66c703258dc","base":"v0.4.2","published_at":"2026-12-08T09:57:12Z","prs":[278],"commits":1}
+{"tag":"v0.4.4","version":"0.4.4","kind":"patch","sha":"e2fcbb417c93464973f3fb95312e8379f3dbaffe","base":"v0.4.3","published_at":"2026-12-08T18:53:30Z","prs":[280],"commits":1}
