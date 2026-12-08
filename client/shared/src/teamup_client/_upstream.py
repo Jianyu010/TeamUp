@@ -1,6 +1,9 @@
+import asyncio
 import re
 from collections.abc import Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
+from secrets import token_urlsafe
+from time import monotonic
 from typing import Protocol
 
 import httpx
@@ -84,6 +87,38 @@ async def console_account_owner(request, token, *, include_session_status=False)
     return owner
 
 
+_WORKSPACE_RENEWAL_PATH = "/auth/session/renew"
+
+
+class WorkspaceRenewal:
+    """Renew a single active Workspace login over its existing upstream transport."""
+
+    def __init__(self, upstream: "Upstream", token: str, secret: str):
+        self._upstream = upstream
+        self._token = token
+        self._secret = secret
+        self._lock = asyncio.Lock()
+        self._next_check: float | None = None
+
+    async def check(self) -> None:
+        async with self._lock:
+            if self._next_check is not None and monotonic() < self._next_check:
+                return
+            try:
+                result = await self._upstream.request(
+                    "POST", _WORKSPACE_RENEWAL_PATH, self._token,
+                    body={"renewal_secret": self._secret}, member_auth=False,
+                )
+            except ClientError as exc:
+                if exc.code != "not_found":
+                    raise
+                # A Server rollback can remove renewal while the account token is live.
+            else:
+                if set(result) != {"expires_at"} or not is_integer(result["expires_at"], 1):
+                    raise unavailable()
+            self._next_check = monotonic() + 60
+
+
 REQUEST_POOL_COUNT = 8
 REQUEST_KEEPALIVE_CONNECTIONS = 256
 
@@ -145,12 +180,26 @@ class Upstream:
         if self._transport_ready is not None and not self._transport_ready():
             raise unavailable()
 
-    async def login(self, username, password):
+    async def login_workspace(self, username: str, password: str) -> tuple[str, str | None]:
+        secret = token_urlsafe(32)
+        try:
+            token = await self.login(username, password, renewal_secret=secret)
+        except ClientError as exc:
+            if exc.code != "invalid_request":
+                raise
+            # Older Servers reject unknown fields before checking the password.
+            return await self.login(username, password), None
+        return token, secret
+
+    async def login(self, username, password, *, renewal_secret: str | None = None):
+        body = {"username": username, "password": password}
+        if renewal_secret is not None:
+            body["renewal_secret"] = renewal_secret
         try:
             result = await self.request(
                 "POST",
                 "/auth/login",
-                body={"username": username, "password": password},
+                body=body,
                 member_auth=False,
             )
         except ClientError as exc:
@@ -192,8 +241,11 @@ class Upstream:
             if not client.is_closed:
                 raise
             raise unavailable() from None
-        if response.status_code == 404 and method == "GET" and path == "/version":
-            return {}  # Older Servers have no build metadata endpoint.
+        if response.status_code == 404:
+            if method == "GET" and path == "/version":
+                return {}  # Older Servers have no build metadata endpoint.
+            if method == "POST" and path == _WORKSPACE_RENEWAL_PATH:
+                raise ClientError("not_found", ERROR_MESSAGES["not_found"])
         if response.status_code != 200:
             raise _status_error(response, member_auth=member_auth)
         try:

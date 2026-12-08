@@ -52,7 +52,7 @@ from ._room_store import open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import register_session
 from ._session_lifecycle import SessionLifecycle
-from ._upstream import connect, console_account_owner
+from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from .ipc import ClientError, call
 
 
@@ -81,6 +81,7 @@ def build_coordinator(
 
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
+    renewal_secret: str | None = None,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
@@ -126,9 +127,14 @@ async def _activate_client(
             RoomCommands(room_store, upstream.request, coordinator.binding_current)
         )
         await coordinator.verify_console_bindings()
+        renewal = (
+            WorkspaceRenewal(upstream, config.account_token, renewal_secret)
+            if config.account_token is not None and renewal_secret is not None else None
+        )
         reader = ConsoleReader(
             coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
             wake_unconfirmed=coordinator.console_wake_unconfirmed,
+            renew_account=renewal.check if renewal is not None else None,
         )
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
@@ -197,7 +203,14 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
-                                reader = owner = None
+                                reader = owner = renewal_secret = None
+
+                                async def authenticate(username, password):
+                                    nonlocal renewal_secret
+                                    if profile[0].remember_scope is None:
+                                        return await upstream.login(username, password)
+                                    token, renewal_secret = await upstream.login_workspace(username, password)
+                                    return token
 
                                 async def prepare(updated):
                                     nonlocal reader, owner
@@ -207,11 +220,11 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     await activation.aclose()
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
-                                        transport_ready=transport_ready,
+                                        transport_ready=transport_ready, renewal_secret=renewal_secret,
                                     )
 
                                 updated = await sign_in_profile(
-                                    path, profile, upstream.login, username, password, prepare=prepare,
+                                    path, profile, authenticate, username, password, prepare=prepare,
                                 )
                                 activation.push_async_exit(replacement.pop_all())
                                 return reader, updated.remember_scope, updated.account_token, owner

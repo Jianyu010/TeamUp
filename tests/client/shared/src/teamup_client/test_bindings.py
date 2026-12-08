@@ -374,3 +374,31 @@ def test_verified_transfer_can_recover_role_after_old_install_was_removed(tmp_pa
             assert store.binding_member(session.scope) == (MEMBER, "owner", None)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("member_valid", [True, False])
+def test_binding_status_survives_expired_account_token(tmp_path, member_valid):
+    class ExpiredAccountServer(BindingServer):
+        async def request(self, method, path, token, **kwargs):
+            if path == "/account/members":
+                assert token == ACCOUNT and kwargs["member_auth"] is False
+                raise ClientError("unauthorized", "Account session expired")
+            return await super().request(method, path, token, **kwargs)
+
+    async def exercise():
+        server = ExpiredAccountServer()
+        with open_store(tmp_path / "client.sock") as store:
+            manager = setup(store, server)
+            session = await caller(manager)
+            if member_valid:
+                server.active = session.binding.member_token
+            status = await manager.binding_status(session, not_retired)
+            assert status["state"] == ("bound" if member_valid else "unbound")
+            assert status["account_members"] == []
+            assert status["account_members_status"] == "sign_in_required"
+            if member_valid:
+                assert status["bound_member"]["member_id"] == MEMBER
+            else:
+                assert status["bound_member"] is None
+
+    asyncio.run(exercise())
