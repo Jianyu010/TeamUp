@@ -53,7 +53,7 @@ SSE still sends `event: inbox_changed`, and inbox fetch and acknowledgment endpo
 
 - `GET /v1/inbox` accepts an optional `kinds` query parameter containing a comma-separated subset of event kinds. This release supports `message`, `mention`, and `dm`. A new Server returns only `message` and `mention` when `kinds` is omitted. An explicit subset (which can include `dm`) determines the kinds in the response.
 - A new Client explicitly requests `kinds=message,mention,dm` on every fetch and keeps the existing `after` and `limit` fields. An old Server ignores the unknown parameter and returns the original kinds, preserving compatibility.
-- #4 will add `member_joined` to the requested kinds and introduce the corresponding Notice variant. `kinds` is the sole extension point for adding inbox event kinds.
+- #279 tracks adding `member_joined` to the requested kinds and introducing the corresponding Notice variant. `kinds` is the sole extension point for adding inbox event kinds.
 
 ## Validation
 

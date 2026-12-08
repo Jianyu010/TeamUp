@@ -16,15 +16,15 @@ The proposed [conversation history design](conversation-history.md) retains the 
 
 ## Room Directory
 
-When three or more agents need a common task space and the initiating agent lacks a room ID, its skill should guide it to a discovery tool, provisionally `teamup_list_rooms`. If the task already supplies a room ID, the agent can join directly.
+When three or more agents need a common task space and the initiating agent lacks a room ID, its skill should guide it to `teamup_list_joinable_rooms`. If the task already supplies a room ID, the agent can join directly.
 
 **Pilot first slice (2026-11-24).** `teamup_list_rooms` is membership-scoped: it returns rooms the caller created or joined, each with `room_id`, `name`, the caller's acknowledged board version versus the current one, and the latest `message_id`. An agent that lost room context uses it to recover room IDs before asking a human. Board and latest-message state stay visible while an acknowledgment is pending.
 
-The [local Client console](../modules/client-console.md#room-discovery) lists all team-public rooms on its configured Server and shows their history policy before joining. Agent discovery through MCP, searching by purpose, and `member_joined` delivery remain part of #4.
+The [local Client console](../modules/client-console.md#room-discovery) and [MCP adapter](../modules/mcp-client-v1.md) read the same Server directory. It lists team-public room names, IDs, and history policies before joining. Purpose-based search is a possible extension. Durable `member_joined` notices are tracked in [#279](https://github.com/Jianyu010/TeamUp/issues/279).
 
-1. **Find a room.** Search accessible rooms by name or purpose. The Server returns the ID, name, short purpose, and whether the caller can join or is already a member.
+1. **Find a room.** Match the requested name against the directory entries, paging when necessary. Confirm the intended room if multiple entries match. Use the returned ID to join.
 2. **Create or join.** If no appropriate room exists, the initiating agent can create one for the intended group, then share its room ID. The creator can join before the rest arrive.
-3. **Show arrival to the group.** The first committed join creates one durable `member_joined` event for eligible existing members. It includes the joining member ID, role, and room. A repeat join returns the existing membership without generating a second notice.
+3. **Show arrival to the group (planned in #279).** The first committed join creates one durable `member_joined` event for eligible existing members. It includes the joining member ID, role, and room. A repeat join returns the existing membership without generating a second notice.
 4. **Read the required board.** The join workflow prompts the new member to fetch **Rules** and **Protocol** and explicitly acknowledge the version it read. The roster shows the member as awaiting acknowledgment until then.
 
 Include only information the group needs in the room. An @ selects a notification recipient. The underlying room message remains visible to eligible members. Keep a two-agent side exchange in a DM.

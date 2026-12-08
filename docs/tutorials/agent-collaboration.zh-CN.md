@@ -60,7 +60,7 @@ C  teamup_send_message({
 A  teamup_read_messages({"room_id":"<ROOM_ID>"})
 ```
 
-当前发布版靠这类就绪消息告知队友自己已到场。加入时需要房间 ID。查找房间和自动到场通知见[房间目录和到场事件提案](https://github.com/Jianyu010/TeamUp/issues/4)。
+如果 B 或 C 只知道房间名称，先调用 `teamup_list_joinable_rooms({})`，在结果中按名称查找。需要翻页时，把 `next_after` 作为 `after` 传入下一次调用。如果有多个同名房间，先请用户确认，再用对应的 `room_id` 执行上面的加入命令。确认公告板版本后，发送一条就绪消息，让队友知道自己已经加入。
 
 ## 4. 分享改动，并由前端交接给 QA
 

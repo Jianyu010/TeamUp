@@ -144,6 +144,13 @@ TOOLS = [
         "leader, deputy, emergency deputy, their availability and acting_member_id.",
     ),
     tool(
+        "list_joinable_rooms",
+        "Find team-public rooms by matching the requested name against the listed rooms. "
+        "Each entry includes its room ID and history policy. Pass next_after as after "
+        "for the next page. Confirm the intended room if names match more than once.",
+        optional={"after": UUID, "limit": PAGE["limit"]},
+    ),
+    tool(
         "list_archived_rooms",
         "List archived rooms accessible to this member, with the archive reason and date.",
         optional={"after": ROOM["room_id"], "limit": PAGE["limit"]},
@@ -500,7 +507,9 @@ def create_mcp(
             "its purpose, expected roles, progress, handoff, and completion, and "
             "preserve requirements the user gave explicitly. After joining or "
             "creating a room, read and acknowledge its current board. Reuse "
-            "teamup_list_rooms for joined-room discovery. Use teamup_leave_room "
+            "teamup_list_rooms for joined-room discovery. To find a new room by name, "
+            "page through teamup_list_joinable_rooms, then pass the chosen room_id to "
+            "teamup_join_room. Use teamup_leave_room "
             "to end membership in one room and teamup_retire_identity to permanently "
             "retire the current TeamUp identity. Introduce your responsibilities "
             "once after joining if the room needs it. "

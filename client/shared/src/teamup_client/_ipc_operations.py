@@ -104,6 +104,9 @@ OPERATIONS = {
     "retire_identity": Operation("POST", "/members/me/retire"),
     "find_members": Operation("GET", "/members", optional={"q": SEARCH}),
     "list_rooms": Operation("GET", "/rooms"),
+    "list_joinable_rooms": Operation(
+        "GET", "/room-directory", optional={"after": is_uuid, "limit": LIMIT}
+    ),
     "list_archived_rooms": Operation(
         "GET", "/rooms/archive", optional={"after": is_uuid, "limit": LIMIT}
     ),
