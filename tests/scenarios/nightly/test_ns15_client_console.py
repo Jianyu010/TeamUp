@@ -697,7 +697,8 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         )
         page.get_by_role("button", name="Tasks", exact=True).click()
 
-        archive = page.get_by_role("button", name="Finished", exact=True)
+        controls = page.locator("#task-board .task-toolbar")
+        archive = controls.get_by_role("button", name="Finished", exact=True)
         for lane in ("Available", "Taken", "Ongoing"):
             panel = page.get_by_role("region", name=f"{lane} tasks")
             expect(panel.get_by_role("heading")).to_have_text(
@@ -740,7 +741,7 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         last_finished.scroll_into_view_if_needed()
         expect(last_finished).to_be_in_viewport()
         assert finished.locator(".task-list").evaluate("list => list.scrollTop") > 0
-        expect(page.get_by_role("button", name="More tasks")).to_have_count(0)
+        expect(controls.get_by_role("button", name="More tasks")).to_have_count(0)
 
         archive.click()
         available = page.get_by_role("region", name="Available tasks")
