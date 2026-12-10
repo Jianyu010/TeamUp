@@ -675,8 +675,8 @@ async function saveViewedChat() {
   }
 }
 
-function refreshRoomView({revalidate = false} = {}) {
-  if (state.roomView === "tasks") return tasks.refresh({force: revalidate, revalidate});
+function refreshRoomView({revalidate = false, entering = false} = {}) {
+  if (state.roomView === "tasks") return tasks.refresh({force: revalidate || entering, revalidate});
   if (state.roomView === "focus") return focused.refresh();
   const join = activeRoom()?.memberships.find(({session}) => session === state.reader);
   if (warmRooms() && join && !acknowledged(join)) {
@@ -694,7 +694,7 @@ function refreshRoomView({revalidate = false} = {}) {
 function setRoomView(view) {
   state.roomView = view;
   renderRoomView();
-  refreshRoomView();
+  refreshRoomView({entering: true});
 }
 
 function card(label, description) {

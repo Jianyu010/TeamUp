@@ -38,6 +38,27 @@ def test_offline_grant_is_profile_bound_and_survives_restart(tmp_path):
         assert cache.admission(renewed, "server-a") is None
 
 
+def test_large_task_backlog_preserves_saved_chat_and_the_start_of_the_board(tmp_path):
+    with open_console_cache(tmp_path / "client.sock", clock=lambda: 1000) as cache:
+        grant = cache.issue("server-a", "alice")
+        chat = {"state": "ready", "messages": ["saved chat"]}
+        first = {"state": "ready", "tasks": ["first page"]}
+        cache.save("/api/room", "room=one", chat)
+        cache.save("/api/tasks", "room=one&status=open", first)
+        for after in range(30, 3001, 30):
+            cache.save(
+                "/api/tasks", f"after={after}&room=one&status=open", {"tasks": [after]},
+            )
+        assert cache.view(grant, "server-a", "/api/room", "room=one") == chat
+        assert cache.view(grant, "server-a", "/api/tasks", "room=one&status=open") == first
+        assert cache.view(
+            grant, "server-a", "/api/tasks", "after=30&room=one&status=open",
+        ) == {"tasks": [30]}
+        assert cache.view(
+            grant, "server-a", "/api/tasks", "after=3000&room=one&status=open",
+        ) is None
+
+
 def test_account_change_and_cutover_remove_previous_pages(tmp_path):
     with open_console_cache(tmp_path / "client.sock", clock=lambda: 1000) as cache:
         grant = cache.issue("server-a", "alice")
