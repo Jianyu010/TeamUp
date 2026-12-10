@@ -102,7 +102,7 @@ jobs:
       - name: Keep the results
         id: keep1
         if: ${{ always() }}
-        continue-on-error: true # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: nightly-${{ github.sha }}-${{ github.run_attempt }}
@@ -113,7 +113,7 @@ jobs:
       - name: Keep the results (retry 1)
         id: keep2
         if: ${{ always() && steps.keep1.outcome == 'failure' }}
-        continue-on-error: true # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: nightly-${{ github.sha }}-${{ github.run_attempt }}
@@ -124,7 +124,7 @@ jobs:
       - name: Keep the results (retry 2)
         id: keep3
         if: ${{ always() && steps.keep2.outcome == 'failure' }}
-        continue-on-error: false # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
+        continue-on-error: false
         uses: actions/upload-artifact@v4
         with:
           name: nightly-${{ github.sha }}-${{ github.run_attempt }}

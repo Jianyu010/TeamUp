@@ -1,6 +1,6 @@
 # Layer 5 · what follows a PR's checks and its Gate run, and the merger (docs/ci/README.md).
 # Ported from tweakie's gate-queue.yml. Every job fetches main's scripts through the contents API
-# and runs them on a trusted runner (`merge-gate`, `merge`, `utility`); no PR code runs here.
+# and runs them on hosted runners. These jobs run only scripts from main.
 #
 # - revoke: a PR-checks run that ends without success fails `merge-gate` on its commit.
 # - auto: the automatic route. When CI passes on a head, `merge-gate` goes green when every

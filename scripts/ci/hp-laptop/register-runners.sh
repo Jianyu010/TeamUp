@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# Register TeamUp's self-hosted runners on hp-laptop (docs/ci/README.md, "运行器").
+# Register the private TeamUp model runners on hp-laptop (docs/ci/hosted-runner-cutover.md).
 #
-# Names follow DigitalMate's scheme: the runner label is the job name in kebab case (`linux-ut`
-# for `3 · Linux UT`) and each runner is the label plus a two-digit index (`linux-ut-01`). The
-# box-local instance directory adds a `teamup-` prefix, since other repositories' runners share
-# ~/gh-runner.
+# Private model runner instances use the teamup-model- prefix. Set TEAMUP_REPO=Jianyu010/TeamUp
+# explicitly only to restore the legacy public registrations during rollback.
 #
 # Copy it to the box, then pipe a repository registration token in (never on a command line):
 #   scp scripts/ci/hp-laptop/register-runners.sh jump@hp-laptop:teamup-register-runners.sh
-#   gh api -X POST repos/Jianyu010/TeamUp/actions/runners/registration-token --jq .token \
+#   gh api -X POST repos/Jianyu010/teamup-model-worker/actions/runners/registration-token --jq .token \
 #     | ssh jump@hp-laptop 'bash ~/teamup-register-runners.sh'
 #
 # Each runner is a sandboxed instance managed by ~/opencode-review/runner (bwrap, per-instance
@@ -18,7 +16,7 @@
 # afterwards with `gh api -X DELETE repos/<repo>/actions/runners/<id>/labels/<label>`.
 set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
-REPO=${TEAMUP_REPO:-Jianyu010/TeamUp}
+REPO=${TEAMUP_REPO:-Jianyu010/teamup-model-worker}
 BASE=/home/jump/gh-runner
 APP=/home/jump/opencode-review
 SEED=$BASE/state/ppma-gate-1/home # a home with uv, Python 3.12 and the mirror's uv.toml
