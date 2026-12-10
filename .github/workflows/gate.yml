@@ -24,7 +24,7 @@ jobs:
     if: >-
       ${{ !github.event.pull_request.draft
       || !contains(fromJSON('["opened","reopened","synchronize","edited"]'), github.event.action) }}
-    runs-on: [self-hosted, merge-gate] # trusted hp-laptop runner: never runs PR code
+    runs-on: ubuntu-24.04 # trusted hp-laptop runner: never runs PR code
     timeout-minutes: 5
     permissions:
       actions: write # dispatch main's review workflow

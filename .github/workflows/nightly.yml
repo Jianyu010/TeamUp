@@ -19,7 +19,7 @@ on:
         default: false
 
 concurrency:
-  group: suites # nightly and weekly never share the suite runner: perf numbers stay clean
+  group: suites # serialize scheduled suites and their release publishers
   cancel-in-progress: false
 
 permissions: {}
@@ -32,15 +32,13 @@ jobs:
   suites:
     name: 4 · Nightly
     if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, e2e]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90 # leaves time to report and clean up after step timeouts
     permissions:
       contents: read
     env:
-      UV_PYTHON_DOWNLOADS: never
-      UV_DEFAULT_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple
       TEAMUP_SHA: ${{ github.sha }}
-      TEAMUP_HOST: hp-laptop
+      TEAMUP_HOST: ubuntu-24.04
       TEAMUP_RESULTS_DIR: results
     steps:
       - name: Fetch main (API tarball, no git)
@@ -63,18 +61,19 @@ jobs:
         run: |
           scenario_dir=$(mktemp -d /tmp/tu-ci-XXXXXX)
           echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
-      - name: Python environment (uv, locked, through the mirror)
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          sed -i 's#https://pypi.org/simple#https://pypi.tuna.tsinghua.edu.cn/simple#g; s#https://files.pythonhosted.org/packages/#https://pypi.tuna.tsinghua.edu.cn/packages/#g' uv.lock
-          uv sync --frozen --all-packages --python 3.12 2>&1 | tail -3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
       - name: Prepare Chromium for the browser scenarios
         timeout-minutes: 5
         continue-on-error: true # the browser cases report setup failure with their own IDs
         run: |
           uv pip install --python .venv/bin/python playwright==1.65.2
-          .venv/bin/python -m playwright install --only-shell chromium
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
       - name: Scenarios (NS)
         timeout-minutes: 20
         continue-on-error: true # the report judges; perf still runs
@@ -175,7 +174,7 @@ jobs:
     name: 4 · Nightly Report
     needs: [suites, linux-updates]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, utility] # trusted: main's scripts only, never suite output as code
+    runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
     permissions:
       contents: write # ci-data branch, the release tag and GitHub Release

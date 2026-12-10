@@ -4,7 +4,7 @@ TeamUp uses the merge gate to merge changes into `main` automatically. Only the 
 
 ## CI layers
 
-TeamUp follows DigitalMate's naming convention. The job display name is `<layer> · <name>`. The runner label is the lowercase, hyphenated job name, and the registered runner name appends a two-digit suffix, as in `linux-ut-01`.
+TeamUp follows DigitalMate's naming convention. The job display name is `<layer> · <name>`. Public model-free jobs run on the standard `ubuntu-24.04` image.
 
 | Layer | Jobs or checks | When it runs | What happens on failure |
 | --- | --- | --- | --- |
@@ -18,23 +18,23 @@ Draft PRs run only layer 2, leaving the unit test, system test, and review slots
 
 ### Additional checks in layers 1–3
 
-All checks below are enabled and follow this contract. Checks marked required appear in `.github/ci/policy.json`. The job names, runner labels, commands, and failure labels in this table are binding.
+All checks below are enabled and follow this contract. Checks marked required appear in `.github/ci/policy.json`. The job names, commands, and failure labels in this table are binding.
 
-| Job | Layer | Runner (label = hyphenated name) | Command or decision rule | Required | Failure label | Status |
+| Job | Layer | Runner | Command or decision rule | Required | Failure label | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| `1 · PR Routing` | 1 | Commit status written by the gate (`merge-gate-01`) | Reports whether the PR can proceed automatically or needs owner review | No, reports only | – | Enabled |
+| `1 · PR Routing` | 1 | Commit status written by the hosted merge gate | Reports whether the PR can proceed automatically or needs owner review | No, reports only | – | Enabled |
 | `1 · Protected Changes` | 1 | Same as above | Fails for changes to protected paths, deleted tests, or new skip or xfail markers. The owner can clear it with `ready` | No, reports only | – | Enabled |
 | `1 · Automation Limits` | 1 | Same as above | Fails if the PR changes more than 300 files, has an untrusted author, or has exhausted its review reruns | No, reports only | – | Enabled |
 | `1 · Linked Issue` | 1 | Same as above | Fails if the title or body lacks a reference to an issue in this repository (`#N` or `Jianyu010/TeamUp#N`). References to PRs do not count. The gate blocks the merge unless the owner applies `ready` | No, enforced by the gate | – | Enabled |
 | `3 · Review Findings` | 3 | Same as above | Fails if any P0 or P1 finding remains unresolved or any P2 finding goes unanswered, as described under AI review findings below. Stays pending until the current head has been reviewed | No, enforced by the gate | – | Enabled |
-| `2 · Type Check` | 2 | `type-check-01` | `uv run --no-sync mypy` uses `[tool.mypy]` in the root `pyproject.toml` and covers `server/src`, `client/shared/src`, and `plugin/mcp/src` | Yes | `gate/type-check-failed` | Enabled |
-| `2 · Secrets` | 2 | `secrets-01` | `gitleaks dir . --config .gitleaks.toml --redact --exit-code 1` | Yes | `gate/secrets-failed` | Enabled |
-| `2 · Workflow Lint` | 2 | `workflow-lint-01` | `actionlint -config-file .github/actionlint.yaml` (lists self-hosted runner labels) and `zizmor --offline .github/workflows` (uses `.github/zizmor.yml`) | Yes | `gate/workflow-lint-failed` | Enabled |
-| `2 · Dependencies` | 2 | `dependencies-01` | `uv lock --check` verifies that `uv.lock` agrees with each `pyproject.toml`, after a temporary copy of the lockfile is rewritten to use the Tsinghua mirror. `pip-audit` reports vulnerabilities in the job summary without failing the job | Yes, lockfile check only | `gate/dependencies-failed` | Enabled |
-| `3 · Contract` | 3 | `contract-01` | `uv run --no-sync pytest -q tests/contract` checks HTTP APIs, SSE events, and MCP tool schemas against the snapshots in `tests/contract/golden/` | Yes | `gate/contract-failed` | Enabled |
-| `3 · Install` | 3 | `install-01`–`03` | `uv run --no-sync pytest -q tests/install` builds wheels for all three packages, installs them in a fresh virtual environment, and checks their CLI entry points | Yes | `gate/install-failed` | Enabled |
-| Coverage minimum for `3 · Linux UT` | 3 | `linux-ut-01`–`03` | `pytest --cov` enforces `fail_under` in `[tool.coverage.report]` in the root `pyproject.toml` (currently 48%, with measured coverage around 50%) | Yes, as part of `3 · Linux UT` | `gate/linux-ut-failed` | Enabled |
-| `3 · Linux ST · 跨组件` | 3 | `linux-st-cross-01`–`03` | `uv run --no-sync pytest -q tests/system` starts the Server, Client daemon, and MCP together, then exercises registration, room creation, announcements, messaging, and notifications | Yes | `gate/linux-st-cross-failed` | Enabled |
+| `2 · Type Check` | 2 | `ubuntu-24.04` | `uv run --no-sync mypy` uses `[tool.mypy]` in the root `pyproject.toml` and covers `server/src`, `client/shared/src`, and `plugin/mcp/src` | Yes | `gate/type-check-failed` | Enabled |
+| `2 · Secrets` | 2 | `ubuntu-24.04` | `gitleaks dir . --config .gitleaks.toml --redact --exit-code 1` | Yes | `gate/secrets-failed` | Enabled |
+| `2 · Workflow Lint` | 2 | `ubuntu-24.04` | `actionlint -config-file .github/actionlint.yaml` (lists self-hosted runner labels) and `zizmor --offline .github/workflows` (uses `.github/zizmor.yml`) | Yes | `gate/workflow-lint-failed` | Enabled |
+| `2 · Dependencies` | 2 | `ubuntu-24.04` | `uv lock --check` verifies that `uv.lock` agrees with each `pyproject.toml`, using the committed package sources. `pip-audit` reports vulnerabilities in the job summary without failing the job | Yes, lockfile check only | `gate/dependencies-failed` | Enabled |
+| `3 · Contract` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/contract` checks HTTP APIs, SSE events, and MCP tool schemas against the snapshots in `tests/contract/golden/` | Yes | `gate/contract-failed` | Enabled |
+| `3 · Install` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/install` builds wheels for all three packages, installs them in a fresh virtual environment, and checks their CLI entry points | Yes | `gate/install-failed` | Enabled |
+| Coverage minimum for `3 · Linux UT` | 3 | `ubuntu-24.04` | `pytest --cov` enforces `fail_under` in `[tool.coverage.report]` in the root `pyproject.toml` (currently 48%, with measured coverage around 50%) | Yes, as part of `3 · Linux UT` | `gate/linux-ut-failed` | Enabled |
+| `3 · Linux ST · 跨组件` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/system` starts the Server, Client daemon, and MCP together, then exercises registration, room creation, announcements, messaging, and notifications | Yes | `gate/linux-st-cross-failed` | Enabled |
 
 The four layer 2 checks above also run on drafts. Layer 3 starts only once a PR is marked ready for review. The gate writes the three layer 1 statuses without running PR code. Branch protection uses only `merge-gate` for the merge decision.
 
@@ -52,7 +52,7 @@ Protected paths and required checks are listed in [`.github/ci/policy.json`](../
   - The current head passes `3 · AI Review` and its findings have been addressed as described below, or a maintainer has applied `ready`.
   - The PR links at least one issue. Editing the title or body triggers another evaluation. Removing the reference puts the gate back in pending.
   - No layer 1 routing check blocks the PR.
-- The merge worker runs on `merge-01` on hp-laptop using the `TEAMUP_MERGE_TOKEN` repository secret. It squash-merges one PR at a time.
+- The hosted merge worker uses the `TEAMUP_MERGE_TOKEN` repository secret when configured and merges one PR at a time.
 - Only users with the admin or maintain role can add `ready`. Pushing new commits automatically removes the label.
 - `pr/hold` blocks the PR until the label is removed.
 
@@ -73,36 +73,16 @@ During a freeze, a PR can merge if it has `ready` or if it fixes an open freeze 
 
 ## Runners
 
-The existing CI and scheduled suite jobs use self-hosted runners on the owner's hp-laptop. Each self-hosted runner has its own home directory, runs in a bwrap sandbox, and is supervised by `~/opencode-review/runner/runner-ctl`. Register these runners using [`scripts/ci/hp-laptop/register-runners.sh`](../../scripts/ci/hp-laptop/register-runners.sh). Nightly's Linux Server deployment job uses a disposable GitHub-hosted runner.
+PR checks, the merge gate, nightly, weekly performance, dashboards, and release publishing run on standard GitHub-hosted Linux runners. The [runner cutover](hosted-runner-cutover.md) describes the transition of the model jobs to private workers.
 
-| Runner | Label | Code it runs | Jobs |
-| --- | --- | --- | --- |
-| `lint-01` | `lint` | PR code | `2 · Lint` |
-| `architecture-01` | `architecture` | PR code | `2 · Architecture` |
-| `type-check-01` | `type-check` | PR code | `2 · Type Check` |
-| `secrets-01` | `secrets` | PR code | `2 · Secrets` |
-| `workflow-lint-01` | `workflow-lint` | PR code | `2 · Workflow Lint` |
-| `dependencies-01` | `dependencies` | PR code | `2 · Dependencies` |
-| `linux-ut-01`–`03` | `linux-ut` | PR code | `3 · Linux UT` |
-| `linux-st-01`–`03` | `linux-st` | PR code | `3 · Linux ST` |
-| `linux-st-cross-01`–`03` | `linux-st-cross` | PR code | `3 · Linux ST · 跨组件` |
-| `contract-01` | `contract` | PR code | `3 · Contract` |
-| `install-01`–`03` | `install` | PR code | `3 · Install` |
-| `ai-review-01`–`03` | `ai-review` | Review tooling from `main` | `3 · AI Review` (also subject to the shared review concurrency limit) |
-| `e2e-01` | `e2e` | `main` | `4 · Nightly` and `4 · Weekly` (run one at a time to avoid skewing performance measurements) |
-| GitHub-hosted Linux | `ubuntu-24.04` | `main` | `4 · Nightly Linux Server update` |
-| `merge-gate-01` | `merge-gate` | Scripts from `main` only | `5 · Merge Gate`, revocation, `main` health checks, and post-review wakeups |
-| `merge-01` | `merge` | Scripts from `main` only | `5 · Merge` |
-| `gate-tick-01` | `gate-tick` | `main` | Scheduler tick every 15 minutes |
-| `utility-01` | `utility` | Scripts from `main` only | Suite reporting, releases, dashboards, and issue and PR labeling |
+| Runner | Jobs |
+| --- | --- |
+| Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, model-free performance, merge gate and queue, scheduling, releases, and reporting |
+| hp-laptop `ai-review` | OpenCode review |
+| hp-laptop `e2e` | Weekly real-agent scenarios |
+| hp-laptop `utility` | Issue triage with model auto-labeling |
 
-The long-running layer 3 jobs have three concurrent slots each. [`scripts/ci/hp-laptop/install-tools.sh`](../../scripts/ci/hp-laptop/install-tools.sh) installs gitleaks, actionlint, shellcheck, zizmor, and pip-audit in the home directories of the relevant layer 2 runners. It checks the SHA-256 hashes of the binaries. Runner directories on hp-laptop use the `teamup-` prefix (for example, `~/gh-runner/teamup-linux-ut-01`) to distinguish them from runners for other repositories on the same machine. The GitHub registration names omit the prefix.
-
-- Runners that execute PR code receive no secrets.
-- Jobs triggered by `pull_request_target` fetch scripts from `main` via the contents API without checking out PR code.
-- The runners fetch source trees as API tarballs because hp-laptop frequently cannot reach GitHub's Git service.
-- PyPI requests go through the Tsinghua mirror. The runners rewrite the URLs in a temporary `uv.lock` before running `uv sync --frozen`.
-- Model requests go through a local proxy at `127.0.0.1:18081`. The gateway secret stays out of runner home directories.
+The hosted PR jobs use a read-only token and no repository secrets. GitHub may require workflow approval for outside contributors. Model jobs use the local relay at `127.0.0.1:18081`. Their sandboxed runner homes have local tools, and the gateway credential stays with the relay.
 
 ## Scenario checks and performance
 
@@ -110,7 +90,7 @@ Nightly reports individual Client Console, Admin Console, archive, and task chec
 
 The nightly report records macOS deployment as skipped. The Linux deployment lane runs when enabled. Its tests install genuine wheels built at the tested commit, drive the Admin and Client Console pages, and verify that the maintenance notice precedes the actual Server stop. They also check that the deployment worker restores the previous version and preserves synthetic room history when a candidate fails its live health check. The local test supervisor runs the actual Server subprocess and supplies the worker's start and stop commands. See the [rollout and result requirements](contract.md#deployment-scenarios).
 
-The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. The weekly load phase runs after the real-agent phase on the same runner, with its own time limit. The workflow publishes both phases in the weekly report. A weekly failure opens an issue without freezing merges.
+The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. The weekly load and real-agent phases run in separate jobs. The weekly report requires both results. A weekly failure opens an issue without freezing merges.
 
 Nightly and weekly also run NP-19, which checks concurrent sends and directed notice delivery across sessions attached to one Client. See the profiles, reproduction commands, and observed load results. [Shared Client session load](shared-client-load.md)
 

@@ -19,7 +19,7 @@ concurrency:
 jobs:
   tick:
     name: Gate Tick
-    runs-on: [self-hosted, gate-tick]
+    runs-on: ubuntu-24.04
     timeout-minutes: 270
     permissions:
       actions: write # dispatch gate-queue.yml, nightly.yml, weekly.yml and this workflow

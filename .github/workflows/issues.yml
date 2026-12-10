@@ -87,7 +87,7 @@ jobs:
     name: Label Sync
     # The manifest changed on main: create or update the labels it lists (never deletes one).
     if: ${{ github.event_name == 'push' }}
-    runs-on: [self-hosted, utility]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read

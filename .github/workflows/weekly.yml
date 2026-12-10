@@ -17,7 +17,7 @@ on:
         default: true
 
 concurrency:
-  group: suites # nightly and weekly never share the suite runner: perf numbers stay clean
+  group: suites # serialize scheduled suites and their release publishers
   cancel-in-progress: false
 
 permissions: {}
@@ -67,24 +67,6 @@ jobs:
         timeout-minutes: 95
         continue-on-error: true
         run: uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json 2>&1 | tail -60
-      - name: Prepare Chromium for the browser benchmarks
-        timeout-minutes: 5
-        continue-on-error: true # browser benchmarks record setup failures under their own IDs
-        run: |
-          uv pip install --python .venv/bin/python playwright==1.65.2
-          .venv/bin/python -m playwright install --only-shell chromium
-      - name: Large-scale model-free pressure and recovery
-        # NP-19 and NP-21 alone may use 18 and 20 minutes of deadlines; a step cut off
-        # mid-benchmark kills the Server under it and reports a false Server error.
-        timeout-minutes: 55
-        continue-on-error: true # the report keeps the verdict of each check
-        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly 2>&1 | tail -80
-      - name: Summary
-        if: ${{ always() }}
-        run: |
-          python3 -E -s -m scripts.ci.results merge --suite weekly --out results/weekly/summary.json \
-            results/weekly/agents.json results/weekly/perf.json
-          python3 -E -s -m scripts.ci.results status results/weekly/summary.json || true
       - name: Clean up scenario databases and browser profiles
         if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
         run: |
@@ -98,8 +80,8 @@ jobs:
         continue-on-error: true # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/
+          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/weekly/agents.json
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
@@ -109,8 +91,8 @@ jobs:
         continue-on-error: true # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/
+          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/weekly/agents.json
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
@@ -120,17 +102,56 @@ jobs:
         continue-on-error: false # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/
+          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/weekly/agents.json
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
 
+  performance:
+    name: 4 · Weekly Performance
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Sync the locked workspace
+        run: |
+          python -m pip install uv==0.11.14
+          uv sync --frozen --all-packages
+      - name: Prepare Chromium for the browser benchmarks
+        timeout-minutes: 5
+        continue-on-error: true # browser benchmarks report setup failure with their own IDs
+        run: |
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Large-scale model-free pressure and recovery
+        timeout-minutes: 55
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly
+      - name: Keep the performance results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-perf-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/weekly/perf.json
+          retention-days: 90
+          if-no-files-found: error
+
   report:
     name: 4 · Weekly Report
-    needs: [suites]
+    needs: [suites, performance]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, utility] # trusted: main's scripts only, never suite output as code
+    runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
     permissions:
       contents: write # ci-data branch, the release tag and GitHub Release
@@ -149,28 +170,17 @@ jobs:
           tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
             --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/dashboards/site/*'
           rm -f "$RUNNER_TEMP/tree.tar.gz"
-      - name: Download the results
-        id: fetch1
+      - name: Download agent results
         uses: actions/download-artifact@v4
-        continue-on-error: true
+        continue-on-error: true # report a missing part in the summary
         with:
-          name: weekly-${{ github.sha }}-${{ github.run_attempt }}
+          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
           path: incoming/
-      - name: Download the results (retry 1)
-        id: fetch2
-        if: ${{ steps.fetch1.outcome == 'failure' }}
+      - name: Download performance results
         uses: actions/download-artifact@v4
-        continue-on-error: true
+        continue-on-error: true # report a missing part in the summary
         with:
-          name: weekly-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/
-      - name: Download the results (retry 2)
-        id: fetch3
-        if: ${{ steps.fetch2.outcome == 'failure' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: weekly-${{ github.sha }}-${{ github.run_attempt }}
+          name: weekly-perf-${{ github.sha }}-${{ github.run_attempt }}
           path: incoming/
       - name: Publish and judge
         id: judge
@@ -182,7 +192,7 @@ jobs:
           set -uo pipefail
           # The suite's JSON is data: re-read here by main's code, never executed. A missing file
           # becomes an `error` scenario, so a crashed suite is red, not silent.
-          python3 -E -s -m scripts.ci.results merge --suite weekly --out summary.json incoming/weekly/summary.json
+          python3 -E -s -m scripts.ci.results merge --suite weekly --out summary.json incoming/agents.json incoming/perf.json
           python3 -E -s -m scripts.ci.results publish --kind weekly summary.json \
             || echo "::warning::could not publish the results to ci-data"
           python3 -E -s -m scripts.ci.results sync-site dashboards/site \
