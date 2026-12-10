@@ -24,7 +24,7 @@ All checks below are enabled and follow this contract. Checks marked required ap
 | --- | --- | --- | --- | --- | --- | --- |
 | `1 · PR Routing` | 1 | Commit status written by the hosted merge gate | Reports whether the PR can proceed automatically or needs owner review | No, reports only | – | Enabled |
 | `1 · Protected Changes` | 1 | Same as above | Fails for changes to protected paths, deleted tests, or new skip or xfail markers. The owner can clear it with `ready` | No, reports only | – | Enabled |
-| `1 · Automation Limits` | 1 | Same as above | Fails if the PR changes more than 300 files, has an untrusted author, or has exhausted its review reruns | No, reports only | – | Enabled |
+| `1 · Automation Limits` | 1 | Same as above | Fails if the PR changes 300 files or more or has exhausted its review reruns | No, reports only | – | Enabled |
 | `1 · Linked Issue` | 1 | Same as above | Fails if the title or body lacks a reference to an issue in this repository (`#N` or `Jianyu010/TeamUp#N`). References to PRs do not count. The gate blocks the merge unless the owner applies `ready` | No, enforced by the gate | – | Enabled |
 | `3 · Review Findings` | 3 | Same as above | Fails if any P0 or P1 finding remains unresolved or any P2 finding goes unanswered, as described under AI review findings below. Stays pending until the current head has been reviewed | No, enforced by the gate | – | Enabled |
 | `2 · Type Check` | 2 | `ubuntu-24.04` | `uv run --no-sync mypy` uses `[tool.mypy]` in the root `pyproject.toml` and covers `server/src`, `client/shared/src`, and `plugin/mcp/src` | Yes | `gate/type-check-failed` | Enabled |
