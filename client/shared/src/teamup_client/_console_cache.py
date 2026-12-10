@@ -251,10 +251,14 @@ class ConsoleCache:
             self._db.execute(
                 "INSERT INTO chat_scopes VALUES (?, ?, ?)", (path, query, json.dumps(chat_scope)),
             )
+        # Task continuations have a leading after parameter in the canonical query.
+        # Keep a usable prefix without letting a backlog evict other saved views.
         self._db.execute(
             """DELETE FROM views WHERE rowid IN (
                 SELECT rowid FROM views WHERE path != '/api/workspace'
-                ORDER BY rowid DESC LIMIT -1 OFFSET ?
+                ORDER BY CASE WHEN path = '/api/tasks' AND query GLOB 'after=*'
+                    THEN CAST(substr(query, 7) AS INTEGER) ELSE 0 END,
+                    rowid DESC LIMIT -1 OFFSET ?
             )""",
             (MAX_PAGES,),
         )
