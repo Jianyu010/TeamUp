@@ -1,23 +1,15 @@
-"""Ensure hosted jobs cannot drift back onto the model runners."""
+"""Ensure public workflows cannot target hp-laptop's model runners."""
 
-import re
 from pathlib import Path
 
-WORKFLOWS = Path(".github/workflows")
 
-
-def test_only_model_jobs_use_self_hosted_runners():
-    self_hosted = set()
-    for workflow in WORKFLOWS.glob("*.yml"):
-        job = ""
-        for line in workflow.read_text().splitlines():
-            match = re.fullmatch(r"  ([\w-]+):", line)
-            if match:
-                job = match[1]
-            if line.startswith("    runs-on:") and "self-hosted" in line:
-                self_hosted.add((workflow.name, job))
-    assert self_hosted == {
-        ("issues.yml", "issue"),
-        ("opencode-review.yml", "review"),
-        ("weekly.yml", "suites"),
-    }
+def test_public_workflows_use_standard_hosted_runners():
+    workflows = Path(__file__).resolve().parents[3] / ".github" / "workflows"
+    targets = [
+        (workflow.name, line.split("#", 1)[0].strip())
+        for workflow in workflows.glob("*.yml")
+        for line in workflow.read_text().splitlines()
+        if line.lstrip().startswith("runs-on:")
+    ]
+    assert targets
+    assert all(target == "runs-on: ubuntu-24.04" for _, target in targets)

@@ -133,7 +133,13 @@ class FakeGitHub(GitHub):
                 raise urllib.error.HTTPError(path, 403, "Forbidden", Message(), None)
             sha = path.split("/")[2]
             pull = next(p for p in self.pulls.values() if p["head"]["sha"] == sha)
-            default = [{"context": "merge-gate", "state": pull["gate"]}]
+            default = [
+                {
+                    "context": "merge-gate",
+                    "state": pull["gate"],
+                    "description": pull.get("description"),
+                }
+            ]
             statuses = pull.get("statuses", default)
             return {"statuses": statuses}
         if path.startswith("/pulls/"):
@@ -154,6 +160,7 @@ class FakeGitHub(GitHub):
 def _api_pull(number: int, **extra: Any) -> dict[str, Any]:
     return {
         "number": number,
+        "author_association": "OWNER",
         "created_at": "2026-10-15T00:00:00Z",
         "draft": False,
         "labels": [{"name": n} for n in extra.pop("labels", ())],
@@ -543,3 +550,37 @@ def test_the_merger_reads_the_freeze_issue(
     out = capsys.readouterr().out
     assert "frozen (CI freeze: nightly is red)" in out
     assert "would merge #5" not in out
+
+
+@pytest.mark.parametrize(
+    ("labels", "description"),
+    [((), "automatic"), (("ready",), "automatic"), ((), ci_merge.OVERRIDE_SUCCESS)],
+)
+def test_outside_pr_cannot_merge_with_missing_or_previous_approval(labels, description):
+    gh = FakeGitHub(
+        [
+            _api_pull(
+                5,
+                labels=labels,
+                description=description,
+                author_association="CONTRIBUTOR",
+            )
+        ]
+    )
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED)
+    assert gh.writes == []
+
+
+def test_outside_pr_merges_with_current_maintainer_approval():
+    gh = FakeGitHub(
+        [
+            _api_pull(
+                5,
+                labels=("ready",),
+                description=ci_merge.OVERRIDE_SUCCESS,
+                author_association="CONTRIBUTOR",
+            )
+        ]
+    )
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED)
+    assert [write[1] for write in gh.writes] == ["/pulls/5/merge"]

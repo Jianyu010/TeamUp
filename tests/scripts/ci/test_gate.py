@@ -1334,6 +1334,14 @@ def test_an_outsiders_pr_gets_no_review_and_waits_for_a_maintainer() -> None:
     assert gh.dispatched == []
 
 
+def test_an_outsiders_asset_only_pr_needs_ready_after_ci() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    gh.review_list, gh.review_run_list = [], []
+    gh.paths = ["docs/assets/room-flow.png"]
+    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+    assert gh.dispatched == []
+
+
 def test_a_running_review_is_not_dispatched_again() -> None:
     gh = FakeGitHub()
     gh.review_list = []
@@ -1796,10 +1804,10 @@ def test_an_untrusted_author_fails_the_limits() -> None:
     )
 
 
-def test_an_untrusted_author_of_a_docs_only_pr_is_within_the_limits() -> None:
+def test_an_untrusted_author_of_a_docs_only_pr_still_needs_approval() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
     gh.paths = ["docs/assets/a.png"]
-    assert _l1(gh)[LIMITS][0] == "success"
+    assert _l1(gh)[LIMITS][0] == "failure"
 
 
 def test_exhausted_review_reruns_fail_the_limits() -> None:

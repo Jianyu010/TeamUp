@@ -53,7 +53,7 @@ Protected paths and required checks are listed in [`.github/ci/policy.json`](../
   - The PR links at least one issue. Editing the title or body triggers another evaluation. Removing the reference puts the gate back in pending.
   - No layer 1 routing check blocks the PR.
 - The hosted merge worker uses the `TEAMUP_MERGE_TOKEN` repository secret when configured and merges one PR at a time.
-- Only users with the admin or maintain role can add `ready`. Pushing new commits automatically removes the label.
+- A PR from an outside contributor always requires `ready`, including a PR eligible for the documentation-assets AI review exemption. Only users with the admin or maintain role can add `ready`. Pushing new commits automatically removes the label.
 - `pr/hold` blocks the PR until the label is removed.
 
 ### AI review findings
@@ -73,14 +73,13 @@ During a freeze, a PR can merge if it has `ready` or if it fixes an open freeze 
 
 ## Runners
 
-PR checks, the merge gate, nightly, weekly performance, dashboards, and release publishing run on standard GitHub-hosted Linux runners. The [runner cutover](hosted-runner-cutover.md) describes the transition of the model jobs to private workers.
+PR checks, the merge gate, nightly, weekly performance, dashboards, and release publishing run on standard GitHub-hosted Linux runners. The [runner cutover](hosted-runner-cutover.md) documents the private model worker's configuration and acceptance checks.
 
 | Runner | Jobs |
 | --- | --- |
 | Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, model-free performance, merge gate and queue, scheduling, releases, and reporting |
-| hp-laptop `ai-review` | OpenCode review |
-| hp-laptop `e2e` | Weekly real-agent scenarios |
-| hp-laptop `utility` | Issue triage with model auto-labeling |
+| Private hp-laptop `ai-review` | OpenCode review and issue label suggestions |
+| Private hp-laptop `e2e` | Weekly real-agent scenarios |
 
 The hosted PR jobs use a read-only token and no repository secrets. GitHub may require workflow approval for outside contributors. Model jobs use the local relay at `127.0.0.1:18081`. Their sandboxed runner homes have local tools, and the gateway credential stays with the relay.
 

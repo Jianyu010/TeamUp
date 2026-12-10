@@ -22,8 +22,10 @@ REPO=${TEAMUP_REPO:-Jianyu010/TeamUp}
 BASE=/home/jump/gh-runner
 APP=/home/jump/opencode-review
 SEED=$BASE/state/ppma-gate-1/home # a home with uv, Python 3.12 and the mirror's uv.toml
-PKG=$(ls "$BASE"/.cache/actions-runner-linux-x64-*.tar.gz | sort -V | tail -1)
+PKG=$(find "$BASE/.cache" -maxdepth 1 -type f -name 'actions-runner-linux-x64-*.tar.gz' | sort -V | tail -1)
+[[ -f $PKG ]] || { echo "missing the cached GitHub runner archive" >&2; exit 2; }
 TRANSITION=${TEAMUP_TRANSITION:-0}
+PREFIX=teamup
 
 IFS= read -r token
 [[ $token =~ ^[A-Z0-9]{20,64}$ ]] || { echo "stdin is not a runner registration token" >&2; exit 2; }
@@ -61,12 +63,17 @@ ROLES=(
   "linux-st-cross-03 code   -"
 )
 
+if [[ $REPO == Jianyu010/teamup-model-worker ]]; then
+  PREFIX=teamup-model
+  ROLES=("ai-review-01 review -" "ai-review-02 review -" "ai-review-03 review -" "e2e-01 e2e -")
+fi
+
 for row in "${ROLES[@]}"; do
   read -r name kind old <<<"$row"
   label=${name%-[0-9][0-9]}
   labels=$label
   [[ $TRANSITION == 1 && $old != - ]] && labels="$label,$old"
-  inst=teamup-$name
+  inst=$PREFIX-$name
   dir=$BASE/$inst
   home=$BASE/state/$inst/home
   if [[ -f $dir/.runner ]]; then

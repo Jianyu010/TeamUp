@@ -36,6 +36,18 @@
     "docs/assets/"
   ],
   "max_changed_files": 300,
+  "weekly_agent_scenarios": [
+    "WE-01",
+    "WE-02",
+    "WE-03",
+    "WE-04",
+    "WE-05",
+    "WE-06",
+    "WE-07",
+    "WE-08",
+    "WE-09",
+    "WE-10"
+  ],
   "freeze_label": "ci/freeze",
   "cadence": {
     "utc_offset_hours": 8,

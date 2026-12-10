@@ -24,88 +24,28 @@ permissions: {}
 
 jobs:
   suites:
-    name: 4 · Weekly
-    if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, e2e]
-    timeout-minutes: 175
+    name: 4 · Weekly Real Agents
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
     permissions:
       contents: read
-    env:
-      UV_PYTHON_DOWNLOADS: never
-      UV_DEFAULT_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple
-      TEAMUP_SHA: ${{ github.sha }}
-      TEAMUP_HOST: hp-laptop
-      TEAMUP_RESULTS_DIR: results
     steps:
-      - name: Fetch main (API tarball, no git)
-        timeout-minutes: 5
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect the private real-agent verdict
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner
-          rm -f "$RUNNER_TEMP/tree.tar.gz"
-      - name: Build version
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: echo "TEAMUP_VERSION=$(python3 -E -s -m scripts.ci.version --sha "$GITHUB_SHA")" >> "$GITHUB_ENV"
-      - name: Prepare a disposable scenario directory
-        run: |
-          scenario_dir=$(mktemp -d /tmp/tu-ci-XXXXXX)
-          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
-      - name: Python environment (uv, locked, through the mirror)
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          sed -i 's#https://pypi.org/simple#https://pypi.tuna.tsinghua.edu.cn/simple#g; s#https://files.pythonhosted.org/packages/#https://pypi.tuna.tsinghua.edu.cn/packages/#g' uv.lock
-          uv sync --frozen --all-packages --python 3.12 2>&1 | tail -3
-      - name: Agent scenarios (WE)
-        timeout-minutes: 95
-        continue-on-error: true
-        run: uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json 2>&1 | tail -60
-      - name: Clean up scenario databases and browser profiles
-        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
-        run: |
-          case "$TEAMUP_SCENARIO_TMPDIR" in
-            /tmp/tu-ci-??????) rm -rf -- "$TEAMUP_SCENARIO_TMPDIR" ;;
-            *) exit 1 ;;
-          esac
-      - name: Keep the results
-        id: keep1
-        if: ${{ always() }}
-        continue-on-error: true # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
+          TEAMUP_SHA: ${{ github.sha }}
+          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
+        run: python3 -E -s -m scripts.ci.model_worker weekly
+      - name: Keep the agent results
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/weekly/agents.json
+          name: weekly-agents-${{ github.sha }}
+          path: agents.json
           retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-      - name: Keep the results (retry 1)
-        id: keep2
-        if: ${{ always() && steps.keep1.outcome == 'failure' }}
-        continue-on-error: true # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
-        uses: actions/upload-artifact@v4
-        with:
-          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/weekly/agents.json
-          retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-      - name: Keep the results (retry 2)
-        id: keep3
-        if: ${{ always() && steps.keep2.outcome == 'failure' }}
-        continue-on-error: false # hp-laptop's link to GitHub drops; finalize fails with ECONNRESET
-        uses: actions/upload-artifact@v4
-        with:
-          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/weekly/agents.json
-          retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: error
           overwrite: true
 
   performance:
@@ -137,15 +77,17 @@ jobs:
           .venv/bin/python -m playwright install --with-deps --only-shell chromium
       - name: Large-scale model-free pressure and recovery
         timeout-minutes: 55
+        continue-on-error: true # the checked-in report judges the written scenario verdicts
         run: uv run --no-sync python -m tests.scenarios.perf --suite weekly
       - name: Keep the performance results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-perf-${{ github.sha }}-${{ github.run_attempt }}
+          name: weekly-perf-${{ github.sha }}
           path: results/weekly/perf.json
           retention-days: 90
           if-no-files-found: error
+          overwrite: true
 
   report:
     name: 4 · Weekly Report
@@ -170,17 +112,21 @@ jobs:
           tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
             --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/dashboards/site/*'
           rm -f "$RUNNER_TEMP/tree.tar.gz"
+      # Artifact names remain stable across a rerun of only one lane. A failed lane's
+      # prior artifact is ineligible even if it is still stored in the same workflow run.
       - name: Download agent results
+        if: needs.suites.result == 'success'
         uses: actions/download-artifact@v4
         continue-on-error: true # report a missing part in the summary
         with:
-          name: weekly-agents-${{ github.sha }}-${{ github.run_attempt }}
+          name: weekly-agents-${{ github.sha }}
           path: incoming/
       - name: Download performance results
+        if: needs.performance.result == 'success'
         uses: actions/download-artifact@v4
         continue-on-error: true # report a missing part in the summary
         with:
-          name: weekly-perf-${{ github.sha }}-${{ github.run_attempt }}
+          name: weekly-perf-${{ github.sha }}
           path: incoming/
       - name: Publish and judge
         id: judge

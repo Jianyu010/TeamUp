@@ -785,7 +785,7 @@ def layer1_verdicts(
     limits: list[str] = []
     if len(entries) >= limit:
         limits.append(f"the PR changes {len(entries)} files or more (limit {limit})")
-    if not exempt and str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
+    if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
         limits.append("the author is not trusted, so no review is dispatched")
     if (
         not exempt
@@ -1172,6 +1172,8 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)
+    if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
+        return problems + [UNTRUSTED]
     policy = load_policy()
     entries = _file_entries(gh, number)
     problems += routing_problems(entries, policy)

@@ -7,7 +7,7 @@
 #                 Repository variable AUTOLABEL_MODE: apply (default) | suggest | off.
 #   3. lint     – a missing type/source/priority adds status/triage and one comment; a pass clears it.
 # Any later label change runs only the lint. Every step runs main's scripts on the trusted
-# utility runner; the issue text reaches only the model, as data, and only the issue number
+# hosted runner; the issue text reaches the private model worker as data, and only the issue number
 # passes through the shell. Labels written with the workflow token start no workflow.
 # Re-run by hand: gh workflow run issues.yml -f issue=<n>
 name: Issues
@@ -28,14 +28,14 @@ on:
 permissions: {}
 
 env:
-  FETCH: scripts/ci/gate.py scripts/ci/labels.py scripts/ci/autolabel.py .github/ci/policy.json docs/ci/labeling.md
+  FETCH: scripts/ci/gate.py scripts/ci/labels.py scripts/ci/autolabel.py scripts/ci/model_worker.py .github/ci/policy.json docs/ci/labeling.md
 
 jobs:
   issue:
     name: Issue Labels
     if: ${{ github.event_name != 'push' }}
-    runs-on: [self-hosted, utility]
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     concurrency:
       group: issue-${{ github.event.issue.number || inputs.issue }}
       cancel-in-progress: false
@@ -64,16 +64,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           ISSUE: ${{ github.event.issue.number || inputs.issue }}
         run: python3 -E -s -m scripts.ci.labels triage --issue "$ISSUE"
-      - name: Auto-label (model on hp-laptop)
+      - name: Auto-label with the private model worker
         if: ${{ (github.event.action == 'opened' || github.event_name == 'workflow_dispatch') && vars.AUTOLABEL_MODE != 'off' }}
         continue-on-error: true # a slow or spent gateway leaves status/triage for a human
-        timeout-minutes: 6
+        timeout-minutes: 8
         working-directory: ${{ runner.temp }}/issues
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ISSUE: ${{ github.event.issue.number || inputs.issue }}
           AUTOLABEL_MODE: ${{ vars.AUTOLABEL_MODE || 'apply' }}
-          AUTOLABEL_BASE_URL: ${{ vars.AUTOLABEL_BASE_URL || 'http://127.0.0.1:18081/v1' }}
+          AUTOLABEL_BASE_URL: ${{ vars.AUTOLABEL_BASE_URL }}
+          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
+          AUTOLABEL_USE_WORKER: 'true'
           AUTOLABEL_MODEL: ${{ vars.AUTOLABEL_MODEL || 'DeepSeek-V4.1-Flash-1017' }}
         run: python3 -E -s -m scripts.ci.autolabel --issue "$ISSUE"
       - name: Lint the labels
