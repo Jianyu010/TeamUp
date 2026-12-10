@@ -66,6 +66,7 @@ export function taskPanel(context) {
   let finished = false;
   let sequence = 0;
   let signature = "";
+  let complete = false;
   let busy = false;
   let pending = false;
   let nextPoll = 0;
@@ -75,6 +76,7 @@ export function taskPanel(context) {
     finished = false;
     archive.setAttribute("aria-pressed", "false");
     signature = "";
+    complete = false;
     busy = false;
     pending = false;
     nextPoll = 0;
@@ -86,8 +88,8 @@ export function taskPanel(context) {
     status.textContent = "";
   }
 
-  async function refresh({force = false, revalidate = false} = {}) {
-    if (!context.active() || (!force && (busy || pending || performance.now() < nextPoll
+  async function refresh({force = false, revalidate = false, background = false} = {}) {
+    if (!context.active() || (!force && (busy || pending || (background && performance.now() < nextPoll)
         || document.activeElement?.matches("#task-board textarea")))) return;
     const room = context.room();
     const view = finished ? "finished" : "open";
@@ -117,7 +119,8 @@ export function taskPanel(context) {
         if (pageCount === 1 && next !== null && !signature && !revalidate) {
           paint(items);
         }
-        if (next !== null && next === after) {
+        if (next !== null && (typeof next !== "string" || !/^[1-9][0-9]*$/.test(next)
+            || BigInt(next) <= BigInt(after ?? "0"))) {
           problem = "unavailable";
           break;
         }
@@ -129,9 +132,12 @@ export function taskPanel(context) {
       if (request === sequence) pending = false;
     }
     if (request !== sequence || room !== context.room() || !context.active()) return;
+    // Keep small boards on the Workspace cadence and space out large idle scans.
+    nextPoll = context.readOnly?.() ? 0 : performance.now() + Math.min(30_000, pageCount * 500);
     const incomplete = problem === "unavailable" && next !== null && !revalidate && context.readOnly?.();
     if (incomplete) problem = undefined;
     if (problem === "unavailable" && signature) {
+      if (!complete && !revalidate && items.length) paint(items);
       lanes.dataset.stale = "true";
       status.textContent = "Showing last loaded tasks · Refresh delayed";
       return false;
@@ -140,14 +146,14 @@ export function taskPanel(context) {
     if (problem) {
       lanes.replaceChildren();
       signature = "";
+      complete = false;
       status.textContent = problem === "board_ack_required"
         ? errors[problem] : "Room tasks are unavailable to your current sessions.";
       return problem !== "unavailable";
     }
-    // Keep small boards on the Workspace cadence and space out large idle scans.
-    nextPoll = context.readOnly?.() ? 0 : performance.now() + Math.min(30_000, pageCount * 500);
     if (!busy) status.textContent = incomplete ? "Showing saved tasks · List incomplete" : "";
-    paint(items, force);
+    if (!incomplete || !complete) paint(items, force);
+    if (!incomplete) complete = true;
     return true;
   }
 
@@ -165,6 +171,7 @@ export function taskPanel(context) {
   function changeActor({revalidate = false} = {}) {
     lanes.replaceChildren();
     signature = "";
+    complete = false;
     status.textContent = "";
     return refresh({force: true, revalidate});
   }
@@ -408,6 +415,7 @@ export function taskPanel(context) {
   archive.addEventListener("click", () => {
     finished = !finished;
     signature = "";
+    complete = false;
     lanes.replaceChildren();
     archive.setAttribute("aria-pressed", String(finished));
     refresh({force: true});

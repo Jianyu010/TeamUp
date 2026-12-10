@@ -675,8 +675,10 @@ async function saveViewedChat() {
   }
 }
 
-function refreshRoomView({revalidate = false, entering = false} = {}) {
-  if (state.roomView === "tasks") return tasks.refresh({force: revalidate || entering, revalidate});
+function refreshRoomView({revalidate = false, entering = false, background = false} = {}) {
+  if (state.roomView === "tasks") {
+    return tasks.refresh({force: revalidate || entering, revalidate, background});
+  }
   if (state.roomView === "focus") return focused.refresh();
   const join = activeRoom()?.memberships.find(({session}) => session === state.reader);
   if (warmRooms() && join && !acknowledged(join)) {
@@ -1421,7 +1423,7 @@ async function refreshVersions() {
   if (!stage.hidden) versionsTimer = setTimeout(refreshVersions, refreshInterval);
 }
 
-function applyWorkspace(snapshot, {revalidate = false} = {}) {
+function applyWorkspace(snapshot, {revalidate = false, background = false} = {}) {
   let taskRead;
   const changed = JSON.stringify(snapshot) !== JSON.stringify(state.workspace);
   const oldReader = state.reader;
@@ -1482,7 +1484,7 @@ function applyWorkspace(snapshot, {revalidate = false} = {}) {
       refreshRoomRoster();
       boardPanel.refresh();
     }
-    return taskRead ?? refreshRoomView({revalidate});
+    return taskRead ?? refreshRoomView({revalidate, background});
   }
 }
 
@@ -1808,7 +1810,7 @@ async function refresh({poll = false} = {}) {
       if (snapshot.connection === "live") choosingSignIn = false;
       showConnection(finishingUpdate ? {...snapshot, connection: "updating"} : snapshot);
       displayWorkspace();
-      const visibleRead = applyWorkspace(snapshot, {revalidate: finishingUpdate});
+      const visibleRead = applyWorkspace(snapshot, {revalidate: finishingUpdate, background: poll});
       if (finishingUpdate) {
         const pane = visiblePane();
         const requiresFreshRead = state.page === "room" && state.reader && state.roomView !== "focus";

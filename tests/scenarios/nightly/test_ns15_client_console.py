@@ -675,12 +675,27 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
             pending.append(route)
 
         page.route(re.compile(r"/api/tasks\?.*\bafter=30(?:&|$)"), hold_second_page, times=1)
+
+        def return_backwards_cursor(route):
+            response = route.fetch()
+            route.fulfill(response=response, json=response.json() | {"next_after": "30"})
+
+        page.route(
+            re.compile(r"/api/tasks\?.*\bafter=60(?:&|$)"), return_backwards_cursor, times=1,
+        )
         page.goto(url, wait_until="domcontentloaded")
         page.locator(f'#rooms button[data-room="{room}"]').dblclick()
         page.get_by_role("button", name="Tasks", exact=True).click()
         expect(page.get_by_text("Available backlog 0001", exact=True)).to_be_visible()
         expect(page.locator("#task-status")).to_have_text("Loading tasks…")
         pending.pop().continue_()
+        expect(page.locator("#task-status")).to_have_text(
+            "Showing last loaded tasks · Refresh delayed",
+        )
+        expect(page.get_by_role("region", name="Available tasks").get_by_role("heading")).to_have_text(
+            "Available (90)",
+        )
+        page.get_by_role("button", name="Tasks", exact=True).click()
 
         archive = page.get_by_role("button", name="Finished", exact=True)
         for lane in ("Available", "Taken", "Ongoing"):
