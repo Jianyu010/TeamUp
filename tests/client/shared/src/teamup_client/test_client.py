@@ -57,6 +57,8 @@ RECORDER = (
     "sys.exit(int(sys.argv[2] == 'fail mentioned you'))\n"
 )
 
+from tests._source import CLIENT_PYTHONPATH
+
 
 def recorder(path):
     return [sys.executable, "-c", RECORDER, str(path)]
@@ -315,7 +317,7 @@ async def gateway():
 async def cli(*args, env=None, stderr=asyncio.subprocess.PIPE):
     env = {
         **(os.environ if env is None else env),
-        "PYTHONPATH": str(Path(__file__).resolve().parents[5] / "client/shared/src"),
+        "PYTHONPATH": CLIENT_PYTHONPATH,
     }
     return await asyncio.create_subprocess_exec(
         *CLI,
@@ -1017,6 +1019,13 @@ def mention_event(event_id, message_id, text="Please review the schema"):
     }
 
 
+def test_macos_default_dm_notifier_is_separate_from_room_alerts():
+    from teamup_client._desktop import default_command, default_dm_command
+
+    assert default_command("darwin") == ()
+    assert default_dm_command("darwin")[0] == "/usr/bin/osascript"
+
+
 @pytest.mark.macos
 def test_macos_does_not_select_osascript_by_default(monkeypatch, tmp_path):
     from teamup_client._desktop import default_command
@@ -1502,7 +1511,7 @@ def test_unsettled_submission_is_never_resent():
 
 
 def test_codex_driver_runs_the_cli_by_argv_and_maps_its_exit(monkeypatch):
-    from teamup_client import _harness
+    from teamup_harnesses import codex
 
     thread = "00000000-0000-4000-8000-0000000000aa"
     with tempfile.TemporaryDirectory() as directory:
@@ -1516,7 +1525,7 @@ def test_codex_driver_runs_the_cli_by_argv_and_maps_its_exit(monkeypatch):
 
         def submit(delay, code, address=thread, text="$(touch x) -- 'hi'"):
             command = (sys.executable, "-c", script, str(log), delay, code)
-            return asyncio.run(_harness.submit_codex(command, address, None, text))
+            return asyncio.run(codex.submit_codex(command, address, None, text))
 
         assert submit("0", "0") is True
         assert json.loads(log.read_text()) == [
@@ -1537,22 +1546,22 @@ def test_codex_driver_runs_the_cli_by_argv_and_maps_its_exit(monkeypatch):
         assert submit("0", "0", address="--help") is False
         assert submit("0", "0", address="my session") is False
         assert not log.exists()
-        assert asyncio.run(_harness.submit_codex((), thread, None, "x")) is False
+        assert asyncio.run(codex.submit_codex((), thread, None, "x")) is False
         assert (
             asyncio.run(
-                _harness.submit_codex((f"{directory}/missing",), thread, None, "x")
+                codex.submit_codex((f"{directory}/missing",), thread, None, "x")
             )
             is False
         )
         # A CLI that does not exit in time is killed; the result is unknown.
-        monkeypatch.setattr(_harness, "CODEX_TIMEOUT", 0.5)
+        monkeypatch.setattr(codex, "CODEX_TIMEOUT", 0.5)
         started = time.monotonic()
         assert submit("30", "0") is None
         assert time.monotonic() - started < 5
 
 
 def test_cancelled_codex_submission_kills_the_cli():
-    from teamup_client import _harness
+    from teamup_harnesses import codex
 
     thread = "00000000-0000-4000-8000-0000000000aa"
     with tempfile.TemporaryDirectory() as directory:
@@ -1566,7 +1575,7 @@ def test_cancelled_codex_submission_kills_the_cli():
         async def run():
             command = (sys.executable, "-c", script, str(pid_file))
             task = asyncio.create_task(
-                _harness.submit_codex(command, thread, None, "x")
+                codex.submit_codex(command, thread, None, "x")
             )
             async with asyncio.timeout(5):
                 while not pid_file.exists() or not pid_file.read_text():
@@ -1583,20 +1592,20 @@ def test_cancelled_codex_submission_kills_the_cli():
 
 
 def test_linux_codex_command_defaults_to_path_lookup(monkeypatch):
-    from teamup_client import _harness
+    from teamup_harnesses import codex
 
-    monkeypatch.setattr(_harness.os, "access", lambda path, mode: True)
-    assert _harness.default_codex_command("linux") == ()
+    monkeypatch.setattr(codex.os, "access", lambda path, mode: True)
+    assert codex.default_codex_command("linux") == ()
 
 
 @pytest.mark.macos
 def test_codex_command_defaults_to_the_bundled_cli_only_on_macos(monkeypatch):
-    from teamup_client import _harness
+    from teamup_harnesses import codex
 
-    monkeypatch.setattr(_harness.os, "access", lambda path, mode: True)
-    assert _harness.default_codex_command("darwin") == (str(_harness.BUNDLED_CODEX),)
-    monkeypatch.setattr(_harness.os, "access", lambda path, mode: False)
-    assert _harness.default_codex_command("darwin") == ()
+    monkeypatch.setattr(codex.os, "access", lambda path, mode: True)
+    assert codex.default_codex_command("darwin") == (str(codex.BUNDLED_CODEX),)
+    monkeypatch.setattr(codex.os, "access", lambda path, mode: False)
+    assert codex.default_codex_command("darwin") == ()
 
 
 @pytest.mark.parametrize("command", ["codex", [1], ["co\0dex"], None])
@@ -1637,6 +1646,33 @@ def test_dm_notices_never_enter_the_mention_delivery_pipeline():
     store.abandon_submitting("s")
     store.abandon_unsettled("s")
     assert store.page("s", 0, 50) == [dm_notice]
+
+
+def test_allowed_dm_notice_queues_body_free_delivery_once():
+    import sqlite3
+
+    from teamup_client._notices import NoticeStore
+
+    connection = sqlite3.connect(":memory:")
+    store = NoticeStore(connection)
+    notice = {
+        "event_id": 1, "kind": "dm", "dm_id": DM, "message_id": 2,
+        "sender_member_id": MEMBERS[1],
+    }
+    assert store.record("s", notice, epoch=3, deliver_dm=True)
+    assert not store.record("s", notice, epoch=3, deliver_dm=True)
+    assert store.next_pending("s") == notice
+    assert store.undecided("s", epoch=2) == []
+    assert store.undecided("s", epoch=3) == [notice]
+    store.begin_attempt("s", 1, kind="dm")
+    store.settle("s", 1, True, kind="dm")
+    store.set_harness_state("s", 1, "submitted", epoch=3, kind="dm")
+
+    reopened = NoticeStore(connection)
+    assert reopened.next_pending("s") is None
+    assert reopened.undecided("s", epoch=3) == []
+    assert reopened.page("s", 0, 10) == [notice]
+    assert reopened.unread("s") == 0
 
 
 def test_dm_notices_stay_out_of_desktop_wake_and_mention_counts():

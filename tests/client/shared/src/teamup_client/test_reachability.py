@@ -7,7 +7,6 @@ import pytest
 from teamup_client import _coordinator
 from teamup_client._binding_types import Lease
 from teamup_client._config import Binding, owner_key
-from teamup_client._harness import drivers
 from teamup_client._notices import open_store
 from teamup_client._reachability import (
     FAILURE_WINDOW_SECONDS,
@@ -17,6 +16,7 @@ from teamup_client._reachability import (
 )
 from teamup_client.ipc import ClientError
 from teamup_client.main import build_coordinator
+from teamup_harnesses import drivers
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
@@ -153,7 +153,7 @@ def test_failing_needs_the_last_three_attempts_failed_within_thirty_minutes():
 
 def test_missing_codex_command_means_no_codex_driver():
     assert set(drivers(())) == {"claude-code"}
-    assert set(drivers(("codex",))) == {"claude-code", "codex", "codex-notice"}
+    assert set(drivers(("codex",))) == {"claude-code", "codex"}
 
 
 def test_coordinator_reports_each_state_for_the_session(tmp_path):

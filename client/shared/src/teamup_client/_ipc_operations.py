@@ -104,6 +104,9 @@ OPERATIONS = {
     "retire_identity": Operation("POST", "/members/me/retire"),
     "find_members": Operation("GET", "/members", optional={"q": SEARCH}),
     "list_rooms": Operation("GET", "/rooms"),
+    "list_joinable_rooms": Operation(
+        "GET", "/room-directory", optional={"after": is_uuid, "limit": LIMIT}
+    ),
     "list_archived_rooms": Operation(
         "GET", "/rooms/archive", optional={"after": is_uuid, "limit": LIMIT}
     ),
@@ -256,6 +259,7 @@ OWNER_OPERATIONS = {
         }
     ),
     "set_wake": Operation(required={**IDENTITY, "rooms": _uuids, "senders": _uuids}),
+    "set_dm_wake": Operation(required={**IDENTITY, "senders": _uuids}),
     "leave_session_room": Operation(required={**IDENTITY, **ROOM}),
     "retire_session": Operation(required=IDENTITY),
     "release_session": Operation(required=IDENTITY, optional={"owner_override": _boolean}),

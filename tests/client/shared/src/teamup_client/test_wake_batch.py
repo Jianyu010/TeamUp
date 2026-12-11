@@ -1,6 +1,6 @@
 import pytest
 from teamup_client import _notices, _wake_batch
-from teamup_client._harness import CodexObservation
+from teamup_client.wake_driver import WakeObservation
 
 
 def render_prefix(mentions):
@@ -93,21 +93,21 @@ def test_limits_select_a_prefix_and_send_large_single_message_whole():
 def test_batch_journal_keeps_exact_old_and_new_manifests_across_restart(tmp_path):
     path = tmp_path / "client.sock"
     with _notices.open_store(path) as notices:
-        slot = notices.begin_codex_slot(
+        slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 41, True, ((41,), "first")
         )
         assert slot is not None
-        slot = notices.confirm_codex_batch("thread", slot, "queued", "submission")
+        slot = notices.confirm_batch("thread", slot, "queued", "submission")
         assert slot is not None
-        candidate = notices.stage_codex_batch("thread", slot, (41, 45), "second")
+        candidate = notices.stage_batch("thread", slot, (41, 45), "second")
         assert candidate is not None
     with _notices.open_store(path) as notices:
-        current = notices.codex_slot("thread")
+        current = notices.dispatch_slot("thread")
         assert current is not None and current.batch_revision == 2
         assert current.confirmed == ((41,), "first")
         assert current.candidate == ((41, 45), "second")
-        notices.clear_codex_slot("thread", current, "submitted")
-        next_slot = notices.begin_codex_slot(
+        notices.clear_dispatch_slot("thread", current, "submitted")
+        next_slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 45, True, ((45,), "tail")
         )
         assert next_slot is not None and next_slot.attempt == slot.attempt + 1
@@ -129,8 +129,8 @@ def test_steer_wins_lost_update_and_only_the_appended_tail_remains_pending(tmp_p
 
     async def inspect(address, marker, submission_id, *, retract):
         if extra_lf:
-            return CodexObservation("completed", "old-plus-lf", digest_without_final_lf="old-input")
-        return CodexObservation("completed", "old-input")
+            return WakeObservation("completed", "old-plus-lf", digest_without_final_lf="old-input")
+        return WakeObservation("completed", "old-input")
 
     target = WakeTarget(
         ("install", "thread"),
@@ -155,13 +155,13 @@ def test_steer_wins_lost_update_and_only_the_appended_tail_remains_pending(tmp_p
                 },
                 epoch=2,
             )
-        slot = notices.begin_codex_slot(
+        slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 41, True, ((41,), "old-input")
         )
-        slot = notices.confirm_codex_batch("thread", slot, "queued", "submission")
-        slot = notices.stage_codex_batch("thread", slot, (41, 45), "new-input")
-        assert notices.mark_codex_batch_writing("thread", slot)
-        slot = notices.codex_slot("thread")
+        slot = notices.confirm_batch("thread", slot, "queued", "submission")
+        slot = notices.stage_batch("thread", slot, (41, 45), "new-input")
+        assert notices.mark_batch_writing("thread", slot)
+        slot = notices.dispatch_slot("thread")
         manager = DeliveryManager(
             SimpleNamespace(),
             SimpleNamespace(request=request),
@@ -191,7 +191,7 @@ def test_restart_drops_unsent_candidate_but_preserves_its_revision(tmp_path):
     from teamup_client._delivery import DeliveryManager
 
     async def inspect(*args, **kwargs):
-        return CodexObservation("queued", "old", "submission")
+        return WakeObservation("queued", "old", "submission")
 
     target = WakeTarget(
         ("install", "thread"),
@@ -206,11 +206,11 @@ def test_restart_drops_unsent_candidate_but_preserves_its_revision(tmp_path):
     )
     path = tmp_path / "client.sock"
     with _notices.open_store(path) as notices:
-        slot = notices.begin_codex_slot(
+        slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 41, True, ((41,), "old")
         )
-        slot = notices.confirm_codex_batch("thread", slot, "queued", "submission")
-        notices.stage_codex_batch("thread", slot, (41, 45), "candidate")
+        slot = notices.confirm_batch("thread", slot, "queued", "submission")
+        notices.stage_batch("thread", slot, (41, 45), "candidate")
     with _notices.open_store(path) as notices:
         manager = DeliveryManager(
             SimpleNamespace(),
@@ -220,11 +220,11 @@ def test_restart_drops_unsent_candidate_but_preserves_its_revision(tmp_path):
             None,
             {"codex": SimpleNamespace(inspect_batch=inspect)},
         )
-        slot = notices.codex_slot("thread")
+        slot = notices.dispatch_slot("thread")
         assert asyncio.run(manager._reconcile_slot(target, slot))
-        current = notices.codex_slot("thread")
+        current = notices.dispatch_slot("thread")
         assert current.candidate is None and current.batch_revision == 2
-        new_candidate = notices.stage_codex_batch(
+        new_candidate = notices.stage_batch(
             "thread", current, (41, 45), "candidate"
         )
         assert new_candidate is not None and new_candidate.batch_revision == 3
@@ -238,7 +238,7 @@ def test_lost_add_receipt_recovers_queue_id_and_exact_batch(tmp_path):
     from teamup_client._delivery import DeliveryManager
 
     async def inspect(*args, **kwargs):
-        return CodexObservation("queued", "actual-input", "discovered-submission")
+        return WakeObservation("queued", "actual-input", "discovered-submission")
 
     target = WakeTarget(
         ("install", "thread"),
@@ -252,10 +252,10 @@ def test_lost_add_receipt_recovers_queue_id_and_exact_batch(tmp_path):
         "codex",
     )
     with _notices.open_store(tmp_path / "client.sock") as notices:
-        slot = notices.begin_codex_slot(
+        slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 41, True, ((41, 45), "actual-input")
         )
-        notices.update_codex_slot("thread", slot, "submitting")
+        notices.update_dispatch_slot("thread", slot, "submitting")
         manager = DeliveryManager(
             SimpleNamespace(),
             None,
@@ -265,9 +265,9 @@ def test_lost_add_receipt_recovers_queue_id_and_exact_batch(tmp_path):
             {"codex": SimpleNamespace(inspect_batch=inspect)},
         )
         assert asyncio.run(
-            manager._reconcile_slot(target, notices.codex_slot("thread"))
+            manager._reconcile_slot(target, notices.dispatch_slot("thread"))
         )
-        recovered = notices.codex_slot("thread")
+        recovered = notices.dispatch_slot("thread")
         assert recovered.confirmed == ((41, 45), "actual-input")
         assert recovered.candidate is None
         assert recovered.submission_id == "discovered-submission"
@@ -311,10 +311,10 @@ def test_payload_limit_can_flush_a_partial_geometric_step(tmp_path):
             }
             notices.record("scope", row, epoch=2)
             rows.append(row)
-        slot = notices.begin_codex_slot(
+        slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 1, True, ((1, 2, 3, 4), "old")
         )
-        notices.confirm_codex_batch("thread", slot, "queued", "submission")
+        notices.confirm_batch("thread", slot, "queued", "submission")
         worker = DeliveryManager(
             bindings,
             SimpleNamespace(request=request),
@@ -331,7 +331,7 @@ def test_payload_limit_can_flush_a_partial_geometric_step(tmp_path):
         worker._prepare_mention = prepare
         asyncio.run(worker._grow_queued_batch(SimpleNamespace(), target, rows[4:]))
         assert calls[0]["event_ids"] == [1, 2, 3, 4, 5]
-        assert notices.codex_slot("thread").batch_sealed
+        assert notices.dispatch_slot("thread").batch_sealed
         assert [n["event_id"] for n in notices.undecided("scope", epoch=2)] == [6]
 
 
@@ -349,7 +349,7 @@ def test_update_probe_failure_leaves_candidate_safe_to_retry(tmp_path):
         return "ambiguous"  # The adapter never reached its final pre-write callback.
 
     async def inspect(*args, **kwargs):
-        return CodexObservation("queued", "original-payload", "submission")
+        return WakeObservation("queued", "original-payload", "submission")
 
     lease = Lease("codex", "thread")
     target = WakeTarget(
@@ -375,10 +375,10 @@ def test_update_probe_failure_leaves_candidate_safe_to_retry(tmp_path):
         ]
         for notice in rows:
             notices.record("scope", notice, epoch=2)
-        slot = notices.begin_codex_slot(
+        slot = notices.begin_dispatch_slot(
             "thread", "scope", 2, "mention-batch", 1, True, ((1,), "original-payload")
         )
-        notices.confirm_codex_batch("thread", slot, "queued", "submission")
+        notices.confirm_batch("thread", slot, "queued", "submission")
         worker = DeliveryManager(
             bindings,
             SimpleNamespace(request=reserve),
@@ -395,10 +395,10 @@ def test_update_probe_failure_leaves_candidate_safe_to_retry(tmp_path):
 
         async def race():
             await worker._grow_queued_batch(SimpleNamespace(), target, rows[1:])
-            current = notices.codex_slot("thread")
+            current = notices.dispatch_slot("thread")
             assert current.candidate is not None and not current.candidate_writing
             assert await worker._reconcile_slot(target, current)
-            assert notices.codex_slot("thread").candidate is None
+            assert notices.dispatch_slot("thread").candidate is None
 
         asyncio.run(race())
 
@@ -454,7 +454,7 @@ def test_restart_after_interrupted_add_probe_finishes_unsubmitted_reservation(tm
             {"codex": codex},
         )
         assert not asyncio.run(
-            delivery._reconcile_slot(target, notices.codex_slot("thread"))
+            delivery._reconcile_slot(target, notices.dispatch_slot("thread"))
         )
-        assert notices.codex_slot("thread") is None
+        assert notices.dispatch_slot("thread") is None
         assert actions == ["reserve", "finish"]

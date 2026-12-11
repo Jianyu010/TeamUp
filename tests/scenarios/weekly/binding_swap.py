@@ -157,7 +157,7 @@ async def binding_swap(options) -> str:
         Spec("B1", "Verification"),
         Spec("B2", "Second Session"),
     ]
-    async with Run("WE-09", specs, options, shared_account=("B1", "B2")) as run:
+    async with Run("WE-09", specs, options, accounts=(("B1", "B2"),)) as run:
         await run.turn(
             "C",
             tasks.create_room(

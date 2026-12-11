@@ -23,11 +23,12 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
 
+from tests._source import CLIENT_PYTHONPATH, CLIENT_SOURCES
 from tests.scenarios._leadership import accounts_cli
 
 ROOT = Path(__file__).resolve().parents[3]
 # Stands in for osascript: records each desktop notice instead of showing it.
-# The orchestrator reads this file to know when to wake an agent.
+# Room-mention scenarios also use these records to start their OpenCode turns.
 RECORDER = (
     "import json, sys, time\n"
     "with open(sys.argv[1], 'a', encoding='utf-8') as log:\n"
@@ -67,13 +68,13 @@ async def wait_until(predicate, what: str, timeout: float = 20, child=None):
 class Daemon:
     """One long-running TeamUp process (server or client) with a log file."""
 
-    def __init__(self, module: str, source: str, args, log: Path, env=None):
-        self.module, self.source, self.args = module, source, [*map(str, args)]
+    def __init__(self, module: str, sources: tuple[str, ...], args, log: Path, env=None):
+        self.module, self.sources, self.args = module, sources, [*map(str, args)]
         self.log, self.env = log, env or {}
         self.child: subprocess.Popen | None = None
 
     def start(self) -> subprocess.Popen:
-        paths = [str(ROOT / self.source)]
+        paths = [str(ROOT / source) for source in self.sources]
         if existing := os.environ.get("PYTHONPATH"):
             paths.append(existing)
         env = os.environ | {"PYTHONPATH": os.pathsep.join(paths)} | self.env
@@ -106,18 +107,15 @@ class Daemon:
 
 
 class WakeEndpoint:
-    """A stand-in Claude Code messaging socket for one weekly session.
+    """Accept production Claude Code driver frames for an OpenCode session.
 
-    The weekly orchestrator plays the wake itself, through the desktop-notice
-    recorder and an explicit opencode turn, so it also stands in for the harness
-    connection. A live driver endpoint is what lets the Server see the session as
-    wakeable once the owner grants wake (docs/modules/member-liveness.md#reachability).
-    Every wake the Client submits is recorded so a scenario can prove that the
-    harness started no turn on its own; the frames themselves are not acted on.
+    The harness records every frame for scenario verdicts. A DM frame supplies
+    the exact input for the next OpenCode turn. Room deliveries are recorded only.
     """
 
     MENTION = "[TeamUp mention"
     NOTICE = "TeamUp room "
+    DM = "[TeamUp DM"
 
     def __init__(self, directory: Path):
         self.socket_path = directory / "wake.sock"
@@ -125,6 +123,7 @@ class WakeEndpoint:
         self.token = secrets.token_urlsafe(24)
         self.server: asyncio.AbstractServer | None = None
         self.wakes: list[dict] = []
+        self.dm_prompts: asyncio.Queue[str] = asyncio.Queue()
 
     async def start(self) -> None:
         self.server = await asyncio.start_unix_server(self._accept, self.socket_path)
@@ -144,6 +143,8 @@ class WakeEndpoint:
                 frame = _decode_frame(line)
                 if frame is not None:
                     self.wakes.append(frame)
+                    if frame["kind"] == "dm":
+                        self.dm_prompts.put_nowait(frame["text"])
         except OSError:
             pass
         finally:
@@ -153,7 +154,7 @@ class WakeEndpoint:
 
 
 def _decode_frame(line: bytes) -> dict | None:
-    """Classify one driver frame: a mention would start a turn, a room notice would not."""
+    """Classify one user frame from the Client driver."""
     try:
         payload = json.loads(line)
     except ValueError:
@@ -166,10 +167,14 @@ def _decode_frame(line: bytes) -> dict | None:
     text = message.get("content") if isinstance(message, dict) else None
     if payload.get("type") != "user" or not isinstance(text, str):
         return None
-    kind = "mention" if text.startswith(WakeEndpoint.MENTION) else (
-        "notice" if text.startswith(WakeEndpoint.NOTICE) else "other"
-    )
-    return {"kind": kind, "text": text}
+    for prefix, kind in (
+        (WakeEndpoint.MENTION, "mention"),
+        (WakeEndpoint.NOTICE, "notice"),
+        (WakeEndpoint.DM, "dm"),
+    ):
+        if text.startswith(prefix):
+            return {"kind": kind, "text": text}
+    return {"kind": "other", "text": text}
 
 
 class Developer:
@@ -216,7 +221,7 @@ class Developer:
         )
         self.client = Daemon(
             "teamup_client.main",
-            "client/shared/src",
+            CLIENT_SOURCES,
             ["serve", "--config", self.config_path],
             directory / "client.log",
         )
@@ -314,6 +319,12 @@ class Developer:
         Reachability stays `disabled` until a room is permitted, so the Server
         only ranks this member as available in the rooms the scenario works in.
         """
+        await self._set_wake("wake", *(f"--room={room}" for room in room_ids))
+
+    async def set_dm_wake(self, *sender_ids: str) -> None:
+        await self._set_wake("dm-wake", *(f"--sender={sender}" for sender in sender_ids))
+
+    async def _set_wake(self, command: str, *options: str) -> None:
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -321,12 +332,12 @@ class Developer:
                     sys.executable,
                     "-m",
                     "teamup_client.main",
-                    "wake",
+                    command,
                     "--config",
                     str(self.config_path),
                     self.install_id,
                     self.endpoint.session_id,
-                    *(f"--room={room}" for room in room_ids),
+                    *options,
                 ],
                 capture_output=True,
                 check=False,
@@ -335,7 +346,7 @@ class Developer:
                 | {
                     "PYTHONPATH": os.pathsep.join(
                         [
-                            str(ROOT / "client/shared/src"),
+                            CLIENT_PYTHONPATH,
                             os.environ.get("PYTHONPATH", ""),
                         ]
                     ).strip(os.pathsep)
@@ -344,10 +355,10 @@ class Developer:
                 timeout=60,
             )
         except subprocess.TimeoutExpired:
-            raise StackError(f"Granting wake to {self.name} timed out") from None
+            raise StackError(f"{command} for {self.name} timed out") from None
         if result.returncode != 0:
             raise StackError(
-                f"Could not grant wake to {self.name}: "
+                f"{command} failed for {self.name}: "
                 f"{result.stderr.strip()[-400:] or result.stdout.strip()[-400:]}"
             )
 
@@ -394,8 +405,8 @@ async def call(session, operation: str, **arguments):
 class Stack:
     """A loopback Server plus one Developer per agent, in a private temp dir."""
 
-    def __init__(self, names: list[str], shared_account: tuple[str, ...] = ()):
-        self.shared_account = shared_account
+    def __init__(self, names: list[str], accounts: tuple[tuple[str, ...], ...] = ()):
+        self.accounts = accounts
         self.root = Path(
             tempfile.mkdtemp(
                 prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
@@ -409,7 +420,7 @@ class Stack:
         keys = {name: dev.enrollment_key for name, dev in self.developers.items()}
         self.server = Daemon(
             "teamup_server.main",
-            "server/src",
+            ("server/src",),
             ["--db", self.root / "server.db", "--port", self.port],
             self.root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},
@@ -422,19 +433,24 @@ class Stack:
     async def start(self) -> None:
         child = self.server.start()
         await wait_until(lambda: tcp_is_ready(self.port), "server port", child=child)
-        if self.shared_account:
-            password = secrets.token_urlsafe(32)
-            await asyncio.to_thread(
-                accounts_cli, self.root / "server.db", "create", "weekly-owner", password=password
-            )
+        if self.accounts:
             async with httpx.AsyncClient(trust_env=False) as api:
-                for name in self.shared_account:
-                    reply = await api.post(
-                        f"http://127.0.0.1:{self.port}/v1/auth/login",
-                        json={"username": "weekly-owner", "password": password},
+                for index, names in enumerate(self.accounts, start=1):
+                    username = f"weekly-owner-{index}"
+                    password = secrets.token_urlsafe(32)
+                    await asyncio.to_thread(
+                        accounts_cli, self.root / "server.db", "create", username,
+                        password=password,
                     )
-                    reply.raise_for_status()
-                    self.developers[name].sign_in_installation(reply.json()["access_token"])
+                    for name in names:
+                        reply = await api.post(
+                            f"http://127.0.0.1:{self.port}/v1/auth/login",
+                            json={"username": username, "password": password},
+                        )
+                        reply.raise_for_status()
+                        self.developers[name].sign_in_installation(
+                            reply.json()["access_token"]
+                        )
         for dev in self.developers.values():
             await dev.start_client()
 

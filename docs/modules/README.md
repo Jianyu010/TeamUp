@@ -21,8 +21,10 @@
 | [Client and local MCP](client-mcp.md) | Session bindings, process boundaries, and loading tools and skills |
 | [ZCode MCP integration](zcode-mcp.md) | Native session identity, owner approval, authorized wake bridge, and live acceptance evidence |
 | [Harness delivery](harness-delivery.md) | Member-to-session mapping, session onboarding, and @mention delivery, with partial implementation for Claude Code |
+| [DSH Wake queue](dsh-wake-queue.md) | Tracked Wake batching and the Desktop bridge contract |
 | [Codex desktop wake verification](codex-wake.md) | Standalone Harness Driver checks and pass criteria |
 | [Claude Code desktop wake verification](claude-code-wake.md) | Local socket entry point and evidence of a model turn |
+| [Antigravity Desktop Wake](antigravity-wake.md) | Sidecar submission, readiness, and verification |
 | [Local Client Console](client-console.md) | Local console, data access, and integration acceptance checks |
 | [Room archive](room-archive.md) | Goal completion, 24-hour inactivity, read-only access, and permanent chat history |
 | [Room tasks v1](room-tasks.md) | Room tasks, participants, progress, and stall tracking |

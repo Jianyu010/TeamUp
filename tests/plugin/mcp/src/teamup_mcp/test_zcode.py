@@ -89,7 +89,11 @@ def test_zcode_per_call_identity_and_metadata_rejection(monkeypatch):
                 {"threadId": "wrong"},
                 {"session_id": ""},
                 {"session_id": 12},
-                {"session_id": "a" * 129},
+                {"session_id": "bare-uuid-123"},
+                {"session_id": "../other"},
+                {"session_id": "sess_"},
+                {"session_id": "sess_bad id"},
+                {"session_id": "sess_" + "a" * 124},
                 {"com.zcode/request-context": []},
                 {
                     "session_id": "sess_a",
@@ -102,6 +106,8 @@ def test_zcode_per_call_identity_and_metadata_rejection(monkeypatch):
             assert len(calls) == count
             for meta in (
                 {"session_id": "sess_top"},
+                {"session_id": "session_prefixed.1-a"},
+                {"session_id": "sess_" + "a" * 123},
                 {"com.zcode/request-context": {"session_id": "sess_nested"}},
             ):
                 assert not (

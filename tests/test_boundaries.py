@@ -2,10 +2,13 @@ import ast
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "teamup_server": ROOT / "server/src/teamup_server",
     "teamup_client": ROOT / "client/shared/src/teamup_client",
+    "teamup_harnesses": ROOT / "client/shared/harnesses/teamup_harnesses",
     "teamup_mcp": ROOT / "plugin/mcp/src/teamup_mcp",
 }
 
@@ -21,7 +24,8 @@ def imports(path, package_root):
             module = node.module or ""
             if node.level:
                 module = importlib.util.resolve_name("." * node.level + module, package)
-            yield module
+            if module not in PACKAGES:
+                yield module
             yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
@@ -33,10 +37,28 @@ def test_production_imports_follow_published_package_boundaries():
             for imported in imports(path, directory):
                 target, _, _ = imported.partition(".")
                 if target in PACKAGES and target != package:
-                    assert package == "teamup_mcp" and (
-                        imported == "teamup_client.ipc"
-                        or imported.startswith("teamup_client.ipc.")
-                    ), (path, imported)
+                    allowed = (
+                        (
+                            package == "teamup_mcp"
+                            and (
+                                imported == "teamup_client.ipc"
+                                or imported.startswith("teamup_client.ipc.")
+                            )
+                        )
+                        or (
+                            package == "teamup_client"
+                            and path == directory / "main.py"
+                            and target == "teamup_harnesses"
+                        )
+                        or (
+                            package == "teamup_harnesses"
+                            and (
+                                imported == "teamup_client.wake_driver"
+                                or imported.startswith("teamup_client.wake_driver.")
+                            )
+                        )
+                    )
+                    assert allowed, (path, imported)
                 if target == "sqlite3" and package == "teamup_server":
                     assert (
                         path.stem in {"collaboration", "_room_changes"}
@@ -62,6 +84,26 @@ def test_production_imports_follow_published_package_boundaries():
                     assert imported != f"{package}.main" and not imported.startswith(
                         f"{package}.main."
                     ), (path, imported)
+
+
+def test_harness_package_root_import_checks_the_named_module(tmp_path, monkeypatch):
+    package = tmp_path / "teamup_harnesses"
+    package.mkdir()
+    monkeypatch.setitem(PACKAGES, "teamup_harnesses", package)
+    adapter = package / "example.py"
+
+    adapter.write_text("from teamup_client import wake_driver as wake\n")
+    test_production_imports_follow_published_package_boundaries()
+
+    for statement, forbidden in (
+        ("from teamup_client import _bindings", "teamup_client._bindings"),
+        ("from teamup_client import *", "teamup_client.*"),
+        ("import teamup_client", "teamup_client"),
+    ):
+        adapter.write_text(statement + "\n")
+        with pytest.raises(AssertionError) as error:
+            test_production_imports_follow_published_package_boundaries()
+        assert repr(forbidden) in str(error.value)
 
 
 def test_room_store_file_and_table_names_are_private():

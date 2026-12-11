@@ -180,6 +180,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
                 "teamup_connect_wake",
                 "teamup_find_members",
                 "teamup_list_rooms",
+                "teamup_list_joinable_rooms",
                 "teamup_list_archived_rooms",
                 "teamup_archive_room",
                 "teamup_create_room",

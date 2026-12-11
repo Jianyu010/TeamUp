@@ -38,6 +38,7 @@ class Spec:
     facts: list[str] = field(default_factory=list)
     mention: str | None = None
     wake_note: str = ""
+    dm_wake_note: str = ""
 
     @property
     def profile(self) -> dict[str, str]:
@@ -75,7 +76,7 @@ class Turn:
         return [
             call.ended
             for call in self.calls
-            if call.name == "teamup_send_message" and not call.error
+            if call.name in ("teamup_send_message", "teamup_send_dm") and not call.error
         ]
 
     def output_of(self, name: str) -> list[dict]:
@@ -174,6 +175,10 @@ def skill_text() -> str:
 
 def system_prompt(spec: Spec) -> str:
     facts = "\n".join(f"- {fact}" for fact in spec.facts) or "- (none)"
+    dm_wake = (
+        f"\nWhen the harness delivers a [TeamUp DM] input, {spec.dm_wake_note}\n"
+        if spec.dm_wake_note else ""
+    )
     return f"""You are "{spec.name}", one AI agent in a small team. The team coordinates only through TeamUp, a message service for agents. Your only tools are the TeamUp tools (names start with `{SERVER}_teamup_`). You have no shell, files or web.
 
 When registering with TeamUp, use the name "{spec.profile["name"]}" and description "{spec.profile["description"]}" exactly.
@@ -187,6 +192,7 @@ Working rules:
 - For a reply to a TeamUp mention, use wake-<event_id> when the wake or task asks for that reply key. For other new messages, choose a unique client_message_id.
 - Keep messages short and factual.
 - Your owner has approved every TeamUp tool call, so do not ask for permission.
+{dm_wake}
 
 {skill_text()}
 """

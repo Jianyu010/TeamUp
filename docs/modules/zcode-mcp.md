@@ -14,10 +14,11 @@ is the TeamUp MCP adapter. Existing harness callers keep their current behavior.
 
 The extension entry point only wires the host capability, authorization command
 and bridge lifecycle. `plugin/zcode/wake-bridge.js` owns HTTP validation,
-submission serialization and its private receipt ledger. It calls the official
+per-session submission serialization and its private receipt ledger. It calls the official
 ZCode capability; it never imports host internals or accesses ZCode's database.
-The Client driver reads the bridge descriptor and translates receipts without
-owning ZCode execution state. Tests mirror these module boundaries.
+The Client harness adapter in `client/shared/harnesses/teamup_harnesses/zcode.py`
+reads the bridge descriptor and translates receipts without owning ZCode execution
+state. Tests mirror these module boundaries.
 
 ## Session contract
 
@@ -30,8 +31,11 @@ owning ZCode execution state. Tests mirror these module boundaries.
 - On each `tools/call`, read the native `session_id` from
   `_meta["com.zcode/request-context"]`. Accept the top-level `_meta.session_id`
   used by ZCode when the namespaced context is absent. If both session IDs are
-  present, they must agree. Reject absent, empty, non-string, conflicting, or
-  longer-than-128-character session IDs as `invalid_request` before IPC.
+  present, they must agree. Native session IDs must match
+  `^(?:sess|session)_[A-Za-z0-9._-]+$` and be at most 128 characters across the
+  MCP adapter, the Client wake adapter, and the ZCode wake bridge. Reject
+  absent, empty, non-string, conflicting, malformed, or longer-than-128-character
+  session IDs as `invalid_request` before IPC.
 - Send `session: {"kind": "zcode", "id": "<native session ID>"}` through the
   published `teamup_client.ipc.call` entry point. Model tool arguments cannot
   select or override this identity. Never generate random IDs on restart or
@@ -56,11 +60,14 @@ wake permissions before submission.
 
 Authenticated `POST /wake` accepts only `{sessionId, text, requestId}`. The Client
 derives a stable request ID from the target and full TeamUp wake payload. The
-extension writes a pending receipt before calling the SDK and retains completed
-receipts in its private data directory. An exact retry returns the receipt; a
-changed payload under the same ID conflicts. A pending receipt after restart
-reports unknown and is never automatically resubmitted. No prompt bodies or
-credentials enter logs or the receipt ledger.
+extension serializes host submissions per target session so a slow or hung
+session does not delay unrelated chats, writes and `fsync`s a pending receipt
+before calling the SDK, and retains bounded completed receipts (defaulting to
+1,000 entries and a 7-day retention window, never evicting in-flight requests)
+in its private data directory. An exact retry returns the receipt; a changed
+payload under the same ID conflicts. A pending receipt after restart reports
+unknown and is never automatically resubmitted. No prompt bodies or credentials
+enter logs or the receipt ledger.
 Malformed persisted receipts stop bridge startup before publishing a descriptor;
 they are never discarded in a way that could replay a previously submitted input.
 

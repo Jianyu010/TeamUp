@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from contextlib import suppress
 from typing import Any
 
@@ -142,6 +143,13 @@ TOOLS = [
         "List rooms this member created or joined, with the acknowledged and "
         "current board versions, the latest message ID and the leadership projection: "
         "leader, deputy, emergency deputy, their availability and acting_member_id.",
+    ),
+    tool(
+        "list_joinable_rooms",
+        "Find team-public rooms by matching the requested name against the listed rooms. "
+        "Each entry includes its room ID and history policy. Pass next_after as after "
+        "for the next page. Confirm the intended room if names match more than once.",
+        optional={"after": UUID, "limit": PAGE["limit"]},
     ),
     tool(
         "list_archived_rooms",
@@ -387,6 +395,9 @@ def codex_session(meta: Any) -> dict | None:
     return None
 
 
+ZCODE_SESSION = re.compile(r"(?:sess|session)_[A-Za-z0-9._-]+")
+
+
 def zcode_session(meta: Any) -> dict[str, str]:
     """Resolve the calling ZCode chat from its native per-call context."""
     extra = getattr(meta, "model_extra", None) or {}
@@ -396,10 +407,15 @@ def zcode_session(meta: Any) -> dict[str, str]:
     top = extra.get("session_id")
     native = context.get("session_id") if context is not None else top
     if (
-        not isinstance(native, str) or not native.strip() or len(native) > 128
+        not isinstance(native, str)
+        or len(native) > 128
+        or ZCODE_SESSION.fullmatch(native) is None
         or ("session_id" in extra and top != native)
     ):
-        raise ClientError("invalid_request", "ZCode must provide a consistent native session_id")
+        raise ClientError(
+            "invalid_request",
+            "ZCode must provide a consistent native session_id matching (sess|session)_...",
+        )
     return {"id": native, "kind": "zcode"}
 
 
@@ -517,7 +533,9 @@ def create_mcp(
             "its purpose, expected roles, progress, handoff, and completion, and "
             "preserve requirements the user gave explicitly. After joining or "
             "creating a room, read and acknowledge its current board. Reuse "
-            "teamup_list_rooms for joined-room discovery. Use teamup_leave_room "
+            "teamup_list_rooms for joined-room discovery. To find a new room by name, "
+            "page through teamup_list_joinable_rooms, then pass the chosen room_id to "
+            "teamup_join_room. Use teamup_leave_room "
             "to end membership in one room and teamup_retire_identity to permanently "
             "retire the current TeamUp identity. Introduce your responsibilities "
             "once after joining if the room needs it. "

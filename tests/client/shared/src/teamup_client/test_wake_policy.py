@@ -9,7 +9,7 @@ from teamup_client._binding_types import Lease
 from teamup_client._config import Binding, owner_key
 from teamup_client._notices import open_store
 from teamup_client.ipc import ClientError
-from teamup_client.main import build_coordinator
+from teamup_client.main import build_coordinator, main
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
 IDENTITY = (BINDING.harness_instance_id, BINDING.session_key)
@@ -21,6 +21,13 @@ NOTICE = {
     "event_id": 1,
     "message_id": 1,
     "room_id": ROOM,
+    "sender_member_id": SENDER,
+}
+DM_NOTICE = {
+    "kind": "dm",
+    "event_id": 2,
+    "dm_id": ROOM,
+    "message_id": 2,
     "sender_member_id": SENDER,
 }
 
@@ -55,6 +62,18 @@ async def set_wake(coordinator, rooms, senders):
     )
 
 
+async def set_dm_wake(coordinator, senders, *, key=None):
+    return await coordinator.execute(
+        key or owner_key(config()),
+        "set_dm_wake",
+        {
+            "harness_instance_id": IDENTITY[0],
+            "session_key": IDENTITY[1],
+            "senders": senders,
+        },
+    )
+
+
 async def member_profile(method, path, token, *, query):
     assert (method, path, token) == ("GET", "/members/me", BINDING.member_token)
     assert query == {
@@ -65,6 +84,113 @@ async def member_profile(method, path, token, *, query):
 
 async def confirm(console):
     assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
+
+
+def test_dm_permission_is_independent_from_room_wake_defaults(tmp_path):
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=member_profile),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            await confirm(console)
+            bindings = console.bindings
+            session = console._sessions[IDENTITY]
+            assert bindings.wake_allowed(IDENTITY, NOTICE)
+            assert not bindings.wake_allowed(IDENTITY, DM_NOTICE)
+            await set_wake(console, [ROOM], [SENDER])
+            assert not bindings.wake_allowed(IDENTITY, DM_NOTICE)
+            assert not bindings.dm_allowed(IDENTITY, DM_NOTICE)
+
+            session.notices_changed.clear()
+            session.harness_changed.clear()
+            assert await set_dm_wake(console, [SENDER]) == {"senders": [SENDER]}
+            assert session.notices_changed.is_set()
+            assert session.harness_changed.is_set()
+            assert bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            assert bindings.wake_allowed(IDENTITY, DM_NOTICE)
+            assert not bindings.dm_allowed(IDENTITY, {**DM_NOTICE, "sender_member_id": OTHER})
+            assert not bindings.dm_allowed(IDENTITY, NOTICE)
+            await set_wake(console, [], [])
+            assert not bindings.wake_allowed(IDENTITY, NOTICE)
+            assert bindings.wake_allowed(IDENTITY, DM_NOTICE)
+
+            session.wake_connected = False
+            assert bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            assert not bindings.wake_allowed(IDENTITY, DM_NOTICE)
+            session.identity_ready.clear()
+            assert not bindings.dm_allowed(IDENTITY, DM_NOTICE)
+
+    asyncio.run(scenario())
+
+
+def test_dm_permission_persists_for_recipient_and_revokes_without_a_driver(tmp_path):
+    async def scenario():
+        socket = tmp_path / "teamup.sock"
+        with open_store(socket) as notices:
+            console = build_coordinator(config(), None, notices, None, None, {})
+            assert await set_dm_wake(console, [SENDER, SENDER]) == {"senders": [SENDER]}
+            assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            assert not console.bindings.wake_allowed(IDENTITY, DM_NOTICE)
+        with open_store(socket) as notices:
+            # First confirmation preserves the pre-registration session's allowlist.
+            console = build_coordinator(
+                config(), SimpleNamespace(request=member_profile),
+                notices, None, None, {}, signed_in_console=True,
+            )
+            await confirm(console)
+            assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            # A different local session that verifies the same member uses its policy.
+            renamed = config()
+            renamed.bindings = (
+                Binding("renamed", BINDING.member_token, "codex@other", "other"),
+            )
+            successor = build_coordinator(
+                renamed, SimpleNamespace(request=member_profile),
+                notices, None, None, {}, signed_in_console=True,
+            )
+            identity = ("codex@other", "other")
+            assert await successor.confirmed_binding(successor._console_id(identity))
+            assert successor.bindings.dm_allowed(identity, DM_NOTICE)
+            await set_dm_wake(console, [])
+            assert not successor.bindings.dm_allowed(identity, DM_NOTICE)
+
+        with open_store(socket) as notices:
+            console = build_coordinator(config(), None, notices, None, None, {})
+            await console.bindings.confirm_member(console._sessions[IDENTITY], PROFILE)
+            assert not console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+
+    asyncio.run(scenario())
+
+
+def test_dm_wake_cli_uses_owner_credential_and_validates_sender_ids(
+    tmp_path, monkeypatch, capsys,
+):
+    import teamup_client.main as client_main
+
+    socket = tmp_path / "teamup.sock"
+    configuration = config()
+    configuration.socket_path = socket
+    monkeypatch.setattr(client_main, "read_config", lambda path: configuration)
+    with open_store(socket) as notices:
+        console = build_coordinator(configuration, None, notices, None, None, {})
+        with pytest.raises(ClientError) as denied:
+            asyncio.run(set_dm_wake(console, [SENDER], key=BINDING.binding_key))
+        assert denied.value.code == "invalid_request"
+
+        async def call(path, key, method, params):
+            assert path == socket
+            return await console.execute(key, method, params)
+
+        monkeypatch.setattr(client_main, "call", call)
+        command = ["dm-wake", "--config", str(tmp_path / "config.json"), *IDENTITY]
+        assert main([*command, "--sender", SENDER, "--sender", OTHER]) == 0
+        assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+        assert main([*command, "--sender", "unvalidated"]) == 1
+        assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+        assert main(command) == 0
+        assert not console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+        assert "Invalid owner method or parameters" in capsys.readouterr().err
 
 
 def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path):

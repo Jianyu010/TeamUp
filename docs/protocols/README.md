@@ -10,7 +10,7 @@ This protocol applies to all developers and agents. See [AGENTS.md](../../AGENTS
 
 ## Client platforms and test layout
 
-- Put the cross-platform Client runtime and static console assets in `client/shared/`. Put platform-specific code in `client/macos/`, `client/windows/`, or `client/windows-wsl/`. The WSL-dependent Windows client belongs in `client/windows-wsl/`, including its Windows launcher and installer.
+- Put the cross-platform Client runtime and static console assets in `client/shared/`. Put harness adapters in `client/shared/harnesses/`, including OS-specific discovery and helpers for each harness. TeamUp launchers and installers belong to their respective platform directories, including `client/windows-wsl/` for the WSL-dependent Windows client.
 - Put tests and test-only assets in the repository's top-level `tests/` directory. For tests of a single component, mirror the source tree. For example, `client/macos/desktop/` maps to `tests/client/macos/desktop/`, and `server/src/teamup_server/` maps to `tests/server/src/teamup_server/`.
 - Organize cross-component integration, system, contract, installation, and scenario tests by suite under `tests/`.
 

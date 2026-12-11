@@ -3,7 +3,7 @@
 import asyncio
 import re
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -298,12 +298,14 @@ class ConsoleReader:
         *,
         room_sync: RoomSync | None = None,
         wake_unconfirmed: Callable[[str], bool] | None = None,
+        renew_account: Callable[[], Awaitable[None]] | None = None,
     ):
         self._sessions = sessions
         self._request = request
         self._lifecycle = lifecycle
         self._room_sync = room_sync
         self._wake_unconfirmed = wake_unconfirmed
+        self._renew_account = renew_account
         self._reads = asyncio.Semaphore(8)
         self._history_directories: OrderedDict[
             ConsoleSession, tuple[str, dict[str, _MessageMember]]
@@ -368,7 +370,12 @@ class ConsoleReader:
     async def verify_console_account(self, *, include_session_status: bool = False) -> str | None:
         if self._lifecycle is None:
             return None
-        return await self._lifecycle.verify_console_account(include_session_status=include_session_status)
+        owner = await self._lifecycle.verify_console_account(
+            include_session_status=include_session_status,
+        )
+        if owner is not None and include_session_status and self._renew_account is not None:
+            await self._renew_account()
+        return owner
 
     async def maintenance_notice(self) -> dict:
         if self._lifecycle is None:

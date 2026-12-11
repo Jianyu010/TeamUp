@@ -6,7 +6,8 @@ import secrets
 
 import httpx
 import pytest
-from teamup_client import _harness
+import teamup_harnesses
+from teamup_harnesses import zcode
 
 
 @pytest.mark.parametrize(
@@ -62,14 +63,76 @@ def test_zcode_receipt_preserves_admission(
         lambda **kw: original(**kw, transport=httpx.MockTransport(handle)),
     )
     assert (
-        asyncio.run(_harness.submit_zcode(str(state), "sess_a", None, "event 42"))
+        asyncio.run(zcode.submit_zcode(str(state), "sess_a", None, "event 42"))
         is expected
     )
-    assert "zcode" in _harness.drivers((), zcode_state=str(state))
+    assert "zcode" in teamup_harnesses.drivers((), zcode_state=str(state))
     assert (
-        asyncio.run(_harness.submit_zcode(str(state), "../other", None, "event 42"))
+        asyncio.run(zcode.submit_zcode(str(state), "../other", None, "event 42"))
         is False
     )
+
+
+def test_zcode_driver_respects_permission_guard_before_sending_body(
+    tmp_path, monkeypatch
+):
+    state = tmp_path / "bridge.json"
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "lifecycleStatus": "running",
+                "pid": os.getpid(),
+                "url": "http://127.0.0.1:12345/wake",
+                "port": 12345,
+                "token": "s" * 43,
+            }
+        )
+    )
+    original = httpx.AsyncClient
+    sent = []
+
+    async def scenario():
+        connecting = asyncio.Event()
+        connected = asyncio.Event()
+        allowed = True
+
+        class Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                connecting.set()
+                await connected.wait()
+                async for chunk in request.stream:
+                    sent.append(chunk)
+                return httpx.Response(200, json={})
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kw: original(**kw, transport=Transport()),
+        )
+        # Denied before connect: never hits transport.
+        assert (
+            await zcode.submit_zcode(
+                str(state), "sess_a", None, "secret dm", permitted=lambda: False
+            )
+            is False
+        )
+        assert not connecting.is_set()
+        assert sent == []
+
+        # Denied after connect before body bytes stream: aborts without sending body.
+        task = asyncio.create_task(
+            zcode.submit_zcode(
+                str(state), "sess_a", None, "secret dm", permitted=lambda: allowed
+            )
+        )
+        await connecting.wait()
+        allowed = False
+        connected.set()
+        assert await task is False
+        assert sent == []
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
@@ -136,7 +199,7 @@ def test_zcode_transport_failures_do_not_claim_delivery(
         lambda **kw: original(**kw, transport=httpx.MockTransport(handle)),
     )
     assert (
-        asyncio.run(_harness.submit_zcode(str(state), "sess_native", None, "event"))
+        asyncio.run(zcode.submit_zcode(str(state), "sess_native", None, "event"))
         is expected
     )
     assert len(calls) == 1
@@ -176,16 +239,16 @@ def test_zcode_driver_accepts_full_length_native_id_and_rejects_remote_descripto
         "AsyncClient",
         lambda **kw: original(**kw, transport=httpx.MockTransport(handle)),
     )
-    assert asyncio.run(_harness.submit_zcode(str(state), native, None, "event")) is True
+    assert asyncio.run(zcode.submit_zcode(str(state), native, None, "event")) is True
     assert (
-        asyncio.run(_harness.submit_zcode(str(state), native + "a", None, "event"))
+        asyncio.run(zcode.submit_zcode(str(state), native + "a", None, "event"))
         is False
     )
     state.write_text(json.dumps({**data, "url": "http://example.invalid:12345/wake"}))
     assert (
-        asyncio.run(_harness.submit_zcode(str(state), native, None, "event")) is False
+        asyncio.run(zcode.submit_zcode(str(state), native, None, "event")) is False
     )
-    assert "zcode" not in _harness.drivers((), zcode_state=str(state))
+    assert "zcode" not in teamup_harnesses.drivers((), zcode_state=str(state))
 
 
 @pytest.mark.parametrize("value", [None, "", "relative.json", 12, "bad\0path"])

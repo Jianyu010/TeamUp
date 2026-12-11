@@ -57,7 +57,6 @@ export function openTaskLanes(items, actor) {
 export function taskPanel(context) {
   const lanes = byId("task-lanes");
   const status = byId("task-status");
-  const more = byId("more-tasks");
   const archive = byId("finished-tasks");
   const tabs = byId("task-lane-nav");
   const expanded = new Set();
@@ -65,19 +64,22 @@ export function taskPanel(context) {
   let memberNames = new Map();
   let selectedLane = "Available";
   let finished = false;
-  let pages = 1;
   let sequence = 0;
   let signature = "";
+  let complete = false;
   let busy = false;
   let pending = false;
+  let nextPoll = 0;
 
   function reset() {
     sequence++;
     finished = false;
-    pages = 1;
+    archive.setAttribute("aria-pressed", "false");
     signature = "";
+    complete = false;
     busy = false;
     pending = false;
+    nextPoll = 0;
     delete lanes.dataset.stale;
     selectedLane = "Available";
     expanded.clear();
@@ -86,36 +88,43 @@ export function taskPanel(context) {
     status.textContent = "";
   }
 
-  async function refresh({force = false, revalidate = false} = {}) {
-    if (!context.active() || (!force && (busy || pending || document.activeElement?.matches("#task-board textarea")))) return;
+  async function refresh({force = false, revalidate = false, background = false} = {}) {
+    if (!context.active() || (!force && (busy || pending || (background && performance.now() < nextPoll)
+        || document.activeElement?.matches("#task-board textarea")))) return;
     const room = context.room();
     const view = finished ? "finished" : "open";
     const request = ++sequence;
     pending = true;
+    if (!signature && !busy) status.textContent = "Loading tasks…";
     let next = null;
     const items = [];
+    let pageCount = 0;
     let problem;
     try {
-      for (let index = 0; index < pages; index++) {
-        const result = await context.request("/api/tasks", {room, status: view, after: next});
-        if (request !== sequence || room !== context.room()) return;
+      do {
+        const after = next;
+        const result = await context.request("/api/tasks", {room, status: view, after});
+        if (request !== sequence || room !== context.room() || !context.active()) return;
         if (revalidate && result.cached) {
           problem = "unavailable";
           break;
         }
         if (result.state !== "ready") {
-          if (result.state === "unavailable" && !revalidate && context.readOnly?.() && index > 0) {
-            pages = index;
-            next = null;
-            break;
-          }
           problem = result.state;
           break;
         }
         items.push(...result.tasks);
+        pageCount++;
         next = result.next_after;
-        if (next === null) break;
-      }
+        if (pageCount === 1 && next !== null && !signature && !revalidate) {
+          paint(items);
+        }
+        if (next !== null && (typeof next !== "string" || !/^[1-9][0-9]*$/.test(next)
+            || BigInt(next) <= BigInt(after ?? "0"))) {
+          problem = "unavailable";
+          break;
+        }
+      } while (next !== null);
     } catch (error) {
       problem = error.message === "connection" || error.message === "connection_changed"
         ? "unavailable" : "unauthorized";
@@ -123,7 +132,12 @@ export function taskPanel(context) {
       if (request === sequence) pending = false;
     }
     if (request !== sequence || room !== context.room() || !context.active()) return;
+    // Keep small boards on the Workspace cadence and space out large idle scans.
+    nextPoll = context.readOnly?.() ? 0 : performance.now() + Math.min(30_000, pageCount * 500);
+    const incomplete = problem === "unavailable" && next !== null && !revalidate && context.readOnly?.();
+    if (incomplete) problem = undefined;
     if (problem === "unavailable" && signature) {
+      if (!complete && !revalidate && items.length) paint(items);
       lanes.dataset.stale = "true";
       status.textContent = "Showing last loaded tasks · Refresh delayed";
       return false;
@@ -132,27 +146,32 @@ export function taskPanel(context) {
     if (problem) {
       lanes.replaceChildren();
       signature = "";
-      more.hidden = true;
+      complete = false;
       status.textContent = problem === "board_ack_required"
         ? errors[problem] : "Room tasks are unavailable to your current sessions.";
       return problem !== "unavailable";
     }
+    if (!busy) status.textContent = incomplete ? "Showing saved tasks · List incomplete" : "";
+    if (!incomplete || !complete) paint(items, force);
+    if (!incomplete) complete = true;
+    return true;
+  }
+
+  function paint(items, force = false) {
     const data = Array.from(new Map(items.map((task) => [task.task_id, task])).values());
     const actor = context.actor();
     const sessions = context.sessions();
     const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
     const key = JSON.stringify([finished, actor?.id, actor?.member_id, sessionMembers, data]);
-    more.hidden = next === null;
-    if (!busy) status.textContent = "";
-    if (key === signature && !force) return true;
+    if (key === signature && !force) return;
     signature = key;
     render(data, sessions, actor);
-    return true;
   }
 
   function changeActor({revalidate = false} = {}) {
     lanes.replaceChildren();
     signature = "";
+    complete = false;
     status.textContent = "";
     return refresh({force: true, revalidate});
   }
@@ -194,9 +213,12 @@ export function taskPanel(context) {
           ["Waiting for addressed members", waiting],
           ["Unassigned", unassigned],
         ]) {
-          if (rows.length) list.append(element("p", label, "task-group"), ...rows.map((task) => card(task, name)));
+          if (rows.length) list.append(element("p", label, "task-group"));
+          for (const task of rows) list.append(card(task, name));
         }
-      } else list.append(...tasks.map((task) => card(task, name)));
+      } else {
+        for (const task of tasks) list.append(card(task, name));
+      }
       if (!tasks.length) list.append(element("p", "No tasks", "muted"));
       lane.append(element("h3", name + " (" + tasks.length + ")"), list);
       return lane;
@@ -392,13 +414,10 @@ export function taskPanel(context) {
 
   archive.addEventListener("click", () => {
     finished = !finished;
-    pages = 1;
+    signature = "";
+    complete = false;
     lanes.replaceChildren();
     archive.setAttribute("aria-pressed", String(finished));
-    refresh({force: true});
-  });
-  more.addEventListener("click", () => {
-    pages++;
     refresh({force: true});
   });
   return {refresh, reset, changeActor, updateMemberNames};

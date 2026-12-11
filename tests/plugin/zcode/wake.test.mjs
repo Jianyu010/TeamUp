@@ -134,3 +134,85 @@ test('malformed JSON and unsupported routes do not call the host', async t => {
   assert.equal((await fetch(bridge.url, { method: 'GET', headers })).status, 405);
   assert.equal((await fetch(bridge.url + '?extra=1', { method: 'POST', headers, body: '{}' })).status, 404);
 });
+
+test('a slow session does not delay another session while keeping per-session order and conflict checks', async t => {
+  let releaseSlow;
+  const slowStarted = new Promise(resolve => { releaseSlow = resolve; });
+  let finishSlow;
+  const slowDone = new Promise(resolve => { finishSlow = resolve; });
+  const order = [];
+  const { post } = await fixture(t, {
+    async sendToSession(input) {
+      order.push(`start:${input.sessionId}:${input.prompt}`);
+      if (input.sessionId === 'sess_slow') {
+        releaseSlow();
+        await slowDone;
+      }
+      order.push(`end:${input.sessionId}:${input.prompt}`);
+      return { session: { sessionId: input.sessionId }, admission: 'accepted', delivery: 'queued' };
+    },
+  }, { submitTimeoutMs: 5000 });
+
+  const slowReq = { sessionId: 'sess_slow', text: 'slow 1', requestId: '1'.repeat(64) };
+  const slowPromise = post(slowReq);
+  await slowStarted;
+
+  // Conflicting payload for the same in-flight requestId returns 409 immediately.
+  const conflict = await post({ ...slowReq, text: 'different' });
+  assert.equal(conflict.status, 409);
+
+  // Another session finishes while sess_slow is still blocked.
+  const fast = await post({ sessionId: 'sess_fast', text: 'fast 1', requestId: '2'.repeat(64) });
+  assert.equal((await fast.json()).delivery, 'queued');
+  assert.ok(order.includes('end:sess_fast:fast 1'));
+  assert.ok(!order.includes('end:sess_slow:slow 1'));
+
+  // A second request for the same slow session waits behind the first.
+  const slowSecond = post({ sessionId: 'sess_slow', text: 'slow 2', requestId: '3'.repeat(64) });
+  finishSlow();
+  assert.equal((await (await slowPromise).json()).delivery, 'queued');
+  assert.equal((await (await slowSecond).json()).delivery, 'queued');
+  assert.ok(order.indexOf('end:sess_slow:slow 1') < order.indexOf('start:sess_slow:slow 2'));
+});
+
+test('receipt ledger prunes by maxReceipts and receiptTtlMs and rejects invalid timestamps', async t => {
+  let clock = 1_000_000;
+  const { post, options } = await fixture(t, {
+    async sendToSession(input) {
+      return { session: { sessionId: input.sessionId }, admission: 'accepted', delivery: 'start_now' };
+    },
+  }, { maxReceipts: 2, receiptTtlMs: 1000, now: () => clock });
+
+  const req = (hex, text) => ({ sessionId: 'sess_prune', text, requestId: hex.repeat(64) });
+  assert.equal((await (await post(req('1', 'one'))).json()).admission, 'accepted');
+  clock += 100;
+  assert.equal((await (await post(req('2', 'two'))).json()).admission, 'accepted');
+  clock += 100;
+  assert.equal((await (await post(req('3', 'three'))).json()).admission, 'accepted');
+
+  let persisted = JSON.parse(await readFile(options.ledgerPath, 'utf8'));
+  assert.deepEqual(Object.keys(persisted).sort(), ['2'.repeat(64), '3'.repeat(64)]);
+
+  // Advance beyond TTL so settled receipts expire on the next write.
+  clock += 2000;
+  assert.equal((await (await post(req('4', 'four'))).json()).admission, 'accepted');
+  persisted = JSON.parse(await readFile(options.ledgerPath, 'utf8'));
+  assert.deepEqual(Object.keys(persisted), ['4'.repeat(64)]);
+
+  // Corrupt recordedAt fails closed on startup.
+  const corruptDir = await mkdtemp(join(tmpdir(), 'teamup-zcode-ts-'));
+  t.after(() => rm(corruptDir, { recursive: true, force: true }));
+  const corruptLedger = join(corruptDir, 'receipts.json');
+  const id = '5'.repeat(64);
+  await writeFile(corruptLedger, JSON.stringify({
+    [id]: {
+      digest: 'f'.repeat(64),
+      recordedAt: -1,
+      receipt: { sessionId: 'sess_bad', requestId: id, admission: 'accepted', delivery: 'queued' },
+    },
+  }));
+  await assert.rejects(startWakeBridge(
+    { sendToSession() { assert.fail('must not dispatch'); } },
+    { statePath: join(corruptDir, 'state.json'), ledgerPath: corruptLedger },
+  ));
+});

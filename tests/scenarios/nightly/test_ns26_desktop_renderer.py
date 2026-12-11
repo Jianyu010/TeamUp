@@ -240,8 +240,8 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         page.locator("#tasks-tab").click()
         expect(page.locator("#task-lanes")).to_contain_text("Saved task")
         expect(page.locator(".task-actions")).to_be_hidden()
-        page.locator("#more-tasks").click()
-        expect(page.locator("#more-tasks")).to_be_hidden()
+        expect(page.locator("#task-status")).to_have_text("Showing saved tasks · List incomplete")
+        expect(page.locator("#more-tasks")).to_have_count(0)
         expect(page.locator("#task-lanes")).to_contain_text("Saved task")
 
         phase = "renewing"

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { TRACKED_QUEUE_CAPABILITY, handleQueueRequest, supportsTrackedQueue, validQueueIdentity } from './queue.js';
 
 export const name = 'teamup-dsh-wake';
 export const inject = ['sessionController'];
@@ -10,6 +11,10 @@ export const inject = ['sessionController'];
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_TEXT_CHARS = 128 * 1024;
+
+function validText(text) {
+  return typeof text === 'string' && text.length <= MAX_TEXT_CHARS && text.trim().length > 0;
+}
 
 export function defaultStatePath(env = process.env) {
   const base = env.DSH_HOME || join(homedir(), '.dsh');
@@ -92,6 +97,7 @@ export async function startWakeBridge(
   if (!sessionController || typeof sessionController.prompt !== 'function') {
     throw new Error('sessionController.prompt is required');
   }
+  const trackedQueue = supportsTrackedQueue(sessionController);
   const token = randomBytes(32).toString('base64url');
   const server = createServer(async (req, res) => {
     try {
@@ -102,7 +108,8 @@ export async function startWakeBridge(
       if (req.method === 'GET' && url.pathname === '/health') {
         return sendJson(res, 200, { ok: true });
       }
-      if (url.pathname !== '/wake') {
+      const queueRequest = url.pathname === '/wake/queue' && trackedQueue;
+      if (url.pathname !== '/wake' && !queueRequest) {
         return sendJson(res, 404, { ok: false, error: 'not_found' });
       }
       if (req.method !== 'POST') {
@@ -114,7 +121,17 @@ export async function startWakeBridge(
       if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
         return sendJson(res, 400, { ok: false, error: 'invalid_session_id' });
       }
-      if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT_CHARS) {
+      if (queueRequest) {
+        if (!validQueueIdentity(body)) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_queue_request' });
+        }
+        if ((body.action === 'submit' || body.action === 'edit') && !validText(text)) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_text' });
+        }
+        const receipt = await handleQueueRequest(sessionController, body, AbortSignal.timeout(promptTimeoutMs));
+        return sendJson(res, 200, { ...receipt, sessionId, requestId: body.requestId });
+      }
+      if (!validText(text)) {
         return sendJson(res, 400, { ok: false, error: 'invalid_text' });
       }
       await sessionController.prompt(
@@ -160,6 +177,7 @@ export async function startWakeBridge(
       port: actualPort,
       url: wakeUrl,
       token,
+      ...(trackedQueue && { capabilities: [TRACKED_QUEUE_CAPABILITY] }),
     });
   } catch (error) {
     await new Promise((resolve) => server.close(() => resolve()));
@@ -181,27 +199,15 @@ export function apply(ctx, config = {}) {
   const statePath = typeof config?.statePath === 'string' && config.statePath
     ? config.statePath
     : defaultStatePath();
-  let bridge = null;
-  let disposed = false;
-
-  const ready = startWakeBridge(ctx.sessionController, { statePath })
-    .then((instance) => {
-      if (disposed) {
-        return instance.close();
-      }
-      bridge = instance;
-      return undefined;
-    })
-    .catch((err) => {
-      ctx.logger?.warn?.('[teamup-dsh-wake] failed to start wake bridge:', err?.message || err);
-    });
-
-  ctx.on('dispose', () => {
-    disposed = true;
-    if (bridge) {
-      void bridge.close();
-    } else {
-      void ready.then(() => bridge?.close?.());
-    }
+  ctx.effect(() => {
+    let bridge;
+    const ready = startWakeBridge(ctx.sessionController, { statePath })
+      .then((instance) => {
+        bridge = instance;
+      })
+      .catch((err) => {
+        ctx.logger?.warn?.('[teamup-dsh-wake] failed to start wake bridge:', err?.message || err);
+      });
+    return () => bridge ? bridge.close() : ready.then(() => bridge?.close());
   });
 }

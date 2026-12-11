@@ -195,29 +195,7 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
 
 ### 5.3 DeepSeek Harness Desktop（DSH）
 
-**原理**：仓库内置了一个零依赖的 DSH Desktop Cordis 插件 [client/windows/dsh-wake-plugin/](../../client/windows/dsh-wake-plugin/index.js)。DSH Desktop 启动时加载该插件，在 `127.0.0.1` 随机端口暴露带 256-bit Bearer Token 鉴权的 `POST /wake` 接口，并将连接信息写入 `~/.dsh/teamup-wake.state.json`。收到 `@` 时，本机 `teamup-client` 向 `/wake` 发送请求，插件直接调用 DSH Desktop 内部的 `ctx.sessionController.prompt({ sessionId, mode: "queue", content: [...] })`，把消息实时推入可视化界面对应的 Session。
-
-1. **安装唤醒插件到本机 DSH Desktop**：
-   ```powershell
-   $dst = "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\teamup-dsh-wake"
-   New-Item -ItemType Directory -Force -Path $dst | Out-Null
-   Copy-Item -Force "client\windows\dsh-wake-plugin\package.json", "client\windows\dsh-wake-plugin\index.js" $dst
-   ```
-2. **在 DSH Desktop 配置中挂载插件**：
-   在 `C:\Users\<用户名>\.dsh\profiles\desktop\cordis.patch.yml` 末尾追加：
-   ```yaml
-   - insert:
-       - id: teamup-dsh-wake
-         name: teamup-dsh-wake
-   ```
-3. **重启 DeepSeek Harness Desktop**，确认自动生成了 `C:\Users\<用户名>\.dsh\teamup-wake.state.json`。
-4. **在 DSH Desktop 中配置 TeamUp MCP**（指向本机 `teamup-mcp.exe`，并传入目标 DSH Session ID）：
-   - `command`: `C:\Users\<你的用户名>\AppData\Local\Programs\Python\Python312\Scripts\teamup-mcp.exe`
-   - `env`:
-     - `TEAMUP_SOCKET`: `C:\Users\<你的用户名>\AppData\Local\TeamUp\client.sock`
-     - `TEAMUP_BINDING_KEY`: `<win-dsh 对应的 binding_key>`
-     - `TEAMUP_DSH_SESSION`: `<你的 DSH 会话 ID>`（可从 `~/.dsh/storages/session_projcache/sessions/` 或 DSH 页面 URL 获取）
-5. 在 DSH 会话中调用 `teamup_register` 登记成员；`client.json` 中保持 `harness: "dsh"` 与对应 `session_key` 一致。
+用 Desktop 自带的 `dsh.cmd` 安装 `teamup-dsh-wake`。重新打开 DSH Desktop，等插件生成状态文件后，再重启本机 TeamUp Client。以上例的 `win-dsh` 绑定为例，将 DSH 的 MCP 命令指向本机 `teamup-mcp.exe`，使用 `win-dsh` 的绑定密钥，并将 `TEAMUP_DSH_SESSION` 设为该绑定的 `session_key`。[DSH Desktop 安装与验证](dsh-desktop-wake.zh-CN.md)
 
 ---
 
@@ -244,5 +222,5 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
 
 - **`TeamUp Client is unavailable`**：检查本机 `teamup-client serve` 是否正在运行、`$env:LOCALAPPDATA\TeamUp\client.sock` 是否存在，以及 MCP 里的 `TEAMUP_SOCKET` 路径是否与 `client.json` 完全一致。
 - **Antigravity 唤醒失败**：确认 `teamup-client` 进程环境中存在 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`（通过 Antigravity Sidecar 启动会自动注入）。
-- **DSH Desktop 唤醒失败**：确认 DeepSeek Harness Desktop 处于打开状态，且 `C:\Users\<用户名>\.dsh\teamup-wake.state.json` 存在、其中的 `lifecycleStatus` 为 `"running"`。
+- 如果 DSH 唤醒失败，请确认组合包已安装，并在 Desktop 生成状态文件后重启本机 TeamUp Client。[DSH Desktop 排查方法](dsh-desktop-wake.zh-CN.md#接入并验证会话)
 - **查看在线状态一直是 `Unknown`**：确认你的 Session 已经加入至少一个团队房间；只有同房间成员的实时在线状态会下发给普通工作台。

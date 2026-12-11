@@ -503,3 +503,91 @@ def test_codex_wake_survives_client_restart():
                 await run_codex_wake_across_restart(Path(directory), available_port())
 
         asyncio.run(run())
+
+
+def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
+    async def run(root, port):
+        sender = Developer(root, "alice", port)
+        recipient = CodexDeveloper(root, "bob", port, FakeCodex(root))
+        config = json.loads(recipient.config_path.read_text())
+        config["codex_command"] = [
+            sys.executable, str(ROOT / "tests/scenarios/_binding_codex.py"), str(root), "tracked",
+        ]
+        config["codex_queue_tracking"] = True
+        recipient.config_path.write_text(json.dumps(config))
+        keys = json.dumps({"alice": sender.enrollment_key, "bob": recipient.enrollment_key})
+        thread = str(uuid.uuid4())
+        submissions = root / "submissions.jsonl"
+
+        def inputs():
+            if not submissions.exists():
+                return []
+            return [json.loads(line) for line in submissions.read_text().splitlines()]
+
+        def alerts():
+            return [row for row in recipient.desktop_notices() if row[-1] == "New direct message"]
+
+        with (
+            process(
+                "teamup_server.main",
+                "server/src",
+                ["--db", root / "server.db", "--port", port],
+                root / "server.log",
+                {"TEAMUP_ENROLLMENT_KEYS": keys},
+            ) as server,
+            sender.daemon(),
+        ):
+            wait_for(lambda: tcp_is_ready(port), server)
+            async with sender.agent() as alice:
+                a = await call(alice, None, "register", name="Backend", description="Sends DM handoffs.")
+                with recipient.daemon():
+                    async with recipient.codex_process() as bob:
+                        profile = {"name": "Reviewer", "description": "Receives private handoffs."}
+                        await call(bob, thread, "register", "session_pending", **profile)
+                        recipient.approve(thread)
+                        b = await call(bob, thread, "register", **profile)
+                        recipient.owner(
+                            "dm-wake", "--config", str(recipient.config_path),
+                            "codex@mac", thread, "--sender", a["member_id"],
+                        )
+                        dm = await call(alice, None, "open_dm", member_id=b["member_id"])
+                        dm_id = dm["dm_id"]
+                        first = {"dm_id": dm_id, "client_message_id": "one", "text": "First private handoff."}
+                        one = await call(alice, None, "send_dm", **first)
+                        two = await call(
+                            alice, None, "send_dm", dm_id=dm_id,
+                            client_message_id="two", text="Second private handoff.",
+                        )
+                        await until(lambda: len(alerts()) == 2)
+                        await until(inputs)
+                        (sent,) = inputs()
+                        assert sent["thread"] == thread
+                        prompt = sent["entry"]["input"][0]["text"]
+                        assert prompt.startswith("[TeamUp DM")
+                        assert first["text"] in prompt and dm_id in prompt
+                        assert f"msg-{one['message_id']}" in prompt
+
+                        # Desktop can record the correlated prompt with one extra final LF.
+                        submission_id = sent["entry"]["id"]
+                        (root / f"input-{submission_id}.json").write_text(
+                            json.dumps([{"type": "text", "text": prompt + "\n"}])
+                        )
+                        (root / f"turn-{submission_id}").write_text("completed")
+                        await until(lambda: len(inputs()) == 2)
+                        assert f"msg-{two['message_id']}" in inputs()[1]["entry"]["input"][0]["text"]
+
+                with recipient.daemon():
+                    assert await call(alice, None, "send_dm", **first) == one
+                    async with recipient.codex_process() as bob:
+                        history = await call(bob, thread, "read_dm", dm_id=dm_id)
+                        assert [item["message_id"] for item in history["messages"]] == [
+                            one["message_id"], two["message_id"],
+                        ]
+                        notices = await call(bob, thread, "notifications")
+                        assert [notice["message_id"] for notice in notices["notifications"]] == [
+                            one["message_id"], two["message_id"],
+                        ]
+                    assert len(inputs()) == len(alerts()) == 2
+
+    with tempfile.TemporaryDirectory(prefix="tu-codex-dm-", dir="/tmp") as directory:
+        asyncio.run(run(Path(directory), available_port()))

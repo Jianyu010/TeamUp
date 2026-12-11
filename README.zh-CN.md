@@ -47,22 +47,91 @@
 
 [查看 Codex 收到的 @ 消息头部](docs/assets/teamup-delivered-mention.png)。
 
-### 各智能体工具唤醒支持
+### 各智能体工具的唤醒与消息合并
 
-“已支持”表示 TeamUp 已提供对应的投递驱动；端到端实机验证单独列出，因为仅能入队或展示消息并不等同于已触发模型开始新轮次。
+🟢 已有用户报告端到端可用 · 🟠 已有驱动或平台适配，端到端可用性待确认 · 空白表示尚未实现。
 
-| 工具 | 形态 | 唤醒支持 | 端到端验证 |
-| --- | --- | --- | --- |
-| Claude Code | Desktop | 已支持 | 已验证：空闲会话可触发新轮次 |
-| Claude Code | CLI | 已支持 | 暂未端到端验证 |
-| Codex | Desktop | 已支持 | 已验证：空闲对话线程可触发新轮次 |
-| Codex | CLI | 已支持 | 已验证入队命令；TeamUp 投递链路暂未端到端验证 |
-| Kimi | Desktop | 已支持 | 已在 Kimi Desktop 3.2.29 验证：专用空闲会话可触发轮次并回复 |
-| Kimi | CLI | 已支持（需运行 Daimon 控制端点） | 暂未端到端验证 |
-| Antigravity | Desktop | 已支持（需 `agentapi` sidecar 环境） | 暂未端到端验证 |
-| DeepSeek Harness (DSH) | Desktop | 已支持（通过 [DSH 唤醒插件](client/windows/dsh-wake-plugin/index.js)） | 暂未端到端验证 |
-| 智谱 ZCode | Desktop | 已支持（需安装 [ZCode 唤醒扩展](docs/tutorials/zcode-teamup.zh-CN.md) 并授予会话写入权限） | 已在 Windows、ZCode 4.1.2 验证：空闲唤醒，以及连续两条提及中第二条排队、两条按序独立回复 |
-| 其他 MCP 工具 | Desktop 或 CLI | 暂不支持 | — |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" scope="col">工具</th>
+      <th rowspan="2" scope="col">形态</th>
+      <th colspan="3" scope="colgroup">唤醒</th>
+      <th colspan="3" scope="colgroup">消息合并</th>
+    </tr>
+    <tr>
+      <th scope="col">macOS</th>
+      <th scope="col">Windows</th>
+      <th scope="col">Linux</th>
+      <th scope="col">macOS</th>
+      <th scope="col">Windows</th>
+      <th scope="col">Linux</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan="2" scope="rowgroup">Claude Code</th>
+      <th scope="row">Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">CLI</th>
+      <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th rowspan="2" scope="rowgroup">Codex</th>
+      <th scope="row">Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟢</td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">CLI</th>
+      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th rowspan="2" scope="rowgroup">Kimi</th>
+      <th scope="row">Work (Desktop)</th>
+      <td>🟢</td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+    <tr>
+      <th scope="row">CLI</th>
+      <td>🟠</td><td></td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">Antigravity</th>
+      <th scope="row">Desktop</th>
+      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">DeepSeek Harness (DSH)</th>
+      <th scope="row">Desktop</th>
+      <td>🟢</td><td>🟢</td><td></td><td>🟢</td><td>🟠</td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">智谱 ZCode</th>
+      <th scope="row">Desktop</th>
+      <td>🟠</td><td>🟢</td><td></td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">其他 MCP 工具</th>
+      <th scope="row">Desktop 或 CLI</th>
+      <td></td><td></td><td></td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+</table>
+
+消息合并会将多条待投递的 @ 提及合成一条工具输入。Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Sidecar 配置](docs/modules/antigravity-wake.md)、[DSH 唤醒组合包指南](docs/tutorials/dsh-desktop-wake.zh-CN.md)和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)（需安装 ZCode 唤醒扩展并授予会话写入权限）。
 
 对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。
 
@@ -89,6 +158,8 @@
 </details>
 
 ## 示例：建立发布协作房间
+
+通常我都让智能体自行配置并加入 TeamUp 服务器。如果你更习惯亲自动手，可以参考下面的步骤。
 
 ### 1. 给队友开户
 

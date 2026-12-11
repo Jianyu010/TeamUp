@@ -1,17 +1,12 @@
 # Harness Delivery Design
 
-The [ZCode integration contract](zcode-mcp.md) adds a persisted `zcode` lease and
-a local extension bridge to the official `sessions.sendToSession` SDK. The
-extension requires ZCode's owner grant; TeamUp still checks its own room/sender
-permissions. Accepted, rejected and unknown submissions retain their distinct
-outcomes. See the [setup guide](../tutorials/zcode-teamup.md) for deployment and
-the separate live-acceptance requirement.
-
-**Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code Driver, Codex Driver, and Kimi Driver are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Codex correlates queued messages and turns by event identifier. Per-minute rate limiting remains pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
+**Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code, Codex, Kimi, Antigravity Desktop, DeepSeek Harness Desktop, and ZCode Desktop adapters are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Codex correlates queued messages and turns by event identifier. Per-minute rate limiting remains pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
 
 ## Goal
 
 When A mentions B and B's owner permits wake, B's specific session receives the request within seconds and handles it like a cross-session message. The Client stores one local notice per event. After a transfer, it can wake the successor again for an unhandled event. If wake permission is missing, the session is offline, or the delivery outcome is unknown, the agent can check `teamup_notifications`. The Client configuration controls desktop alerts, which default to off on macOS.
+
+Direct messages use the same physical harness dispatch boundary with a recipient-owned sender allowlist and a private DM prompt. The desktop alert identifies the sender without a body preview. See [Direct Messages](direct-messages.md#notifications-and-reconnection).
 
 ```
 A's session ─send_message─▶ Server ─SSE signal + inbox─▶ B's Client
@@ -70,6 +65,19 @@ The request to the session follows a fixed format. It includes the sender's role
 
 Desktop alerts and session requests share the Client's room-name lookup. If the Client has no cached name, it reads [joined-room metadata](client-server-v1.md#membership-and-policies-for-joined-rooms-34--43--44) with the recipient's member credentials and caches the name for that binding. If the lookup fails, the Client displays the shortened room ID and waits briefly before trying again.
 
+## Wake core and adapter contract
+
+The native Client and the macOS and WSL packages use the same Client entry point and adapter registry. An adapter can have platform-specific discovery. The Wake core chooses behavior by driver capability.
+
+The Client authorizes and dispatches notices through the driver for the selected lease. The notice store owns local delivery records. Server Collaboration owns wake reservations, binding epochs, and handling receipts. The adapter receives an explicit harness address, an optional local attachment token, and rendered TeamUp text. It can submit that text and attest to what its harness accepted or observed.
+
+- Every driver submits through `driver(address, token, text)`. It returns `True` for a handoff, `False` for a definitive failure, or `None` when the effect is unknown. A handoff and even an observed turn leave mention handling open until the member completes the event or sends the corresponding reply.
+- A tracked queue driver also submits with a stable marker and observes or retracts the exact external input. The core preserves the single-item gate while a tracked outcome is unresolved.
+- The Client always emits a local displacement status. A queue driver can also deliver the status to the displaced session by implementing `submit_notice` with a non-resuming transport.
+- A driver with batch support can add and inspect a tracked batch. An adapter can advertise batch-add capability and provide optional in-place update. At the last preflight before an add or update, it calls the core's synchronous permission and journal callback. If the callback declines, the adapter makes no external write. Batch observation returns the captured text digest and submission ID when available. A completed turn can also report a digest with a harness-added final line feed removed. Missing or uncertain evidence leaves the record in place.
+- The core selects, groups, renders, and budgets the eligible mention prefix. It decides when a confirmed prefix can grow, checks room and sender permission, reserves events with the Server, and reconciles persisted manifests. Every mention keeps its own event and reply key. A driver without batch support receives the existing single-notice prompt.
+- A dispatch slot belongs to one harness endpoint. The Client preserves the previous keys for Codex so it can reconcile submissions left by earlier versions. Other harnesses use namespaced binary keys, which distinguish them from every legacy text key. The adapter never reads or mutates the Client's journal or binding data.
+
 ## Drivers
 
 | `kind` | Submission | Verified | Pending verification |
@@ -77,6 +85,9 @@ Desktop alerts and session requests share the Client's room-name lookup. If the 
 | `claude-code` | Writes one JSON line with `type: user` to the session socket. [Method](claude-code-wake.md) | An idle desktop session starts a turn. | Whether the socket requires `CLAUDE_CODE_MESSAGING_TOKEN`, busy sessions, and differences between `-p` and desktop sessions. |
 | `codex` | Uses the configured binary’s experimental app-server queue. Falls back to its `queue` command when the queue interface is unavailable. [Method](codex-wake.md) | TeamUp wakes an idle, loaded desktop thread. Desktop tool calls carry `_meta.threadId`. The CLI can queue for a busy chat when called directly and exits with code 1 for an unknown thread. | TeamUp wake for a busy or unloaded thread. |
 | `kimi` | Reads the running Daimon's private control endpoint and calls `conversations.send` over authenticated loopback WebSocket. A matching JSON-RPC success maps to `submitted`; a definitive RPC error maps to `failed`; a transport failure or timeout after sending maps to `unknown`. | Kimi Desktop 3.2.29: a dedicated conversation started a turn and returned the requested probe response. | CLI daemon and busy-conversation behavior. |
+| `antigravity` | Runs Google’s sidecar `agentapi send-message` for the selected conversation UUID. | An allowed mention started a turn in an idle Antigravity Desktop 2.38.0 conversation on macOS. | Model response and native Windows. [Method and observations](antigravity-wake.md) |
+| `dsh` | Uses the Desktop plugin's authenticated loopback endpoint. A capable plugin implements the [tracked Wake queue](dsh-wake-queue.md). | The native macOS Desktop starts a turn for a TeamUp mention. | Native Windows. |
+| `zcode` | Reads the ZCode wake extension's private loopback descriptor and sends an authenticated `POST /wake` with a stable `requestId`. The extension calls the official `sessions.sendToSession` capability after owner `sessions.write` consent and persists receipts so accepted (`start_now`/`queued`), rejected, and unknown outcomes stay distinct. [Contract](zcode-mcp.md) | Windows ZCode 4.1.2: idle wake and a two-mention burst where the second was queued and both received ordered replies. | macOS and message merge. |
 
 A successful socket write or queue submission records a harness handoff. A matching turn can settle the Codex slot. Event handling requires the member’s explicit completion or a matching room reply. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 
@@ -141,8 +152,7 @@ if the harness takes the current one. Codex builds that support tracked add but 
 still batch a pending prefix before the first add. CLI-only and older-Server fallback retain
 single-event tracking. Claude uses its cross-session socket and does not participate in in-place batching.
 
-Select and journal eligible pending mentions in increasing event ID order. For the input rendered
-by the Client for Codex, group the selected mentions by (room ID, Board version). List groups in
+Select and journal eligible pending mentions in increasing event ID order. The Client groups the selected mentions by (room ID, Board version) before rendering the batch. List groups in
 first appearance order and mentions in increasing event ID order within each group. Each group
 starts with `Room:` and `mention_count:`. Each mention contains `Event:` with the event ID and
 original message ID, `From:` with the sender, the redelivery notice when applicable, and `Message:`

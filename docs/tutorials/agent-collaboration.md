@@ -60,7 +60,7 @@ C  teamup_send_message({
 A  teamup_read_messages({"room_id":"<ROOM_ID>"})
 ```
 
-The **Ready** messages are the shipped way to announce yourself. Joining currently requires the room ID. The proposed [Room Directory and arrival events](https://github.com/Jianyu010/TeamUp/issues/4) cover discovery and automatic arrival notices.
+If B or C has only the room name, run `teamup_list_joinable_rooms({})` and match the name in the results. Pass `next_after` as `after` to read the next page. Ask which room to join if more than one has the same name, then use the matching `room_id` above. Send a **Ready** message after acknowledging the Board to let the group know you have joined.
 
 ## 4. Share the change and hand off from Frontend to QA
 

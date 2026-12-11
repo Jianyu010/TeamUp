@@ -643,6 +643,122 @@ def test_browser_client_moves_tasks_between_lanes(client_workspace):
         expect(finished.get_by_text(open_title, exact=True)).to_be_visible()
 
 
+@pytest.mark.scenario("NS-15.16", "All four task panels reach the end of a large backlog")
+def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
+    api, _, console, url, password, local, peer = client_workspace
+    console_login(console, "alice", password)
+    room = api.create_room(peer, "Large task board")
+    api.join(local, room)
+    for member in (local, peer):
+        api.read_and_ack_board(member, room)
+
+    count = 1001
+    tasks = f"/v1/rooms/{room}/tasks"
+    for lane in ("Available", "Ongoing", "Finished"):
+        for number in range(1, count + 1):
+            title = f"{lane} backlog {number:04d}"
+            task = api.call(
+                "POST", tasks, peer.token, json={"client_task_id": title, "title": title},
+            )
+            path = f"{tasks}/{task['task_id']}"
+            if lane == "Ongoing":
+                api.call("POST", f"{path}/join", local.token)
+            elif lane == "Finished":
+                api.call("POST", f"{path}/finish", peer.token)
+
+    with browser_page(
+        str(console.base_url), redact=(password, url.split("#", 1)[1]), required=True,
+    ) as (page, expect):
+        pending = []
+
+        def hold_second_page(route):
+            pending.append(route)
+
+        page.route(re.compile(r"/api/tasks\?.*\bafter=30(?:&|$)"), hold_second_page, times=1)
+
+        def return_backwards_cursor(route):
+            response = route.fetch()
+            route.fulfill(response=response, json=response.json() | {"next_after": "30"})
+
+        page.route(
+            re.compile(r"/api/tasks\?.*\bafter=60(?:&|$)"), return_backwards_cursor, times=1,
+        )
+        page.goto(url, wait_until="domcontentloaded")
+        page.locator(f'#rooms button[data-room="{room}"]').dblclick()
+        page.get_by_role("button", name="Tasks", exact=True).click()
+        expect(page.get_by_text("Available backlog 0001", exact=True)).to_be_visible()
+        expect(page.locator("#task-status")).to_have_text("Loading tasks…")
+        pending.pop().continue_()
+        expect(page.locator("#task-status")).to_have_text(
+            "Showing last loaded tasks · Refresh delayed",
+        )
+        expect(page.get_by_role("region", name="Available tasks").get_by_role("heading")).to_have_text(
+            "Available (90)",
+        )
+        page.get_by_role("button", name="Tasks", exact=True).click()
+
+        controls = page.locator("#task-board .task-toolbar")
+        archive = controls.get_by_role("button", name="Finished", exact=True)
+        for lane in ("Available", "Taken", "Ongoing"):
+            panel = page.get_by_role("region", name=f"{lane} tasks")
+            expect(panel.get_by_role("heading")).to_have_text(
+                f"{lane} ({count})", timeout=30000,
+            )
+            cards = panel.locator(".task-card")
+            expect(cards).to_have_count(count)
+            title = "Ongoing" if lane == "Taken" else lane
+            expect(cards.last.locator("summary")).to_have_text(f"{title} backlog {count:04d}")
+            cards.last.scroll_into_view_if_needed()
+            expect(cards.last.locator("summary")).to_be_in_viewport()
+            assert panel.locator(".task-list").evaluate("list => list.scrollTop") > 0
+
+        # Wait through a complete Workspace poll and the start of the next.
+        task_requests = []
+
+        def watch_tasks(request):
+            if urlsplit(request.url).path == "/api/tasks":
+                task_requests.append(request.url)
+
+        page.on("request", watch_tasks)
+        for _ in range(2):
+            with page.expect_response(
+                lambda response: urlsplit(response.url).path == "/api/workspace",
+                timeout=15000,
+            ):
+                pass
+        assert not task_requests
+        page.remove_listener("request", watch_tasks)
+
+        archive.click()
+        finished = page.get_by_role("region", name="Finished tasks")
+        expect(finished.get_by_role("heading")).to_have_text(
+            f"Finished ({count})", timeout=30000,
+        )
+        cards = finished.locator(".task-card")
+        expect(cards).to_have_count(count)
+        last_finished = cards.last.locator("summary")
+        expect(last_finished).to_have_text(f"Finished backlog {count:04d}")
+        last_finished.scroll_into_view_if_needed()
+        expect(last_finished).to_be_in_viewport()
+        assert finished.locator(".task-list").evaluate("list => list.scrollTop") > 0
+        expect(controls.get_by_role("button", name="More tasks")).to_have_count(0)
+
+        archive.click()
+        available = page.get_by_role("region", name="Available tasks")
+        last = available.locator(".task-card").filter(
+            has_text=f"Available backlog {count:04d}",
+        )
+        last.locator("summary").click(timeout=30000)
+        last.get_by_role("button", name="Join task").click()
+        expect(available.get_by_role("heading")).to_have_text(
+            f"Available ({count - 1})", timeout=30000,
+        )
+        for lane in ("Taken", "Ongoing"):
+            panel = page.get_by_role("region", name=f"{lane} tasks")
+            expect(panel.get_by_role("heading")).to_have_text(f"{lane} ({count + 1})")
+            expect(panel.get_by_text(f"Available backlog {count:04d}", exact=True)).to_be_visible()
+
+
 def heartbeat(api, member):
     api.call("POST", "/v1/presence/heartbeat", member.token)
 

@@ -16,6 +16,13 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from teamup_harnesses import drivers
+from teamup_harnesses.antigravity import default_antigravity_command
+from teamup_harnesses.codex import default_codex_command
+from teamup_harnesses.dsh import default_dsh_state
+from teamup_harnesses.kimi import default_kimi_state
+from teamup_harnesses.zcode import default_zcode_state
+
 from ._bindings import BindingManager
 from ._config import (
     ConfigError,
@@ -34,15 +41,7 @@ from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
 from ._delivery import DeliveryManager
-from ._desktop import DesktopNotifier, default_command
-from ._harness import (
-    default_antigravity_command,
-    default_codex_command,
-    default_dsh_state,
-    default_kimi_state,
-    default_zcode_state,
-    drivers,
-)
+from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile
@@ -54,7 +53,7 @@ from ._room_store import open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import register_session
 from ._session_lifecycle import SessionLifecycle
-from ._upstream import connect, console_account_owner
+from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from .ipc import ClientError, call
 
 
@@ -83,13 +82,17 @@ def build_coordinator(
 
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
+    renewal_secret: str | None = None,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
         notices = startup.enter_context(open_store(config.socket_path))
         room_store = startup.enter_context(open_room_store(config.socket_path))
         command = config.notify_command
-        notifier = DesktopNotifier(default_command() if command is None else command)
+        notifier = (
+            DesktopNotifier(default_command(), dm_command=default_dm_command())
+            if command is None else DesktopNotifier(command)
+        )
         codex = config.codex_command
         kimi = config.kimi_state
         antigravity = config.antigravity_command
@@ -126,9 +129,14 @@ async def _activate_client(
             RoomCommands(room_store, upstream.request, coordinator.binding_current)
         )
         await coordinator.verify_console_bindings()
+        renewal = (
+            WorkspaceRenewal(upstream, config.account_token, renewal_secret)
+            if config.account_token is not None and renewal_secret is not None else None
+        )
         reader = ConsoleReader(
             coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
             wake_unconfirmed=coordinator.console_wake_unconfirmed,
+            renew_account=renewal.check if renewal is not None else None,
         )
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
@@ -197,7 +205,14 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
-                                reader = owner = None
+                                reader = owner = renewal_secret = None
+
+                                async def authenticate(username, password):
+                                    nonlocal renewal_secret
+                                    if profile[0].remember_scope is None:
+                                        return await upstream.login(username, password)
+                                    token, renewal_secret = await upstream.login_workspace(username, password)
+                                    return token
 
                                 async def prepare(updated):
                                     nonlocal reader, owner
@@ -207,11 +222,11 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     await activation.aclose()
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
-                                        transport_ready=transport_ready,
+                                        transport_ready=transport_ready, renewal_secret=renewal_secret,
                                     )
 
                                 updated = await sign_in_profile(
-                                    path, profile, upstream.login, username, password, prepare=prepare,
+                                    path, profile, authenticate, username, password, prepare=prepare,
                                 )
                                 activation.push_async_exit(replacement.pop_all())
                                 return reader, updated.remember_scope, updated.account_token, owner
@@ -321,6 +336,12 @@ async def _owner(args):
                 "senders": args.senders,
             },
         )
+    elif args.command == "dm-wake":
+        method, params = "set_dm_wake", {
+            "harness_instance_id": args.harness_instance_id,
+            "session_key": args.session_key,
+            "senders": args.senders,
+        }
     elif args.decision is None:
         method, params = "sessions", {}
     else:
@@ -464,6 +485,13 @@ def main(argv=None):
     wake.add_argument("session_key")
     wake.add_argument("--room", action="append", default=[], dest="rooms")
     wake.add_argument("--sender", action="append", default=[], dest="senders")
+    dm_wake = commands.add_parser(
+        "dm-wake", help="Replace the senders allowed to trigger DM delivery",
+    )
+    dm_wake.add_argument("--config", required=True, type=Path)
+    dm_wake.add_argument("harness_instance_id")
+    dm_wake.add_argument("session_key")
+    dm_wake.add_argument("--sender", action="append", default=[], dest="senders")
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
@@ -510,7 +538,7 @@ def main(argv=None):
                     kind=kind, workspace=args.workspace,
                 )
             )
-        elif args.command in ("sessions", "wake"):
+        elif args.command in ("sessions", "wake", "dm-wake"):
             print(json.dumps(asyncio.run(_owner(args)), ensure_ascii=False, indent=2))
         elif args.command == "members":
             updated = asyncio.run(_manage_member(args))
