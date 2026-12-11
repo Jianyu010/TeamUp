@@ -1,5 +1,5 @@
-name: Weekly worker draft acceptance
-run-name: Weekly worker draft acceptance with release publishing disabled
+name: NP-22 acceptance retest
+run-name: NP-22 acceptance retest with release publishing disabled
 
 on:
   workflow_dispatch:
@@ -24,46 +24,34 @@ env:
   PYTEST_ADDOPTS: '-m "not macos"'
 
 jobs:
-  suites:
-    name: 4 · Weekly Real Agents
+  np22:
+    name: NP-22 on standard hosted Ubuntu
     if: inputs.release == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
-    permissions:
-      contents: read
+    timeout-minutes: 25
+    env:
+      TEAMUP_SHA: ${{ inputs.tested_sha }}
+      TEAMUP_HOST: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tested_sha }}
           persist-credentials: false
-      - name: Collect the private real-agent verdict
-        env:
-          TEAMUP_SHA: ${{ inputs.tested_sha }}
-          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import json
-
-          from scripts.ci import model_worker
-
-          worker_api = model_worker.worker_api
-
-          def call(token, path, data=None):
-              if data is not None and path.endswith("/dispatches"):
-                  payload = json.loads(data)
-                  payload["ref"] = "codex/hosted-ci-worker-acceptance"
-                  data = json.dumps(payload).encode()
-              return worker_api(token, path, data)
-
-          model_worker.worker_api = call
-          import sys
-          sys.argv = ["model_worker", "weekly"]
-          model_worker.main()
-          PY
-      - name: Keep the agent results
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-python@v5
         with:
-          name: weekly-agents-${{ github.sha }}
-          path: agents.json
-          retention-days: 90
+          python-version: '3.12'
+      - name: Set up the pinned browser and workspace
+        run: |
+          python -m pip install uv==0.11.14
+          uv sync --frozen --all-packages
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Re-run the full-size NP-22 benchmark
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-22
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: np22-acceptance
+          path: results/weekly/perf.json
+          retention-days: 14
           if-no-files-found: error
-          overwrite: true
