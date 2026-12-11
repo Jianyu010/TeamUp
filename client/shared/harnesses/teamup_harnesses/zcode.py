@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 from teamup_client.wake_driver import WakeDriver
 
-ZCODE_TIMEOUT = 15
+ZCODE_TIMEOUT = 25
 ZCODE_SESSION = re.compile(r"(?:sess|session)_[A-Za-z0-9._-]+")
 
 

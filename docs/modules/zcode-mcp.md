@@ -26,13 +26,14 @@ state. Tests mirror these module boundaries.
 - Add `zcode` to the accepted Client harness kinds. An installation secret and
   the native ZCode session ID resolve one member using the existing per-session
   enrollment and approval policy. Registration retries reuse that identity.
-- Add the explicit `teamup-mcp-zcode` stdio entry point. It uses the existing
-  `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` launch environment. It must not infer
-  ZCode identity from Claude compatibility variables or Codex metadata.
+- Add the explicit `teamup-mcp --zcode` stdio mode (keeping `teamup_mcp.main:zcode_main`
+  as a Python helper). It uses the existing `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY`
+  launch environment. It must not infer ZCode identity from Claude compatibility
+  variables or other harness variables.
 - On each `tools/call`, read the native `session_id` from
   `_meta["com.zcode/request-context"]`. Accept the top-level `_meta.session_id`
-  used by ZCode when the namespaced context is absent. If both session IDs are
-  present, they must agree. Native session IDs must match
+  used by ZCode when the namespaced context is absent or lacks `session_id`. If
+  both session IDs are present, they must agree. Native session IDs must match
   `^(?:sess|session)_[A-Za-z0-9._-]+$` and be at most 128 characters across the
   MCP adapter, the Client wake adapter, and the ZCode wake bridge. Reject
   absent, empty, non-string, conflicting, malformed, or longer-than-128-character
@@ -187,4 +188,4 @@ production Python modules passed a scoped Linux-target type check with pure-Pyth
 mypy 1.15.0 (within the declared dependency range). The locked mypy 1.20.2 runtime
 could not load a native dependency under this Windows host's application-control
 policy; the full Linux and wheel-install suites remain CI checks. Installation
-tests now exercise both `teamup-mcp` and `teamup-mcp-zcode`.
+tests now exercise both `teamup-mcp` and `teamup-mcp --zcode`.

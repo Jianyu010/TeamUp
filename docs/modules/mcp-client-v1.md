@@ -2,7 +2,7 @@
 
 Agent self-retirement, owner-managed departure, and retired history are specified in [Session retirement and room departure](member-lifecycle.md).
 
-ZCode session metadata, the `teamup-mcp-zcode` entry point, optional `zcode_state`
+ZCode session metadata, `teamup-mcp --zcode`, optional `zcode_state`
 configuration, and the authorized wake extension are specified in
 [ZCode MCP integration](zcode-mcp.md). ZCode uses the existing installation
 approval flow and adds `zcode` to the IPC session kinds.
@@ -36,7 +36,7 @@ For multiple Claude Code sessions, the standard setup uses one secret for the lo
 - Optional `console_port` is `0` (ephemeral, default) or an integer `1024`–`65535` pinning the local `--console` HTTP listener on `127.0.0.1`.
 - Optional `dsh_state` is the absolute path to the running DeepSeek Harness Desktop wake plugin's state file (`teamup-wake.state.json`). When omitted, the Client looks under `DSH_HOME` if set, or `~/.dsh` otherwise. The Client configures the DSH Driver at startup only when the selected file describes a running bridge. An empty string disables the DSH Driver. Set `TEAMUP_DSH_SESSION` (or `DSH_SESSION_ID`) in the MCP launch environment and declare `harness: "dsh"` on a static binding to identify the target DSH Desktop session.
 
-- Optional `zcode_state` is an absolute path to the authorized ZCode wake extension descriptor. When omitted, the Client checks `~/.zcode/teamup-wake.state.json`. An empty string disables the ZCode Driver. The extension requires ZCode session-write consent and must be running before Client driver discovery. Use `teamup-mcp-zcode` to resolve native per-call ZCode metadata; see the [ZCode integration contract](zcode-mcp.md).
+- Optional `zcode_state` is an absolute path to the authorized ZCode wake extension descriptor. When omitted, the Client checks `~/.zcode/teamup-wake.state.json`. An empty string disables the ZCode Driver. The extension requires ZCode session-write consent and must be running before Client driver discovery. Use `teamup-mcp --zcode` to resolve native per-call ZCode metadata; see the [ZCode integration contract](zcode-mcp.md).
 
 `teamup-mcp` reads the local socket path and access secret from `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY`. The owner can use one installation secret for all sessions under a Claude Code installation or configure a dedicated static secret for a specific session. Only the authorized local user can connect to the socket. Treat binding secrets as credentials for that user. Keep them out of repositories and team-shared configuration, including private ones.
 

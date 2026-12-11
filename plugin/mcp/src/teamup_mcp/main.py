@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import json
 import os
@@ -405,7 +406,7 @@ def zcode_session(meta: Any) -> dict[str, str]:
     if "com.zcode/request-context" in extra and not isinstance(context, dict):
         raise ClientError("invalid_request", "Invalid ZCode request context")
     top = extra.get("session_id")
-    native = context.get("session_id") if context is not None else top
+    native = context["session_id"] if isinstance(context, dict) and "session_id" in context else top
     if (
         not isinstance(native, str)
         or len(native) > 128
@@ -659,7 +660,17 @@ async def serve(socket_path: str, binding_key: str, *, zcode: bool = False) -> N
                 await holder
 
 
-def main(*, zcode: bool = False) -> None:
+def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
+    if argv is not None or not zcode:
+        parser = argparse.ArgumentParser(prog="teamup-mcp")
+        parser.add_argument(
+            "--zcode",
+            action="store_true",
+            default=zcode,
+            help="Resolve per-call native ZCode session metadata instead of other harness variables.",
+        )
+        args = parser.parse_args(argv)
+        zcode = args.zcode
     socket_path = os.environ.get("TEAMUP_SOCKET")
     binding_key = os.environ.get("TEAMUP_BINDING_KEY")
     if not socket_path or not binding_key:
@@ -670,7 +681,7 @@ def main(*, zcode: bool = False) -> None:
 
 
 def zcode_main() -> None:
-    main(zcode=True)
+    main([], zcode=True)
 
 
 if __name__ == "__main__":

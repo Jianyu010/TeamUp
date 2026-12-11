@@ -26,7 +26,7 @@ def test_zcode_real_stdio_catalog_matches_published_contract(tmp_path):
         }
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-c", "from teamup_mcp.main import zcode_main; zcode_main()"],
+            args=["-m", "teamup_mcp.main", "--zcode"],
             env=env,
         )
         async with (
@@ -97,6 +97,10 @@ def test_zcode_per_call_identity_and_metadata_rejection(monkeypatch):
                 {"com.zcode/request-context": []},
                 {
                     "session_id": "sess_a",
+                    "com.zcode/request-context": {"session_id": ""},
+                },
+                {
+                    "session_id": "sess_a",
                     "com.zcode/request-context": {"session_id": "sess_b"},
                 },
             ):
@@ -106,6 +110,7 @@ def test_zcode_per_call_identity_and_metadata_rejection(monkeypatch):
             assert len(calls) == count
             for meta in (
                 {"session_id": "sess_top"},
+                {"session_id": "sess_top", "com.zcode/request-context": {}},
                 {"session_id": "session_prefixed.1-a"},
                 {"session_id": "sess_" + "a" * 123},
                 {"com.zcode/request-context": {"session_id": "sess_nested"}},

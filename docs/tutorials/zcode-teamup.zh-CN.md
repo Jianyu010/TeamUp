@@ -15,9 +15,9 @@ uv sync --locked --all-packages
 ```
 
 如果已有运行 TeamUp 的 Python 环境，将两个本地包同时安装到该环境。
-新入口是 `teamup-mcp-zcode`，也可以运行
-`python -c "from teamup_mcp.main import zcode_main; zcode_main()"`。
-ZCode 必须使用该入口，普通入口不会解析 ZCode 会话元数据。
+使用 `teamup-mcp --zcode` 启动 ZCode 模式，也可以运行
+`python -m teamup_mcp.main --zcode`。
+ZCode 必须加上 `--zcode`，默认模式不会解析 ZCode 会话元数据。
 
 运行 `teamup-client init-install zcode-local`，将生成的配置项加入私有 Client
 配置的 `installs` 数组，保留原有配置和退役身份。省略 `auto_approve` 或设为
@@ -57,7 +57,7 @@ Client 配置可通过绝对路径 `zcode_state` 指定其他描述文件；空�
   "mcpServers": {
     "teamup-zcode": {
       "command": "C:/absolute/path/to/python.exe",
-      "args": ["-c", "from teamup_mcp.main import zcode_main; zcode_main()"],
+      "args": ["-m", "teamup_mcp.main", "--zcode"],
       "env": {
         "TEAMUP_SOCKET": "C:/Users/USER/AppData/Local/TeamUp/client.sock",
         "TEAMUP_BINDING_KEY": "PRIVATE_INSTALLATION_KEY"

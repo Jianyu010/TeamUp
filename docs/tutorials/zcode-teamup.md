@@ -16,9 +16,9 @@ uv sync --locked --all-packages
 ```
 
 For a Python environment already running TeamUp, install both local packages
-into that environment. The new launch entry point is `teamup-mcp-zcode`.
-The equivalent command is `python -c "from teamup_mcp.main import zcode_main; zcode_main()"`.
-Do not use the ordinary entry point for ZCode: it does not resolve ZCode metadata.
+into that environment. Launch ZCode mode with `teamup-mcp --zcode`.
+The equivalent command is `python -m teamup_mcp.main --zcode`.
+Do not omit `--zcode` for ZCode: the default mode does not resolve ZCode metadata.
 
 Generate a dedicated installation with `teamup-client init-install zcode-local`.
 Add the returned entry to the private Client profile's `installs` array. Preserve
@@ -62,7 +62,7 @@ updated TeamUp packages:
   "mcpServers": {
     "teamup-zcode": {
       "command": "C:/absolute/path/to/python.exe",
-      "args": ["-c", "from teamup_mcp.main import zcode_main; zcode_main()"],
+      "args": ["-m", "teamup_mcp.main", "--zcode"],
       "env": {
         "TEAMUP_SOCKET": "C:/Users/USER/AppData/Local/TeamUp/client.sock",
         "TEAMUP_BINDING_KEY": "PRIVATE_INSTALLATION_KEY"
