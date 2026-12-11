@@ -33,13 +33,13 @@ Merge this fragment into the user configuration at `~/.zcode/cli/config.json`:
 {
   "plugins": {
     "enabled": true,
-    "dirs": ["D:/dev/TeamUp/plugin/zcode"]
+    "dirs": ["D:/dev/TeamUp/client/shared/harnesses/zcode-wake-plugin"]
   }
 }
 ```
 
 Keep existing plugin directories and options. Validate the package with
-`zcode plugins validate D:/dev/TeamUp/plugin/zcode --json`. Use the actual checkout
+`zcode plugins validate D:/dev/TeamUp/client/shared/harnesses/zcode-wake-plugin --json`. Use the actual checkout
 path on other machines. Enable the extension in ZCode and grant **session write**
 when ZCode asks. The extension command **Authorize TeamUp wake** can request the
 same grant through ZCode. A grant is required for the host to accept messages;

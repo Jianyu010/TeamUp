@@ -15,8 +15,7 @@ TeamUp/
 │   └── src/teamup_server/         # Team Server source
 ├── plugin/
 │   ├── mcp/src/teamup_mcp/        # MCP tool adapter and wiring
-│   ├── skills/                    # Skills installed with the agent plugin
-│   └── zcode/                     # ZCode extension wiring and wake bridge
+│   └── skills/                    # Skills installed with the agent plugin
 ├── tests/                         # Source-mirrored and cross-component test suites
 │   ├── client/                    # macOS shell and shared Client
 │   ├── server/                    # Server
@@ -39,7 +38,6 @@ TeamUp/
 | `client/macos/desktop/` | macOS Electron console. It packages the shared static UI and accesses the local Client through the [Client Console interface](../modules/client-console.md). The main process owns [desktop release checks and download destinations](../modules/client-console.md#desktop-client-updates-on-macos). |
 | `client/macos/desktop/packaging/` | Stages the Client-only macOS archive, verifies its contents, and does not own the Client profile. |
 | `plugin/mcp/src/teamup_mcp/` | MCP entry point, tool names and schemas, and call translation. It uses the Client's public IPC wrapper to reach the local service. |
-| `plugin/zcode/` | ZCode extension composition (`extension.js`) and loopback wake protocol/receipt ownership (`wake-bridge.js`). The bridge invokes the official ZCode session capability. It does not import host internals or access host state directly. The Client harness driver owns receipt translation and uses the existing binding and delivery services. |
 | `plugin/skills/` | Each workflow has a directory containing a `SKILL.md`. The corresponding code owners maintain tool schemas and authorization logic. |
 | `dashboards/` | Dashboards and descriptions of their data sources. Dashboards that need private-network state query an authorized API. |
 

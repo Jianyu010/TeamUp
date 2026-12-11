@@ -131,6 +131,57 @@ def test_zcode_rejects_explicit_null_context_before_session_resolution():
         main.zcode_session(meta)
 
 
+def test_zcode_serve_ignores_other_harness_environment_variables(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    for key, value in (
+        ("CLAUDECODE", "1"),
+        ("CLAUDE_CODE_SESSION_ID", "claude-session"),
+        ("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/claude.sock"),
+        ("CLAUDE_CODE_MESSAGING_TOKEN", "claude-token"),
+        ("TEAMUP_KIMI_CONVERSATION", "kimi:conversation:1"),
+        ("TEAMUP_ANTIGRAVITY_CONVERSATION", "00000000-0000-0000-0000-000000000001"),
+        ("TEAMUP_DSH_SESSION", "dsh-session"),
+    ):
+        monkeypatch.setenv(key, value)
+
+    captured = {}
+
+    class FakeServer:
+        def create_initialization_options(self):
+            return {}
+
+        async def run(self, reader, writer, options):
+            pass
+
+    def fake_create_mcp(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return FakeServer()
+
+    @asynccontextmanager
+    async def fake_stdio():
+        yield (None, None)
+
+    monkeypatch.setattr(main, "create_mcp", fake_create_mcp)
+    monkeypatch.setattr(main, "stdio_server", fake_stdio)
+    monkeypatch.setattr(
+        main,
+        "hold_attachment",
+        lambda *a, **kw: pytest.fail("ZCode must not attach to Claude socket"),
+    )
+
+    asyncio.run(main.serve("test.sock", "install-key", zcode=True))
+    assert captured["args"] == ("test.sock", "install-key", None)
+    assert captured["kwargs"] == {
+        "kimi": None,
+        "antigravity": None,
+        "dsh": None,
+        "require_claude_session": False,
+        "zcode": True,
+    }
+
+
 def test_zcode_static_binding_rejects_other_chat(tmp_path):
     from types import SimpleNamespace
 

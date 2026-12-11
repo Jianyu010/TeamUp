@@ -630,15 +630,15 @@ def create_mcp(
 
 async def serve(socket_path: str, binding_key: str, *, zcode: bool = False) -> None:
     claude = None if zcode else claude_code_session()
-    address = os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
-    token = os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
+    address = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
+    token = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
     server = create_mcp(
         socket_path,
         binding_key,
         claude,
-        kimi=kimi_session(),
-        antigravity=antigravity_session(),
-        dsh=dsh_session(),
+        kimi=None if zcode else kimi_session(),
+        antigravity=None if zcode else antigravity_session(),
+        dsh=None if zcode else dsh_session(),
         require_claude_session=not zcode and bool(os.getenv("CLAUDECODE") or address or token),
         zcode=zcode,
     )

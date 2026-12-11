@@ -15,8 +15,8 @@ async function fsyncDir(dir) {
   try {
     handle = await open(dir, 'r');
     await handle.sync();
-  } catch (error) {
-    if (!['EISDIR', 'EINVAL', 'EBADF', 'EPERM', 'ENOTSUP'].includes(error?.code)) throw error;
+  } catch {
+    // Temp file is already fsynced and atomically renamed; do not undo a committed receipt.
   } finally {
     await handle?.close().catch(() => {});
   }
@@ -26,6 +26,7 @@ async function save(path, value) {
   const dir = dirname(path);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  let renamed = false;
   try {
     const handle = await open(temp, 'wx', 0o600);
     try {
@@ -35,9 +36,10 @@ async function save(path, value) {
       await handle.close();
     }
     await rename(temp, path);
+    renamed = true;
     await fsyncDir(dir);
   } finally {
-    await unlink(temp).catch(() => {});
+    if (!renamed) await unlink(temp).catch(() => {});
   }
 }
 
@@ -100,12 +102,15 @@ export async function startWakeBridge(sessions, {
     const cutoff = currentTime - receiptTtlMs;
     for (const [id, entry] of Object.entries(ledger)) {
       if (inFlight.has(id)) continue;
+      if (entry.receipt.admission === 'unknown') continue;
       if (entry.recordedAt !== undefined && entry.recordedAt < cutoff) delete ledger[id];
     }
     const keys = Object.keys(ledger);
     if (keys.length <= maxReceipts) return;
+    // Evict only definite rejections early under count pressure; preserve recent accepted
+    // receipts for their full TTL and never evict unknown receipts.
     const evictable = keys
-      .filter(id => !inFlight.has(id))
+      .filter(id => !inFlight.has(id) && ledger[id].receipt.admission === 'rejected')
       .sort((a, b) => (ledger[a].recordedAt ?? 0) - (ledger[b].recordedAt ?? 0));
     let excess = keys.length - maxReceipts;
     for (const id of evictable) {
@@ -228,8 +233,13 @@ export async function startWakeBridge(sessions, {
     async close() {
       const current = await readFile(statePath, 'utf8').then(JSON.parse).catch(() => null);
       if (current?.token === token) await unlink(statePath).catch(() => {});
+      const closing = new Promise(resolve => server.close(resolve));
+      while (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight.values(), item => item.promise));
+      }
+      await saveQueue.catch(() => {});
       server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
+      await closing;
     },
   };
 }

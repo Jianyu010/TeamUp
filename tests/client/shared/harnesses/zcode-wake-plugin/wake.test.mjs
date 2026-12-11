@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { startWakeBridge } from '../../../plugin/zcode/wake-bridge.js';
+import { startWakeBridge } from '../../../../../client/shared/harnesses/zcode-wake-plugin/wake-bridge.js';
 
 test('authorized wake, native target, exact retries, durable receipts and uncertain outcomes', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamup-zcode-'));
@@ -175,35 +175,55 @@ test('a slow session does not delay another session while keeping per-session or
   assert.ok(order.indexOf('end:sess_slow:slow 1') < order.indexOf('start:sess_slow:slow 2'));
 });
 
-test('receipt ledger prunes by maxReceipts and receiptTtlMs and rejects invalid timestamps', async t => {
+test('receipt ledger prunes rejections by count, keeps recent accepted/unknown receipts, and validates timestamps', async t => {
   let clock = 1_000_000;
+  let mode = 'rejected';
   const { post, options } = await fixture(t, {
     async sendToSession(input) {
+      if (mode === 'rejected') return { session: { sessionId: input.sessionId }, admission: 'rejected', delivery: 'none' };
+      if (mode === 'unknown') throw new Error('uncertain outcome');
       return { session: { sessionId: input.sessionId }, admission: 'accepted', delivery: 'start_now' };
     },
   }, { maxReceipts: 2, receiptTtlMs: 1000, now: () => clock });
 
   const req = (hex, text) => ({ sessionId: 'sess_prune', text, requestId: hex.repeat(64) });
-  assert.equal((await (await post(req('1', 'one'))).json()).admission, 'accepted');
+  // Definite rejections are evicted oldest-first when exceeding maxReceipts.
+  assert.equal((await (await post(req('1', 'rej 1'))).json()).admission, 'rejected');
   clock += 100;
-  assert.equal((await (await post(req('2', 'two'))).json()).admission, 'accepted');
+  assert.equal((await (await post(req('2', 'rej 2'))).json()).admission, 'rejected');
   clock += 100;
-  assert.equal((await (await post(req('3', 'three'))).json()).admission, 'accepted');
+  assert.equal((await (await post(req('3', 'rej 3'))).json()).admission, 'rejected');
 
   let persisted = JSON.parse(await readFile(options.ledgerPath, 'utf8'));
   assert.deepEqual(Object.keys(persisted).sort(), ['2'.repeat(64), '3'.repeat(64)]);
 
-  // Advance beyond TTL so settled receipts expire on the next write.
-  clock += 2000;
-  assert.equal((await (await post(req('4', 'four'))).json()).admission, 'accepted');
+  // Recent accepted and unknown receipts are NOT evicted by count pressure within TTL.
+  mode = 'accepted';
+  clock += 100;
+  assert.equal((await (await post(req('4', 'acc 1'))).json()).admission, 'accepted');
+  mode = 'unknown';
+  clock += 100;
+  assert.equal((await (await post(req('5', 'unk 1'))).json()).admission, 'unknown');
+  mode = 'accepted';
+  clock += 100;
+  assert.equal((await (await post(req('6', 'acc 2'))).json()).admission, 'accepted');
+
   persisted = JSON.parse(await readFile(options.ledgerPath, 'utf8'));
-  assert.deepEqual(Object.keys(persisted), ['4'.repeat(64)]);
+  assert.ok('4'.repeat(64) in persisted);
+  assert.ok('5'.repeat(64) in persisted);
+  assert.ok('6'.repeat(64) in persisted);
+
+  // Advance beyond TTL: settled accepted receipts expire, while unknown receipts stay forever.
+  clock += 2000;
+  assert.equal((await (await post(req('7', 'acc 3'))).json()).admission, 'accepted');
+  persisted = JSON.parse(await readFile(options.ledgerPath, 'utf8'));
+  assert.deepEqual(Object.keys(persisted).sort(), ['5'.repeat(64), '7'.repeat(64)]);
 
   // Corrupt recordedAt fails closed on startup.
   const corruptDir = await mkdtemp(join(tmpdir(), 'teamup-zcode-ts-'));
   t.after(() => rm(corruptDir, { recursive: true, force: true }));
   const corruptLedger = join(corruptDir, 'receipts.json');
-  const id = '5'.repeat(64);
+  const id = '8'.repeat(64);
   await writeFile(corruptLedger, JSON.stringify({
     [id]: {
       digest: 'f'.repeat(64),
@@ -215,4 +235,40 @@ test('receipt ledger prunes by maxReceipts and receiptTtlMs and rejects invalid 
     { sendToSession() { assert.fail('must not dispatch'); } },
     { statePath: join(corruptDir, 'state.json'), ledgerPath: corruptLedger },
   ));
+});
+
+test('close drains in-flight submissions and flushes settled receipts before resolving', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamup-zcode-close-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { statePath: join(dir, 'state.json'), ledgerPath: join(dir, 'receipts.json') };
+  let started;
+  const hostStarted = new Promise(resolve => { started = resolve; });
+  let release;
+  const hostRelease = new Promise(resolve => { release = resolve; });
+  const bridge = await startWakeBridge({
+    async sendToSession(input) {
+      started();
+      await hostRelease;
+      return { session: { sessionId: input.sessionId }, admission: 'accepted', delivery: 'start_now' };
+    },
+  }, options);
+
+  const req = { sessionId: 'sess_drain', text: 'drain me', requestId: '9'.repeat(64) };
+  const wakePromise = fetch(bridge.url, {
+    method: 'POST', headers: { Authorization: `Bearer ${bridge.token}` }, body: JSON.stringify(req),
+  });
+  await hostStarted;
+
+  let closed = false;
+  const closePromise = bridge.close().then(() => { closed = true; });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(closed, false);
+
+  release();
+  await closePromise;
+  const response = await wakePromise;
+  assert.equal((await response.json()).admission, 'accepted');
+  const persisted = JSON.parse(await readFile(options.ledgerPath, 'utf8'));
+  assert.equal(persisted[req.requestId].receipt.admission, 'accepted');
+  assert.equal(persisted[req.requestId].receipt.delivery, 'start_now');
 });

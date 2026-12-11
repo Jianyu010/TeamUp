@@ -12,8 +12,9 @@ tool catalog. This proposal adds no Server API or tool schema.
 The affected provider is the Client IPC session resolver. The affected caller
 is the TeamUp MCP adapter. Existing harness callers keep their current behavior.
 
-The extension entry point only wires the host capability, authorization command
-and bridge lifecycle. `plugin/zcode/wake-bridge.js` owns HTTP validation,
+The extension entry point under `client/shared/harnesses/zcode-wake-plugin/` only
+wires the host capability, authorization command and bridge lifecycle.
+`client/shared/harnesses/zcode-wake-plugin/wake-bridge.js` owns HTTP validation,
 per-session submission serialization and its private receipt ledger. It calls the official
 ZCode capability; it never imports host internals or accesses ZCode's database.
 The Client harness adapter in `client/shared/harnesses/teamup_harnesses/zcode.py`
@@ -62,20 +63,25 @@ Authenticated `POST /wake` accepts only `{sessionId, text, requestId}`. The Clie
 derives a stable request ID from the target and full TeamUp wake payload. The
 extension serializes host submissions per target session so a slow or hung
 session does not delay unrelated chats, writes and `fsync`s a pending receipt
-before calling the SDK, and retains bounded completed receipts (defaulting to
-1,000 entries and a 7-day retention window, never evicting in-flight requests)
-in its private data directory. An exact retry returns the receipt; a changed
-payload under the same ID conflicts. A pending receipt after restart reports
-unknown and is never automatically resubmitted. No prompt bodies or credentials
-enter logs or the receipt ledger.
+before calling the SDK, and retains receipts in its private data directory with
+bounded pruning (definite rejections may be evicted after `maxReceipts` or
+`receiptTtlMs`; settled accepted receipts are retained for at least the 7-day
+TTL; in-flight and `unknown` receipts are never automatically evicted). On
+shutdown, the bridge removes its descriptor, drains in-flight submissions and
+pending ledger writes, and then closes connections. An exact retry returns the
+receipt; a changed payload under the same ID conflicts. A pending receipt after
+restart reports unknown and is never automatically resubmitted. No prompt bodies
+or credentials enter logs or the receipt ledger.
 Malformed persisted receipts stop bridge startup before publishing a descriptor;
 they are never discarded in a way that could replay a previously submitted input.
 
 The bridge calls `sessions.sendToSession({sessionId, prompt: text, requestId})`
 and preserves the SDK's `accepted`/`rejected`/`unknown` admission and
 `start_now`/`queued` delivery semantics. The driver returns True for an accepted
-input, False for a definite rejection or pre-send connection failure, and None
-for an unknown post-send outcome. It must not report success merely because an
+input, False for a definite rejection, pre-send connection failure, or explicit
+pre-dispatch HTTP error (`400`, `401`, `403`, `404`, `405`, `413`), and None for
+an unknown post-send outcome or non-definitive status (`408`, `409`, `425`,
+`429`, `5xx`, or malformed receipts). It must not report success merely because an
 HTTP request completed. ZCode owns target-session validation, queuing, model
 selection and execution. Never launch a second runtime to resume a desktop-owned
 session or write its backing database.

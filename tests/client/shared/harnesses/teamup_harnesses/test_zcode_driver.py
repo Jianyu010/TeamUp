@@ -145,6 +145,9 @@ def test_zcode_driver_respects_permission_guard_before_sending_body(
         ("wrong_request", None),
         ("server_error", None),
         ("unauthorized", False),
+        ("conflict", None),
+        ("rate_limited", None),
+        ("request_timeout", None),
         ("redirect", None),
     ],
 )
@@ -179,6 +182,12 @@ def test_zcode_transport_failures_do_not_claim_delivery(
             return httpx.Response(500)
         if mode == "unauthorized":
             return httpx.Response(401)
+        if mode == "conflict":
+            return httpx.Response(409, json={"error": "request_conflict"})
+        if mode == "rate_limited":
+            return httpx.Response(429)
+        if mode == "request_timeout":
+            return httpx.Response(408)
         if mode == "redirect":
             return httpx.Response(
                 307, headers={"Location": "https://example.invalid/wake"}

@@ -147,7 +147,7 @@ async def submit_zcode(state_path, address, token, text, *, permitted=None):
         return False
     except httpx.HTTPError:
         return None
-    if 400 <= response.status_code < 500:
+    if response.status_code in (400, 401, 403, 404, 405, 413):
         return False
     if response.status_code != 200:
         return None

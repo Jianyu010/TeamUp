@@ -31,13 +31,13 @@ false，让新聊天逐个接受审批。妥善保存生成的 `binding_key`。
 {
   "plugins": {
     "enabled": true,
-    "dirs": ["D:/dev/TeamUp/plugin/zcode"]
+    "dirs": ["D:/dev/TeamUp/client/shared/harnesses/zcode-wake-plugin"]
   }
 }
 ```
 
 保留已有插件目录和选项。用
-`zcode plugins validate D:/dev/TeamUp/plugin/zcode --json` 验证插件包；
+`zcode plugins validate D:/dev/TeamUp/client/shared/harnesses/zcode-wake-plugin --json` 验证插件包；
 其他机器需使用实际仓库路径。在 ZCode 中启用扩展，并在提示时授予**会话写入**
 权限。扩展命令 **Authorize TeamUp wake** 也能通过 ZCode 发起授权。
 TeamUp 不会修改 ZCode 的授权文件。某些权限模式可能要求更高授权；扩展会
