@@ -1,31 +1,249 @@
-# Layer 4 · Weekly (docs/ci/README.md): real agents (OpenCode on the csi gateway, through the
-# hp-laptop relay that holds the key) collaborate through TeamUp: direct exchange, three-agent room,
-# @mention while offline, board change. Then the report: results to ci-data (dashboards), a
-# `weekly-failure` issue while red (no freeze: real-agent runs can be flaky), and a minor release
-# `vX.(Y+1).0` when green and something was merged since `vX.Y.0`.
-#
-# No schedule here: gate-tick.yml dispatches it once its slot (Sunday 04:00 Asia/Shanghai,
-# .github/ci/policy.json) has passed. Dispatch it by hand any time.
-name: Weekly
+name: CI cutover acceptance
+run-name: CI cutover acceptance with release publishing disabled
 
 on:
   workflow_dispatch:
     inputs:
       release:
-        description: Cut a minor release when the week is green
+        description: This acceptance workflow requires false.
         type: boolean
-        default: true
+        default: false
+      tested_sha:
+        description: Trusted TeamUp main commit for weekly scenarios
+        type: string
+        required: true
+      review_sha:
+        description: Head of collaborator PR 264
+        type: string
+        required: true
 
-concurrency:
-  group: suites # serialize scheduled suites and their release publishers
-  cancel-in-progress: false
+permissions:
+  contents: read
 
-permissions: {}
+env:
+  PYTEST_ADDOPTS: '-m "not macos"'
 
 jobs:
+  lint:
+    name: 2 · Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: ruff check
+        run: uv run --no-sync ruff check .
+
+  type-check:
+    name: 2 · Type Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: mypy
+        run: uv run --no-sync mypy
+
+  secrets:
+    name: 2 · Secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install gitleaks
+        run: bash scripts/ci/install-hosted-tool.sh gitleaks
+      - name: gitleaks
+        run: gitleaks dir . --config .gitleaks.toml --redact --exit-code 1
+
+  workflow-lint:
+    name: 2 · Workflow Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Install actionlint and shellcheck
+        run: |
+          bash scripts/ci/install-hosted-tool.sh actionlint
+          bash scripts/ci/install-hosted-tool.sh shellcheck
+      - name: actionlint
+        run: actionlint -config-file .github/actionlint.yaml .github/workflows/*.yml
+      - name: zizmor
+        run: uvx --from zizmor==1.33.1 zizmor --offline --no-progress .github/workflows
+
+  dependencies:
+    name: 2 · Dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Lock file matches the pyproject files
+        run: uv lock --check --python 3.12
+      - name: pip-audit (report only)
+        continue-on-error: true
+        run: |
+          uv export --frozen --all-packages --no-emit-workspace --no-hashes --no-header --no-annotate \
+            --python 3.12 -o "$RUNNER_TEMP/requirements.txt" > /dev/null
+          {
+            echo "### pip-audit"
+            echo '```'
+            uvx --from pip-audit==2.10.0 pip-audit -s osv -r"$RUNNER_TEMP/requirements.txt" --no-deps --disable-pip --progress-spinner off 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  architecture:
+    name: 2 · Architecture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Import boundaries
+        run: uv run --no-sync pytest -q tests/test_boundaries.py
+
+  linux-ut:
+    name: 3 · Linux UT
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Component and CI unit tests
+        run: >-
+          uv run --no-sync pytest -q tests/server tests/client/shared tests/scripts/ci
+          --cov --cov-report=term-missing:skip-covered
+
+  linux-st:
+    name: 3 · Linux ST
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Cross-process tests (server, clients, MCP sessions)
+        run: uv run --no-sync pytest -q tests/integration tests/plugin/mcp
+
+  linux-st-cross:
+    name: 3 · Linux ST · 跨组件
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Server, Client daemons and MCP end to end
+        run: uv run --no-sync pytest -q tests/system
+
+  contract:
+    name: 3 · Contract
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Public surface against golden snapshots
+        run: uv run --no-sync pytest -q tests/contract
+
+  install:
+    name: 3 · Install
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Build wheels and install into fresh venvs
+        run: uv run --no-sync pytest -q tests/install
+
   suites:
     name: 4 · Weekly Real Agents
-    if: github.ref == 'refs/heads/main'
+    if: inputs.release == false
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     permissions:
@@ -36,7 +254,7 @@ jobs:
           persist-credentials: false
       - name: Collect the private real-agent verdict
         env:
-          TEAMUP_SHA: ${{ github.sha }}
+          TEAMUP_SHA: ${{ inputs.tested_sha }}
           TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
         run: python3 -E -s -m scripts.ci.model_worker weekly
       - name: Keep the agent results
@@ -50,13 +268,13 @@ jobs:
 
   performance:
     name: 4 · Weekly Performance
-    if: github.ref == 'refs/heads/main'
+    if: inputs.release == false
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
       contents: read
     env:
-      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_SHA: ${{ inputs.tested_sha }}
       TEAMUP_HOST: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -89,79 +307,83 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  report:
-    name: 4 · Weekly Report
-    needs: [suites, performance]
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
-    timeout-minutes: 15
-    permissions:
-      contents: write # ci-data branch, the release tag and GitHub Release
-      issues: write # the weekly-failure issue
+  collaborator-review:
+    name: Private collaborator review handoff
+    if: inputs.release == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
     steps:
-      - name: Fetch main's CI scripts (API tarball at the tested commit)
-        timeout-minutes: 5
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate the review payload without posting it
         env:
-          GH_TOKEN: ${{ github.token }}
+          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
+          HEAD_SHA: ${{ inputs.review_sha }}
         run: |
-          set -euo pipefail
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
-            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/dashboards/site/*'
-          rm -f "$RUNNER_TEMP/tree.tar.gz"
-      # Artifact names remain stable across a rerun of only one lane. A failed lane's
-      # prior artifact is ineligible even if it is still stored in the same workflow run.
-      - name: Download agent results
+          python3 - <<'PY'
+          import os
+
+          from scripts.ci.model_worker import result, review_payload
+
+          sha = os.environ["HEAD_SHA"]
+          payload = review_payload(result("review", pr="264", sha=sha, force="1"), sha)
+          if "OpenCode review" not in payload["body"] or "timed out" in payload["body"].splitlines()[0]:
+              raise SystemExit("The worker did not return a completed OpenCode review")
+          print(f"Validated a private review payload for {sha[:12]}")
+          PY
+
+  label-suggestion:
+    name: Private issue label suggestion handoff
+    if: inputs.release == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate a synthetic label suggestion without updating an issue
+        env:
+          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          from scripts.ci.model_worker import ask_for_labels
+
+          answer = ask_for_labels(
+              [{"role": "user", "content": 'Return exactly this JSON object: {"type":"bug"}. This is a synthetic CI check.'}],
+              "DeepSeek-V4.1-Flash-1017",
+              4000,
+          )
+          if json.loads(answer.strip().removeprefix("```json").removesuffix("```").strip()) != {"type": "bug"}:
+              raise SystemExit("The worker did not return the synthetic suggestion")
+          print("Validated a private issue label suggestion")
+          PY
+
+  report:
+    name: Weekly acceptance verdict
+    if: always() && inputs.release == false
+    needs: [suites, performance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
         if: needs.suites.result == 'success'
-        uses: actions/download-artifact@v4
-        continue-on-error: true # report a missing part in the summary
         with:
           name: weekly-agents-${{ github.sha }}
-          path: incoming/
-      - name: Download performance results
+          path: incoming
+      - uses: actions/download-artifact@v4
         if: needs.performance.result == 'success'
-        uses: actions/download-artifact@v4
-        continue-on-error: true # report a missing part in the summary
         with:
           name: weekly-perf-${{ github.sha }}
-          path: incoming/
-      - name: Publish and judge
-        id: judge
+          path: incoming
+      - name: Judge collected weekly evidence
+        if: always()
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TEAMUP_SHA: ${{ github.sha }}
-          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TEAMUP_SHA: ${{ inputs.tested_sha }}
         run: |
-          set -uo pipefail
-          # The suite's JSON is data: re-read here by main's code, never executed. A missing file
-          # becomes an `error` scenario, so a crashed suite is red, not silent.
           python3 -E -s -m scripts.ci.results merge --suite weekly --out summary.json incoming/agents.json incoming/perf.json
-          python3 -E -s -m scripts.ci.results publish --kind weekly summary.json \
-            || echo "::warning::could not publish the results to ci-data"
-          python3 -E -s -m scripts.ci.results sync-site dashboards/site \
-            || echo "::warning::could not sync the dashboards to ci-data"
-          if python3 -E -s -m scripts.ci.results status summary.json > status.txt; then
-            echo "green=true" >> "$GITHUB_OUTPUT"
-            python3 -E -s -m scripts.ci.freeze clear --source weekly --url "$URL"
-          else
-            echo "green=false" >> "$GITHUB_OUTPUT"
-            reason=$(grep '^::error::' status.txt | sed 's/^::error:://' | head -8)
-            python3 -E -s -m scripts.ci.freeze set --source weekly --url "$URL" \
-              --reason "Weekly on \`${TEAMUP_SHA:0:7}\` is red: ${reason:-the suite did not report}"
-            exit 1
-          fi
-      - name: Minor release
-        if: ${{ steps.judge.outputs.green == 'true' && inputs.release != false }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          python3 -E -s -m scripts.ci.release --kind minor --sha "$GITHUB_SHA" \
-            --evidence summary.json --run-url "$URL" --out release.json
-          if [ -s release.json ]; then
-            python3 -E -s -m scripts.ci.results publish --kind releases release.json
-          fi
+          python3 -E -s -m scripts.ci.results status summary.json
