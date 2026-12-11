@@ -22,7 +22,7 @@ permissions: {}
 jobs:
   publish:
     name: Dashboard
-    runs-on: [self-hosted, utility]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       actions: read # workflow runs for the CI health statistics

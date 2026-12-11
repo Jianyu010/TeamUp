@@ -398,15 +398,33 @@ def main(argv: list[str] | None = None) -> int:
     model = env.get("AUTOLABEL_MODEL", "DeepSeek-V4.1-Flash-1017")
     key = env.get("AUTOLABEL_API_KEY", "")
     max_tokens = int(env.get("AUTOLABEL_MAX_TOKENS", str(MAX_TOKENS)))
+
+    def ask(messages: list[dict[str, str]]) -> str:
+        if env.get("AUTOLABEL_USE_WORKER") == "true" and not env.get(
+            "AUTOLABEL_BASE_URL"
+        ):
+            from scripts.ci.model_worker import ask_for_labels
+
+            return ask_for_labels(messages, model, max_tokens)
+        return ask_model(
+            base or "http://127.0.0.1:18081/v1", model, messages, key, max_tokens
+        )
+
     try:
         result = run(
             gh,
             args.issue,
             read_manifest(),
-            lambda messages: ask_model(base, model, messages, key, max_tokens),
+            ask,
             mode,
         )
-    except (RuntimeError, ValueError, urllib.error.URLError, TimeoutError) as exc:
+    except (
+        RuntimeError,
+        TypeError,
+        ValueError,
+        urllib.error.URLError,
+        TimeoutError,
+    ) as exc:
         print(f"auto-label failed for #{args.issue}: {exc}", file=sys.stderr)
         return 1
     print(f"#{args.issue}: {result}")

@@ -1,0 +1,150 @@
+# Install as .github/workflows/model.yml in Jianyu010/teamup-model-worker.
+name: TeamUp model worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        required: true
+        type: choice
+        options: [review, weekly, label]
+      request:
+        required: true
+        type: string
+      pr:
+        type: string
+      sha:
+        type: string
+      force:
+        type: string
+      prompt:
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PUBLIC_REPO: Jianyu010/TeamUp
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main' && inputs.kind == 'review'
+    runs-on: [self-hosted, ai-review]
+    timeout-minutes: 33
+    steps:
+      - name: Produce an OpenCode review payload
+        env:
+          GH_TOKEN: ${{ secrets.TEAMUP_PUBLIC_READ_TOKEN }}
+          REPO: Jianyu010/TeamUp
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.sha }}
+          FORCE: ${{ inputs.force }}
+          EVENT: workflow_dispatch
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$FORCE" =~ ^[01]$ ]]
+          : "${GH_TOKEN:?configure TEAMUP_PUBLIC_READ_TOKEN in the private worker repository}"
+          export REVIEW_DRY_RUN="$RUNNER_TEMP/result.json"
+          echo '{"status":"no-review"}' > "$REVIEW_DRY_RUN"
+          pull=$(curl -fsS --max-time 30 -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$PUBLIC_REPO/pulls/$PR")
+          if jq -e --arg sha "$HEAD_SHA" '
+             .head.sha == $sha and .state == "open" and (.draft | not)
+             and .base.ref == "main"
+             and (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+             ' <<<"$pull" >/dev/null; then
+            python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-result-${{ inputs.request }}
+          path: ${{ runner.temp }}/result.json
+          retention-days: 3
+          if-no-files-found: error
+
+  weekly:
+    if: github.ref == 'refs/heads/main' && inputs.kind == 'weekly'
+    runs-on: [self-hosted, e2e]
+    timeout-minutes: 100
+    env:
+      TEAMUP_SHA: ${{ inputs.sha }}
+      TEAMUP_HOST: hp-laptop
+      UV_PYTHON_DOWNLOADS: never
+      UV_DEFAULT_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple
+    steps:
+      - name: Fetch and run real-agent scenarios from public main
+        env:
+          GITHUB_TOKEN: ${{ secrets.TEAMUP_PUBLIC_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$TEAMUP_SHA" =~ ^[0-9a-f]{40}$ ]]
+          : "${GITHUB_TOKEN:?configure TEAMUP_PUBLIC_READ_TOKEN in the private worker repository}"
+          export GITHUB_REPOSITORY="$PUBLIC_REPO"
+          repo_api="$GITHUB_API_URL/repos/$PUBLIC_REPO"
+          status=$(curl -fsS --max-time 30 "$repo_api/compare/$TEAMUP_SHA...main" | jq -r .status)
+          [[ "$status" == ahead || "$status" == identical ]]
+          tree=$(mktemp -d "$RUNNER_TEMP/teamup-tree.XXXXXXXX")
+          export TEAMUP_SCENARIO_TMPDIR
+          TEAMUP_SCENARIO_TMPDIR=$(mktemp -d /tmp/tu-ci-XXXXXXXX)
+          trap 'rm -r -- "$tree" "$TEAMUP_SCENARIO_TMPDIR"' EXIT
+          curl -fsSL --connect-timeout 10 --max-time 180 --retry 4 \
+            "$repo_api/tarball/$TEAMUP_SHA" | tar -xz -C "$tree" --strip-components=1 --no-same-owner
+          cd "$tree"
+          TEAMUP_VERSION=$(python3 -E -s -m scripts.ci.version --sha "$TEAMUP_SHA")
+          export TEAMUP_VERSION
+          sed -i 's#https://pypi.org/simple#https://pypi.tuna.tsinghua.edu.cn/simple#g; s#https://files.pythonhosted.org/packages/#https://pypi.tuna.tsinghua.edu.cn/packages/#g' uv.lock
+          uv sync --frozen --all-packages --python 3.12
+          # The scenario result can describe red tests. The public report owns the verdict.
+          uv run --no-sync python -m tests.scenarios.weekly --out "$RUNNER_TEMP/result.json" || test -s "$RUNNER_TEMP/result.json"
+      - id: first_upload
+        continue-on-error: true # the hp-laptop link can reset during artifact finalization
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-result-${{ inputs.request }}
+          path: ${{ runner.temp }}/result.json
+          retention-days: 3
+          if-no-files-found: error
+      - if: steps.first_upload.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-result-${{ inputs.request }}
+          path: ${{ runner.temp }}/result.json
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  label:
+    if: github.ref == 'refs/heads/main' && inputs.kind == 'label'
+    runs-on: [self-hosted, ai-review]
+    timeout-minutes: 5
+    steps:
+      - name: Ask the local model relay for issue label suggestions
+        env:
+          PROMPT: ${{ inputs.prompt }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          prompt = json.loads(os.environ["PROMPT"])
+          url = "http://127.0.0.1:18081/v1/chat/completions"
+          body = {key: prompt[key] for key in ("model", "messages", "max_tokens")}
+          body["temperature"] = 0
+          request = urllib.request.Request(
+              url, json.dumps(body).encode(), {"Content-Type": "application/json"}
+          )
+          with urllib.request.urlopen(request, timeout=120) as response:
+              answer = json.load(response)["choices"][0]["message"].get("content") or ""
+          (Path(os.environ["RUNNER_TEMP"]) / "result.json").write_text(
+              json.dumps({"answer": answer}), encoding="utf-8"
+          )
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-result-${{ inputs.request }}
+          path: ${{ runner.temp }}/result.json
+          retention-days: 3
+          if-no-files-found: error

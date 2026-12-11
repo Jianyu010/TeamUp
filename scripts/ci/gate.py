@@ -780,15 +780,14 @@ def layer1_verdicts(
     issue = linked_issue(gh, pull)
     paths = sorted({str(e.get("filename") or "") for e in entries})
     exempt = review_exempt(paths, policy)
+    outside = pull.get("author_association") not in TRUSTED_AUTHORS
     labels = {label["name"] for label in pull.get("labels", [])}
 
     limits: list[str] = []
     if len(entries) >= limit:
         limits.append(f"the PR changes {len(entries)} files or more (limit {limit})")
-    if not exempt and str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
-        limits.append("the author is not trusted, so no review is dispatched")
     if (
-        not exempt
+        not (exempt or outside)
         and not pull.get("draft")
         and not _own_reviews(sha, _reviews(gh, number))
     ):
@@ -806,7 +805,7 @@ def layer1_verdicts(
         ):
             limits.append(f"the review re-ran {REVIEW_RERUNS} times without a verdict")
 
-    if ready and (problems or limits or issue is None):
+    if ready and (outside or problems or limits or issue is None):
         route = f"owner route: `{LABEL}` accepted"
     elif ready:
         route = "automatic route (`ready` set)"
@@ -814,6 +813,8 @@ def layer1_verdicts(
         route = "draft: layer 2 only"
     elif HOLD_NAMES & labels:
         route = f"held: the PR is on `{HOLD}`"
+    elif outside:
+        route = f"outside contribution waits for a maintainer's `{LABEL}`"
     elif issue is None:
         route = "waits for a linked issue (`Closes #N` or `Refs #N`)"
     elif problems or limits:
@@ -843,7 +844,9 @@ def layer1_verdicts(
         PROTECTED_STATUS: guarded,
         LIMITS_STATUS: capped,
         ISSUE_STATUS: linked,
-        FINDINGS_STATUS: findings_verdict(gh, pull, ready, exempt),
+        FINDINGS_STATUS: ("success", "AI review skipped for an outside contribution")
+        if outside
+        else findings_verdict(gh, pull, ready, exempt),
     }
 
 
@@ -1172,6 +1175,8 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)
+    if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
+        return problems + [UNTRUSTED]
     policy = load_policy()
     entries = _file_entries(gh, number)
     problems += routing_problems(entries, policy)

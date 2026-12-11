@@ -1,0 +1,201 @@
+"""Dispatch TeamUp model jobs and consume only the result of the dispatched run."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from scripts.ci.gate import GitHub, load_policy
+
+WORKER = "Jianyu010/teamup-model-worker"
+API = "https://api.github.com"
+MAX_RESULT = 4 * 1024 * 1024
+TIMEOUT = {"review": 35 * 60, "weekly": 105 * 60, "label": 6 * 60}
+
+
+def worker_api(token: str, path: str, data: bytes | None = None) -> bytes:
+    request = urllib.request.Request(f"{API}/repos/{WORKER}{path}", data=data)
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("X-GitHub-Api-Version", "2026-03-10")
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    # A dispatch might have succeeded before its response was lost. Only retry reads.
+    attempts = 1 if data is not None else 3
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = response.read(MAX_RESULT + 1)
+            break
+        except urllib.error.HTTPError as error:
+            if attempt == attempts - 1 or error.code not in {
+                404,
+                429,
+                500,
+                502,
+                503,
+                504,
+            }:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == attempts - 1:
+                raise
+        time.sleep(2**attempt)
+    if len(result) > MAX_RESULT:
+        raise ValueError("model worker response exceeds the size limit")
+    return result
+
+
+def artifact_json(archive: bytes) -> dict[str, Any]:
+    with zipfile.ZipFile(io.BytesIO(archive)) as source:
+        if source.namelist() != ["result.json"]:
+            raise ValueError("model worker artifact must contain only result.json")
+        if source.getinfo("result.json").file_size > MAX_RESULT:
+            raise ValueError("model worker result exceeds the size limit")
+        value = json.loads(source.read("result.json"))
+    if not isinstance(value, dict):
+        raise TypeError("model worker result is not a JSON object")
+    return value
+
+
+def result(kind: str, **inputs: str) -> dict[str, Any]:
+    token = os.environ.get("TEAMUP_MODEL_WORKER_TOKEN")
+    if not token:
+        raise RuntimeError("TEAMUP_MODEL_WORKER_TOKEN is required")
+    request = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    params = {"kind": kind, "request": request, **inputs}
+    payload = json.dumps({"ref": "main", "inputs": params}).encode()
+    dispatch = json.loads(
+        worker_api(token, "/actions/workflows/model.yml/dispatches", payload)
+    )
+    run_id = int(dispatch["workflow_run_id"])
+    deadline = time.monotonic() + TIMEOUT[kind]
+    while time.monotonic() < deadline:
+        run = json.loads(worker_api(token, f"/actions/runs/{run_id}"))
+        if run["status"] == "completed":
+            if run["conclusion"] != "success":
+                raise RuntimeError(
+                    f"private {kind} run {run_id} concluded {run['conclusion']}"
+                )
+            break
+        time.sleep(15)
+    else:
+        raise TimeoutError(f"private {kind} run {run_id} did not finish")
+    artifacts = json.loads(worker_api(token, f"/actions/runs/{run_id}/artifacts"))[
+        "artifacts"
+    ]
+    matches = [
+        a
+        for a in artifacts
+        if a["name"] == f"model-result-{request}" and not a["expired"]
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"private {kind} run {run_id} did not produce one matching result"
+        )
+    artifact_id = int(matches[0]["id"])
+    return artifact_json(worker_api(token, f"/actions/artifacts/{artifact_id}/zip"))
+
+
+def review_payload(value: dict[str, Any], sha: str) -> dict[str, Any]:
+    if value.get("commit_id") != sha:
+        raise ValueError("worker review was not produced for the requested head")
+    if value.get("event") != "COMMENT" or not isinstance(value.get("body"), str):
+        raise ValueError("worker must produce a comment review")
+    comments = value.get("comments", [])
+    if not isinstance(comments, list):
+        raise TypeError("worker review comments must be an array")
+    return {
+        "commit_id": sha,
+        "event": "COMMENT",
+        "body": value["body"],
+        "comments": comments,
+    }
+
+
+def publish_review(gh: GitHub, pr: int, sha: str, force: str) -> None:
+    path = f"/pulls/{pr}"
+    pull = gh.call("GET", path)
+    if pull["head"]["sha"] != sha or pull["state"] != "open" or pull["draft"]:
+        return
+    value = result("review", pr=str(pr), sha=sha, force=force)
+    if value == {"status": "no-review"}:
+        return
+    payload = review_payload(value, sha)
+    pull = gh.call("GET", path)
+    if pull["head"]["sha"] != sha or pull["state"] != "open" or pull["draft"]:
+        return
+    try:
+        gh.call("POST", f"{path}/reviews", payload)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 422 or not payload["comments"]:
+            raise
+        for comment in payload.pop("comments"):
+            payload["body"] += (
+                f"\n\n**{comment['path']}:{comment['line']}**\n\n{comment['body']}"
+            )
+        gh.call("POST", f"{path}/reviews", payload)
+
+
+def ask_for_labels(messages: list[dict[str, str]], model: str, max_tokens: int) -> str:
+    payload = json.dumps(
+        {"messages": messages, "model": model, "max_tokens": max_tokens}
+    )
+    if len(payload.encode()) > 50_000:
+        raise ValueError("the issue labeling request exceeds the dispatch size limit")
+    answer = result("label", prompt=payload).get("answer")
+    if not isinstance(answer, str):
+        raise TypeError("the issue labeling result did not contain model text")
+    return answer
+
+
+def weekly_result(value: dict[str, Any], sha: str) -> dict[str, Any]:
+    if (
+        value.get("schema") != 1
+        or value.get("sha") != sha
+        or value.get("suite") != "weekly"
+    ):
+        raise ValueError("real-agent result does not cover the requested weekly commit")
+    rows = value.get("scenarios")
+    if not isinstance(rows, list):
+        raise TypeError("real-agent scenarios must be an array")
+    required = set(load_policy()["weekly_agent_scenarios"])
+    observed: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") not in required:
+            raise ValueError("unrecognized real-agent scenario")
+        scenario_id = row["id"]
+        if scenario_id in observed:
+            raise ValueError(f"duplicate real-agent result for {scenario_id}")
+        if row.get("status") not in {"pass", "fail", "error"}:
+            raise ValueError(f"invalid status for real-agent scenario {scenario_id}")
+        observed.add(scenario_id)
+    if missing := required - observed:
+        raise ValueError(f"missing real-agent results: {', '.join(sorted(missing))}")
+    return value
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("review", "weekly"))
+    options = parser.parse_args()
+    if options.kind == "review":
+        gh = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
+        publish_review(
+            gh, int(os.environ["PR"]), os.environ["HEAD_SHA"], os.environ["FORCE"]
+        )
+    else:
+        sha = os.environ["TEAMUP_SHA"]
+        value = weekly_result(result("weekly", sha=sha), sha)
+        Path("agents.json").write_text(json.dumps(value), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

@@ -50,7 +50,9 @@ from scripts.ci.gate import (
     CONTEXT,
     HOLD,
     HOLD_NAMES,
+    LABEL,
     OVERRIDE_SUCCESS,
+    TRUSTED_AUTHORS,
     GitHub,
     load_policy,
     required_checks,
@@ -244,6 +246,10 @@ def still_mergeable(
     gate = gate_state(checks, sha)
     if gate != "success":
         return f"`{CONTEXT}` is {gate} now"
+    if pull.get("author_association") not in TRUSTED_AUTHORS and (
+        LABEL not in labels or gate_description(checks, sha) != OVERRIDE_SUCCESS
+    ):
+        return f"an outside PR needs a maintainer's `{LABEL}` for this head"
     problems = tier1_problems(checks.check_runs(sha), required) if required else []
     if problems:
         return problems[0]

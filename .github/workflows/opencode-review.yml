@@ -1,17 +1,6 @@
-# Layer 3 · AI review of a PR head by the hp-laptop OpenCode reviewer (ported from tweakie).
-#
-# The gate starts it: once layers 2-3 pass on a member's PR head that has no review run yet,
-# scripts/ci/gate.py (gate-queue.yml's `auto`) dispatches this workflow on main with the PR and
-# head. Drafts and red PRs are never dispatched, so they spend none of the shared LLM gateway.
-# The owner can also dispatch it by hand (force re-reviews a commit already reviewed).
-#
-# Security model (self-hosted runner on hp-laptop, label `opencode-review`):
-# - workflow_dispatch on main runs THIS file from main; the gate counts only runs on main.
-# - Nothing from the PR is checked out or executed. $OPENCODE_REVIEW_HOME/bin/review-pr fetches
-#   the diff through the API as data and sends it to a tool-less OpenCode agent; its output is
-#   validated before it is posted as a COMMENT review carrying the head's marker.
-# - No third-party actions, no secrets, no ${{ }} inside `run:`; inputs reach it through env.
-# - The run-name carries the PR head: the gate ties a review to the run that produced it.
+# AI review is dispatched by the merge gate after a collaborator's required checks pass.
+# The private worker produces a review payload. This main-branch workflow posts it with
+# the public workflow token so the merge gate can authenticate the review's origin.
 name: AI Review
 run-name: "OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}"
 
@@ -39,35 +28,31 @@ jobs:
   review:
     name: 3 · AI Review
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, ai-review]
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
     permissions:
       contents: read
       issues: read
       pull-requests: write
     steps:
-      - name: Review with OpenCode
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish the private worker's OpenCode review
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          EVENT: workflow_dispatch
+          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.sha }}
           FORCE: ${{ inputs.force && '1' || '0' }}
-          SHA: ${{ github.sha }}
-          BRANCH: ${{ github.ref_name }}
-        run: |
-          if [ -z "${OPENCODE_REVIEW_HOME:-}" ] || [ ! -x "$OPENCODE_REVIEW_HOME/bin/review-pr" ]; then
-            echo "::error::This runner has no OpenCode review install (OPENCODE_REVIEW_HOME unset)"
-            exit 1
-          fi
-          exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
+        run: python3 -E -s -m scripts.ci.model_worker review
 
   # A run dispatched with the workflow token starts no `workflow_run` when it ends, so this job
   # re-judges the PR at once. It cannot fail the run: a lost wake is caught by the next sweep.
   wake-gate:
     needs: review
     if: always() && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, merge-gate]
+    runs-on: ubuntu-24.04
     timeout-minutes: 3
     continue-on-error: true
     permissions:

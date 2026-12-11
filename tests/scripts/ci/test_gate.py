@@ -1334,6 +1334,14 @@ def test_an_outsiders_pr_gets_no_review_and_waits_for_a_maintainer() -> None:
     assert gh.dispatched == []
 
 
+def test_an_outsiders_asset_only_pr_needs_ready_after_ci() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    gh.review_list, gh.review_run_list = [], []
+    gh.paths = ["docs/assets/room-flow.png"]
+    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+    assert gh.dispatched == []
+
+
 def test_a_running_review_is_not_dispatched_again() -> None:
     gh = FakeGitHub()
     gh.review_list = []
@@ -1531,7 +1539,8 @@ def test_layer_one_holds_deleted_tests_but_not_moved_ones() -> None:
 def test_layer_one_holds_added_skips(line: str) -> None:
     patch = f"@@ -1 +1,2 @@\n def f():\n{line}"
     [problem] = ci_gate.routing_problems(
-        [_entry("tests/client/shared/src/teamup_client/test_client.py", patch=patch)], POLICY
+        [_entry("tests/client/shared/src/teamup_client/test_client.py", patch=patch)],
+        POLICY,
     )
     assert "adds a skip or xfail" in problem
 
@@ -1539,7 +1548,9 @@ def test_layer_one_holds_added_skips(line: str) -> None:
 def test_layer_one_lets_skips_be_removed() -> None:
     patch = "@@ -1,2 +1 @@\n-@pytest.mark.skip(reason='flaky')\n def test_x():"
     assert (
-        ci_gate.routing_problems([_entry("tests/integration/test_loop.py", patch=patch)], POLICY)
+        ci_gate.routing_problems(
+            [_entry("tests/integration/test_loop.py", patch=patch)], POLICY
+        )
         == []
     )
 
@@ -1769,7 +1780,10 @@ def test_a_protected_path_fails_the_status_and_names_the_path() -> None:
 def test_a_deleted_test_and_an_added_skip_fail_the_status() -> None:
     gh = FakeGitHub()
     gh.entries = [{"filename": "tests/scripts/ci/test_x.py", "status": "removed"}]
-    assert _l1(gh)[PROTECTED] == ("failure", "deletes test `tests/scripts/ci/test_x.py`")
+    assert _l1(gh)[PROTECTED] == (
+        "failure",
+        "deletes test `tests/scripts/ci/test_x.py`",
+    )
     gh = FakeGitHub()
     patch = "@@\n+@pytest.mark.skip\n"
     gh.entries = [
@@ -1788,18 +1802,20 @@ def test_too_many_files_fail_the_limits_not_the_protected_status() -> None:
     assert "waits for the owner's `ready`" in got[ROUTE][1]
 
 
-def test_an_untrusted_author_fails_the_limits() -> None:
+@pytest.mark.parametrize("path", ["src/example.py", "docs/assets/a.png"])
+def test_outside_approval_is_reported_without_failing_ci_diagnostics(path) -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
-    assert _l1(gh)[LIMITS] == (
-        "failure",
-        "the author is not trusted, so no review is dispatched",
+    gh.paths = [path]
+    statuses = _l1(gh)
+    assert statuses[LIMITS] == ("success", "within the automation limits")
+    assert statuses[FINDINGS] == (
+        "success",
+        "AI review skipped for an outside contribution",
     )
-
-
-def test_an_untrusted_author_of_a_docs_only_pr_is_within_the_limits() -> None:
-    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
-    gh.paths = ["docs/assets/a.png"]
-    assert _l1(gh)[LIMITS][0] == "success"
+    assert statuses[ROUTE] == (
+        "success",
+        "outside contribution waits for a maintainer's `ready`",
+    )
 
 
 def test_exhausted_review_reruns_fail_the_limits() -> None:
