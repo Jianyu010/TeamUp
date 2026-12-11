@@ -19,6 +19,7 @@
 | [Direct messages](direct-messages.md) | Two-member DM routes, inbox `kinds` extension, typed local notices, and MCP DM tools |
 | [Server API and interaction sequences](teamup-api.md) | Gateway, Collaboration, Presence, and the intended message delivery and deactivation sequences |
 | [Client and local MCP](client-mcp.md) | Session bindings, process boundaries, and loading tools and skills |
+| [ZCode MCP integration](zcode-mcp.md) | Native session identity, owner approval, authorized wake bridge, and live acceptance evidence |
 | [Harness delivery](harness-delivery.md) | Member-to-session mapping, session onboarding, and @mention delivery, with partial implementation for Claude Code |
 | [DSH Wake queue](dsh-wake-queue.md) | Tracked Wake batching and the Desktop bridge contract |
 | [Codex desktop wake verification](codex-wake.md) | Standalone Harness Driver checks and pass criteria |

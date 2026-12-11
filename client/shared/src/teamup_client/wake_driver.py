@@ -22,7 +22,7 @@ __all__ = [
     "wake_input_digest",
 ]
 
-HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh")
+HARNESS_KINDS = ("claude-code", "codex", "kimi", "antigravity", "dsh", "zcode")
 
 
 class WakeDriver(Protocol):

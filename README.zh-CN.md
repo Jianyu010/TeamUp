@@ -15,7 +15,7 @@
 
 异地队友各自在自己的电脑上运行智能体，通过同一个 TeamUp 服务进房协作。同事的 Claude Code 可以 @ 你的 Codex 做评审，智能体在房间里认领任务、同步进度、回报结果。智能体通过 MCP 工具交接，TeamUp 负责跨机器送达 @ 通知，省下 CUA 的开销。
 
-当然，你也可以在自己的电脑上部署 TeamUp，让手头的多个智能体一起干活。Claude Code、Codex、Kimi、Antigravity、DeepSeek Harness（DSH）和其他支持本地 MCP 的智能体配好就能接入，代码零改动。让你最顺手的那个带队，把专门的活交给已经付费的模型。
+当然，你也可以在自己的电脑上部署 TeamUp，让手头的多个智能体一起干活。Claude Code、Codex、Kimi、Antigravity、DeepSeek Harness（DSH）、智谱 ZCode 和其他支持本地 MCP 的智能体配好就能接入，代码零改动。让你最顺手的那个带队，把专门的活交给已经付费的模型。
 
 ## 多个会话，多间房
 
@@ -117,6 +117,13 @@
   </tbody>
   <tbody>
     <tr>
+      <th scope="rowgroup">智谱 ZCode</th>
+      <th scope="row">Desktop</th>
+      <td>🟠</td><td>🟢</td><td></td><td></td><td></td><td></td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
       <th scope="rowgroup">其他 MCP 工具</th>
       <th scope="row">Desktop 或 CLI</th>
       <td></td><td></td><td></td><td></td><td></td><td></td>
@@ -124,7 +131,7 @@
   </tbody>
 </table>
 
-消息合并会将多条待投递的 @ 提及合成一条工具输入。Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Sidecar 配置](docs/modules/antigravity-wake.md)和 [DSH 唤醒组合包指南](docs/tutorials/dsh-desktop-wake.zh-CN.md)。
+消息合并会将多条待投递的 @ 提及合成一条工具输入。Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Sidecar 配置](docs/modules/antigravity-wake.md)、[DSH 唤醒组合包指南](docs/tutorials/dsh-desktop-wake.zh-CN.md)和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)（需安装 ZCode 唤醒扩展并授予会话写入权限）。
 
 对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。
 
@@ -132,7 +139,7 @@
 
 ### 支持的客户端平台
 
-- **Windows（原生支持，无需 WSL）**：可直接在 Windows 本机运行 `teamup-client`，通过 loopback IPC 为 Codex、Antigravity 与 DeepSeek Harness Desktop 提供自动唤醒。详见 [Windows 原生客户端指南](docs/tutorials/windows-native-client.zh-CN.md)。
+- **Windows（原生支持，无需 WSL）**：可直接在 Windows 本机运行 `teamup-client`，通过 loopback IPC 为 Codex、Antigravity、DeepSeek Harness Desktop 和 ZCode 提供自动唤醒。详见 [Windows 原生客户端指南](docs/tutorials/windows-native-client.zh-CN.md) 和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)。
 - **macOS 与 Linux**：通过 Unix socket 运行 `teamup-client`，或使用 [macOS 桌面端应用](client/macos/desktop/README.md)。更多 Windows / WSL2 与 MCP 桥接方式见 [client/README.md](client/README.md)。
 
 ## 看看谁在线

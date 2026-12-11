@@ -21,6 +21,7 @@ from teamup_harnesses.antigravity import default_antigravity_command
 from teamup_harnesses.codex import default_codex_command
 from teamup_harnesses.dsh import default_dsh_state
 from teamup_harnesses.kimi import default_kimi_state
+from teamup_harnesses.zcode import default_zcode_state
 
 from ._bindings import BindingManager
 from ._config import (
@@ -113,6 +114,7 @@ async def _activate_client(
                 default_dsh_state() if dsh is None else dsh,
                 codex_queue_tracking=config.codex_queue_tracking,
                 codex_homes=config.codex_homes,
+                zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
             ),
             signed_in_console=signed_in_console,
             open_console=open_console,

@@ -10,6 +10,7 @@ from .claude_code import submit_claude_code
 from .codex import CodexDriver, default_codex_queue_tracking
 from .dsh import dsh_driver
 from .kimi import _kimi_endpoint, submit_kimi
+from .zcode import zcode_driver
 
 
 def drivers(
@@ -20,6 +21,7 @@ def drivers(
     *,
     codex_queue_tracking=None,
     codex_homes=(),
+    zcode_state="",
 ):
     """Driver per endpoint kind: submit(address, token, text) -> True/False/None."""
     available: dict[str, WakeDriver] = {"claude-code": submit_claude_code}
@@ -37,4 +39,6 @@ def drivers(
         available["antigravity"] = antigravity
     if dsh := dsh_driver(dsh_state):
         available["dsh"] = dsh
+    if zcode := zcode_driver(zcode_state):
+        available["zcode"] = zcode
     return available
