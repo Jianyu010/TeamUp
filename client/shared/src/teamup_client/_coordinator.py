@@ -49,7 +49,9 @@ class Coordinator:
         token = self.bindings.account_token
         if not token:
             raise ClientError("unauthorized", "Sign in with a TeamUp account first.")
-        return await self._upstream.request("POST", path, token, body)
+        return await self._upstream.request(
+            "POST", path, token, body=body, member_auth=False
+        )
 
     async def verify_console_bindings(self):
         """Populate the first workspace with bindings checked at sign-in."""

@@ -549,7 +549,7 @@ export function focusedRoomPanel(context) {
     }
     if (recoverSection && recoverMember && recoverBtn) {
       const lead = room?.leadership;
-      const recoverable = !lead?.leader || !lead.leader.available;
+      const recoverable = Boolean(lead) && !lead.leader?.available && !lead.deputy?.available;
       const readySessions = context.sessions().filter((s) => s.state === "ready" && s.member_id);
       recoverSection.hidden = !recoverable || readySessions.length === 0;
       if (!recoverSection.hidden) {
