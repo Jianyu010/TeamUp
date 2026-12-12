@@ -1117,6 +1117,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             return self._reader.recover_room_leadership(params["room"], body)
 
+        if path == "/api/room-revive":
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            fields = set(body)
+            if (
+                not {"member_id"} <= fields <= {"member_id", "client_request_id"}
+                or not is_uuid(body["member_id"])
+                or ("client_request_id" in body and not is_string(body["client_request_id"], 128))
+            ):
+                raise ValueError
+            return self._reader.revive_private_room(params["room"], body)
+
         parts = path.split("/")
         if len(parts) != 5 or parts[1:3] != ["api", "tasks"]:
             return None

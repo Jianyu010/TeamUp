@@ -151,6 +151,9 @@ OPERATIONS = {
         {**ROOM, "invitation_id": is_uuid},
     ),
     "list_my_invitations": Operation("GET", "/invitations"),
+    "revive_room": Operation(
+        "POST", "/rooms/{room_id}/revive", ROOM, {"client_request_id": MESSAGE_KEY}
+    ),
     "extend_room_lease": Operation(
         "POST",
         "/rooms/{room_id}/lease/extend",

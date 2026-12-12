@@ -310,6 +310,62 @@
         "summary": "Recover Room Leadership"
       }
     },
+    "/v1/account/rooms/{room_id}/revive": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_RevivePrivateRoom"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revive Private Room V1 Account Rooms  Room Id  Revive Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Revive Private Room"
+      }
+    },
     "/v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm": {
       "post": {
         "parameters": [
@@ -4639,6 +4695,69 @@
         "summary": "Send Message"
       }
     },
+    "/v1/rooms/{room_id}/revive": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_RevivePrivateRoomMember"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revive Private Room As Member V1 Rooms  Room Id  Revive Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Revive Private Room As Member"
+      }
+    },
     "/v1/rooms/{room_id}/search": {
       "get": {
         "parameters": [
@@ -6495,6 +6614,51 @@
         "membership_id"
       ],
       "title": "_RemoveRoomMember",
+      "type": "object"
+    },
+    "_RevivePrivateRoom": {
+      "additionalProperties": false,
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Client Request Id"
+        },
+        "member_id": {
+          "title": "Member Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "member_id"
+      ],
+      "title": "_RevivePrivateRoom",
+      "type": "object"
+    },
+    "_RevivePrivateRoomMember": {
+      "additionalProperties": false,
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Client Request Id"
+        }
+      },
+      "title": "_RevivePrivateRoomMember",
       "type": "object"
     },
     "_Room": {

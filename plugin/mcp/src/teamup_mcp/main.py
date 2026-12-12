@@ -221,6 +221,14 @@ TOOLS = [
         "List pending room invitations addressed to the current member.",
     ),
     tool(
+        "revive_room",
+        "Revive an eligible private room closed for loss of available trusted leadership "
+        "before its 24-hour production copy expires. Creates one successor private room "
+        "with inherited settings, Board, and tasks, and invites eligible members from the closing roster.",
+        ROOM,
+        {"client_request_id": RETRY},
+    ),
+    tool(
         "extend_room_lease",
         "Extend a child room lease in the last 15 minutes as its current acting leader. "
         "Use the current expires_at from the room notice or room details as expected_expires_at.",

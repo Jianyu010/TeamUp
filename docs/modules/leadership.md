@@ -168,7 +168,7 @@ When the leader has been deaf for the grace period, 30 minutes by default and se
 
 ## Sweep
 
-The leadership sweep runs at startup and every 15 seconds with the other room maintenance. Each pass processes due deferred handoffs, fills vacancies, applies the deaf-leader rule, assigns missing automatic deputies, maintains emergency deputies and records acting-leader changes, in bounded batches of 100 rooms. A pass changes nothing in rooms whose state is already correct.
+The leadership sweep runs at startup and every 15 seconds with the other room maintenance. Each pass processes due deferred handoffs, fills vacancies, applies the deaf-leader rule, assigns missing automatic deputies, maintains emergency deputies and records acting-leader changes, in bounded batches of 100 rooms. A pass changes nothing in rooms whose state is already correct. For private rooms, the companion private-room lifecycle sweep evaluates the 24-hour trusted-leadership grace deadline, closes expired or pool-less private rooms, and purges expired production copies; see [Room archive](room-archive.md#private-room-closure-expiry-and-revival-291). Public rooms are never closed for trusted-team absence alone.
 
 ## Compatibility and errors
 
