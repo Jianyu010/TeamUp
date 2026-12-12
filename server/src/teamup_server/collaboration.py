@@ -7617,6 +7617,7 @@ class Collaboration:
                 SELECT m.member_id FROM room_members AS rm JOIN members AS m USING (member_id)
                 LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
                 WHERE rm.room_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
                 """, (parent,)
             )
         ]
@@ -8207,6 +8208,7 @@ class Collaboration:
                 SELECT m.member_id FROM members AS m
                 LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
                 WHERE m.member_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
                 """,
                 (candidate_id,),
             ).fetchone()
