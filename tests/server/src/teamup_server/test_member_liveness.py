@@ -1005,8 +1005,9 @@ def test_a_retired_or_disabled_member_loses_every_liveness_record(tmp_path, end)
 
     before = about_quiet()
     if end == "disable":
-        # A disabled member stays on the roster and can still be mentioned: no timer arms.
-        live.db.send_message(asker, live.room, "after-disable", "still there?", quiet_id)
+        # A disabled account's member is removed from live room rosters (#293) and cannot be mentioned.
+        with pytest.raises(CollaborationError, match="invalid_mention"):
+            live.db.send_message(asker, live.room, "after-disable", "still there?", quiet_id)
     live.advance(7200)
     assert about_quiet() == before
     assert member_rows(live, quiet_id)["liveness_memberships"] == 0

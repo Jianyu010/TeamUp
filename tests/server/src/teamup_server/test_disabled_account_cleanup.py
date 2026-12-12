@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
+PASSWORD = "a sufficiently long password"
+NEW_PASSWORD = "a second sufficiently long password"
+
 
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
@@ -24,8 +27,7 @@ def _register(
     admin: bool = False,
 ) -> tuple[str, str, str, str]:
     """Returns (member_token, member_id, owner_id, account_token)."""
-    password = f"{username}-pass-123456"
-    collab.create_account(username, password)
+    collab.create_account(username, PASSWORD)
     if admin:
         collab.grant_console_read(username)
         collab.set_account_admin(username, granted=True)
@@ -33,7 +35,7 @@ def _register(
         owner_id = con.execute(
             "SELECT owner_id FROM accounts WHERE username = ?", (username,)
         ).fetchone()[0]
-    account_token = collab.login(username, password)["access_token"]
+    account_token = collab.login(username, PASSWORD)["access_token"]
     member_token = secrets.token_urlsafe(32)
     profile = collab.enroll(
         account_token,
@@ -55,7 +57,7 @@ def test_disable_removes_login_record_shows_active_admin_accounts_and_preserves_
     _admin_tok, _, _, _ = _register(collab, db_path, "admin", "Admin", admin=True)
     alice_tok, alice_id, alice_owner, alice_acct = _register(collab, db_path, "alice", "Alice")
     bob_tok, _bob_id, _, _ = _register(collab, db_path, "bob", "Bob")
-    console_tok = collab.login("admin", "admin-pass-123456", purpose="console")["access_token"]
+    console_tok = collab.login("admin", PASSWORD, purpose="console")["access_token"]
 
     # Alice creates a public retained room, posts a message, Bob joins and reads.
     room_id = client.post(
@@ -107,13 +109,13 @@ def test_disable_removes_login_record_shows_active_admin_accounts_and_preserves_
         client.post(
             "/v1/console/accounts",
             headers=_auth(console_tok),
-            json={"username": "alice", "password": "brand-new-password-123"},
+            json={"username": "alice", "password": NEW_PASSWORD},
         ).status_code
         == 409
     )
 
     # Old human session, login, and member token all fail independently.
-    assert client.post("/v1/auth/login", json={"username": "alice", "password": "alice-pass-123456"}).status_code == 401
+    assert client.post("/v1/auth/login", json={"username": "alice", "password": PASSWORD}).status_code == 401
     assert client.get("/v1/auth/capabilities", headers=_auth(alice_acct)).status_code == 401
     assert client.get("/v1/members/me", headers=_auth(alice_tok)).status_code == 401
     assert client.post(f"/v1/rooms/{priv_id}/join", headers=_auth(alice_tok)).status_code == 401

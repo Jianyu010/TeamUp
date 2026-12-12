@@ -3234,6 +3234,7 @@ class Collaboration:
             affected_rooms.add(row["room_id"])
         for member in member_rows:
             mid = member["member_id"]
+            notified.add(mid)
             _liveness.forget_member(connection, mid)
             self._recover_member_rooms(connection, mid, notified, reason="account_disabled")
         # Remove live room memberships for active rooms (archived rooms keep archive_roster snapshot).
@@ -3256,7 +3257,7 @@ class Collaboration:
             connection.execute("DELETE FROM member_bindings WHERE member_id = ?", (mid,))
             revoked_digest = sha256(f"revoked:{mid}:{owner_id}".encode()).digest()
             connection.execute(
-                "UPDATE members SET retired = 1, token_digest = ? WHERE member_id = ?",
+                "UPDATE members SET token_digest = ? WHERE member_id = ?",
                 (revoked_digest, mid),
             )
         # Clean up all foreign-key references to accounts(owner_id) and delete the live login record.
@@ -4536,7 +4537,9 @@ class Collaboration:
             rows = connection.execute(
                 f"""
                 SELECT {_MEMBER_PROFILE} FROM {_PROFILE_TABLES}
-                WHERE m.retired = 0 AND (
+                WHERE m.retired = 0
+                    AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
+                    AND (
                     instr(teamup_casefold(m.role_description), :query) > 0
                     OR instr(teamup_casefold(COALESCE(m.description, '')), :query) > 0
                 )
