@@ -121,12 +121,6 @@ def test_account_admin_manages_standard_credentials_and_keeps_own_grant(tmp_path
                     "can_disable": False,
                 },
                 {
-                    "username": "new-user",
-                    "disabled": True,
-                    "can_reset_password": False,
-                    "can_disable": False,
-                },
-                {
                     "username": "operator",
                     "disabled": False,
                     "can_reset_password": False,

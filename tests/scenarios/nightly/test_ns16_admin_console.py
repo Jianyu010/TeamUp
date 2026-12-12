@@ -277,17 +277,11 @@ def test_admin_disable_revokes_human_and_member_access(managed_account):
         )
         == 401
     )
-    (disabled,) = [
+    assert [
         account
         for account in api.call("GET", ACCOUNTS, admin)["accounts"]
         if account["username"] == "managed"
-    ]
-    assert disabled == {
-        "username": "managed",
-        "disabled": True,
-        "can_disable": False,
-        "can_reset_password": False,
-    }
+    ] == []
 
 
 @pytest.mark.scenario("NS-16.06", "Browser Admin sign-in and Accounts controls")

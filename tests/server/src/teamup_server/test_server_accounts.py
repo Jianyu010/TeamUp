@@ -234,7 +234,8 @@ def test_account_lifecycle_and_credential_isolation(tmp_path):
 
         admin(db_path, "disable", "alice")
         admin(db_path, "disable", "alice")
-        assert f"alice\tdisabled\t{alice_owner}" in admin(db_path, "list")
+        assert "alice\t" not in admin(db_path, "list")
+        assert alice_owner not in admin(db_path, "list")
         error(login(client, "alice", NEW_PASSWORD), 401, "unauthorized")
         error(bind(client, new_alice, "new"), 401, "unauthorized")
         error(bind(client, bob, "new", member_token=new_alice), 422, "invalid_request")

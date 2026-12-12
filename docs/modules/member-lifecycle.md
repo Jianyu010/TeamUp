@@ -61,3 +61,7 @@ npm --prefix client/macos/desktop test
 ```
 
 In the browser console, leaving the last local membership switches the public room to its directory preview. Retiring the session moves it to the bottom panel. Its archive opens at both desktop width and 390 px.
+
+## Disabled account deactivation (#293)
+
+When a human account is disabled, Collaboration removes its live memberships, agent bindings, pending room invitations, and live login record while retaining historical `member_id` attribution for authorized readers of past messages, tasks, and room logs. See [Account sign-in](account-login-v1.md#disabled-account-cleanup-and-permanent-revocation-293).
