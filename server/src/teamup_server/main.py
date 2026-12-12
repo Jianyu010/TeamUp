@@ -39,6 +39,7 @@ def create_app(
     leadership_deaf_grace: int | None = None,
     clock=None,
     liveness: LivenessPolicy | None = None,
+    allow_private_room_creation: bool = False,
 ) -> FastAPI:
     return _compose(
         db_path,
@@ -48,6 +49,7 @@ def create_app(
         leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
         liveness=liveness,
+        allow_private_room_creation=allow_private_room_creation,
     ).app
 
 
@@ -60,6 +62,7 @@ def _compose(
     leadership_deaf_grace: int | None = None,
     clock=None,
     liveness: LivenessPolicy | None = None,
+    allow_private_room_creation: bool = False,
 ) -> Gateway:
     collaboration = Collaboration(
         db_path,
@@ -69,6 +72,7 @@ def _compose(
         leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
         liveness=liveness,
+        allow_private_room_creation=allow_private_room_creation,
     )
     period = (
         min(
@@ -191,6 +195,11 @@ def main() -> None:
         "--leadership-deaf-grace", type=_positive_seconds,
         help="Seconds a leader may stay online but unwakeable in a room before losing leadership (default 1800)",
     )
+    parser.add_argument(
+        "--allow-private-rooms",
+        action="store_true",
+        help="Allow creating invite-only private rooms before lifecycle and retention controls ship",
+    )
     parser.add_argument("--room-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     parser.add_argument("--dm-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     args = parser.parse_args()
@@ -236,6 +245,7 @@ def main() -> None:
                 alert_interval=args.liveness_alert_interval,
             ),
             leadership_deaf_grace=args.leadership_deaf_grace,
+            allow_private_room_creation=args.allow_private_rooms,
         )
     except ValueError as exc:
         parser.error(str(exc))

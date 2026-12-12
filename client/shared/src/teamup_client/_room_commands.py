@@ -184,6 +184,11 @@ class RoomCommands[ActiveBinding: Binding]:
         fields = _intent_parameters(kind, params)
         retry_field = RETRY_KEYS.get(kind)
         caller_key = fields[retry_field] if retry_field is not None else None
+        ephemeral_token: str | None = None
+        if kind == "join_room":
+            raw_token = fields.pop("invitation_token", None)
+            if isinstance(raw_token, str):
+                ephemeral_token = raw_token
         if kind in {"join_room", "leave_room"}:
             caller_key = fields.pop("client_request_id", None)
         retry_key: str | None
@@ -197,7 +202,9 @@ class RoomCommands[ActiveBinding: Binding]:
             retry_key = _fingerprint(caller_key) if caller_key is not None else None
         intent = _fingerprint([room_id, fields])
         async with self._queue_lock(scope):
-            return await self._submit(binding, scope, kind, fields, intent, retry_key)
+            return await self._submit(
+                binding, scope, kind, fields, intent, retry_key, ephemeral_token=ephemeral_token
+            )
 
     async def retry_pending(self, binding: ActiveBinding) -> None:
         """On reconnection, send each eligible durable intent at most once automatically."""
@@ -258,6 +265,8 @@ class RoomCommands[ActiveBinding: Binding]:
         fields: dict,
         intent: str,
         retry_key: str | None,
+        *,
+        ephemeral_token: str | None = None,
     ) -> dict | None:
         self._check_binding(binding)
         command = self._store.find_command(scope, kind, retry_key, intent)
@@ -356,7 +365,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 )
         receipt = command.receipt
         if receipt is None:
-            receipt = await self._dispatch(binding, command)
+            receipt = await self._dispatch(binding, command, ephemeral_token=ephemeral_token)
         self._check_binding(binding)
         if not self._store.command_result_current(command.operation_id):
             raise _result_unavailable()
@@ -532,16 +541,27 @@ class RoomCommands[ActiveBinding: Binding]:
             )
 
     async def _dispatch(
-        self, binding: ActiveBinding, command: StoredCommand, *, automatic: bool = False
+        self,
+        binding: ActiveBinding,
+        command: StoredCommand,
+        *,
+        automatic: bool = False,
+        ephemeral_token: str | None = None,
     ) -> dict:
         self._check_binding(binding)
         if command.request is None or not self._store.mark_command_dispatch(
             command, automatic=automatic
         ):
             raise _blocked(command)
+        body = command.request
+        if ephemeral_token is not None and body.get("kind") == "join_room":
+            body = {
+                **body,
+                "parameters": {**body["parameters"], "invitation_token": ephemeral_token},
+            }
         try:
             result = await self._request(
-                "POST", "/room-commands", binding.token, body=command.request
+                "POST", "/room-commands", binding.token, body=body
             )
         except (OSError, TimeoutError):
             raise ClientError(

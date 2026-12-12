@@ -954,6 +954,7 @@ def test_room_creation_saves_the_requested_history_policy(team):
         "room_id": body["room_id"],
         "name": "Default",
         "history_policy": "since_joining",
+        "visibility": "public",
     }
     retained = post(
         team, "sender", "/rooms", json={"name": "Kept", "history_policy": "retained"}
@@ -965,6 +966,7 @@ def test_room_creation_saves_the_requested_history_policy(team):
         "room_id": body["room_id"],
         "name": "Kept",
         "history_policy": "retained",
+        "visibility": "public",
     }
     for policy in ("weekly", None, 1, "RETAINED"):
         error(

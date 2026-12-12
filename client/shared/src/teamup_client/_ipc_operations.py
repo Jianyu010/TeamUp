@@ -119,13 +119,19 @@ OPERATIONS = {
             "rules": BOARD_TEXT,
             "protocol": BOARD_TEXT,
             "history_policy": _history_policy,
+            "visibility": lambda value: value in {"public", "private"},
         },
     ),
     "create_linked_room": Operation(
         "POST",
         "/rooms/{parent_room_id}/children",
         {"parent_room_id": is_uuid, "name": ROLE, "client_request_id": MESSAGE_KEY},
-        {"rules": BOARD_TEXT, "protocol": BOARD_TEXT, "history_policy": _history_policy},
+        {
+            "rules": BOARD_TEXT,
+            "protocol": BOARD_TEXT,
+            "history_policy": _history_policy,
+            "visibility": lambda value: value in {"public", "private"},
+        },
     ),
     "list_child_rooms": Operation(
         "GET", "/rooms/{room_id}/children", ROOM, {"after": is_uuid, "limit": LIMIT}
@@ -134,7 +140,17 @@ OPERATIONS = {
         "POST",
         "/rooms/{room_id}/invitations",
         {**ROOM, "member_id": is_uuid, "client_request_id": MESSAGE_KEY},
+        {"issue_token": lambda value: type(value) is bool},
     ),
+    "list_room_invitations": Operation(
+        "GET", "/rooms/{room_id}/invitations", ROOM
+    ),
+    "revoke_room_invitation": Operation(
+        "POST",
+        "/rooms/{room_id}/invitations/{invitation_id}/revoke",
+        {**ROOM, "invitation_id": is_uuid},
+    ),
+    "list_my_invitations": Operation("GET", "/invitations"),
     "extend_room_lease": Operation(
         "POST",
         "/rooms/{room_id}/lease/extend",
@@ -177,7 +193,16 @@ OPERATIONS = {
         {**ROOM, "status": partial(is_string, limit=280)},
         {"eta": lambda value: value is None or partial(is_string, limit=64)(value)},
     ),
-    "join_room": Operation("POST", "/rooms/{room_id}/join", ROOM, {"client_request_id": MESSAGE_KEY}),
+    "join_room": Operation(
+        "POST",
+        "/rooms/{room_id}/join",
+        ROOM,
+        {
+            "client_request_id": MESSAGE_KEY,
+            "invitation_id": is_uuid,
+            "invitation_token": partial(is_string, limit=256),
+        },
+    ),
     "leave_room": Operation("POST", "/rooms/{room_id}/leave", ROOM, {"client_request_id": MESSAGE_KEY}),
     "list_room_members": Operation("GET", "/rooms/{room_id}/members", ROOM),
     "remove_room_member": Operation(

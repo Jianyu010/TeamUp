@@ -752,7 +752,7 @@ def test_child_room_routes_report_deferral_and_lease_conflicts(routes):
     created = post(routes, "sender", f"{path}/children", json={"name": "Focus", "client_request_id": "focus"})
     assert created.status_code == 200, created.text
     linked = created.json()
-    assert set(linked) == {"room_id", "name", "history_policy", "parent_room_id", "created_at", "expires_at"}
+    assert set(linked) == {"room_id", "name", "history_policy", "visibility", "parent_room_id", "created_at", "expires_at"}
     child, extend = f"/rooms/{linked['room_id']}", f"/rooms/{linked['room_id']}/lease/extend"
     retry = {"name": "Focus", "client_request_id": "focus"}
     assert post(routes, "sender", f"{path}/children", json=retry).json() == linked

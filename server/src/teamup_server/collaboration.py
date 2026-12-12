@@ -277,6 +277,7 @@ _LEADERSHIP_LINE_REASONS = {
     "pool_changed": "trusted pool changed",
 }
 _POOL_PROPOSAL_TTL_MICROS = 5 * 60 * 1_000_000
+_INVITATION_TTL_MICROS = 24 * 3600 * 1_000_000
 
 _DM_EVENT_MESSAGE = (
     "message_id",
@@ -1192,7 +1193,7 @@ def _room_member(
     record = connection.execute(
         """
         SELECT r.name, r.version, r.rules, r.protocol, r.history_policy,
-            r.expired_through_message_id, r.archived_at,
+            r.visibility, r.expired_through_message_id, r.archived_at,
             r.archive_reason, r.archive_roster, r.last_chat_at, rm.read_board_version,
             c.parent_room_id, c.created_at, c.expires_us, c.expires_us <= teamup_now_us() AS lease_expired,
             rm.acked_board_version, rm.joined_after, rm.membership_id
@@ -1973,6 +1974,7 @@ class Collaboration:
         leadership_deaf_grace: int | None = None,
         clock: Callable[[], datetime] | None = None,
         liveness: LivenessPolicy | None = None,
+        allow_private_room_creation: bool = False,
     ):
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
@@ -1986,6 +1988,7 @@ class Collaboration:
             raise ValueError("Task tracing durations must be positive")
         self._task_stall_after = task_stall_after
         self._task_reminder_interval = task_reminder_interval
+        self._allow_private_room_creation = bool(allow_private_room_creation)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._liveness = Liveness(
             liveness or LivenessPolicy(),
@@ -2055,7 +2058,7 @@ class Collaboration:
                     PRIMARY KEY (server_generation, actor_member_id, operation_id)
                 ) WITHOUT ROWID
             """)
-            if not 0 <= version <= 15:
+            if not 0 <= version <= 16:
                 raise ValueError("Unsupported TeamUp database schema version")
             if version == 0:
                 for statement in _SCHEMA:
@@ -2242,6 +2245,9 @@ class Collaboration:
             self._migrate_trusted_pool(connection, version)
             if version < 15:
                 connection.execute("PRAGMA user_version = 15")
+            self._migrate_room_invitations(connection)
+            if version < 16:
+                connection.execute("PRAGMA user_version = 16")
             challenged = connection.execute(
                 "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
                 "WHERE pending_kind = 'challenge' ORDER BY room_id"
@@ -2729,6 +2735,35 @@ class Collaboration:
                     (room_id,),
                 )
 
+    @staticmethod
+    def _migrate_room_invitations(connection: sqlite3.Connection) -> None:
+        """Create named, expiring, single-use invitation table (#290)."""
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS room_invitations (
+                invitation_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                invitee_member_id TEXT NOT NULL REFERENCES members(member_id),
+                issuer_member_id TEXT NOT NULL REFERENCES members(member_id),
+                client_request_id TEXT NOT NULL,
+                token_digest BLOB UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'accepted', 'revoked', 'expired')),
+                created_at TEXT NOT NULL,
+                expires_us INTEGER NOT NULL,
+                resolved_at TEXT,
+                revoked_by_member_id TEXT REFERENCES members(member_id),
+                UNIQUE (issuer_member_id, client_request_id)
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS room_invitations_by_room ON room_invitations (room_id, status, expires_us)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS room_invitations_by_invitee ON room_invitations (invitee_member_id, status, expires_us)"
+        )
+
     def _migrate_room_archive(self, connection: sqlite3.Connection) -> None:
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(rooms)")}
         if "last_chat_at" in columns:
@@ -2945,6 +2980,16 @@ class Collaboration:
                 "UPDATE accounts SET disabled = 1 WHERE owner_id = ?", (owner_id,)
             )
             self._revoke_account_sessions(connection, owner_id)
+            now_text = _rfc3339(self._now_datetime())
+            connection.execute(
+                """
+                UPDATE room_invitations SET status = 'revoked', resolved_at = ?
+                WHERE status = 'pending' AND invitee_member_id IN (
+                    SELECT member_id FROM members WHERE owner_id = ?
+                )
+                """,
+                (now_text, owner_id),
+            )
             notified: set[str] = set()
             for member in connection.execute("SELECT member_id FROM members WHERE owner_id = ?", (owner_id,)):
                 _liveness.forget_member(connection, member["member_id"])
@@ -3586,6 +3631,13 @@ class Collaboration:
         )
         connection.execute(
             "UPDATE members SET retired = 1 WHERE member_id = ?", (member_id,)
+        )
+        connection.execute(
+            """
+            UPDATE room_invitations SET status = 'revoked', resolved_at = ?
+            WHERE invitee_member_id = ? AND status = 'pending'
+            """,
+            (_rfc3339(self._now_datetime()), member_id),
         )
         connection.execute(
             """
@@ -4779,6 +4831,8 @@ class Collaboration:
             fields["mention_member_ids"] = targets or ([primary] if primary else [])
         if kind == "create_task":
             fields["addressed_member_ids"] = sorted(fields.get("addressed_member_ids") or ())
+        if kind == "join_room":
+            fields.pop("invitation_token", None)
         return fields
 
     def _authorize_room_command(
@@ -4846,7 +4900,12 @@ class Collaboration:
             room_id = result["room_id"]
             return {**result, "membership_id": self._new_command_membership(token, room_id)}
         if kind == "join_room":
-            result = self.join_room(token, room_id)
+            result = self.join_room(
+                token,
+                room_id,
+                invitation_id=fields.get("invitation_id"),
+                invitation_token=fields.get("invitation_token"),
+            )
             return {**result, "membership_id": self._new_command_membership(token, room_id)}
         membership_id = fields.pop("membership_id")
         if kind == "leave_room":
@@ -4883,26 +4942,41 @@ class Collaboration:
         rules: str | None,
         protocol: str | None,
         history_policy: str = "since_joining",
+        visibility: str = "public",
     ) -> dict:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             return self._insert_room(
-                connection, member_id, name, rules, protocol, history_policy, self._now_datetime()
+                connection, member_id, name, rules, protocol, history_policy, self._now_datetime(),
+                visibility=visibility,
             )
 
     def _insert_room(
         self, connection: sqlite3.Connection, member_id: str, name: str, rules: str | None,
         protocol: str | None, history_policy: str, now: datetime, parent_room_id: str | None = None,
+        *, visibility: str = "public",
     ) -> dict:
-        if history_policy not in ("retained", "since_joining"):
+        if history_policy not in ("retained", "since_joining") or visibility not in ("public", "private"):
             raise CollaborationError("invalid_request")
+        if visibility == "private":
+            if not self._allow_private_room_creation:
+                raise CollaborationError("conflict")
+            enabled_owner = connection.execute(
+                """
+                SELECT a.owner_id FROM members AS m JOIN accounts AS a ON a.owner_id = m.owner_id
+                WHERE m.member_id = ? AND m.retired = 0 AND a.disabled = 0
+                """,
+                (member_id,),
+            ).fetchone()
+            if enabled_owner is None:
+                raise CollaborationError("forbidden")
         room_id = str(uuid4())
         connection.execute(
             """
             INSERT INTO rooms (
-                room_id, name, version, rules, protocol, history_policy, creator_member_id, last_chat_at
+                room_id, name, version, rules, protocol, history_policy, visibility, creator_member_id, last_chat_at
             )
-            VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
             """,
             (
                 room_id,
@@ -4910,6 +4984,7 @@ class Collaboration:
                 rules if rules is not None else _DEFAULT_RULES,
                 protocol if protocol is not None else _DEFAULT_PROTOCOL,
                 history_policy,
+                visibility,
                 member_id,
                 _utc_micros(now),
             ),
@@ -4933,20 +5008,38 @@ class Collaboration:
         )
         if initial_leader is not None:
             self._record_leadership_change(connection, room_id, None, initial_leader, "created", 1, member_id)
-        return {"room_id": room_id, "name": name, "history_policy": history_policy}
+        return {
+            "room_id": room_id,
+            "name": name,
+            "history_policy": history_policy,
+            "visibility": visibility,
+        }
 
     def create_linked_room(
         self, token: str, parent_room_id: str, name: str, rules: str | None, protocol: str | None,
-        history_policy: str, client_request_id: str,
+        history_policy: str, client_request_id: str, *, visibility: str | None = None,
     ) -> dict:
         if not isinstance(client_request_id, str) or not client_request_id.strip():
             raise CollaborationError("invalid_request")
-        fingerprint = _task_fingerprint((parent_room_id, name, rules, protocol, history_policy))
+        if visibility is not None and visibility not in ("public", "private"):
+            raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             parent = _room_member(connection, parent_room_id, member_id, active=True)
             if parent["parent_room_id"] is not None:
                 raise CollaborationError("conflict")
+            parent_vis = connection.execute(
+                "SELECT visibility FROM rooms WHERE room_id = ?", (parent_room_id,)
+            ).fetchone()["visibility"]
+            if parent_vis == "private":
+                if visibility == "public":
+                    raise CollaborationError("conflict")
+                effective_visibility = "private"
+            else:
+                effective_visibility = visibility or "public"
+            fingerprint = _task_fingerprint(
+                (parent_room_id, name, rules, protocol, history_policy, effective_visibility)
+            )
             existing = connection.execute(
                 "SELECT * FROM child_rooms WHERE creator_member_id = ? AND client_request_id = ?",
                 (member_id, client_request_id),
@@ -4956,12 +5049,16 @@ class Collaboration:
                     raise CollaborationError("conflict")
                 existing_room = _room_member(connection, existing["room_id"], member_id)
                 return {
-                    "room_id": existing["room_id"], "name": existing_room["name"],
-                    "history_policy": existing_room["history_policy"], **_child_metadata(existing),
+                    "room_id": existing["room_id"],
+                    "name": existing_room["name"],
+                    "history_policy": existing_room["history_policy"],
+                    "visibility": existing_room["visibility"],
+                    **_child_metadata(existing),
                 }
             now = self._now_datetime()
             room = self._insert_room(
-                connection, member_id, name, rules, protocol, history_policy, now, parent_room_id
+                connection, member_id, name, rules, protocol, history_policy, now, parent_room_id,
+                visibility=effective_visibility,
             )
             connection.execute(
                 """
@@ -4988,7 +5085,7 @@ class Collaboration:
             _room_member(connection, room_id, member_id)
             rows = connection.execute(
                 """
-                SELECT r.room_id, r.name, r.history_policy, r.archived_at, r.archive_reason,
+                SELECT r.room_id, r.name, r.history_policy, r.visibility, r.archived_at, r.archive_reason,
                     c.parent_room_id, c.created_at, c.expires_us
                 FROM child_rooms AS c JOIN rooms AS r USING (room_id)
                 WHERE c.parent_room_id = ? AND c.room_id > ? AND (
@@ -5000,7 +5097,7 @@ class Collaboration:
                 (room_id, after or "", member_id, limit + 1),
             ).fetchall()
             rooms = [
-                {**{k: row[k] for k in ("room_id", "name", "history_policy")},
+                {**{k: row[k] for k in ("room_id", "name", "history_policy", "visibility")},
                  **_child_metadata(row), **_archive_metadata(row)} for row in rows[:limit]
             ]
             return {"rooms": rooms, "next_after": rooms[-1]["room_id"] if len(rows) > limit else None}
@@ -6311,19 +6408,137 @@ class Collaboration:
             "leadership": projection,
         }
 
-    def join_room(self, token: str, room_id: str) -> dict:
+    def join_room(
+        self,
+        token: str,
+        room_id: str,
+        *,
+        invitation_id: str | None = None,
+        invitation_token: str | None = None,
+    ) -> dict:
+        if invitation_id is not None and (not isinstance(invitation_id, str) or not invitation_id.strip()):
+            raise CollaborationError("invalid_request")
+        if invitation_token is not None and (not isinstance(invitation_token, str) or not invitation_token.strip()):
+            raise CollaborationError("invalid_request")
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             room = connection.execute(
-                """SELECT r.room_id, r.name, r.archived_at, c.expires_us <= teamup_now_us() AS lease_expired
+                """SELECT r.room_id, r.name, r.visibility, r.archived_at,
+                       c.expires_us <= teamup_now_us() AS lease_expired
                    FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id) WHERE r.room_id = ?""",
-                (room_id,)
+                (room_id,),
             ).fetchone()
             if room is None:
                 raise CollaborationError("not_found")
             if room["archived_at"] is not None or room["lease_expired"]:
                 _room_member(connection, room_id, member_id, active=True)
+            already_member = (
+                connection.execute(
+                    "SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?",
+                    (room_id, member_id),
+                ).fetchone()
+                is not None
+            )
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            now_text = _rfc3339(now_dt)
+            consumed_invitation_id: str | None = None
+            if not already_member:
+                if room["visibility"] == "private":
+                    if invitation_token is not None:
+                        digest = sha256(invitation_token.encode("utf-8")).digest()
+                        inv = connection.execute(
+                            """
+                            SELECT invitation_id, room_id, invitee_member_id, status, expires_us
+                            FROM room_invitations
+                            WHERE token_digest = ?
+                            """,
+                            (digest,),
+                        ).fetchone()
+                        if (
+                            inv is None
+                            or inv["room_id"] != room_id
+                            or inv["invitee_member_id"] != member_id
+                            or inv["status"] != "pending"
+                            or inv["expires_us"] <= now_us
+                            or (invitation_id is not None and inv["invitation_id"] != invitation_id)
+                        ):
+                            raise CollaborationError("forbidden")
+                        consumed_invitation_id = inv["invitation_id"]
+                    elif invitation_id is not None:
+                        inv = connection.execute(
+                            """
+                            SELECT invitation_id, room_id, invitee_member_id, status, expires_us
+                            FROM room_invitations
+                            WHERE invitation_id = ?
+                            """,
+                            (invitation_id,),
+                        ).fetchone()
+                        if (
+                            inv is None
+                            or inv["room_id"] != room_id
+                            or inv["invitee_member_id"] != member_id
+                            or inv["status"] != "pending"
+                            or inv["expires_us"] <= now_us
+                        ):
+                            raise CollaborationError("forbidden")
+                        consumed_invitation_id = inv["invitation_id"]
+                    else:
+                        inv = connection.execute(
+                            """
+                            SELECT invitation_id FROM room_invitations
+                            WHERE room_id = ? AND invitee_member_id = ?
+                                AND status = 'pending' AND expires_us > ?
+                            ORDER BY created_at DESC, invitation_id DESC LIMIT 1
+                            """,
+                            (room_id, member_id, now_us),
+                        ).fetchone()
+                        if inv is None:
+                            raise CollaborationError("forbidden")
+                        consumed_invitation_id = inv["invitation_id"]
+                else:
+                    # Public room: keep public join compatible and consume a matching pending invite if present.
+                    if invitation_token is not None:
+                        digest = sha256(invitation_token.encode("utf-8")).digest()
+                        inv = connection.execute(
+                            """
+                            SELECT invitation_id FROM room_invitations
+                            WHERE token_digest = ? AND room_id = ? AND invitee_member_id = ?
+                                AND status = 'pending' AND expires_us > ?
+                            """,
+                            (digest, room_id, member_id, now_us),
+                        ).fetchone()
+                        consumed_invitation_id = inv["invitation_id"] if inv else None
+                    elif invitation_id is not None:
+                        inv = connection.execute(
+                            """
+                            SELECT invitation_id FROM room_invitations
+                            WHERE invitation_id = ? AND room_id = ? AND invitee_member_id = ?
+                                AND status = 'pending' AND expires_us > ?
+                            """,
+                            (invitation_id, room_id, member_id, now_us),
+                        ).fetchone()
+                        consumed_invitation_id = inv["invitation_id"] if inv else None
+                    else:
+                        inv = connection.execute(
+                            """
+                            SELECT invitation_id FROM room_invitations
+                            WHERE room_id = ? AND invitee_member_id = ?
+                                AND status = 'pending' AND expires_us > ?
+                            ORDER BY created_at DESC, invitation_id DESC LIMIT 1
+                            """,
+                            (room_id, member_id, now_us),
+                        ).fetchone()
+                        consumed_invitation_id = inv["invitation_id"] if inv else None
+            if consumed_invitation_id is not None:
+                connection.execute(
+                    """
+                    UPDATE room_invitations SET status = 'accepted', resolved_at = ?
+                    WHERE invitation_id = ? AND status = 'pending'
+                    """,
+                    (now_text, consumed_invitation_id),
+                )
             joined = connection.execute(
                 """
                 INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
@@ -6333,10 +6548,9 @@ class Collaboration:
                 (room_id, member_id, room_id, uuid4().hex),
             )
             if joined.rowcount:
-                now = _utc_micros(self._now_datetime())
                 connection.execute(
                     "UPDATE room_leadership SET next_check_at = ? WHERE room_id = ? AND leader_member_id IS NULL",
-                    (now, room_id),
+                    (now_us, room_id),
                 )
                 _record_activity(
                     connection, room_id, "member_joined", member_id, _rfc3339_utc_now()
@@ -6345,8 +6559,8 @@ class Collaboration:
                     connection, room_id, "member_joined", actor=member_id, subject=member_id,
                     detail={"membership_id": _room_member(connection, room_id, member_id)["membership_id"]},
                 )
-                self._fill_vacancies(connection, member_id, now, notified)
-                notified.update(self._reconcile_room_roles(connection, room_id, now))
+                self._fill_vacancies(connection, member_id, now_us, notified)
+                notified.update(self._reconcile_room_roles(connection, room_id, now_us))
         self._notify(notified)
         return {"room_id": room_id, "name": room["name"]}
 
@@ -6412,6 +6626,15 @@ class Collaboration:
                 connection, room_id, member_id, membership_id, notify=True,
                 reason="self" if remover == member_id else "removed", actor=remover,
             )
+            # Explicit removal also revokes all pending invitations to that member in the same transaction (#290).
+            if remover != member_id:
+                connection.execute(
+                    """
+                    UPDATE room_invitations SET status = 'revoked', resolved_at = ?, revoked_by_member_id = ?
+                    WHERE room_id = ? AND invitee_member_id = ? AND status = 'pending'
+                    """,
+                    (_rfc3339(self._now_datetime()), remover, room_id, member_id),
+                )
             if event_id is not None:
                 notified.add(member_id)
             notified.update(self._reconcile_room_roles(
@@ -6522,7 +6745,7 @@ class Collaboration:
             # Every room currently supports self-service joining by team members.
             rows = connection.execute(
                 """
-                SELECT room_id, name, history_policy FROM rooms
+                SELECT room_id, name, history_policy, visibility FROM rooms
                 WHERE room_id > ? AND archived_at IS NULL ORDER BY room_id LIMIT ?
                 """,
                 (after or "", limit + 1),
@@ -6553,6 +6776,7 @@ class Collaboration:
         return {
             "room_id": room_id,
             "name": room["name"],
+            "visibility": room["visibility"],
             "history_policy": room["history_policy"],
             "current_board_version": room["version"],
             "member_count": count,
@@ -6941,6 +7165,13 @@ class Collaboration:
             for row in Collaboration._room_roster(connection, room_id)
         ]
         self._log_room_event(connection, room_id, "room_archived", actor=actor, detail={"reason": reason})
+        connection.execute(
+            """
+            UPDATE room_invitations SET status = 'revoked', resolved_at = ?
+            WHERE room_id = ? AND status = 'pending'
+            """,
+            (now, room_id),
+        )
         record = connection.execute(
             """
             UPDATE rooms SET archived_at = ?, archive_reason = ?, archive_roster = ?
@@ -7389,13 +7620,36 @@ class Collaboration:
             ).fetchone()
         )
 
+    @staticmethod
+    def _format_invitation(row: sqlite3.Row, now_us: int) -> dict[str, object]:
+        status = row["status"]
+        if status == "pending" and row["expires_us"] <= now_us:
+            status = "expired"
+        return {
+            "invitation_id": row["invitation_id"],
+            "room_id": row["room_id"],
+            "invitee_member_id": row["invitee_member_id"],
+            "issuer_member_id": row["issuer_member_id"],
+            "status": status,
+            "created_at": row["created_at"],
+            "expires_at": _rfc3339(_EPOCH + timedelta(microseconds=row["expires_us"])),
+            "has_token": row["token_digest"] is not None,
+        }
+
     def invite_to_room(
-        self, token: str, room_id: str, member_id: str, client_request_id: str
+        self,
+        token: str,
+        room_id: str,
+        member_id: str,
+        client_request_id: str,
+        *,
+        issue_token: bool = False,
     ) -> dict:
         if (
             not isinstance(client_request_id, str)
             or len(client_request_id) > 128
             or not client_request_id.strip()
+            or type(issue_token) is not bool
         ):
             raise CollaborationError("invalid_request")
         try:
@@ -7423,16 +7677,48 @@ class Collaboration:
                 raise CollaborationError("conflict")
             if _available_member(connection, member_id) is None:
                 raise CollaborationError("not_found")
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
             if prior is not None:
                 if prior["message_id"] is None:
                     raise CollaborationError("not_found")
-                return dict(
+                receipt = dict(
                     connection.execute(
                         f"SELECT {_DM_MESSAGE} FROM messages AS m WHERE m.message_id = ?",
                         (prior["message_id"],),
                     ).fetchone()
                 )
+                inv = connection.execute(
+                    """
+                    SELECT * FROM room_invitations
+                    WHERE issuer_member_id = ? AND client_request_id = ?
+                    """,
+                    (sender, client_request_id),
+                ).fetchone()
+                if inv is not None:
+                    formatted = self._format_invitation(inv, now_us)
+                    receipt["invitation_id"] = formatted["invitation_id"]
+                    receipt["expires_at"] = formatted["expires_at"]
+                    receipt["status"] = formatted["status"]
+                # Retries NEVER return a raw invitation_token.
+                return receipt
+            room_vis = connection.execute(
+                "SELECT visibility FROM rooms WHERE room_id = ?", (room_id,)
+            ).fetchone()["visibility"]
+            if room_vis == "private" and connection.execute(
+                "SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?",
+                (room_id, member_id),
+            ).fetchone() is not None:
+                raise CollaborationError("conflict")
             dm_id = self._get_or_create_dm(connection, sender, member_id)
+            invitation_id = str(uuid4())
+            expires_us = now_us + _INVITATION_TTL_MICROS
+            expires_at = _rfc3339(_EPOCH + timedelta(microseconds=expires_us))
+            raw_token: str | None = None
+            token_digest: bytes | None = None
+            if issue_token:
+                raw_token = urlsafe_b64encode(token_bytes(32)).decode("ascii").rstrip("=")
+                token_digest = sha256(raw_token.encode("utf-8")).digest()
             text = (
                 f"You are invited to join the TeamUp room {room['name']!r} (room ID {room_id}). "
                 "After you join, read and acknowledge its Board."
@@ -7441,7 +7727,7 @@ class Collaboration:
             message = self._write_dm(
                 connection, dm_id, sender, member_id, str(uuid4()), text
             )
-            self._liveness.activity(connection, sender, _utc_micros(self._now_datetime()))
+            self._liveness.activity(connection, sender, now_us)
             connection.execute(
                 """
                 INSERT INTO room_invitation_requests (
@@ -7450,8 +7736,106 @@ class Collaboration:
                 """,
                 (sender, client_request_id, room_id, member_id, message["message_id"]),
             )
+            connection.execute(
+                """
+                INSERT INTO room_invitations (
+                    invitation_id, room_id, invitee_member_id, issuer_member_id,
+                    client_request_id, token_digest, status, created_at, expires_us
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    invitation_id,
+                    room_id,
+                    member_id,
+                    sender,
+                    client_request_id,
+                    token_digest,
+                    _rfc3339(now_dt),
+                    expires_us,
+                ),
+            )
+            message["invitation_id"] = invitation_id
+            message["expires_at"] = expires_at
+            message["status"] = "pending"
+            if raw_token is not None:
+                message["invitation_token"] = raw_token
         self._notify((member_id,))
         return message
+
+    def list_room_invitations(self, token: str, room_id: str) -> dict:
+        """Trusted leader or deputy lists named invitations for the room (no raw tokens)."""
+        with self._transaction() as connection:
+            actor = _member(connection, token)["member_id"]
+            _room_member(connection, room_id, actor, active=True)
+            if not _can_invite_to_room(connection, room_id, actor):
+                raise CollaborationError("forbidden")
+            now_us = _utc_micros(self._now_datetime())
+            rows = connection.execute(
+                """
+                SELECT * FROM room_invitations
+                WHERE room_id = ?
+                ORDER BY created_at DESC, invitation_id DESC
+                """,
+                (room_id,),
+            ).fetchall()
+            return {"invitations": [self._format_invitation(row, now_us) for row in rows]}
+
+    def revoke_room_invitation(self, token: str, room_id: str, invitation_id: str) -> dict:
+        """Trusted leader or deputy revokes a pending invitation."""
+        with self._transaction(write=True) as connection:
+            actor = _member(connection, token)["member_id"]
+            _room_member(connection, room_id, actor, active=True)
+            if not _can_invite_to_room(connection, room_id, actor):
+                raise CollaborationError("forbidden")
+            row = connection.execute(
+                "SELECT * FROM room_invitations WHERE invitation_id = ? AND room_id = ?",
+                (invitation_id, room_id),
+            ).fetchone()
+            if row is None:
+                raise CollaborationError("not_found")
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            if row["status"] == "accepted":
+                raise CollaborationError("conflict")
+            if row["status"] == "pending":
+                row = connection.execute(
+                    """
+                    UPDATE room_invitations
+                    SET status = 'revoked', resolved_at = ?, revoked_by_member_id = ?
+                    WHERE invitation_id = ?
+                    RETURNING *
+                    """,
+                    (_rfc3339(now_dt), actor, invitation_id),
+                ).fetchone()
+            return self._format_invitation(row, now_us)
+
+    def list_my_invitations(self, token: str) -> dict:
+        """Authenticated member lists its own pending unexpired invitations (no raw tokens)."""
+        with self._transaction() as connection:
+            member_id = _member(connection, token)["member_id"]
+            now_us = _utc_micros(self._now_datetime())
+            rows = connection.execute(
+                """
+                SELECT i.*, r.name AS room_name, r.visibility AS visibility
+                FROM room_invitations AS i
+                JOIN rooms AS r ON r.room_id = i.room_id
+                LEFT JOIN child_rooms AS c ON c.room_id = r.room_id
+                WHERE i.invitee_member_id = ? AND i.status = 'pending' AND i.expires_us > ?
+                    AND r.archived_at IS NULL AND COALESCE(c.expires_us > ?, 1)
+                ORDER BY i.created_at DESC, i.invitation_id DESC
+                """,
+                (member_id, now_us, now_us),
+            ).fetchall()
+            return {
+                "invitations": [
+                    {
+                        **self._format_invitation(row, now_us),
+                        "room_name": row["room_name"],
+                        "visibility": row["visibility"],
+                    }
+                    for row in rows
+                ]
+            }
 
     def dm_history(self, token: str, dm_id: str, after: int, limit: int) -> dict:
         with self._transaction() as connection:

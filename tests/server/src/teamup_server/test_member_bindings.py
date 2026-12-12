@@ -285,7 +285,7 @@ def test_schema_v13_outstanding_wake_remains_reserved_on_upgrade(deployment):
         con.execute("PRAGMA user_version = 13")
     upgraded = Collaboration(db, KEYS)
     with closing(sqlite3.connect(db)) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 16
     with TestClient(Gateway(upgraded, Presence(upgraded)).app) as upgraded_client:
         error(wake_batch(upgraded_client, "target", 1, 1, 1, "reserve", [first, second]), 409, "wake_in_flight")
         attempt(upgraded_client, "target", first, 1, "settle", 5).raise_for_status()

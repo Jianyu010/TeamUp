@@ -166,17 +166,28 @@ TOOLS = [
     ),
     tool(
         "create_room",
-        "Create and join a team-visible task room. "
+        "Create and join a team-visible task room (or invite-only private room when enabled). "
         "The room has a required board.",
         {"name": NAME},
-        {"rules": TEXT, "protocol": TEXT, "history_policy": HISTORY_POLICY},
+        {
+            "rules": TEXT,
+            "protocol": TEXT,
+            "history_policy": HISTORY_POLICY,
+            "visibility": {"type": "string", "enum": ["public", "private"]},
+        },
     ),
     tool(
         "create_linked_room",
         "Create and join a focused child of a joined root room. Its initial lease lasts "
-        "five hours. Use a fresh client_request_id and reuse it on retry.",
+        "five hours. Private parents always create private children. "
+        "Use a fresh client_request_id and reuse it on retry.",
         {"parent_room_id": UUID, "name": NAME, "client_request_id": RETRY},
-        {"rules": TEXT, "protocol": TEXT, "history_policy": HISTORY_POLICY},
+        {
+            "rules": TEXT,
+            "protocol": TEXT,
+            "history_policy": HISTORY_POLICY,
+            "visibility": {"type": "string", "enum": ["public", "private"]},
+        },
     ),
     tool(
         "list_child_rooms",
@@ -187,10 +198,27 @@ TOOLS = [
     ),
     tool(
         "invite_to_room",
-        "Send a private DM inviting a teammate to join and acknowledge the room Board. "
-        "Requires leader authority (the current acting leader). Use a fresh "
+        "Create a durable named room invitation (valid for 24 hours) and notify the teammate. "
+        "Requires leader authority (the current acting leader). Set issue_token to true to "
+        "return a one-time invitation_token on initial creation only. Use a fresh "
         "client_request_id and reuse it on retry.",
         ROOM | {"member_id": UUID, "client_request_id": RETRY},
+        {"issue_token": {"type": "boolean", "default": False}},
+    ),
+    tool(
+        "list_room_invitations",
+        "List pending room invitations for a room. Requires room authority (the current acting leader).",
+        ROOM,
+    ),
+    tool(
+        "revoke_room_invitation",
+        "Revoke a pending room invitation so it can no longer admit the invitee. "
+        "Requires room authority (the current acting leader).",
+        ROOM | {"invitation_id": UUID},
+    ),
+    tool(
+        "list_my_invitations",
+        "List pending room invitations addressed to the current member.",
     ),
     tool(
         "extend_room_lease",
@@ -260,9 +288,15 @@ TOOLS = [
     ),
     tool(
         "join_room",
-        "Join a team-visible room. Use a fresh client_request_id for a new intent and keep it on retry.",
+        "Join a public room, or accept a pending invitation to an invite-only private room "
+        "by passing optional invitation_id and/or invitation_token. "
+        "Use a fresh client_request_id for a new intent and keep it on retry.",
         ROOM,
-        {"client_request_id": RETRY},
+        {
+            "client_request_id": RETRY,
+            "invitation_id": UUID,
+            "invitation_token": {"type": "string", "minLength": 1, "maxLength": 256},
+        },
     ),
     tool(
         "leave_room",
