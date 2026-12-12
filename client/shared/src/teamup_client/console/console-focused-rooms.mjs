@@ -4,8 +4,9 @@ const invitationPath = "/api/room-invitations";
 const leasePath = "/api/room-lease";
 const teamPath = "/api/team";
 const trustedPoolPath = "/api/room-trusted-pool";
-const trustedPoolProposalPath = "/api/room-trusted-pool/proposals";
+const trustedPoolUpdatePath = "/api/room-trusted-pool/update";
 const trustedPoolConfirmPath = "/api/room-trusted-pool/confirm";
+const trustedPoolRejectPath = "/api/room-trusted-pool/reject";
 const recoverLeadershipPath = "/api/room-recover-leadership";
 const noticeWindow = 15 * 60_000;
 const reasons = {
@@ -379,13 +380,21 @@ export function focusedRoomPanel(context) {
   const inviteMember = get("focus-invite-member");
   const invite = get("focus-invite");
   const inviteHint = get("focus-invite-hint");
+  const inviteStatus = get("focus-invite-status");
   const poolSection = get("focus-pool-section");
+  const poolStatus = get("focus-pool-status");
   const poolList = get("focus-pool-list");
-  const poolForm = get("focus-pool-form");
-  const poolAddSelect = get("focus-pool-add");
-  const poolProposeBtn = get("focus-pool-propose");
+  const poolEditControls = get("pool-edit-controls");
+  const poolEditToggle = get("pool-edit-toggle");
+  const poolChecklistForm = get("pool-checklist-form");
+  const poolChecklist = get("pool-checklist");
+  const poolChecklistSave = get("pool-checklist-save");
+  const poolChecklistCancel = get("pool-checklist-cancel");
+  const poolProposalsWrap = get("focus-pool-proposals-wrap");
   const poolProposals = get("focus-pool-proposals");
   const poolHint = get("focus-pool-hint");
+  const poolContextMenu = get("pool-context-menu");
+  const poolContextRemove = get("pool-context-remove");
   const recoverSection = get("focus-recover-section");
   const recoverMember = get("focus-recover-member");
   const recoverBtn = get("focus-recover-btn");
@@ -399,6 +408,7 @@ export function focusedRoomPanel(context) {
   const regions = [lease, children, inviteMember];
   const drawn = new WeakMap();
   const requestIds = new Map();
+  const proposalChecks = new Map();
   let scope = null;
   let leadState = "unknown";
   let rows = null;
@@ -410,6 +420,37 @@ export function focusedRoomPanel(context) {
   let teamLoading = false;
   let extension = null;
   let busy = false;
+  let checklistOpen = false;
+  let checklistSelected = new Set();
+  let contextTargetOwnerId = null;
+
+  function closePoolContextMenu() {
+    contextTargetOwnerId = null;
+    if (poolContextMenu) poolContextMenu.hidden = true;
+  }
+
+  function openPoolContextMenu(event, ownerId) {
+    if (!poolContextMenu || !pool?.can_propose) return;
+    event.preventDefault();
+    contextTargetOwnerId = ownerId;
+    poolContextMenu.hidden = false;
+    const x = event.clientX || 0;
+    const y = event.clientY || 0;
+    if (typeof document !== "undefined" && document.documentElement && poolContextMenu.style) {
+      const {clientWidth, clientHeight} = document.documentElement;
+      const inset = 6;
+      const width = poolContextMenu.offsetWidth || 200;
+      const height = poolContextMenu.offsetHeight || 40;
+      poolContextMenu.style.left = Math.max(inset, Math.min(x, clientWidth - width - inset)) + "px";
+      poolContextMenu.style.top = Math.max(inset, Math.min(y, clientHeight - height - inset)) + "px";
+    }
+    poolContextRemove?.focus?.({preventScroll: true});
+  }
+
+  function setStatus(message, secondaryEl) {
+    status.textContent = message;
+    if (secondaryEl && secondaryEl !== status) secondaryEl.textContent = message;
+  }
 
   function clear() {
     read++;
@@ -422,7 +463,13 @@ export function focusedRoomPanel(context) {
     teamLoading = false;
     extension = null;
     leadState = "unknown";
+    checklistOpen = false;
+    checklistSelected = new Set();
+    proposalChecks.clear();
+    closePoolContextMenu();
     regions.forEach((region) => drawn.delete(region));
+    if (poolList) drawn.delete(poolList);
+    if (poolProposals) drawn.delete(poolProposals);
     children.replaceChildren();
     childrenStatus.textContent = "";
     inviteMember.replaceChildren();
@@ -492,6 +539,84 @@ export function focusedRoomPanel(context) {
     if (rows) renderChildren();
   }
 
+  function allPoolAccounts() {
+    if (!pool) return [];
+    const seen = new Map();
+    for (const acct of pool.accounts || []) {
+      seen.set(acct.owner_id, {...acct, trusted: true});
+    }
+    for (const acct of pool.candidate_accounts || []) {
+      if (!seen.has(acct.owner_id)) seen.set(acct.owner_id, {...acct, trusted: false});
+    }
+    return Array.from(seen.values()).sort((a, b) => a.username.localeCompare(b.username));
+  }
+
+  function checklistDiff() {
+    const current = new Set((pool?.accounts || []).map((a) => a.owner_id));
+    const addOwnerIds = [];
+    const removeOwnerIds = [];
+    for (const ownerId of checklistSelected) {
+      if (!current.has(ownerId)) addOwnerIds.push(ownerId);
+    }
+    for (const ownerId of current) {
+      if (!checklistSelected.has(ownerId)) removeOwnerIds.push(ownerId);
+    }
+    return {addOwnerIds, removeOwnerIds};
+  }
+
+  function updateChecklistSaveButton() {
+    if (!poolChecklistSave) return;
+    const {addOwnerIds, removeOwnerIds} = checklistDiff();
+    const total = addOwnerIds.length + removeOwnerIds.length;
+    poolChecklistSave.disabled = busy || total === 0;
+    const parts = [];
+    if (addOwnerIds.length) parts.push("+" + addOwnerIds.length);
+    if (removeOwnerIds.length) parts.push("-" + removeOwnerIds.length);
+    poolChecklistSave.textContent = parts.length ? "Save changes (" + parts.join(", ") + ")" : "Save changes";
+  }
+
+  function renderChecklist() {
+    if (!poolChecklist || !poolChecklistForm) return;
+    poolChecklistForm.hidden = !checklistOpen || !pool?.can_propose;
+    if (poolEditToggle) poolEditToggle.hidden = checklistOpen || !pool?.can_propose;
+    if (poolChecklistForm.hidden) return;
+    const accounts = allPoolAccounts();
+    const rows = accounts.map((acct) => {
+      const item = node("li", undefined, "pool-checklist-item");
+      const label = node("label", undefined, "pool-checklist-label");
+      const checkbox = node("input");
+      checkbox.type = "checkbox";
+      checkbox.value = acct.owner_id;
+      checkbox.checked = checklistSelected.has(acct.owner_id);
+      checkbox.disabled = busy;
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) checklistSelected.add(acct.owner_id);
+        else checklistSelected.delete(acct.owner_id);
+        updateChecklistSaveButton();
+      });
+      const name = node("span", acct.username + (acct.enabled === false ? " (disabled)" : ""), "pool-checklist-name");
+      label.append(checkbox, name);
+      if (acct.trusted) label.append(node("small", "Trusted", "pool-checklist-badge"));
+      item.append(label);
+      return item;
+    });
+    poolChecklist.replaceChildren(...(rows.length ? rows : [node("li", "No team accounts available.", "muted")]));
+    updateChecklistSaveButton();
+  }
+
+  function openChecklist() {
+    if (!pool?.can_propose) return;
+    checklistSelected = new Set((pool.accounts || []).map((a) => a.owner_id));
+    checklistOpen = true;
+    renderChecklist();
+  }
+
+  function closeChecklist() {
+    checklistOpen = false;
+    checklistSelected = new Set();
+    renderChecklist();
+  }
+
   function renderPool(room) {
     if (!poolSection) return;
     if (!pool) {
@@ -500,8 +625,11 @@ export function focusedRoomPanel(context) {
     }
     poolSection.hidden = false;
     const accounts = Array.isArray(pool.accounts) ? pool.accounts : [];
-    const candidates = Array.isArray(pool.candidate_accounts) ? pool.candidate_accounts : [];
     const proposals = Array.isArray(pool.pending_proposals) ? pool.pending_proposals : [];
+    const activeIds = new Set(proposals.map((p) => p.proposal_id));
+    for (const id of proposalChecks.keys()) {
+      if (!activeIds.has(id)) proposalChecks.delete(id);
+    }
     if (poolList) {
       draw(poolList, JSON.stringify([pool.policy_revision, accounts, pool.can_propose]), () =>
         accounts.length ? accounts.map((acct) => {
@@ -509,43 +637,113 @@ export function focusedRoomPanel(context) {
           const label = acct.username + (acct.enabled ? "" : " (disabled)");
           item.append(node("span", label));
           if (pool.can_propose) {
-            item.append(button("rm-" + acct.owner_id, "Propose remove", () => proposePoolChange([], [acct.owner_id]), "focus-pool-remove"));
+            item.dataset.ownerId = acct.owner_id;
+            item.tabIndex = 0;
+            item.title = "Right-click to remove from trusted accounts";
+            item.addEventListener("contextmenu", (event) => openPoolContextMenu(event, acct.owner_id));
+            item.addEventListener("keydown", (event) => {
+              if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                openPoolContextMenu(event, acct.owner_id);
+              }
+            });
           }
           return item;
         }) : [node("li", "No trusted human accounts (privileged roles vacant).", "muted")]
       );
     }
-    if (poolForm) {
-      poolForm.hidden = !pool.can_propose || candidates.length === 0;
-      if (poolAddSelect && !poolForm.hidden) {
-        const selected = poolAddSelect.value;
-        draw(poolAddSelect, JSON.stringify(candidates), () => candidates.map((acct) => {
-          const option = node("option", acct.username);
-          option.value = acct.owner_id;
-          return option;
-        }));
-        poolAddSelect.value = candidates.some(({owner_id}) => owner_id === selected) ? selected : candidates[0]?.owner_id ?? "";
-      }
-      if (poolProposeBtn) poolProposeBtn.disabled = busy || !poolAddSelect?.value;
+    if (poolEditControls) {
+      poolEditControls.hidden = !pool.can_propose;
+      renderChecklist();
+    }
+    if (poolProposalsWrap) {
+      poolProposalsWrap.hidden = proposals.length === 0;
     }
     if (poolProposals) {
-      draw(poolProposals, JSON.stringify(proposals), () => proposals.map((prop) => {
+      draw(poolProposals, JSON.stringify([proposals, busy]), () => proposals.map((prop) => {
         const item = node("li", undefined, "focus-pool-proposal");
-        const changes = [];
-        if (prop.add_accounts?.length) changes.push("Add: " + prop.add_accounts.map((a) => a.username).join(", "));
-        if (prop.remove_accounts?.length) changes.push("Remove: " + prop.remove_accounts.map((a) => a.username).join(", "));
-        item.append(node("strong", changes.join(" · ") || "Trusted pool change"));
-        for (const line of prop.consequences || []) {
-          item.append(node("p", line, "muted"));
+        const addAccounts = prop.add_accounts || [];
+        const removeAccounts = prop.remove_accounts || [];
+        const hasRemovals = removeAccounts.length > 0;
+        const selected = proposalChecks.get(prop.proposal_id) ?? new Set();
+        proposalChecks.set(prop.proposal_id, selected);
+
+        if (prop.consequences?.length) {
+          const warnings = node("div", undefined, "pool-proposal-warnings");
+          for (const line of prop.consequences) {
+            warnings.append(node("p", line, "pool-proposal-warning"));
+          }
+          item.append(warnings);
         }
-        item.append(node("small", "Expires " + localDate(prop.expires_at)));
-        item.append(button("confirm-" + prop.proposal_id, "Confirm pool change", () => confirmPoolProposal(prop), "focus-pool-confirm"));
+
+        const list = node("ul", undefined, "pool-proposal-checklist");
+        const addBtn = button(
+          "confirm-selected-" + prop.proposal_id,
+          hasRemovals ? "Apply selected" : "Add selected",
+          () => {
+            const addIds = addAccounts.filter((a) => selected.has("add:" + a.owner_id)).map((a) => a.owner_id);
+            const removeIds = removeAccounts.filter((a) => selected.has("remove:" + a.owner_id)).map((a) => a.owner_id);
+            return confirmPoolProposal(prop, addIds, removeIds);
+          },
+          "focus-pool-confirm settings-primary-btn",
+        );
+        const allBtn = button(
+          "confirm-all-" + prop.proposal_id,
+          hasRemovals ? "Apply all" : "Add all",
+          () => confirmPoolProposal(prop, prop.add_owner_ids || [], prop.remove_owner_ids || []),
+          "focus-pool-confirm settings-primary-btn",
+        );
+        const rejectBtn = button(
+          "reject-" + prop.proposal_id,
+          "Disapprove",
+          () => rejectPoolProposal(prop),
+          "focus-pool-reject",
+        );
+
+        const syncProposalButtons = () => {
+          const count = selected.size;
+          addBtn.hidden = count === 0;
+          allBtn.hidden = count > 0;
+          addBtn.disabled = busy;
+          allBtn.disabled = busy;
+          rejectBtn.disabled = busy;
+        };
+
+        const addChoiceRow = (kind, acct) => {
+          const entry = node("li", undefined, "pool-checklist-item");
+          const label = node("label", undefined, "pool-checklist-label");
+          const key = kind + ":" + acct.owner_id;
+          const checkbox = node("input");
+          checkbox.type = "checkbox";
+          checkbox.value = key;
+          checkbox.checked = selected.has(key);
+          checkbox.disabled = busy;
+          checkbox.addEventListener("change", () => {
+            if (checkbox.checked) selected.add(key);
+            else selected.delete(key);
+            syncProposalButtons();
+          });
+          const badge = node("small", kind === "add" ? "Add" : "Remove",
+            kind === "add" ? "pool-change-badge pool-change-add" : "pool-change-badge pool-change-remove");
+          label.append(checkbox, node("span", acct.username, "pool-checklist-name"), badge);
+          entry.append(label);
+          return entry;
+        };
+
+        for (const acct of addAccounts) list.append(addChoiceRow("add", acct));
+        for (const acct of removeAccounts) list.append(addChoiceRow("remove", acct));
+        item.append(list);
+
+        item.append(node("small", "Expires " + localDate(prop.expires_at), "muted"));
+        const actions = node("div", undefined, "pool-proposal-actions");
+        actions.append(addBtn, allBtn, rejectBtn);
+        syncProposalButtons();
+        item.append(actions);
         return item;
       }));
     }
     if (poolHint) {
       poolHint.textContent = "Policy revision " + String(pool.policy_revision) +
-        (pool.can_propose ? " · Proposals require your human account confirmation." : "");
+        (pool.can_propose ? " · Right-click a trusted account to remove it." : "");
     }
     if (recoverSection && recoverMember && recoverBtn) {
       const lead = room?.leadership;
@@ -581,16 +779,24 @@ export function focusedRoomPanel(context) {
     if (scope !== current || requestNo !== poolRead) return;
     poolLoading = false;
     pool = result.state === "ready" ? result : null;
+    if (checklistOpen && pool) {
+      // Keep checklist synced with any valid owners after refresh.
+      const valid = new Set(allPoolAccounts().map((a) => a.owner_id));
+      for (const id of Array.from(checklistSelected)) {
+        if (!valid.has(id)) checklistSelected.delete(id);
+      }
+    }
     render();
   }
 
-  async function proposePoolChange(addOwnerIds, removeOwnerIds) {
+  async function updatePoolDirectly(addOwnerIds, removeOwnerIds) {
     const room = context.room();
-    const actor = context.actor();
-    if (busy || !scope || !actor || !pool) return;
+    if (busy || !scope || !room || !pool) return;
+    if (!addOwnerIds.length && !removeOwnerIds.length) return;
     await write({
-      working: "Creating trusted-pool proposal…",
-      run: () => request(trustedPoolProposalPath, {room: room.id, session: actor.id}, {
+      working: "Updating trusted accounts…",
+      statusTarget: poolStatus,
+      run: () => request(trustedPoolUpdatePath, {room: room.id}, {
         body: {
           policy_revision: pool.policy_revision,
           add_owner_ids: addOwnerIds,
@@ -598,29 +804,51 @@ export function focusedRoomPanel(context) {
         },
       }),
       done: async () => {
-        status.textContent = "Pool change proposed. Confirm below as the lead's signed-in human.";
+        checklistOpen = false;
+        checklistSelected = new Set();
+        setStatus("Trusted accounts updated.", poolStatus);
         await loadPool();
+        await context.changed?.();
       },
     });
   }
 
-  async function confirmPoolProposal(prop) {
+  async function confirmPoolProposal(prop, addOwnerIds = prop.add_owner_ids || [], removeOwnerIds = prop.remove_owner_ids || []) {
     const room = context.room();
     if (busy || !scope || !room) return;
     await write({
       working: "Confirming trusted-pool change…",
+      statusTarget: poolStatus,
       run: () => request(trustedPoolConfirmPath, {room: room.id}, {
         body: {
           proposal_id: prop.proposal_id,
           policy_revision: prop.policy_revision,
-          add_owner_ids: prop.add_owner_ids || [],
-          remove_owner_ids: prop.remove_owner_ids || [],
+          add_owner_ids: addOwnerIds,
+          remove_owner_ids: removeOwnerIds,
         },
       }),
       done: async () => {
-        status.textContent = "Trusted pool updated.";
+        proposalChecks.delete(prop.proposal_id);
+        setStatus("Trusted accounts updated.", poolStatus);
         await loadPool();
         await context.changed?.();
+      },
+    });
+  }
+
+  async function rejectPoolProposal(prop) {
+    const room = context.room();
+    if (busy || !scope || !room) return;
+    await write({
+      working: "Disapproving proposal…",
+      statusTarget: poolStatus,
+      run: () => request(trustedPoolRejectPath, {room: room.id}, {
+        body: {proposal_id: prop.proposal_id},
+      }),
+      done: async () => {
+        proposalChecks.delete(prop.proposal_id);
+        setStatus("Proposal disapproved.", poolStatus);
+        await loadPool();
       },
     });
   }
@@ -631,9 +859,10 @@ export function focusedRoomPanel(context) {
     if (busy || !scope || !room || !memberId) return;
     await write({
       working: "Recovering room leadership…",
+      statusTarget: poolStatus,
       run: () => request(recoverLeadershipPath, {room: room.id}, {body: {member_id: memberId}}),
       done: async () => {
-        status.textContent = "Room leadership recovered.";
+        setStatus("Room leadership recovered.", poolStatus);
         await loadPool();
         await context.changed?.();
       },
@@ -771,11 +1000,11 @@ export function focusedRoomPanel(context) {
       ? loadChildren(false) : null;
   }
 
-  async function write({working, run, settled, done}) {
+  async function write({working, run, settled, done, statusTarget}) {
     const current = scope;
     busy = true;
     render();
-    status.textContent = working;
+    setStatus(working, statusTarget);
     try {
       let result;
       try {
@@ -785,11 +1014,11 @@ export function focusedRoomPanel(context) {
       }
       if (scope !== current) return;
       if (result.state === "ready") {
-        settled();
+        settled?.();
         await done(result);
       } else {
-        if (result.state !== "unavailable") settled();
-        status.textContent = failures[result.state] ?? failures.unavailable;
+        if (result.state !== "unavailable") settled?.();
+        setStatus(failures[result.state] ?? failures.unavailable, statusTarget);
         if (changed.includes(result.state)) {
           rows = null;
           leadState = "unknown";
@@ -848,10 +1077,11 @@ export function focusedRoomPanel(context) {
     const name = (team || []).find(({id}) => id === member);
     await write({
       working: "Sending invitation…",
+      statusTarget: inviteStatus,
       run: () => request(invitationPath, {room: room.id, session: actor.id}, {body}),
       settled: () => requestIds.delete(key),
       done: async () => {
-        status.textContent = "Invitation sent to " + (name ? memberLabel(name, team) : member) + ".";
+        setStatus("Invitation sent to " + (name ? memberLabel(name, team) : member) + ".", inviteStatus);
         await loadTeam();
       },
     });
@@ -877,8 +1107,8 @@ export function focusedRoomPanel(context) {
     });
   }
 
-  async function refresh() {
-    if (!context.active()) return;
+  async function refresh({forceSettings = false} = {}) {
+    if (!forceSettings && !context.active()) return;
     const room = context.room();
     const actor = context.actor();
     if (!room || !actor) {
@@ -891,9 +1121,9 @@ export function focusedRoomPanel(context) {
     const canInvite = inviter(room, actor);
     await Promise.all([
       !leads && !leadershipKnown(room) && leadState === "unknown" ? probe() : null,
-      loadList(),
+      !forceSettings ? loadList() : null,
       canInvite && team == null && !teamLoading ? loadTeam() : null,
-      poolSection && pool === null && !poolLoading ? loadPool() : null,
+      poolSection && (forceSettings || pool === null) && !poolLoading ? loadPool() : null,
     ]);
   }
 
@@ -902,6 +1132,8 @@ export function focusedRoomPanel(context) {
     pool = null;
     poolLoading = false;
     status.textContent = "";
+    if (poolStatus) poolStatus.textContent = "";
+    if (inviteStatus) inviteStatus.textContent = "";
   }
 
   extendForm.addEventListener("submit", async (event) => {
@@ -913,9 +1145,17 @@ export function focusedRoomPanel(context) {
     event.preventDefault();
     await sendInvitation();
   });
-  poolForm?.addEventListener("submit", async (event) => {
+  poolEditToggle?.addEventListener("click", () => openChecklist());
+  poolChecklistCancel?.addEventListener("click", () => closeChecklist());
+  poolChecklistForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (poolAddSelect?.value) await proposePoolChange([poolAddSelect.value], []);
+    const {addOwnerIds, removeOwnerIds} = checklistDiff();
+    await updatePoolDirectly(addOwnerIds, removeOwnerIds);
+  });
+  poolContextRemove?.addEventListener("click", async () => {
+    const ownerId = contextTargetOwnerId;
+    closePoolContextMenu();
+    if (ownerId) await updatePoolDirectly([], [ownerId]);
   });
   recoverBtn?.addEventListener("click", () => recoverLeadership());
   createForm.addEventListener("submit", async (event) => {
@@ -923,5 +1163,5 @@ export function focusedRoomPanel(context) {
     await createChild();
   });
 
-  return {refresh, reset};
+  return {refresh, reset, closePoolContextMenu};
 }

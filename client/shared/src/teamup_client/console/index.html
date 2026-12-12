@@ -96,7 +96,59 @@
       <section class="detail scroll-frame" id="detail" aria-label="Room details" inert>
         <div class="room-main">
           <section class="billboard" aria-label="Room information">
-            <div id="room-leadership" class="room-leadership" aria-label="Room leadership" hidden></div>
+            <div class="billboard-top">
+              <div id="room-leadership" class="room-leadership" aria-label="Room leadership" hidden></div>
+              <div class="room-settings-anchor">
+                <button type="button" id="room-settings-btn" class="room-settings-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="room-settings-menu" aria-label="Room settings" title="Room settings">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                  </svg>
+                </button>
+                <div id="room-settings-menu" class="room-settings-menu" role="menu" aria-label="Room settings" hidden>
+                  <button type="button" id="settings-open-board" class="settings-menu-item" role="menuitem">
+                    <span class="settings-menu-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+                    </span>
+                    <span class="settings-menu-text">
+                      <strong>Edit board</strong>
+                      <small>Update room rules and protocol</small>
+                    </span>
+                    <span class="settings-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+                  <button type="button" id="settings-open-pool" class="settings-menu-item" role="menuitem">
+                    <span class="settings-menu-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+                    </span>
+                    <span class="settings-menu-text">
+                      <strong>Trusted accounts</strong>
+                      <small>Manage who can lead and approve</small>
+                    </span>
+                    <span class="settings-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+                  <button type="button" id="settings-open-invite" class="settings-menu-item" role="menuitem">
+                    <span class="settings-menu-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><line x1="19" y1="8" x2="19" y2="14"></line><line x1="22" y1="11" x2="16" y2="11"></line></svg>
+                    </span>
+                    <span class="settings-menu-text">
+                      <strong>Invite members</strong>
+                      <small>Send room invitations to teammates</small>
+                    </span>
+                    <span class="settings-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+                  <div class="settings-menu-divider" id="settings-menu-divider"></div>
+                  <div class="room-id settings-room-id">
+                    <label for="room-id">Room ID</label>
+                    <input type="text" readonly id="room-id" spellcheck="false">
+                    <div class="copy-control">
+                      <button type="button" id="copy-room" aria-label="Copy room ID"><span class="copy-mark" aria-hidden="true"></span></button>
+                      <span id="copy-tip" class="copy-tip" role="tooltip">Copy room ID</span>
+                    </div>
+                    <span id="copy-status" class="sr-only" role="status"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="board-heading">
               <h2 id="room-heading" hidden></h2>
               <h2 id="board-title" hidden>
@@ -104,16 +156,6 @@
               </h2>
               <span id="board-status"></span>
             </div>
-            <div class="room-id">
-              <label for="room-id">Room ID</label>
-              <input type="text" readonly id="room-id" spellcheck="false">
-              <div class="copy-control">
-                <button type="button" id="copy-room" aria-label="Copy room ID"><span class="copy-mark" aria-hidden="true"></span></button>
-                <span id="copy-tip" class="copy-tip" role="tooltip">Copy room ID</span>
-              </div>
-              <span id="copy-status" class="sr-only" role="status"></span>
-            </div>
-            <button type="button" id="archive-room" hidden>Mark goal reached</button>
             <p class="muted" id="leadership-action-status" role="status"></p>
             <p class="muted" id="room-preview" hidden></p>
             <section id="board-panel" aria-labelledby="board-title" tabindex="0" hidden>
@@ -128,17 +170,11 @@
                 <p id="board-rules"></p>
                 <h3>Protocol</h3>
                 <p id="board-protocol"></p>
-                <button type="button" id="board-edit" hidden>Edit board</button>
-              </div>
-              <form id="board-form" hidden>
-                <p id="board-edit-version" class="muted"></p>
-                <label>Rules <textarea id="board-rules-input" rows="4" required></textarea></label>
-                <label>Protocol <textarea id="board-protocol-input" rows="4" required></textarea></label>
-                <div class="board-actions">
-                  <button type="button" id="board-cancel">Close editor</button>
-                  <button type="submit" id="board-publish">Publish board</button>
+                <div class="board-view-footer">
+                  <button type="button" id="board-edit" hidden>Edit board</button>
+                  <button type="button" id="archive-room" class="board-archive-btn" hidden>Mark goal reached</button>
                 </div>
-              </form>
+              </div>
             </section>
           </section>
           <div class="chat-heading" id="chat-heading">
@@ -204,28 +240,6 @@
                 <ul id="focus-children"></ul>
                 <button type="button" id="focus-children-more" hidden>More child rooms</button>
               </section>
-              <section id="focus-invite-section" class="focus-section" aria-labelledby="focus-invite-title">
-                <h3 id="focus-invite-title">Invite a member</h3>
-                <form id="focus-invite-form">
-                  <label>Invitee <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
-                  <button type="submit" id="focus-invite">Send invitation</button>
-                </form>
-                <p id="focus-invite-hint" class="muted"></p>
-              </section>
-              <section id="focus-pool-section" class="focus-section" aria-labelledby="focus-pool-title" hidden>
-                <h3 id="focus-pool-title">Trusted accounts</h3>
-                <p id="focus-pool-hint" class="muted"></p>
-                <ul id="focus-pool-list"></ul>
-                <form id="focus-pool-form" hidden>
-                  <label>Add account <select id="focus-pool-add"></select></label>
-                  <button type="submit" id="focus-pool-propose">Propose addition</button>
-                </form>
-                <ul id="focus-pool-proposals"></ul>
-                <div id="focus-recover-section" hidden>
-                  <label>Recover as <select id="focus-recover-member"></select></label>
-                  <button type="button" id="focus-recover-btn">Recover leadership</button>
-                </div>
-              </section>
               <section id="focus-create-section" class="focus-section" aria-labelledby="focus-create-title">
                 <h3 id="focus-create-title">Create a child room</h3>
                 <form id="focus-create-form">
@@ -283,6 +297,71 @@
       <p id="login-preference-status" role="status" hidden></p>
     </footer>
   </main>
+  <div id="room-settings-backdrop" class="settings-backdrop" hidden></div>
+  <aside id="room-settings-drawer" class="settings-drawer" role="dialog" aria-modal="true" aria-labelledby="room-settings-drawer-title" hidden>
+    <header class="settings-drawer-header">
+      <div>
+        <p class="settings-drawer-eyebrow">SETTINGS</p>
+        <h2 id="room-settings-drawer-title">Room settings</h2>
+      </div>
+      <button type="button" id="room-settings-close" class="settings-drawer-close" aria-label="Close settings">×</button>
+    </header>
+    <div class="settings-drawer-body scroll-frame">
+      <section id="settings-pane-board" class="settings-pane" hidden>
+        <p id="board-drawer-feedback" class="muted" role="status"></p>
+        <form id="board-form" hidden>
+          <p id="board-edit-version" class="muted"></p>
+          <label>Rules <textarea id="board-rules-input" rows="6" required></textarea></label>
+          <label>Protocol <textarea id="board-protocol-input" rows="6" required></textarea></label>
+          <div class="board-actions">
+            <button type="button" id="board-cancel">Cancel</button>
+            <button type="submit" id="board-publish" class="settings-primary-btn">Save &amp; publish board</button>
+          </div>
+        </form>
+      </section>
+      <section id="settings-pane-pool" class="settings-pane" hidden>
+        <p id="focus-pool-status" class="muted" role="status"></p>
+        <section id="focus-pool-section" class="settings-section" aria-labelledby="focus-pool-title">
+          <h3 id="focus-pool-title" class="sr-only">Trusted accounts</h3>
+          <p id="focus-pool-hint" class="muted"></p>
+          <ul id="focus-pool-list" class="pool-list"></ul>
+          <div id="pool-edit-controls" class="pool-edit-controls" hidden>
+            <button type="button" id="pool-edit-toggle" class="settings-primary-btn">Add trusted user</button>
+            <form id="pool-checklist-form" class="pool-checklist-form" hidden>
+              <p class="muted pool-checklist-caption">Check accounts to add or uncheck to remove from trusted accounts.</p>
+              <ul id="pool-checklist" class="pool-checklist"></ul>
+              <div class="pool-checklist-actions">
+                <button type="button" id="pool-checklist-cancel">Cancel</button>
+                <button type="submit" id="pool-checklist-save" class="settings-primary-btn">Save changes</button>
+              </div>
+            </form>
+          </div>
+          <div id="focus-pool-proposals-wrap" class="pool-proposals-wrap" hidden>
+            <h4>Pending AI proposals</h4>
+            <ul id="focus-pool-proposals" class="pool-proposals"></ul>
+          </div>
+          <div id="focus-recover-section" class="pool-recover-section" hidden>
+            <label>Recover as <select id="focus-recover-member"></select></label>
+            <button type="button" id="focus-recover-btn">Recover leadership</button>
+          </div>
+        </section>
+      </section>
+      <section id="settings-pane-invite" class="settings-pane" hidden>
+        <p id="focus-invite-status" class="muted" role="status"></p>
+        <section id="focus-invite-section" class="settings-section" aria-labelledby="focus-invite-title">
+          <h3 id="focus-invite-title" class="sr-only">Invite members</h3>
+          <form id="focus-invite-form">
+            <label>Invitee <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
+            <button type="submit" id="focus-invite" class="settings-primary-btn">Send invitation</button>
+          </form>
+          <p id="focus-invite-hint" class="muted"></p>
+        </section>
+      </section>
+    </div>
+  </aside>
+  <div id="pool-context-menu" class="context-menu" role="menu" aria-label="Trusted account actions" hidden>
+    <button type="button" id="pool-context-remove" class="retire-action" role="menuitem">Remove from trusted accounts</button>
+  </div>
   <div id="session-menu" role="group" aria-label="Session actions" hidden>
     <button type="button" id="retire-identity">Retire identity…</button>
   </div>

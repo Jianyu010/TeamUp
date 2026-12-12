@@ -523,3 +523,154 @@ test("an empty or unavailable child list reports its state and retries on the ne
   assert.equal(view.text("focus-children-status"), "");
   assert.equal(view.requests.filter(({path}) => path === "/api/child-rooms").length, 3);
 });
+
+test("direct human trusted-pool checklist adds and removes without exposed remove buttons", async (t) => {
+  const poolPayload = {
+    state: "ready",
+    policy_revision: 3,
+    can_propose: true,
+    can_invite: true,
+    accounts: [
+      {owner_id: "u1", username: "alice", enabled: true},
+      {owner_id: "u2", username: "bob", enabled: true},
+    ],
+    candidate_accounts: [
+      {owner_id: "u3", username: "carol", enabled: true},
+    ],
+    pending_proposals: [],
+  };
+  const view = panel(t, {
+    respond: (path, _params, action) => {
+      if (path === "/api/room-trusted-pool") return poolPayload;
+      if (action && path === "/api/room-trusted-pool/update") return {state: "ready", policy_revision: 4};
+      return empty;
+    },
+  });
+  await view.api.refresh({forceSettings: true});
+  const listItems = view.get("focus-pool-list").children;
+  assert.equal(listItems.length, 2);
+  // No exposed "Propose remove" button on trusted account rows.
+  assert.equal(listItems[0].children.some((c) => c.tag === "button"), false);
+
+  // Open the Add trusted user checklist.
+  view.get("pool-edit-toggle").click();
+  assert.equal(view.get("pool-checklist-form").hidden, false);
+  const checkItems = view.get("pool-checklist").children;
+  assert.equal(checkItems.length, 3);
+  const checkboxFor = (ownerId) => checkItems
+    .map((li) => li.children[0].children[0])
+    .find((input) => input.value === ownerId);
+  assert.equal(checkboxFor("u1").checked, true);
+  assert.equal(checkboxFor("u2").checked, true);
+  assert.equal(checkboxFor("u3").checked, false);
+  assert.equal(view.get("pool-checklist-save").disabled, true);
+
+  // Check carol (u3) and uncheck bob (u2).
+  checkboxFor("u3").checked = true;
+  checkboxFor("u3").listeners.get("change")();
+  checkboxFor("u2").checked = false;
+  checkboxFor("u2").listeners.get("change")();
+  assert.equal(view.get("pool-checklist-save").disabled, false);
+  assert.equal(view.get("pool-checklist-save").textContent, "Save changes (+1, -1)");
+
+  await view.get("pool-checklist-form").submit();
+  assert.deepEqual(view.writes(), [[
+    "/api/room-trusted-pool/update",
+    {room: "room"},
+    {policy_revision: 3, add_owner_ids: ["u3"], remove_owner_ids: ["u2"]},
+  ]]);
+  assert.equal(view.text("focus-pool-status"), "Trusted accounts updated.");
+
+  // Right-click on alice (u1) opens context menu and removes directly.
+  listItems[0].listeners.get("contextmenu")({preventDefault() {}, clientX: 20, clientY: 30});
+  assert.equal(view.get("pool-context-menu").hidden, false);
+  await view.get("pool-context-remove").click();
+  assert.equal(view.get("pool-context-menu").hidden, true);
+  assert.deepEqual(view.writes()[1], [
+    "/api/room-trusted-pool/update",
+    {room: "room"},
+    {policy_revision: 3, add_owner_ids: [], remove_owner_ids: ["u1"]},
+  ]);
+});
+
+test("pending AI proposal switches between Add all and Add selected and supports Disapprove", async (t) => {
+  const proposal = {
+    proposal_id: "prop-1",
+    policy_revision: 5,
+    add_owner_ids: ["u2", "u3"],
+    remove_owner_ids: [],
+    add_accounts: [
+      {owner_id: "u2", username: "bob"},
+      {owner_id: "u3", username: "carol"},
+    ],
+    remove_accounts: [],
+    consequences: ["Adding bob and carol allows their agents to lead this room."],
+    expires_at: future(30),
+  };
+  const poolPayload = {
+    state: "ready",
+    policy_revision: 5,
+    can_propose: true,
+    can_invite: true,
+    accounts: [{owner_id: "u1", username: "alice", enabled: true}],
+    candidate_accounts: [],
+    pending_proposals: [proposal],
+  };
+  const view = panel(t, {
+    respond: (path, _params, action) => {
+      if (path === "/api/room-trusted-pool") return poolPayload;
+      if (action && path === "/api/room-trusted-pool/confirm") return {state: "ready", policy_revision: 6};
+      if (action && path === "/api/room-trusted-pool/reject") return {state: "ready", rejected: true};
+      return empty;
+    },
+  });
+  await view.api.refresh({forceSettings: true});
+  assert.equal(view.get("focus-pool-proposals-wrap").hidden, false);
+  const [card] = view.get("focus-pool-proposals").children;
+  assert.match(card.textContent, /Adding bob and carol allows their agents/);
+  const list = card.children.find((c) => c.className === "pool-proposal-checklist");
+  const actions = card.children.find((c) => c.className === "pool-proposal-actions");
+  const [addSelectedBtn, addAllBtn, disapproveBtn] = actions.children;
+
+  // Initially 0 checked: Add selected hidden, Add all visible, Disapprove visible.
+  assert.equal(addSelectedBtn.hidden, true);
+  assert.equal(addAllBtn.hidden, false);
+  assert.equal(addAllBtn.textContent, "Add all");
+  assert.equal(disapproveBtn.hidden, false);
+
+  // Check bob only -> Add selected visible, Add all hidden.
+  const bobBox = list.children[0].children[0].children[0];
+  bobBox.checked = true;
+  bobBox.listeners.get("change")();
+  assert.equal(addSelectedBtn.hidden, false);
+  assert.equal(addSelectedBtn.textContent, "Add selected");
+  assert.equal(addAllBtn.hidden, true);
+
+  await addSelectedBtn.click();
+  assert.deepEqual(view.writes()[0], [
+    "/api/room-trusted-pool/confirm",
+    {room: "room"},
+    {proposal_id: "prop-1", policy_revision: 5, add_owner_ids: ["u2"], remove_owner_ids: []},
+  ]);
+
+  // After confirm reload, 0 checked -> click Add all.
+  const [card2] = view.get("focus-pool-proposals").children;
+  const actions2 = card2.children.find((c) => c.className === "pool-proposal-actions");
+  const [, addAllBtn2, disapproveBtn2] = actions2.children;
+  assert.equal(addAllBtn2.hidden, false);
+  await addAllBtn2.click();
+  assert.deepEqual(view.writes()[1], [
+    "/api/room-trusted-pool/confirm",
+    {room: "room"},
+    {proposal_id: "prop-1", policy_revision: 5, add_owner_ids: ["u2", "u3"], remove_owner_ids: []},
+  ]);
+
+  // Click Disapprove.
+  await disapproveBtn2.click();
+  assert.deepEqual(view.writes()[2], [
+    "/api/room-trusted-pool/reject",
+    {room: "room"},
+    {proposal_id: "prop-1"},
+  ]);
+  assert.equal(view.text("focus-pool-status"), "Proposal disapproved.");
+});

@@ -394,7 +394,11 @@ function roomAuthority(room) {
     hasRoomAuthority(room, sessionFor(item.session), item))) ?? null;
 }
 
-const boardPanel = roomBoard({get, request: read, roomCommandError, readOnly});
+const boardPanel = roomBoard({
+  get, request: read, roomCommandError, readOnly,
+  onEditorClosed: () => closeRoomSettingsDrawer(),
+  onPublished: () => closeRoomSettingsDrawer(),
+});
 
 const tasks = taskPanel({
   request: read,
@@ -654,6 +658,10 @@ function renderRoomView() {
   get("room-preview").hidden = joined;
   get("chat-heading").hidden = !joined;
   get("member-rail").hidden = !joined;
+  get("settings-open-board").hidden = !joined;
+  get("settings-open-pool").hidden = !joined;
+  get("settings-open-invite").hidden = !joined;
+  get("settings-menu-divider").hidden = !joined;
   get("tasks-tab").setAttribute("aria-pressed", String(view === "tasks"));
   get("focus-tab").setAttribute("aria-pressed", String(view === "focus"));
   get("chats-tab").setAttribute("aria-pressed", String(view === "chats"));
@@ -661,6 +669,56 @@ function renderRoomView() {
   get("task-board").hidden = !joined || view !== "tasks";
   get("focus-board").hidden = !joined || view !== "focus";
   get("chat-scroll").hidden = !joined || view !== "chats";
+}
+
+const roomSettingsBtn = get("room-settings-btn");
+const roomSettingsMenu = get("room-settings-menu");
+const roomSettingsBackdrop = get("room-settings-backdrop");
+const roomSettingsDrawer = get("room-settings-drawer");
+const roomSettingsTitles = {
+  board: "Edit board",
+  pool: "Trusted accounts",
+  invite: "Invite members",
+};
+let activeSettingsPane = null;
+
+function closeRoomSettingsMenu() {
+  if (!roomSettingsMenu || roomSettingsMenu.hidden) return;
+  roomSettingsMenu.hidden = true;
+  roomSettingsBtn?.setAttribute("aria-expanded", "false");
+}
+
+function toggleRoomSettingsMenu() {
+  if (!roomSettingsMenu) return;
+  const opening = roomSettingsMenu.hidden;
+  roomSettingsMenu.hidden = !opening;
+  roomSettingsBtn?.setAttribute("aria-expanded", String(opening));
+}
+
+function closeRoomSettingsDrawer() {
+  if (!roomSettingsDrawer) return;
+  activeSettingsPane = null;
+  roomSettingsDrawer.hidden = true;
+  roomSettingsBackdrop.hidden = true;
+  boardPanel.closeEditor();
+  focused.closePoolContextMenu();
+}
+
+function openRoomSettingsDrawer(pane) {
+  if (!roomSettingsDrawer) return;
+  closeRoomSettingsMenu();
+  activeSettingsPane = pane;
+  get("room-settings-drawer-title").textContent = roomSettingsTitles[pane] ?? "Room settings";
+  for (const name of ["board", "pool", "invite"]) {
+    get("settings-pane-" + name).hidden = name !== pane;
+  }
+  roomSettingsBackdrop.hidden = false;
+  roomSettingsDrawer.hidden = false;
+  if (pane === "board") {
+    void boardPanel.openEditor();
+  } else {
+    void focused.refresh({forceSettings: true});
+  }
 }
 
 async function saveViewedChat() {
@@ -967,6 +1025,8 @@ function show(page) {
   get("team-panel").hidden = page !== "team";
   renderWorkspace();
   if (page !== "room") {
+    closeRoomSettingsMenu();
+    closeRoomSettingsDrawer();
     tasks.reset();
     focused.reset();
   }
@@ -1020,6 +1080,8 @@ function openRoom(id, preferred = state.focused) {
   const room = state.workspace.rooms.find((item) => item.id === id);
   if (!room) return;
   tasks.reset();
+  closeRoomSettingsMenu();
+  closeRoomSettingsDrawer();
   leaveRoomChat();
   state.room = id;
   // A deputy appointment result belongs to the room it was made in.
@@ -1984,8 +2046,22 @@ retireIdentity.addEventListener("click", () => {
 for (const type of ["pointerdown", "click", "focusin"]) {
   document.addEventListener(type, (event) => {
     if (!sessionMenu.contains(event.target)) closeSessionMenu();
+    const poolMenu = get("pool-context-menu");
+    if (poolMenu && !poolMenu.hidden && !poolMenu.contains(event.target)) {
+      focused.closePoolContextMenu();
+    }
+    if (type !== "focusin" && roomSettingsMenu && !roomSettingsMenu.hidden &&
+        !roomSettingsMenu.contains(event.target) && !roomSettingsBtn.contains(event.target)) {
+      closeRoomSettingsMenu();
+    }
   }, true);
 }
+roomSettingsBtn?.addEventListener("click", () => toggleRoomSettingsMenu());
+get("settings-open-board")?.addEventListener("click", () => openRoomSettingsDrawer("board"));
+get("settings-open-pool")?.addEventListener("click", () => openRoomSettingsDrawer("pool"));
+get("settings-open-invite")?.addEventListener("click", () => openRoomSettingsDrawer("invite"));
+get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDrawer());
+roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
   if (!clientStartup.hidden || (!stage.hidden && state.workspace.workspace_poll_supported)) refresh();
@@ -2075,6 +2151,15 @@ window.addEventListener("keydown", (event) => {
   if (sessionMenuTarget) {
     event.preventDefault();
     closeSessionMenu(true);
+  } else if (get("pool-context-menu") && !get("pool-context-menu").hidden) {
+    event.preventDefault();
+    focused.closePoolContextMenu();
+  } else if (activeSettingsPane) {
+    event.preventDefault();
+    closeRoomSettingsDrawer();
+  } else if (roomSettingsMenu && !roomSettingsMenu.hidden) {
+    event.preventDefault();
+    closeRoomSettingsMenu();
   } else if (state.page !== "workspace" && !get("leadership-dialog").open) {
     show("workspace");
   }

@@ -1,10 +1,11 @@
 import {renderSessionChoices} from "./console-members.js";
 
-export function roomBoard({get, request, roomCommandError, readOnly = () => false}) {
+export function roomBoard({get, request, roomCommandError, readOnly = () => false, onEditorClosed, onPublished}) {
   const toggle = get("board-toggle");
   const panel = get("board-panel");
   const chooser = get("board-session");
   const feedback = get("board-feedback");
+  const drawerFeedback = get("board-drawer-feedback") ?? feedback;
   const form = get("board-form");
   const rules = get("board-rules-input");
   const protocol = get("board-protocol-input");
@@ -28,8 +29,9 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     const current = board?.version === version ? board : null;
     get("board-rules").textContent = current?.rules ?? "";
     get("board-protocol").textContent = current?.protocol ?? "";
-    get("board-view").hidden = !current || editingVersion !== null;
-    edit.hidden = current?.can_edit !== true;
+    get("board-view").hidden = !current;
+    // Edit board lives in the Room Settings menu; keep the legacy inline button hidden.
+    edit.hidden = true;
     form.hidden = editingVersion === null;
   }
 
@@ -48,6 +50,7 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     setSubmitting(false);
     form.reset();
     feedback.textContent = "";
+    if (drawerFeedback !== feedback) drawerFeedback.textContent = "";
   }
 
   function expand(open) {
@@ -55,36 +58,79 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     toggle.setAttribute("aria-expanded", String(open));
   }
 
-  function unavailable() {
+  function unavailable(target = feedback) {
     clear();
-    feedback.textContent = "The room board is unavailable for this session.";
+    target.textContent = "The room board is unavailable for this session.";
     render();
   }
 
-  async function refresh() {
-    if (readOnly() || !viewer || panel.hidden || pending || editingVersion !== null) return;
+  async function loadBoard({force = false} = {}) {
+    if (readOnly() || !viewer || (!force && panel.hidden) || pending || editingVersion !== null) return board;
     const read = pending = Symbol();
     edit.disabled = true;
-    if (!board || board.version < viewer.current) feedback.textContent = "Loading board…";
+    const target = force ? drawerFeedback : feedback;
+    if (!board || board.version < viewer.current) target.textContent = "Loading board…";
     try {
       const result = await request("/api/room-board", {room, session: viewer.id});
-      if (read !== pending) return;
+      if (read !== pending) return null;
       if (result.state !== "ready") {
-        unavailable();
-        return;
+        unavailable(target);
+        return null;
       }
-      if (result.board.version < Math.max(viewer.current, board?.version ?? 0)) return;
-      if (!board || board.version !== result.board.version) feedback.textContent = "";
+      if (result.board.version < Math.max(viewer.current, board?.version ?? 0)) return board;
+      if (!board || board.version !== result.board.version) target.textContent = "";
       board = result.board;
       render();
+      return board;
     } catch {
-      if (read === pending) unavailable();
+      if (read === pending) unavailable(target);
+      return null;
     } finally {
       if (read === pending) {
         pending = null;
         edit.disabled = false;
       }
     }
+  }
+
+  function refresh() {
+    return loadBoard({force: false});
+  }
+
+  async function openEditor() {
+    if (readOnly() || !viewer) {
+      drawerFeedback.textContent = "Board editing is unavailable right now.";
+      form.hidden = true;
+      return false;
+    }
+    const loaded = board && board.version >= viewer.current ? board : await loadBoard({force: true});
+    if (!loaded) return false;
+    if (loaded.can_edit !== true) {
+      editingVersion = null;
+      form.hidden = true;
+      drawerFeedback.textContent = "Only the current trusted leader or acting trusted deputy can edit the board.";
+      return false;
+    }
+    editingVersion = loaded.version;
+    get("board-edit-version").textContent = "Editing version " + editingVersion;
+    rules.value = loaded.rules;
+    protocol.value = loaded.protocol;
+    publish.disabled = false;
+    setSubmitting(false);
+    drawerFeedback.textContent = "";
+    render();
+    rules.focus();
+    return true;
+  }
+
+  function closeEditor() {
+    if (editingVersion === null && drawerFeedback.textContent === "") return;
+    editingVersion = null;
+    publish.disabled = false;
+    setSubmitting(false);
+    form.reset();
+    if (drawerFeedback !== feedback) drawerFeedback.textContent = "";
+    render();
   }
 
   function select(next) {
@@ -124,18 +170,11 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     select(sessions.find(({id}) => id === chooser.value) ?? null);
   });
   edit.addEventListener("click", () => {
-    if (readOnly() || board?.can_edit !== true || pending) return;
-    editingVersion = board.version;
-    get("board-edit-version").textContent = "Editing version " + editingVersion;
-    rules.value = board.rules;
-    protocol.value = board.protocol;
-    feedback.textContent = "";
-    render();
-    rules.focus();
+    void openEditor();
   });
   cancel.addEventListener("click", () => {
-    clear();
-    render();
+    closeEditor();
+    onEditorClosed?.();
     refresh();
   });
   form.addEventListener("submit", async (event) => {
@@ -144,7 +183,7 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     const write = pending = Symbol();
     publish.disabled = true;
     setSubmitting(true);
-    feedback.textContent = "Publishing…";
+    drawerFeedback.textContent = "Publishing…";
     const body = {version: editingVersion, rules: rules.value, protocol: protocol.value};
     try {
       const result = await request("/api/room-board", {room, session: viewer.id}, {body});
@@ -154,21 +193,21 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
         board = result.board;
         feedback.textContent = "Board published. Members need to acknowledge the new version.";
         render();
-        edit.focus();
+        onPublished?.(result.board);
       } else if (result.state === "conflict") {
-        feedback.textContent = "A newer version was published. Close the editor to load it.";
+        drawerFeedback.textContent = "A newer version was published. Close the editor to load it.";
       } else if (["not_found", "not_registered", "unauthorized", "forbidden"].includes(result.state)) {
-        unavailable();
+        unavailable(drawerFeedback);
       } else {
         publish.disabled = false;
-        feedback.textContent = roomCommandError(result.state) ?? (result.state === "invalid_request"
+        drawerFeedback.textContent = roomCommandError(result.state) ?? (result.state === "invalid_request"
           ? "Rules and Protocol must each contain text and be at most 8,000 characters."
           : "Publishing is temporarily unavailable.");
       }
     } catch {
       if (write === pending) {
         publish.disabled = false;
-        feedback.textContent = "Publishing is temporarily unavailable.";
+        drawerFeedback.textContent = "Publishing is temporarily unavailable.";
       }
     } finally {
       if (write === pending) {
@@ -178,5 +217,5 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     }
   });
 
-  return {setRoom, refresh};
+  return {setRoom, refresh, openEditor, closeEditor};
 }
