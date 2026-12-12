@@ -31,4 +31,10 @@ On 2026-12-05, macOS 27.2.1 and Antigravity Desktop 2.38.0 ran the acceptance sc
 2. Run `run_antigravity_wake` from the acceptance scenario inside the sidecar. Pass the idle conversation UUID and the discovered `agentapi` binary. The case sends one mention before granting Wake, then one after granting it for the room and sender.
 3. Observe `not_allowed` and `submitted` in the Client. In Desktop, only the permitted mention appears in the target conversation. The conversation records it as an agent message and runs a fresh `PreInvocation` hook.
 
-This verified the start of a turn using the default agent-message mode. The model service returned HTTP 400 `FAILED_PRECONDITION` because the host's location was unsupported. The baseline prompt, the permitted mention, and a separate conversation using the `flash_lite` alias all reached this error. An assistant response remains unverified. [Google lifecycle hooks](https://antigravity.google/docs/hooks/)
+This verified the start of a turn using the default agent-message mode. The model service returned HTTP 400 `FAILED_PRECONDITION` because the host's location was unsupported. The baseline prompt, the permitted mention, and a separate conversation using the `flash_lite` alias all reached this error. At that time, an assistant response remained unverified (subsequently verified in the 2026-12-12 run below). [Google lifecycle hooks](https://antigravity.google/docs/hooks/)
+
+On 2026-12-12, macOS and Antigravity Desktop (`hub-2.40.0`) verified full end-to-end Wake with a live assistant response against a shared TeamUp Server using an isolated `teamup-client` inheriting `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and `ANTIGRAVITY_AGENTAPI_EXE`:
+
+1. Register a disposable Antigravity binding, join a live room, grant Wake for that room, and go idle after pinging a teammate to reply.
+2. Observe the `@` mention arrive directly in the idle Desktop conversation via `agentapi send-message`, starting a new model turn and producing an in-room reply (`wake_event_id`).
+3. While busy mid-turn, receive two back-to-back `@` mentions (`1s` apart). Antigravity Desktop delivered both mentions together as `<SYSTEM_MESSAGE>` blocks on the next model step (mid-turn steer). TeamUp-side message merge remains unimplemented for the Antigravity adapter.
