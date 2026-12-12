@@ -1919,6 +1919,43 @@
         "summary": "Wake Attempt"
       }
     },
+    "/v1/invitations": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List My Invitations V1 Invitations Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List My Invitations"
+      }
+    },
     "/v1/maintenance-notice": {
       "get": {
         "parameters": [
@@ -3634,6 +3671,50 @@
       }
     },
     "/v1/rooms/{room_id}/invitations": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Room Invitations V1 Rooms  Room Id  Invitations Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Room Invitations"
+      },
       "post": {
         "parameters": [
           {
@@ -3689,6 +3770,61 @@
         "summary": "Invite To Room"
       }
     },
+    "/v1/rooms/{room_id}/invitations/{invitation_id}/revoke": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invitation_id",
+            "required": true,
+            "schema": {
+              "title": "Invitation Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revoke Room Invitation V1 Rooms  Room Id  Invitations  Invitation Id  Revoke Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Revoke Room Invitation"
+      }
+    },
     "/v1/rooms/{room_id}/join": {
       "post": {
         "parameters": [
@@ -3718,6 +3854,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_JoinRoom"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -5826,6 +5979,36 @@
       "title": "_InboxMessageAcknowledgment",
       "type": "object"
     },
+    "_JoinRoom": {
+      "additionalProperties": false,
+      "properties": {
+        "invitation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Invitation Id"
+        },
+        "invitation_token": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Invitation Token"
+        }
+      },
+      "title": "_JoinRoom",
+      "type": "object"
+    },
     "_LeadershipEpoch": {
       "additionalProperties": false,
       "properties": {
@@ -5939,6 +6122,21 @@
             }
           ],
           "title": "Rules"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "enum": [
+                "public",
+                "private"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Visibility"
         }
       },
       "required": [
@@ -6339,6 +6537,15 @@
             }
           ],
           "title": "Rules"
+        },
+        "visibility": {
+          "default": "public",
+          "enum": [
+            "public",
+            "private"
+          ],
+          "title": "Visibility",
+          "type": "string"
         }
       },
       "required": [
@@ -6414,6 +6621,11 @@
           "maxLength": 128,
           "title": "Client Request Id",
           "type": "string"
+        },
+        "issue_token": {
+          "default": false,
+          "title": "Issue Token",
+          "type": "boolean"
         },
         "member_id": {
           "title": "Member Id",

@@ -38,6 +38,7 @@ def test_room_metadata_shows_current_members_with_pending_ack(tmp_path):
         assert get(client, "target", path).json() == {
             "room_id": room_id,
             "name": "  Build  ",
+            "visibility": "public",
             "history_policy": "retained",
             "current_board_version": 1,
             "member_count": 2,

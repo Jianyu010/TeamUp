@@ -110,7 +110,7 @@ See [Member lifecycle](member-lifecycle.md#leader-removal-and-roster-controls-70
 
 | Route | Response |
 | --- | --- |
-| `GET /v1/room-directory` | `{"rooms":[{"room_id":"…","name":"…","history_policy":"since_joining"}],"next_after":null}`, with `Cache-Control: no-store`. |
+| `GET /v1/room-directory` | `{"rooms":[{"room_id":"…","name":"…","history_policy":"since_joining","visibility":"public"}],"next_after":null}`, with `Cache-Control: no-store`. For `visibility: "private"`, non-members see only `room_id`, `name`, `history_policy`, and `visibility`; Board, roster, tasks, search, sync, and transcript require current membership. |
 
 The local Client reads the directory through the Gateway. Collaboration owns the directory. The caller supplies a currently valid member token. In one read-only transaction, Collaboration verifies the credential and account status and returns the team-public rooms that members can join themselves on that Server. All currently supported rooms are team-public, so valid members of the same Server discover the same rooms. Missing or invalid credentials and disabled accounts return 401 `unauthorized`.
 

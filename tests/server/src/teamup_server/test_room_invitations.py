@@ -55,7 +55,8 @@ def test_invitation_uses_the_private_dm_and_requests_a_deliberate_join(team):
             == receipt
         )
 
-    assert set(receipt) == set(legacy)
+    dm_fields = {key: value for key, value in receipt.items() if key in legacy}
+    assert set(receipt) >= set(legacy) | {"invitation_id", "expires_at", "status"}
     assert receipt["dm_id"] == dm_id
     assert receipt["sender_member_id"] == leader_id
     assert room_id in receipt["text"]
@@ -66,14 +67,14 @@ def test_invitation_uses_the_private_dm_and_requests_a_deliberate_join(team):
     assert "private protocol" not in receipt["text"]
     assert len(seen) == 1
     assert [event["kind"] for event in seen[0]] == ["dm", "dm"]
-    assert [event["message"] for event in seen[0]] == [legacy, receipt]
+    assert [event["message"] for event in seen[0]] == [legacy, dm_fields]
     for token in (leader_token, observer_token):
         assert collaboration.inbox(token, 0, 50, ("dm",)) == []
     with pytest.raises(CollaborationError, match="not_found"):
         collaboration.dm_history(observer_token, dm_id, 0, 50)
     assert collaboration.dm_history(peer_token, dm_id, 0, 50)["messages"] == [
         legacy,
-        receipt,
+        dm_fields,
     ]
     assert collaboration.list_rooms(peer_token) == []
     with pytest.raises(CollaborationError, match="not_found"):
@@ -108,9 +109,10 @@ def test_invitation_retries_serialize_and_bind_to_the_original_room_and_peer(tea
     for changed_room, changed_peer in ((second_room, peer_id), (room_id, observer_id)):
         with pytest.raises(CollaborationError, match="conflict"):
             restarted.invite_to_room(leader_token, changed_room, changed_peer, "retry")
+    dm_keys = ("message_id", "dm_id", "sender_member_id", "client_message_id", "text", "created_at")
     assert [
         event["message"] for event in restarted.inbox(peer_token, 0, 50, ("dm",))
-    ] == [receipt]
+    ] == [{key: receipt[key] for key in dm_keys}]
 
 
 def test_invitation_requires_current_room_authority_and_an_active_peer(team):
@@ -167,7 +169,8 @@ def test_archiving_serializes_against_an_invitation(team):
         assert closing_room.result()["room_id"] == room_id
         receipt = sending_invitation.result()
 
+    dm_keys = ("message_id", "dm_id", "sender_member_id", "client_message_id", "text", "created_at")
     events = collaboration.inbox(peer_token, 0, 50, ("dm",))
     assert [event["message"] for event in events] == (
-        [] if receipt is None else [receipt]
+        [] if receipt is None else [{key: receipt[key] for key in dm_keys}]
     )

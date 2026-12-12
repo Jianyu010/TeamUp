@@ -292,6 +292,7 @@ class _Room(_Body):
     rules: _LongText | None = None
     protocol: _LongText | None = None
     history_policy: Literal["retained", "since_joining"] = "since_joining"
+    visibility: Literal["public", "private"] = "public"
 
     @field_validator("rules", "protocol")
     @classmethod
@@ -303,11 +304,18 @@ class _Room(_Body):
 
 class _LinkedRoom(_Room):
     client_request_id: _ShortText
+    visibility: Literal["public", "private"] | None = None  # type: ignore[assignment]
 
 
 class _RoomInvitation(_Body):
     member_id: _Identifier
     client_request_id: _ShortText
+    issue_token: Annotated[bool, Field(strict=True)] = False
+
+
+class _JoinRoom(_Body):
+    invitation_id: _Identifier | None = None
+    invitation_token: _ShortText | None = None
 
 
 class _ExtendRoomLease(_Body):
@@ -435,6 +443,8 @@ class _CommandMembership(_Body):
 
 class _CommandJoin(_Body):
     membership_revision: Annotated[int, Field(strict=True, ge=0)]
+    invitation_id: _Identifier | None = None
+    invitation_token: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None
 
 
 class _CommandLeave(_CommandMembership):
@@ -1105,7 +1115,12 @@ class Gateway:
         @app.post("/v1/rooms", dependencies=[Depends(_require_utf8)])
         def create_room(token: _Bearer, body: _Room) -> dict:
             return collaboration.create_room(
-                token, body.name, body.rules, body.protocol, body.history_policy
+                token,
+                body.name,
+                body.rules,
+                body.protocol,
+                body.history_policy,
+                visibility=body.visibility,
             )
 
         @app.get("/v1/rooms")
@@ -1163,10 +1178,44 @@ class Gateway:
         @app.post(
             "/v1/rooms/{room_id}/invitations", dependencies=[Depends(_require_utf8)]
         )
-        def invite_to_room(token: _Bearer, room_id: _Identifier, body: _RoomInvitation) -> dict:
+        def invite_to_room(
+            token: _Bearer, room_id: _Identifier, body: _RoomInvitation, response: Response
+        ) -> dict:
+            _no_store(response)
             return collaboration.invite_to_room(
-                token, room_id, body.member_id, body.client_request_id
+                token,
+                room_id,
+                body.member_id,
+                body.client_request_id,
+                issue_token=body.issue_token,
             )
+
+        @app.get(
+            "/v1/rooms/{room_id}/invitations", dependencies=[Depends(_reject_body)]
+        )
+        def list_room_invitations(
+            token: _Bearer, room_id: _Identifier, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.list_room_invitations(token, room_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/invitations/{invitation_id}/revoke",
+            dependencies=[Depends(_reject_body)],
+        )
+        def revoke_room_invitation(
+            token: _Bearer,
+            room_id: _Identifier,
+            invitation_id: _Identifier,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.revoke_room_invitation(token, room_id, invitation_id)
+
+        @app.get("/v1/invitations", dependencies=[Depends(_reject_body)])
+        def list_my_invitations(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.list_my_invitations(token)
 
         @app.post(
             "/v1/rooms/{room_id}/children", dependencies=[Depends(_require_utf8)]
@@ -1175,6 +1224,7 @@ class Gateway:
             return collaboration.create_linked_room(
                 token, room_id, body.name, body.rules, body.protocol,
                 body.history_policy, body.client_request_id,
+                visibility=body.visibility,
             )
 
         @app.get(
@@ -1348,9 +1398,18 @@ class Gateway:
                 token, room_id, member_id, body.membership_id, body.description
             )
 
-        @app.post("/v1/rooms/{room_id}/join", dependencies=[Depends(_reject_body)])
-        def join_room(token: _Bearer, room_id: _Identifier) -> dict:
-            return collaboration.join_room(token, room_id)
+        @app.post("/v1/rooms/{room_id}/join")
+        def join_room(
+            token: _Bearer,
+            room_id: _Identifier,
+            body: _JoinRoom | None = None,
+        ) -> dict:
+            return collaboration.join_room(
+                token,
+                room_id,
+                invitation_id=body.invitation_id if body is not None else None,
+                invitation_token=body.invitation_token if body is not None else None,
+            )
 
         @app.post("/v1/rooms/{room_id}/leave", dependencies=[Depends(_reject_body)])
         def leave_room(

@@ -500,6 +500,7 @@ class ConsoleReader:
                 or not is_uuid(room.get("room_id"))
                 or not is_string(room.get("name"), 200)
                 or room.get("history_policy") not in ("retained", "since_joining")
+                or room.get("visibility", "public") not in ("public", "private")
                 for room in entries
             ):
                 raise unavailable()
@@ -659,6 +660,7 @@ class ConsoleReader:
                     },
                 )
                 room["history_policy"] = entry["history_policy"]
+                room["visibility"] = entry.get("visibility", "public")
         ordered = sorted(
             rooms.values(),
             key=lambda entry: (
@@ -863,6 +865,36 @@ class ConsoleReader:
     ) -> dict:
         try:
             result = await self._write(identity, f"/rooms/{room_id}/{operation}", body)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def revoke_room_invitation(
+        self, identity: str, room_id: str, invitation_id: str
+    ) -> dict:
+        try:
+            result = await self._write(
+                identity, f"/rooms/{room_id}/invitations/{invitation_id}/revoke", {}
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def accept_room_invitation(
+        self, identity: str, room_id: str, body: dict
+    ) -> dict:
+        try:
+            result = await self._write(identity, f"/rooms/{room_id}/join", body)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def list_my_invitations(self, identity: str) -> dict:
+        session = self._current(identity)
+        if session is None:
+            return {"state": "not_found"}
+        try:
+            result = await self._read(session, "/invitations", None)
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}

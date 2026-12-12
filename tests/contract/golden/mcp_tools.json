@@ -164,7 +164,7 @@
       }
     },
     "teamup_create_linked_room": {
-      "description": "Create and join a focused child of a joined root room. Its initial lease lasts five hours. Use a fresh client_request_id and reuse it on retry.",
+      "description": "Create and join a focused child of a joined root room. Its initial lease lasts five hours. Private parents always create private children. Use a fresh client_request_id and reuse it on retry.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -198,6 +198,13 @@
             "maxLength": 8000,
             "minLength": 1,
             "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "public",
+              "private"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -209,7 +216,7 @@
       }
     },
     "teamup_create_room": {
-      "description": "Create and join a team-visible task room. The room has a required board.",
+      "description": "Create and join a team-visible task room (or invite-only private room when enabled). The room has a required board.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -233,6 +240,13 @@
           "rules": {
             "maxLength": 8000,
             "minLength": 1,
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "public",
+              "private"
+            ],
             "type": "string"
           }
         },
@@ -457,7 +471,7 @@
       }
     },
     "teamup_invite_to_room": {
-      "description": "Send a private DM inviting a teammate to join and acknowledge the room Board. Requires leader authority (the current acting leader). Use a fresh client_request_id and reuse it on retry.",
+      "description": "Create a durable named room invitation (valid for 24 hours) and notify the teammate. Requires leader authority (the current acting leader). Set issue_token to true to return a one-time invitation_token on initial creation only. Use a fresh client_request_id and reuse it on retry.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -465,6 +479,10 @@
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
+          },
+          "issue_token": {
+            "default": false,
+            "type": "boolean"
           },
           "member_id": {
             "format": "uuid",
@@ -484,12 +502,21 @@
       }
     },
     "teamup_join_room": {
-      "description": "Join a team-visible room. Use a fresh client_request_id for a new intent and keep it on retry.",
+      "description": "Join a public room, or accept a pending invitation to an invite-only private room by passing optional invitation_id and/or invitation_token. Use a fresh client_request_id for a new intent and keep it on retry.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "client_request_id": {
             "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "invitation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invitation_token": {
+            "maxLength": 256,
             "minLength": 1,
             "type": "string"
           },
@@ -609,6 +636,31 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "teamup_list_my_invitations": {
+      "description": "List pending room invitations addressed to the current member.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "teamup_list_room_invitations": {
+      "description": "List pending room invitations for a room. Requires room authority (the current acting leader).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
         "type": "object"
       }
     },
@@ -919,6 +971,27 @@
         "additionalProperties": false,
         "properties": {},
         "required": [],
+        "type": "object"
+      }
+    },
+    "teamup_revoke_room_invitation": {
+      "description": "Revoke a pending room invitation so it can no longer admit the invitee. Requires room authority (the current acting leader).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "invitation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "invitation_id"
+        ],
         "type": "object"
       }
     },

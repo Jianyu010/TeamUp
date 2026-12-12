@@ -58,6 +58,7 @@ STATIC = {
 }
 FOCUSED_ROOM_READS = {
     "/api/child-rooms": "children",
+    "/api/room-invitations": "invitations",
     "/api/room-leadership": "leadership/candidates",
     "/api/room-trusted-pool": "trusted-pool",
 }
@@ -1055,6 +1056,31 @@ class Handler(BaseHTTPRequestHandler):
                 params["session"], params["room"], FOCUSED_ROOM_WRITES[path], body
             )
 
+        if path == "/api/room-invitations/revoke":
+            params = self._params(query)
+            self._focused_room_scope(params)
+            body = self._action_body(required=True)
+            if set(body) != {"invitation_id"} or not is_uuid(body["invitation_id"]):
+                raise ValueError
+            return self._reader.revoke_room_invitation(
+                params["session"], params["room"], body["invitation_id"]
+            )
+
+        if path == "/api/room-invitations/accept":
+            params = self._params(query)
+            self._focused_room_scope(params)
+            body = self._action_body(required=False) or {}
+            fields = set(body)
+            if (
+                not fields <= {"invitation_id", "invitation_token"}
+                or ("invitation_id" in body and not is_uuid(body["invitation_id"]))
+                or ("invitation_token" in body and not is_string(body["invitation_token"], 256))
+            ):
+                raise ValueError
+            return self._reader.accept_room_invitation(
+                params["session"], params["room"], body
+            )
+
         if path == "/api/room-trusted-pool/confirm":
             params = self._params(query)
             if set(params) != {"room"} or not is_uuid(params["room"]):
@@ -1123,10 +1149,12 @@ class Handler(BaseHTTPRequestHandler):
     def _validate_focused_room_write(self, path, body):
         fields = set(body)
         if path == "/api/room-invitations":
+            required = {"member_id", "client_request_id"}
             if (
-                fields != {"member_id", "client_request_id"}
+                not required <= fields <= required | {"issue_token"}
                 or not is_uuid(body["member_id"])
                 or not is_string(body["client_request_id"], 128)
+                or ("issue_token" in body and type(body["issue_token"]) is not bool)
             ):
                 raise ValueError
         elif path == "/api/child-rooms":
@@ -1294,6 +1322,10 @@ class Handler(BaseHTTPRequestHandler):
             if set(params) != {"session", "room"} or not is_uuid(params["room"]):
                 raise ValueError
             return self._reader.room_members(params["session"], params["room"])
+        if path == "/api/my-invitations":
+            if set(params) != {"session"} or not self._hex_id(params["session"], 64):
+                raise ValueError
+            return self._reader.list_my_invitations(params["session"])
         if path in FOCUSED_ROOM_READS:
             optional = {"after"} if path == "/api/child-rooms" else set()
             self._focused_room_scope(params, optional=optional)

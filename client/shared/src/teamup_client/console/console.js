@@ -845,10 +845,13 @@ function renderWorkspace() {
     return button;
   });
   const roomButtons = rooms.map((room) => {
+    const isPrivate = room.visibility === "private";
+    const title = isPrivate ? room.name + " 🔒" : room.name;
     const noun = room.memberships.length === 1 ? "session" : "sessions";
     const description = room.memberships.length
-      ? room.memberships.length + " of your " + noun : "No local sessions joined";
-    const button = card(room.name, description);
+      ? room.memberships.length + " of your " + noun
+      : (isPrivate ? "Invitation required" : "No local sessions joined");
+    const button = card(title, description);
     button.dataset.room = room.id;
     if (state.page === "room" && state.room === room.id) button.setAttribute("aria-current", "page");
     if (state.page === "workspace") button.title = "Double-click or press Enter to open";
@@ -974,7 +977,9 @@ function show(page) {
 function renderRoomHeader() {
   const room = activeRoom();
   if (!room) return;
-  get("compact-room").textContent = room.name;
+  const isPrivate = room.visibility === "private";
+  const displayName = isPrivate ? room.name + " 🔒" : room.name;
+  get("compact-room").textContent = displayName;
   get("room-id").value = room.id;
   get("detail").setAttribute("aria-label", room.name);
   const chooser = get("task-actor");
@@ -986,7 +991,7 @@ function renderRoomHeader() {
   focusChooser.disabled = joined.length === 0;
   renderSessionChoices(focusChooser, joined, state.focusActor, "No available session");
   const membership = room.memberships.find((item) => item.session === state.reader);
-  get("room-heading").textContent = room.name;
+  get("room-heading").textContent = displayName;
   get("room-heading").hidden = Boolean(membership);
   // Keyed to current authority: the leader, or an acting deputy while the leader is away.
   get("archive-room").hidden = !roomAuthority(room);
@@ -1002,7 +1007,11 @@ function renderRoomHeader() {
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
     : "Room history starts when you join.";
-  get("room-preview").textContent = membership ? "" : "Copy the room ID to join through your agent. " + history;
+  get("room-preview").textContent = membership ? "" : (
+    isPrivate
+      ? "Invitation required. " + history
+      : "Copy the room ID to join through your agent. " + history
+  );
   renderRoomView();
 }
 
