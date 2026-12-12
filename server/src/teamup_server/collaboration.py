@@ -5048,13 +5048,13 @@ class Collaboration:
                 if existing["fingerprint"] != fingerprint:
                     raise CollaborationError("conflict")
                 existing_room = _room_member(connection, existing["room_id"], member_id)
-                result = {
-                    "room_id": existing["room_id"], "name": existing_room["name"],
-                    "history_policy": existing_room["history_policy"], **_child_metadata(existing),
+                return {
+                    "room_id": existing["room_id"],
+                    "name": existing_room["name"],
+                    "history_policy": existing_room["history_policy"],
+                    "visibility": existing_room["visibility"],
+                    **_child_metadata(existing),
                 }
-                if effective_visibility == "private":
-                    result["visibility"] = "private"
-                return result
             now = self._now_datetime()
             room = self._insert_room(
                 connection, member_id, name, rules, protocol, history_policy, now, parent_room_id,
@@ -5085,7 +5085,7 @@ class Collaboration:
             _room_member(connection, room_id, member_id)
             rows = connection.execute(
                 """
-                SELECT r.room_id, r.name, r.history_policy, r.archived_at, r.archive_reason,
+                SELECT r.room_id, r.name, r.history_policy, r.visibility, r.archived_at, r.archive_reason,
                     c.parent_room_id, c.created_at, c.expires_us
                 FROM child_rooms AS c JOIN rooms AS r USING (room_id)
                 WHERE c.parent_room_id = ? AND c.room_id > ? AND (
@@ -5097,7 +5097,7 @@ class Collaboration:
                 (room_id, after or "", member_id, limit + 1),
             ).fetchall()
             rooms = [
-                {**{k: row[k] for k in ("room_id", "name", "history_policy")},
+                {**{k: row[k] for k in ("room_id", "name", "history_policy", "visibility")},
                  **_child_metadata(row), **_archive_metadata(row)} for row in rows[:limit]
             ]
             return {"rooms": rooms, "next_after": rooms[-1]["room_id"] if len(rows) > limit else None}

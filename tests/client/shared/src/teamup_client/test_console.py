@@ -181,6 +181,7 @@ def test_workspace_combines_all_directory_pages_with_joined_rooms():
             "id": DISCOVERABLE_ROOM,
             "name": "Teammate room",
             "history_policy": "retained",
+            "visibility": "public",
             "latest_message_id": None,
             "memberships": [],
         }

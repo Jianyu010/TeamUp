@@ -760,6 +760,7 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
                     "room_id": target["room_id"],
                     "name": "Release Review",
                     "history_policy": "retained",
+                    "visibility": "public",
                 }
                 assert await tool(newcomer, "list_rooms") == {"rooms": []}
                 await tool(newcomer, "get_board", error="not_found", room_id=room["room_id"])

@@ -159,6 +159,7 @@ def test_workspace_discovers_a_teammates_room_before_joining(transcript):
             "id": room,
             "name": "Teammate review",
             "history_policy": "retained",
+            "visibility": "public",
             "latest_message_id": None,
             "memberships": [],
         }
