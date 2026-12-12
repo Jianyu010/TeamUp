@@ -563,19 +563,65 @@ def test_dm_mcp_exchange_notices_and_recovery():
         asyncio.run(run())
 
 
+def seed_accounts(db_path, *developers):
+    """Create real human accounts for integration test developers and save account_token."""
+    from teamup_server.collaboration import Collaboration
+
+    store = Collaboration(db_path, {})
+    tokens = {}
+    for dev in developers:
+        username = dev.config_path.parent.name
+        store.create_account(username, "a sufficiently long password")
+        token = store.login(username, "a sufficiently long password")["access_token"]
+        config = json.loads(dev.config_path.read_text())
+        config.pop("enrollment_key", None)
+        config["account_token"] = token
+        dev.config_path.write_text(json.dumps(config))
+        tokens[username] = token
+    return tokens
+
+
+async def trust_room_accounts(port, leader_agent, lead_account_token, room_id, *usernames):
+    """Propose via MCP and confirm as the lead's human account over HTTP (#289)."""
+    import httpx
+
+    pool = await tool(leader_agent, "room_trusted_pool", room_id=room_id)
+    add_ids = [
+        next(c["owner_id"] for c in pool["candidate_accounts"] if c["username"] == name)
+        for name in usernames
+    ]
+    prop = await tool(
+        leader_agent,
+        "propose_trusted_pool_change",
+        room_id=room_id,
+        policy_revision=pool["policy_revision"],
+        add_owner_ids=add_ids,
+    )
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+        resp = await client.post(
+            f"/v1/account/rooms/{room_id}/trusted-pool/proposals/{prop['proposal_id']}/confirm",
+            headers={"Authorization": f"Bearer {lead_account_token}"},
+            json={
+                "policy_revision": prop["policy_revision"],
+                "add_owner_ids": add_ids,
+                "remove_owner_ids": [],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+
 async def run_focused_room_exchange(root, port):
     alice = Developer(root, "alice", port)
     bob = Developer(root, "bob", port)
     # The successor must be available, so its session is genuinely wakeable.
     harness = bob.reachable()
-    keys = json.dumps({"alice": alice.enrollment_key, "bob": bob.enrollment_key})
+    accounts = seed_accounts(root / "server.db", alice, bob)
     with (
         process(
             "teamup_server.main",
             "server/src",
             ["--db", root / "server.db", "--port", port],
             root / "server.log",
-            {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
         alice.daemon(),
         bob.daemon(),
@@ -589,6 +635,7 @@ async def run_focused_room_exchange(root, port):
             bob_id = bob_member["member_id"]
             parent = await tool(leader, "create_room", name="Release")
             parent_id = parent["room_id"]
+            await trust_room_accounts(port, leader, accounts["alice"], parent_id, "bob")
             invite = {
                 "room_id": parent_id,
                 "member_id": bob_id,
@@ -674,14 +721,13 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
     async def run(root, port):
         creator = Developer(root, "creator", port)
         reader = Developer(root, "reader", port)
-        keys = json.dumps({"creator": creator.enrollment_key, "reader": reader.enrollment_key})
+        seed_accounts(root / "server.db", creator, reader)
         with (
             process(
                 "teamup_server.main",
                 "server/src",
                 ["--db", root / "server.db", "--port", port],
                 root / "server.log",
-                {"TEAMUP_ENROLLMENT_KEYS": keys},
             ) as server,
             creator.daemon(),
             reader.daemon(),

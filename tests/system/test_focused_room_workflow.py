@@ -39,7 +39,34 @@ async def ranked_candidates(session, room, expected):
             await asyncio.sleep(0.1)
 
 
-async def exercise_focused_room(creator, supervisor, reviewer):
+async def exercise_focused_room(server, accounts, creator, supervisor, reviewer):
+    import httpx
+
+    async def trust(room_id, leader_agent, lead_account_token, *usernames):
+        pool = await tool(leader_agent, "room_trusted_pool", room_id=room_id)
+        add_ids = [
+            next(c["owner_id"] for c in pool["candidate_accounts"] if c["username"] == name)
+            for name in usernames
+        ]
+        prop = await tool(
+            leader_agent,
+            "propose_trusted_pool_change",
+            room_id=room_id,
+            policy_revision=pool["policy_revision"],
+            add_owner_ids=add_ids,
+        )
+        async with httpx.AsyncClient(base_url=server.url, trust_env=False) as client:
+            resp = await client.post(
+                f"/v1/account/rooms/{room_id}/trusted-pool/proposals/{prop['proposal_id']}/confirm",
+                headers={"Authorization": f"Bearer {lead_account_token}"},
+                json={
+                    "policy_revision": prop["policy_revision"],
+                    "add_owner_ids": add_ids,
+                    "remove_owner_ids": [],
+                },
+            )
+            assert resp.status_code == 200, resp.text
+
     async with AsyncExitStack() as stack:
         for dev in (supervisor, reviewer):
             await stack.enter_async_context(dev.harnesses[0].running())
@@ -62,6 +89,7 @@ async def exercise_focused_room(creator, supervisor, reviewer):
         }
         child = await tool(owner, "create_linked_room", **create)
         room = child["room_id"]
+        await trust(room, owner, accounts[creator.name], supervisor.name, reviewer.name)
         assert await tool(owner, "create_linked_room", **create) == child
         assert child["parent_room_id"] == parent
         assert datetime.fromisoformat(child["expires_at"]) - datetime.fromisoformat(
@@ -183,15 +211,29 @@ async def exercise_focused_room(creator, supervisor, reviewer):
 
 
 def test_invite_handoff_and_child_close_over_stdio(ws):
+    import json
+
+    from teamup_server.collaboration import Collaboration
+
     server, developers = deploy(
         ws, names=("creator", "lead", "reviewer"), notify=False, start=False
     )
+    store = Collaboration(server.db, {})
+    accounts = {}
+    for dev in developers:
+        store.create_account(dev.name, "a sufficiently long password")
+        token = store.login(dev.name, "a sufficiently long password")["access_token"]
+        cfg = json.loads(dev.config_path.read_text())
+        cfg.pop("enrollment_key", None)
+        cfg["account_token"] = token
+        dev.config_path.write_text(json.dumps(cfg))
+        accounts[dev.name] = token
     for dev in developers[1:]:
         dev.reachable()
     server.start()
     for dev in developers:
         dev.start()
-    asyncio.run(asyncio.wait_for(exercise_focused_room(*developers), 65))
+    asyncio.run(asyncio.wait_for(exercise_focused_room(server, accounts, *developers), 65))
 
 
 FOCUSED_TOOLS = {

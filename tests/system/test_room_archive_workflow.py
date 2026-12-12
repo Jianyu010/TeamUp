@@ -44,5 +44,20 @@ async def archive_room(alice, bob):
 
 
 def test_room_archive_over_stdio(ws):
-    _, developers = deploy(ws, names=("alice", "bob"))
+    import json
+
+    from teamup_server.collaboration import Collaboration
+
+    server, developers = deploy(ws, names=("alice", "bob"), start=False)
+    store = Collaboration(server.db, {})
+    for dev in developers:
+        store.create_account(dev.name, "a sufficiently long password")
+        token = store.login(dev.name, "a sufficiently long password")["access_token"]
+        cfg = json.loads(dev.config_path.read_text())
+        cfg.pop("enrollment_key", None)
+        cfg["account_token"] = token
+        dev.config_path.write_text(json.dumps(cfg))
+    server.start()
+    for dev in developers:
+        dev.start()
     asyncio.run(asyncio.wait_for(archive_room(*developers), 30))
