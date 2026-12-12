@@ -285,3 +285,7 @@ Only the private desktop socket includes the validated Server socket path in its
 ## Planned Server maintenance
 
 The Console displays [planned Server maintenance notices](server-maintenance-notices.md) for signed-in accounts, including when no agent is registered. The notice describes affected actions and timing. Dismissing the dialog keeps the banner visible. The same banner shows the recorded outcome after reconnect when the outcome has not expired.
+
+## Private-room revival
+
+For a private room closed due to loss of available trusted leadership and still within its 24-hour production window, the Console exposes `POST /api/room-revive?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/revive` under the signed-in account session with `member_id` and optional `client_request_id`). See [Room archive](room-archive.md#private-room-closure-expiry-and-revival-291).

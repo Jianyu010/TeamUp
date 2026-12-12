@@ -925,6 +925,18 @@ class ConsoleReader:
             return {"state": exc.code}
         return {"state": "ready", **result}
 
+    async def revive_private_room(self, room_id: str, body: dict) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                f"/account/rooms/{room_id}/revive",
+                body,
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
     async def archive_room(self, identity: str, room_id: str) -> dict:
         try:
             result = await self._write(identity, f"/rooms/{room_id}/archive", None)

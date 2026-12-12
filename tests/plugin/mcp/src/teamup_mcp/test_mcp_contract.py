@@ -191,6 +191,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
                 "teamup_list_room_invitations",
                 "teamup_revoke_room_invitation",
                 "teamup_list_my_invitations",
+                "teamup_revive_room",
                 "teamup_room_leadership_candidates",
                 "teamup_handoff_room_leadership",
                 "teamup_confirm_room_leadership",

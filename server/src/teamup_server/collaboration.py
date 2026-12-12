@@ -80,6 +80,8 @@ _COMMAND_RECEIPT_FIELDS = {
     "task_id", "departure_event_id",
 }
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_PRIVATE_GRACE_MICROS = 24 * 3600 * 1_000_000
+_PRIVATE_PRODUCTION_RETENTION_MICROS = 24 * 3600 * 1_000_000
 _DM_DUE_MESSAGES = """
     SELECT message_id, dm_id FROM messages
     WHERE dm_id IS NOT NULL AND created_at IS NOT NULL
@@ -1194,7 +1196,9 @@ def _room_member(
         """
         SELECT r.name, r.version, r.rules, r.protocol, r.history_policy,
             r.visibility, r.expired_through_message_id, r.archived_at,
-            r.archive_reason, r.archive_roster, r.last_chat_at, rm.read_board_version,
+            r.archive_reason, r.archive_roster, r.last_chat_at,
+            r.leadership_grace_deadline_us, r.production_expires_us, r.purged_at,
+            r.revived_into_room_id, rm.read_board_version,
             c.parent_room_id, c.created_at, c.expires_us, c.expires_us <= teamup_now_us() AS lease_expired,
             rm.acked_board_version, rm.joined_after, rm.membership_id
         FROM room_members AS rm JOIN rooms AS r ON r.room_id = rm.room_id
@@ -1205,6 +1209,21 @@ def _room_member(
     ).fetchone()
     if record is None:
         raise CollaborationError("not_found")
+    now_us = connection.execute("SELECT teamup_now_us()").fetchone()[0]
+    if record["visibility"] == "private":
+        if record["purged_at"] is not None or (
+            record["archived_at"] is not None
+            and record["production_expires_us"] is not None
+            and record["production_expires_us"] <= now_us
+        ):
+            raise CollaborationError("not_found")
+        if (
+            active
+            and record["archived_at"] is None
+            and record["leadership_grace_deadline_us"] is not None
+            and record["leadership_grace_deadline_us"] <= now_us
+        ):
+            raise CollaborationError("room_archived")
     if active and (record["archived_at"] is not None or record["lease_expired"]):
         raise CollaborationError("room_archived")
     return record
@@ -2058,7 +2077,7 @@ class Collaboration:
                     PRIMARY KEY (server_generation, actor_member_id, operation_id)
                 ) WITHOUT ROWID
             """)
-            if not 0 <= version <= 16:
+            if not 0 <= version <= 17:
                 raise ValueError("Unsupported TeamUp database schema version")
             if version == 0:
                 for statement in _SCHEMA:
@@ -2248,6 +2267,9 @@ class Collaboration:
             self._migrate_room_invitations(connection)
             if version < 16:
                 connection.execute("PRAGMA user_version = 16")
+            self._migrate_private_room_lifecycle(connection)
+            if version < 17:
+                connection.execute("PRAGMA user_version = 17")
             challenged = connection.execute(
                 "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
                 "WHERE pending_kind = 'challenge' ORDER BY room_id"
@@ -2764,6 +2786,20 @@ class Collaboration:
             "CREATE INDEX IF NOT EXISTS room_invitations_by_invitee ON room_invitations (invitee_member_id, status, expires_us)"
         )
 
+    @staticmethod
+    def _migrate_private_room_lifecycle(connection: sqlite3.Connection) -> None:
+        """Add private-room grace deadline, frozen trusted pool, production expiry, purge, and revival columns (#291)."""
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(rooms)")}
+        for col, definition in (
+            ("leadership_grace_deadline_us", "INTEGER"),
+            ("frozen_trusted_pool", "TEXT"),
+            ("production_expires_us", "INTEGER"),
+            ("purged_at", "TEXT"),
+            ("revived_into_room_id", "TEXT"),
+        ):
+            if col not in columns:
+                connection.execute(f"ALTER TABLE rooms ADD COLUMN {col} {definition}")
+
     def _migrate_room_archive(self, connection: sqlite3.Connection) -> None:
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(rooms)")}
         if "last_chat_at" in columns:
@@ -2996,7 +3032,9 @@ class Collaboration:
                 self._recover_member_rooms(
                     connection, member["member_id"], notified, reason="account_disabled"
                 )
-            now = _utc_micros(self._now_datetime())
+            now_dt = self._now_datetime()
+            now = _utc_micros(now_dt)
+            affected_rooms: set[str] = set()
             for row in connection.execute(
                 """
                 SELECT DISTINCT rm.room_id FROM room_members AS rm JOIN members AS m USING (member_id)
@@ -3004,7 +3042,20 @@ class Collaboration:
                 """,
                 (owner_id,),
             ).fetchall():
+                affected_rooms.add(row["room_id"])
                 notified.update(self._reconcile_room_roles(connection, row["room_id"], now, cause="account_disabled"))
+            for row in connection.execute(
+                """
+                SELECT DISTINCT p.room_id FROM room_trusted_pool AS p
+                JOIN rooms AS r ON r.room_id = p.room_id
+                WHERE p.owner_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
+                ORDER BY p.room_id
+                """,
+                (owner_id,),
+            ).fetchall():
+                affected_rooms.add(row["room_id"])
+            for room_id in sorted(affected_rooms):
+                self._evaluate_private_leadership(connection, room_id, now_dt, notified)
         self._notify(notified)
 
     def _managed_account(
@@ -5166,6 +5217,16 @@ class Collaboration:
                 (member_id, now, report),
             )
             self._fill_vacancies(connection, member_id, now, notified)
+            now_dt = self._now_datetime()
+            for row in connection.execute(
+                """
+                SELECT rm.room_id FROM room_members AS rm
+                JOIN rooms AS r ON r.room_id = rm.room_id
+                WHERE rm.member_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
+                """,
+                (member_id,),
+            ).fetchall():
+                self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
         self._notify(notified)
 
     @staticmethod
@@ -6323,7 +6384,8 @@ class Collaboration:
             owner_id = self._enrollment_owner(connection, account_token, allow_legacy=False)
             room = connection.execute(
                 """
-                SELECT r.room_id, r.archived_at, c.expires_us <= teamup_now_us() AS lease_expired
+                SELECT r.room_id, r.visibility, r.archived_at, r.leadership_grace_deadline_us,
+                    c.expires_us <= teamup_now_us() AS lease_expired
                 FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id)
                 WHERE r.room_id = ?
                 """,
@@ -6332,6 +6394,15 @@ class Collaboration:
             if room is None:
                 raise CollaborationError("not_found")
             if room["archived_at"] is not None or room["lease_expired"]:
+                raise CollaborationError("room_archived")
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            if (
+                room["visibility"] == "private"
+                and room["leadership_grace_deadline_us"] is not None
+                and room["leadership_grace_deadline_us"] <= now_us
+            ):
+                self._evaluate_private_leadership(connection, room_id, now_dt, notified)
                 raise CollaborationError("room_archived")
             if not _is_trusted_owner(connection, room_id, owner_id):
                 raise CollaborationError("forbidden")
@@ -6397,6 +6468,10 @@ class Collaboration:
             self._appoint_room_leader(
                 connection, state, member_id, notified, reason="trusted_recovery", actor=member_id,
                 reconcile=True,
+            )
+            connection.execute(
+                "UPDATE rooms SET leadership_grace_deadline_us = NULL WHERE room_id = ?",
+                (room_id,),
             )
             projection = _leadership_projection(connection, room_id, now_us)
         self._notify(notified)
@@ -7093,6 +7168,15 @@ class Collaboration:
         self, connection: sqlite3.Connection, child: sqlite3.Row, now: str
     ) -> list[str]:
         parent, room_id = child["parent_room_id"], child["room_id"]
+        parent_row = connection.execute(
+            "SELECT archived_at FROM rooms WHERE room_id = ?", (parent,)
+        ).fetchone()
+        if parent_row is None or parent_row["archived_at"] is not None:
+            return []
+        child_row = connection.execute(
+            "SELECT visibility FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchone()
+        child_private = child_row is not None and child_row["visibility"] == "private"
         tasks = connection.execute(
             """
             SELECT t.task_id, t.title, t.description, EXISTS (
@@ -7116,10 +7200,11 @@ class Collaboration:
         ).fetchone()[0]
         for number, task in enumerate(tasks, start=last_number + 1):
             successor = str(uuid4())
-            title = "Coordinate continuation of restricted work" if task["restricted"] else task["title"]
+            masked = bool(task["restricted"]) or child_private
+            title = "Coordinate continuation of restricted work" if masked else task["title"]
             description = (
                 "Contact the child room's team to coordinate access and continuation."
-                if task["restricted"] else task["description"]
+                if masked else task["description"]
             )
             connection.execute(
                 """
@@ -7157,9 +7242,15 @@ class Collaboration:
 
     def _archive_room(
         self, connection: sqlite3.Connection, room_id: str, now: str, reason: str,
-        actor: str | None = None,
+        actor: str | None = None, *, skip_rollup: bool = False,
     ) -> tuple[sqlite3.Row, list[str]]:
-        view = _leadership_view(connection, room_id, _utc_micros(self._now_datetime()))
+        now_dt = self._now_datetime()
+        now_us = _utc_micros(now_dt)
+        room_meta = connection.execute(
+            "SELECT visibility, name FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchone()
+        is_private = room_meta is not None and room_meta["visibility"] == "private"
+        view = _leadership_view(connection, room_id, now_us)
         members = [
             {**row, "leadership_role": _leadership_role(view, row["member_id"])}
             for row in Collaboration._room_roster(connection, room_id)
@@ -7172,21 +7263,76 @@ class Collaboration:
             """,
             (now, room_id),
         )
+        frozen_pool_json: str | None = None
+        production_expires_us: int | None = None
+        enabled_owners: list[str] = []
+        if is_private:
+            enabled_owners = self._enabled_trusted_owners(connection, room_id)
+            frozen_pool_json = json.dumps(enabled_owners)
+            production_expires_us = now_us + _PRIVATE_PRODUCTION_RETENTION_MICROS
         record = connection.execute(
             """
-            UPDATE rooms SET archived_at = ?, archive_reason = ?, archive_roster = ?
+            UPDATE rooms
+            SET archived_at = ?, archive_reason = ?, archive_roster = ?,
+                leadership_grace_deadline_us = NULL,
+                frozen_trusted_pool = ?,
+                production_expires_us = ?
             WHERE room_id = ?
             RETURNING room_id, name, archived_at, archive_reason
             """,
-            (now, reason, json.dumps(members, ensure_ascii=False), room_id),
+            (
+                now,
+                reason,
+                json.dumps(members, ensure_ascii=False),
+                frozen_pool_json,
+                production_expires_us,
+                room_id,
+            ),
         ).fetchone()
         connection.execute(
             "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
             "AND message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
         )
         notified = [member["member_id"] for member in members]
+        if is_private:
+            # Close any live private children in the same transition without rolling up work into the closing parent.
+            live_children = connection.execute(
+                """
+                SELECT c.room_id FROM child_rooms AS c JOIN rooms AS r USING (room_id)
+                WHERE c.parent_room_id = ? AND r.archived_at IS NULL
+                ORDER BY c.room_id
+                """,
+                (room_id,),
+            ).fetchall()
+            for child_row in live_children:
+                _, child_notified = self._archive_room(
+                    connection, child_row["room_id"], now, reason, actor=actor, skip_rollup=True
+                )
+                notified.extend(child_notified)
+            assert production_expires_us is not None
+            expires_at = _rfc3339(_EPOCH + timedelta(microseconds=production_expires_us))
+            revivable = reason == "trusted_leadership_lost" and bool(enabled_owners)
+            room_name = room_meta["name"] if room_meta is not None else ""
+            notice_text = (
+                f"Private room '{room_name}' ({room_id}) closed ({reason}). "
+                "Contact a trusted lead outside TeamUp to coordinate next steps."
+            )
+            for member in members:
+                self._add_room_notice(
+                    connection,
+                    member["member_id"],
+                    room_id,
+                    "private_room_closed",
+                    notice_text,
+                    expires_at=expires_at,
+                    detail={
+                        "reason": reason,
+                        "revivable": revivable,
+                        "production_expires_at": expires_at,
+                    },
+                )
         child = _child_row(connection, room_id)
-        if child is not None:
+        if child is not None and not skip_rollup:
             notified.extend(self._roll_up_child_tasks(connection, child, now))
         return record, notified
 
@@ -7229,10 +7375,16 @@ class Collaboration:
         members: set[str] = set()
         with self._transaction(write=True) as connection:
             now = self._now_datetime()
+            now_us = _utc_micros(now)
             rows = connection.execute(
                 """
                 SELECT room_id FROM rooms AS root
                 WHERE archived_at IS NULL AND last_chat_at <= ?
+                    AND NOT (
+                        visibility = 'private'
+                        AND leadership_grace_deadline_us IS NOT NULL
+                        AND leadership_grace_deadline_us > ?
+                    )
                     AND NOT EXISTS (SELECT 1 FROM child_rooms WHERE room_id = root.room_id)
                     AND NOT EXISTS (
                         SELECT 1 FROM child_rooms AS c JOIN rooms AS r USING (room_id)
@@ -7240,7 +7392,7 @@ class Collaboration:
                     )
                 ORDER BY last_chat_at, room_id LIMIT ?
                 """,
-                (_utc_micros(now) - _ROOM_IDLE_MICROS, _ROOM_ARCHIVE_BATCH),
+                (now_us - _ROOM_IDLE_MICROS, now_us, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
             for row in rows:
                 _, notified = self._archive_room(
@@ -7250,22 +7402,501 @@ class Collaboration:
         self._notify(members)
         return len(rows) == _ROOM_ARCHIVE_BATCH
 
+    @staticmethod
+    def _enabled_trusted_owners(connection: sqlite3.Connection, room_id: str) -> list[str]:
+        return [
+            row["owner_id"]
+            for row in connection.execute(
+                """
+                SELECT p.owner_id FROM room_trusted_pool AS p
+                JOIN accounts AS a ON a.owner_id = p.owner_id
+                WHERE p.room_id = ? AND a.disabled = 0
+                ORDER BY p.owner_id
+                """,
+                (room_id,),
+            ).fetchall()
+        ]
+
+    def _evaluate_private_leadership(
+        self,
+        connection: sqlite3.Connection,
+        room_id: str,
+        now_dt: datetime,
+        notified: set[str],
+    ) -> bool:
+        """Evaluate trusted-leadership grace and permanent pool loss for an active private room (#291)."""
+        row = connection.execute(
+            """
+            SELECT room_id, visibility, archived_at, leadership_grace_deadline_us
+            FROM rooms WHERE room_id = ?
+            """,
+            (room_id,),
+        ).fetchone()
+        if row is None or row["visibility"] != "private" or row["archived_at"] is not None:
+            return False
+        now_us = _utc_micros(now_dt)
+        now_text = _rfc3339(now_dt)
+        enabled_owners = self._enabled_trusted_owners(connection, room_id)
+        if not enabled_owners:
+            _, closed_notified = self._archive_room(
+                connection, room_id, now_text, "trusted_pool_lost"
+            )
+            notified.update(closed_notified)
+            return True
+        view = _leadership_view(connection, room_id, now_us)
+        trusted_available = bool(
+            view is not None
+            and (
+                (view.leader is not None and view.available.get(view.leader))
+                or (view.deputy is not None and view.available.get(view.deputy))
+            )
+        )
+        deadline = row["leadership_grace_deadline_us"]
+        if trusted_available:
+            if deadline is not None:
+                if now_us >= deadline:
+                    _, closed_notified = self._archive_room(
+                        connection, room_id, now_text, "trusted_leadership_lost"
+                    )
+                    notified.update(closed_notified)
+                    return True
+                connection.execute(
+                    "UPDATE rooms SET leadership_grace_deadline_us = NULL WHERE room_id = ?",
+                    (room_id,),
+                )
+            return False
+        if deadline is None:
+            connection.execute(
+                "UPDATE rooms SET leadership_grace_deadline_us = ? WHERE room_id = ?",
+                (now_us + _PRIVATE_GRACE_MICROS, room_id),
+            )
+            return False
+        if now_us >= deadline:
+            _, closed_notified = self._archive_room(
+                connection, room_id, now_text, "trusted_leadership_lost"
+            )
+            notified.update(closed_notified)
+            return True
+        return False
+
+    @staticmethod
+    def _purge_expired_private_room(
+        connection: sqlite3.Connection, room_id: str, now_text: str
+    ) -> None:
+        """Purge all production content and projections for an expired private room (#291)."""
+        connection.execute(
+            "DELETE FROM inbox_events WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
+            (room_id,),
+        )
+        connection.execute(
+            "DELETE FROM room_message_additional_mentions WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
+            (room_id,),
+        )
+        connection.execute(
+            "DELETE FROM room_system_lines WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
+            (room_id,),
+        )
+        connection.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
+        connection.execute(
+            """
+            DELETE FROM task_origins
+            WHERE successor_task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)
+               OR source_task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)
+            """,
+            (room_id, room_id),
+        )
+        for table in ("task_reminders", "task_retries", "task_events", "task_participants", "task_addressees"):
+            connection.execute(
+                f"DELETE FROM {table} WHERE task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)",
+                (room_id,),
+            )
+        connection.execute("DELETE FROM tasks WHERE room_id = ?", (room_id,))
+        for table in (
+            "room_invitations",
+            "room_invitation_requests",
+            "room_pool_proposals",
+            "room_trusted_pool",
+            "room_leadership",
+            "room_activity",
+            "room_log",
+            "room_departures",
+            "retired_room_access",
+            "room_members",
+        ):
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
+        connection.execute(
+            "DELETE FROM room_control_notices WHERE room_id = ? AND kind != 'private_room_closed'",
+            (room_id,),
+        )
+        connection.execute(
+            """
+            UPDATE rooms
+            SET name = '', rules = '', protocol = '', archive_roster = NULL,
+                frozen_trusted_pool = NULL, leadership_grace_deadline_us = NULL,
+                purged_at = ?
+            WHERE room_id = ?
+            """,
+            (now_text, room_id),
+        )
+
+    def sweep_private_rooms(self) -> bool:
+        """Evaluate private-room leadership grace deadlines and purge expired production copies (#291)."""
+        notified: set[str] = set()
+        more_due = False
+        with self._transaction(write=True) as connection:
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            now_text = _rfc3339(now_dt)
+            active_private = connection.execute(
+                """
+                SELECT room_id FROM rooms
+                WHERE visibility = 'private' AND archived_at IS NULL
+                ORDER BY room_id LIMIT ?
+                """,
+                (_ROOM_ARCHIVE_BATCH,),
+            ).fetchall()
+            for row in active_private:
+                self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
+            expired_private = connection.execute(
+                """
+                SELECT room_id FROM rooms
+                WHERE visibility = 'private' AND archived_at IS NOT NULL
+                    AND purged_at IS NULL AND production_expires_us IS NOT NULL
+                    AND production_expires_us <= ?
+                ORDER BY production_expires_us, room_id LIMIT ?
+                """,
+                (now_us, _ROOM_ARCHIVE_BATCH),
+            ).fetchall()
+            for row in expired_private:
+                self._purge_expired_private_room(connection, row["room_id"], now_text)
+            more_due = len(expired_private) == _ROOM_ARCHIVE_BATCH
+        self._notify(notified)
+        return more_due
+
+    def revive_private_room(
+        self,
+        account_token: str,
+        room_id: str,
+        member_id: str,
+        *,
+        client_request_id: str | None = None,
+    ) -> dict:
+        """Revive an eligible closed private room under a signed-in human account from the frozen trusted pool (#291)."""
+        if not isinstance(member_id, str) or not member_id.strip():
+            raise CollaborationError("invalid_request")
+        if client_request_id is not None and (not isinstance(client_request_id, str) or not client_request_id.strip()):
+            raise CollaborationError("invalid_request")
+        notified: set[str] = set()
+        with self._transaction(write=True) as connection:
+            owner_id = self._enrollment_owner(connection, account_token, allow_legacy=False)
+            result = self._revive_private_room_tx(connection, owner_id, member_id, room_id, notified)
+        self._notify(notified)
+        return result
+
+    def revive_private_room_as_member(
+        self,
+        token: str,
+        room_id: str,
+        *,
+        client_request_id: str | None = None,
+    ) -> dict:
+        """Revive an eligible closed private room as an active member owned by an enabled frozen-pool account (#291)."""
+        if client_request_id is not None and (not isinstance(client_request_id, str) or not client_request_id.strip()):
+            raise CollaborationError("invalid_request")
+        notified: set[str] = set()
+        with self._transaction(write=True) as connection:
+            member = _member(connection, token)
+            owner_id = member["owner_id"]
+            if owner_id is None:
+                raise CollaborationError("forbidden")
+            result = self._revive_private_room_tx(
+                connection, owner_id, member["member_id"], room_id, notified
+            )
+        self._notify(notified)
+        return result
+
+    def _revive_private_room_tx(
+        self,
+        connection: sqlite3.Connection,
+        owner_id: str,
+        reviver_member_id: str,
+        room_id: str,
+        notified: set[str],
+    ) -> dict:
+        now_dt = self._now_datetime()
+        now_us = _utc_micros(now_dt)
+        now_text = _rfc3339(now_dt)
+        room = connection.execute(
+            """
+            SELECT room_id, name, rules, protocol, history_policy, visibility,
+                archived_at, archive_reason, archive_roster, frozen_trusted_pool,
+                production_expires_us, purged_at, revived_into_room_id
+            FROM rooms WHERE room_id = ?
+            """,
+            (room_id,),
+        ).fetchone()
+        if room is None or room["visibility"] != "private":
+            raise CollaborationError("not_found")
+        if room["purged_at"] is not None or (
+            room["production_expires_us"] is not None and room["production_expires_us"] <= now_us
+        ):
+            raise CollaborationError("not_found")
+        if room["archived_at"] is None or room["archive_reason"] != "trusted_leadership_lost":
+            raise CollaborationError("conflict")
+        frozen_owners: list[str] = json.loads(room["frozen_trusted_pool"] or "[]")
+        enabled_account = connection.execute(
+            "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (owner_id,)
+        ).fetchone()
+        if enabled_account is None or owner_id not in frozen_owners:
+            raise CollaborationError("forbidden")
+        reviver = connection.execute(
+            "SELECT member_id, retired FROM members WHERE member_id = ? AND owner_id = ?",
+            (reviver_member_id, owner_id),
+        ).fetchone()
+        if reviver is None:
+            raise CollaborationError("not_found")
+        if reviver["retired"]:
+            raise CollaborationError("member_retired")
+        if room["revived_into_room_id"] is not None:
+            successor_id = room["revived_into_room_id"]
+            succ = connection.execute(
+                "SELECT room_id, name, visibility, history_policy FROM rooms WHERE room_id = ?",
+                (successor_id,),
+            ).fetchone()
+            child = _child_row(connection, successor_id)
+            return {
+                "successor_room_id": successor_id,
+                "name": succ["name"] if succ is not None else room["name"],
+                "visibility": "private",
+                "history_policy": succ["history_policy"] if succ is not None else room["history_policy"],
+                "parent_room_id": child["parent_room_id"] if child is not None else None,
+                "invited_member_ids": [],
+                "already_revived": True,
+            }
+        # Determine whether a revived child can inherit its parent link.
+        old_child = _child_row(connection, room_id)
+        successor_parent_id: str | None = None
+        if old_child is not None:
+            parent_row = connection.execute(
+                """
+                SELECT r.archived_at, c.expires_us
+                FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id)
+                WHERE r.room_id = ?
+                """,
+                (old_child["parent_room_id"],),
+            ).fetchone()
+            parent_active = (
+                parent_row is not None
+                and parent_row["archived_at"] is None
+                and (parent_row["expires_us"] is None or parent_row["expires_us"] > now_us)
+            )
+            reviver_in_parent = (
+                parent_active
+                and connection.execute(
+                    "SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?",
+                    (old_child["parent_room_id"], reviver_member_id),
+                ).fetchone()
+                is not None
+            )
+            if reviver_in_parent:
+                successor_parent_id = old_child["parent_room_id"]
+        successor_id = str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO rooms (
+                room_id, name, version, rules, protocol, history_policy, visibility,
+                creator_member_id, last_chat_at
+            ) VALUES (?, ?, 1, ?, ?, ?, 'private', ?, ?)
+            """,
+            (
+                successor_id,
+                room["name"],
+                room["rules"],
+                room["protocol"],
+                room["history_policy"],
+                reviver_member_id,
+                now_us,
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
+            VALUES (?, ?, 0, ?)
+            """,
+            (successor_id, reviver_member_id, uuid4().hex),
+        )
+        _record_activity(connection, successor_id, "member_joined", reviver_member_id, now_text)
+        self._initialize_room_leadership(connection, successor_id, reviver_member_id)
+        # Seed successor trusted pool with any other currently enabled accounts from the frozen pool.
+        for pool_owner in frozen_owners:
+            if connection.execute(
+                "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (pool_owner,)
+            ).fetchone():
+                connection.execute(
+                    "INSERT OR IGNORE INTO room_trusted_pool (room_id, owner_id, added_at) VALUES (?, ?, ?)",
+                    (successor_id, pool_owner, now_text),
+                )
+        self._log_room_event(
+            connection,
+            successor_id,
+            "room_created",
+            actor=reviver_member_id,
+            subject=reviver_member_id,
+            detail={"revived_from_room_id": room_id, "parent_room_id": successor_parent_id},
+        )
+        if successor_parent_id is not None:
+            fingerprint = _task_fingerprint(
+                (successor_parent_id, room["name"], room["rules"], room["protocol"], room["history_policy"], "private")
+            )
+            connection.execute(
+                """
+                INSERT INTO child_rooms (
+                    room_id, parent_room_id, creator_member_id, client_request_id,
+                    fingerprint, created_at, expires_us
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    successor_id,
+                    successor_parent_id,
+                    reviver_member_id,
+                    f"revive-{room_id}",
+                    fingerprint,
+                    now_text,
+                    _utc_micros(now_dt + _CHILD_LEASE),
+                ),
+            )
+        # Copy tasks with their original visibility restrictions (task_addressees).
+        old_tasks = connection.execute(
+            """
+            SELECT task_id, task_number, title, description, status
+            FROM tasks WHERE room_id = ? ORDER BY task_number
+            """,
+            (room_id,),
+        ).fetchall()
+        for old_task in old_tasks:
+            new_task_id = str(uuid4())
+            connection.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, task_number, room_id, creator_member_id, client_task_id,
+                    title, description, status, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    new_task_id,
+                    old_task["task_number"],
+                    successor_id,
+                    reviver_member_id,
+                    str(uuid4()),
+                    old_task["title"],
+                    old_task["description"],
+                    old_task["status"],
+                    now_text,
+                    now_text,
+                ),
+            )
+            _add_task_event(connection, new_task_id, reviver_member_id, "created", now_text)
+            for addr in connection.execute(
+                "SELECT member_id FROM task_addressees WHERE task_id = ?",
+                (old_task["task_id"],),
+            ).fetchall():
+                connection.execute(
+                    "INSERT INTO task_addressees (task_id, member_id) VALUES (?, ?)",
+                    (new_task_id, addr["member_id"]),
+                )
+        # Issue fresh 24-hour named invitations to eligible active members from the closing roster.
+        roster: list[dict] = json.loads(room["archive_roster"] or "[]")
+        invited_member_ids: list[str] = []
+        expires_us = now_us + _INVITATION_TTL_MICROS
+        for entry in roster:
+            candidate_id = entry.get("member_id")
+            if not candidate_id or candidate_id == reviver_member_id:
+                continue
+            eligible = connection.execute(
+                """
+                SELECT m.member_id FROM members AS m
+                LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
+                WHERE m.member_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+                """,
+                (candidate_id,),
+            ).fetchone()
+            if eligible is None:
+                continue
+            inv_id = str(uuid4())
+            connection.execute(
+                """
+                INSERT INTO room_invitations (
+                    invitation_id, room_id, invitee_member_id, issuer_member_id,
+                    client_request_id, token_digest, status, created_at, expires_us
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'pending', ?, ?)
+                """,
+                (
+                    inv_id,
+                    successor_id,
+                    candidate_id,
+                    reviver_member_id,
+                    f"revive-{room_id}-{candidate_id}",
+                    now_text,
+                    expires_us,
+                ),
+            )
+            invited_member_ids.append(candidate_id)
+            notified.add(candidate_id)
+        connection.execute(
+            "UPDATE rooms SET revived_into_room_id = ? WHERE room_id = ?",
+            (successor_id, room_id),
+        )
+        notified.add(reviver_member_id)
+        return {
+            "successor_room_id": successor_id,
+            "name": room["name"],
+            "visibility": "private",
+            "history_policy": room["history_policy"],
+            "parent_room_id": successor_parent_id,
+            "invited_member_ids": invited_member_ids,
+            "already_revived": False,
+        }
+
     def list_archived_rooms(self, token: str, after: str | None, limit: int) -> dict:
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
+            now_us = _utc_micros(self._now_datetime())
             rows = connection.execute(
                 """
-                SELECT r.room_id, r.name, r.archived_at, r.archive_reason
+                SELECT r.room_id, r.name, r.archived_at, r.archive_reason, r.visibility,
+                    r.production_expires_us, r.frozen_trusted_pool, r.revived_into_room_id
                 FROM room_members AS rm JOIN rooms AS r ON r.room_id = rm.room_id
-                WHERE rm.member_id = ? AND r.archived_at IS NOT NULL AND r.room_id > ?
+                WHERE rm.member_id = ? AND r.archived_at IS NOT NULL AND r.purged_at IS NULL
+                    AND (r.production_expires_us IS NULL OR r.production_expires_us > ?)
+                    AND r.room_id > ?
                 ORDER BY r.room_id LIMIT ?
                 """,
-                (member_id, after or "", limit + 1),
+                (member_id, now_us, after or "", limit + 1),
             ).fetchall()
-            rooms = [
-                {**dict(row), **_child_metadata(_child_row(connection, row["room_id"]))}
-                for row in rows[:limit]
-            ]
+            rooms = []
+            for row in rows[:limit]:
+                entry = {
+                    "room_id": row["room_id"],
+                    "name": row["name"],
+                    "archived_at": row["archived_at"],
+                    "archive_reason": row["archive_reason"],
+                    **_child_metadata(_child_row(connection, row["room_id"])),
+                }
+                if row["visibility"] == "private":
+                    entry["visibility"] = "private"
+                    if row["production_expires_us"] is not None:
+                        entry["production_expires_at"] = _rfc3339(
+                            _EPOCH + timedelta(microseconds=row["production_expires_us"])
+                        )
+                    frozen = json.loads(row["frozen_trusted_pool"] or "[]")
+                    entry["revivable"] = (
+                        row["archive_reason"] == "trusted_leadership_lost"
+                        and bool(frozen)
+                        and row["revived_into_room_id"] is None
+                    )
+                    if row["revived_into_room_id"] is not None:
+                        entry["revived_into_room_id"] = row["revived_into_room_id"]
+                rooms.append(entry)
             return {
                 "rooms": rooms,
                 "next_after": rooms[-1]["room_id"] if len(rows) > limit else None,
@@ -9096,27 +9727,33 @@ class Collaboration:
                 SELECT n.notice_id, n.kind, n.room_id, n.text, n.leadership_epoch, n.expires_at,
                     n.detail
                 FROM room_control_notices AS n
-                JOIN room_members rm ON rm.room_id = n.room_id AND rm.member_id = n.member_id
+                LEFT JOIN room_members rm ON rm.room_id = n.room_id AND rm.member_id = n.member_id
                 JOIN rooms r ON r.room_id = n.room_id
                 LEFT JOIN room_leadership AS l ON l.room_id = n.room_id
                 LEFT JOIN child_rooms AS c ON c.room_id = n.room_id
                 WHERE n.member_id = ? AND n.acknowledged = 0 AND n.notice_id > ?
-                    AND r.archived_at IS NULL
                     AND (
-                        n.leadership_epoch IS NULL
-                        OR n.kind = 'child_lease_due'
+                        n.kind = 'private_room_closed'
                         OR (
-                            l.leader_member_id = n.member_id
-                            AND l.leadership_epoch = n.leadership_epoch
+                            rm.member_id IS NOT NULL
+                            AND r.archived_at IS NULL
                             AND (
-                                n.kind NOT IN ('leadership_challenge', 'leadership_deferred')
-                                OR l.deadline > ?
+                                n.leadership_epoch IS NULL
+                                OR n.kind = 'child_lease_due'
+                                OR (
+                                    l.leader_member_id = n.member_id
+                                    AND l.leadership_epoch = n.leadership_epoch
+                                    AND (
+                                        n.kind NOT IN ('leadership_challenge', 'leadership_deferred')
+                                        OR l.deadline > ?
+                                    )
+                                )
+                            )
+                            AND (
+                                n.expires_at IS NULL
+                                OR (c.expires_us = teamup_expiry_micros(n.expires_at) AND c.expires_us > ?)
                             )
                         )
-                    )
-                    AND (
-                        n.expires_at IS NULL
-                        OR (c.expires_us = teamup_expiry_micros(n.expires_at) AND c.expires_us > ?)
                     )
                 ORDER BY n.notice_id LIMIT ?
                 """,
@@ -9246,7 +9883,8 @@ class Collaboration:
     def maintain_rooms(self) -> bool:
         # Leadership runs first so lease offers reach the current acting leader.
         sweeps = (
-            self.sweep_room_leadership, self.sweep_child_rooms, self.archive_inactive_rooms,
+            self.sweep_room_leadership, self.sweep_private_rooms,
+            self.sweep_child_rooms, self.archive_inactive_rooms,
             self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]

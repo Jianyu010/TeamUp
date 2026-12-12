@@ -33,6 +33,7 @@ const actions = new Set([
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
   "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/revoke", "/api/room-invitations/accept", "/api/room-lease", "/api/child-rooms", "/api/room-deputy",
   "/api/room-trusted-pool/proposals", "/api/room-trusted-pool/confirm", "/api/room-recover-leadership",
+  "/api/room-revive",
 ]);
 const requestLimit = 128 * 1024;
 const headers = {

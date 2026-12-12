@@ -270,6 +270,15 @@ class _RecoverRoomLeadership(_Body):
     leadership_epoch: Annotated[int, Field(strict=True, gt=0)] | None = None
 
 
+class _RevivePrivateRoom(_Body):
+    member_id: _Identifier
+    client_request_id: _ShortText | None = None
+
+
+class _RevivePrivateRoomMember(_Body):
+    client_request_id: _ShortText | None = None
+
+
 class _WakeBatch(_Body):
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
@@ -1354,6 +1363,38 @@ class Gateway:
                 room_id,
                 body.member_id,
                 leadership_epoch=body.leadership_epoch,
+            )
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/revive",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def revive_private_room(
+            token: _Bearer,
+            room_id: _Identifier,
+            body: _RevivePrivateRoom,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.revive_private_room(
+                token,
+                room_id,
+                body.member_id,
+                client_request_id=body.client_request_id,
+            )
+
+        @app.post("/v1/rooms/{room_id}/revive")
+        def revive_private_room_as_member(
+            token: _Bearer,
+            room_id: _Identifier,
+            response: Response,
+            body: _RevivePrivateRoomMember | None = None,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.revive_private_room_as_member(
+                token,
+                room_id,
+                client_request_id=body.client_request_id if body is not None else None,
             )
 
         @app.get("/v1/rooms/{room_id}/members", dependencies=[Depends(_reject_body)])

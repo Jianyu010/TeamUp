@@ -974,6 +974,27 @@
         "type": "object"
       }
     },
+    "teamup_revive_room": {
+      "description": "Revive an eligible private room closed for loss of available trusted leadership before its 24-hour production copy expires. Creates one successor private room with inherited settings, Board, and tasks, and invites eligible members from the closing roster.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "client_request_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "type": "object"
+      }
+    },
     "teamup_revoke_room_invitation": {
       "description": "Revoke a pending room invitation so it can no longer admit the invitee. Requires room authority (the current acting leader).",
       "inputSchema": {
