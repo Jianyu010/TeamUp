@@ -1790,20 +1790,27 @@ class Gateway:
             with observe(signal):
                 await run_in_threadpool(collaboration.get_member, token)
                 yield ": ready\n\n"
+                elapsed = 0.0
                 while not self._stopping:
-                    frame = "event: inbox_changed\ndata: {}\n\n"
+                    frame: str | None = "event: inbox_changed\ndata: {}\n\n"
+                    slice_timeout = min(1.0, max(0.1, _KEEPALIVE_SECONDS - elapsed))
                     try:
-                        await asyncio.wait_for(
-                            changed.wait(), timeout=_KEEPALIVE_SECONDS
-                        )
+                        await asyncio.wait_for(changed.wait(), timeout=slice_timeout)
                     except TimeoutError:
-                        frame = ": keepalive\n\n"
+                        elapsed += slice_timeout
+                        if elapsed >= _KEEPALIVE_SECONDS:
+                            frame = ": keepalive\n\n"
+                            elapsed = 0.0
+                        else:
+                            frame = None
                     else:
                         changed.clear()
+                        elapsed = 0.0
                     if self._stopping:
                         return
                     await run_in_threadpool(collaboration.get_member, token)
-                    yield frame
+                    if frame is not None:
+                        yield frame
         except CollaborationError as exc:
             if exc.code != "unauthorized":
                 raise

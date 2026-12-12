@@ -126,4 +126,4 @@ Disaster-recovery backups follow their independent schedule and may contain priv
 teamup-server reconcile-restore --db /path/to/private-restore/teamup.db
 ```
 
-This offline command purges any expired private rooms (`production_expires_us <= now`), revokes expired pending invitations, and rotates `server_generation` (clearing pre-recovery command receipts) so stale snapshots cannot reopen expired rooms or spent invitations. Keep the restored database isolated until reconciliation succeeds.
+This offline command purges any expired private rooms (`production_expires_us <= now`), revokes expired pending invitations, removes any disabled or revoked `accounts` rows and their live sessions/grants/memberships/bindings (#293), and rotates `server_generation` (clearing pre-recovery command receipts) so stale snapshots cannot reopen expired rooms, spent invitations, or disabled credentials. Keep the restored database isolated until reconciliation succeeds.

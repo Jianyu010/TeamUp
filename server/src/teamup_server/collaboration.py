@@ -1180,6 +1180,10 @@ def _mark_mention_processed(
     )
 
 
+def _username_digest(username: str) -> bytes:
+    return sha256(username.encode("utf-8")).digest()
+
+
 def _member(
     connection: sqlite3.Connection, token: str, *, include_retired: bool = False
 ) -> sqlite3.Row:
@@ -1191,6 +1195,10 @@ def _member(
             AND NOT EXISTS (
                 SELECT 1 FROM accounts
                 WHERE accounts.owner_id = members.owner_id AND disabled = 1
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM revoked_accounts
+                WHERE revoked_accounts.owner_id = members.owner_id
             )
         """,
         (digest, include_retired),
@@ -1539,6 +1547,10 @@ def _available_member(
             SELECT 1 FROM accounts
             WHERE accounts.owner_id = members.owner_id AND disabled = 1
         )
+        AND NOT EXISTS (
+            SELECT 1 FROM revoked_accounts
+            WHERE revoked_accounts.owner_id = members.owner_id
+        )
         """,
         (member_id,),
     ).fetchone()
@@ -1847,6 +1859,10 @@ def _task_reminder_recipients(
                     SELECT 1 FROM accounts AS a
                     WHERE a.owner_id = m.owner_id AND a.disabled = 1
                 )
+                AND NOT EXISTS (
+                    SELECT 1 FROM revoked_accounts AS ra
+                    WHERE ra.owner_id = m.owner_id
+                )
                 AND (
                     c.member_id = ?
                     OR NOT EXISTS (
@@ -2106,7 +2122,7 @@ class Collaboration:
                     PRIMARY KEY (server_generation, actor_member_id, operation_id)
                 ) WITHOUT ROWID
             """)
-            if not 0 <= version <= 18:
+            if not 0 <= version <= 19:
                 raise ValueError("Unsupported TeamUp database schema version")
             if version == 0:
                 for statement in _SCHEMA:
@@ -2302,6 +2318,9 @@ class Collaboration:
             self._migrate_private_room_retention(connection)
             if version < 18:
                 connection.execute("PRAGMA user_version = 18")
+            self._migrate_disabled_account_cleanup(connection)
+            if version < 19:
+                connection.execute("PRAGMA user_version = 19")
             challenged = connection.execute(
                 "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
                 "WHERE pending_kind = 'challenge' ORDER BY room_id"
@@ -2876,6 +2895,39 @@ class Collaboration:
             """
         )
 
+    def _migrate_disabled_account_cleanup(self, connection: sqlite3.Connection) -> None:
+        """Create permanent revocation tables and remove pre-existing disabled login records (#293)."""
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS revoked_accounts (
+                owner_id TEXT PRIMARY KEY,
+                username_digest BLOB NOT NULL UNIQUE,
+                revoked_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS revoked_session_digests (
+                token_digest BLOB PRIMARY KEY,
+                purpose TEXT NOT NULL DEFAULT 'enrollment',
+                revoked_at TEXT NOT NULL
+            )
+            """
+        )
+        disabled_rows = connection.execute(
+            "SELECT owner_id, username FROM accounts WHERE disabled = 1 ORDER BY owner_id"
+        ).fetchall()
+        if not disabled_rows:
+            return
+        now_dt = self._now_datetime()
+        now_text = _rfc3339(now_dt)
+        notified: set[str] = set()
+        for row in disabled_rows:
+            self._purge_account_record(
+                connection, row["owner_id"], row["username"], now_dt, now_text, notified
+            )
+
     def _migrate_room_archive(self, connection: sqlite3.Connection) -> None:
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(rooms)")}
         if "last_chat_at" in columns:
@@ -3043,6 +3095,11 @@ class Collaboration:
         with self._transaction(write=True) as connection:
             if operator_token is not None:
                 self._account_admin(connection, operator_token)
+            if connection.execute(
+                "SELECT 1 FROM revoked_accounts WHERE username_digest = ?",
+                (_username_digest(username),),
+            ).fetchone():
+                raise CollaborationError("conflict")
             created = connection.execute(
                 """
                 INSERT INTO accounts (owner_id, username, password_digest) VALUES (?, ?, ?)
@@ -3061,7 +3118,7 @@ class Collaboration:
     def _accounts(connection: sqlite3.Connection) -> Iterator[sqlite3.Row]:
         return iter(
             connection.execute(
-                "SELECT username, owner_id, disabled FROM accounts ORDER BY username"
+                "SELECT username, owner_id, disabled FROM accounts WHERE disabled = 0 ORDER BY username"
             )
         )
 
@@ -3084,55 +3141,146 @@ class Collaboration:
         self, username: str, *, operator_token: str | None = None
     ) -> None:
         _validate_username(username)
+        notified: set[str] = set()
         with self._transaction(write=True) as connection:
-            owner_id = self._managed_account(connection, username, operator_token)[
-                "owner_id"
-            ]
-            connection.execute(
-                "UPDATE accounts SET disabled = 1 WHERE owner_id = ?", (owner_id,)
-            )
-            self._revoke_account_sessions(connection, owner_id)
-            now_text = _rfc3339(self._now_datetime())
-            connection.execute(
-                """
-                UPDATE room_invitations SET status = 'revoked', resolved_at = ?
-                WHERE status = 'pending' AND invitee_member_id IN (
-                    SELECT member_id FROM members WHERE owner_id = ?
-                )
-                """,
-                (now_text, owner_id),
-            )
-            notified: set[str] = set()
-            for member in connection.execute("SELECT member_id FROM members WHERE owner_id = ?", (owner_id,)):
-                _liveness.forget_member(connection, member["member_id"])
-                self._recover_member_rooms(
-                    connection, member["member_id"], notified, reason="account_disabled"
-                )
+            if operator_token is not None:
+                self._account_admin(connection, operator_token)
+            account = connection.execute(
+                "SELECT owner_id, disabled FROM accounts WHERE username = ?", (username,)
+            ).fetchone()
+            if account is None:
+                if connection.execute(
+                    "SELECT 1 FROM revoked_accounts WHERE username_digest = ?",
+                    (_username_digest(username),),
+                ).fetchone():
+                    return
+                raise CollaborationError("not_found")
+            owner_id = account["owner_id"]
+            if operator_token is not None and self._is_operator(connection, owner_id):
+                raise CollaborationError("forbidden")
             now_dt = self._now_datetime()
-            now = _utc_micros(now_dt)
-            affected_rooms: set[str] = set()
-            for row in connection.execute(
-                """
-                SELECT DISTINCT rm.room_id FROM room_members AS rm JOIN members AS m USING (member_id)
-                WHERE m.owner_id = ? ORDER BY rm.room_id
-                """,
-                (owner_id,),
-            ).fetchall():
-                affected_rooms.add(row["room_id"])
-                notified.update(self._reconcile_room_roles(connection, row["room_id"], now, cause="account_disabled"))
-            for row in connection.execute(
-                """
-                SELECT DISTINCT p.room_id FROM room_trusted_pool AS p
-                JOIN rooms AS r ON r.room_id = p.room_id
-                WHERE p.owner_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
-                ORDER BY p.room_id
-                """,
-                (owner_id,),
-            ).fetchall():
-                affected_rooms.add(row["room_id"])
-            for room_id in sorted(affected_rooms):
-                self._evaluate_private_leadership(connection, room_id, now_dt, notified)
+            now_text = _rfc3339(now_dt)
+            self._purge_account_record(connection, owner_id, username, now_dt, now_text, notified)
         self._notify(notified)
+
+    def _purge_account_record(
+        self,
+        connection: sqlite3.Connection,
+        owner_id: str,
+        username: str,
+        now_dt: datetime,
+        now_text: str,
+        notified: set[str],
+    ) -> None:
+        """Atomically revoke all credentials, memberships, bindings, grants, and delete the live accounts row (#293)."""
+        connection.execute(
+            """
+            INSERT INTO revoked_accounts (owner_id, username_digest, revoked_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(owner_id) DO NOTHING
+            """,
+            (owner_id, _username_digest(username), now_text),
+        )
+        connection.execute(
+            "UPDATE accounts SET disabled = 1 WHERE owner_id = ?", (owner_id,)
+        )
+        # Preserve session token digests in revoked_session_digests before removing live session rows.
+        for srow in connection.execute(
+            "SELECT token_digest, purpose FROM account_sessions WHERE owner_id = ?", (owner_id,)
+        ).fetchall():
+            connection.execute(
+                "INSERT OR IGNORE INTO revoked_session_digests (token_digest, purpose, revoked_at) VALUES (?, ?, ?)",
+                (srow["token_digest"], srow["purpose"], now_text),
+            )
+        connection.execute(
+            """
+            DELETE FROM account_session_renewals WHERE token_digest IN (
+                SELECT token_digest FROM account_sessions WHERE owner_id = ?
+            )
+            """,
+            (owner_id,),
+        )
+        connection.execute("DELETE FROM account_sessions WHERE owner_id = ?", (owner_id,))
+        connection.execute(
+            """
+            UPDATE room_invitations SET status = 'revoked', resolved_at = ?
+            WHERE status = 'pending' AND invitee_member_id IN (
+                SELECT member_id FROM members WHERE owner_id = ?
+            )
+            """,
+            (now_text, owner_id),
+        )
+        member_rows = connection.execute(
+            "SELECT member_id FROM members WHERE owner_id = ?", (owner_id,)
+        ).fetchall()
+        affected_rooms: set[str] = set()
+        for row in connection.execute(
+            """
+            SELECT DISTINCT rm.room_id FROM room_members AS rm JOIN members AS m USING (member_id)
+            WHERE m.owner_id = ? ORDER BY rm.room_id
+            """,
+            (owner_id,),
+        ).fetchall():
+            affected_rooms.add(row["room_id"])
+        for row in connection.execute(
+            """
+            SELECT DISTINCT p.room_id FROM room_trusted_pool AS p
+            JOIN rooms AS r ON r.room_id = p.room_id
+            WHERE p.owner_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
+            ORDER BY p.room_id
+            """,
+            (owner_id,),
+        ).fetchall():
+            affected_rooms.add(row["room_id"])
+        for member in member_rows:
+            mid = member["member_id"]
+            notified.add(mid)
+            _liveness.forget_member(connection, mid)
+            self._recover_member_rooms(connection, mid, notified, reason="account_disabled")
+        # Remove live room memberships for active rooms (archived rooms keep archive_roster snapshot).
+        connection.execute(
+            """
+            DELETE FROM room_members WHERE member_id IN (
+                SELECT member_id FROM members WHERE owner_id = ?
+            ) AND room_id IN (SELECT room_id FROM rooms WHERE archived_at IS NULL)
+            """,
+            (owner_id,),
+        )
+        now_us = _utc_micros(now_dt)
+        for room_id in sorted(affected_rooms):
+            notified.update(self._reconcile_room_roles(connection, room_id, now_us, cause="account_disabled"))
+        for room_id in sorted(affected_rooms):
+            self._evaluate_private_leadership(connection, room_id, now_dt, notified)
+        # Remove live agent bindings and invalidate member credentials while preserving historical member rows.
+        for member in member_rows:
+            mid = member["member_id"]
+            connection.execute("DELETE FROM member_bindings WHERE member_id = ?", (mid,))
+            revoked_digest = sha256(f"revoked:{mid}:{owner_id}".encode()).digest()
+            connection.execute(
+                "UPDATE members SET token_digest = ? WHERE member_id = ?",
+                (revoked_digest, mid),
+            )
+        # Clean up all foreign-key references to accounts(owner_id) and delete the live login record.
+        for table in (
+            "operator_grants",
+            "account_admin_grants",
+            "server_deploy_grants",
+            "operator_maintenance_grants",
+            "transcript_access_audit",
+            "log_access_audit",
+        ):
+            connection.execute(f"DELETE FROM {table} WHERE owner_id = ?", (owner_id,))
+        connection.execute(
+            "UPDATE room_trusted_pool SET added_by_owner_id = NULL WHERE added_by_owner_id = ?",
+            (owner_id,),
+        )
+        connection.execute("DELETE FROM room_trusted_pool WHERE owner_id = ?", (owner_id,))
+        connection.execute(
+            "UPDATE room_pool_proposals SET committed_by_owner_id = NULL WHERE committed_by_owner_id = ?",
+            (owner_id,),
+        )
+        connection.execute("DELETE FROM room_pool_proposals WHERE lead_owner_id = ?", (owner_id,))
+        connection.execute("DELETE FROM accounts WHERE owner_id = ?", (owner_id,))
 
     def _managed_account(
         self, connection: sqlite3.Connection, username: str, operator_token: str | None
@@ -3511,9 +3659,10 @@ class Collaboration:
                 """
                 SELECT 1 FROM members WHERE token_digest = ?
                 UNION ALL SELECT 1 FROM account_sessions WHERE token_digest = ?
+                UNION ALL SELECT 1 FROM revoked_session_digests WHERE token_digest = ?
                 UNION ALL SELECT 1 FROM displaced_member_tokens WHERE token_digest = ?
                 """,
-                (digest, digest, digest),
+                (digest, digest, digest, digest),
             ).fetchone()
             if collision is None:
                 break
@@ -3556,6 +3705,13 @@ class Collaboration:
             (digest,),
         ).fetchone()
         if session is None:
+            if include_session_status and digest is not None:
+                revoked = connection.execute(
+                    "SELECT purpose FROM revoked_session_digests WHERE token_digest = ?",
+                    (digest,),
+                ).fetchone()
+                if revoked is not None and revoked["purpose"] == "enrollment":
+                    raise CollaborationError("session_revoked")
             return None
         if session["purpose"] != "enrollment":
             raise CollaborationError("unauthorized")
@@ -3580,10 +3736,11 @@ class Collaboration:
             or connection.execute(
                 """
             SELECT 1 FROM accounts WHERE owner_id = ?
+            UNION ALL SELECT 1 FROM revoked_accounts WHERE owner_id = ?
             UNION ALL SELECT 1 FROM members WHERE token_digest = ?
             UNION ALL SELECT 1 FROM displaced_member_tokens WHERE token_digest = ?
             """,
-                (owner, digest, digest),
+                (owner, owner, digest, digest),
             ).fetchone()
         ):
             raise CollaborationError("unauthorized")
@@ -3617,7 +3774,11 @@ class Collaboration:
                 digest is None
                 or self._legacy_owner(digest) is not None
                 or connection.execute(
-                    "SELECT 1 FROM account_sessions WHERE token_digest = ?", (digest,)
+                    """
+                    SELECT 1 FROM account_sessions WHERE token_digest = ?
+                    UNION ALL SELECT 1 FROM revoked_session_digests WHERE token_digest = ?
+                    """,
+                    (digest, digest),
                 ).fetchone()
             ):
                 raise CollaborationError("invalid_request")
@@ -4087,7 +4248,11 @@ class Collaboration:
                 digest is None
                 or self._legacy_owner(digest) is not None
                 or connection.execute(
-                    "SELECT 1 FROM account_sessions WHERE token_digest = ?", (digest,)
+                    """
+                    SELECT 1 FROM account_sessions WHERE token_digest = ?
+                    UNION ALL SELECT 1 FROM revoked_session_digests WHERE token_digest = ?
+                    """,
+                    (digest, digest),
                 ).fetchone()
             ):
                 raise CollaborationError("invalid_request")
@@ -4346,6 +4511,8 @@ class Collaboration:
                 JOIN member_bindings AS b USING (member_id)
                 WHERE m.retired = 0 AND NOT EXISTS (
                     SELECT 1 FROM accounts WHERE owner_id = m.owner_id AND disabled = 1
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id
                 )
                 ORDER BY v.member_id
                 """, (member_id, member_id),
@@ -4370,7 +4537,9 @@ class Collaboration:
             rows = connection.execute(
                 f"""
                 SELECT {_MEMBER_PROFILE} FROM {_PROFILE_TABLES}
-                WHERE m.retired = 0 AND (
+                WHERE m.retired = 0
+                    AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
+                    AND (
                     instr(teamup_casefold(m.role_description), :query) > 0
                     OR instr(teamup_casefold(COALESCE(m.description, '')), :query) > 0
                 )
@@ -7448,6 +7617,7 @@ class Collaboration:
                 SELECT m.member_id FROM room_members AS rm JOIN members AS m USING (member_id)
                 LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
                 WHERE rm.room_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
                 """, (parent,)
             )
         ]
@@ -8038,6 +8208,7 @@ class Collaboration:
                 SELECT m.member_id FROM members AS m
                 LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
                 WHERE m.member_id = ? AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
                 """,
                 (candidate_id,),
             ).fetchone()
@@ -8267,11 +8438,26 @@ class Collaboration:
                 (now_text, now_us),
             )
             revoked_invitations = cur.rowcount
+            stale_accounts = connection.execute(
+                """
+                SELECT owner_id, username FROM accounts
+                WHERE disabled = 1 OR owner_id IN (SELECT owner_id FROM revoked_accounts)
+                ORDER BY owner_id
+                """
+            ).fetchall()
+            cleaned_accounts = 0
+            notified_reconcile: set[str] = set()
+            for row in stale_accounts:
+                self._purge_account_record(
+                    connection, row["owner_id"], row["username"], now_dt, now_text, notified_reconcile
+                )
+                cleaned_accounts += 1
             rotate_generation(connection)
             connection.execute("DELETE FROM room_command_receipts")
         return {
             "purged_private_rooms": purged_rooms,
             "expired_invitations": revoked_invitations,
+            "cleaned_disabled_accounts": cleaned_accounts,
         }
 
     def list_archived_rooms(self, token: str, after: str | None, limit: int) -> dict:
