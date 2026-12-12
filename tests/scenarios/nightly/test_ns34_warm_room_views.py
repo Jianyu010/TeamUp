@@ -44,6 +44,8 @@ class ControlledRooms:
         self.hold_refreshes = False
         self.held = []
         self.older = []
+        self.recent = []
+        self.hold_recent = False
         self.ordered_requests = []
 
     def chat(self, room, *, before=None, after=None):
@@ -138,6 +140,9 @@ class ControlledRooms:
                 body = {"state": "unavailable"}
             case "/api/room":
                 body = self.chat(room, after=params.get("after"))
+                if self.hold_recent and "after" in params:
+                    self.recent.append((route, body))
+                    return
             case "/api/room-members":
                 body = self.roster(room)
             case _:
@@ -300,37 +305,84 @@ def test_offline_entry_cannot_use_a_previously_unseen_warm_room():
 
 
 @pytest.mark.scenario(
-    "NS-34E", "The pending history spinner reserves space without moving the viewport"
+    "NS-34E", "Older history and a delayed refresh preserve the viewport anchor"
 )
-def test_history_spinner_preserves_the_existing_viewport():
+def test_history_and_delayed_refresh_preserve_the_viewport():
+    exercise_history_and_delayed_refresh(retry=False)
+    exercise_history_and_delayed_refresh(retry=True)
+
+
+def exercise_history_and_delayed_refresh(*, retry):
     rooms = ControlledRooms()
     with browser_page(ORIGIN) as (page, expect):
         open_alpha(page, expect, rooms)
         # Position the viewport just below the history header without firing the top threshold.
         page.locator("#chat-scroll").evaluate("scroll => { scroll.scrollTop = 175; }")
-        scroller = page.locator("#older-progress")
-        expect(scroller).to_be_hidden()
-        anchor = message_anchor(page)
+        progress = page.locator("#older-progress")
+        warning = page.locator("#older-error")
+        status = page.locator("#chat-status")
+        expect(progress).to_be_hidden()
+        expect(status).to_be_empty()
+        anchor = message_anchor(page, next_frame=True)
         assert anchor is not None
 
-        # Trigger the same accessible button action without Playwright scrolling it into view.
-        with page.expect_request(lambda request: "before=" in request.url):
-            page.locator("#older").evaluate("button => button.click()")
-        expect(scroller).to_be_visible()
-        assert len(rooms.older) == 1
-        pending_anchor = message_anchor(page, anchor[0])
-        assert pending_anchor is not None and pending_anchor[1] == pytest.approx(
-            anchor[1], abs=1
-        )
+        def check_anchor(stage):
+            current = message_anchor(page, anchor[0], next_frame=True)
+            assert current is not None and abs(current[1] - anchor[1]) <= 2, (
+                f"{stage} moved {anchor!r} to {current!r}"
+            )
 
-        pending, room, params = rooms.older[0]
+        def request_older(count):
+            # Invoke the button without Playwright scrolling it into view.
+            with page.expect_request(lambda request: "before=" in request.url):
+                page.locator("#older").evaluate("button => button.click()")
+            expect(progress).to_be_visible()
+            assert len(rooms.older) == count
+            check_anchor("Pending older page")
+            return rooms.older[-1]
+
+        pending, room, params = request_older(1)
+        if retry:
+            pending.fulfill(json={"state": "unavailable"})
+            expect(progress).to_be_hidden()
+            expect(warning).to_contain_text(
+                "Older messages are temporarily unavailable"
+            )
+            expect(page.locator("#messages > article")).to_have_count(20)
+            check_anchor("Unavailable older page")
+            failed_cursor = params["before"]
+            pending, room, params = request_older(2)
+            assert params["before"] == failed_cursor
+            expect(warning).to_be_empty()
+
+        # A gap in the preview starts a recent read while the older response is held.
+        rooms.hold_recent = True
+        rooms.latest[ALPHA] = 65
+        rooms.revision += 1
+        with page.expect_request(
+            lambda request: "/api/room?" in request.url and "after=" in request.url
+        ):
+            page.evaluate('window.dispatchEvent(new Event("focus"))')
+        check_anchor("Pending older page with concurrent refresh")
+        assert len(rooms.recent) == 1
+
         pending.fulfill(json=rooms.chat(room, before=params["before"]))
-        expect(scroller).to_be_hidden()
+        expect(progress).to_be_hidden()
         expect(page.get_by_text("Alpha message 01", exact=True)).to_be_attached()
-        loaded_anchor = message_anchor(page, anchor[0])
-        assert loaded_anchor is not None and loaded_anchor[1] == pytest.approx(
-            anchor[1], abs=1
-        )
+        check_anchor("Prepended older page")
+
+        refresh, _ = rooms.recent[0]
+        refresh.fulfill(status=503, json={"state": "unavailable"})
+        expect(status).to_have_text("Showing last loaded messages · Refresh delayed")
+        check_anchor("Refresh-delay banner")
+
+        rooms.hold_recent = False
+        for refresh, body in rooms.recent[1:]:
+            refresh.fulfill(json=body)
+        page.evaluate('window.dispatchEvent(new Event("focus"))')
+        expect(page.get_by_text("Alpha message 65", exact=True)).to_be_attached()
+        expect(status).to_be_empty()
+        check_anchor("Recovered refresh")
 
 
 @pytest.mark.scenario(

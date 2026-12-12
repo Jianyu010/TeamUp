@@ -1053,10 +1053,21 @@ function renderHistoryBoundary() {
     ? boundary + (chat.history_truncated ? " Some earlier messages have expired." : "") : "";
 }
 
-function renderChatStatus() {
-  const chat = state.chat;
-  get("chat-status").textContent = !chat ? "Reading room messages…"
+function chatStatusText(chat) {
+  return !chat ? "Reading room messages…"
     : messagesForState[chat.state] || (chat.messages?.length ? "" : "No messages in this session’s history.");
+}
+
+function updateChatStatus(text = chatStatusText(state.chat)) {
+  const status = get("chat-status");
+  if (status.textContent === text) return;
+  const anchor = currentChatAnchor();
+  status.textContent = text;
+  if (anchor) {
+    const scroller = get("chat-scroll");
+    scroller.scrollTop = transcriptAnchorTop(get("messages").children, anchor) ?? scroller.scrollTop;
+    topScroll = scroller.scrollTop;
+  }
 }
 
 function renderOlderControl() {
@@ -1098,8 +1109,13 @@ function renderChat(options = {}) {
     }
   }
   const chat = state.chat;
+  const status = get("chat-status");
+  const statusText = chatStatusText(chat);
+  if (status.textContent !== statusText) {
+    if (!options.reset && !nearEnd) anchor ??= currentChatAnchor();
+    status.textContent = statusText;
+  }
   renderOlderControl();
-  renderChatStatus();
   renderHistoryBoundary();
   members.chatChanged();
   const list = get("messages");
@@ -1220,7 +1236,7 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     session === state.reader && state.page === "room";
   function unavailable() {
     if (state.chat?.state === "ready") {
-      get("chat-status").textContent = "Showing last loaded messages · Refresh delayed";
+      updateChatStatus("Showing last loaded messages · Refresh delayed");
     } else {
       state.chat = {state: "unavailable", messages: []};
       renderChat();
@@ -1254,7 +1270,7 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     if (JSON.stringify(current) !== JSON.stringify(next)) {
       renderChat({prepend: Boolean(before) && !reset, reset});
     } else {
-      renderChatStatus();
+      updateChatStatus();
     }
     if (advanced && !state.chat.newer) {
       setTimeout(() => {
