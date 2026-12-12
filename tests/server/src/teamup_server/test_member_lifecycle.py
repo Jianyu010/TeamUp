@@ -37,6 +37,7 @@ def lifecycle(tmp_path):
         store.create_account(name, PASSWORD)
     with api(db_path) as client:
         owner = login_token(client, "alice", PASSWORD)
+        client._teamup_accounts["bob"] = login_token(client, "bob", PASSWORD)
         old = bind(client, owner, "target")
         assert old.status_code == 200, old.text
         peer = enroll(client, "sender", owner="bob")
@@ -351,7 +352,7 @@ def test_migration_preserves_bindings_and_room_messages(tmp_path, version):
             "messages": [message]
         }
         with closing(sqlite3.connect(db_path)) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 15
 
 
 def test_self_retirement_can_be_retried_without_restoring_access(lifecycle):

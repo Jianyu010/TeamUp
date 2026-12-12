@@ -44,8 +44,8 @@ def test_archived_roster_records_an_emergency_deputy_and_an_unavailable_leader(t
     roles.settle("helper")
     leader, deputy, emergency = roles.role_ids()
     assert emergency == roles.id(roles.tokens["helper"])
-    # The acting emergency deputy archives the room.
-    roles.db.archive_room(roles.tokens["helper"], roles.room)
+    # An emergency deputy cannot archive the room (#289); the unavailable leader archives nominally.
+    roles.db.archive_room(roles.leader, roles.room)
     assert archived_roles(roles) == {
         leader: "leader", deputy: "deputy", emergency: "emergency_deputy",
     }

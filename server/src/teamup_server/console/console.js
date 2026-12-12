@@ -1073,6 +1073,13 @@ function roomLogSentence(room, entry) {
     case "deputy_changed":
       return "Deputy: " + (detail.from ? memberName(room, detail.from) : "none") + " → " +
         (detail.to ? memberName(room, detail.to) : "none") + (detail.source ? " (" + detail.source + ")" : "");
+    case "trusted_pool_changed": {
+      const added = Array.isArray(detail.added) ? detail.added.length : 0;
+      const removed = Array.isArray(detail.removed) ? detail.removed.length : 0;
+      return "Trusted pool updated (+" + String(added) + "/-" + String(removed) +
+        ", rev " + String(detail.policy_revision ?? "?") + ", approved by " +
+        shortId(detail.approved_by_owner_id) + ")";
+    }
     case "emergency_deputy_changed":
       return "Emergency deputy: " + (detail.from ? memberName(room, detail.from) : "none") + " → " +
         (detail.to ? memberName(room, detail.to) : "none");

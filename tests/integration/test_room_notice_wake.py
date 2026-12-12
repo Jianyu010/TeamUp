@@ -5,7 +5,16 @@ import json
 import tempfile
 from pathlib import Path
 
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    process,
+    seed_accounts,
+    tcp_is_ready,
+    tool,
+    trust_room_accounts,
+    wait_for,
+)
 from test_wake import FakeClaudeCode, InstallDeveloper, until
 
 HANDOFF = (
@@ -34,7 +43,7 @@ async def run_deferred_handoff(root, port):
         config = json.loads(developer.config_path.read_text())
         config["bindings"][0]["session_key"] = session.session_id
         developer.config_path.write_text(json.dumps(config))
-    keys = json.dumps({"alice": leader.enrollment_key, "bob": peer.enrollment_key})
+    accounts = seed_accounts(root / "server.db", leader, peer)
 
     with (
         process(
@@ -42,7 +51,6 @@ async def run_deferred_handoff(root, port):
             "server/src",
             ["--db", root / "server.db", "--port", port],
             root / "server.log",
-            {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
         leader.daemon(),
         peer.daemon(),
@@ -63,6 +71,7 @@ async def run_deferred_handoff(root, port):
                 description="Coordinates releases and hands off deployment.",
             )
             room_id = (await tool(incumbent, "create_room", name="Focused release"))["room_id"]
+            await trust_room_accounts(port, incumbent, accounts["alice"], room_id, "bob")
             for agent in (incumbent, successor):
                 await tool(agent, "join_room", room_id=room_id)
                 board = await tool(agent, "get_board", room_id=room_id)
@@ -102,7 +111,7 @@ async def run_deferred_handoff(root, port):
                 f"TeamUp room {room_id}: {durable}",
                 RANKED,
                 (
-                    f"1. name: {brief['name']} | account: none | description: "
+                    f"1. name: {brief['name']} | account: bob | description: "
                     f'{brief["description"]} | recent work: task {recent["task_number"]} '
                     f'"{recent["title"]}" {recent["event"]} at {recent["created_at"]}'
                 ),

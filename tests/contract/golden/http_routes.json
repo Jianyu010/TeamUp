@@ -48,6 +48,7 @@
   "GET /v1/rooms/{room_id}/tasks",
   "GET /v1/rooms/{room_id}/tasks/{task_id}",
   "GET /v1/rooms/{room_id}/tasks/{task_id}/events",
+  "GET /v1/rooms/{room_id}/trusted-pool",
   "GET /v1/sync/capabilities",
   "GET /v1/task-reminders",
   "GET /v1/version",
@@ -55,6 +56,8 @@
   "PATCH /v1/rooms/{room_id}/members/{member_id}/responsibility",
   "POST /v1/account/members/{member_id}/bind",
   "POST /v1/account/members/{member_id}/release",
+  "POST /v1/account/rooms/{room_id}/recover-leadership",
+  "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
   "POST /v1/auth/console-session",
   "POST /v1/auth/login",
   "POST /v1/auth/session/renew",
@@ -97,5 +100,6 @@
   "POST /v1/rooms/{room_id}/tasks/{task_id}/finish",
   "POST /v1/rooms/{room_id}/tasks/{task_id}/join",
   "POST /v1/rooms/{room_id}/tasks/{task_id}/progress",
+  "POST /v1/rooms/{room_id}/trusted-pool/proposals",
   "POST /v1/task-reminders/{reminder_id}/claim"
 ]

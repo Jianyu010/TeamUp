@@ -11,11 +11,15 @@ from test_contract import KEYS, credential
 def team(tmp_path):
     database = tmp_path / "team.sqlite3"
     collaboration = Collaboration(database, KEYS)
+    accounts = {}
+    for owner in ("alice", "bob"):
+        collaboration.create_account(owner, "a sufficiently long password")
+        accounts[owner] = collaboration.login(owner, "a sufficiently long password")["access_token"]
     participants = {}
     for name in ("leader", "peer", "observer"):
         token = credential(name)
         member = collaboration.enroll(
-            KEYS["alice" if name == "leader" else "bob"],
+            accounts["alice" if name == "leader" else "bob"],
             harness_instance_id=name,
             session_key=name,
             member_token=token,

@@ -20,6 +20,19 @@ def child(service, parent, actor="sender", name="Focus", key="create"):
 
 
 def enter(service, label, room):
+    with closing(sqlite3.connect(service._db_path)) as conn:
+        member_id = service.get_member(token(label))["member_id"]
+        row = conn.execute(
+            "SELECT m.owner_id FROM members AS m JOIN accounts AS a ON a.owner_id = m.owner_id WHERE m.member_id = ?",
+            (member_id,),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO room_trusted_pool (room_id, owner_id, added_at, added_by_owner_id) "
+                "VALUES (?, ?, '2026-11-28T00:00:00Z', ?)",
+                (room, row[0], row[0]),
+            )
+            conn.commit()
     service.join_room(token(label), room)
     service.read_board(token(label), room)
     service.confirm_board(token(label), room, 1)
@@ -263,6 +276,7 @@ def test_maintenance_pass_isolates_a_failing_sweep(tmp_path):
     clock = Clock()
     service = collaboration(tmp_path, clock)
     _, parent = team(service)
+    enter(service, "target", parent)
     ranking = service.room_leadership_candidates(token("sender"), parent)
     service.handoff_room_leadership(token("sender"), parent, ranking["leadership_epoch"], "defer")
     idle = service.create_room(token("sender"), "Idle", None, None)["room_id"]

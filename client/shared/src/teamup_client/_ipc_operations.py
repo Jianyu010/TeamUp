@@ -158,6 +158,16 @@ OPERATIONS = {
         "/rooms/{room_id}/leadership/deputy",
         {**LEADERSHIP, "member_id": is_uuid, "membership_id": _membership_id},
     ),
+    "room_trusted_pool": Operation("GET", "/rooms/{room_id}/trusted-pool", ROOM),
+    "propose_trusted_pool_change": Operation(
+        "POST",
+        "/rooms/{room_id}/trusted-pool/proposals",
+        {**ROOM, "policy_revision": POSITIVE},
+        {
+            "add_owner_ids": lambda value: isinstance(value, list) and len(value) <= 50 and all(is_uuid(item) for item in value),
+            "remove_owner_ids": lambda value: isinstance(value, list) and len(value) <= 50 and all(is_uuid(item) for item in value),
+        },
+    ),
     "confirm_room_leadership": Operation(
         "POST", "/rooms/{room_id}/leadership/confirm", LEADERSHIP
     ),

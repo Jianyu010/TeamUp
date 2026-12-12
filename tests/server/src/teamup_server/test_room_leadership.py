@@ -32,6 +32,7 @@ class Team:
         self.db = self.restart()
         self.db.create_account("alice", "a sufficiently long password")
         self.login = self.db.login("alice", "a sufficiently long password")["access_token"]
+        self._team_accounts: dict[str, str] = {"alice": self.login}
         self.leader = self.enroll("original")
         self.room = self.db.create_room(self.leader, "room", None, None)["room_id"]
 
@@ -39,16 +40,73 @@ class Team:
         self.db = Collaboration(self.path, KEYS, clock=lambda: self.now)
         return self.db
 
+    def _owner_login(self, owner: str) -> str:
+        if owner in self._team_accounts:
+            return self._team_accounts[owner]
+        if owner in KEYS:
+            self.db.create_account(owner, "a sufficiently long password")
+            self._team_accounts[owner] = self.db.login(owner, "a sufficiently long password")["access_token"]
+            return self._team_accounts[owner]
+        return owner
+
+    def trust_member_owner(self, member_token: str, room_id: str | None = None) -> None:
+        target_room = room_id or self.room
+        member_id = self.id(member_token)
+        with closing(sqlite3.connect(self.path)) as conn:
+            row = conn.execute(
+                """
+                SELECT m.owner_id FROM members AS m
+                JOIN accounts AS a ON a.owner_id = m.owner_id
+                WHERE m.member_id = ? AND a.disabled = 0
+                """,
+                (member_id,),
+            ).fetchone()
+            if row is None:
+                return
+            owner_id = row[0]
+            already = conn.execute(
+                "SELECT 1 FROM room_trusted_pool WHERE room_id = ? AND owner_id = ?",
+                (target_room, owner_id),
+            ).fetchone()
+            if already is not None:
+                return
+            lead_row = conn.execute(
+                "SELECT leader_member_id FROM room_leadership WHERE room_id = ?",
+                (target_room,),
+            ).fetchone()
+        if lead_row is None or lead_row[0] is None:
+            return
+        if lead_row[0] != self.id(self.leader):
+            with closing(sqlite3.connect(self.path)) as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO room_trusted_pool (room_id, owner_id, added_at, added_by_owner_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    (target_room, owner_id, "2026-11-28T00:00:00Z", owner_id),
+                )
+                conn.commit()
+            return
+        pool = self.db.room_trusted_pool(self.leader, target_room)
+        if not pool["can_propose"]:
+            return
+        prop = self.db.propose_trusted_pool_change(
+            self.leader, target_room, pool["policy_revision"], add_owner_ids=[owner_id]
+        )
+        self.db.confirm_trusted_pool_change(
+            self.login, target_room, prop["proposal_id"], prop["policy_revision"], add_owner_ids=[owner_id]
+        )
+
     def enroll(self, name, owner="alice"):
         token = credential(name)
         self.db.enroll(
-            (self.login if owner == "alice" else KEYS.get(owner, owner)), harness_instance_id=name, session_key=name,
+            self._owner_login(owner), harness_instance_id=name, session_key=name,
             member_token=token, name=name, description="Working on implementation.",
         )
         return token
 
-    def join(self, name, owner="bob", heartbeat=True):
+    def join(self, name, owner="bob", heartbeat=True, trusted=True):
         token = self.enroll(name, owner)
+        if trusted:
+            self.trust_member_owner(token)
         self.db.join_room(token, self.room)
         if heartbeat:
             self.db.record_leadership_heartbeat(token)
@@ -316,10 +374,12 @@ def test_disabling_an_account_recovers_every_led_room(team):
     rooms = [team.room]
     for index in (2, 3):
         room_id = team.db.create_room(team.leader, f"Room {index}", None, None)["room_id"]
+        team.trust_member_owner(peer, room_id)
         team.db.join_room(peer, room_id)
         rooms.append(room_id)
     sibling = team.join("sibling", owner="alice")
     room_id = team.db.create_room(sibling, "Sibling room", None, None)["room_id"]
+    team.trust_member_owner(peer, room_id)
     team.db.join_room(peer, room_id)
     rooms.append(room_id)
     team.db.disable_account("alice")
@@ -341,10 +401,10 @@ def test_all_rooms_keep_their_leader_through_disconnect_and_restart(team):
     team.db.sweep_room_leadership()
     team.restart()
     for room_id in rooms:
-        # The available peer stands in as emergency deputy and is the only acting leader;
-        # the away leader keeps leadership but not leader authority.
-        assert not team.db.view_board(team.leader, room_id)["can_edit"]
-        assert team.db.view_board(peer, room_id)["can_edit"]
+        # The available peer stands in as emergency deputy for coordination only (#289);
+        # emergency deputy never acquires privileged writes, and the leader keeps nominal authority.
+        assert team.db.view_board(team.leader, room_id)["can_edit"]
+        assert not team.db.view_board(peer, room_id)["can_edit"]
         summary = next(r for r in team.db.list_rooms(peer) if r["room_id"] == room_id)
         assert summary["leadership"]["leader"]["member_id"] == team.id(team.leader)
         assert summary["leadership"]["emergency_deputy"]["member_id"] == team.id(peer)
@@ -399,6 +459,7 @@ def test_returning_leader_can_fill_a_legacy_probe_vacancy(team):
 def test_upgrade_retires_pending_probe_and_preserves_deferred_handoff(team):
     peer = team.join("peer")
     handoff_room = team.db.create_room(team.leader, "Handoff", None, None)["room_id"]
+    team.trust_member_owner(peer, handoff_room)
     team.db.join_room(peer, handoff_room)
     pending = team.db.handoff_room_leadership(team.leader, handoff_room, 1, "defer", leave=True)
 
@@ -639,6 +700,18 @@ def test_leadership_routes_bind_every_write_to_the_current_epoch_and_membership(
     )
     error(post(routes, "target", confirm_path, json={"leadership_epoch": 3}), 403, "forbidden")
     heartbeat(routes, "target")
+    # Trust bob's account so sibling can hand off to target (#289).
+    pool = get(routes, "sibling", f"{path}/trusted-pool").json()
+    bob_owner = next(c["owner_id"] for c in pool["candidate_accounts"] if c["username"] == "bob")
+    prop = post(
+        routes, "sibling", f"{path}/trusted-pool/proposals",
+        json={"policy_revision": pool["policy_revision"], "add_owner_ids": [bob_owner]},
+    ).json()
+    assert routes.post(
+        f"/v1/account{path}/trusted-pool/proposals/{prop['proposal_id']}/confirm",
+        headers={"Authorization": f"Bearer {routes._teamup_accounts['alice']}"},
+        json={"policy_revision": prop["policy_revision"], "add_owner_ids": [bob_owner]},
+    ).status_code == 200
     (row,) = candidates(routes, "sibling", path)["candidates"]
     committed = post(routes, "sibling", handoff_path, json={
         "leadership_epoch": 3, "mode": "choose",

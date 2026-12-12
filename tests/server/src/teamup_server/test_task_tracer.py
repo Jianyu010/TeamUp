@@ -46,18 +46,28 @@ def token(label):
 
 
 def collaboration(tmp_path, clock, *, stall_after=60, interval=300, policy=True):
-    return Collaboration(
-        tmp_path / "team.sqlite3",
+    db_path = tmp_path / "team.sqlite3"
+    existed = db_path.exists()
+    instance = Collaboration(
+        db_path,
         KEYS,
         task_stall_after=stall_after if policy else None,
         task_reminder_interval=interval if policy else None,
         clock=clock,
     )
+    accounts: dict[str, str] = {}
+    if not existed:
+        for name in ("alice", "bob"):
+            instance.create_account(name, "a sufficiently long password")
+            accounts[name] = instance.login(name, "a sufficiently long password")["access_token"]
+    instance._test_accounts = accounts  # type: ignore[attr-defined]
+    return instance
 
 
 def enroll(instance, label, owner):
+    auth_token = getattr(instance, "_test_accounts", {}).get(owner, KEYS[owner])
     return instance.enroll(
-        KEYS[owner],
+        auth_token,
         harness_instance_id="shared-harness",
         session_key=label,
         name=label,

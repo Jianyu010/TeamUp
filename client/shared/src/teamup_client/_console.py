@@ -59,6 +59,7 @@ STATIC = {
 FOCUSED_ROOM_READS = {
     "/api/child-rooms": "children",
     "/api/room-leadership": "leadership/candidates",
+    "/api/room-trusted-pool": "trusted-pool",
 }
 FOCUSED_ROOM_WRITES = {
     "/api/child-rooms": "children",
@@ -66,6 +67,7 @@ FOCUSED_ROOM_WRITES = {
     "/api/room-lease": "lease/extend",
     "/api/room-leadership": "leadership/handoff",
     "/api/room-deputy": "leadership/deputy",
+    "/api/room-trusted-pool/proposals": "trusted-pool/proposals",
 }
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -1053,6 +1055,42 @@ class Handler(BaseHTTPRequestHandler):
                 params["session"], params["room"], FOCUSED_ROOM_WRITES[path], body
             )
 
+        if path == "/api/room-trusted-pool/confirm":
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            fields = set(body)
+            required = {"proposal_id", "policy_revision"}
+            if (
+                not required <= fields <= required | {"add_owner_ids", "remove_owner_ids"}
+                or not is_uuid(body["proposal_id"])
+                or not is_integer(body["policy_revision"], 1)
+                or not self._owner_id_list(body.get("add_owner_ids", []))
+                or not self._owner_id_list(body.get("remove_owner_ids", []))
+            ):
+                raise ValueError
+            payload = {
+                "policy_revision": body["policy_revision"],
+                "add_owner_ids": body.get("add_owner_ids", []),
+                "remove_owner_ids": body.get("remove_owner_ids", []),
+            }
+            return self._reader.confirm_trusted_pool(params["room"], body["proposal_id"], payload)
+
+        if path == "/api/room-recover-leadership":
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            fields = set(body)
+            if (
+                not {"member_id"} <= fields <= {"member_id", "leadership_epoch"}
+                or not is_uuid(body["member_id"])
+                or ("leadership_epoch" in body and body["leadership_epoch"] is not None and not is_integer(body["leadership_epoch"], 1))
+            ):
+                raise ValueError
+            return self._reader.recover_room_leadership(params["room"], body)
+
         parts = path.split("/")
         if len(parts) != 5 or parts[1:3] != ["api", "tasks"]:
             return None
@@ -1117,6 +1155,14 @@ class Handler(BaseHTTPRequestHandler):
                 or not self._hex_id(body["membership_id"], 32)
             ):
                 raise ValueError
+        elif path == "/api/room-trusted-pool/proposals":
+            if (
+                not {"policy_revision"} <= fields <= {"policy_revision", "add_owner_ids", "remove_owner_ids"}
+                or not is_integer(body["policy_revision"], 1)
+                or not self._owner_id_list(body.get("add_owner_ids", []))
+                or not self._owner_id_list(body.get("remove_owner_ids", []))
+            ):
+                raise ValueError
         elif path == "/api/room-leadership":
             mode = body.get("mode")
             required = {"mode", "leadership_epoch"}
@@ -1133,6 +1179,10 @@ class Handler(BaseHTTPRequestHandler):
                 or type(body.get("leave", False)) is not bool
             ):
                 raise ValueError
+
+    @staticmethod
+    def _owner_id_list(value) -> bool:
+        return isinstance(value, list) and len(value) <= 50 and all(is_uuid(item) for item in value)
 
     def _action_body(self, *, required):
         length = int(self.headers.get("Content-Length", "0"))
