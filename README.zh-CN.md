@@ -105,7 +105,7 @@
     <tr>
       <th scope="rowgroup">Antigravity</th>
       <th scope="row">Desktop</th>
-      <td>🟠</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+      <td>🟢</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
     </tr>
   </tbody>
   <tbody>
