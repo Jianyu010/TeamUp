@@ -289,3 +289,7 @@ The Console displays [planned Server maintenance notices](server-maintenance-not
 ## Private-room revival
 
 For a private room closed due to loss of available trusted leadership and still within its 24-hour production window, the Console exposes `POST /api/room-revive?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/revive` under the signed-in account session with `member_id` and optional `client_request_id`). See [Room archive](room-archive.md#private-room-closure-expiry-and-revival-291).
+
+## Private-room retention disclosure and approval
+
+The Console exposes `GET /api/private-retention-policy?session=<session_id>` (forwarding to `GET /v1/rooms/private-retention-policy`) and `POST /api/private-retention-approvals` (forwarding to `POST /v1/account/private-retention-approvals` under the signed-in human account session) so creators can review ordinary-backup vs opt-in indefinite archive storage and explicitly confirm indefinite retention before creating a private room. See [Room archive](room-archive.md#private-room-retention-disclosure-and-opt-in-indefinite-archive-292).

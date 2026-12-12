@@ -82,6 +82,17 @@ _COMMAND_RECEIPT_FIELDS = {
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PRIVATE_GRACE_MICROS = 24 * 3600 * 1_000_000
 _PRIVATE_PRODUCTION_RETENTION_MICROS = 24 * 3600 * 1_000_000
+_RETENTION_APPROVAL_TTL_MICROS = 15 * 60 * 1_000_000
+_DEFAULT_ORDINARY_BACKUP_SUMMARY = (
+    "Production copy stays live while active and for 24 hours after closure. "
+    "Any disaster-recovery backup follows this deployment's ordinary backup schedule; "
+    "if backups are disabled, no extra copy is created."
+)
+_DEFAULT_ARCHIVE_POLICY_SUMMARY = (
+    "On closure, export the room's settings, Board, messages, tasks, and closing roster attribution "
+    "(excluding credentials, raw invitation tokens, unrelated conversations, and account records) "
+    "to the deployment-owned archive destination. Authorized archive operators can retrieve or delete it."
+)
 _DM_DUE_MESSAGES = """
     SELECT message_id, dm_id FROM messages
     WHERE dm_id IS NOT NULL AND created_at IS NOT NULL
@@ -1993,7 +2004,11 @@ class Collaboration:
         leadership_deaf_grace: int | None = None,
         clock: Callable[[], datetime] | None = None,
         liveness: LivenessPolicy | None = None,
-        allow_private_room_creation: bool = False,
+        allow_private_room_creation: bool = True,
+        private_archive_dir: str | Path | None = None,
+        private_archive_destination: str | None = None,
+        private_archive_policy_summary: str | None = None,
+        ordinary_backup_summary: str | None = None,
     ):
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
@@ -2008,6 +2023,20 @@ class Collaboration:
         self._task_stall_after = task_stall_after
         self._task_reminder_interval = task_reminder_interval
         self._allow_private_room_creation = bool(allow_private_room_creation)
+        self._private_archive_dir = (
+            Path(private_archive_dir) if private_archive_dir is not None else None
+        )
+        self._private_archive_destination = (
+            private_archive_destination
+            if private_archive_destination is not None
+            else (str(self._private_archive_dir) if self._private_archive_dir is not None else None)
+        )
+        self._private_archive_policy_summary = (
+            private_archive_policy_summary or _DEFAULT_ARCHIVE_POLICY_SUMMARY
+        )
+        self._ordinary_backup_summary = (
+            ordinary_backup_summary or _DEFAULT_ORDINARY_BACKUP_SUMMARY
+        )
         self._clock = clock or (lambda: datetime.now(UTC))
         self._liveness = Liveness(
             liveness or LivenessPolicy(),
@@ -2077,7 +2106,7 @@ class Collaboration:
                     PRIMARY KEY (server_generation, actor_member_id, operation_id)
                 ) WITHOUT ROWID
             """)
-            if not 0 <= version <= 17:
+            if not 0 <= version <= 18:
                 raise ValueError("Unsupported TeamUp database schema version")
             if version == 0:
                 for statement in _SCHEMA:
@@ -2270,6 +2299,9 @@ class Collaboration:
             self._migrate_private_room_lifecycle(connection)
             if version < 17:
                 connection.execute("PRAGMA user_version = 17")
+            self._migrate_private_room_retention(connection)
+            if version < 18:
+                connection.execute("PRAGMA user_version = 18")
             challenged = connection.execute(
                 "SELECT room_id, leader_member_id, leadership_epoch FROM room_leadership "
                 "WHERE pending_kind = 'challenge' ORDER BY room_id"
@@ -2799,6 +2831,50 @@ class Collaboration:
         ):
             if col not in columns:
                 connection.execute(f"ALTER TABLE rooms ADD COLUMN {col} {definition}")
+
+    @staticmethod
+    def _migrate_private_room_retention(connection: sqlite3.Connection) -> None:
+        """Add private-room retention choice, human approval, and opt-in archive tables (#292)."""
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(rooms)")}
+        for col, definition in (
+            ("retention_choice", "TEXT NOT NULL DEFAULT 'ordinary_backups'"),
+            ("retention_approved_by_owner_id", "TEXT"),
+            ("retention_policy_digest", "TEXT"),
+            ("retention_destination", "TEXT"),
+        ):
+            if col not in columns:
+                connection.execute(f"ALTER TABLE rooms ADD COLUMN {col} {definition}")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS private_retention_approvals (
+                approval_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                member_id TEXT NOT NULL,
+                policy_digest TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                policy_summary TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_us INTEGER NOT NULL,
+                consumed_at TEXT,
+                room_id TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS private_room_archives (
+                room_id TEXT PRIMARY KEY REFERENCES rooms(room_id),
+                destination TEXT NOT NULL,
+                artifact_path TEXT,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'exported', 'failed', 'deleted')),
+                error_detail TEXT,
+                exported_at TEXT,
+                deleted_at TEXT,
+                deleted_by_owner_id TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
 
     def _migrate_room_archive(self, connection: sqlite3.Connection) -> None:
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(rooms)")}
@@ -4986,6 +5062,86 @@ class Collaboration:
             member_id = _member(connection, token)["member_id"]
             return str(_room_member(connection, room_id, member_id)["membership_id"])
 
+    def _retention_policy_payload(self) -> dict:
+        available = self._private_archive_dir is not None
+        destination = self._private_archive_destination if available else None
+        canonical = json.dumps(
+            {
+                "indefinite_archive_available": available,
+                "destination": destination,
+                "policy_summary": self._private_archive_policy_summary,
+                "ordinary_backup_summary": self._ordinary_backup_summary,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        digest = sha256(canonical).hexdigest()
+        return {
+            "default_choice": "ordinary_backups",
+            "indefinite_archive_available": available,
+            "destination": destination,
+            "policy_summary": self._private_archive_policy_summary,
+            "ordinary_backup_summary": self._ordinary_backup_summary,
+            "policy_digest": digest,
+        }
+
+    def private_retention_policy(self, token: str) -> dict:
+        with self._transaction() as connection:
+            try:
+                _member(connection, token)
+            except CollaborationError:
+                self._enrollment_owner(connection, token, allow_legacy=False)
+            return self._retention_policy_payload()
+
+    def approve_private_retention(
+        self, account_token: str, member_id: str, policy_digest: str
+    ) -> dict:
+        if not isinstance(member_id, str) or not member_id.strip():
+            raise CollaborationError("invalid_request")
+        if not isinstance(policy_digest, str) or not policy_digest.strip():
+            raise CollaborationError("invalid_request")
+        policy = self._retention_policy_payload()
+        if not policy["indefinite_archive_available"] or policy["policy_digest"] != policy_digest:
+            raise CollaborationError("conflict")
+        with self._transaction(write=True) as connection:
+            owner_id = self._enrollment_owner(connection, account_token, allow_legacy=False)
+            target = connection.execute(
+                "SELECT member_id, retired FROM members WHERE member_id = ? AND owner_id = ?",
+                (member_id, owner_id),
+            ).fetchone()
+            if target is None:
+                raise CollaborationError("not_found")
+            if target["retired"]:
+                raise CollaborationError("member_retired")
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            expires_us = now_us + _RETENTION_APPROVAL_TTL_MICROS
+            approval_id = str(uuid4())
+            connection.execute(
+                """
+                INSERT INTO private_retention_approvals (
+                    approval_id, owner_id, member_id, policy_digest, destination,
+                    policy_summary, created_at, expires_us
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    owner_id,
+                    member_id,
+                    policy["policy_digest"],
+                    policy["destination"],
+                    policy["policy_summary"],
+                    _rfc3339(now_dt),
+                    expires_us,
+                ),
+            )
+            return {
+                "approval_id": approval_id,
+                "policy_digest": policy["policy_digest"],
+                "destination": policy["destination"],
+                "expires_at": _rfc3339(_EPOCH + timedelta(microseconds=expires_us)),
+            }
+
     def create_room(
         self,
         token: str,
@@ -4994,21 +5150,38 @@ class Collaboration:
         protocol: str | None,
         history_policy: str = "since_joining",
         visibility: str = "public",
+        retention_choice: str | None = None,
+        retention_approval_id: str | None = None,
     ) -> dict:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             return self._insert_room(
                 connection, member_id, name, rules, protocol, history_policy, self._now_datetime(),
                 visibility=visibility,
+                retention_choice=retention_choice,
+                retention_approval_id=retention_approval_id,
             )
 
     def _insert_room(
         self, connection: sqlite3.Connection, member_id: str, name: str, rules: str | None,
         protocol: str | None, history_policy: str, now: datetime, parent_room_id: str | None = None,
-        *, visibility: str = "public",
+        *,
+        visibility: str = "public",
+        retention_choice: str | None = None,
+        retention_approval_id: str | None = None,
     ) -> dict:
         if history_policy not in ("retained", "since_joining") or visibility not in ("public", "private"):
             raise CollaborationError("invalid_request")
+        if retention_choice is not None and retention_choice not in ("ordinary_backups", "indefinite_archive"):
+            raise CollaborationError("invalid_request")
+        if visibility == "public" and (
+            retention_choice == "indefinite_archive" or retention_approval_id is not None
+        ):
+            raise CollaborationError("invalid_request")
+        effective_retention = retention_choice or "ordinary_backups"
+        approved_by_owner_id: str | None = None
+        approved_digest: str | None = None
+        approved_destination: str | None = None
         if visibility == "private":
             if not self._allow_private_room_creation:
                 raise CollaborationError("conflict")
@@ -5021,13 +5194,40 @@ class Collaboration:
             ).fetchone()
             if enabled_owner is None:
                 raise CollaborationError("forbidden")
+            if effective_retention == "indefinite_archive":
+                if not retention_approval_id:
+                    raise CollaborationError("forbidden")
+                policy = self._retention_policy_payload()
+                if not policy["indefinite_archive_available"]:
+                    raise CollaborationError("conflict")
+                approval = connection.execute(
+                    """
+                    SELECT approval_id, owner_id, member_id, policy_digest, destination,
+                        expires_us, consumed_at
+                    FROM private_retention_approvals WHERE approval_id = ?
+                    """,
+                    (retention_approval_id,),
+                ).fetchone()
+                if approval is None or approval["member_id"] != member_id or approval["owner_id"] != enabled_owner["owner_id"]:
+                    raise CollaborationError("forbidden")
+                if (
+                    approval["consumed_at"] is not None
+                    or approval["expires_us"] <= _utc_micros(now)
+                    or approval["policy_digest"] != policy["policy_digest"]
+                ):
+                    raise CollaborationError("conflict")
+                approved_by_owner_id = approval["owner_id"]
+                approved_digest = approval["policy_digest"]
+                approved_destination = approval["destination"]
         room_id = str(uuid4())
         connection.execute(
             """
             INSERT INTO rooms (
-                room_id, name, version, rules, protocol, history_policy, visibility, creator_member_id, last_chat_at
+                room_id, name, version, rules, protocol, history_policy, visibility,
+                creator_member_id, last_chat_at, retention_choice,
+                retention_approved_by_owner_id, retention_policy_digest, retention_destination
             )
-            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 room_id,
@@ -5038,8 +5238,20 @@ class Collaboration:
                 visibility,
                 member_id,
                 _utc_micros(now),
+                effective_retention,
+                approved_by_owner_id,
+                approved_digest,
+                approved_destination,
             ),
         )
+        if approved_by_owner_id is not None and retention_approval_id is not None:
+            connection.execute(
+                """
+                UPDATE private_retention_approvals SET consumed_at = ?, room_id = ?
+                WHERE approval_id = ?
+                """,
+                (_rfc3339(now), room_id, retention_approval_id),
+            )
         connection.execute(
             """
             INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
@@ -5059,16 +5271,20 @@ class Collaboration:
         )
         if initial_leader is not None:
             self._record_leadership_change(connection, room_id, None, initial_leader, "created", 1, member_id)
-        return {
+        result = {
             "room_id": room_id,
             "name": name,
             "history_policy": history_policy,
             "visibility": visibility,
         }
+        if visibility == "private":
+            result["retention_choice"] = effective_retention
+        return result
 
     def create_linked_room(
         self, token: str, parent_room_id: str, name: str, rules: str | None, protocol: str | None,
         history_policy: str, client_request_id: str, *, visibility: str | None = None,
+        retention_choice: str | None = None, retention_approval_id: str | None = None,
     ) -> dict:
         if not isinstance(client_request_id, str) or not client_request_id.strip():
             raise CollaborationError("invalid_request")
@@ -5110,6 +5326,8 @@ class Collaboration:
             room = self._insert_room(
                 connection, member_id, name, rules, protocol, history_policy, now, parent_room_id,
                 visibility=effective_visibility,
+                retention_choice=retention_choice,
+                retention_approval_id=retention_approval_id,
             )
             connection.execute(
                 """
@@ -7247,7 +7465,8 @@ class Collaboration:
         now_dt = self._now_datetime()
         now_us = _utc_micros(now_dt)
         room_meta = connection.execute(
-            "SELECT visibility, name FROM rooms WHERE room_id = ?", (room_id,)
+            "SELECT visibility, name, retention_choice, retention_destination FROM rooms WHERE room_id = ?",
+            (room_id,),
         ).fetchone()
         is_private = room_meta is not None and room_meta["visibility"] == "private"
         view = _leadership_view(connection, room_id, now_us)
@@ -7331,6 +7550,8 @@ class Collaboration:
                         "production_expires_at": expires_at,
                     },
                 )
+            if room_meta is not None and room_meta["retention_choice"] == "indefinite_archive":
+                self._export_private_room_archive(connection, room_id, now)
         child = _child_row(connection, room_id)
         if child is not None and not skip_rollup:
             notified.extend(self._roll_up_child_tasks(connection, child, now))
@@ -7855,6 +8076,202 @@ class Collaboration:
             "parent_room_id": successor_parent_id,
             "invited_member_ids": invited_member_ids,
             "already_revived": False,
+        }
+
+    def _export_private_room_archive(
+        self, connection: sqlite3.Connection, room_id: str, now_text: str
+    ) -> None:
+        """Idempotently export an opted-in private room archive on closure (#292). Never extends production expiry."""
+        existing = connection.execute(
+            "SELECT status FROM private_room_archives WHERE room_id = ?", (room_id,)
+        ).fetchone()
+        if existing is not None and existing["status"] in ("exported", "deleted"):
+            return
+        room = connection.execute(
+            """
+            SELECT room_id, name, visibility, history_policy, rules, protocol,
+                archived_at, archive_reason, archive_roster, retention_destination
+            FROM rooms WHERE room_id = ?
+            """,
+            (room_id,),
+        ).fetchone()
+        if room is None:
+            return
+        destination = room["retention_destination"] or self._private_archive_destination or ""
+        if self._private_archive_dir is None:
+            connection.execute(
+                """
+                INSERT INTO private_room_archives (room_id, destination, status, error_detail, updated_at)
+                VALUES (?, ?, 'failed', ?, ?)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    status = 'failed', error_detail = excluded.error_detail, updated_at = excluded.updated_at
+                """,
+                (room_id, destination, "Archive destination is not configured", now_text),
+            )
+            return
+        roster = json.loads(room["archive_roster"] or "[]")
+        messages = [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT message_id, sender_member_id, text, created_at
+                FROM messages WHERE room_id = ? ORDER BY message_id
+                """,
+                (room_id,),
+            ).fetchall()
+        ]
+        tasks = []
+        for task_row in connection.execute(
+            """
+            SELECT task_id, task_number, title, description, status, created_at, updated_at
+            FROM tasks WHERE room_id = ? ORDER BY task_number
+            """,
+            (room_id,),
+        ).fetchall():
+            addressees = [
+                r["member_id"]
+                for r in connection.execute(
+                    "SELECT member_id FROM task_addressees WHERE task_id = ? ORDER BY member_id",
+                    (task_row["task_id"],),
+                ).fetchall()
+            ]
+            tasks.append({**dict(task_row), "addressed_member_ids": addressees})
+        payload = {
+            "room_id": room["room_id"],
+            "name": room["name"],
+            "visibility": room["visibility"],
+            "history_policy": room["history_policy"],
+            "rules": room["rules"],
+            "protocol": room["protocol"],
+            "archived_at": room["archived_at"],
+            "archive_reason": room["archive_reason"],
+            "roster": [
+                {
+                    "member_id": entry.get("member_id"),
+                    "name": entry.get("name"),
+                    "leadership_role": entry.get("leadership_role"),
+                }
+                for entry in roster
+            ],
+            "messages": messages,
+            "tasks": tasks,
+        }
+        try:
+            self._private_archive_dir.mkdir(parents=True, exist_ok=True)
+            artifact = self._private_archive_dir / f"{room_id}.json"
+            tmp = self._private_archive_dir / f".{room_id}.json.tmp"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, artifact)
+        except OSError as exc:
+            connection.execute(
+                """
+                INSERT INTO private_room_archives (room_id, destination, status, error_detail, updated_at)
+                VALUES (?, ?, 'failed', ?, ?)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    status = 'failed', error_detail = excluded.error_detail, updated_at = excluded.updated_at
+                """,
+                (room_id, destination, str(exc), now_text),
+            )
+            return
+        connection.execute(
+            """
+            INSERT INTO private_room_archives (
+                room_id, destination, artifact_path, status, error_detail, exported_at, updated_at
+            ) VALUES (?, ?, ?, 'exported', NULL, ?, ?)
+            ON CONFLICT(room_id) DO UPDATE SET
+                artifact_path = excluded.artifact_path,
+                status = 'exported',
+                error_detail = NULL,
+                exported_at = excluded.exported_at,
+                updated_at = excluded.updated_at
+            """,
+            (room_id, destination, str(artifact), now_text, now_text),
+        )
+
+    def list_private_room_archives(self, operator_token: str) -> dict:
+        with self._transaction() as connection:
+            self._account_admin(connection, operator_token)
+            rows = connection.execute(
+                """
+                SELECT room_id, destination, status, error_detail, exported_at, deleted_at, updated_at
+                FROM private_room_archives ORDER BY updated_at DESC, room_id
+                """
+            ).fetchall()
+            return {"archives": [dict(row) for row in rows]}
+
+    def delete_private_room_archive(self, operator_token: str, room_id: str) -> dict:
+        with self._transaction(write=True) as connection:
+            self._account_admin(connection, operator_token)
+            owner_id = self._console_operator(connection, operator_token)
+            row = connection.execute(
+                """
+                SELECT room_id, destination, artifact_path, status, deleted_at
+                FROM private_room_archives WHERE room_id = ?
+                """,
+                (room_id,),
+            ).fetchone()
+            if row is None:
+                raise CollaborationError("not_found")
+            if row["status"] == "deleted":
+                return {
+                    "room_id": room_id,
+                    "status": "deleted",
+                    "deleted_at": row["deleted_at"],
+                }
+            if row["artifact_path"]:
+                try:
+                    Path(row["artifact_path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            now_text = _rfc3339(self._now_datetime())
+            connection.execute(
+                """
+                UPDATE private_room_archives
+                SET status = 'deleted', artifact_path = NULL, deleted_at = ?,
+                    deleted_by_owner_id = ?, updated_at = ?
+                WHERE room_id = ?
+                """,
+                (now_text, owner_id, now_text, room_id),
+            )
+            return {
+                "room_id": room_id,
+                "status": "deleted",
+                "deleted_at": now_text,
+            }
+
+    def reconcile_restored_database(self) -> dict:
+        """Reconcile expired private rooms, expired invitations, and sync generation before promoting a restored backup (#292)."""
+        purged_rooms = 0
+        revoked_invitations = 0
+        with self._transaction(write=True) as connection:
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            now_text = _rfc3339(now_dt)
+            expired_rooms = connection.execute(
+                """
+                SELECT room_id FROM rooms
+                WHERE visibility = 'private' AND archived_at IS NOT NULL
+                    AND purged_at IS NULL AND production_expires_us IS NOT NULL
+                    AND production_expires_us <= ?
+                """,
+                (now_us,),
+            ).fetchall()
+            for row in expired_rooms:
+                self._purge_expired_private_room(connection, row["room_id"], now_text)
+                purged_rooms += 1
+            cur = connection.execute(
+                """
+                UPDATE room_invitations SET status = 'expired', resolved_at = ?
+                WHERE status = 'pending' AND expires_us <= ?
+                """,
+                (now_text, now_us),
+            )
+            revoked_invitations = cur.rowcount
+            rotate_generation(connection)
+            connection.execute("DELETE FROM room_command_receipts")
+        return {
+            "purged_private_rooms": purged_rooms,
+            "expired_invitations": revoked_invitations,
         }
 
     def list_archived_rooms(self, token: str, after: str | None, limit: int) -> dict:

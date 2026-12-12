@@ -194,6 +194,17 @@
             "minLength": 1,
             "type": "string"
           },
+          "retention_approval_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "retention_choice": {
+            "enum": [
+              "ordinary_backups",
+              "indefinite_archive"
+            ],
+            "type": "string"
+          },
           "rules": {
             "maxLength": 8000,
             "minLength": 1,
@@ -216,7 +227,7 @@
       }
     },
     "teamup_create_room": {
-      "description": "Create and join a team-visible task room (or invite-only private room when enabled). The room has a required board.",
+      "description": "Create and join a team-visible task room (or invite-only private room). Before creating a private room, call teamup_private_retention_policy and ask the human whether to use ordinary backups (default) or opt-in indefinite archival. The room has a required board.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -235,6 +246,17 @@
           "protocol": {
             "maxLength": 8000,
             "minLength": 1,
+            "type": "string"
+          },
+          "retention_approval_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "retention_choice": {
+            "enum": [
+              "ordinary_backups",
+              "indefinite_archive"
+            ],
             "type": "string"
           },
           "rules": {
@@ -765,6 +787,15 @@
         "required": [
           "member_id"
         ],
+        "type": "object"
+      }
+    },
+    "teamup_private_retention_policy": {
+      "description": "Read the deployment's plain-language private-room retention disclosure (ordinary backups vs opt-in indefinite archive destination, policy summary, and policy_digest). Call this before asking your human about retention when creating a private room.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       }
     },

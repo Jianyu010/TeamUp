@@ -302,6 +302,8 @@ class _Room(_Body):
     protocol: _LongText | None = None
     history_policy: Literal["retained", "since_joining"] = "since_joining"
     visibility: Literal["public", "private"] = "public"
+    retention_choice: Literal["ordinary_backups", "indefinite_archive"] | None = None
+    retention_approval_id: _Identifier | None = None
 
     @field_validator("rules", "protocol")
     @classmethod
@@ -309,6 +311,11 @@ class _Room(_Body):
         if value is None:
             raise ValueError("Board text must be a string when provided")
         return value
+
+
+class _RetentionApproval(_Body):
+    member_id: _Identifier
+    policy_digest: _ShortText
 
 
 class _LinkedRoom(_Room):
@@ -1130,6 +1137,8 @@ class Gateway:
                 body.protocol,
                 body.history_policy,
                 visibility=body.visibility,
+                retention_choice=body.retention_choice,
+                retention_approval_id=body.retention_approval_id,
             )
 
         @app.get("/v1/rooms")
@@ -1164,6 +1173,40 @@ class Gateway:
         def archive_room(token: _Bearer, room_id: _Identifier, response: Response) -> dict:
             _no_store(response)
             return collaboration.archive_room(token, room_id)
+
+        @app.get("/v1/rooms/private-retention-policy", dependencies=[Depends(_reject_body)])
+        def private_retention_policy(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.private_retention_policy(token)
+
+        @app.post(
+            "/v1/account/private-retention-approvals",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def approve_private_retention(
+            token: _Bearer,
+            body: _RetentionApproval,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.approve_private_retention(
+                token, body.member_id, body.policy_digest
+            )
+
+        @app.get("/v1/console/private-archives", dependencies=[Depends(_reject_body)])
+        def list_private_room_archives(token: _Bearer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.list_private_room_archives(token)
+
+        @app.post(
+            "/v1/console/private-archives/{room_id}/delete",
+            dependencies=[Depends(_reject_body)],
+        )
+        def delete_private_room_archive(
+            token: _Bearer, room_id: _Identifier, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.delete_private_room_archive(token, room_id)
 
         @app.get("/v1/rooms/{room_id}", dependencies=[Depends(_reject_body)])
         def room_detail(
@@ -1234,6 +1277,8 @@ class Gateway:
                 token, room_id, body.name, body.rules, body.protocol,
                 body.history_policy, body.client_request_id,
                 visibility=body.visibility,
+                retention_choice=body.retention_choice,
+                retention_approval_id=body.retention_approval_id,
             )
 
         @app.get(

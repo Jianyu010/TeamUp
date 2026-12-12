@@ -254,6 +254,53 @@
         "summary": "Owner Release Member Binding"
       }
     },
+    "/v1/account/private-retention-approvals": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_RetentionApproval"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Approve Private Retention V1 Account Private Retention Approvals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Approve Private Retention"
+      }
+    },
     "/v1/account/rooms/{room_id}/recover-leadership": {
       "post": {
         "parameters": [
@@ -949,6 +996,89 @@
           }
         },
         "summary": "Maintenance Logs"
+      }
+    },
+    "/v1/console/private-archives": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Private Room Archives V1 Console Private Archives Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Private Room Archives"
+      }
+    },
+    "/v1/console/private-archives/{room_id}/delete": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Private Room Archive V1 Console Private Archives  Room Id  Delete Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Delete Private Room Archive"
       }
     },
     "/v1/console/rooms": {
@@ -3246,6 +3376,43 @@
           }
         },
         "summary": "List Archived Rooms"
+      }
+    },
+    "/v1/rooms/private-retention-policy": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Private Retention Policy V1 Rooms Private Retention Policy Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Private Retention Policy"
       }
     },
     "/v1/rooms/{room_id}": {
@@ -6230,6 +6397,32 @@
           ],
           "title": "Protocol"
         },
+        "retention_approval_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Retention Approval Id"
+        },
+        "retention_choice": {
+          "anyOf": [
+            {
+              "enum": [
+                "ordinary_backups",
+                "indefinite_archive"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Retention Choice"
+        },
         "rules": {
           "anyOf": [
             {
@@ -6616,6 +6809,26 @@
       "title": "_RemoveRoomMember",
       "type": "object"
     },
+    "_RetentionApproval": {
+      "additionalProperties": false,
+      "properties": {
+        "member_id": {
+          "title": "Member Id",
+          "type": "string"
+        },
+        "policy_digest": {
+          "maxLength": 128,
+          "title": "Policy Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "member_id",
+        "policy_digest"
+      ],
+      "title": "_RetentionApproval",
+      "type": "object"
+    },
     "_RevivePrivateRoom": {
       "additionalProperties": false,
       "properties": {
@@ -6689,6 +6902,32 @@
             }
           ],
           "title": "Protocol"
+        },
+        "retention_approval_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Retention Approval Id"
+        },
+        "retention_choice": {
+          "anyOf": [
+            {
+              "enum": [
+                "ordinary_backups",
+                "indefinite_archive"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Retention Choice"
         },
         "rules": {
           "anyOf": [
