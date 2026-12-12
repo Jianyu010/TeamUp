@@ -68,9 +68,12 @@ def view_on_next_frame(card, *, entering=False):
     )
 
 
-def message_anchor(page, reference=None):
+def message_anchor(page, reference=None, *, next_frame=False):
     return page.locator("#chat-scroll").evaluate(
-        """(scroll, reference) => {
+        """async (scroll, {reference, nextFrame}) => {
+          if (nextFrame) {
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          }
           const top = scroll.getBoundingClientRect().top;
           const rows = [...scroll.querySelectorAll("#messages > article")]
             .map(row => [row, row.querySelector(".message-title")?.textContent]);
@@ -79,5 +82,5 @@ def message_anchor(page, reference=None):
           );
           return entry ? [entry[1], entry[0].getBoundingClientRect().top - top] : null;
         }""",
-        reference,
+        {"reference": reference, "nextFrame": next_frame},
     )

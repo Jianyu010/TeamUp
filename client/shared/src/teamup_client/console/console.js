@@ -33,6 +33,7 @@ const state = {
   actor: null,
   focusActor: null,
   chat: null,
+  chatRefreshDelayed: false,
   roomView: "chats",
   requestNumber: 0,
   roomRead: null,
@@ -254,6 +255,7 @@ function leaveRoomChat() {
   }
   state.requestNumber++;
   state.roomRead = null;
+  setChatRefreshDelayed(false);
   expandedChat = false;
   recentNeedsRead = false;
   pendingRecentChat = null;
@@ -655,6 +657,7 @@ function renderRoomView() {
   get("tasks-tab").setAttribute("aria-pressed", String(view === "tasks"));
   get("focus-tab").setAttribute("aria-pressed", String(view === "focus"));
   get("chats-tab").setAttribute("aria-pressed", String(view === "chats"));
+  get("chat-refresh-status").hidden = view !== "chats";
   get("task-board").hidden = !joined || view !== "tasks";
   get("focus-board").hidden = !joined || view !== "focus";
   get("chat-scroll").hidden = !joined || view !== "chats";
@@ -686,7 +689,7 @@ function refreshRoomView({revalidate = false, entering = false, background = fal
     renderChat();
     return true;
   }
-  if (!revalidate && warmRooms() && !readOnly() && !recentNeedsRead && activePreviewChat) {
+  if (!revalidate && warmRooms() && !readOnly() && !recentNeedsRead && activePreviewChat && !state.chatRefreshDelayed) {
     if (!state.roomRead) void saveViewedChat();
     return;
   }
@@ -1055,8 +1058,16 @@ function renderHistoryBoundary() {
 
 function renderChatStatus() {
   const chat = state.chat;
+  if (chat?.state !== "ready") setChatRefreshDelayed(false);
   get("chat-status").textContent = !chat ? "Reading room messages…"
     : messagesForState[chat.state] || (chat.messages?.length ? "" : "No messages in this session’s history.");
+}
+
+function setChatRefreshDelayed(delayed) {
+  if (state.chatRefreshDelayed === delayed) return;
+  state.chatRefreshDelayed = delayed;
+  const status = get("chat-refresh-status");
+  status.firstElementChild.textContent = delayed ? status.dataset.message : "";
 }
 
 function renderOlderControl() {
@@ -1220,7 +1231,7 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     session === state.reader && state.page === "room";
   function unavailable() {
     if (state.chat?.state === "ready") {
-      get("chat-status").textContent = "Showing last loaded messages · Refresh delayed";
+      setChatRefreshDelayed(true);
     } else {
       state.chat = {state: "unavailable", messages: []};
       renderChat();
@@ -1237,6 +1248,9 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     });
     if (!valid()) return false;
     if (page.state === "unavailable") return unavailable();
+    if (page.state === "ready" && !before && !page.cached && (!readOnly() || revalidate)) {
+      setChatRefreshDelayed(false);
+    }
     const current = state.chat;
     const key = warmRooms() ? currentViewKey() : null;
     if (key && page.state !== "ready") invalidatePreview(key);
@@ -1457,6 +1471,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
       state.requestNumber++;
       state.chat = null;
       state.roomRead = null;
+      setChatRefreshDelayed(false);
       expandedChat = false;
       recentNeedsRead = false;
       pendingRecentChat = null;

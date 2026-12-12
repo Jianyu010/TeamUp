@@ -248,6 +248,10 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #copy-room:is(:hover,:focus-visible) + .copy-tip { opacity: 1; visibility: visible; transition-delay: 1.5s; }
 .copy-control[data-feedback] .copy-tip { opacity: 1; visibility: visible; transition: none; }
 .chat-heading { padding: 9px 0; border-bottom: 1px solid var(--line); }
+#chat-refresh-status { display: grid; min-width: 0; overflow-wrap: anywhere; }
+#chat-refresh-status::before, #chat-refresh-status p { grid-area: 1 / 1; }
+/* Reserve the banner's wrapped height while its live region is empty. */
+#chat-refresh-status::before { content: attr(data-message); visibility: hidden; }
 .task-toolbar label { min-width: 0; color: var(--muted); font-size: 12px; }
 #chat-status, #history-boundary { padding: 5px; }
 #history-boundary:empty { display: none; }
