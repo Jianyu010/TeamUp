@@ -1103,6 +1103,35 @@ class Handler(BaseHTTPRequestHandler):
             }
             return self._reader.confirm_trusted_pool(params["room"], body["proposal_id"], payload)
 
+        if path == "/api/room-trusted-pool/reject":
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            if set(body) != {"proposal_id"} or not is_uuid(body["proposal_id"]):
+                raise ValueError
+            return self._reader.reject_trusted_pool_proposal(params["room"], body["proposal_id"])
+
+        if path == "/api/room-trusted-pool/update":
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            fields = set(body)
+            if (
+                not {"policy_revision"} <= fields <= {"policy_revision", "add_owner_ids", "remove_owner_ids"}
+                or not is_integer(body["policy_revision"], 1)
+                or not self._owner_id_list(body.get("add_owner_ids", []))
+                or not self._owner_id_list(body.get("remove_owner_ids", []))
+            ):
+                raise ValueError
+            payload = {
+                "policy_revision": body["policy_revision"],
+                "add_owner_ids": body.get("add_owner_ids", []),
+                "remove_owner_ids": body.get("remove_owner_ids", []),
+            }
+            return self._reader.update_trusted_pool(params["room"], payload)
+
         if path == "/api/room-recover-leadership":
             params = self._params(query)
             if set(params) != {"room"} or not is_uuid(params["room"]):

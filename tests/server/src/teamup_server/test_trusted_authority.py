@@ -529,3 +529,85 @@ def test_concurrent_pool_confirmation_races_and_concurrent_invitations(env):
         assert h_res.result() == "handed_off"
         # Either confirmation committed before handoff ("confirmed"), or after handoff ("conflict").
         assert c_res.result() in ("confirmed", "conflict")
+
+
+def test_direct_human_pool_update_subset_confirm_and_reject(tmp_path):
+    """Direct human trusted-pool updates, subset proposal confirmation, and proposal disapproval (#302)."""
+    env = AuthorityFixture(tmp_path / "team.db")
+    alice = env.enroll("Lead Alice", "alice")
+    bob = env.enroll("Bob", "bob")
+    env.enroll("Carol", "carol")
+    env.enroll("Dave", "dave")
+    room = env.db.create_room(alice, "Direct Pool", None, None)["room_id"]
+    env.db.join_room(bob, room)
+    env.beat("Lead Alice", "Bob")
+
+    # Non-trusted human cannot update pool directly.
+    with pytest.raises(CollaborationError, match="forbidden"):
+        env.db.update_trusted_pool_directly(
+            env.account("bob"), room, 1, add_owner_ids=[env.owner_ids["carol"]]
+        )
+
+    # Lead's human adds Bob and Carol in a single direct multi-add without a proposal.
+    updated = env.db.update_trusted_pool_directly(
+        env.account("alice"),
+        room,
+        1,
+        add_owner_ids=[env.owner_ids["bob"], env.owner_ids["carol"]],
+    )
+    assert updated["policy_revision"] == 2
+    assert {a["owner_id"] for a in updated["accounts"]} == {
+        env.owner_ids["alice"],
+        env.owner_ids["bob"],
+        env.owner_ids["carol"],
+    }
+
+    # Appoint Bob as trusted deputy -> Bob's human can now directly remove Carol.
+    env.db.appoint_room_deputy(alice, room, 1, env.member_id("Bob"), env.membership("Bob", room))
+    after_deputy_edit = env.db.update_trusted_pool_directly(
+        env.account("bob"),
+        room,
+        2,
+        remove_owner_ids=[env.owner_ids["carol"]],
+    )
+    assert after_deputy_edit["policy_revision"] == 3
+    assert {a["owner_id"] for a in after_deputy_edit["accounts"]} == {
+        env.owner_ids["alice"],
+        env.owner_ids["bob"],
+    }
+
+    # Agent proposes adding Carol and Dave -> human approves ONLY Carol (checked subset).
+    prop = env.db.propose_trusted_pool_change(
+        alice,
+        room,
+        3,
+        add_owner_ids=[env.owner_ids["carol"], env.owner_ids["dave"]],
+    )
+    subset = env.db.confirm_trusted_pool_change(
+        env.account("alice"),
+        room,
+        prop["proposal_id"],
+        3,
+        add_owner_ids=[env.owner_ids["carol"]],
+    )
+    assert subset["policy_revision"] == 4
+    assert {a["owner_id"] for a in subset["accounts"]} == {
+        env.owner_ids["alice"],
+        env.owner_ids["bob"],
+        env.owner_ids["carol"],
+    }
+
+    # Agent proposes adding Dave -> human disapproves/rejects it.
+    prop2 = env.db.propose_trusted_pool_change(
+        alice, room, 4, add_owner_ids=[env.owner_ids["dave"]]
+    )
+    rejected = env.db.reject_trusted_pool_proposal(
+        env.account("alice"), room, prop2["proposal_id"]
+    )
+    assert rejected["rejected"] is True
+    pool = env.db.room_trusted_pool(alice, room)
+    assert pool["pending_proposals"] == []
+    with pytest.raises(CollaborationError, match="conflict"):
+        env.db.confirm_trusted_pool_change(
+            env.account("alice"), room, prop2["proposal_id"], 4, add_owner_ids=[env.owner_ids["dave"]]
+        )

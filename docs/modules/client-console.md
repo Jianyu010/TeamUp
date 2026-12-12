@@ -293,3 +293,7 @@ For a private room closed due to loss of available trusted leadership and still 
 ## Private-room retention disclosure and approval
 
 The Console exposes `GET /api/private-retention-policy?session=<session_id>` (forwarding to `GET /v1/rooms/private-retention-policy`) and `POST /api/private-retention-approvals` (forwarding to `POST /v1/account/private-retention-approvals` under the signed-in human account session) so creators can review ordinary-backup vs opt-in indefinite archive storage and explicitly confirm indefinite retention before creating a private room. See [Room archive](room-archive.md#private-room-retention-disclosure-and-opt-in-indefinite-archive-292).
+
+## Direct trusted-pool updates and proposal disapproval (#302)
+
+In addition to `POST /api/room-trusted-pool/confirm` (which supports full or checked-subset approval of pending AI agent proposals), the Console exposes `POST /api/room-trusted-pool/update?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/trusted-pool` for direct human multi-account additions and removals) and `POST /api/room-trusted-pool/reject?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject` to disapprove a pending proposal). See [Leadership](leadership.md#trusted-account-pool-289).
