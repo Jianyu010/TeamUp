@@ -1131,6 +1131,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             return self._reader.revive_private_room(params["room"], body)
 
+        if path == "/api/private-retention-approvals":
+            params = self._params(query)
+            if params:
+                raise ValueError
+            body = self._action_body(required=True)
+            if (
+                set(body) != {"member_id", "policy_digest"}
+                or not is_uuid(body["member_id"])
+                or not is_string(body["policy_digest"], 128)
+            ):
+                raise ValueError
+            return self._reader.approve_private_retention(body)
+
         parts = path.split("/")
         if len(parts) != 5 or parts[1:3] != ["api", "tasks"]:
             return None
@@ -1340,6 +1353,10 @@ class Handler(BaseHTTPRequestHandler):
             if set(params) != {"session"} or not self._hex_id(params["session"], 64):
                 raise ValueError
             return self._reader.list_my_invitations(params["session"])
+        if path == "/api/private-retention-policy":
+            if set(params) != {"session"} or not self._hex_id(params["session"], 64):
+                raise ValueError
+            return self._reader.private_retention_policy(params["session"])
         if path in FOCUSED_ROOM_READS:
             optional = {"after"} if path == "/api/child-rooms" else set()
             self._focused_room_scope(params, optional=optional)

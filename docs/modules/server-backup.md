@@ -117,3 +117,13 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 ```
 
 The backup and restore commands run outside TeamUp Server and Client. Deploy them independently of application releases.
+
+### Reconcile a restored database before production promotion (#292)
+
+Disaster-recovery backups follow their independent schedule and may contain private rooms or invitations that expired after the snapshot was taken. Before promoting a restored SQLite copy to live production traffic, run:
+
+```sh
+teamup-server reconcile-restore --db /path/to/private-restore/teamup.db
+```
+
+This offline command purges any expired private rooms (`production_expires_us <= now`), revokes expired pending invitations, and rotates `server_generation` (clearing pre-recovery command receipts) so stale snapshots cannot reopen expired rooms or spent invitations. Keep the restored database isolated until reconciliation succeeds.

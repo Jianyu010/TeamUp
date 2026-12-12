@@ -120,6 +120,8 @@ OPERATIONS = {
             "protocol": BOARD_TEXT,
             "history_policy": _history_policy,
             "visibility": lambda value: value in {"public", "private"},
+            "retention_choice": lambda value: value in {"ordinary_backups", "indefinite_archive"},
+            "retention_approval_id": is_uuid,
         },
     ),
     "create_linked_room": Operation(
@@ -131,6 +133,8 @@ OPERATIONS = {
             "protocol": BOARD_TEXT,
             "history_policy": _history_policy,
             "visibility": lambda value: value in {"public", "private"},
+            "retention_choice": lambda value: value in {"ordinary_backups", "indefinite_archive"},
+            "retention_approval_id": is_uuid,
         },
     ),
     "list_child_rooms": Operation(
@@ -154,6 +158,7 @@ OPERATIONS = {
     "revive_room": Operation(
         "POST", "/rooms/{room_id}/revive", ROOM, {"client_request_id": MESSAGE_KEY}
     ),
+    "private_retention_policy": Operation("GET", "/rooms/private-retention-policy"),
     "extend_room_lease": Operation(
         "POST",
         "/rooms/{room_id}/lease/extend",

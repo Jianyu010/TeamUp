@@ -166,7 +166,9 @@ TOOLS = [
     ),
     tool(
         "create_room",
-        "Create and join a team-visible task room (or invite-only private room when enabled). "
+        "Create and join a team-visible task room (or invite-only private room). "
+        "Before creating a private room, call teamup_private_retention_policy and ask the human "
+        "whether to use ordinary backups (default) or opt-in indefinite archival. "
         "The room has a required board.",
         {"name": NAME},
         {
@@ -174,6 +176,8 @@ TOOLS = [
             "protocol": TEXT,
             "history_policy": HISTORY_POLICY,
             "visibility": {"type": "string", "enum": ["public", "private"]},
+            "retention_choice": {"type": "string", "enum": ["ordinary_backups", "indefinite_archive"]},
+            "retention_approval_id": UUID,
         },
     ),
     tool(
@@ -187,6 +191,8 @@ TOOLS = [
             "protocol": TEXT,
             "history_policy": HISTORY_POLICY,
             "visibility": {"type": "string", "enum": ["public", "private"]},
+            "retention_choice": {"type": "string", "enum": ["ordinary_backups", "indefinite_archive"]},
+            "retention_approval_id": UUID,
         },
     ),
     tool(
@@ -227,6 +233,12 @@ TOOLS = [
         "with inherited settings, Board, and tasks, and invites eligible members from the closing roster.",
         ROOM,
         {"client_request_id": RETRY},
+    ),
+    tool(
+        "private_retention_policy",
+        "Read the deployment's plain-language private-room retention disclosure "
+        "(ordinary backups vs opt-in indefinite archive destination, policy summary, and policy_digest). "
+        "Call this before asking your human about retention when creating a private room.",
     ),
     tool(
         "extend_room_lease",

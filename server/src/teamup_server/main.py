@@ -39,7 +39,11 @@ def create_app(
     leadership_deaf_grace: int | None = None,
     clock=None,
     liveness: LivenessPolicy | None = None,
-    allow_private_room_creation: bool = False,
+    allow_private_room_creation: bool = True,
+    private_archive_dir: str | Path | None = None,
+    private_archive_destination: str | None = None,
+    private_archive_policy_summary: str | None = None,
+    ordinary_backup_summary: str | None = None,
 ) -> FastAPI:
     return _compose(
         db_path,
@@ -50,6 +54,10 @@ def create_app(
         clock=clock,
         liveness=liveness,
         allow_private_room_creation=allow_private_room_creation,
+        private_archive_dir=private_archive_dir,
+        private_archive_destination=private_archive_destination,
+        private_archive_policy_summary=private_archive_policy_summary,
+        ordinary_backup_summary=ordinary_backup_summary,
     ).app
 
 
@@ -62,7 +70,11 @@ def _compose(
     leadership_deaf_grace: int | None = None,
     clock=None,
     liveness: LivenessPolicy | None = None,
-    allow_private_room_creation: bool = False,
+    allow_private_room_creation: bool = True,
+    private_archive_dir: str | Path | None = None,
+    private_archive_destination: str | None = None,
+    private_archive_policy_summary: str | None = None,
+    ordinary_backup_summary: str | None = None,
 ) -> Gateway:
     collaboration = Collaboration(
         db_path,
@@ -73,6 +85,10 @@ def _compose(
         clock=clock,
         liveness=liveness,
         allow_private_room_creation=allow_private_room_creation,
+        private_archive_dir=private_archive_dir,
+        private_archive_destination=private_archive_destination,
+        private_archive_policy_summary=private_archive_policy_summary,
+        ordinary_backup_summary=ordinary_backup_summary,
     )
     period = (
         min(
@@ -162,6 +178,21 @@ def main() -> None:
             parser.error(str(exc))
         return
 
+    if sys.argv[1:2] == ["reconcile-restore"]:
+        parser = argparse.ArgumentParser(
+            description="Reconcile expired private rooms, invitations, and sync generation before serving a restored database"
+        )
+        parser.add_argument("--db", required=True, type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        if not args.db.is_file():
+            parser.error("--db must point to the existing restored database")
+        try:
+            summary = Collaboration(args.db, {}).reconcile_restored_database()
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(summary))
+        return
+
     if sys.argv[1:2] == ["accounts"]:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
@@ -198,7 +229,13 @@ def main() -> None:
     parser.add_argument(
         "--allow-private-rooms",
         action="store_true",
-        help="Allow creating invite-only private rooms before lifecycle and retention controls ship",
+        default=True,
+        help="Allow creating invite-only private rooms (enabled by default)",
+    )
+    parser.add_argument(
+        "--private-archive-dir",
+        type=Path,
+        help="Deployment-owned directory for opt-in indefinite private-room archives",
     )
     parser.add_argument("--room-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     parser.add_argument("--dm-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
@@ -246,6 +283,7 @@ def main() -> None:
             ),
             leadership_deaf_grace=args.leadership_deaf_grace,
             allow_private_room_creation=args.allow_private_rooms,
+            private_archive_dir=args.private_archive_dir,
         )
     except ValueError as exc:
         parser.error(str(exc))

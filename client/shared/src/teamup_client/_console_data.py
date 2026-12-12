@@ -937,6 +937,28 @@ class ConsoleReader:
             return {"state": exc.code}
         return {"state": "ready", **result}
 
+    async def private_retention_policy(self, identity: str) -> dict:
+        session = self._current(identity)
+        if session is None:
+            return {"state": "not_found"}
+        try:
+            result = await self._read(session, "/rooms/private-retention-policy", None)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def approve_private_retention(self, body: dict) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                "/account/private-retention-approvals",
+                body,
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
     async def archive_room(self, identity: str, room_id: str) -> dict:
         try:
             result = await self._write(identity, f"/rooms/{room_id}/archive", None)

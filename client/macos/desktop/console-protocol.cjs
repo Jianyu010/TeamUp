@@ -26,14 +26,14 @@ const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/access", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events",
   "/api/room-leadership", "/api/child-rooms", "/api/room-previews", "/api/room-trusted-pool",
-  "/api/room-invitations", "/api/my-invitations",
+  "/api/room-invitations", "/api/my-invitations", "/api/private-retention-policy",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
   "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/revoke", "/api/room-invitations/accept", "/api/room-lease", "/api/child-rooms", "/api/room-deputy",
   "/api/room-trusted-pool/proposals", "/api/room-trusted-pool/confirm", "/api/room-recover-leadership",
-  "/api/room-revive",
+  "/api/room-revive", "/api/private-retention-approvals",
 ]);
 const requestLimit = 128 * 1024;
 const headers = {
