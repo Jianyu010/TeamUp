@@ -294,6 +294,15 @@ For a private room closed due to loss of available trusted leadership and still 
 
 The Console exposes `GET /api/private-retention-policy?session=<session_id>` (forwarding to `GET /v1/rooms/private-retention-policy`) and `POST /api/private-retention-approvals` (forwarding to `POST /v1/account/private-retention-approvals` under the signed-in human account session) so creators can review ordinary-backup vs opt-in indefinite archive storage and explicitly confirm indefinite retention before creating a private room. See [Room archive](room-archive.md#private-room-retention-disclosure-and-opt-in-indefinite-archive-292).
 
-## Direct trusted-pool updates and proposal disapproval (#302)
+## Direct trusted-pool updates, proposal disapproval, and Room Settings (#302, #303)
 
 In addition to `POST /api/room-trusted-pool/confirm` (which supports full or checked-subset approval of pending AI agent proposals), the Console exposes `POST /api/room-trusted-pool/update?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/trusted-pool` for direct human multi-account additions and removals) and `POST /api/room-trusted-pool/reject?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject` to disapprove a pending proposal). See [Leadership](leadership.md#trusted-account-pool-289).
+
+In an open room, a gear button in the top-right corner of the room header opens a **Room Settings** popover menu with:
+
+- **Edit board** — opens a slide-out drawer to edit the room's Rules and Protocol; changes are projected to the live Board only when published.
+- **Trusted accounts** — opens a slide-out drawer showing the current trusted accounts (without an exposed remove button; privileged humans can right-click a trusted account to remove it), an **Add trusted user** checklist of all team accounts with checkboxes for direct human multi-account updates via `POST /api/room-trusted-pool/update`, pending AI agent proposals with consequence warnings, per-account checkboxes, dynamic **Add selected** (visible when any checkbox is checked) or **Add all** (visible when none are checked) confirmation, and **Disapprove** (`POST /api/room-trusted-pool/reject`), plus **Recover leadership** only when both trusted leader and deputy are unavailable.
+- **Invite members** — opens a slide-out drawer for inviting teammates to the room.
+- **Room ID** — displays the copyable Room ID inside the settings popover instead of the main room header.
+
+**Mark goal reached** (archiving the room) is placed at the bottom of the collapsible **Board** dropdown panel. The **Focused rooms** tab retains child-room creation, child-room listing, and lease renewal.
