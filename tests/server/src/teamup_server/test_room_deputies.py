@@ -38,12 +38,15 @@ class Roles(Team):
             self.usernames[name] = username
         return self.accounts[name]
 
-    def add(self, name, account=None, *, beat=True, room_id=None):
+    def add(self, name, account=None, *, beat=True, room_id=None, trusted=True):
         owner = "alice" if account == "alice" else self.account(account or f"acct-{name}")
         token = self.enroll(name, owner)
+        target_room = room_id or self.room
+        if trusted:
+            self.trust_member_owner(token, target_room)
         if beat:  # A connected Client heartbeats before and after it joins.
             self.db.record_leadership_heartbeat(token)
-        self.db.join_room(token, room_id or self.room)
+        self.db.join_room(token, target_room)
         self.tokens[name] = token
         return token
 
@@ -215,11 +218,12 @@ def test_appointment_replaces_an_automatic_deputy(roles):
 @pytest.mark.parametrize(
     ("available", "authorized", "acting"),
     [
-        # Only the acting leader holds leader authority (leadership.md#authority).
+        # Only the acting privileged leader/deputy holds privileged writes (#289);
+        # emergency deputy acts for coordination only, never privileged writes.
         (("original", "deputy", "spare"), {"original"}, "original"),
         (("original",), {"original"}, "original"),
         (("deputy", "spare"), {"deputy"}, "deputy"),
-        (("spare",), {"spare"}, "spare"),
+        (("spare",), {"original"}, "spare"),
         ((), {"original"}, "original"),  # Nobody is available: the leader acts nominally.
     ],
 )
@@ -407,7 +411,7 @@ def test_emergency_deputy_exists_without_any_deputy(roles):
     roles.tick("helper")
     roles.settle("helper")
     assert roles.role_ids() == (roles.id(roles.leader), None, roles.id(roles.tokens["helper"]))
-    assert roles.can_edit("helper")
+    assert not roles.can_edit("helper")  # Emergency deputy is coordination-only (#289).
     assert roles.leadership()["acting_member_id"] == roles.id(roles.tokens["helper"])
 
 
@@ -438,8 +442,8 @@ def test_acting_leader_changes_are_recorded_by_the_sweep_after_60_seconds(roles)
     assert recorded() == roles.id(roles.leader)
     roles.tick("helper")
     roles.db.sweep_room_leadership()
-    # Authority follows the live acting leader at once; the record waits 60 seconds.
-    assert roles.leadership()["acting_member_id"] == helper and roles.can_edit("helper")
+    # Coordination acting leader follows live state at once; emergency deputy never gets privileged writes.
+    assert roles.leadership()["acting_member_id"] == helper and not roles.can_edit("helper")
     assert recorded() == roles.id(roles.leader)
     roles.now += timedelta(seconds=30)
     roles.beat("helper")
@@ -589,6 +593,18 @@ def test_deputy_route(tmp_path):
             "membership_id": sibling["membership_id"],
         }), 409, "conflict")
         heartbeat(client, "target")
+        # Add bob's account to the trusted pool before appointing target as deputy (#289).
+        pool = get(client, "sender", f"{path}/trusted-pool").json()
+        bob_owner = next(c["owner_id"] for c in pool["candidate_accounts"] if c["username"] == "bob")
+        prop = post(
+            client, "sender", f"{path}/trusted-pool/proposals",
+            json={"policy_revision": pool["policy_revision"], "add_owner_ids": [bob_owner]},
+        ).json()
+        assert client.post(
+            f"/v1/account{path}/trusted-pool/proposals/{prop['proposal_id']}/confirm",
+            headers={"Authorization": f"Bearer {client._teamup_accounts['alice']}"},
+            json={"policy_revision": prop["policy_revision"], "add_owner_ids": [bob_owner]},
+        ).status_code == 200
         response = post(client, "sender", deputy, json=body)
         assert response.status_code == 200, response.text
         receipt = response.json()
@@ -612,7 +628,7 @@ def test_role_changes_write_room_log_entries_with_contract_reasons(roles):
         return [
             (kind, detail["reason"], detail.get("source"))
             for kind, detail in ((kind, json.loads(text)) for kind, text in rows)
-            if kind.endswith("_changed")
+            if kind.endswith("_changed") and kind != "trusted_pool_changed"
         ]
 
     roles.beat("original")

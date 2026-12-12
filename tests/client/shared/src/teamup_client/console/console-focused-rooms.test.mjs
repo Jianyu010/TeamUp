@@ -340,7 +340,10 @@ test("a child room shows its parent and lease instead of child controls", async 
   await view.get("focus-create-form").submit();
   assert.deepEqual(view.writes(), []);
   assert.match(view.text("focus-lease"), /^Part of ReleaseCloses in 5m 0s · /);
-  assert.deepEqual(view.requests.map(({path, params}) => [path, params.session]), [["/api/team", "leader-session"]]);
+  assert.deepEqual(
+    view.requests.filter(({path}) => path !== "/api/room-trusted-pool").map(({path, params}) => [path, params.session]),
+    [["/api/team", "leader-session"]],
+  );
   view.get("focus-lease").children[0].children[1].click();
   assert.deepEqual(view.events.opened, ["room"]);
 
@@ -392,7 +395,7 @@ test("an open lease, an expired lease and a non-leader cannot renew", async (t) 
   await member.api.refresh();
   assert.equal(member.get("focus-extend-form").hidden, true);
   assert.match(member.text("focus-lease-hint"), /The current acting leader can renew/);
-  assert.equal(member.requests.length, 0);
+  assert.equal(member.requests.filter(({path}) => path !== "/api/room-trusted-pool").length, 0);
 });
 
 test("a leader invites a teammate from the existing team query", async (t) => {
@@ -442,7 +445,7 @@ test("members who do not lead the room cannot send invitations", async (t) => {
   assert.equal(view.get("focus-invite-form").hidden, true);
   await view.get("focus-invite-form").submit();
   assert.deepEqual(view.writes(), []);
-  assert.match(view.text("focus-invite-hint"), /Only the current acting leader/);
+  assert.match(view.text("focus-invite-hint"), /Only the current trusted leader or trusted deputy/);
   assert.equal(view.requests.some(({path}) => path === "/api/team"), false);
 });
 

@@ -33,7 +33,12 @@ class Live:
         self.now = datetime(2026, 11, 28, 15, 30, tzinfo=UTC)
         self.db = Collaboration(path, KEYS, clock=lambda: self.now, liveness=policy, **options)
         self.db.create_account("alice", "a sufficiently long password")
+        self.db.create_account("bob", "a sufficiently long password")
         self.login = self.db.login("alice", "a sufficiently long password")["access_token"]
+        self._logins = {
+            "alice": self.login,
+            "bob": self.db.login("bob", "a sufficiently long password")["access_token"],
+        }
         self.online: set[str] = set()
         self.reports: dict[str, dict] = {}
         self.leader = self.enroll("Lead")
@@ -44,7 +49,7 @@ class Live:
     def enroll(self, name, owner="alice"):
         token = credential(name)
         self.db.enroll(
-            self.login if owner == "alice" else KEYS[owner], harness_instance_id=name,
+            self._logins.get(owner, KEYS[owner]), harness_instance_id=name,
             session_key=name, member_token=token, name=name, description="Works on things.",
         )
         return token
@@ -715,6 +720,18 @@ def test_system_lines_never_arm_or_clear_a_timer(live):
 
 def appoint(live, token):
     member_id = live.id(token)
+    with closing(sqlite3.connect(live.path)) as conn:
+        row = conn.execute(
+            "SELECT m.owner_id FROM members AS m JOIN accounts AS a ON a.owner_id = m.owner_id WHERE m.member_id = ?",
+            (member_id,),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO room_trusted_pool (room_id, owner_id, added_at, added_by_owner_id) "
+                "VALUES (?, ?, '2026-11-28T00:00:00Z', ?)",
+                (live.room, row[0], row[0]),
+            )
+            conn.commit()
     row = next(
         item for item in live.db.room_members(live.leader, live.room, include_membership=True)
         if item["member_id"] == member_id

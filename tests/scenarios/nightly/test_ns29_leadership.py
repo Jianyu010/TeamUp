@@ -733,3 +733,158 @@ def test_deaf_leader_revocation(ws):
         assert roster[leader.member_id]["leadership_role"] is None
 
     run(ws, steps, ("lead", "qa", "mgr", "eng", "ops"), timeout=180)
+
+
+@pytest.mark.scenario(
+    "NS-29G",
+    "Trusted account pools bound succession and keep emergency deputies on coordination only",
+)
+def test_trusted_pools_and_outsider_coordination(ws):
+    from teamup_server.collaboration import Collaboration
+
+    password = "a sufficiently long password"
+    usernames = ("alice", "bob", "carol", "outsider")
+
+    async def scenario():
+        clock = RoomClock()
+        server = FocusedServer(ws, {}, clock)
+        # Seed real human accounts in the server database before startup.
+        store = Collaboration(server.db, {})
+        for username in usernames:
+            store.create_account(username, password)
+        async with server:
+            api = FocusedApi(server.client)
+            crew = Crew(api, server, clock, {})
+            logins = {}
+            for username in usernames:
+                resp = await server.client.post(
+                    "/v1/auth/login", json={"username": username, "password": password}
+                )
+                assert resp.status_code == 200, resp.text
+                logins[username] = resp.json()["access_token"]
+            crew.keys = logins
+
+            # Multiple agents owned by one account (alice) + bob, carol, and an untrusted outsider.
+            lead_a1 = await crew.enroll("Lead A1", "alice")
+            lead_a2 = await crew.enroll("Lead A2", "alice")
+            deputy_b1 = await crew.enroll("Deputy B1", "bob")
+            trusted_c1 = await crew.enroll("Trusted C1", "carol")
+            outsider = await crew.enroll("Outsider O1", "outsider")
+            await crew.beat(lead_a1, lead_a2, deputy_b1, trusted_c1, outsider)
+
+            # Two rooms with overlapping account pools:
+            # Room 1 trusts {alice, bob}; Room 2 trusts {alice, carol}.
+            room1 = await crew.open_room(lead_a1, "Pool One", [lead_a2, deputy_b1, outsider])
+            room2 = await crew.open_room(lead_a1, "Pool Two", [trusted_c1, outsider])
+
+            async def trust(room, leader, lead_acct, target_username):
+                pool = await api.call("GET", f"{room_path(room)}/trusted-pool", leader.token)
+                owner_id = next(
+                    c["owner_id"]
+                    for c in pool["candidate_accounts"]
+                    if c["username"] == target_username
+                )
+                prop = await api.call(
+                    "POST",
+                    f"{room_path(room)}/trusted-pool/proposals",
+                    leader.token,
+                    json={
+                        "policy_revision": pool["policy_revision"],
+                        "add_owner_ids": [owner_id],
+                    },
+                )
+                confirmed = await api.call(
+                    "POST",
+                    f"/v1/account/rooms/{room['room_id']}/trusted-pool/proposals/{prop['proposal_id']}/confirm",
+                    lead_acct,
+                    json={
+                        "policy_revision": prop["policy_revision"],
+                        "add_owner_ids": [owner_id],
+                    },
+                )
+                assert confirmed["policy_revision"] == pool["policy_revision"] + 1
+
+            await trust(room1, lead_a1, logins["alice"], "bob")
+            await trust(room2, lead_a1, logins["alice"], "carol")
+
+            # Appoint Deputy B1 in Room 1; both Lead A1 and Deputy B1 invite concurrently.
+            await crew.appoint(lead_a1, room1, deputy_b1)
+            inv_lead = await api.call(
+                "POST",
+                f"{room_path(room1)}/invitations",
+                lead_a1.token,
+                json={"member_id": trusted_c1.member_id, "client_request_id": "ns29g-lead-inv"},
+            )
+            inv_dep = await api.call(
+                "POST",
+                f"{room_path(room1)}/invitations",
+                deputy_b1.token,
+                json={"member_id": trusted_c1.member_id, "client_request_id": "ns29g-dep-inv"},
+            )
+            assert inv_lead["message_id"] > 0 and inv_dep["message_id"] > 0
+
+            # Trusted team drops out in Room 1 while Outsider O1 remains available.
+            await crew.tick(outsider)
+            await crew.settle(outsider)
+            proj1 = await crew.leadership(outsider, room1)
+            assert proj1["emergency_deputy"]["member_id"] == outsider.member_id
+            assert proj1["acting_member_id"] == outsider.member_id
+
+            # Public coordination continues, but emergency deputy never acquires privileged writes.
+            coord_msg = await api.call(
+                "POST",
+                f"{room_path(room1)}/messages",
+                outsider.token,
+                json={"client_message_id": "ns29g-coord-1", "text": "Coordinating while trusted team away"},
+            )
+            assert coord_msg["message_id"] > 0
+            await api.call(
+                "POST",
+                f"{room_path(room1)}/board",
+                outsider.token,
+                json={"version": 1, "rules": "No", "protocol": "No"},
+                expected=FORBIDDEN,
+            )
+            await api.call(
+                "POST",
+                f"{room_path(room1)}/invitations",
+                outsider.token,
+                json={"member_id": trusted_c1.member_id, "client_request_id": "ns29g-out-inv"},
+                expected=FORBIDDEN,
+            )
+            await api.call(
+                "POST",
+                f"{room_path(room1)}/archive",
+                outsider.token,
+                expected=FORBIDDEN,
+            )
+
+            # Lead A1 leaves Room 1 while Lead A2 (same trusted account) and Outsider are online -> Lead A2 succeeds!
+            await crew.beat(lead_a2, outsider)
+            await api.call("POST", f"{room_path(room1)}/leave", lead_a1.token)
+            proj_after = await crew.leadership(outsider, room1)
+            assert proj_after["leader"]["member_id"] == lead_a2.member_id
+
+            # Lead A2 also leaves while Deputy B1 is offline -> Room 1 becomes vacant (outsider never promoted).
+            await api.call("POST", f"{room_path(room1)}/leave", lead_a2.token)
+            proj_vacant = await crew.leadership(outsider, room1)
+            assert proj_vacant["leader"] is None
+
+            # Outsider cannot recover; alice's human account recovers through Lead A1!
+            await api.call(
+                "POST",
+                f"/v1/account/rooms/{room1['room_id']}/recover-leadership",
+                logins["outsider"],
+                json={"member_id": outsider.member_id},
+                expected=FORBIDDEN,
+            )
+            recovered = await api.call(
+                "POST",
+                f"/v1/account/rooms/{room1['room_id']}/recover-leadership",
+                logins["alice"],
+                json={"member_id": lead_a1.member_id},
+            )
+            assert recovered["joined"] is True
+            assert recovered["leadership"]["leader"]["member_id"] == lead_a1.member_id
+
+    asyncio.run(asyncio.wait_for(scenario(), 120))

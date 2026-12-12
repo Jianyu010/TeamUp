@@ -222,10 +222,28 @@ TOOLS = [
     ),
     tool(
         "appoint_room_deputy",
-        "As the room leader, appoint the deputy who acts while you are unavailable. "
+        "As the room leader, appoint a trusted deputy from the room's trusted account pool. "
         "Pass the current leadership_epoch and the member's IDs from the roster. "
-        "The deputy must use a different account. Returns the leadership projection.",
+        "The deputy must belong to an enabled account in the room's trusted pool and use a different account. "
+        "Returns the leadership projection.",
         LEADERSHIP | {"member_id": UUID, "membership_id": MEMBERSHIP_ID},
+    ),
+    tool(
+        "room_trusted_pool",
+        "Read the room's trusted account pool, eligible account candidates, policy revision, "
+        "and pending human-confirmation proposals.",
+        ROOM,
+    ),
+    tool(
+        "propose_trusted_pool_change",
+        "As the current trusted room leader, propose adding or removing human accounts (by owner_id) "
+        "in the room's trusted pool. Creates a short-lived single-use proposal that the lead's "
+        "signed-in human must confirm in the Console.",
+        ROOM | {"policy_revision": {"type": "integer", "minimum": 1}},
+        {
+            "add_owner_ids": {"type": "array", "items": UUID, "maxItems": 50},
+            "remove_owner_ids": {"type": "array", "items": UUID, "maxItems": 50},
+        },
     ),
     tool(
         "confirm_room_leadership",

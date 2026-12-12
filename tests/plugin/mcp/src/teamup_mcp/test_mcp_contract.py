@@ -193,6 +193,8 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
                 "teamup_confirm_room_leadership",
                 "teamup_check_in",
                 "teamup_appoint_room_deputy",
+                "teamup_room_trusted_pool",
+                "teamup_propose_trusted_pool_change",
                 "teamup_join_room",
                 "teamup_leave_room",
                 "teamup_list_room_members",

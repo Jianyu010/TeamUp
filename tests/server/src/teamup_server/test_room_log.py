@@ -48,6 +48,15 @@ class Team:
 
     def join(self, name, owner="bob", heartbeat=True):
         token = self.enroll(name, owner)
+        with closing(sqlite3.connect(self.path)) as conn:
+            row = conn.execute("SELECT owner_id FROM accounts WHERE username = ?", (owner,)).fetchone()
+            if row is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO room_trusted_pool (room_id, owner_id, added_at, added_by_owner_id) "
+                    "VALUES (?, ?, '2026-11-28T00:00:00Z', ?)",
+                    (self.room, row[0], row[0]),
+                )
+                conn.commit()
         self.db.join_room(token, self.room)
         if heartbeat:
             self.db.record_leadership_heartbeat(token)

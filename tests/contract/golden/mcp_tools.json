@@ -23,7 +23,7 @@
       }
     },
     "teamup_appoint_room_deputy": {
-      "description": "As the room leader, appoint the deputy who acts while you are unavailable. Pass the current leadership_epoch and the member's IDs from the roster. The deputy must use a different account. Returns the leadership projection.",
+      "description": "As the room leader, appoint a trusted deputy from the room's trusted account pool. Pass the current leadership_epoch and the member's IDs from the roster. The deputy must belong to an enabled account in the room's trusted pool and use a different account. Returns the leadership projection.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -716,6 +716,43 @@
         "type": "object"
       }
     },
+    "teamup_propose_trusted_pool_change": {
+      "description": "As the current trusted room leader, propose adding or removing human accounts (by owner_id) in the room's trusted pool. Creates a short-lived single-use proposal that the lead's signed-in human must confirm in the Console.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "add_owner_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "policy_revision": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "remove_owner_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "policy_revision"
+        ],
+        "type": "object"
+      }
+    },
     "teamup_read_dm": {
       "description": "Read DM messages after a message ID. The response may report that older DM history expired.",
       "inputSchema": {
@@ -887,6 +924,22 @@
     },
     "teamup_room_leadership_candidates": {
       "description": "Read the current leadership epoch and the ranked eligible successors as room leader.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "type": "object"
+      }
+    },
+    "teamup_room_trusted_pool": {
+      "description": "Read the room's trusted account pool, eligible account candidates, policy revision, and pending human-confirmation proposals.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

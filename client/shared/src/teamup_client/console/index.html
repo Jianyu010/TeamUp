@@ -212,6 +212,20 @@
                 </form>
                 <p id="focus-invite-hint" class="muted"></p>
               </section>
+              <section id="focus-pool-section" class="focus-section" aria-labelledby="focus-pool-title" hidden>
+                <h3 id="focus-pool-title">Trusted accounts</h3>
+                <p id="focus-pool-hint" class="muted"></p>
+                <ul id="focus-pool-list"></ul>
+                <form id="focus-pool-form" hidden>
+                  <label>Add account <select id="focus-pool-add"></select></label>
+                  <button type="submit" id="focus-pool-propose">Propose addition</button>
+                </form>
+                <ul id="focus-pool-proposals"></ul>
+                <div id="focus-recover-section" hidden>
+                  <label>Recover as <select id="focus-recover-member"></select></label>
+                  <button type="button" id="focus-recover-btn">Recover leadership</button>
+                </div>
+              </section>
               <section id="focus-create-section" class="focus-section" aria-labelledby="focus-create-title">
                 <h3 id="focus-create-title">Create a child room</h3>
                 <form id="focus-create-form">

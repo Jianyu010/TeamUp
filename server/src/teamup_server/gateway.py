@@ -259,6 +259,17 @@ class _WakeAttempt(_Body):
     action: Literal["reserve", "settle", "retract"]
 
 
+class _TrustedPoolChange(_Body):
+    policy_revision: Annotated[int, Field(strict=True, gt=0)]
+    add_owner_ids: list[_Identifier] = Field(default_factory=list, max_length=50)
+    remove_owner_ids: list[_Identifier] = Field(default_factory=list, max_length=50)
+
+
+class _RecoverRoomLeadership(_Body):
+    member_id: _Identifier
+    leadership_epoch: Annotated[int, Field(strict=True, gt=0)] | None = None
+
+
 class _WakeBatch(_Body):
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
@@ -1233,6 +1244,67 @@ class Gateway:
             token: _Bearer, room_id: _Identifier, body: _LeadershipEpoch
         ) -> dict:
             return collaboration.confirm_room_leadership(token, room_id, body.leadership_epoch)
+
+        @app.get("/v1/rooms/{room_id}/trusted-pool", dependencies=[Depends(_reject_body)])
+        def room_trusted_pool(
+            token: _Bearer, room_id: _Identifier, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.room_trusted_pool(token, room_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/trusted-pool/proposals", dependencies=[Depends(_require_utf8)]
+        )
+        def propose_trusted_pool_change(
+            token: _Bearer, room_id: _Identifier, body: _TrustedPoolChange, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.propose_trusted_pool_change(
+                token,
+                room_id,
+                body.policy_revision,
+                add_owner_ids=body.add_owner_ids,
+                remove_owner_ids=body.remove_owner_ids,
+            )
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def confirm_trusted_pool_change(
+            token: _Bearer,
+            room_id: _Identifier,
+            proposal_id: _Identifier,
+            body: _TrustedPoolChange,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.confirm_trusted_pool_change(
+                token,
+                room_id,
+                proposal_id,
+                body.policy_revision,
+                add_owner_ids=body.add_owner_ids,
+                remove_owner_ids=body.remove_owner_ids,
+            )
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/recover-leadership",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def recover_room_leadership(
+            token: _Bearer,
+            room_id: _Identifier,
+            body: _RecoverRoomLeadership,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.recover_room_leadership(
+                token,
+                room_id,
+                body.member_id,
+                leadership_epoch=body.leadership_epoch,
+            )
 
         @app.get("/v1/rooms/{room_id}/members", dependencies=[Depends(_reject_body)])
         def room_members(

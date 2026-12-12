@@ -3,6 +3,10 @@ const childPath = "/api/child-rooms";
 const invitationPath = "/api/room-invitations";
 const leasePath = "/api/room-lease";
 const teamPath = "/api/team";
+const trustedPoolPath = "/api/room-trusted-pool";
+const trustedPoolProposalPath = "/api/room-trusted-pool/proposals";
+const trustedPoolConfirmPath = "/api/room-trusted-pool/confirm";
+const recoverLeadershipPath = "/api/room-recover-leadership";
 const noticeWindow = 15 * 60_000;
 const reasons = {
   leader_profile: "Leadership role",
@@ -80,14 +84,34 @@ export function leadershipRole(room, memberId) {
   return null;
 }
 
-// Whether this session currently holds leader authority (leadership.md#authority): only
-// the acting leader does. The Server rechecks every write; this only decides which
-// controls the console offers.
+// Whether this session currently holds acting privileged authority (leadership.md#authority):
+// trusted leader while available, else trusted deputy while available, else trusted leader
+// nominally. An emergency deputy never holds privileged authority.
 export function hasRoomAuthority(room, session, membership) {
   if (!session || !membership) return false;
   const lead = room?.leadership;
   if (!lead || typeof lead !== "object") return isRoomLeader(room, session, membership);
-  return Boolean(lead.acting_member_id) && lead.acting_member_id === session.member_id;
+  const leaderId = lead.leader?.member_id;
+  const deputyId = lead.deputy?.member_id;
+  const privileged = lead.leader?.available
+    ? leaderId
+    : lead.deputy?.available
+      ? deputyId
+      : leaderId;
+  return Boolean(privileged) && privileged === session.member_id;
+}
+
+// Whether this session may send invitations (leadership.md#authority): either the current
+// trusted leader or the current trusted deputy concurrently, never an emergency deputy.
+export function canInviteToRoom(room, session, membership) {
+  if (!session || !membership) return false;
+  if (membership.can_invite === true) return true;
+  const lead = room?.leadership;
+  if (!lead || typeof lead !== "object") return hasRoomAuthority(room, session, membership);
+  return (
+    (Boolean(lead.leader?.member_id) && lead.leader.member_id === session.member_id) ||
+    (Boolean(lead.deputy?.member_id) && lead.deputy.member_id === session.member_id)
+  );
 }
 
 // Console roster rows identify a member by `id` (the Client's /api/room-members shape:
@@ -355,6 +379,16 @@ export function focusedRoomPanel(context) {
   const inviteMember = get("focus-invite-member");
   const invite = get("focus-invite");
   const inviteHint = get("focus-invite-hint");
+  const poolSection = get("focus-pool-section");
+  const poolList = get("focus-pool-list");
+  const poolForm = get("focus-pool-form");
+  const poolAddSelect = get("focus-pool-add");
+  const poolProposeBtn = get("focus-pool-propose");
+  const poolProposals = get("focus-pool-proposals");
+  const poolHint = get("focus-pool-hint");
+  const recoverSection = get("focus-recover-section");
+  const recoverMember = get("focus-recover-member");
+  const recoverBtn = get("focus-recover-btn");
   const createSection = get("focus-create-section");
   const createForm = get("focus-create-form");
   const createName = get("focus-create-name");
@@ -428,23 +462,182 @@ export function focusedRoomPanel(context) {
     }
   }
 
+  let pool = null;
+  let poolLoading = false;
+  let poolRead = 0;
+
+  function inviter(room, actor) {
+    const membership = room.memberships.find(({session}) => session === actor.id);
+    return canInviteToRoom(room, actor, membership) || (pool?.can_invite === true) || leadState === "leader";
+  }
+
   function render() {
     if (!scope) return;
     const room = context.room();
     const actor = context.actor();
     if (room?.id !== scope.room || actor?.id !== scope.actor) return;
     const leads = leader(room, actor);
+    const canInvite = inviter(room, actor);
     const child = Boolean(room.parent_room_id);
     leaseSection.hidden = !child;
     childrenSection.hidden = child;
     createSection.hidden = child;
     if (child) renderLease(room, leads);
     create.disabled = busy;
-    inviteForm.hidden = !leads;
-    inviteHint.textContent = leads ? "" : "Only the current acting leader can send invitations.";
-    if (leads) renderInvite(room);
-    invite.disabled = busy || !leads || !inviteMember.value;
+    inviteForm.hidden = !canInvite;
+    inviteHint.textContent = canInvite ? "" : "Only the current trusted leader or trusted deputy can send invitations.";
+    if (canInvite) renderInvite(room);
+    invite.disabled = busy || !canInvite || !inviteMember.value;
+    if (poolSection) renderPool(room);
     if (rows) renderChildren();
+  }
+
+  function renderPool(room) {
+    if (!poolSection) return;
+    if (!pool) {
+      poolSection.hidden = true;
+      return;
+    }
+    poolSection.hidden = false;
+    const accounts = Array.isArray(pool.accounts) ? pool.accounts : [];
+    const candidates = Array.isArray(pool.candidate_accounts) ? pool.candidate_accounts : [];
+    const proposals = Array.isArray(pool.pending_proposals) ? pool.pending_proposals : [];
+    if (poolList) {
+      draw(poolList, JSON.stringify([pool.policy_revision, accounts, pool.can_propose]), () =>
+        accounts.length ? accounts.map((acct) => {
+          const item = node("li", undefined, "focus-pool-item");
+          const label = acct.username + (acct.enabled ? "" : " (disabled)");
+          item.append(node("span", label));
+          if (pool.can_propose) {
+            item.append(button("rm-" + acct.owner_id, "Propose remove", () => proposePoolChange([], [acct.owner_id]), "focus-pool-remove"));
+          }
+          return item;
+        }) : [node("li", "No trusted human accounts (privileged roles vacant).", "muted")]
+      );
+    }
+    if (poolForm) {
+      poolForm.hidden = !pool.can_propose || candidates.length === 0;
+      if (poolAddSelect && !poolForm.hidden) {
+        const selected = poolAddSelect.value;
+        draw(poolAddSelect, JSON.stringify(candidates), () => candidates.map((acct) => {
+          const option = node("option", acct.username);
+          option.value = acct.owner_id;
+          return option;
+        }));
+        poolAddSelect.value = candidates.some(({owner_id}) => owner_id === selected) ? selected : candidates[0]?.owner_id ?? "";
+      }
+      if (poolProposeBtn) poolProposeBtn.disabled = busy || !poolAddSelect?.value;
+    }
+    if (poolProposals) {
+      draw(poolProposals, JSON.stringify(proposals), () => proposals.map((prop) => {
+        const item = node("li", undefined, "focus-pool-proposal");
+        const changes = [];
+        if (prop.add_accounts?.length) changes.push("Add: " + prop.add_accounts.map((a) => a.username).join(", "));
+        if (prop.remove_accounts?.length) changes.push("Remove: " + prop.remove_accounts.map((a) => a.username).join(", "));
+        item.append(node("strong", changes.join(" · ") || "Trusted pool change"));
+        for (const line of prop.consequences || []) {
+          item.append(node("p", line, "muted"));
+        }
+        item.append(node("small", "Expires " + localDate(prop.expires_at)));
+        item.append(button("confirm-" + prop.proposal_id, "Confirm pool change", () => confirmPoolProposal(prop), "focus-pool-confirm"));
+        return item;
+      }));
+    }
+    if (poolHint) {
+      poolHint.textContent = "Policy revision " + String(pool.policy_revision) +
+        (pool.can_propose ? " · Proposals require your human account confirmation." : "");
+    }
+    if (recoverSection && recoverMember && recoverBtn) {
+      const lead = room?.leadership;
+      const recoverable = !lead?.leader || !lead.leader.available;
+      const readySessions = context.sessions().filter((s) => s.state === "ready" && s.member_id);
+      recoverSection.hidden = !recoverable || readySessions.length === 0;
+      if (!recoverSection.hidden) {
+        const selected = recoverMember.value;
+        draw(recoverMember, JSON.stringify(readySessions.map((s) => [s.member_id, s.label])), () =>
+          readySessions.map((s) => {
+            const opt = node("option", s.label);
+            opt.value = s.member_id;
+            return opt;
+          })
+        );
+        recoverMember.value = readySessions.some((s) => s.member_id === selected) ? selected : readySessions[0]?.member_id ?? "";
+        recoverBtn.disabled = busy || !recoverMember.value;
+      }
+    }
+  }
+
+  async function loadPool() {
+    if (!scope || !poolSection) return;
+    const current = scope;
+    const requestNo = ++poolRead;
+    poolLoading = true;
+    let result;
+    try {
+      result = await request(trustedPoolPath, {room: current.room, session: current.actor});
+    } catch {
+      result = {state: "unavailable"};
+    }
+    if (scope !== current || requestNo !== poolRead) return;
+    poolLoading = false;
+    pool = result.state === "ready" ? result : null;
+    render();
+  }
+
+  async function proposePoolChange(addOwnerIds, removeOwnerIds) {
+    const room = context.room();
+    const actor = context.actor();
+    if (busy || !scope || !actor || !pool) return;
+    await write({
+      working: "Creating trusted-pool proposal…",
+      run: () => request(trustedPoolProposalPath, {room: room.id, session: actor.id}, {
+        body: {
+          policy_revision: pool.policy_revision,
+          add_owner_ids: addOwnerIds,
+          remove_owner_ids: removeOwnerIds,
+        },
+      }),
+      done: async () => {
+        status.textContent = "Pool change proposed. Confirm below as the lead's signed-in human.";
+        await loadPool();
+      },
+    });
+  }
+
+  async function confirmPoolProposal(prop) {
+    const room = context.room();
+    if (busy || !scope || !room) return;
+    await write({
+      working: "Confirming trusted-pool change…",
+      run: () => request(trustedPoolConfirmPath, {room: room.id}, {
+        body: {
+          proposal_id: prop.proposal_id,
+          policy_revision: prop.policy_revision,
+          add_owner_ids: prop.add_owner_ids || [],
+          remove_owner_ids: prop.remove_owner_ids || [],
+        },
+      }),
+      done: async () => {
+        status.textContent = "Trusted pool updated.";
+        await loadPool();
+        await context.changed?.();
+      },
+    });
+  }
+
+  async function recoverLeadership() {
+    const room = context.room();
+    const memberId = recoverMember?.value;
+    if (busy || !scope || !room || !memberId) return;
+    await write({
+      working: "Recovering room leadership…",
+      run: () => request(recoverLeadershipPath, {room: room.id}, {body: {member_id: memberId}}),
+      done: async () => {
+        status.textContent = "Room leadership recovered.";
+        await loadPool();
+        await context.changed?.();
+      },
+    });
   }
 
   function renderLease(room, leads) {
@@ -649,7 +842,7 @@ export function focusedRoomPanel(context) {
     const room = context.room();
     const actor = context.actor();
     const member = inviteMember.value;
-    if (busy || !scope || !actor || !member || !leader(room, actor)) return;
+    if (busy || !scope || !actor || !member || !inviter(room, actor)) return;
     const key = JSON.stringify([actor.id, room.id, member]);
     const body = {member_id: member, client_request_id: retryId(key)};
     const name = (team || []).find(({id}) => id === member);
@@ -695,15 +888,19 @@ export function focusedRoomPanel(context) {
     if (scope?.room !== room.id || scope.actor !== actor.id) enter(room, actor);
     render();
     const leads = leader(room, actor);
+    const canInvite = inviter(room, actor);
     await Promise.all([
       !leads && !leadershipKnown(room) && leadState === "unknown" ? probe() : null,
       loadList(),
-      leads && team == null && !teamLoading ? loadTeam() : null,
+      canInvite && team == null && !teamLoading ? loadTeam() : null,
+      poolSection && pool === null && !poolLoading ? loadPool() : null,
     ]);
   }
 
   function reset() {
     clear();
+    pool = null;
+    poolLoading = false;
     status.textContent = "";
   }
 
@@ -716,6 +913,11 @@ export function focusedRoomPanel(context) {
     event.preventDefault();
     await sendInvitation();
   });
+  poolForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (poolAddSelect?.value) await proposePoolChange([poolAddSelect.value], []);
+  });
+  recoverBtn?.addEventListener("click", () => recoverLeadership());
   createForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     await createChild();

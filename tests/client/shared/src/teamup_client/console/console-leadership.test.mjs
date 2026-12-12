@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  deputyAppointmentBody, deputyAppointmentMessage, hasRoomAuthority, isRoomLeader, leadershipRole,
-  offersMakeDeputy, offersRemoval, renderLeadershipHeader,
+  canInviteToRoom, deputyAppointmentBody, deputyAppointmentMessage, hasRoomAuthority, isRoomLeader,
+  leadershipRole, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
 } from "../../../../../../client/shared/src/teamup_client/console/console-focused-rooms.mjs";
 import {leadershipRank, roomMembers} from "../../../../../../client/shared/src/teamup_client/console/console-members.js";
 import {roomBoard} from "../../../../../../client/shared/src/teamup_client/console/console-board.js";
@@ -93,11 +93,11 @@ function roomWith({leader = true, deputy = false, emergency = null} = {}) {
 const session = (member_id) => ({id: member_id + "-session", label: member_id, member_id});
 const membership = {session: "s"};
 
-test("authority belongs only to the projection's acting leader", () => {
+test("privileged authority belongs only to the acting trusted leader or deputy, never emergency deputy", () => {
   const cases = [
     [{leader: true, deputy: true, emergency: null}, ["lead"]],
     [{leader: false, deputy: true, emergency: null}, ["dep"]],
-    [{leader: false, deputy: false, emergency: true}, ["emer"]],
+    [{leader: false, deputy: false, emergency: true}, ["lead"]],
     [{leader: true, deputy: false, emergency: true}, ["lead"]],
     [{leader: false, deputy: false, emergency: false}, ["lead"]],
   ];
@@ -108,6 +108,10 @@ test("authority belongs only to the projection's acting leader", () => {
     }
     assert.equal(isRoomLeader(room, session("dep"), membership), false);
     assert.equal(isRoomLeader(room, session("lead"), membership), true);
+    assert.equal(canInviteToRoom(room, session("lead"), membership), true);
+    assert.equal(canInviteToRoom(room, session("dep"), membership), true);
+    assert.equal(canInviteToRoom(room, session("emer"), membership), false);
+    assert.equal(canInviteToRoom(room, session("other"), membership), false);
   }
   assert.equal(leadershipRole(roomWith({emergency: true}), "emer"), "emergency_deputy");
   // Older Servers: no projection, fall back to leader_member_id.

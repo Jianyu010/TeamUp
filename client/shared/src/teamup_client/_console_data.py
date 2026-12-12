@@ -260,6 +260,8 @@ class SessionLifecycle(Protocol):
 
     async def console_admin_session(self) -> dict: ...
 
+    async def console_account_post(self, path: str, body: dict) -> dict: ...
+
     async def console_maintenance_notice(self) -> dict: ...
 
     async def console_access(self, *, private: bool = False) -> dict: ...
@@ -861,6 +863,32 @@ class ConsoleReader:
     ) -> dict:
         try:
             result = await self._write(identity, f"/rooms/{room_id}/{operation}", body)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def confirm_trusted_pool(
+        self, room_id: str, proposal_id: str, body: dict
+    ) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
+                body,
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def recover_room_leadership(self, room_id: str, body: dict) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                f"/account/rooms/{room_id}/recover-leadership",
+                body,
+            )
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}

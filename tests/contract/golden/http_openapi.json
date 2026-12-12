@@ -254,6 +254,127 @@
         "summary": "Owner Release Member Binding"
       }
     },
+    "/v1/account/rooms/{room_id}/recover-leadership": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_RecoverRoomLeadership"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Recover Room Leadership V1 Account Rooms  Room Id  Recover Leadership Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Recover Room Leadership"
+      }
+    },
+    "/v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_TrustedPoolChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Confirm Trusted Pool Change V1 Account Rooms  Room Id  Trusted Pool Proposals  Proposal Id  Confirm Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Confirm Trusted Pool Change"
+      }
+    },
     "/v1/auth/capabilities": {
       "get": {
         "parameters": [
@@ -4977,6 +5098,108 @@
         "summary": "Report Progress"
       }
     },
+    "/v1/rooms/{room_id}/trusted-pool": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Room Trusted Pool V1 Rooms  Room Id  Trusted Pool Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Room Trusted Pool"
+      }
+    },
+    "/v1/rooms/{room_id}/trusted-pool/proposals": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_TrustedPoolChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Propose Trusted Pool Change V1 Rooms  Room Id  Trusted Pool Proposals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Propose Trusted Pool Change"
+      }
+    },
     "/v1/sync/capabilities": {
       "get": {
         "parameters": [
@@ -6019,6 +6242,32 @@
       "title": "_Reachability",
       "type": "object"
     },
+    "_RecoverRoomLeadership": {
+      "additionalProperties": false,
+      "properties": {
+        "leadership_epoch": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Leadership Epoch"
+        },
+        "member_id": {
+          "title": "Member Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "member_id"
+      ],
+      "title": "_RecoverRoomLeadership",
+      "type": "object"
+    },
     "_ReleaseBinding": {
       "additionalProperties": false,
       "properties": {
@@ -6361,6 +6610,37 @@
         "note"
       ],
       "title": "_TaskProgress",
+      "type": "object"
+    },
+    "_TrustedPoolChange": {
+      "additionalProperties": false,
+      "properties": {
+        "add_owner_ids": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Add Owner Ids",
+          "type": "array"
+        },
+        "policy_revision": {
+          "exclusiveMinimum": 0.0,
+          "title": "Policy Revision",
+          "type": "integer"
+        },
+        "remove_owner_ids": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Remove Owner Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "policy_revision"
+      ],
+      "title": "_TrustedPoolChange",
       "type": "object"
     },
     "_WakeAttempt": {

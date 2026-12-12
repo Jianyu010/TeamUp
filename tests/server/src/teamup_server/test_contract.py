@@ -87,7 +87,22 @@ KEYS = {"alice": credential("enroll-alice"), "bob": credential("enroll-bob")}
 
 @contextmanager
 def api(db_path):
+    accounts: dict[str, str] = {}
+    if not Path(db_path).exists():
+        store = Collaboration(db_path, KEYS)
+        for name in ("alice", "bob"):
+            store.create_account(name, "a sufficiently long password")
+            accounts[name] = store.login(name, "a sufficiently long password")["access_token"]
     with live_server(db_path) as (client, _):
+        if not accounts:
+            for name in ("alice", "bob"):
+                resp = client.post(
+                    "/v1/auth/login",
+                    json={"username": name, "password": "a sufficiently long password"},
+                )
+                if resp.status_code == 200:
+                    accounts[name] = resp.json()["access_token"]
+        client._teamup_accounts = accounts  # type: ignore[attr-defined]
         yield client
 
 
@@ -132,9 +147,10 @@ def auth(token):
 
 
 def enroll(client, label, *, owner="alice", session=None, role=None):
+    token = getattr(client, "_teamup_accounts", {}).get(owner, KEYS[owner])
     return client.post(
         "/v1/members",
-        headers=auth(KEYS[owner]),
+        headers=auth(token),
         json={
             "harness_instance_id": "shared-harness",
             "session_key": label if session is None else session,
