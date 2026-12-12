@@ -305,32 +305,52 @@ def test_offline_entry_cannot_use_a_previously_unseen_warm_room():
 
 
 @pytest.mark.scenario(
-    "NS-34E", "Older history and a delayed refresh preserve the viewport anchor"
+    "NS-34E",
+    "A delayed refresh preserves the viewport even at the top of older history",
 )
 def test_history_and_delayed_refresh_preserve_the_viewport():
     exercise_history_and_delayed_refresh(retry=False)
+
+
+@pytest.mark.scenario(
+    "NS-34H", "A successful history retry preserves an outstanding refresh warning"
+)
+def test_history_retry_preserves_the_refresh_warning():
     exercise_history_and_delayed_refresh(retry=True)
+    exercise_history_and_delayed_refresh(retry=True, delay_before_prepend=True)
 
 
-def exercise_history_and_delayed_refresh(*, retry):
+def exercise_history_and_delayed_refresh(*, retry, delay_before_prepend=False):
     rooms = ControlledRooms()
     with browser_page(ORIGIN) as (page, expect):
+        if delay_before_prepend:
+            # At this width, the status wraps below the room tabs.
+            page.set_viewport_size({"width": 500, "height": 800})
         open_alpha(page, expect, rooms)
+        scroll = page.locator("#chat-scroll")
         # Position the viewport just below the history header without firing the top threshold.
-        page.locator("#chat-scroll").evaluate("scroll => { scroll.scrollTop = 175; }")
+        scroll.evaluate("scroll => { scroll.scrollTop = 175; }")
         progress = page.locator("#older-progress")
         warning = page.locator("#older-error")
-        status = page.locator("#chat-status")
+        banner = page.get_by_text(
+            "Showing last loaded messages · Refresh delayed", exact=True
+        )
         expect(progress).to_be_hidden()
-        expect(status).to_be_empty()
+        expect(banner).to_have_count(0)
         anchor = message_anchor(page, next_frame=True)
+        viewport = scroll.bounding_box()
         assert anchor is not None
+        assert viewport is not None
 
         def check_anchor(stage):
             current = message_anchor(page, anchor[0], next_frame=True)
             assert current is not None and abs(current[1] - anchor[1]) <= 2, (
                 f"{stage} moved {anchor!r} to {current!r}"
             )
+            bounds = scroll.bounding_box()
+            assert bounds is not None and bounds["y"] == pytest.approx(
+                viewport["y"], abs=2
+            ), f"{stage} shifted the transcript viewport"
 
         def request_older(count):
             # Invoke the button without Playwright scrolling it into view.
@@ -365,23 +385,37 @@ def exercise_history_and_delayed_refresh(*, retry):
             page.evaluate('window.dispatchEvent(new Event("focus"))')
         check_anchor("Pending older page with concurrent refresh")
         assert len(rooms.recent) == 1
+        refresh, _ = rooms.recent[0]
+
+        def delay_refresh():
+            refresh.fulfill(status=503, json={"state": "unavailable"})
+            expect(banner).to_be_visible()
+            check_anchor("Refresh-delay banner")
+
+        if delay_before_prepend:
+            delay_refresh()
 
         pending.fulfill(json=rooms.chat(room, before=params["before"]))
         expect(progress).to_be_hidden()
         expect(page.get_by_text("Alpha message 01", exact=True)).to_be_attached()
         check_anchor("Prepended older page")
 
-        refresh, _ = rooms.recent[0]
-        refresh.fulfill(status=503, json={"state": "unavailable"})
-        expect(status).to_have_text("Showing last loaded messages · Refresh delayed")
-        check_anchor("Refresh-delay banner")
+        if delay_before_prepend:
+            expect(banner).to_be_visible()
+        else:
+            delay_refresh()
+        if not retry:
+            # With history exhausted, scrolling to the top cannot trigger another page.
+            scroll.evaluate("scroll => { scroll.scrollTop = 0; }")
+            anchor = message_anchor(page, next_frame=True)
+            assert anchor is not None and anchor[0] == "msg-1"
 
         rooms.hold_recent = False
         for refresh, body in rooms.recent[1:]:
             refresh.fulfill(json=body)
         page.evaluate('window.dispatchEvent(new Event("focus"))')
         expect(page.get_by_text("Alpha message 65", exact=True)).to_be_attached()
-        expect(status).to_be_empty()
+        expect(banner).to_have_count(0)
         check_anchor("Recovered refresh")
 
 
