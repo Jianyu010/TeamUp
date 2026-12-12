@@ -6638,8 +6638,9 @@ class Collaboration:
             expected_remove = json.loads(proposal["remove_owner_ids"])
             if (
                 policy_revision != proposal["policy_revision"]
-                or add_ids != expected_add
-                or remove_ids != expected_remove
+                or (not add_ids and not remove_ids)
+                or not set(add_ids).issubset(expected_add)
+                or not set(remove_ids).issubset(expected_remove)
             ):
                 raise CollaborationError("conflict")
             room = connection.execute(
@@ -6752,6 +6753,166 @@ class Collaboration:
             "proposal_id": proposal_id,
             "approved_by_owner_id": approver_owner_id,
         }
+
+    def update_trusted_pool_directly(
+        self,
+        account_token: str,
+        room_id: str,
+        policy_revision: int,
+        add_owner_ids: list[str] | None = None,
+        remove_owner_ids: list[str] | None = None,
+    ) -> dict:
+        """Signed-in human owning the room's trusted leader or deputy updates the trusted pool directly (#302)."""
+        if type(policy_revision) is not int or policy_revision < 1:
+            raise CollaborationError("invalid_request")
+        add_ids = self._normalize_owner_id_list(add_owner_ids)
+        remove_ids = self._normalize_owner_id_list(remove_owner_ids)
+        if (not add_ids and not remove_ids) or (set(add_ids) & set(remove_ids)):
+            raise CollaborationError("invalid_request")
+        notified: set[str] = set()
+        with self._transaction(write=True) as connection:
+            approver_owner_id = self._enrollment_owner(connection, account_token, allow_legacy=False)
+            room = connection.execute(
+                """
+                SELECT r.policy_revision, r.visibility, r.archived_at,
+                    c.expires_us <= teamup_now_us() AS lease_expired
+                FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id)
+                WHERE r.room_id = ?
+                """,
+                (room_id,),
+            ).fetchone()
+            if room is None:
+                raise CollaborationError("not_found")
+            if room["archived_at"] is not None or room["lease_expired"]:
+                raise CollaborationError("room_archived")
+            if room["policy_revision"] != policy_revision:
+                raise CollaborationError("conflict")
+            if not _is_trusted_owner(connection, room_id, approver_owner_id):
+                raise CollaborationError("forbidden")
+            state = _room_leader(connection, room_id)
+            if state is None:
+                raise CollaborationError("forbidden")
+            actor_member_id: str | None = None
+            for role_col in ("leader_member_id", "deputy_member_id"):
+                mid = state[role_col]
+                if mid is not None and _is_trusted_member(connection, room_id, mid):
+                    owner_row = connection.execute(
+                        "SELECT owner_id FROM members WHERE member_id = ?", (mid,)
+                    ).fetchone()
+                    if owner_row is not None and owner_row["owner_id"] == approver_owner_id:
+                        actor_member_id = mid
+                        break
+            if actor_member_id is None:
+                raise CollaborationError("forbidden")
+            current_pool = {
+                row["owner_id"]: bool(row["enabled"])
+                for row in connection.execute(
+                    """
+                    SELECT p.owner_id, (a.disabled = 0) AS enabled
+                    FROM room_trusted_pool AS p JOIN accounts AS a ON a.owner_id = p.owner_id
+                    WHERE p.room_id = ?
+                    """,
+                    (room_id,),
+                ).fetchall()
+            }
+            for oid in add_ids:
+                if oid in current_pool:
+                    raise CollaborationError("conflict")
+                acct = connection.execute(
+                    "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (oid,)
+                ).fetchone()
+                if acct is None:
+                    raise CollaborationError("conflict")
+            for oid in remove_ids:
+                if oid not in current_pool:
+                    raise CollaborationError("conflict")
+            if room["visibility"] == "private":
+                remaining_enabled = {
+                    oid for oid, enabled in current_pool.items() if enabled and oid not in remove_ids
+                } | set(add_ids)
+                if not remaining_enabled:
+                    raise CollaborationError("conflict")
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            now_text = _rfc3339(now_dt)
+            for oid in add_ids:
+                connection.execute(
+                    """
+                    INSERT INTO room_trusted_pool (room_id, owner_id, added_at, added_by_owner_id)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (room_id, oid, now_text, approver_owner_id),
+                )
+            for oid in remove_ids:
+                connection.execute(
+                    "DELETE FROM room_trusted_pool WHERE room_id = ? AND owner_id = ?",
+                    (room_id, oid),
+                )
+            new_revision = int(
+                connection.execute(
+                    "UPDATE rooms SET policy_revision = policy_revision + 1 WHERE room_id = ? RETURNING policy_revision",
+                    (room_id,),
+                ).fetchone()["policy_revision"]
+            )
+            self._log_room_event(
+                connection,
+                room_id,
+                "trusted_pool_changed",
+                actor=actor_member_id,
+                detail={
+                    "added": add_ids,
+                    "removed": remove_ids,
+                    "approved_by_owner_id": approver_owner_id,
+                    "policy_revision": new_revision,
+                    "direct": True,
+                },
+            )
+            if approver_owner_id in remove_ids and state["leader_member_id"] == actor_member_id:
+                self._departing_room_leader(
+                    connection, state, notified, reason="pool_changed", actor=actor_member_id
+                )
+            notified.update(self._reconcile_room_roles(connection, room_id, now_us, cause="pool_changed"))
+            accounts = self._trusted_pool_accounts(connection, room_id)
+        self._notify(notified)
+        return {
+            "room_id": room_id,
+            "policy_revision": new_revision,
+            "accounts": accounts,
+            "approved_by_owner_id": approver_owner_id,
+        }
+
+    def reject_trusted_pool_proposal(
+        self, account_token: str, room_id: str, proposal_id: str
+    ) -> dict:
+        """Signed-in human disapproves a pending trusted-pool proposal (#302)."""
+        if not isinstance(proposal_id, str) or not proposal_id.strip():
+            raise CollaborationError("invalid_request")
+        with self._transaction(write=True) as connection:
+            approver_owner_id = self._enrollment_owner(connection, account_token, allow_legacy=False)
+            proposal = connection.execute(
+                "SELECT * FROM room_pool_proposals WHERE proposal_id = ? AND room_id = ?",
+                (proposal_id, room_id),
+            ).fetchone()
+            if proposal is None:
+                raise CollaborationError("not_found")
+            if proposal["lead_owner_id"] != approver_owner_id:
+                raise CollaborationError("forbidden")
+            now_dt = self._now_datetime()
+            now_text = _rfc3339(now_dt)
+            if proposal["committed_at"] is None:
+                connection.execute(
+                    """
+                    UPDATE room_pool_proposals
+                    SET expires_us = 0, committed_at = ?, committed_by_owner_id = ?
+                    WHERE proposal_id = ?
+                    """,
+                    (now_text, approver_owner_id, proposal_id),
+                )
+            return {
+                "room_id": room_id,
+                "proposal_id": proposal_id,
+                "rejected": True,
+            }
 
     def recover_room_leadership(
         self,

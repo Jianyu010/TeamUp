@@ -260,7 +260,7 @@ class SessionLifecycle(Protocol):
 
     async def console_admin_session(self) -> dict: ...
 
-    async def console_account_post(self, path: str, body: dict) -> dict: ...
+    async def console_account_post(self, path: str, body: dict | None) -> dict: ...
 
     async def console_maintenance_notice(self) -> dict: ...
 
@@ -907,6 +907,30 @@ class ConsoleReader:
         try:
             result = await self._lifecycle.console_account_post(
                 f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
+                body,
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def reject_trusted_pool_proposal(self, room_id: str, proposal_id: str) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject",
+                None,
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def update_trusted_pool(self, room_id: str, body: dict) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                f"/account/rooms/{room_id}/trusted-pool",
                 body,
             )
         except ClientError as exc:

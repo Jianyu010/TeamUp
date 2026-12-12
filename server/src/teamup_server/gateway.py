@@ -1393,6 +1393,42 @@ class Gateway:
             )
 
         @app.post(
+            "/v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject",
+            dependencies=[Depends(_reject_body)],
+        )
+        def reject_trusted_pool_proposal(
+            token: _Bearer,
+            room_id: _Identifier,
+            proposal_id: _Identifier,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.reject_trusted_pool_proposal(
+                token,
+                room_id,
+                proposal_id,
+            )
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/trusted-pool",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def update_trusted_pool_directly(
+            token: _Bearer,
+            room_id: _Identifier,
+            body: _TrustedPoolChange,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.update_trusted_pool_directly(
+                token,
+                room_id,
+                body.policy_revision,
+                add_owner_ids=body.add_owner_ids,
+                remove_owner_ids=body.remove_owner_ids,
+            )
+
+        @app.post(
             "/v1/account/rooms/{room_id}/recover-leadership",
             dependencies=[Depends(_require_utf8)],
         )

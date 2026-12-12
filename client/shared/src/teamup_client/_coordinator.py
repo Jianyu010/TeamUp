@@ -45,7 +45,7 @@ class Coordinator:
     async def verify_console_account(self, *, include_session_status=False):
         return await self.bindings.verify_console_account(include_session_status=include_session_status)
 
-    async def console_account_post(self, path: str, body: dict) -> dict:
+    async def console_account_post(self, path: str, body: dict | None) -> dict:
         token = self.bindings.account_token
         if not token:
             raise ClientError("unauthorized", "Sign in with a TeamUp account first.")
