@@ -17,6 +17,7 @@ def benchmark_registry(profile):
     from tests.scenarios.perf.focused_session_churn import CHURN_BENCHMARKS
     from tests.scenarios.perf.leadership_churn import LEADERSHIP_BENCHMARKS
     from tests.scenarios.perf.pressure import PRESSURE_BENCHMARKS
+    from tests.scenarios.perf.private_room_pressure import PRIVATE_PRESSURE_BENCHMARKS
     from tests.scenarios.perf.recovery import ARCHIVE_BENCHMARKS
     from tests.scenarios.perf.room_sync import ROOM_SYNC_BENCHMARKS
     from tests.scenarios.perf.session_pings import SESSION_PING_BENCHMARKS
@@ -39,7 +40,13 @@ def benchmark_registry(profile):
         | CODEX_BATCH_BENCHMARKS
     )
     if profile == "weekly":
-        weekly = scaled | ROOM_SYNC_BENCHMARKS | DESKTOP_OFFLINE_BENCHMARKS | WARM_ROOM_RECOVERY
+        weekly = (
+            scaled
+            | ROOM_SYNC_BENCHMARKS
+            | DESKTOP_OFFLINE_BENCHMARKS
+            | WARM_ROOM_RECOVERY
+            | PRIVATE_PRESSURE_BENCHMARKS
+        )
         weekly["NP-27"] = ("Concurrent ping delivery across member handoffs", binding_swap)
         return dict(sorted(weekly.items()))
     return BENCHMARKS | {

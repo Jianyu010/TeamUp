@@ -13,6 +13,7 @@ from . import tasks
 from .agents import Spec
 from .binding_swap import binding_swap
 from .run import Failure, Run
+from .stack import call, wait_until
 
 RULES = "Keep messages short. Answer every @mention in the room."
 PROTOCOL = "Read and acknowledge this board. Reply in the room, not elsewhere."
@@ -1087,6 +1088,238 @@ async def we08(options) -> str:
         return "The successor joined separately and continued the task without replaying the retired member's intent"
 
 
+async def we11(options) -> str:
+    specs = [
+        Spec("A", "Private Room Creator"),
+        Spec("B", "Invited Successor"),
+    ]
+    async with Run("WE-11", specs, options, accounts=(("A",), ("B",))) as run:
+        base_url = f"http://127.0.0.1:{run.stack.port}/v1/"
+        dev_a = run.stack.developers["A"]
+        dev_b = run.stack.developers["B"]
+        if not dev_a.account_token or not dev_b.account_token:
+            raise Failure("WE-11 requires account-backed developers")
+
+        # 1. Agent A registers and creates a private room; Agent B registers separately.
+        def create_private_room():
+            async def script(ctx):
+                await ctx.call(
+                    "register",
+                    name="Private Creator",
+                    description="Creates and leads the private room.",
+                )
+                room = await ctx.call(
+                    "create_room",
+                    name="Weekly Private Smoke",
+                    rules=RULES,
+                    protocol=PROTOCOL,
+                    visibility="private",
+                )
+                board = await ctx.call("get_board", room_id=room["room_id"])
+                await ctx.call(
+                    "ack_board", room_id=room["room_id"], version=board["version"]
+                )
+                await ctx.call(
+                    "send_message",
+                    room_id=room["room_id"],
+                    client_message_id="we11-open",
+                    text="Private room ready for invitation.",
+                )
+
+            return tasks.Task(
+                "Register as 'Private Creator', create a private room named 'Weekly Private Smoke' "
+                "with visibility='private', acknowledge its Board, and post 'Private room ready for invitation.'",
+                script,
+            )
+
+        def register_b():
+            async def script(ctx):
+                await ctx.call(
+                    "register",
+                    name="Invited Successor",
+                    description="Accepts private invitation and takes leadership handoff.",
+                )
+
+            return tasks.Task(
+                "Register as 'Invited Successor' so you can receive a private-room invitation.",
+                script,
+            )
+
+        await run.phase(("A", create_private_room()), ("B", register_b()))
+        room_id = run.room_id()
+        b_id = run.member_id("B")
+        await run.reachable(room_id)
+
+        # Verify creator retention disclosure via Server and B's pre-invite denial via MCP.
+        async with httpx.AsyncClient(base_url=base_url, trust_env=False) as api:
+            policy_resp = await api.get(
+                "rooms/private-retention-policy",
+                headers={"Authorization": f"Bearer {dev_a.account_token}"},
+            )
+            if policy_resp.status_code != 200:
+                raise Failure(
+                    f"Retention policy read failed: {policy_resp.status_code} {policy_resp.text}"
+                )
+            policy = policy_resp.json()
+            if policy.get("default_choice") not in {"ordinary_backups", "indefinite_archive"}:
+                raise Failure(f"Unexpected retention policy: {policy}")
+
+        async with dev_b.session() as b_session:
+            failed, err = await call(b_session, "get_board", room_id=room_id)
+            if not failed or "not_found" not in str(err):
+                raise Failure(
+                    f"Uninvited member could see private room: failed={failed} err={err}"
+                )
+
+        # 3. A issues a private invitation to B; B accepts/joins and posts.
+        def issue_invite():
+            async def script(ctx):
+                await ctx.call(
+                    "invite_to_room",
+                    room_id=room_id,
+                    member_id=b_id,
+                    client_request_id="we11-invite-b",
+                )
+
+            return tasks.Task(
+                f"Invite member {b_id} to private room {room_id} using teamup_invite_to_room "
+                "with client_request_id 'we11-invite-b'.",
+                script,
+            )
+
+        await run.phase(("A", issue_invite()))
+
+        def accept_and_post():
+            async def script(ctx):
+                await ctx.call("join_room", room_id=room_id)
+                board = await ctx.call("get_board", room_id=room_id)
+                await ctx.call("ack_board", room_id=room_id, version=board["version"])
+                await ctx.call(
+                    "send_message",
+                    room_id=room_id,
+                    client_message_id="we11-b-joined",
+                    text="Accepted private invitation and joined.",
+                )
+
+            return tasks.Task(
+                f"Join private room {room_id}, acknowledge its Board, and post "
+                "'Accepted private invitation and joined.'",
+                script,
+            )
+
+        await run.phase(("B", accept_and_post()))
+
+        # 4. Reconnect B's Client and verify continued room access via MCP.
+        dev_b.client.stop()
+        if dev_b.socket_path.exists():
+            dev_b.socket_path.unlink()
+        restarted = dev_b.client.start()
+        await wait_until(dev_b.socket_path.exists, "B client socket", child=restarted)
+        await run.reachable(room_id, names=["B"])
+
+        def post_after_reconnect():
+            async def script(ctx):
+                await ctx.call(
+                    "send_message",
+                    room_id=room_id,
+                    client_message_id="we11-b-reconnected",
+                    text="Reconnected to private room cleanly.",
+                )
+
+            return tasks.Task(
+                f"Post 'Reconnected to private room cleanly.' in private room {room_id}.",
+                script,
+            )
+
+        await run.phase(("B", post_after_reconnect()))
+
+        # 5. Creator adds B's account to trusted pool, then hands off leadership to B.
+        pool = await run.read("A", "room_trusted_pool", room_id=room_id)
+        b_owner = next(
+            (
+                row["owner_id"]
+                for row in pool.get("candidate_accounts", [])
+                if row.get("username") == "weekly-owner-2"
+            ),
+            None,
+        )
+        if not b_owner:
+            raise Failure(f"Could not find B's account in candidate_accounts: {pool}")
+        async with httpx.AsyncClient(base_url=base_url, trust_env=False) as api:
+            add_resp = await api.post(
+                f"account/rooms/{room_id}/trusted-pool",
+                headers={"Authorization": f"Bearer {dev_a.account_token}"},
+                json={
+                    "policy_revision": pool["policy_revision"],
+                    "add_owner_ids": [b_owner],
+                    "remove_owner_ids": [],
+                },
+            )
+            if add_resp.status_code != 200:
+                raise Failure(f"Trusted pool update failed: {add_resp.text}")
+
+        cands = await run.read("A", "room_leadership_candidates", room_id=room_id)
+        b_cand = next(
+            (c for c in cands["candidates"] if c["member_id"] == b_id), None
+        )
+        if b_cand is None:
+            raise Failure(f"B is not an eligible leadership successor: {cands}")
+
+        def handoff_to_b():
+            async def script(ctx):
+                await ctx.call(
+                    "handoff_room_leadership",
+                    room_id=room_id,
+                    leadership_epoch=cands["leadership_epoch"],
+                    mode="choose",
+                    member_id=b_id,
+                    membership_id=b_cand["membership_id"],
+                )
+
+            return tasks.Task(
+                f"Hand off leadership of room {room_id} (epoch {cands['leadership_epoch']}) "
+                f"to member {b_id} (membership {b_cand['membership_id']}) using "
+                "teamup_handoff_room_leadership with mode='choose'.",
+                script,
+            )
+
+        await run.phase(("A", handoff_to_b()))
+
+        # Verify through MCP that A sees all 3 messages, B sees post-join messages
+        # (from_join private history policy), and B holds leadership.
+        msgs_a = [m["text"] for m in await run.messages(room_id, "A")]
+        for expected in (
+            "Private room ready for invitation.",
+            "Accepted private invitation and joined.",
+            "Reconnected to private room cleanly.",
+        ):
+            if not any(expected in t for t in msgs_a):
+                raise Failure(f"Missing expected message {expected!r} in A's history: {msgs_a}")
+        msgs_b = [m["text"] for m in await run.messages(room_id, "B")]
+        for expected in (
+            "Accepted private invitation and joined.",
+            "Reconnected to private room cleanly.",
+        ):
+            if not any(expected in t for t in msgs_b):
+                raise Failure(f"Missing expected message {expected!r} in B's history: {msgs_b}")
+
+        rooms_b = (await run.read("B", "list_rooms"))["rooms"]
+        priv_row = next((r for r in rooms_b if r["room_id"] == room_id), None)
+        if priv_row is None:
+            raise Failure(f"B MCP list_rooms did not show private room: {rooms_b}")
+        leader_id = (priv_row.get("leadership") or {}).get("leader", {}).get("member_id")
+        if leader_id != b_id:
+            raise Failure(f"B is not projected as leader via MCP: {priv_row}")
+        pool_b = await run.read("B", "room_trusted_pool", room_id=room_id)
+        if pool_b.get("visibility") != "private":
+            raise Failure(f"B MCP room_trusted_pool did not report private visibility: {pool_b}")
+
+        return (
+            "Creator verified retention disclosure, created private room, invited B, "
+            "B accepted, reconnected, and received trusted leadership handoff"
+        )
+
+
 SCENARIOS = [
     Scenario("WE-01", "Same-account direct-message wake", 2, 5, 600, we01),
     Scenario("WE-02", "Three-agent room with @mentions", 3, 14, 720, we02),
@@ -1100,4 +1333,12 @@ SCENARIOS = [
     Scenario("WE-08", "Member replacement during a room task", 3, 7, 600, we08),
     Scenario("WE-09", "Continue a member’s work on a second Client", 3, 8, 900, binding_swap),
     Scenario("WE-10", "Cross-account direct-message wake", 2, 5, 600, we10),
+    Scenario(
+        "WE-11",
+        "Private-room retention disclosure, invitation, reconnect, and leadership handoff",
+        2,
+        6,
+        600,
+        we11,
+    ),
 ]
