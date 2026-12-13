@@ -2074,6 +2074,7 @@ class Collaboration:
         )
         self._scan_cursor = ""
         self._roles_cursor = ""
+        self._private_sweep_cursor = ""
         # A leader online but unwakeable in a room this long loses leadership (leadership.md).
         self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
         self._room_log_cursor = ""
@@ -8177,23 +8178,51 @@ class Collaboration:
         )
 
     def sweep_private_rooms(self) -> bool:
-        """Evaluate private-room leadership grace deadlines and purge expired production copies (#291, #315)."""
+        """Evaluate private-room leadership grace deadlines and purge expired production copies (#291, #315, #317)."""
         notified: set[str] = set()
         more_due = False
         with self._transaction(write=True) as connection:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
             now_text = _rfc3339(now_dt)
-            active_private = connection.execute(
+            evaluated: set[str] = set()
+            # 1. Always prioritize active private rooms whose grace deadline is already due.
+            overdue_grace = connection.execute(
                 """
                 SELECT room_id FROM rooms
                 WHERE visibility = 'private' AND archived_at IS NULL
+                    AND leadership_grace_deadline_us IS NOT NULL
+                    AND leadership_grace_deadline_us <= ?
+                ORDER BY leadership_grace_deadline_us, room_id LIMIT ?
+                """,
+                (now_us, _ROOM_ARCHIVE_BATCH + 1),
+            ).fetchall()
+            overdue_more = len(overdue_grace) > _ROOM_ARCHIVE_BATCH
+            for row in overdue_grace[:_ROOM_ARCHIVE_BATCH]:
+                rid = row["room_id"]
+                self._evaluate_private_leadership(connection, rid, now_dt, notified)
+                evaluated.add(rid)
+            # 2. Fair keyset-paginated traversal across all active private rooms.
+            active_private = connection.execute(
+                """
+                SELECT room_id FROM rooms
+                WHERE visibility = 'private' AND archived_at IS NULL AND room_id > ?
                 ORDER BY room_id LIMIT ?
                 """,
-                (_ROOM_ARCHIVE_BATCH,),
+                (self._private_sweep_cursor, _ROOM_ARCHIVE_BATCH + 1),
             ).fetchall()
-            for row in active_private:
-                self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
+            active_more = len(active_private) > _ROOM_ARCHIVE_BATCH
+            batch = active_private[:_ROOM_ARCHIVE_BATCH]
+            for row in batch:
+                rid = row["room_id"]
+                if rid not in evaluated:
+                    self._evaluate_private_leadership(connection, rid, now_dt, notified)
+                    evaluated.add(rid)
+            if active_more:
+                self._private_sweep_cursor = batch[-1]["room_id"]
+            else:
+                self._private_sweep_cursor = ""
+            # 3. Purge expired closed private rooms with per-room savepoint isolation.
             expired_private = connection.execute(
                 """
                 SELECT room_id FROM rooms
@@ -8218,7 +8247,8 @@ class Collaboration:
                         "Failed to purge expired private room %s; continuing with remaining rooms",
                         row["room_id"],
                     )
-            more_due = len(expired_private) == _ROOM_ARCHIVE_BATCH and failed_purges < len(expired_private)
+            expired_more = len(expired_private) == _ROOM_ARCHIVE_BATCH and failed_purges < len(expired_private)
+            more_due = overdue_more or active_more or expired_more
         self._notify(notified)
         return more_due
 
