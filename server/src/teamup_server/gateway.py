@@ -275,10 +275,6 @@ class _RevivePrivateRoom(_Body):
     client_request_id: _ShortText | None = None
 
 
-class _RevivePrivateRoomMember(_Body):
-    client_request_id: _ShortText | None = None
-
-
 class _WakeBatch(_Body):
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
@@ -1464,19 +1460,14 @@ class Gateway:
                 client_request_id=body.client_request_id,
             )
 
-        @app.post("/v1/rooms/{room_id}/revive")
-        def revive_private_room_as_member(
+        @app.get("/v1/rooms/{room_id}/revive", dependencies=[Depends(_reject_body)])
+        def revive_private_room_guidance(
             token: _Bearer,
             room_id: _Identifier,
             response: Response,
-            body: _RevivePrivateRoomMember | None = None,
         ) -> dict:
             _no_store(response)
-            return collaboration.revive_private_room_as_member(
-                token,
-                room_id,
-                client_request_id=body.client_request_id if body is not None else None,
-            )
+            return collaboration.revive_private_room_guidance(token, room_id)
 
         @app.get("/v1/rooms/{room_id}/members", dependencies=[Depends(_reject_body)])
         def room_members(

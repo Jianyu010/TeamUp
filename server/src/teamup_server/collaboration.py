@@ -8272,27 +8272,105 @@ class Collaboration:
         self._notify(notified)
         return result
 
-    def revive_private_room_as_member(
+    def revive_private_room_guidance(
         self,
         token: str,
         room_id: str,
-        *,
-        client_request_id: str | None = None,
     ) -> dict:
-        """Revive an eligible closed private room as an active member owned by an enabled frozen-pool account (#291)."""
-        if client_request_id is not None and (not isinstance(client_request_id, str) or not client_request_id.strip()):
-            raise CollaborationError("invalid_request")
-        notified: set[str] = set()
-        with self._transaction(write=True) as connection:
+        """Read-only revival eligibility and human-action guidance for an agent (#319). Never commits revival."""
+        with self._transaction() as connection:
             member = _member(connection, token)
+            member_id = member["member_id"]
             owner_id = member["owner_id"]
-            if owner_id is None:
-                raise CollaborationError("forbidden")
-            result = self._revive_private_room_tx(
-                connection, owner_id, member["member_id"], room_id, notified
+            now_us = _utc_micros(self._now_datetime())
+            room = connection.execute(
+                """
+                SELECT room_id, visibility, archived_at, archive_reason, archive_roster,
+                    frozen_trusted_pool, production_expires_us, purged_at, revived_into_room_id
+                FROM rooms WHERE room_id = ?
+                """,
+                (room_id,),
+            ).fetchone()
+            if room is None or room["visibility"] != "private":
+                raise CollaborationError("not_found")
+            if room["purged_at"] is not None or (
+                room["production_expires_us"] is not None and room["production_expires_us"] <= now_us
+            ):
+                raise CollaborationError("not_found")
+            roster_ids = {
+                entry.get("member_id") for entry in json.loads(room["archive_roster"] or "[]")
+            }
+            frozen_owners: list[str] = json.loads(room["frozen_trusted_pool"] or "[]")
+            is_pool_owner = owner_id is not None and owner_id in frozen_owners
+            if member_id not in roster_ids and not is_pool_owner:
+                raise CollaborationError("not_found")
+            expires_at = (
+                _rfc3339(_EPOCH + timedelta(microseconds=room["production_expires_us"]))
+                if room["production_expires_us"] is not None
+                else None
             )
-        self._notify(notified)
-        return result
+            if room["revived_into_room_id"] is not None:
+                return {
+                    "room_id": room_id,
+                    "revivable": False,
+                    "reason": "already_revived",
+                    "production_expires_at": expires_at,
+                    "revived_into_room_id": room["revived_into_room_id"],
+                    "requires_human_action": True,
+                    "guidance": "This private room has already been revived into a successor room.",
+                }
+            if room["archived_at"] is None:
+                return {
+                    "room_id": room_id,
+                    "revivable": False,
+                    "reason": "room_active",
+                    "production_expires_at": expires_at,
+                    "revived_into_room_id": None,
+                    "requires_human_action": True,
+                    "guidance": "This private room is still active and does not need revival.",
+                }
+            if room["archive_reason"] != "trusted_leadership_lost":
+                return {
+                    "room_id": room_id,
+                    "revivable": False,
+                    "reason": room["archive_reason"] or "not_revivable",
+                    "production_expires_at": expires_at,
+                    "revived_into_room_id": None,
+                    "requires_human_action": True,
+                    "guidance": "This closed private room is not eligible for revival.",
+                }
+            enabled_owner = (
+                is_pool_owner
+                and connection.execute(
+                    "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (owner_id,)
+                ).fetchone()
+                is not None
+            )
+            if enabled_owner:
+                return {
+                    "room_id": room_id,
+                    "revivable": True,
+                    "reason": "trusted_leadership_lost",
+                    "production_expires_at": expires_at,
+                    "revived_into_room_id": None,
+                    "requires_human_action": True,
+                    "guidance": (
+                        "Ask your signed-in human account in TeamUp Console to revive this room "
+                        f"before {expires_at}. Agents cannot commit revival directly."
+                    ),
+                }
+            return {
+                "room_id": room_id,
+                "revivable": False,
+                "reason": "not_in_frozen_trusted_pool",
+                "production_expires_at": expires_at,
+                "revived_into_room_id": None,
+                "requires_human_action": True,
+                "guidance": (
+                    "Only an enabled human account from the room's frozen trusted pool can revive "
+                    "this room from TeamUp Console before its production copy expires."
+                ),
+            }
 
     def _revive_private_room_tx(
         self,
