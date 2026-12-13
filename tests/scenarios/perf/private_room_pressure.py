@@ -1,4 +1,4 @@
-"""NP-28: Seeded private-room lifecycle pressure beyond the 100-room sweep boundary (#323).
+"""NP-29: Seeded private-room lifecycle pressure beyond the 100-room sweep boundary (#323).
 
 Runs a model-free, deterministic (fixed-seed) pressure profile against the real
 in-process Server (``FocusedServer``) on a controlled ``RoomClock``:
@@ -27,7 +27,7 @@ from tests.scenarios._leadership import READY, accounts_cli
 from tests.scenarios._stack import new_secret
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
-BENCHMARK = "NP-28"
+BENCHMARK = "NP-29"
 DEFAULT_SEED = 20260323
 NO_DRIVER = {"state": "no_driver", "rooms": None}
 REQUIRED_TRANSITIONS = (
