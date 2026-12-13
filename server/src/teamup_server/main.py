@@ -75,6 +75,7 @@ def _compose(
     private_archive_destination: str | None = None,
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
+    reconciliation_ledger_path: Path | None = None,
 ) -> Gateway:
     collaboration = Collaboration(
         db_path,
@@ -89,6 +90,7 @@ def _compose(
         private_archive_destination=private_archive_destination,
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
+        reconciliation_ledger_path=reconciliation_ledger_path,
     )
     period = (
         min(
@@ -180,14 +182,23 @@ def main() -> None:
 
     if sys.argv[1:2] == ["reconcile-restore"]:
         parser = argparse.ArgumentParser(
-            description="Reconcile expired private rooms, invitations, and sync generation before serving a restored database"
+            description="Reconcile a restored database against the deployment's reconciliation ledger before promotion"
         )
         parser.add_argument("--db", required=True, type=Path)
+        parser.add_argument(
+            "--ledger",
+            required=True,
+            type=Path,
+            help="Deployment-scoped reconciliation ledger recording closures, revocations, and account disables",
+        )
         args = parser.parse_args(sys.argv[2:])
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            summary = Collaboration(args.db, {}).reconcile_restored_database()
+            summary = Collaboration(args.db, {}).reconcile_restored_database(
+                ledger_path=args.ledger,
+                require_ledger=True,
+            )
         except ValueError as exc:
             parser.error(str(exc))
         print(json.dumps(summary))
@@ -237,6 +248,11 @@ def main() -> None:
         type=Path,
         help="Deployment-owned directory for opt-in indefinite private-room archives",
     )
+    parser.add_argument(
+        "--reconciliation-ledger",
+        type=Path,
+        help="Append-only deployment-scoped reconciliation ledger stored outside the SQLite database",
+    )
     parser.add_argument("--room-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     parser.add_argument("--dm-retention-hours", type=int, help="Deprecated; history is retained indefinitely")
     args = parser.parse_args()
@@ -284,6 +300,7 @@ def main() -> None:
             leadership_deaf_grace=args.leadership_deaf_grace,
             allow_private_room_creation=args.allow_private_rooms,
             private_archive_dir=args.private_archive_dir,
+            reconciliation_ledger_path=args.reconciliation_ledger,
         )
     except ValueError as exc:
         parser.error(str(exc))

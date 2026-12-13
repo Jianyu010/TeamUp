@@ -116,4 +116,18 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
   --destination /path/to/private-restore/teamup.db
 ```
 
+### 在提升上线前对账回滚后仍须保留的安全决策（#316）
+
+运行 `teamup-server` 时配置 `--reconciliation-ledger /path/to/reconciliation.jsonl`（存放在 SQLite 数据库文件之外），以便在数据库被备份替换后，仍能保留最精简、不含消息正文的决策记录（私有房间关闭及原始 24 小时到期时间、账号停用、成员关系撤销、邀请核销或撤销以及凭证吊销）。每条记录绑定数据库的 `deployment_id`，带连续序号、SHA-256 校验和并执行 `fsync`。
+
+在将任意恢复的快照提升为线上数据库之前，先在隔离工作副本上执行对账：
+
+```sh
+teamup-server reconcile-restore \
+  --db /path/to/private-restore/teamup.db \
+  --ledger /path/to/reconciliation.jsonl
+```
+
+如果账本缺失、不可读、截断、损坏或与目标 `deployment_id` 不匹配，对账命令会返回非零退出码并阻止提升。校验通过后，对账会幂等地重放快照之后的全部决策、保持私有房间原始到期时间、清理已到期私有房间、拒绝已停用账号/已撤销成员关系和邀请、轮换同步代数、失效旧命令回执，并写入持久化对账证明。
+
 备份和恢复命令在 TeamUp Server 和 Client 之外运行，独立于应用版本部署。

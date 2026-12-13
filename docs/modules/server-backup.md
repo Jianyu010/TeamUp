@@ -116,6 +116,20 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
   --destination /path/to/private-restore/teamup.db
 ```
 
+### Reconcile surviving decisions before promotion (#316)
+
+Run `teamup-server` with `--reconciliation-ledger /path/to/reconciliation.jsonl` stored outside the SQLite database file so minimal, non-content security decisions (private-room closures and their original 24-hour deadlines, account disables, membership revocations, invitation finalizations, and credential revocations) survive database replacement. Each entry is scoped to the database's `deployment_id`, sequentially numbered, SHA-256 verified, and fsynced.
+
+Before promoting any restored snapshot to live traffic, reconcile the isolated working copy against the surviving ledger:
+
+```sh
+teamup-server reconcile-restore \
+  --db /path/to/private-restore/teamup.db \
+  --ledger /path/to/reconciliation.jsonl
+```
+
+Promotion is blocked (nonzero exit) if the ledger is missing, unreadable, truncated, corrupted, or belongs to a different deployment. A valid run applies all post-snapshot decisions idempotently, preserves original private-room expiry deadlines, purges expired private rooms, denies revoked accounts/memberships/invitations, rotates the sync generation, invalidates stale command receipts, and records a durable reconciliation attestation.
+
 The backup and restore commands run outside TeamUp Server and Client. Deploy them independently of application releases.
 
 ### Reconcile a restored database before production promotion (#292)

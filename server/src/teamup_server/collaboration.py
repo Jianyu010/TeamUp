@@ -53,6 +53,11 @@ from ._room_changes import (
 )
 from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
+from .reconciliation_ledger import (
+    ReconciliationLedger,
+    ReconciliationLedgerError,
+    load_and_verify_ledger,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _SQLITE_MAX_ID = (1 << 63) - 1
@@ -2034,6 +2039,7 @@ class Collaboration:
         private_archive_destination: str | None = None,
         private_archive_policy_summary: str | None = None,
         ordinary_backup_summary: str | None = None,
+        reconciliation_ledger_path: str | Path | None = None,
     ):
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
@@ -2080,6 +2086,13 @@ class Collaboration:
         self._room_log_cursor = ""
         self._room_log_prune_due: datetime | None = None
         self._db_path = Path(db_path).resolve()
+        self._reconciliation_ledger_path = (
+            Path(reconciliation_ledger_path).resolve()
+            if reconciliation_ledger_path is not None
+            else None
+        )
+        self._reconciliation_ledger: ReconciliationLedger | None = None
+        self._deployment_id: str = ""
         self._write_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
             "room_command_transaction", default=None
@@ -2112,6 +2125,27 @@ class Collaboration:
         self._room_changes_ready = False
         with self._transaction(write=True) as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS deployment_identity (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    deployment_id TEXT NOT NULL
+                )
+            """)
+            connection.execute(
+                "INSERT OR IGNORE INTO deployment_identity VALUES (1, ?)",
+                (str(uuid4()),),
+            )
+            self._deployment_id = connection.execute(
+                "SELECT deployment_id FROM deployment_identity WHERE singleton = 1"
+            ).fetchone()["deployment_id"]
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS reconciliation_attestations (
+                    attestation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reconciled_seq INTEGER NOT NULL,
+                    ledger_digest TEXT NOT NULL,
+                    reconciled_at TEXT NOT NULL
+                )
+            """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS room_command_secret (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -2360,6 +2394,14 @@ class Collaboration:
                 (_server_generation(connection),),
             )
         self._room_changes_ready = True
+        if self._reconciliation_ledger_path is not None:
+            self._reconciliation_ledger = ReconciliationLedger(
+                self._reconciliation_ledger_path, self._deployment_id
+            )
+
+    def _record_ledger(self, kind: str, payload: dict[str, object], recorded_at: str) -> None:
+        if self._reconciliation_ledger is not None:
+            self._reconciliation_ledger.append(kind, payload, recorded_at)
 
     def _migrate_room_leadership(self, connection: sqlite3.Connection) -> None:
         connection.execute(
@@ -3288,6 +3330,11 @@ class Collaboration:
         connection.execute(
             "UPDATE room_pool_proposals SET committed_by_owner_id = NULL WHERE committed_by_owner_id = ?",
             (owner_id,),
+        )
+        self._record_ledger(
+            "account_disabled",
+            {"owner_id": owner_id, "username": username, "disabled_at": now_text},
+            now_text,
         )
         connection.execute("DELETE FROM room_pool_proposals WHERE lead_owner_id = ?", (owner_id,))
         connection.execute("DELETE FROM accounts WHERE owner_id = ?", (owner_id,))
@@ -7235,6 +7282,16 @@ class Collaboration:
                     """,
                     (now_text, consumed_invitation_id),
                 )
+                self._record_ledger(
+                    "invitation_finalized",
+                    {
+                        "invitation_id": consumed_invitation_id,
+                        "room_id": room_id,
+                        "status": "accepted",
+                        "resolved_at": now_text,
+                    },
+                    now_text,
+                )
             joined = connection.execute(
                 """
                 INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
@@ -7365,6 +7422,17 @@ class Collaboration:
         connection.execute(
             "DELETE FROM room_members WHERE room_id = ? AND member_id = ?",
             (room_id, member_id),
+        )
+        revoked_at = _rfc3339(self._now_datetime())
+        self._record_ledger(
+            "membership_revoked",
+            {
+                "room_id": room_id,
+                "member_id": member_id,
+                "membership_id": existing["membership_id"],
+                "revoked_at": revoked_at,
+            },
+            revoked_at,
         )
         connection.execute(
             """
@@ -7918,6 +7986,17 @@ class Collaboration:
         )
         notified = [member["member_id"] for member in members]
         if is_private:
+            assert production_expires_us is not None
+            self._record_ledger(
+                "private_room_closed",
+                {
+                    "room_id": room_id,
+                    "archived_at": now,
+                    "archive_reason": reason,
+                    "production_expires_us": production_expires_us,
+                },
+                now,
+            )
             # Close any live private children in the same transition without rolling up work into the closing parent.
             live_children = connection.execute(
                 """
@@ -8816,14 +8895,121 @@ class Collaboration:
         assert result is not None
         return result
 
-    def reconcile_restored_database(self) -> dict:
-        """Reconcile expired private rooms, expired invitations, and sync generation before promoting a restored backup (#292)."""
+    def reconcile_restored_database(
+        self,
+        *,
+        ledger_path: str | Path | None = None,
+        require_ledger: bool = False,
+    ) -> dict:
+        """Reconcile a restored backup against surviving ledger decisions before promotion (#292, #316)."""
+        if require_ledger and ledger_path is None:
+            raise ReconciliationLedgerError(
+                "Reconciliation blocked: a verified reconciliation ledger is required before promotion"
+            )
+        entries = (
+            load_and_verify_ledger(Path(ledger_path), expected_deployment_id=self._deployment_id)
+            if ledger_path is not None
+            else []
+        )
         purged_rooms = 0
         revoked_invitations = 0
+        applied_closures = 0
+        applied_account_disables = 0
+        applied_membership_revocations = 0
+        applied_invitation_decisions = 0
+        applied_credential_revocations = 0
         with self._transaction(write=True) as connection:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
             now_text = _rfc3339(now_dt)
+            notified_reconcile: set[str] = set()
+            for entry in entries:
+                payload = entry.payload
+                if entry.kind == "private_room_closed":
+                    rid = payload["room_id"]
+                    room = connection.execute(
+                        "SELECT room_id, visibility, archived_at, production_expires_us, purged_at FROM rooms WHERE room_id = ?",
+                        (rid,),
+                    ).fetchone()
+                    if room is not None and room["visibility"] == "private" and room["purged_at"] is None:
+                        orig_exp = int(payload["production_expires_us"])
+                        if room["archived_at"] is None:
+                            _, closed_notified = self._archive_room(
+                                connection,
+                                rid,
+                                str(payload["archived_at"]),
+                                str(payload["archive_reason"]),
+                            )
+                            notified_reconcile.update(closed_notified)
+                            connection.execute(
+                                "UPDATE rooms SET production_expires_us = ? WHERE room_id = ?",
+                                (orig_exp, rid),
+                            )
+                            applied_closures += 1
+                        elif (
+                            room["production_expires_us"] is None
+                            or room["production_expires_us"] > orig_exp
+                        ):
+                            connection.execute(
+                                "UPDATE rooms SET production_expires_us = ? WHERE room_id = ?",
+                                (orig_exp, rid),
+                            )
+                            applied_closures += 1
+                elif entry.kind == "account_disabled":
+                    oid = str(payload["owner_id"])
+                    uname = str(payload["username"])
+                    acct = connection.execute(
+                        "SELECT owner_id, username FROM accounts WHERE owner_id = ?",
+                        (oid,),
+                    ).fetchone()
+                    if acct is not None:
+                        self._purge_account_record(
+                            connection, acct["owner_id"], acct["username"], now_dt, now_text, notified_reconcile
+                        )
+                        applied_account_disables += 1
+                    else:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO revoked_accounts (owner_id, username_digest, revoked_at) VALUES (?, ?, ?)",
+                            (oid, _username_digest(uname), str(payload["disabled_at"])),
+                        )
+                elif entry.kind == "membership_revoked":
+                    rid = str(payload["room_id"])
+                    mid = str(payload["member_id"])
+                    cur = connection.execute(
+                        "DELETE FROM room_members WHERE room_id = ? AND member_id = ?",
+                        (rid, mid),
+                    )
+                    if cur.rowcount:
+                        notified_reconcile.update(
+                            self._reconcile_room_roles(connection, rid, now_us, cause="restore_reconcile")
+                        )
+                        applied_membership_revocations += 1
+                elif entry.kind == "invitation_finalized":
+                    inv_id = str(payload["invitation_id"])
+                    status = str(payload["status"])
+                    if status in ("accepted", "revoked", "expired"):
+                        cur = connection.execute(
+                            """
+                            UPDATE room_invitations SET status = ?, resolved_at = ?
+                            WHERE invitation_id = ? AND status = 'pending'
+                            """,
+                            (status, str(payload["resolved_at"]), inv_id),
+                        )
+                        if cur.rowcount:
+                            applied_invitation_decisions += 1
+                elif entry.kind == "credential_revoked":
+                    digest_hex = str(payload["token_digest"])
+                    digest_bytes = bytes.fromhex(digest_hex)
+                    cur = connection.execute(
+                        "DELETE FROM account_sessions WHERE token_digest = ?", (digest_bytes,)
+                    )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO revoked_session_digests (token_digest, expires_at) VALUES (?, ?)",
+                        (digest_bytes, int(now_dt.timestamp()) + 86400 * 365),
+                    )
+                    if cur.rowcount:
+                        applied_credential_revocations += 1
+
             expired_rooms = connection.execute(
                 """
                 SELECT room_id FROM rooms
@@ -8852,7 +9038,6 @@ class Collaboration:
                 """
             ).fetchall()
             cleaned_accounts = 0
-            notified_reconcile: set[str] = set()
             for row in stale_accounts:
                 self._purge_account_record(
                     connection, row["owner_id"], row["username"], now_dt, now_text, notified_reconcile
@@ -8860,7 +9045,25 @@ class Collaboration:
                 cleaned_accounts += 1
             rotate_generation(connection)
             connection.execute("DELETE FROM room_command_receipts")
+            reconciled_seq = entries[-1].seq if entries else 0
+            ledger_digest = entries[-1].digest if entries else ""
+            if ledger_path is not None:
+                connection.execute(
+                    """
+                    INSERT INTO reconciliation_attestations (reconciled_seq, ledger_digest, reconciled_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (reconciled_seq, ledger_digest, now_text),
+                )
         return {
+            "deployment_id": self._deployment_id,
+            "ledger_entries_applied": len(entries),
+            "reconciled_seq": reconciled_seq,
+            "applied_private_closures": applied_closures,
+            "applied_account_disables": applied_account_disables,
+            "applied_membership_revocations": applied_membership_revocations,
+            "applied_invitation_decisions": applied_invitation_decisions,
+            "applied_credential_revocations": applied_credential_revocations,
             "purged_private_rooms": purged_rooms,
             "expired_invitations": revoked_invitations,
             "cleaned_disabled_accounts": cleaned_accounts,
@@ -9438,6 +9641,7 @@ class Collaboration:
             if row["status"] == "accepted":
                 raise CollaborationError("conflict")
             if row["status"] == "pending":
+                resolved_at = _rfc3339(now_dt)
                 row = connection.execute(
                     """
                     UPDATE room_invitations
@@ -9445,8 +9649,18 @@ class Collaboration:
                     WHERE invitation_id = ?
                     RETURNING *
                     """,
-                    (_rfc3339(now_dt), actor, invitation_id),
+                    (resolved_at, actor, invitation_id),
                 ).fetchone()
+                self._record_ledger(
+                    "invitation_finalized",
+                    {
+                        "invitation_id": invitation_id,
+                        "room_id": room_id,
+                        "status": "revoked",
+                        "resolved_at": resolved_at,
+                    },
+                    resolved_at,
+                )
             return self._format_invitation(row, now_us)
 
     def list_my_invitations(self, token: str) -> dict:
