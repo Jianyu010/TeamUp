@@ -674,3 +674,23 @@ test("pending AI proposal switches between Add all and Add selected and supports
   ]);
   assert.equal(view.text("focus-pool-status"), "Proposal disapproved.");
 });
+
+test("can_manage_pool unlocks Add trusted user even when can_propose is false", async (t) => {
+  const poolPayload = {
+    state: "ready",
+    policy_revision: 2,
+    can_propose: false,
+    can_manage_pool: true,
+    can_invite: false,
+    accounts: [{owner_id: "u1", username: "alice", enabled: true}],
+    candidate_accounts: [{owner_id: "u2", username: "bob", enabled: true}],
+    pending_proposals: [],
+  };
+  const view = panel(t, {
+    respond: (path) => (path === "/api/room-trusted-pool" ? poolPayload : empty),
+  });
+  await view.api.refresh({forceSettings: true});
+  assert.equal(view.get("pool-edit-controls").hidden, false);
+  assert.equal(view.get("pool-edit-toggle").hidden, false);
+  assert.match(view.text("focus-pool-hint"), /Right-click a trusted account/);
+});

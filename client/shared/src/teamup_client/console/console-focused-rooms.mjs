@@ -429,8 +429,12 @@ export function focusedRoomPanel(context) {
     if (poolContextMenu) poolContextMenu.hidden = true;
   }
 
+  function canManagePool() {
+    return Boolean(pool?.can_manage_pool || pool?.can_propose || pool?.trusted_authority);
+  }
+
   function openPoolContextMenu(event, ownerId) {
-    if (!poolContextMenu || !pool?.can_propose) return;
+    if (!poolContextMenu || !canManagePool()) return;
     event.preventDefault();
     contextTargetOwnerId = ownerId;
     poolContextMenu.hidden = false;
@@ -577,8 +581,9 @@ export function focusedRoomPanel(context) {
 
   function renderChecklist() {
     if (!poolChecklist || !poolChecklistForm) return;
-    poolChecklistForm.hidden = !checklistOpen || !pool?.can_propose;
-    if (poolEditToggle) poolEditToggle.hidden = checklistOpen || !pool?.can_propose;
+    const manageable = canManagePool();
+    poolChecklistForm.hidden = !checklistOpen || !manageable;
+    if (poolEditToggle) poolEditToggle.hidden = checklistOpen || !manageable;
     if (poolChecklistForm.hidden) return;
     const accounts = allPoolAccounts();
     const rows = accounts.map((acct) => {
@@ -605,7 +610,7 @@ export function focusedRoomPanel(context) {
   }
 
   function openChecklist() {
-    if (!pool?.can_propose) return;
+    if (!canManagePool()) return;
     checklistSelected = new Set((pool.accounts || []).map((a) => a.owner_id));
     checklistOpen = true;
     renderChecklist();
@@ -630,13 +635,14 @@ export function focusedRoomPanel(context) {
     for (const id of proposalChecks.keys()) {
       if (!activeIds.has(id)) proposalChecks.delete(id);
     }
+    const manageable = canManagePool();
     if (poolList) {
-      draw(poolList, JSON.stringify([pool.policy_revision, accounts, pool.can_propose]), () =>
+      draw(poolList, JSON.stringify([pool.policy_revision, accounts, manageable]), () =>
         accounts.length ? accounts.map((acct) => {
           const item = node("li", undefined, "focus-pool-item");
           const label = acct.username + (acct.enabled ? "" : " (disabled)");
           item.append(node("span", label));
-          if (pool.can_propose) {
+          if (manageable) {
             item.dataset.ownerId = acct.owner_id;
             item.tabIndex = 0;
             item.title = "Right-click to remove from trusted accounts";
@@ -652,7 +658,7 @@ export function focusedRoomPanel(context) {
       );
     }
     if (poolEditControls) {
-      poolEditControls.hidden = !pool.can_propose;
+      poolEditControls.hidden = !manageable;
       renderChecklist();
     }
     if (poolProposalsWrap) {
@@ -743,7 +749,7 @@ export function focusedRoomPanel(context) {
     }
     if (poolHint) {
       poolHint.textContent = "Policy revision " + String(pool.policy_revision) +
-        (pool.can_propose ? " · Right-click a trusted account to remove it." : "");
+        (manageable ? " · Right-click a trusted account to remove it." : "");
     }
     if (recoverSection && recoverMember && recoverBtn) {
       const lead = room?.leadership;
@@ -807,8 +813,8 @@ export function focusedRoomPanel(context) {
         checklistOpen = false;
         checklistSelected = new Set();
         setStatus("Trusted accounts updated.", poolStatus);
-        await loadPool();
         await context.changed?.();
+        await loadPool();
       },
     });
   }
@@ -830,8 +836,8 @@ export function focusedRoomPanel(context) {
       done: async () => {
         proposalChecks.delete(prop.proposal_id);
         setStatus("Trusted accounts updated.", poolStatus);
-        await loadPool();
         await context.changed?.();
+        await loadPool();
       },
     });
   }
@@ -863,8 +869,8 @@ export function focusedRoomPanel(context) {
       run: () => request(recoverLeadershipPath, {room: room.id}, {body: {member_id: memberId}}),
       done: async () => {
         setStatus("Room leadership recovered.", poolStatus);
-        await loadPool();
         await context.changed?.();
+        await loadPool();
       },
     });
   }

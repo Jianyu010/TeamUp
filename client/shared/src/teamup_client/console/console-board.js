@@ -23,9 +23,7 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
   function render() {
     const version = Math.max(viewer?.current ?? 0, board?.version ?? 0);
     const acknowledgment = viewer?.acknowledged === version ? "Acknowledged" : "Acknowledgment needed";
-    // Name the local session the Board is read as; it never implies leadership.
-    const scope = viewer ? "Viewing as " + viewer.label + " · " : "";
-    get("board-status").textContent = viewer ? "Version " + version + " · " + scope + acknowledgment : "";
+    get("board-status").textContent = viewer ? "Version " + version + " · " + acknowledgment : "";
     const current = board?.version === version ? board : null;
     get("board-rules").textContent = current?.rules ?? "";
     get("board-protocol").textContent = current?.protocol ?? "";
@@ -156,7 +154,7 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     const next = sessions.find(({id}) => id === viewer?.id)
       ?? sessions.find(({id}) => id === preferred) ?? sessions[0] ?? null;
     renderSessionChoices(chooser, sessions, next?.id);
-    get("board-session-label").hidden = sessions.length < 2;
+    get("board-session-label").hidden = true;
     get("board-title").hidden = !next;
     if (!next) expand(false);
     select(next);

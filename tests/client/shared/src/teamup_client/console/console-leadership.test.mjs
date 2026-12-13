@@ -173,13 +173,14 @@ test("the member list pins leader, deputy and emergency deputy first with role l
   assert.deepEqual(["leader", "deputy", "emergency_deputy", null].map(leadershipRank), [0, 1, 2, 3]);
 });
 
-test("the Board status names the session it is viewed as and never implies leadership", (t) => {
+test("the Board status shows version and acknowledgment without a Viewing as label", (t) => {
   const get = dom(t);
   const board = roomBoard({get, request: async () => ({state: "unavailable"}), roomCommandError: () => null});
   board.setRoom("room", [{id: "s1", label: "Reviewer", current: 2, acknowledged: 2}], "s1");
   const status = get("board-status").textContent;
-  assert.match(status, /Viewing as Reviewer/);
-  assert.doesNotMatch(status, /lead/i);
+  assert.equal(status, "Version 2 · Acknowledged");
+  assert.doesNotMatch(status, /Viewing as|lead/i);
+  assert.equal(get("board-session-label").hidden, true);
 });
 
 test("a deputy appointment conflict names no single cause and asks for a retry after reload", () => {

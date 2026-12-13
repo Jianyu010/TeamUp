@@ -379,7 +379,8 @@ function selectRoomSubjects(room, preferred = state.focused) {
   }
   if (!eligible.some((item) => item.session === state.actor)) state.actor = preferredSession(eligible, preferred);
   if (!joined.some((item) => item.session === state.focusActor)) {
-    state.focusActor = preferredSession(eligible.length ? eligible : joined, preferred);
+    const authority = roomAuthority(room)?.session ?? roomLeader(room)?.session;
+    state.focusActor = authority ?? preferredSession(eligible.length ? eligible : joined, preferred);
   }
 }
 
@@ -1063,7 +1064,8 @@ function renderRoomHeader() {
     acknowledged: entry.acknowledged,
     membership_id: entry.membership_id,
   }));
-  boardPanel.setRoom(room.id, boardSessions, state.reader);
+  const preferredBoardSession = roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
+  boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
     : "Room history starts when you join.";
@@ -1569,6 +1571,9 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     if (!readOnly()) {
       refreshRoomRoster();
       boardPanel.refresh();
+      if (activeSettingsPane === "pool" || activeSettingsPane === "invite") {
+        void focused.refresh({forceSettings: true});
+      }
     }
     return taskRead ?? refreshRoomView({revalidate, background});
   }
