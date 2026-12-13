@@ -396,3 +396,42 @@ test("a saved page can open a cold chat but cannot advance a live poll", async (
     assert.equal(calls, cachedRead);
   }
 });
+
+test("snapshotAuthority reads explicit authority and preserves backward compatibility when omitted", () => {
+  const now = 10_000;
+  assert.equal(history.snapshotAuthority({connection: "connecting", authority: "authorized"}, now), "authorized");
+  assert.equal(history.snapshotAuthority({connection: "connecting", authority: "reauth_required"}, now), "reauth_required");
+  assert.equal(history.snapshotAuthority({connection: "live", authority: "denied"}, now), "denied");
+  assert.equal(history.snapshotAuthority(null, now), "denied");
+  // Older Clients omitting authority: live or unexpired offline_expires_at is authorized; connecting without grant is denied.
+  assert.equal(history.snapshotAuthority({connection: "live"}, now), "authorized");
+  assert.equal(history.snapshotAuthority({connection: "connecting", offline_expires_at: 20}, now), "authorized");
+  assert.equal(history.snapshotAuthority({connection: "connecting", offline_expires_at: 5}, now), "denied");
+  assert.equal(history.snapshotAuthority({connection: "connecting"}, now), "denied");
+});
+
+test("isStaleFallbackBoard blocks monotonic downgrades within a scope but allows new epoch or membership", () => {
+  const previous = {
+    connection: "live",
+    room_history_epoch: "epoch-1",
+    sessions: [{id: "s1", member_id: "m1"}],
+    rooms: [{id: "r1", memberships: [{session: "s1", membership_id: "mem1", current: 5, acknowledged: 5}]}],
+  };
+  const staleFallback = {
+    ...previous,
+    connection: "updating",
+    rooms: [{id: "r1", memberships: [{session: "s1", membership_id: "mem1", current: 3, acknowledged: 3}]}],
+  };
+  assert.equal(history.isStaleFallbackBoard(previous, staleFallback, "r1", "s1"), true);
+  // New room_history_epoch (Server restore) is allowed to present lower board values.
+  const restored = {...staleFallback, room_history_epoch: "epoch-2"};
+  assert.equal(history.isStaleFallbackBoard(previous, restored, "r1", "s1"), false);
+  // New membership_id starts a new scope.
+  const rejoined = {
+    ...staleFallback,
+    rooms: [{id: "r1", memberships: [{session: "s1", membership_id: "mem2", current: 3, acknowledged: 3}]}],
+  };
+  assert.equal(history.isStaleFallbackBoard(previous, rejoined, "r1", "s1"), false);
+  // Live responses are never treated as stale fallbacks.
+  assert.equal(history.isStaleFallbackBoard(previous, {...staleFallback, connection: "live"}, "r1", "s1"), false);
+});
