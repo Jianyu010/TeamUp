@@ -8556,7 +8556,8 @@ class Collaboration:
         ).fetchone()
         if room is None:
             return
-        destination = room["retention_destination"] or self._private_archive_destination or ""
+        approved_dest = (room["retention_destination"] or "").strip()
+        destination = approved_dest or self._private_archive_destination or ""
         if self._private_archive_dir is None:
             connection.execute(
                 """
@@ -8566,6 +8567,27 @@ class Collaboration:
                     status = 'failed', error_detail = excluded.error_detail, updated_at = excluded.updated_at
                 """,
                 (room_id, destination, "Archive destination is not configured", now_text),
+            )
+            return
+        configured_candidates = {
+            (self._private_archive_destination or "").strip(),
+            str(self._private_archive_dir),
+            str(self._private_archive_dir.resolve()),
+        }
+        if approved_dest and approved_dest not in configured_candidates:
+            connection.execute(
+                """
+                INSERT INTO private_room_archives (room_id, destination, status, error_detail, updated_at)
+                VALUES (?, ?, 'failed', ?, ?)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    status = 'failed', error_detail = excluded.error_detail, updated_at = excluded.updated_at
+                """,
+                (
+                    room_id,
+                    approved_dest,
+                    f"Configured archive destination does not match approved destination ({approved_dest})",
+                    now_text,
+                ),
             )
             return
         roster = json.loads(room["archive_roster"] or "[]")
@@ -8659,6 +8681,8 @@ class Collaboration:
             return {"archives": [dict(row) for row in rows]}
 
     def delete_private_room_archive(self, operator_token: str, room_id: str) -> dict:
+        delete_error: str | None = None
+        result: dict | None = None
         with self._transaction(write=True) as connection:
             self._account_admin(connection, operator_token)
             owner_id = self._console_operator(connection, operator_token)
@@ -8677,26 +8701,42 @@ class Collaboration:
                     "status": "deleted",
                     "deleted_at": row["deleted_at"],
                 }
-            if row["artifact_path"]:
-                try:
-                    Path(row["artifact_path"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
             now_text = _rfc3339(self._now_datetime())
-            connection.execute(
-                """
-                UPDATE private_room_archives
-                SET status = 'deleted', artifact_path = NULL, deleted_at = ?,
-                    deleted_by_owner_id = ?, updated_at = ?
-                WHERE room_id = ?
-                """,
-                (now_text, owner_id, now_text, room_id),
-            )
-            return {
-                "room_id": room_id,
-                "status": "deleted",
-                "deleted_at": now_text,
-            }
+            if row["artifact_path"]:
+                artifact = Path(row["artifact_path"])
+                try:
+                    artifact.unlink(missing_ok=True)
+                    if artifact.exists():
+                        raise OSError("Archive artifact still exists after deletion")
+                except OSError as exc:
+                    delete_error = f"Delete failed: {exc}"
+                    connection.execute(
+                        """
+                        UPDATE private_room_archives
+                        SET status = 'failed', error_detail = ?, updated_at = ?
+                        WHERE room_id = ?
+                        """,
+                        (delete_error, now_text, room_id),
+                    )
+            if delete_error is None:
+                connection.execute(
+                    """
+                    UPDATE private_room_archives
+                    SET status = 'deleted', artifact_path = NULL, error_detail = NULL,
+                        deleted_at = ?, deleted_by_owner_id = ?, updated_at = ?
+                    WHERE room_id = ?
+                    """,
+                    (now_text, owner_id, now_text, room_id),
+                )
+                result = {
+                    "room_id": room_id,
+                    "status": "deleted",
+                    "deleted_at": now_text,
+                }
+        if delete_error is not None:
+            raise CollaborationError("unavailable")
+        assert result is not None
+        return result
 
     def reconcile_restored_database(self) -> dict:
         """Reconcile expired private rooms, expired invitations, and sync generation before promoting a restored backup (#292)."""
