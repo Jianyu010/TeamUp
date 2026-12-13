@@ -154,7 +154,11 @@ The Console checks for room changes on open and during its short refresh cycle. 
 | `409 membership_changed`, ended membership, or a definitive access denial | Hide and invalidate that scope. A new membership starts from a new baseline. Archive reads use their separately authorized route. |
 | `409 board_ack_required` | Hide protected messages and tasks. Use the existing Board fetch and acknowledgment flow, then obtain a new baseline for the new Board version. |
 | `409 room_archived` | Close the live projection and stop replay of active-only operations. Keep a previously ambiguous outcome unknown unless a permitted receipt resolves it. Open an archive only through its existing authorized read. |
-| Transport failure | Keep persisted rows for recovery. Live display requires a currently eligible scope, and disconnected macOS views follow the saved-access grant. The warm desktop view may keep previously authorized content visible during same-scope refresh delays within that boundary. |
+| Transport failure | Keep persisted rows for recovery. Separate **authorization validity** from **transport freshness**: a transient `connecting` or `updating` transition keeps already-authorized on-screen views visible in read-only mode (with or without an offline grant) and never downgrades an active scope to an older cached snapshot. Only authoritative denials, revocations, generation mismatches, or offline grant expiry clear protected views. (#313) |
+
+### Local projection ownership consolidation (#313)
+
+`RoomStore` (`*.rooms.sqlite3`) is the single durable local projection owner for scoped room state (`room`, `board`, `roster`, `messages`, `tasks`). `RoomPreviews` acts as an in-memory freshness scheduler and change-feed over `RoomStore` projections rather than a parallel HTTP response cache. `ConsoleCache` (`*.console.sqlite3`) owns the macOS offline admission grant, sign-out reason, and last confirmed Workspace inventory snapshot, retiring duplicate raw `/api/room` and `/api/tasks` response blobs as room panes read directly from `RoomStore`.
 
 The Server authorizes a response at its read snapshot. A later remote revocation becomes known to the Client through a hint or revalidation. Local approval and account changes can invalidate views immediately. Removing a cache row means it is no longer queryable or displayed by TeamUp. Any physical erasure guarantee for device storage would need its own contract.
 
