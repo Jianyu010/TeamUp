@@ -538,6 +538,12 @@ async function removeRoomMember(room, session, member) {
 const archiveDialog = get("room-archive-dialog");
 const archiveSession = get("room-archive-session");
 const archiveRoom = get("room-archive-room");
+const archiveRevivePanel = get("room-archive-revive-panel");
+const archiveReviveInfo = get("room-archive-revive-info");
+const archiveReviveMember = get("room-archive-revive-member");
+const archiveReviveBtn = get("room-archive-revive-btn");
+const archiveReviveStatus = get("room-archive-revive-status");
+const archiveRoomsById = new Map();
 let archiveListRequest = 0;
 let archiveDetailRequest = 0;
 let archiveAfter = null;
@@ -582,8 +588,10 @@ async function loadArchiveRooms(after = null) {
   const more = get("room-archive-more");
   if (!after) {
     archiveDetailRequest += 1;
+    archiveRoomsById.clear();
     archiveRoom.replaceChildren();
     get("room-archive-details").hidden = true;
+    if (archiveRevivePanel) archiveRevivePanel.hidden = true;
   }
   more.hidden = true;
   if (!archiveSession.value) {
@@ -596,7 +604,14 @@ async function loadArchiveRooms(after = null) {
     if (request !== archiveListRequest || !archiveDialog.open) return;
     if (result.state !== "ready") throw new Error();
     for (const room of result.rooms) {
-      const reason = room.archive_reason === "goal_reached" ? "Goal reached" : "Inactive";
+      archiveRoomsById.set(room.room_id, room);
+      const reason = room.archive_reason === "goal_reached"
+        ? "Goal reached"
+        : room.archive_reason === "trusted_leadership_lost"
+          ? "Leadership lost"
+          : room.archive_reason === "trusted_pool_lost"
+            ? "Trusted pool lost"
+            : "Inactive";
       const date = new Date(room.archived_at).toLocaleString();
       const option = node("option", room.name + " · " + reason + " · " + date);
       option.value = room.room_id;
@@ -645,6 +660,7 @@ async function loadArchivedRoom(before = null) {
     older.hidden = !archiveBefore;
     details.hidden = false;
     status.textContent = "";
+    renderArchiveRevive(archiveRoomsById.get(archiveRoom.value));
   } catch {
     if (request !== archiveDetailRequest || !archiveDialog.open) return;
     status.textContent = "TeamUp could not load this archived room.";
@@ -705,6 +721,7 @@ function closeRoomSettingsDrawer() {
   roomSettingsBackdrop.hidden = true;
   boardPanel.closeEditor();
   focused.closePoolContextMenu();
+  focused.clearOneTimeToken?.();
 }
 
 function openRoomSettingsDrawer(pane) {
@@ -1076,8 +1093,80 @@ function renderRoomHeader() {
       ? "Invitation required. " + history
       : "Copy the room ID to join through your agent. " + history
   );
+  if (!membership && isPrivate && !readOnly()) {
+    void loadPrivateInvitationForRoom(room.id);
+  } else {
+    hidePrivateAcceptPanel();
+  }
   renderRoomView();
 }
+
+let privateAcceptRequest = 0;
+let pendingPrivateAccept = null;
+
+function hidePrivateAcceptPanel() {
+  privateAcceptRequest += 1;
+  pendingPrivateAccept = null;
+  const panel = get("private-accept-panel");
+  if (panel) panel.hidden = true;
+  const status = get("private-accept-status");
+  if (status) status.textContent = "";
+}
+
+async function loadPrivateInvitationForRoom(roomId) {
+  const panel = get("private-accept-panel");
+  const summary = get("private-accept-summary");
+  const btn = get("private-accept-btn");
+  if (!panel || !summary || !btn) return;
+  const req = ++privateAcceptRequest;
+  const readySessions = state.workspace.sessions.filter((s) => s.state === "ready" && s.member_id);
+  for (const session of readySessions) {
+    try {
+      const res = await read("/api/my-invitations", {session: session.id});
+      if (req !== privateAcceptRequest || state.room !== roomId) return;
+      const match = (res.invitations || []).find(
+        (inv) => inv.room_id === roomId && inv.status === "pending",
+      );
+      if (match) {
+        pendingPrivateAccept = {roomId, sessionId: session.id, invitationId: match.invitation_id};
+        summary.textContent = "Pending invitation for " + session.label +
+          " (expires " + new Date(match.expires_at).toLocaleString() + ").";
+        btn.disabled = false;
+        panel.hidden = false;
+        return;
+      }
+    } catch {}
+  }
+  if (req === privateAcceptRequest) hidePrivateAcceptPanel();
+}
+
+get("private-accept-btn")?.addEventListener("click", async () => {
+  const current = pendingPrivateAccept;
+  const btn = get("private-accept-btn");
+  const status = get("private-accept-status");
+  if (!current || btn.disabled) return;
+  btn.disabled = true;
+  status.textContent = "Accepting invitation…";
+  try {
+    const res = await read(
+      "/api/room-invitations/accept",
+      {session: current.sessionId, room: current.roomId},
+      {body: {invitation_id: current.invitationId}},
+    );
+    if (res.state === "ready") {
+      hidePrivateAcceptPanel();
+      await refresh();
+    } else if (res.state === "forbidden") {
+      status.textContent = "This invitation is no longer valid (expired or revoked).";
+    } else {
+      status.textContent = "TeamUp could not accept the invitation.";
+    }
+  } catch {
+    status.textContent = "TeamUp could not confirm invitation acceptance.";
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 function openRoom(id, preferred = state.focused) {
   if (state.room === id && state.page === "room") return;
@@ -2020,6 +2109,56 @@ get("room-archive-older").addEventListener("click", () => loadArchivedRoom(archi
 archiveDialog.addEventListener("close", () => {
   archiveListRequest += 1;
   archiveDetailRequest += 1;
+  if (archiveRevivePanel) archiveRevivePanel.hidden = true;
+  if (archiveReviveStatus) archiveReviveStatus.textContent = "";
+});
+
+function renderArchiveRevive(meta) {
+  if (!archiveRevivePanel || !archiveReviveMember || !archiveReviveBtn) return;
+  const ready = state.workspace.sessions.filter((s) => s.state === "ready" && s.member_id);
+  const canRevive = Boolean(meta?.revivable === true && ready.length > 0 && !readOnly());
+  archiveRevivePanel.hidden = !canRevive;
+  if (archiveReviveStatus) archiveReviveStatus.textContent = "";
+  if (!canRevive) return;
+  const expText = meta.production_expires_at
+    ? new Date(meta.production_expires_at).toLocaleString()
+    : "within 24 hours of closure";
+  if (archiveReviveInfo) {
+    archiveReviveInfo.textContent = "Eligible for trusted-human revival before " + expText + ".";
+  }
+  archiveReviveMember.replaceChildren(...ready.map((s) => {
+    const opt = node("option", s.label);
+    opt.value = s.member_id;
+    return opt;
+  }));
+  archiveReviveBtn.disabled = false;
+}
+
+archiveReviveBtn?.addEventListener("click", async () => {
+  const roomId = archiveRoom.value;
+  const memberId = archiveReviveMember?.value;
+  if (!roomId || !memberId || archiveReviveBtn.disabled) return;
+  archiveReviveBtn.disabled = true;
+  if (archiveReviveStatus) archiveReviveStatus.textContent = "Reviving private room…";
+  try {
+    const res = await read("/api/room-revive", {room: roomId}, {body: {member_id: memberId}});
+    if (res.state === "ready") {
+      if (archiveReviveStatus) archiveReviveStatus.textContent = "Room revived.";
+      archiveDialog.close();
+      await refresh();
+      if (res.successor_room_id) openRoom(res.successor_room_id);
+    } else if (res.state === "forbidden") {
+      if (archiveReviveStatus) archiveReviveStatus.textContent = "Only an enabled human from the frozen trusted pool can revive this room.";
+    } else if (res.state === "not_found" || res.state === "conflict") {
+      if (archiveReviveStatus) archiveReviveStatus.textContent = "This room can no longer be revived (expired or already revived).";
+    } else {
+      if (archiveReviveStatus) archiveReviveStatus.textContent = "TeamUp could not revive this room.";
+    }
+  } catch {
+    if (archiveReviveStatus) archiveReviveStatus.textContent = "TeamUp could not confirm room revival.";
+  } finally {
+    archiveReviveBtn.disabled = false;
+  }
 });
 get("back").addEventListener("click", () => show("workspace"));
 function changeSessionView(update) {
