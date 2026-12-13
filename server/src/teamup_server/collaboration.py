@@ -6463,7 +6463,9 @@ class Collaboration:
     def room_trusted_pool(self, token: str, room_id: str) -> dict:
         """Read the room's trusted account pool, eligible candidates, and pending proposals."""
         with self._transaction() as connection:
-            member_id = _member(connection, token)["member_id"]
+            member_row = _member(connection, token)
+            member_id = member_row["member_id"]
+            caller_owner_id = member_row["owner_id"]
             _room_member(connection, room_id, member_id, active=True)
             room = connection.execute(
                 "SELECT policy_revision, visibility FROM rooms WHERE room_id = ?", (room_id,)
@@ -6502,6 +6504,21 @@ class Collaboration:
                 and current_leader == member_id
                 and _is_trusted_member(connection, room_id, member_id)
             )
+            can_manage_pool = False
+            if (
+                caller_owner_id is not None
+                and state is not None
+                and _is_trusted_owner(connection, room_id, caller_owner_id)
+            ):
+                for role_col in ("leader_member_id", "deputy_member_id"):
+                    mid = state[role_col]
+                    if mid is not None and _is_trusted_member(connection, room_id, mid):
+                        owner_row = connection.execute(
+                            "SELECT owner_id FROM members WHERE member_id = ?", (mid,)
+                        ).fetchone()
+                        if owner_row is not None and owner_row["owner_id"] == caller_owner_id:
+                            can_manage_pool = True
+                            break
             return {
                 "room_id": room_id,
                 "policy_revision": room["policy_revision"],
@@ -6510,6 +6527,7 @@ class Collaboration:
                 "candidate_accounts": candidates,
                 "pending_proposals": proposals,
                 "can_propose": can_propose,
+                "can_manage_pool": can_manage_pool,
                 "can_invite": _can_invite_to_room(connection, room_id, member_id),
                 "trusted_authority": _has_room_leadership(connection, room_id, member_id, now),
             }
