@@ -200,9 +200,12 @@ def test_permanent_pool_loss_closes_immediately_and_blocks_revival(tmp_path: Pat
     assert archived[0]["archive_reason"] == "trusted_pool_lost"
     assert archived[0]["revivable"] is False
 
-    # Revival attempt is rejected.
-    rev = client.post(f"/v1/rooms/{room_id}/revive", headers=_auth(bob_tok))
-    assert rev.status_code in (403, 409)
+    # Member-only POST revival route is removed (405); GET returns read-only guidance only.
+    assert client.post(f"/v1/rooms/{room_id}/revive", headers=_auth(bob_tok)).status_code == 405
+    guide = client.get(f"/v1/rooms/{room_id}/revive", headers=_auth(bob_tok))
+    assert guide.status_code == 200
+    assert guide.json()["revivable"] is False
+    assert guide.json()["requires_human_action"] is True
 
 
 def test_revival_creates_one_successor_copies_tasks_and_invites_eligible_roster(tmp_path: Path) -> None:
@@ -251,16 +254,39 @@ def test_revival_creates_one_successor_copies_tasks_and_invites_eligible_roster(
     collab.retire_self(carol_tok)
     collab.disable_account("dave")
 
-    # Race two revivals concurrently (account endpoint + member endpoint).
+    # Member-only POST cannot commit revival; GET guidance is read-only and does not mutate state.
+    assert client.post(f"/v1/rooms/{room_id}/revive", headers=_auth(alice_tok)).status_code == 405
+    guide = client.get(f"/v1/rooms/{room_id}/revive", headers=_auth(alice_tok))
+    assert guide.status_code == 200
+    assert guide.json()["revivable"] is True
+    assert guide.json()["revived_into_room_id"] is None
+    assert guide.json()["requires_human_action"] is True
+
+    # Member token on account endpoint, unrelated human, and foreign/retired agents all fail.
+    assert (
+        client.post(
+            f"/v1/account/rooms/{room_id}/revive",
+            headers=_auth(alice_tok),
+            json={"member_id": alice_id},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            f"/v1/account/rooms/{room_id}/revive",
+            headers=_auth(alice_acct),
+            json={"member_id": bob_id},
+        ).status_code
+        == 404
+    )
+
+    # Race two signed-in trusted-human revivals concurrently.
     def do_account_revive() -> dict:
         return collab.revive_private_room(alice_acct, room_id, alice_id)
 
-    def do_member_revive() -> dict:
-        return collab.revive_private_room_as_member(alice_tok, room_id)
-
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(do_account_revive)
-        f2 = pool.submit(do_member_revive)
+        f2 = pool.submit(do_account_revive)
         r1, r2 = f1.result(), f2.result()
 
     assert r1["successor_room_id"] == r2["successor_room_id"]

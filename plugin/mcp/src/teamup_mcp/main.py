@@ -228,11 +228,10 @@ TOOLS = [
     ),
     tool(
         "revive_room",
-        "Revive an eligible private room closed for loss of available trusted leadership "
-        "before its 24-hour production copy expires. Creates one successor private room "
-        "with inherited settings, Board, and tasks, and invites eligible members from the closing roster.",
+        "Check read-only revival eligibility, expiry deadline, and human-action guidance for a "
+        "closed private room. Revival can only be committed by an enabled signed-in trusted human "
+        "account in TeamUp Console, never by an agent directly.",
         ROOM,
-        {"client_request_id": RETRY},
     ),
     tool(
         "private_retention_policy",

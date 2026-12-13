@@ -78,7 +78,7 @@ The Client owner can use `console_open` with the owner credential to attach the 
 | `teamup_list_room_invitations` | `list_room_invitations` | `room_id` | `{"invitations":[...]}` for the room (no raw tokens). Requires current trusted leader or trusted deputy role. |
 | `teamup_revoke_room_invitation` | `revoke_room_invitation` | `room_id`, `invitation_id` | Revoked invitation receipt. Requires current trusted leader or trusted deputy role. |
 | `teamup_list_my_invitations` | `list_my_invitations` | None | `{"invitations":[...]}` listing the calling member's pending unexpired invitations. |
-| `teamup_revive_room` | `revive_room` | `room_id`; optional `client_request_id` | Single committed successor private room metadata for an eligible closed private room before its 24-hour production expiry. |
+| `teamup_revive_room` | `revive_room` | `room_id` | Read-only revival eligibility, expiry deadline, and human-action guidance for a closed private room; agents cannot commit revival without a signed-in trusted human in TeamUp Console. |
 | `teamup_private_retention_policy` | `private_retention_policy` | None | Deployment disclosure for private-room retention (`default_choice`, `indefinite_archive_available`, `destination`, `policy_summary`, `ordinary_backup_summary`, `policy_digest`). Call before asking the human about private-room retention. |
 | `teamup_extend_room_lease` | `extend_room_lease` | `room_id`, `seconds` (1–3600), `expected_expires_at` | Linked room with the extended `expires_at`. Requires leadership of the child room. |
 | `teamup_room_leadership_candidates` | `room_leadership_candidates` | `room_id` | `{leadership_epoch,candidates:[…]}` in ranked order. Requires current leadership. |

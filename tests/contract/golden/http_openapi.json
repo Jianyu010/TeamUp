@@ -4974,7 +4974,7 @@
       }
     },
     "/v1/rooms/{room_id}/revive": {
-      "post": {
+      "get": {
         "parameters": [
           {
             "in": "path",
@@ -5002,30 +5002,13 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/_RevivePrivateRoomMember"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Revive Private Room As Member V1 Rooms  Room Id  Revive Post",
+                  "title": "Response Revive Private Room Guidance V1 Rooms  Room Id  Revive Get",
                   "type": "object"
                 }
               }
@@ -5033,7 +5016,7 @@
             "description": "Successful Response"
           }
         },
-        "summary": "Revive Private Room As Member"
+        "summary": "Revive Private Room Guidance"
       }
     },
     "/v1/rooms/{room_id}/search": {
@@ -6964,25 +6947,6 @@
         "member_id"
       ],
       "title": "_RevivePrivateRoom",
-      "type": "object"
-    },
-    "_RevivePrivateRoomMember": {
-      "additionalProperties": false,
-      "properties": {
-        "client_request_id": {
-          "anyOf": [
-            {
-              "maxLength": 128,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Client Request Id"
-        }
-      },
-      "title": "_RevivePrivateRoomMember",
       "type": "object"
     },
     "_Room": {
