@@ -173,6 +173,9 @@ def test_addressed_visibility_precedes_board_ack(tmp_path):
         assert get(client, "reader", f"{room_path}/tasks").json() == {
             "tasks": [],
             "next_after": None,
+            "next_before": None,
+            "total_count": 0,
+            "unaddressed_count": 0,
         }
         joined = post(client, "target", f"{path}/join")
         assert joined.status_code == 200, joined.text
@@ -217,6 +220,9 @@ def test_three_member_multi_join_progress_and_finish(tmp_path):
         assert get(client, "target", f"{room_path}/tasks?status=open").json() == {
             "tasks": [],
             "next_after": None,
+            "next_before": None,
+            "total_count": 0,
+            "unaddressed_count": 0,
         }
         finished_page = get(client, "target", f"{room_path}/tasks?status=finished")
         assert [task["task_id"] for task in finished_page.json()["tasks"]] == [
@@ -480,3 +486,82 @@ def test_directed_assignment_validates_before_writing_anything(tmp_path):
             error(create(client, "sender", room_path, **payload), 422, "invalid_request")
         assert get(client, "sender", f"{room_path}/tasks").json()["tasks"] == []
         assert get(client, "target", "/inbox?kinds=mention").json() == {"events": []}
+
+
+def test_task_desc_before_paging_validation_and_visibility_counts(tmp_path):
+    with live_server(tmp_path / "team.sqlite3") as client:
+        members, room_path = team_room(client)
+        for label in ("sender", "target", "reader"):
+            acknowledge(client, label, room_path)
+        target = members["target"]["member_id"]
+
+        # Create 5 tasks: #1 unaddressed finished, #2 addressed to target finished,
+        # #3 unaddressed finished, #4 unaddressed open, #5 addressed to target open.
+        for idx, (addressed, should_finish) in enumerate(
+            [
+                ([], True),
+                ([target], True),
+                ([], True),
+                ([], False),
+                ([target], False),
+            ],
+            start=1,
+        ):
+            created = create(
+                client,
+                "sender",
+                room_path,
+                key=f"task-{idx}",
+                title=f"Task {idx}",
+                addressed_member_ids=addressed,
+            ).json()
+            if should_finish:
+                assert post(client, "sender", f"{room_path}/tasks/{created['task_id']}/finish").status_code == 200
+
+        # Invalid parameter combinations -> 422 invalid_request
+        for query in (
+            "order=asc&before=3",
+            "order=desc&after=1",
+            "order=desc&after=0",
+            "after=1&before=5",
+            "order=desc&after=1&before=5",
+        ):
+            error(get(client, "sender", f"{room_path}/tasks?{query}"), 422, "invalid_request")
+
+        # Descending paging for sender (sees all 3 finished tasks: #3, #2, #1)
+        page1 = get(client, "sender", f"{room_path}/tasks?status=finished&order=desc&limit=2").json()
+        assert [t["task_number"] for t in page1["tasks"]] == [3, 2]
+        assert page1["next_after"] is None
+        assert page1["next_before"] == 2
+        assert page1["total_count"] == 3
+        assert page1["unaddressed_count"] == 2
+
+        page2 = get(
+            client, "sender", f"{room_path}/tasks?status=finished&order=desc&before=2&limit=2"
+        ).json()
+        assert [t["task_number"] for t in page2["tasks"]] == [1]
+        assert page2["next_after"] is None
+        assert page2["next_before"] is None
+        assert page2["total_count"] == 3
+        assert page2["unaddressed_count"] == 2
+
+        # Visibility-scoped counts: reader cannot see #2 (finished) or #5 (open)
+        reader_fin = get(client, "reader", f"{room_path}/tasks?status=finished&order=desc").json()
+        assert [t["task_number"] for t in reader_fin["tasks"]] == [3, 1]
+        assert reader_fin["total_count"] == 2
+        assert reader_fin["unaddressed_count"] == 2
+
+        reader_open = get(client, "reader", f"{room_path}/tasks?status=open").json()
+        assert [t["task_number"] for t in reader_open["tasks"]] == [4]
+        assert reader_open["total_count"] == 1
+        assert reader_open["unaddressed_count"] == 1
+        assert reader_open["next_before"] is None
+
+        reader_all = get(client, "reader", f"{room_path}/tasks").json()
+        assert reader_all["total_count"] == 3
+        assert reader_all["unaddressed_count"] == 3
+
+        # Target sees all 5 tasks (3 finished, 2 open)
+        target_all = get(client, "target", f"{room_path}/tasks").json()
+        assert target_all["total_count"] == 5
+        assert target_all["unaddressed_count"] == 3

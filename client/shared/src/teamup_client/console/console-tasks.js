@@ -70,6 +70,21 @@ export function taskPanel(context) {
   let busy = false;
   let pending = false;
   let nextPoll = 0;
+  let finishedItems = [];
+  let finishedCursor = null;
+  let finishedPaged = false;
+  let finishedTotal = null;
+  let finishedTotalExact = true;
+  let loadingMore = false;
+
+  function clearFinishedState() {
+    finishedItems = [];
+    finishedCursor = null;
+    finishedPaged = false;
+    finishedTotal = null;
+    finishedTotalExact = true;
+    loadingMore = false;
+  }
 
   function reset() {
     sequence++;
@@ -80,6 +95,7 @@ export function taskPanel(context) {
     busy = false;
     pending = false;
     nextPoll = 0;
+    clearFinishedState();
     delete lanes.dataset.stale;
     selectedLane = "Available";
     expanded.clear();
@@ -88,11 +104,186 @@ export function taskPanel(context) {
     status.textContent = "";
   }
 
+  function finishedHeading() {
+    const count = finishedTotal ?? finishedItems.length;
+    return "Finished (" + count + (finishedTotalExact === false ? "+" : "") + ")";
+  }
+
+  function validCursor(value) {
+    return typeof value === "string" && /^[1-9][0-9]*$/.test(value);
+  }
+
+  function extractFinishedCursor(result) {
+    if (result.next_before !== null && result.next_before !== undefined) {
+      return {kind: "before", value: result.next_before};
+    }
+    if (result.next_after !== null && result.next_after !== undefined) {
+      return {kind: "after", value: result.next_after};
+    }
+    return null;
+  }
+
+  async function loadMoreFinished(list) {
+    if (!finished || !finishedCursor || loadingMore || pending || !context.active()) return;
+    const room = context.room();
+    const request = sequence;
+    const cursor = finishedCursor;
+    loadingMore = true;
+    try {
+      const params = cursor.kind === "before"
+        ? {room, status: "finished", order: "desc", before: cursor.value, limit: 50}
+        : {room, status: "finished", after: cursor.value, limit: 50};
+      const result = await context.request("/api/tasks", params);
+      if (request !== sequence || room !== context.room() || !context.active() || !finished) return;
+      if (result.state !== "ready") {
+        lanes.dataset.stale = "true";
+        status.textContent = "Showing last loaded tasks · Refresh delayed";
+        return;
+      }
+      const next = cursor.kind === "before" ? result.next_before : result.next_after;
+      if (next !== null && next !== undefined) {
+        if (!validCursor(next)) {
+          lanes.dataset.stale = "true";
+          status.textContent = "Showing last loaded tasks · Refresh delayed";
+          return;
+        }
+        const monotonic = cursor.kind === "before"
+          ? BigInt(next) < BigInt(cursor.value)
+          : BigInt(next) > BigInt(cursor.value);
+        if (!monotonic) {
+          lanes.dataset.stale = "true";
+          status.textContent = "Showing last loaded tasks · Refresh delayed";
+          return;
+        }
+      }
+      const seen = new Set(finishedItems.map((task) => task.task_id));
+      const added = [];
+      for (const task of result.tasks) {
+        if (!seen.has(task.task_id)) {
+          seen.add(task.task_id);
+          finishedItems.push(task);
+          added.push(task);
+        }
+      }
+      finishedPaged = true;
+      finishedCursor = next !== null && next !== undefined ? {kind: cursor.kind, value: next} : null;
+      if (finishedTotalExact === false) {
+        if (finishedTotal === null || finishedItems.length > finishedTotal) {
+          finishedTotal = finishedItems.length;
+        }
+        if (finishedCursor === null) {
+          finishedTotalExact = true;
+          finishedTotal = finishedItems.length;
+        }
+      }
+      if (list.isConnected) {
+        for (const task of added) list.append(card(task, "Finished"));
+        const heading = list.parentElement?.querySelector("h3");
+        if (heading) heading.textContent = finishedHeading();
+      }
+    } catch {
+      if (request === sequence && room === context.room() && context.active() && finished) {
+        lanes.dataset.stale = "true";
+        status.textContent = "Showing last loaded tasks · Refresh delayed";
+      }
+    } finally {
+      if (request === sequence) loadingMore = false;
+    }
+  }
+
+  async function refreshFinished({force = false, revalidate = false} = {}) {
+    const room = context.room();
+    const request = ++sequence;
+    pending = true;
+    if (!signature && !busy) status.textContent = "Loading tasks…";
+    let result;
+    let problem;
+    try {
+      result = await context.request("/api/tasks", {
+        room, status: "finished", order: "desc", limit: 50,
+      });
+      if (request !== sequence || room !== context.room() || !context.active()) return;
+      if (revalidate && result.cached) {
+        problem = "unavailable";
+      } else if (result.state !== "ready") {
+        problem = result.state;
+      }
+    } catch (error) {
+      problem = error.message === "connection" || error.message === "connection_changed"
+        ? "unavailable" : "unauthorized";
+    } finally {
+      if (request === sequence) pending = false;
+    }
+    if (request !== sequence || room !== context.room() || !context.active()) return;
+    nextPoll = context.readOnly?.() ? 0 : performance.now() + 500;
+    if (problem === "unavailable" && signature) {
+      lanes.dataset.stale = "true";
+      status.textContent = "Showing last loaded tasks · Refresh delayed";
+      return false;
+    }
+    delete lanes.dataset.stale;
+    if (problem) {
+      lanes.replaceChildren();
+      signature = "";
+      complete = false;
+      clearFinishedState();
+      status.textContent = problem === "board_ack_required"
+        ? errors[problem] : "Room tasks are unavailable to your current sessions.";
+      return problem !== "unavailable";
+    }
+    if (!busy) status.textContent = "";
+    const page1 = Array.from(new Map(result.tasks.map((task) => [task.task_id, task])).values());
+    const page1Cursor = extractFinishedCursor(result);
+    if (page1Cursor !== null && !validCursor(page1Cursor.value)) {
+      if (signature) {
+        lanes.dataset.stale = "true";
+        status.textContent = "Showing last loaded tasks · Refresh delayed";
+        return false;
+      }
+    }
+    finishedTotal = typeof result.total_count === "number" ? result.total_count : page1.length;
+    finishedTotalExact = result.total_count_exact !== false;
+    const existingList = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
+    if (finishedPaged && existingList && finishedItems.length) {
+      const byId = new Map(finishedItems.map((task) => [task.task_id, task]));
+      const fresh = [];
+      for (const task of page1) {
+        if (!byId.has(task.task_id)) fresh.push(task);
+        else byId.set(task.task_id, task);
+      }
+      if (fresh.length) {
+        finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))];
+        const previousScroll = existingList.scrollTop;
+        const previousHeight = existingList.scrollHeight;
+        for (const task of fresh.reverse()) {
+          existingList.prepend(card(task, "Finished"));
+        }
+        if (previousScroll > 0) {
+          existingList.scrollTop = previousScroll + (existingList.scrollHeight - previousHeight);
+        }
+      }
+      if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
+        finishedTotal = finishedItems.length;
+      }
+      const heading = existingList.parentElement?.querySelector("h3");
+      if (heading) heading.textContent = finishedHeading();
+      complete = true;
+      return true;
+    }
+    finishedItems = page1;
+    finishedCursor = page1Cursor;
+    finishedPaged = false;
+    paint(finishedItems, force);
+    complete = true;
+    return true;
+  }
+
   async function refresh({force = false, revalidate = false, background = false} = {}) {
     if (!context.active() || (!force && (busy || pending || (background && performance.now() < nextPoll)
         || document.activeElement?.matches("#task-board textarea")))) return;
+    if (finished) return refreshFinished({force, revalidate});
     const room = context.room();
-    const view = finished ? "finished" : "open";
+    const view = "open";
     const request = ++sequence;
     pending = true;
     if (!signature && !busy) status.textContent = "Loading tasks…";
@@ -162,7 +353,9 @@ export function taskPanel(context) {
     const actor = context.actor();
     const sessions = context.sessions();
     const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
-    const key = JSON.stringify([finished, actor?.id, actor?.member_id, sessionMembers, data]);
+    const key = JSON.stringify([
+      finished, finishedTotal, finishedTotalExact, actor?.id, actor?.member_id, sessionMembers, data,
+    ]);
     if (key === signature && !force) return;
     signature = key;
     render(data, sessions, actor);
@@ -172,6 +365,7 @@ export function taskPanel(context) {
     lanes.replaceChildren();
     signature = "";
     complete = false;
+    clearFinishedState();
     status.textContent = "";
     return refresh({force: true, revalidate});
   }
@@ -220,7 +414,15 @@ export function taskPanel(context) {
         for (const task of tasks) list.append(card(task, name));
       }
       if (!tasks.length) list.append(element("p", "No tasks", "muted"));
-      lane.append(element("h3", name + " (" + tasks.length + ")"), list);
+      if (name === "Finished") {
+        list.addEventListener("scroll", () => {
+          if (list.scrollHeight - list.scrollTop - list.clientHeight < 200) {
+            loadMoreFinished(list);
+          }
+        });
+      }
+      const titleText = name === "Finished" ? finishedHeading() : name + " (" + tasks.length + ")";
+      lane.append(element("h3", titleText), list);
       return lane;
     }));
     showLane();
@@ -416,6 +618,7 @@ export function taskPanel(context) {
     finished = !finished;
     signature = "";
     complete = false;
+    clearFinishedState();
     lanes.replaceChildren();
     archive.setAttribute("aria-pressed", String(finished));
     refresh({force: true});

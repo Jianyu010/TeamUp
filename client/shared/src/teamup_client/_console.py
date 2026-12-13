@@ -585,15 +585,40 @@ class ConsoleSession:
         current = self._preview_bindings.get(scope.key)
         return current is not None and current == (scope, reader.room_preview_binding(scope.session))
 
-    async def desktop_tasks(self, reader, room, status, after):
+    async def desktop_tasks(
+        self,
+        reader,
+        room,
+        status,
+        after,
+        *,
+        order="asc",
+        before=None,
+        limit=None,
+    ):
         prior_readers = None
+        room_readers = None
         if reader is self.reader and self._scopes is not None:
             prior_readers = frozenset(
                 scope.session for scope in self._scopes.values()
                 if scope.room == room and scope.member_id and scope.current is not None
                 and scope.current == scope.acknowledged
             )
-        return await reader.tasks(room, status, after, prior_readers=prior_readers)
+            joined = frozenset(
+                scope.session for scope in self._scopes.values()
+                if scope.room == room and scope.member_id
+            )
+            room_readers = prior_readers if prior_readers else joined
+        return await reader.tasks(
+            room,
+            status,
+            after,
+            order=order,
+            before=before,
+            limit=limit,
+            prior_readers=prior_readers,
+            room_readers=room_readers,
+        )
 
     def room_history_scope(self, reader, session, room):
         current = self._preview_bindings.get((room, session))
@@ -1466,7 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _params(query):
-        values = parse_qs(query, keep_blank_values=True, max_num_fields=4)
+        values = parse_qs(query, keep_blank_values=True, max_num_fields=6)
         if any(len(items) != 1 for items in values.values()):
             raise ValueError
         return {key: items[0] for key, items in values.items()}
@@ -1568,15 +1593,61 @@ class Handler(BaseHTTPRequestHandler):
 
             return read_room_page()
         if path == "/api/tasks":
-            if not {"room"} <= params.keys() <= {"room", "status", "after"}:
+            if (
+                not {"room"}
+                <= params.keys()
+                <= {"room", "status", "order", "after", "before", "limit"}
+            ):
                 raise ValueError
             status = params.get("status", "open")
-            if not is_uuid(params["room"]) or status not in {"open", "finished"}:
+            order = params.get("order", "asc")
+            if (
+                not is_uuid(params["room"])
+                or status not in {"open", "finished"}
+                or order not in {"asc", "desc"}
+            ):
                 raise ValueError
-            after = self._after(params)
+            if "after" in params and "before" in params:
+                raise ValueError
+            if order == "asc" and "before" in params:
+                raise ValueError
+            if order == "desc" and "after" in params:
+                raise ValueError
+            after = self._after(params) if order == "asc" else 0
+            before = None
+            if "before" in params:
+                raw_before = params["before"]
+                if not raw_before.isascii() or not raw_before.isdecimal():
+                    raise ValueError
+                before = int(raw_before)
+                if not 1 <= before <= MAX_BEFORE:
+                    raise ValueError
+            limit = None
+            if "limit" in params:
+                raw_limit = params["limit"]
+                if not raw_limit.isascii() or not raw_limit.isdecimal():
+                    raise ValueError
+                limit = int(raw_limit)
+                if not 1 <= limit <= ROOM_PAGE_LIMIT:
+                    raise ValueError
             if self._loopback_host is not None and self._session.cache is not None:
-                return self._session.desktop_tasks(self._reader, params["room"], status, after)
-            return self._reader.tasks(params["room"], status, after)
+                return self._session.desktop_tasks(
+                    self._reader,
+                    params["room"],
+                    status,
+                    after,
+                    order=order,
+                    before=before,
+                    limit=limit,
+                )
+            return self._reader.tasks(
+                params["room"],
+                status,
+                after,
+                order=order,
+                before=before,
+                limit=limit,
+            )
         if path == "/api/task-events":
             if (
                 not {"session", "room", "task"}

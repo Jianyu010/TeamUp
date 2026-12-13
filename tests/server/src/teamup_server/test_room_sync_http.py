@@ -82,7 +82,19 @@ def test_sync_baseline_and_existing_writes_are_scoped(tmp_path):
             "board": {"has_more": False},
             "roster": {"has_more": False},
             "messages": {"has_older": False},
-            "tasks": {"has_more": False},
+            "tasks": {
+                "has_more": False,
+                "has_more_open": False,
+                "has_more_finished": False,
+                "window_floor_open": None,
+                "window_floor_finished": None,
+            },
+        }
+        assert baseline["task_counts"] == {
+            "open": 0,
+            "finished": 0,
+            "open_unaddressed": 0,
+            "finished_unaddressed": 0,
         }
         assert {row["collection"] for row in baseline["changes"]} == {
             "room",
@@ -426,3 +438,94 @@ def test_generation_survives_restart_and_rotates_for_restore(tmp_path):
             get(client, "sender", "/sync/capabilities").json()["server_generation"]
             != restored_baseline["server_generation"]
         )
+
+
+def test_sync_status_aware_task_baseline_window_floor_and_counts(tmp_path):
+    with api(tmp_path / "team.sqlite3") as client:
+        for name in ("sender", "reader"):
+            assert enroll(client, name).status_code == 200
+        caps = get(client, "sender", "/sync/capabilities").json()
+        assert caps["task_paging"] is True
+
+        path = room(client)
+        confirm(client, "sender", path)
+        join(client, "reader", path)
+        confirm(client, "reader", path)
+        reader_id = get(client, "reader", "/members/me").json()["member_id"]
+        sender_id = get(client, "sender", "/members/me").json()["member_id"]
+
+        # Create 2 older open tasks (#1 unaddressed, #2 addressed only to sender)
+        t1 = post(
+            client, "sender", f"{path}/tasks",
+            json={"client_task_id": "open-1", "title": "Old open 1"},
+        ).json()
+        assert t1["task_number"] == 1
+        t2 = post(
+            client, "sender", f"{path}/tasks",
+            json={
+                "client_task_id": "open-2",
+                "title": "Private open 2",
+                "addressed_member_ids": [sender_id],
+            },
+        ).json()
+        assert t2["task_number"] == 2
+
+        # Create 105 finished tasks (#3..#107) so finished backlog exceeds _SYNC_WINDOW (100)
+        for i in range(105):
+            created = post(
+                client, "sender", f"{path}/tasks",
+                json={"client_task_id": f"fin-{i}", "title": f"Finished {i}"},
+            ).json()
+            assert post(client, "sender", f"{path}/tasks/{created['task_id']}/finish").status_code == 200
+
+        reader_scope = _scope(client, "reader", path)
+        baseline = _sync(client, "reader", path, reader_scope).json()
+        task_changes = [
+            ch["record"] for ch in baseline["changes"] if ch["collection"] == "tasks"
+        ]
+        open_nums = sorted(t["task_number"] for t in task_changes if t["status"] == "open")
+        fin_nums = sorted(t["task_number"] for t in task_changes if t["status"] == "finished")
+
+        # Older open task #1 MUST be preserved (never evicted by >100 finished tasks)
+        # Private open task #2 MUST be hidden from reader
+        assert open_nums == [1]
+        assert len(fin_nums) == 100
+        assert fin_nums[0] == 8
+        assert fin_nums[-1] == 107
+
+        assert baseline["coverage"]["tasks"] == {
+            "has_more": True,
+            "has_more_open": False,
+            "has_more_finished": True,
+            "window_floor_open": 1,
+            "window_floor_finished": 8,
+        }
+        assert baseline["task_counts"] == {
+            "open": 1,
+            "finished": 105,
+            "open_unaddressed": 1,
+            "finished_unaddressed": 105,
+        }
+
+        # Delta touching invisible task (#2 finished by sender) does not leak task_counts to reader
+        assert post(client, "sender", f"{path}/tasks/{t2['task_id']}/finish").status_code == 200
+        delta_hidden = _sync(
+            client, "reader", path, reader_scope, cursor=baseline["next_cursor"]
+        ).json()
+        assert delta_hidden["changes"] == []
+        assert "task_counts" not in delta_hidden
+
+        # Delta touching visible task (#1 finished) includes updated task_counts
+        assert post(client, "sender", f"{path}/tasks/{t1['task_id']}/finish").status_code == 200
+        delta_visible = _sync(
+            client, "reader", path, reader_scope, cursor=delta_hidden["next_cursor"]
+        ).json()
+        assert len(delta_visible["changes"]) == 1
+        assert delta_visible["changes"][0]["entity_id"] == t1["task_id"]
+        assert delta_visible["task_counts"] == {
+            "open": 0,
+            "finished": 106,
+            "open_unaddressed": 0,
+            "finished_unaddressed": 106,
+        }
+        assert reader_id != sender_id

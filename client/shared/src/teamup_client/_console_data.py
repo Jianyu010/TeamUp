@@ -16,6 +16,7 @@ from ._room_sync import (
     RoomHistoryScope,
     RoomInvalidation,
     RoomSync,
+    RoomTaskProjection,
     room_sync_generation,
 )
 from ._upstream import Request, unavailable
@@ -330,6 +331,11 @@ class ConsoleReader:
             ConsoleSession, tuple[str, dict[str, _MessageMember]]
         ] = OrderedDict()
         self._version = installed_client_version()
+        self._room_memberships: dict[
+            str, dict[str, tuple[int, int, str | None, str | None]]
+        ] = {}
+        self._workspace_observed = False
+        self._task_paging_downgraded = False
 
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
@@ -684,6 +690,24 @@ class ConsoleReader:
             for identifier, room in rooms.items()
             if room["memberships"]
         }
+        member_ids = {
+            session["id"]: session.get("member_id")
+            for session in sessions
+            if session.get("state") == "ready"
+        }
+        self._room_memberships = {
+            identifier: {
+                item["session"]: (
+                    item["current"],
+                    item["acknowledged"],
+                    item.get("membership_id"),
+                    member_ids.get(item["session"]),
+                )
+                for item in room["memberships"]
+            }
+            for identifier, room in rooms.items()
+        }
+        self._workspace_observed = True
         directory_available = (
             directory_session is not None and directory_session.id in approved
         )
@@ -1377,55 +1401,131 @@ class ConsoleReader:
                 errors.add(self._session_error(identity).code)
         return errors
 
-    async def tasks(
-        self, room_id: str, status: str, after: int, *, prior_readers: frozenset[str] | None = None,
-    ) -> dict:
-        path = f"/rooms/{room_id}/tasks"
-
-        async def read_page(session):
-            try:
-                result = await self._read(
-                    session, path, {"status": status, "after": after, "limit": PAGE}
+    @staticmethod
+    def _local_task_page(
+        proj: RoomTaskProjection,
+        status: str,
+        order: str,
+        after: int,
+        before: int | None,
+        page_size: int,
+    ) -> tuple[list[dict], bool, int, int] | None:
+        if proj.task_counts is None:
+            return None
+        has_more = proj.has_more_open if status == "open" else proj.has_more_finished
+        floor = proj.window_floor_open if status == "open" else proj.window_floor_finished
+        if order == "desc":
+            if before is None:
+                if has_more and len(proj.tasks) < page_size:
+                    return None
+                ordered = sorted(
+                    proj.tasks, key=lambda task: task["task_number"], reverse=True
                 )
-            except ClientError as exc:
-                return session, {"state": exc.code}
-            return session, result
+            else:
+                eligible = [
+                    task for task in proj.tasks if task["task_number"] < before
+                ]
+                if has_more and (
+                    floor is None or before <= floor or len(eligible) < page_size
+                ):
+                    return None
+                ordered = sorted(
+                    eligible, key=lambda task: task["task_number"], reverse=True
+                )
+            page_items = ordered[:page_size]
+            session_more = len(ordered) > page_size or has_more
+        else:
+            if has_more and (floor is None or after < floor - 1):
+                return None
+            eligible = [task for task in proj.tasks if task["task_number"] > after]
+            ordered = sorted(eligible, key=lambda task: task["task_number"])
+            page_items = ordered[:page_size]
+            session_more = len(ordered) > page_size
+        return (
+            page_items,
+            session_more,
+            proj.task_counts[status],
+            proj.task_counts[f"{status}_unaddressed"],
+        )
 
-        reports = await asyncio.gather(*(read_page(item) for item in self._sessions()))
+    def _task_paging_enabled(self, session: ConsoleSession) -> bool:
+        if self._room_sync is not None:
+            supported = self._room_sync.task_paging_for_session(session.id)
+            if supported is not None:
+                return supported
+        return not self._task_paging_downgraded
+
+    def _downgrade_task_paging(self, session: ConsoleSession) -> None:
+        if self._room_sync is not None:
+            self._room_sync.downgrade_task_paging_for_session(session.id)
+        self._task_paging_downgraded = True
+
+    @staticmethod
+    def _aggregate_tasks(
+        session_results: list[tuple[ConsoleSession, list[dict], bool, int | None, int | None]],
+        *,
+        effective_order: str,
+        page_size: int,
+        is_first_page: bool,
+        freshness: str,
+    ) -> dict:
         tasks: dict[str, dict] = {}
         scopes: dict[str, list[str]] = {}
-        failures = {}
         has_more = False
-        ready = False
-        for session, result in reports:
-            if self._current(session.id) != session:
-                failures[session.id] = self._session_error(session.id, session.revision).code
-                continue
-            if "state" in result:
-                failures[session.id] = result["state"]
-                continue
-            ready = True
-            has_more |= result["next_after"] is not None
-            for task in result["tasks"]:
+        totals: list[int] = []
+        unaddressed_totals: list[int] = []
+        all_have_totals = True
+        all_have_unaddressed = True
+        for session, items, session_more, total, unaddressed in session_results:
+            has_more |= session_more
+            if total is None:
+                all_have_totals = False
+            else:
+                totals.append(total)
+            if unaddressed is None:
+                all_have_unaddressed = False
+            else:
+                unaddressed_totals.append(unaddressed)
+            for task in items:
                 identifier = task["task_id"]
                 previous = tasks.get(identifier)
                 if previous is None or task["version"] > previous["version"]:
                     tasks[identifier] = task
                 scopes.setdefault(identifier, []).append(session.id)
-        if not ready:
-            errors = self._task_read_errors(failures, prior_readers)
-            state = next(
-                (code for code in ("board_ack_required", "not_registered") if code in errors),
-                "unavailable" if errors == {"unavailable"} else "not_found",
-            )
-            return {"state": state, "tasks": [], "next_after": None}
-        ordered = sorted(tasks.values(), key=lambda task: task["task_number"])
-        page = ordered[:PAGE]
-        more = (
-            str(page[-1]["task_number"])
-            if page and (len(ordered) > PAGE or has_more)
-            else None
+        ordered = sorted(
+            tasks.values(),
+            key=lambda task: task["task_number"],
+            reverse=effective_order == "desc",
         )
+        page = ordered[:page_size]
+        any_more = len(ordered) > page_size or has_more
+        if effective_order == "desc":
+            next_after = None
+            next_before = str(page[-1]["task_number"]) if page and any_more else None
+        else:
+            next_after = str(page[-1]["task_number"]) if page and any_more else None
+            next_before = None
+
+        n_ready = len(session_results)
+        if all_have_totals and totals:
+            if n_ready == 1:
+                total_count = totals[0]
+                total_count_exact = True
+            elif not any_more and is_first_page:
+                total_count = len(tasks)
+                total_count_exact = True
+            elif all_have_unaddressed and all(
+                t == u for t, u in zip(totals, unaddressed_totals, strict=True)
+            ):
+                total_count = max(totals)
+                total_count_exact = True
+            else:
+                total_count = max(max(totals), len(tasks))
+                total_count_exact = False
+        else:
+            total_count = len(tasks)
+            total_count_exact = not any_more and is_first_page
+
         return {
             "state": "ready",
             "tasks": [
@@ -1436,8 +1536,161 @@ class ConsoleReader:
                 }
                 for task in page
             ],
-            "next_after": more,
+            "next_after": next_after,
+            "next_before": next_before,
+            "total_count": total_count,
+            "total_count_exact": total_count_exact,
+            "freshness": freshness,
         }
+
+    async def tasks(
+        self,
+        room_id: str,
+        status: str,
+        after: int = 0,
+        *,
+        order: str = "asc",
+        before: int | None = None,
+        limit: int | None = None,
+        prior_readers: frozenset[str] | None = None,
+        room_readers: frozenset[str] | None = None,
+    ) -> dict:
+        page_size = PAGE if limit is None else limit
+        is_first_page = after == 0 and before is None
+        all_sessions = self._sessions()
+        if room_readers is not None:
+            candidates = [item for item in all_sessions if item.id in room_readers]
+        elif self._workspace_observed:
+            members = self._room_memberships.get(room_id)
+            if members:
+                acked = [
+                    item
+                    for item in all_sessions
+                    if item.id in members and members[item.id][0] == members[item.id][1]
+                ]
+                candidates = acked if acked else [
+                    item for item in all_sessions if item.id in members
+                ]
+            else:
+                candidates = []
+        else:
+            candidates = list(all_sessions)
+
+        if self._room_sync is not None and candidates:
+            local_results: list[
+                tuple[ConsoleSession, list[dict], bool, int | None, int | None]
+            ] = []
+            room_meta = self._room_memberships.get(room_id, {})
+            for session in candidates:
+                meta = room_meta.get(session.id)
+                proj = self._room_sync.read_tasks(
+                    session.id,
+                    room_id,
+                    status=status,
+                    membership_id=meta[2] if meta is not None else None,
+                    board_version=meta[0] if meta is not None else None,
+                    member_id=meta[3] if meta is not None else None,
+                )
+                if proj is None:
+                    local_results = []
+                    break
+                local_page = self._local_task_page(
+                    proj, status, order, after, before, page_size
+                )
+                if local_page is None:
+                    local_results = []
+                    break
+                items, session_more, total, unaddressed = local_page
+                local_results.append((session, items, session_more, total, unaddressed))
+            if local_results:
+                return self._aggregate_tasks(
+                    local_results,
+                    effective_order=order,
+                    page_size=page_size,
+                    is_first_page=is_first_page,
+                    freshness="cached",
+                )
+
+        path = f"/rooms/{room_id}/tasks"
+
+        async def read_page(session):
+            use_desc = order == "desc" and self._task_paging_enabled(session)
+            if use_desc:
+                query: dict[str, object] = {
+                    "status": status,
+                    "order": "desc",
+                    "limit": page_size,
+                }
+                if before is not None:
+                    query["before"] = before
+            else:
+                query = {
+                    "status": status,
+                    "after": 0 if order == "desc" else after,
+                    "limit": page_size,
+                }
+            try:
+                result = await self._read(session, path, query)
+                return session, result, "desc" if use_desc else "asc"
+            except ClientError as exc:
+                if use_desc and exc.code == "invalid_request":
+                    self._downgrade_task_paging(session)
+                    try:
+                        result = await self._read(
+                            session,
+                            path,
+                            {"status": status, "after": 0, "limit": page_size},
+                        )
+                        return session, result, "asc"
+                    except ClientError as retry_exc:
+                        return session, {"state": retry_exc.code}, "asc"
+                return session, {"state": exc.code}, "desc" if use_desc else "asc"
+
+        reports = await asyncio.gather(*(read_page(item) for item in candidates))
+        session_results: list[
+            tuple[ConsoleSession, list[dict], bool, int | None, int | None]
+        ] = []
+        failures = {}
+        effective_orders: set[str] = set()
+        for session, result, used_order in reports:
+            if self._current(session.id) != session:
+                failures[session.id] = self._session_error(session.id, session.revision).code
+                continue
+            if "state" in result:
+                failures[session.id] = result["state"]
+                continue
+            effective_orders.add(used_order)
+            session_more = (
+                result.get("next_before") is not None
+                if used_order == "desc"
+                else result.get("next_after") is not None
+            )
+            total = result.get("total_count")
+            unaddressed = result.get("unaddressed_count")
+            session_results.append(
+                (
+                    session,
+                    result["tasks"],
+                    session_more,
+                    total if is_integer(total, 0) else None,
+                    unaddressed if is_integer(unaddressed, 0) else None,
+                )
+            )
+        if not session_results:
+            errors = self._task_read_errors(failures, prior_readers)
+            state = next(
+                (code for code in ("board_ack_required", "not_registered") if code in errors),
+                "unavailable" if errors == {"unavailable"} else "not_found",
+            )
+            return {"state": state, "tasks": [], "next_after": None, "next_before": None}
+        effective_order = "desc" if effective_orders == {"desc"} else "asc"
+        return self._aggregate_tasks(
+            session_results,
+            effective_order=effective_order,
+            page_size=page_size,
+            is_first_page=is_first_page,
+            freshness="live",
+        )
 
     async def task_events(self, identity: str, room_id: str, task_id: str, after: int):
         session = self._current(identity)
