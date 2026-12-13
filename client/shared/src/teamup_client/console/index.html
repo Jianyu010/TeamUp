@@ -168,6 +168,11 @@
             </div>
             <p class="muted" id="leadership-action-status" role="status"></p>
             <p class="muted" id="room-preview" hidden></p>
+            <div id="private-accept-panel" class="private-accept-panel" hidden>
+              <p id="private-accept-summary"></p>
+              <button type="button" id="private-accept-btn" class="settings-primary-btn">Accept invitation</button>
+              <p id="private-accept-status" class="muted" role="status"></p>
+            </div>
             <section id="board-panel" aria-labelledby="board-title" tabindex="0" hidden>
               <div class="session-picker" id="board-session-label" hidden>
                 <label for="board-session">Board session</label>
@@ -362,9 +367,19 @@
           <h3 id="focus-invite-title" class="sr-only">Invite members</h3>
           <form id="focus-invite-form">
             <label>Invitee <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
+            <label class="checkbox-label"><input type="checkbox" id="focus-invite-issue-token"> Issue one-time invitation token</label>
             <button type="submit" id="focus-invite" class="settings-primary-btn">Send invitation</button>
           </form>
+          <div id="focus-invite-token-box" class="invite-token-box" hidden>
+            <p class="muted">One-time invitation token (shown once — copy now):</p>
+            <code id="focus-invite-token-value"></code>
+            <button type="button" id="focus-invite-copy-token" class="settings-primary-btn">Copy token once</button>
+          </div>
           <p id="focus-invite-hint" class="muted"></p>
+          <div id="focus-invite-pending-wrap" class="pool-proposals-wrap" hidden>
+            <h4>Pending invitations</h4>
+            <ul id="focus-invite-pending-list" class="pool-list"></ul>
+          </div>
         </section>
       </section>
       <section id="settings-pane-visibility" class="settings-pane" hidden>
@@ -374,6 +389,13 @@
           <p id="visibility-current" class="muted"></p>
           <p id="visibility-warning" class="pool-proposal-warning"></p>
           <form id="visibility-form" hidden>
+            <div id="visibility-retention-box" class="retention-box" hidden>
+              <h4>Private room retention</h4>
+              <p id="visibility-retention-ordinary" class="muted"></p>
+              <label class="checkbox-label"><input type="radio" name="visibility-retention" id="visibility-retention-default" value="ordinary_backups" checked> Ordinary backups only (24h production copy after closure)</label>
+              <label class="checkbox-label" id="visibility-retention-indefinite-label"><input type="radio" name="visibility-retention" id="visibility-retention-indefinite" value="indefinite_archive"> Opt-in indefinite archive</label>
+              <p id="visibility-retention-policy" class="muted"></p>
+            </div>
             <label id="visibility-history-label" hidden>New joiner history
               <select id="visibility-history-policy">
                 <option value="since_joining" selected>Starts when joining (default)</option>
@@ -451,6 +473,12 @@
     <label>Room <select id="room-archive-room"></select></label>
     <button type="button" id="room-archive-more" hidden>More rooms</button>
     <p id="room-archive-status" class="muted" role="status"></p>
+    <div id="room-archive-revive-panel" class="archive-revive-panel" hidden>
+      <p id="room-archive-revive-info" class="muted"></p>
+      <label>Revive as <select id="room-archive-revive-member"></select></label>
+      <button type="button" id="room-archive-revive-btn" class="settings-primary-btn">Revive room</button>
+      <p id="room-archive-revive-status" class="muted" role="status"></p>
+    </div>
     <section id="room-archive-details" hidden>
       <h3>Members at closing</h3>
       <ul id="room-archive-members"></ul>

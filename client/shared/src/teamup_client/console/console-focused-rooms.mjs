@@ -1,6 +1,7 @@
 const leadershipPath = "/api/room-leadership";
 const childPath = "/api/child-rooms";
 const invitationPath = "/api/room-invitations";
+const invitationRevokePath = "/api/room-invitations/revoke";
 const leasePath = "/api/room-lease";
 const teamPath = "/api/team";
 const trustedPoolPath = "/api/room-trusted-pool";
@@ -8,6 +9,8 @@ const trustedPoolUpdatePath = "/api/room-trusted-pool/update";
 const trustedPoolConfirmPath = "/api/room-trusted-pool/confirm";
 const trustedPoolRejectPath = "/api/room-trusted-pool/reject";
 const roomVisibilityPath = "/api/room-visibility";
+const retentionPolicyPath = "/api/private-retention-policy";
+const retentionApprovePath = "/api/private-retention-approvals";
 const recoverLeadershipPath = "/api/room-recover-leadership";
 const noticeWindow = 15 * 60_000;
 const reasons = {
@@ -382,6 +385,18 @@ export function focusedRoomPanel(context) {
   const invite = get("focus-invite");
   const inviteHint = get("focus-invite-hint");
   const inviteStatus = get("focus-invite-status");
+  const inviteIssueToken = get("focus-invite-issue-token");
+  const inviteTokenBox = get("focus-invite-token-box");
+  const inviteTokenValue = get("focus-invite-token-value");
+  const inviteCopyToken = get("focus-invite-copy-token");
+  const invitePendingWrap = get("focus-invite-pending-wrap");
+  const invitePendingList = get("focus-invite-pending-list");
+  const visibilityRetentionBox = get("visibility-retention-box");
+  const visibilityRetentionOrdinary = get("visibility-retention-ordinary");
+  const visibilityRetentionDefault = get("visibility-retention-default");
+  const visibilityRetentionIndefinite = get("visibility-retention-indefinite");
+  const visibilityRetentionIndefiniteLabel = get("visibility-retention-indefinite-label");
+  const visibilityRetentionPolicyText = get("visibility-retention-policy");
   const poolSection = get("focus-pool-section");
   const poolStatus = get("focus-pool-status");
   const poolList = get("focus-pool-list");
@@ -525,6 +540,18 @@ export function focusedRoomPanel(context) {
   let pool = null;
   let poolLoading = false;
   let poolRead = 0;
+  let pendingInvites = null;
+  let invitesLoading = false;
+  let invitesRead = 0;
+  let retentionPolicy = null;
+  let retentionLoading = false;
+  let oneTimeToken = null;
+
+  function clearOneTimeToken() {
+    oneTimeToken = null;
+    if (inviteTokenValue) inviteTokenValue.textContent = "";
+    if (inviteTokenBox) inviteTokenBox.hidden = true;
+  }
 
   function inviter(room, actor) {
     const membership = room.memberships.find(({session}) => session === actor.id);
@@ -547,6 +574,7 @@ export function focusedRoomPanel(context) {
     inviteForm.hidden = !canInvite;
     inviteHint.textContent = canInvite ? "" : "Only the current trusted leader or trusted deputy can send invitations.";
     if (canInvite) renderInvite(room);
+    renderPendingInvitations(canInvite);
     invite.disabled = busy || !canInvite || !inviteMember.value;
     if (poolSection) renderPool(room);
     if (rows) renderChildren();
@@ -795,30 +823,145 @@ export function focusedRoomPanel(context) {
         ? "Switching to public allows any team member to join without an invitation and revokes all pending private invitations. Existing members stay in the room."
         : "Switching to private requires invitations for future joiners and applies the 24-hour trusted-leadership grace and production-expiry policies. Existing members keep access, and copies already received cannot be retrieved.";
     }
-    visibilityForm.hidden = !manageable;
+    if (visibilityForm) visibilityForm.hidden = !manageable;
     if (visibilityHistoryLabel) visibilityHistoryLabel.hidden = !isPrivate;
+    if (visibilityRetentionBox) {
+      visibilityRetentionBox.hidden = isPrivate || !manageable;
+      if (!visibilityRetentionBox.hidden && retentionPolicy) {
+        if (visibilityRetentionOrdinary) {
+          visibilityRetentionOrdinary.textContent = retentionPolicy.ordinary_backup_summary || "";
+        }
+        const avail = retentionPolicy.indefinite_archive_available === true;
+        if (visibilityRetentionIndefinite) {
+          visibilityRetentionIndefinite.disabled = !avail || busy;
+          if (!avail) {
+            visibilityRetentionIndefinite.checked = false;
+            if (visibilityRetentionDefault) visibilityRetentionDefault.checked = true;
+          }
+        }
+        if (visibilityRetentionIndefiniteLabel) {
+          visibilityRetentionIndefiniteLabel.title = avail
+            ? "Destination: " + (retentionPolicy.destination || "")
+            : "Indefinite archival is not configured on this Server.";
+        }
+        if (visibilityRetentionPolicyText) {
+          visibilityRetentionPolicyText.textContent = avail
+            ? (retentionPolicy.policy_summary || "") +
+              (retentionPolicy.destination ? " Destination: " + retentionPolicy.destination + "." : "")
+            : "Indefinite archival is unavailable on this deployment; ordinary backups apply.";
+        }
+      }
+    }
     if (visibilitySubmit) {
       visibilitySubmit.textContent = isPrivate ? "Switch to public" : "Switch to private";
       visibilitySubmit.disabled = busy || !manageable;
     }
   }
 
+  async function loadRetentionPolicy() {
+    if (!scope || !visibilityRetentionBox) return;
+    const current = scope;
+    retentionLoading = true;
+    let result;
+    try {
+      result = await request(retentionPolicyPath, {session: current.actor});
+    } catch {
+      result = {state: "unavailable"};
+    }
+    if (scope !== current) return;
+    retentionLoading = false;
+    retentionPolicy = result.state === "ready" ? result : null;
+    render();
+  }
+
+  function renderPendingInvitations(canInvite) {
+    if (!invitePendingWrap || !invitePendingList) return;
+    const list = Array.isArray(pendingInvites)
+      ? pendingInvites.filter((inv) => inv.status === "pending")
+      : [];
+    invitePendingWrap.hidden = !canInvite || list.length === 0;
+    if (invitePendingWrap.hidden) return;
+    draw(invitePendingList, JSON.stringify([list, busy]), () => list.map((inv) => {
+      const item = node("li", undefined, "focus-pool-item");
+      const info = node("span", (inv.invitee_name || inv.invitee_member_id) + " · expires " + localDate(inv.expires_at));
+      const revokeBtn = button(
+        "revoke-" + inv.invitation_id,
+        "Revoke",
+        () => revokeInvitation(inv.invitation_id),
+        "focus-pool-reject",
+      );
+      revokeBtn.disabled = busy;
+      item.append(info, revokeBtn);
+      return item;
+    }));
+  }
+
+  async function loadPendingInvitations() {
+    if (!scope || !invitePendingList) return;
+    const current = scope;
+    const requestNo = ++invitesRead;
+    invitesLoading = true;
+    let result;
+    try {
+      result = await request(invitationPath, {room: current.room, session: current.actor});
+    } catch {
+      result = {state: "unavailable"};
+    }
+    if (scope !== current || requestNo !== invitesRead) return;
+    invitesLoading = false;
+    pendingInvites = result.state === "ready" && Array.isArray(result.invitations)
+      ? result.invitations : null;
+    render();
+  }
+
+  async function revokeInvitation(invitationId) {
+    const room = context.room();
+    const actor = context.actor();
+    if (busy || !scope || !room || !actor) return;
+    await write({
+      working: "Revoking invitation…",
+      statusTarget: inviteStatus,
+      run: () => request(invitationRevokePath, {room: room.id, session: actor.id}, {
+        body: {invitation_id: invitationId},
+      }),
+      done: async () => {
+        setStatus("Invitation revoked.", inviteStatus);
+        await loadPendingInvitations();
+      },
+    });
+  }
+
   async function switchRoomVisibility() {
     const room = context.room();
+    const actor = context.actor();
     if (busy || !scope || !room || !pool || !canManagePool()) return;
     const isPrivate = (pool.visibility ?? room.visibility) === "private";
     const targetVisibility = isPrivate ? "public" : "private";
-    const body = {
-      policy_revision: pool.policy_revision,
-      visibility: targetVisibility,
-      ...(targetVisibility === "public"
-        ? {history_policy: visibilityHistoryPolicy?.value || "since_joining"}
-        : {retention_choice: "ordinary_backups"}),
-    };
+    const wantsIndefinite = !isPrivate && Boolean(visibilityRetentionIndefinite?.checked);
     await write({
       working: "Updating room visibility…",
       statusTarget: visibilityStatus,
-      run: () => request(roomVisibilityPath, {room: room.id}, {body}),
+      run: async () => {
+        let approvalId = null;
+        if (wantsIndefinite) {
+          if (!retentionPolicy?.policy_digest || !actor?.member_id) return {state: "conflict"};
+          const approval = await request(retentionApprovePath, {}, {
+            body: {member_id: actor.member_id, policy_digest: retentionPolicy.policy_digest},
+          });
+          if (approval.state !== "ready") return approval;
+          approvalId = approval.approval_id;
+        }
+        const body = {
+          policy_revision: pool.policy_revision,
+          visibility: targetVisibility,
+          ...(targetVisibility === "public"
+            ? {history_policy: visibilityHistoryPolicy?.value || "since_joining"}
+            : wantsIndefinite
+              ? {retention_choice: "indefinite_archive", retention_approval_id: approvalId}
+              : {retention_choice: "ordinary_backups"}),
+        };
+        return request(roomVisibilityPath, {room: room.id}, {body});
+      },
       done: async () => {
         setStatus("Room is now " + targetVisibility + ".", visibilityStatus);
         await context.changed?.();
@@ -1134,17 +1277,29 @@ export function focusedRoomPanel(context) {
     const actor = context.actor();
     const member = inviteMember.value;
     if (busy || !scope || !actor || !member || !inviter(room, actor)) return;
-    const key = JSON.stringify([actor.id, room.id, member]);
-    const body = {member_id: member, client_request_id: retryId(key)};
+    const issueToken = Boolean(inviteIssueToken?.checked);
+    const key = JSON.stringify([actor.id, room.id, member, issueToken]);
+    const body = {
+      member_id: member,
+      client_request_id: retryId(key),
+      ...(issueToken ? {issue_token: true} : {}),
+    };
     const name = (team || []).find(({id}) => id === member);
+    clearOneTimeToken();
     await write({
       working: "Sending invitation…",
       statusTarget: inviteStatus,
       run: () => request(invitationPath, {room: room.id, session: actor.id}, {body}),
       settled: () => requestIds.delete(key),
-      done: async () => {
+      done: async (result) => {
+        if (inviteIssueToken) inviteIssueToken.checked = false;
+        if (result?.invitation_token && inviteTokenBox && inviteTokenValue) {
+          oneTimeToken = result.invitation_token;
+          inviteTokenValue.textContent = oneTimeToken;
+          inviteTokenBox.hidden = false;
+        }
         setStatus("Invitation sent to " + (name ? memberLabel(name, team) : member) + ".", inviteStatus);
-        await loadTeam();
+        await Promise.all([loadTeam(), loadPendingInvitations()]);
       },
     });
   }
@@ -1185,14 +1340,21 @@ export function focusedRoomPanel(context) {
       !leads && !leadershipKnown(room) && leadState === "unknown" ? probe() : null,
       !forceSettings ? loadList() : null,
       canInvite && team == null && !teamLoading ? loadTeam() : null,
+      canInvite && forceSettings && !invitesLoading ? loadPendingInvitations() : null,
       poolSection && (forceSettings || pool === null) && !poolLoading ? loadPool() : null,
+      forceSettings && retentionPolicy === null && !retentionLoading ? loadRetentionPolicy() : null,
     ]);
   }
 
   function reset() {
     clear();
+    clearOneTimeToken();
     pool = null;
     poolLoading = false;
+    pendingInvites = null;
+    invitesLoading = false;
+    retentionPolicy = null;
+    retentionLoading = false;
     status.textContent = "";
     if (poolStatus) poolStatus.textContent = "";
     if (inviteStatus) inviteStatus.textContent = "";
@@ -1230,5 +1392,13 @@ export function focusedRoomPanel(context) {
     await createChild();
   });
 
-  return {refresh, reset, closePoolContextMenu};
+  inviteCopyToken?.addEventListener("click", async () => {
+    if (!oneTimeToken) return;
+    try {
+      await navigator.clipboard?.writeText?.(oneTimeToken);
+    } catch {}
+    clearOneTimeToken();
+    setStatus("One-time token copied and cleared.", inviteStatus);
+  });
+  return {refresh, reset, closePoolContextMenu, clearOneTimeToken};
 }

@@ -702,5 +702,18 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #pool-context-remove { width: 100%; text-align: left; }
 
 :root:is([data-connection="connecting"], [data-connection="updating"]) :is(
-  #settings-open-board, #settings-open-pool, #settings-open-invite, #settings-menu-divider
+  #settings-open-board, #settings-open-pool, #settings-open-invite, #settings-open-visibility, #settings-menu-divider
 ) { display: none; }
+
+.private-accept-panel, .invite-token-box, .retention-box, .archive-revive-panel {
+  display: grid; gap: 7px; padding: 10px 12px; margin-top: 6px;
+  border: 1px solid #425653; border-radius: 9px; background: #1c2726; font-size: 12.5px;
+}
+.private-accept-panel[hidden], .invite-token-box[hidden], .retention-box[hidden], .archive-revive-panel[hidden] {
+  display: none;
+}
+.invite-token-box code {
+  display: block; padding: 6px 8px; border-radius: 6px; background: #141d1c;
+  font: 11.5px/1.35 ui-monospace, monospace; word-break: break-all; color: #b8e3d4;
+}
+.retention-box h4 { margin: 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }

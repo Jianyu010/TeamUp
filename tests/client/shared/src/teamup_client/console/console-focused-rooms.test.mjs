@@ -694,3 +694,81 @@ test("can_manage_pool unlocks Add trusted user even when can_propose is false", 
   assert.equal(view.get("pool-edit-toggle").hidden, false);
   assert.match(view.text("focus-pool-hint"), /Right-click a trusted account/);
 });
+
+test("Invite drawer supports copy-once token clearing and revoking pending invitations", async (t) => {
+  let pending = [
+    {invitation_id: "inv-1", invitee_member_id: "peer", invitee_name: "Sam", status: "pending", expires_at: future(60)},
+  ];
+  const view = panel(t, {
+    respond: (path, _params, action) => {
+      if (path === "/api/team") return {state: "ready", members: [{id: "peer", role: "Peer", name: "Sam"}]};
+      if (path === "/api/room-invitations" && !action) return {state: "ready", invitations: pending};
+      if (path === "/api/room-invitations" && action) {
+        return {state: "ready", invitation_id: "inv-2", invitation_token: "secret-one-time-tok"};
+      }
+      if (path === "/api/room-invitations/revoke" && action) {
+        pending = [];
+        return {state: "ready", status: "revoked"};
+      }
+      return empty;
+    },
+  });
+  await view.api.refresh({forceSettings: true});
+  // Pending invitation rendered with Revoke button.
+  assert.equal(view.get("focus-invite-pending-wrap").hidden, false);
+  const [invRow] = view.get("focus-invite-pending-list").children;
+  const revokeBtn = invRow.children.find((c) => c.textContent === "Revoke");
+  await revokeBtn.click();
+  assert.deepEqual(view.writes()[0], [
+    "/api/room-invitations/revoke",
+    {room: "room", session: "leader-session"},
+    {invitation_id: "inv-1"},
+  ]);
+
+  // Issue invitation with one-time token, then copy-once clears it immediately.
+  view.get("focus-invite-issue-token").checked = true;
+  await view.get("focus-invite-form").submit();
+  assert.equal(view.get("focus-invite-token-box").hidden, false);
+  assert.equal(view.text("focus-invite-token-value"), "secret-one-time-tok");
+  await view.get("focus-invite-copy-token").click();
+  assert.equal(view.get("focus-invite-token-box").hidden, true);
+  assert.equal(view.text("focus-invite-token-value"), "");
+});
+
+test("Room visibility switch to private with opt-in indefinite archive gets human approval first", async (t) => {
+  const view = panel(t, {
+    room: {...root, visibility: "public"},
+    respond: (path, _params, action) => {
+      if (path === "/api/room-trusted-pool") {
+        return {
+          state: "ready", policy_revision: 1, visibility: "public", can_manage_pool: true,
+          accounts: [{owner_id: "u1", username: "alice", enabled: true}], candidate_accounts: [], pending_proposals: [],
+        };
+      }
+      if (path === "/api/private-retention-policy") {
+        return {
+          state: "ready", indefinite_archive_available: true, destination: "vault-1",
+          policy_digest: "digest-123", policy_summary: "Stored in vault-1", ordinary_backup_summary: "24h production",
+        };
+      }
+      if (path === "/api/private-retention-approvals" && action) {
+        return {state: "ready", approval_id: "appr-1"};
+      }
+      if (path === "/api/room-visibility" && action) {
+        return {state: "ready", visibility: "private", policy_revision: 2};
+      }
+      return empty;
+    },
+  });
+  await view.api.refresh({forceSettings: true});
+  view.get("visibility-retention-indefinite").checked = true;
+  await view.get("visibility-form").submit();
+  assert.deepEqual(view.writes(), [
+    ["/api/private-retention-approvals", {}, {member_id: "lead", policy_digest: "digest-123"}],
+    [
+      "/api/room-visibility",
+      {room: "room"},
+      {policy_revision: 1, visibility: "private", retention_choice: "indefinite_archive", retention_approval_id: "appr-1"},
+    ],
+  ]);
+});
