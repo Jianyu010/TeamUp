@@ -24,7 +24,12 @@ except ImportError:  # pragma: no cover - Windows lacks AF_UNIX stream server in
 
 from ._config import ConfigError
 from ._console_cache import OFFLINE_VIEWS, ChatScope
-from ._console_data import MAX_BEFORE, ROOM_PAGE_LIMIT, ConsoleReader
+from ._console_data import (
+    MAX_BEFORE,
+    ROOM_PAGE_LIMIT,
+    ConsoleReader,
+    installed_client_version,
+)
 from ._console_previews import (
     PREVIEW_PAGE,
     ROOM_READ_DENIALS,
@@ -948,6 +953,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._run(self._session.maintenance_notice(self._reader), desktop=True)
             return
+        if target.path == "/api/versions":
+            if target.query:
+                self._json(400, {"state": "invalid_request"})
+                return
+            if self._reader is None:
+                self._json(200, {
+                    "client_version": installed_client_version(),
+                    "server_version": None,
+                    "server_state": "unavailable",
+                })
+                return
+            self._run(self._reader.versions())
+            return
         if self._loopback_host is not None and self._session.cache is not None:
             try:
                 params = self._params(target.query)
@@ -1459,10 +1477,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._reader.access(private=self._loopback_host is not None)
         if path == "/api/wake-settings" and not params:
             return self._reader.wake_settings()
-        if path == "/api/versions":
-            if params:
-                raise ValueError
-            return self._reader.versions()
         if path == "/api/workspace" and not params:
             directory_deadline = (
                 self._loop.time()

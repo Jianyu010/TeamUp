@@ -812,11 +812,8 @@ def test_older_server_without_metadata_preserves_team_and_transcript_reads(failu
         }
         team = await reader.team("primary")
         assert team["state"] == "ready"
-        assert team["members"][0]["presence"] == {
-            "state": "unknown",
-            "observed_at": None,
-            "age_ms": None,
-        }
+        assert team["presence_as_of"] is None
+        assert team["members"][0]["presence"] is None
         transcript = await reader.room("primary", ROOM)
         assert transcript["messages"][0]["sender"] == "Backend"
 
@@ -1565,3 +1562,178 @@ def test_console_attributes_system_lines_to_teamup_and_tolerates_unknown_senders
         {},
     )
     assert unknown["sender"] == stranger[:8] and "system" not in unknown
+
+
+def test_versions_caches_last_server_version_and_clears_on_404_or_scope_change():
+    async def scenario():
+        scope = ["profile-a", "gen-1"]
+        replies = iter(
+            [
+                {"version": "0.4.7"},
+                ClientError("unavailable", "Server restarting"),
+                TimeoutError(),
+                ClientError("not_found", "Older server"),
+                ClientError("unavailable", "Still down"),
+                {"version": "0.4.8"},
+                ClientError("unavailable", "Brief blip"),
+                ClientError("unavailable", "After generation change"),
+                {"version": "0.4.9"},
+                ClientError("unavailable", "After profile change"),
+                {"version": "0.5.0"},
+                {"version": None},
+                ClientError("unavailable", "After null version"),
+            ]
+        )
+
+        async def request(method, path, token, *, query=None):
+            assert (method, path, token) == ("GET", "/version", None)
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        installed = version("teamup-client")
+        expected_client = None if installed == "0.0.0+unknown" else installed
+        reader = ConsoleReader(lambda: (), request, version_scope=lambda: tuple(scope))
+
+        async def check(server_version, server_state):
+            result = await reader.versions()
+            assert set(result) == {"client_version", "server_version", "server_state"}
+            assert result == {
+                "client_version": expected_client,
+                "server_version": server_version,
+                "server_state": server_state,
+            }
+
+        await check("0.4.7", "ready")
+        await check("0.4.7", "cached")
+        await check("0.4.7", "cached")
+        await check(None, "unknown")
+        await check(None, "unavailable")
+        await check("0.4.8", "ready")
+        await check("0.4.8", "cached")
+        scope[1] = "gen-2"
+        await check(None, "unavailable")
+        await check("0.4.9", "ready")
+        scope[0] = "profile-b"
+        await check(None, "unavailable")
+        await check("0.5.0", "ready")
+        await check(None, "unknown")
+        await check(None, "unavailable")
+
+    asyncio.run(scenario())
+
+
+def test_desktop_versions_bypasses_live_connection_gate_and_signed_out_state(tmp_path):
+    from urllib.parse import urlsplit
+
+    from teamup_client._console_cache import open_console_cache
+
+    async def scenario():
+        installed = version("teamup-client")
+        expected_client = None if installed == "0.0.0+unknown" else installed
+        replies = iter(
+            [
+                {"version": "0.4.7"},
+                ClientError("unavailable", "Updating"),
+            ]
+        )
+
+        async def request(method, path, token, *, query=None):
+            assert (method, path, token) == ("GET", "/version", None)
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        reader = ConsoleReader(lambda: (), request)
+
+        async def sign_in(username, password, remember_scope):
+            return reader, "scope", "cred", "owner"
+
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            async with serve_console(
+                None,
+                sign_in=sign_in,
+                desktop=True,
+                remember_scope="scope",
+                offline_cache=cache,
+            ) as endpoint:
+                url, login_socket = endpoint.splitlines()
+                origin, token = url.split("#")
+                host = urlsplit(origin).netloc
+                async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=login_socket),
+                    base_url=f"http://{host}",
+                    headers={
+                        "Authorization": "Bearer " + token,
+                        "Origin": f"http://{host}",
+                    },
+                ) as client:
+                    # Before sign-in (reader is None, connection == "connecting"):
+                    # still serves exact 3-key JSON with client_version.
+                    before = await client.get("/api/versions")
+                    assert before.status_code == 200
+                    data = before.json()
+                    assert set(data) == {"client_version", "server_version", "server_state"}
+                    assert data == {
+                        "client_version": expected_client,
+                        "server_version": None,
+                        "server_state": "unavailable",
+                    }
+
+                    # Sign in -> desktop session enters non-live "updating" state.
+                    logged_in = await client.post(
+                        "/api/login",
+                        json={"username": "alice", "password": "secret"},
+                    )
+                    assert logged_in.status_code == 200
+                    assert logged_in.json()["state"] == "ready"
+
+                    # During "updating", /api/versions bypasses desktop_read()'s live gate.
+                    first = await client.get("/api/versions")
+                    assert first.status_code == 200
+                    assert first.json() == {
+                        "client_version": expected_client,
+                        "server_version": "0.4.7",
+                        "server_state": "ready",
+                    }
+                    second = await client.get("/api/versions")
+                    assert second.status_code == 200
+                    assert second.json() == {
+                        "client_version": expected_client,
+                        "server_version": "0.4.7",
+                        "server_state": "cached",
+                    }
+
+    asyncio.run(scenario())
+
+
+def test_room_members_omits_presence_on_presence_timeout_instead_of_unknown():
+    async def scenario():
+        upstream = RosterUpstream()
+        fail_presence = True
+
+        async def request(method, path, token, *, query=None):
+            if path.endswith("/tasks"):
+                return {"tasks": [], "next_after": None}
+            if path == "/presence" and fail_presence:
+                raise TimeoutError()
+            return await upstream(method, path, token, query=query)
+
+        reader = ConsoleReader(sessions, request)
+        unobserved = await reader.room_members("primary", ROOM)
+        assert unobserved["state"] == "ready"
+        assert unobserved["presence_as_of"] is None
+        assert all(member["presence"] is None for member in unobserved["members"])
+
+        fail_presence = False
+        observed = await reader.room_members("primary", ROOM)
+        assert observed["state"] == "ready"
+        assert observed["presence_as_of"] == upstream.as_of
+        by_id = {member["id"]: member["presence"] for member in observed["members"]}
+        assert by_id[BACKEND]["state"] == "online"
+        assert by_id[REMOTE]["state"] == "offline"
+        assert by_id[REVIEWER] == {"state": "unknown", "observed_at": None, "age_ms": None}
+
+    asyncio.run(scenario())

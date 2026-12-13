@@ -124,7 +124,7 @@ async function read(path, params, action) {
       && previewKey === readViewKey(params.room, params.session)) {
     if (invalidatePreview(previewKey)) scheduleWorkspacePoll(0);
   }
-  if (path !== "/api/workspace" && path !== "/api/login" && changedAuthority && !deniedRoom) {
+  if (path !== "/api/workspace" && path !== "/api/login" && path !== "/api/versions" && changedAuthority && !deniedRoom) {
     throw new Error("authority_changed");
   }
   if (!response.ok && !action) {
@@ -1598,6 +1598,8 @@ function showConnection(snapshot, {clear = true} = {}) {
 let versionsTimer;
 let browserServerUnavailable = false;
 let browserWorkspaceAvailable = false;
+let lastClientVersion = null;
+let lastServerVersion = null;
 
 function updateBrowserConnection() {
   const live = state.workspace.sessions.some((session) => session.state === "ready");
@@ -1610,16 +1612,31 @@ async function refreshVersions() {
     const result = await read("/api/versions");
     if (stage.hidden) return;
     if (!desktop) {
-      browserServerUnavailable = result.server_state === "unavailable";
+      browserServerUnavailable = result.server_state === "unavailable" || result.server_state === "cached";
       if (browserWorkspaceAvailable) updateBrowserConnection();
     }
-    get("client-version").textContent = result.client_version ?? "Unknown";
-    get("server-version").textContent = result.server_version ?? (
-      result.server_state === "unavailable" ? "Unavailable" : "Unknown"
-    );
+    if (typeof result.client_version === "string" && result.client_version) {
+      lastClientVersion = result.client_version;
+    }
+    get("client-version").textContent = lastClientVersion ?? "Unknown";
+
+    if (result.server_state === "ready" && typeof result.server_version === "string" && result.server_version) {
+      lastServerVersion = result.server_version;
+      get("server-version").textContent = lastServerVersion;
+    } else if (result.server_state === "unknown") {
+      lastServerVersion = null;
+      get("server-version").textContent = "Unknown";
+    } else if (result.server_state === "cached" && typeof result.server_version === "string" && result.server_version) {
+      lastServerVersion = result.server_version;
+      get("server-version").textContent = lastServerVersion;
+    } else if (lastServerVersion !== null) {
+      get("server-version").textContent = lastServerVersion;
+    } else {
+      get("server-version").textContent = result.server_state === "unavailable" ? "Unavailable" : "Unknown";
+    }
   } catch (error) {
-    get("client-version").textContent = "Unknown";
-    get("server-version").textContent = "Unavailable";
+    if (lastClientVersion === null) get("client-version").textContent = "Unknown";
+    if (lastServerVersion === null) get("server-version").textContent = "Unavailable";
     if (error.message === "access") return;
   }
   if (!stage.hidden) versionsTimer = setTimeout(refreshVersions, refreshInterval);
@@ -1802,6 +1819,7 @@ function displaySignIn(reason) {
   get("versions").hidden = true;
   get("cached-view").hidden = true;
   get("back-to-workspace").hidden = !choosingSignIn;
+  if (!choosingSignIn) lastServerVersion = null;
   clearTimeout(versionsTimer);
   if (!choosingSignIn && managedConnection?.state !== "disconnected") {
     setConnection("Sign-in required", false);

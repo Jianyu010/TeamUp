@@ -434,6 +434,10 @@ class RoomSync:
     def _generation_current(self, scope: RoomScope) -> bool:
         return self.generation_current(scope.server_profile, scope.server_generation)
 
+    def current_generation(self, server_profile: str) -> str | None:
+        observed = self._generations.get(server_profile)
+        return observed[1] if observed is not None else None
+
     def generation_current(self, server_profile: str, generation: str | None) -> bool:
         observed = self._generations.get(server_profile)
         return observed is not None and observed[1] == generation

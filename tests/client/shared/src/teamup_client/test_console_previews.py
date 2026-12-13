@@ -116,6 +116,62 @@ def test_transport_failure_retains_preview_until_a_definitive_denial():
     asyncio.run(scenario())
 
 
+def test_preview_members_emit_unobserved_presence_before_presence_arrives_and_age_out_online():
+    from teamup_client._console_previews import PreviewScope, RoomPreviews
+
+    async def scenario():
+        scope = PreviewScope("one", "reader", "member", "joined", 1, 1)
+        now = [0.0]
+        allow_presence = asyncio.Event()
+
+        async def chat(scope):
+            return {"state": "ready", "messages": [{"id": "1"}]}
+
+        async def members(scope):
+            return {"state": "ready", "members": [{"id": "alice"}, {"id": "bob"}]}
+
+        async def presence(scope):
+            await allow_presence.wait()
+            return "2026-12-13T00:00:00Z", {
+                "alice": {"state": "online", "observed_at": "2026-12-13T00:00:00Z", "age_ms": 5},
+            }
+
+        async def generation(scope):
+            return "server-1"
+
+        previews = RoomPreviews(chat, members, presence, generation, lambda scope: True, clock=lambda: now[0])
+        try:
+            previews.reconcile([scope])
+            pending = await observe(
+                previews, lambda data: any("members" in row for row in data["previews"])
+            )
+            pending_members = pending["previews"][0]["members"]
+            assert pending_members["presence_as_of"] is None
+            assert all(m["presence"] is None for m in pending_members["members"])
+
+            allow_presence.set()
+            observed = await observe(
+                previews,
+                lambda data: any(
+                    row.get("members", {}).get("presence_as_of") is not None
+                    for row in data["previews"]
+                ),
+            )
+            by_id = {m["id"]: m["presence"] for m in observed["previews"][0]["members"]["members"]}
+            assert by_id["alice"]["state"] == "online"
+            assert by_id["bob"] == {"state": "unknown", "observed_at": None, "age_ms": None}
+
+            # Online badge ages out after ONLINE_LEASE_MS (45s) without a fresh heartbeat.
+            now[0] = 45.0
+            aged = previews.snapshot()["previews"][0]["members"]
+            aged_by_id = {m["id"]: m["presence"] for m in aged["members"]}
+            assert aged_by_id["alice"] == {"state": "unknown", "observed_at": None, "age_ms": None}
+        finally:
+            await previews.close()
+
+    asyncio.run(scenario())
+
+
 def test_late_room_read_cannot_repopulate_a_replaced_scope():
     from teamup_client._console_previews import PreviewScope, RoomPreviews
 

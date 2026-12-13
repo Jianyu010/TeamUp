@@ -57,11 +57,14 @@ def test_open_consoles_and_late_reconnect_see_restart_outcome(ws, outcome, title
 
         if outcome == "completed":
             expect(page.locator("#connection")).to_have_text("Live")
-            page.route(
-                "**/api/versions",
-                lambda route: route.fulfill(json={"server_state": "unavailable"}),
-            )
-            expect(page.locator("#server-version")).to_have_text("Unavailable")
+            expect(page.locator("#server-version")).not_to_have_text("")
+            known_version = page.locator("#server-version").inner_text()
+            with page.expect_response("**/api/versions"):
+                page.route(
+                    "**/api/versions",
+                    lambda route: route.fulfill(json={"server_state": "unavailable"}),
+                )
+            expect(page.locator("#server-version")).to_have_text(known_version)
             assert page.locator("#connection").inner_text() == "Live"
             page.unroute("**/api/versions")
             server.stop()

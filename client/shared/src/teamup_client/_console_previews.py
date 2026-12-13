@@ -77,11 +77,14 @@ class _GenerationRead:
 
 
 def _age_members(roster: dict, observation: _PresenceRead | None, now: float) -> dict:
-    if observation is not None and observation.value is not None:
-        as_of, presence = observation.value
-        elapsed = ceil(max(0, now - observation.observed) * 1000)
-    else:
-        as_of, presence, elapsed = None, {}, 0
+    if observation is None or observation.value is None or observation.value[0] is None:
+        return {
+            **roster,
+            "presence_as_of": None,
+            "members": [{**member, "presence": None} for member in roster["members"]],
+        }
+    as_of, presence = observation.value
+    elapsed = ceil(max(0, now - observation.observed) * 1000)
 
     members = []
     for member in roster["members"]:
