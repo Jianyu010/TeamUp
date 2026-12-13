@@ -46,7 +46,8 @@
     "WE-07",
     "WE-08",
     "WE-09",
-    "WE-10"
+    "WE-10",
+    "WE-11"
   ],
   "freeze_label": "ci/freeze",
   "cadence": {

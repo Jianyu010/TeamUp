@@ -23,6 +23,30 @@ def _auth(member):
     return {"Authorization": f"Bearer {member.token}"}
 
 
+def _post_json(url: str, payload: dict) -> httpx.Response:
+    return httpx.post(url, json=payload, trust_env=False)
+
+
+def _reconcile_restore(db_path, ledger_path) -> None:
+    srv_argv, srv_env = _stack.command("server")
+    reconcile = subprocess.run(
+        [
+            *srv_argv,
+            "reconcile-restore",
+            "--db",
+            str(db_path),
+            "--ledger",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=_stack.clean_env() | srv_env,
+        timeout=30,
+        check=False,
+    )
+    assert reconcile.returncode == 0, reconcile.stderr or reconcile.stdout
+
+
 async def _create_room(client, number):
     response = await client.post("/v1/rooms", json={"name": f"Archive load {number}"})
     response.raise_for_status()
@@ -349,11 +373,66 @@ async def backup_restore(ws, quick, profile):
     for directory in (scratch, receiver, restore):
         directory.mkdir(mode=0o700)
 
+    ledger_path = ws.path("reconciliation.jsonl")
     keys = {"owner": _stack.new_secret(), "peer": _stack.new_secret()}
-    source = _stack.Server(ws, keys).start()
+    source = _stack.Server(
+        ws, keys, server_args=("--reconciliation-ledger", str(ledger_path))
+    ).start()
+    from tests.scenarios._leadership import accounts_cli
+
+    priv_owner_pw = f"PrivOwner!{_stack.new_secret()[:12]}"
+    priv_dis_pw = f"PrivDis!{_stack.new_secret()[:12]}"
+    accounts_cli(source.db, "create", "np10_priv_owner", password=priv_owner_pw)
+    accounts_cli(source.db, "grant-console", "np10_priv_owner")
+    accounts_cli(source.db, "grant-account-admin", "np10_priv_owner")
+    accounts_cli(source.db, "create", "np10_priv_disabled", password=priv_dis_pw)
     with closing(source.api()) as api:
-        creator = api.enroll(keys["owner"], "Backup creator", session="creator")
+        login_owner = _post_json(
+            f"{source.url}/v1/auth/login",
+            {"username": "np10_priv_owner", "password": priv_owner_pw},
+        )
+        assert login_owner.status_code == 200, login_owner.text
+        priv_owner_acct = login_owner.json()["access_token"]
+        creator = api.enroll(priv_owner_acct, "Backup creator", session="creator")
+        api.call(
+            "POST",
+            "/v1/presence/heartbeat",
+            creator.token,
+            json={"reachability": {"state": "ready", "rooms": None}},
+        )
         peer = api.enroll(keys["peer"], "Backup peer", session="peer")
+        priv_lead = creator
+        # Create a private room and pending invitation BEFORE snapshot capture (#316).
+        priv_room = api.call(
+            "POST",
+            "/v1/rooms",
+            priv_lead.token,
+            json={
+                "name": "Private restore target",
+                "rules": "Keep closed after restore.",
+                "protocol": "Reconcile before promotion.",
+                "visibility": "private",
+            },
+        )["room_id"]
+        priv_board = api.call("GET", f"/v1/rooms/{priv_room}/board", priv_lead.token)
+        api.call(
+            "POST",
+            f"/v1/rooms/{priv_room}/board/ack",
+            priv_lead.token,
+            json={"version": priv_board["version"]},
+        )
+        pending_inv = api.call(
+            "POST",
+            f"/v1/rooms/{priv_room}/invitations",
+            priv_lead.token,
+            json={
+                "member_id": peer.member_id,
+                "client_request_id": "np10-priv-inv",
+                "issue_token": True,
+            },
+        )
+        pending_inv_id = pending_inv["invitation_id"]
+        pending_inv_token = pending_inv["invitation_token"]
         archived_room = api.create_room(
             creator, "Recovered archive", rules="Keep this Board"
         )
@@ -416,6 +495,31 @@ async def backup_restore(ws, quick, profile):
 
     with closing(source.api()) as api:
         after_capture = api.send(creator, live_room, "Post-capture source sentinel")
+        # Post-snapshot decisions recorded in the reconciliation ledger (#316):
+        # 1. Revoke the pending private-room invitation
+        # 2. Close (archive) the private room
+        # 3. Disable np10_priv_disabled account via the running Server's Admin API
+        admin_login = _post_json(
+            f"{source.url}/v1/auth/login",
+            {
+                "username": "np10_priv_owner",
+                "password": priv_owner_pw,
+                "purpose": "console",
+            },
+        )
+        assert admin_login.status_code == 200, admin_login.text
+        admin_tok = admin_login.json()["access_token"]
+        api.call(
+            "POST",
+            f"/v1/rooms/{priv_room}/invitations/{pending_inv_id}/revoke",
+            priv_lead.token,
+        )
+        api.call("POST", f"/v1/rooms/{priv_room}/archive", priv_lead.token)
+        api.call(
+            "POST",
+            "/v1/console/accounts/np10_priv_disabled/disable",
+            admin_tok,
+        )
 
     destination = restore / "recovered.sqlite3"
     started = time.perf_counter()
@@ -430,10 +534,38 @@ async def backup_restore(ws, quick, profile):
         "--timeout-seconds",
         "25",
     )
+    # Reconcile restored DB against the post-snapshot ledger before promotion (#316).
+    _reconcile_restore(destination, ledger_path)
     restored_at = time.perf_counter()
     recovered = _stack.Server(ws, {}, db=destination).start()
     with closing(recovered.api()) as api:
-        assert api.call("GET", "/v1/rooms/archive", peer.token)["rooms"] == [receipt]
+        # Verify post-snapshot #316 decisions survived restore:
+        # - Private room stays closed (cannot send messages; cannot accept revoked invitation)
+        # - Disabled account stays disabled (cannot log in)
+        assert (
+            api.call(
+                "POST",
+                f"/v1/rooms/{priv_room}/messages",
+                priv_lead.token,
+                json={"client_message_id": "priv-resurrect", "text": "Should fail"},
+                error="room_archived",
+            )
+            == 409
+        )
+        join_status = api.call(
+            "POST",
+            f"/v1/rooms/{priv_room}/join",
+            peer.token,
+            json={"invitation_token": pending_inv_token},
+            error="not_found",
+        )
+        assert join_status == 404
+        dis_login = _post_json(
+            f"{recovered.url}/v1/auth/login",
+            {"username": "np10_priv_disabled", "password": priv_dis_pw},
+        )
+        assert dis_login.status_code == 401, dis_login.text
+        assert receipt in api.call("GET", "/v1/rooms/archive", peer.token)["rooms"]
         assert api.call("GET", f"{archived_path}/members", peer.token) == roster
         assert api.call("GET", f"{archived_path}/board/view", peer.token) == board
         assert api.history(peer, archived_room) == [message]
