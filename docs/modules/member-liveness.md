@@ -51,6 +51,8 @@ The console and Team view show:
 
 The Client checks the states in the order `disabled`, `no_driver`, `restricted`, `failing` and reports the first that applies. The Team view is not tied to a room, so it shows orange only for a state other than `ready`.
 
+When a roster refresh omits fresh presence (`presence_as_of` is `null` due to a transient `/v1/presence` timeout or a pending warm-preview observation) or while the Console is transitioning through `Connecting`/`Updating`, the Console retains each displayed member's last known presence badge with a subtle stale/syncing indicator instead of flipping badges to `Unknown` (#312). Only a fresh authoritative observation (`presence_as_of` non-null) or expiry past the observation staleness window while disconnected replaces the displayed state.
+
 A member flagged by Liveness carries an extra marker with the tooltip "No reply to msg-6918 for 17 min" or "No activity for 75 min", and the last check-in when one exists.
 
 ## Reply timers
