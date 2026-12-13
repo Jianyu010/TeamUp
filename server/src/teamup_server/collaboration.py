@@ -1208,6 +1208,19 @@ def _member(
     return record
 
 
+def _is_private_room_production_expired(room: sqlite3.Row, now_us: int) -> bool:
+    """Whether a private room's 24-hour production copy has expired or been purged (#315)."""
+    if room["visibility"] != "private":
+        return False
+    if room["purged_at"] is not None:
+        return True
+    return (
+        room["archived_at"] is not None
+        and room["production_expires_us"] is not None
+        and room["production_expires_us"] <= now_us
+    )
+
+
 def _room_member(
     connection: sqlite3.Connection, room_id: str, member_id: str, *, active: bool = False
 ) -> sqlite3.Row:
@@ -1229,20 +1242,16 @@ def _room_member(
     if record is None:
         raise CollaborationError("not_found")
     now_us = connection.execute("SELECT teamup_now_us()").fetchone()[0]
-    if record["visibility"] == "private":
-        if record["purged_at"] is not None or (
-            record["archived_at"] is not None
-            and record["production_expires_us"] is not None
-            and record["production_expires_us"] <= now_us
-        ):
-            raise CollaborationError("not_found")
-        if (
-            active
-            and record["archived_at"] is None
-            and record["leadership_grace_deadline_us"] is not None
-            and record["leadership_grace_deadline_us"] <= now_us
-        ):
-            raise CollaborationError("room_archived")
+    if _is_private_room_production_expired(record, now_us):
+        raise CollaborationError("not_found")
+    if (
+        record["visibility"] == "private"
+        and active
+        and record["archived_at"] is None
+        and record["leadership_grace_deadline_us"] is not None
+        and record["leadership_grace_deadline_us"] <= now_us
+    ):
+        raise CollaborationError("room_archived")
     if active and (record["archived_at"] is not None or record["lease_expired"]):
         raise CollaborationError("room_archived")
     return record
@@ -4026,11 +4035,19 @@ class Collaboration:
     def list_retired_conversations(self, token: str, member_id: str) -> dict:
         with self._transaction() as connection:
             self._authorize_archive(connection, token, member_id)
+            now_us = _utc_micros(self._now_datetime())
             conversations = connection.execute(
                 """
                 SELECT 'room' AS kind, r.room_id AS conversation_id, r.name AS label
                 FROM retired_room_access AS a JOIN rooms AS r ON r.room_id = a.room_id
                 WHERE a.member_id = ?
+                    AND NOT (
+                        r.visibility = 'private'
+                        AND (
+                            r.purged_at IS NOT NULL
+                            OR (r.archived_at IS NOT NULL AND r.production_expires_us IS NOT NULL AND r.production_expires_us <= ?)
+                        )
+                    )
                 UNION ALL
                 SELECT 'dm', d.dm_id, peer.role_description
                 FROM dms AS d JOIN members AS peer ON peer.member_id =
@@ -4038,7 +4055,7 @@ class Collaboration:
                 WHERE ? IN (d.member_low, d.member_high)
                 ORDER BY kind DESC, label, conversation_id
                 """,
-                (member_id, member_id, member_id),
+                (member_id, now_us, member_id, member_id),
             )
             return {"conversations": [dict(row) for row in conversations]}
 
@@ -4057,12 +4074,16 @@ class Collaboration:
             if kind == "room":
                 bounds = connection.execute(
                     """
-                    SELECT after_message_id, through_message_id
-                    FROM retired_room_access WHERE member_id = ? AND room_id = ?
+                    SELECT a.after_message_id, a.through_message_id,
+                        r.visibility, r.archived_at, r.production_expires_us, r.purged_at
+                    FROM retired_room_access AS a JOIN rooms AS r ON r.room_id = a.room_id
+                    WHERE a.member_id = ? AND a.room_id = ?
                     """,
                     (member_id, conversation_id),
                 ).fetchone()
-                if bounds is None:
+                if bounds is None or _is_private_room_production_expired(
+                    bounds, _utc_micros(self._now_datetime())
+                ):
                     raise CollaborationError("not_found")
                 rows = _room_transcript(
                     connection,
@@ -4734,6 +4755,7 @@ class Collaboration:
         with self._transaction() as connection:
             owner_id = self._console_operator(connection, token)
             self._require_grant(connection, owner_id, "console_read")
+            now_us = _utc_micros(self._now_datetime())
             rows = connection.execute(
                 """
                 SELECT r.room_id, r.name, r.archived_at, r.archive_reason,
@@ -4746,8 +4768,16 @@ class Collaboration:
                 LEFT JOIN room_activity AS la ON la.activity_id = (
                     SELECT MAX(activity_id) FROM room_activity WHERE room_id = r.room_id
                 )
+                WHERE NOT (
+                    r.visibility = 'private'
+                    AND (
+                        r.purged_at IS NOT NULL
+                        OR (r.archived_at IS NOT NULL AND r.production_expires_us IS NOT NULL AND r.production_expires_us <= ?)
+                    )
+                )
                 ORDER BY r.room_id
-                """
+                """,
+                (now_us,),
             )
             return {
                 "rooms": [
@@ -4942,12 +4972,15 @@ class Collaboration:
     ) -> sqlite3.Row:
         room = connection.execute(
             """
-            SELECT room_id, name, version, archived_at, archive_reason, archive_roster
+            SELECT room_id, name, version, visibility, archived_at, archive_reason,
+                archive_roster, production_expires_us, purged_at
             FROM rooms WHERE room_id = ?
             """,
-            (room_id,)
+            (room_id,),
         ).fetchone()
-        if room is None:
+        if room is None or _is_private_room_production_expired(
+            room, _utc_micros(self._now_datetime())
+        ):
             raise CollaborationError("not_found")
         return room
 
@@ -5063,6 +5096,18 @@ class Collaboration:
             if not isinstance(expected_member_id, str) or not isinstance(server_generation, str):
                 raise CollaborationError("invalid_request")
             self._guard_sync_actor(connection, member_id, expected_member_id, server_generation)
+            if room_id is not None:
+                room_row = connection.execute(
+                    """
+                    SELECT visibility, archived_at, production_expires_us, purged_at
+                    FROM rooms WHERE room_id = ?
+                    """,
+                    (room_id,),
+                ).fetchone()
+                if room_row is not None and _is_private_room_production_expired(
+                    room_row, _utc_micros(self._now_datetime())
+                ):
+                    raise CollaborationError("not_found")
             receipt_key = (server_generation, member_id, operation_id)
             existing = connection.execute(
                 """
@@ -5521,18 +5566,27 @@ class Collaboration:
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
             _room_member(connection, room_id, member_id)
+            now_us = _utc_micros(self._now_datetime())
             rows = connection.execute(
                 """
                 SELECT r.room_id, r.name, r.history_policy, r.visibility, r.archived_at, r.archive_reason,
                     c.parent_room_id, c.created_at, c.expires_us
                 FROM child_rooms AS c JOIN rooms AS r USING (room_id)
-                WHERE c.parent_room_id = ? AND c.room_id > ? AND (
-                    r.archived_at IS NULL OR EXISTS (
-                        SELECT 1 FROM room_members WHERE room_id = r.room_id AND member_id = ?
+                WHERE c.parent_room_id = ? AND c.room_id > ?
+                    AND NOT (
+                        r.visibility = 'private'
+                        AND (
+                            r.purged_at IS NOT NULL
+                            OR (r.archived_at IS NOT NULL AND r.production_expires_us IS NOT NULL AND r.production_expires_us <= ?)
+                        )
                     )
-                ) ORDER BY c.room_id LIMIT ?
+                    AND (
+                        r.archived_at IS NULL OR EXISTS (
+                            SELECT 1 FROM room_members WHERE room_id = r.room_id AND member_id = ?
+                        )
+                    ) ORDER BY c.room_id LIMIT ?
                 """,
-                (room_id, after or "", member_id, limit + 1),
+                (room_id, after or "", now_us, member_id, limit + 1),
             ).fetchall()
             rooms = [
                 {**{k: row[k] for k in ("room_id", "name", "history_policy", "visibility")},
@@ -8053,7 +8107,7 @@ class Collaboration:
     def _purge_expired_private_room(
         connection: sqlite3.Connection, room_id: str, now_text: str
     ) -> None:
-        """Purge all production content and projections for an expired private room (#291)."""
+        """Purge all production content and projections for an expired private room (#291, #315)."""
         connection.execute(
             "DELETE FROM inbox_events WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
             (room_id,),
@@ -8066,6 +8120,8 @@ class Collaboration:
             "DELETE FROM room_system_lines WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
             (room_id,),
         )
+        for table in ("liveness_alert_marks", "liveness_alerts", "liveness_memberships"):
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
         connection.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
         connection.execute(
             """
@@ -8075,7 +8131,14 @@ class Collaboration:
             """,
             (room_id, room_id),
         )
-        for table in ("task_reminders", "task_retries", "task_events", "task_participants", "task_addressees"):
+        for table in (
+            "task_assignments",
+            "task_reminders",
+            "task_retries",
+            "task_events",
+            "task_participants",
+            "task_addressees",
+        ):
             connection.execute(
                 f"DELETE FROM {table} WHERE task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)",
                 (room_id,),
@@ -8091,6 +8154,10 @@ class Collaboration:
             "room_log",
             "room_departures",
             "retired_room_access",
+            "room_changes",
+            "room_change_heads",
+            "room_membership_revisions",
+            "operator_grants",
             "room_members",
         ):
             connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
@@ -8110,7 +8177,7 @@ class Collaboration:
         )
 
     def sweep_private_rooms(self) -> bool:
-        """Evaluate private-room leadership grace deadlines and purge expired production copies (#291)."""
+        """Evaluate private-room leadership grace deadlines and purge expired production copies (#291, #315)."""
         notified: set[str] = set()
         more_due = False
         with self._transaction(write=True) as connection:
@@ -8137,9 +8204,21 @@ class Collaboration:
                 """,
                 (now_us, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
+            failed_purges = 0
             for row in expired_private:
-                self._purge_expired_private_room(connection, row["room_id"], now_text)
-            more_due = len(expired_private) == _ROOM_ARCHIVE_BATCH
+                connection.execute("SAVEPOINT purge_expired_private_room")
+                try:
+                    self._purge_expired_private_room(connection, row["room_id"], now_text)
+                    connection.execute("RELEASE SAVEPOINT purge_expired_private_room")
+                except sqlite3.Error:
+                    connection.execute("ROLLBACK TO SAVEPOINT purge_expired_private_room")
+                    connection.execute("RELEASE SAVEPOINT purge_expired_private_room")
+                    failed_purges += 1
+                    _LOGGER.exception(
+                        "Failed to purge expired private room %s; continuing with remaining rooms",
+                        row["room_id"],
+                    )
+            more_due = len(expired_private) == _ROOM_ARCHIVE_BATCH and failed_purges < len(expired_private)
         self._notify(notified)
         return more_due
 
