@@ -31,7 +31,7 @@ const actions = new Set([
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
   "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/revoke", "/api/room-invitations/accept", "/api/room-lease", "/api/room-deputy",
   "/api/room-trusted-pool/proposals", "/api/room-trusted-pool/confirm",
-  "/api/room-trusted-pool/reject", "/api/room-trusted-pool/update", "/api/room-recover-leadership",
+  "/api/room-trusted-pool/reject", "/api/room-trusted-pool/update", "/api/room-visibility", "/api/room-recover-leadership",
   "/api/room-revive", "/api/private-retention-approvals",
 ]);
 const requestLimit = 128 * 1024;

@@ -589,6 +589,62 @@
         "summary": "Reject Trusted Pool Proposal"
       }
     },
+    "/v1/account/rooms/{room_id}/visibility": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_UpdateRoomVisibility"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Room Visibility V1 Account Rooms  Room Id  Visibility Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Update Room Visibility"
+      }
+    },
     "/v1/auth/capabilities": {
       "get": {
         "parameters": [
@@ -7331,6 +7387,71 @@
         "policy_revision"
       ],
       "title": "_TrustedPoolChange",
+      "type": "object"
+    },
+    "_UpdateRoomVisibility": {
+      "additionalProperties": false,
+      "properties": {
+        "history_policy": {
+          "anyOf": [
+            {
+              "enum": [
+                "since_joining",
+                "retained"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "History Policy"
+        },
+        "policy_revision": {
+          "minimum": 1.0,
+          "title": "Policy Revision",
+          "type": "integer"
+        },
+        "retention_approval_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Retention Approval Id"
+        },
+        "retention_choice": {
+          "anyOf": [
+            {
+              "enum": [
+                "ordinary_backups",
+                "indefinite_archive"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Retention Choice"
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "private"
+          ],
+          "title": "Visibility",
+          "type": "string"
+        }
+      },
+      "required": [
+        "policy_revision",
+        "visibility"
+      ],
+      "title": "_UpdateRoomVisibility",
       "type": "object"
     },
     "_WakeAttempt": {

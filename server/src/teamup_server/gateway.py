@@ -270,6 +270,14 @@ class _RecoverRoomLeadership(_Body):
     leadership_epoch: Annotated[int, Field(strict=True, gt=0)] | None = None
 
 
+class _UpdateRoomVisibility(_Body):
+    policy_revision: Annotated[int, Field(strict=True, ge=1)]
+    visibility: Literal["public", "private"]
+    history_policy: Literal["since_joining", "retained"] | None = None
+    retention_choice: Literal["ordinary_backups", "indefinite_archive"] | None = None
+    retention_approval_id: _Identifier | None = None
+
+
 class _RevivePrivateRoom(_Body):
     member_id: _Identifier
     client_request_id: _ShortText | None = None
@@ -1440,6 +1448,27 @@ class Gateway:
                 room_id,
                 body.member_id,
                 leadership_epoch=body.leadership_epoch,
+            )
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/visibility",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def update_room_visibility(
+            token: _Bearer,
+            room_id: _Identifier,
+            body: _UpdateRoomVisibility,
+            response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.update_room_visibility(
+                token,
+                room_id,
+                body.policy_revision,
+                body.visibility,
+                history_policy=body.history_policy,
+                retention_choice=body.retention_choice,
+                retention_approval_id=body.retention_approval_id,
             )
 
         @app.post(
