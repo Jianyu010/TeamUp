@@ -82,7 +82,7 @@ try {
     extraResource: [join(desktop, "launch.py"), join(desktop, "connection", "ssh.py"), keychain, runtime],
     icon,
     osxSign: {
-      identity: "-",
+      identity: process.env.TEAMUP_MACOS_SIGN_IDENTITY?.trim() || "-",
       identityValidation: false,
       continueOnError: false,
       preAutoEntitlements: false,
