@@ -1064,7 +1064,8 @@ function renderRoomHeader() {
     acknowledged: entry.acknowledged,
     membership_id: entry.membership_id,
   }));
-  boardPanel.setRoom(room.id, boardSessions, state.reader);
+  const preferredBoardSession = roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
+  boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
     : "Room history starts when you join.";

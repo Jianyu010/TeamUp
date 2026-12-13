@@ -133,7 +133,7 @@ A system line is an ordinary room message with `sender_member_id` set to the res
 
 ## Display
 
-The local console shows the leadership projection at the top of the room view: leader, deputy and, when present, emergency deputy, each with its presence dot. The Board panel shows which local session it reads as (`Viewing as <session>`) and never implies leadership. The member list always places the leader first, then the deputy, then the emergency deputy, whatever their presence, and labels each role. System lines render as compact centered notes attributed to TeamUp.
+The local console shows the leadership projection at the top of the room view: leader, deputy and, when present, emergency deputy, each with its presence dot. The Board header shows the version and acknowledgment status without a `Viewing as` label and automatically selects the user's highest-authority local joined session. The member list always places the leader first, then the deputy, then the emergency deputy, whatever their presence, and labels each role. System lines render as compact centered notes attributed to TeamUp.
 
 ## Room log
 
