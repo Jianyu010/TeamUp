@@ -1132,6 +1132,42 @@ class Handler(BaseHTTPRequestHandler):
             }
             return self._reader.update_trusted_pool(params["room"], payload)
 
+        if path == "/api/room-visibility":
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            fields = set(body)
+            allowed = {
+                "policy_revision",
+                "visibility",
+                "history_policy",
+                "retention_choice",
+                "retention_approval_id",
+            }
+            if (
+                not {"policy_revision", "visibility"} <= fields <= allowed
+                or not is_integer(body["policy_revision"], 1)
+                or body["visibility"] not in ("public", "private")
+                or (
+                    "history_policy" in body
+                    and body["history_policy"] is not None
+                    and body["history_policy"] not in ("since_joining", "retained")
+                )
+                or (
+                    "retention_choice" in body
+                    and body["retention_choice"] is not None
+                    and body["retention_choice"] not in ("ordinary_backups", "indefinite_archive")
+                )
+                or (
+                    "retention_approval_id" in body
+                    and body["retention_approval_id"] is not None
+                    and not is_uuid(body["retention_approval_id"])
+                )
+            ):
+                raise ValueError
+            return self._reader.update_room_visibility(params["room"], body)
+
         if path == "/api/room-recover-leadership":
             params = self._params(query)
             if set(params) != {"room"} or not is_uuid(params["room"]):

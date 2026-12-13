@@ -7,6 +7,7 @@ const trustedPoolPath = "/api/room-trusted-pool";
 const trustedPoolUpdatePath = "/api/room-trusted-pool/update";
 const trustedPoolConfirmPath = "/api/room-trusted-pool/confirm";
 const trustedPoolRejectPath = "/api/room-trusted-pool/reject";
+const roomVisibilityPath = "/api/room-visibility";
 const recoverLeadershipPath = "/api/room-recover-leadership";
 const noticeWindow = 15 * 60_000;
 const reasons = {
@@ -395,6 +396,14 @@ export function focusedRoomPanel(context) {
   const poolHint = get("focus-pool-hint");
   const poolContextMenu = get("pool-context-menu");
   const poolContextRemove = get("pool-context-remove");
+  const visibilityStatus = get("visibility-status");
+  const visibilityCurrent = get("visibility-current");
+  const visibilityWarning = get("visibility-warning");
+  const visibilityForm = get("visibility-form");
+  const visibilityHistoryLabel = get("visibility-history-label");
+  const visibilityHistoryPolicy = get("visibility-history-policy");
+  const visibilitySubmit = get("visibility-submit");
+  const visibilitySub = get("settings-visibility-sub");
   const recoverSection = get("focus-recover-section");
   const recoverMember = get("focus-recover-member");
   const recoverBtn = get("focus-recover-btn");
@@ -751,6 +760,7 @@ export function focusedRoomPanel(context) {
       poolHint.textContent = "Policy revision " + String(pool.policy_revision) +
         (manageable ? " · Right-click a trusted account to remove it." : "");
     }
+    renderVisibility(room, manageable);
     if (recoverSection && recoverMember && recoverBtn) {
       const lead = room?.leadership;
       const recoverable = Boolean(lead) && !lead.leader?.available && !lead.deputy?.available;
@@ -769,6 +779,52 @@ export function focusedRoomPanel(context) {
         recoverBtn.disabled = busy || !recoverMember.value;
       }
     }
+  }
+
+  function renderVisibility(room, manageable) {
+    if (!visibilityCurrent || !visibilityForm) return;
+    const isPrivate = (pool?.visibility ?? room?.visibility) === "private";
+    if (visibilitySub) {
+      visibilitySub.textContent = isPrivate ? "Currently private (invite-only)" : "Currently public";
+    }
+    visibilityCurrent.textContent = isPrivate
+      ? "This room is currently private (invite-only). Policy revision " + String(pool.policy_revision) + "."
+      : "This room is currently public (team self-service join). Policy revision " + String(pool.policy_revision) + ".";
+    if (visibilityWarning) {
+      visibilityWarning.textContent = isPrivate
+        ? "Switching to public allows any team member to join without an invitation and revokes all pending private invitations. Existing members stay in the room."
+        : "Switching to private requires invitations for future joiners and applies the 24-hour trusted-leadership grace and production-expiry policies. Existing members keep access, and copies already received cannot be retrieved.";
+    }
+    visibilityForm.hidden = !manageable;
+    if (visibilityHistoryLabel) visibilityHistoryLabel.hidden = !isPrivate;
+    if (visibilitySubmit) {
+      visibilitySubmit.textContent = isPrivate ? "Switch to public" : "Switch to private";
+      visibilitySubmit.disabled = busy || !manageable;
+    }
+  }
+
+  async function switchRoomVisibility() {
+    const room = context.room();
+    if (busy || !scope || !room || !pool || !canManagePool()) return;
+    const isPrivate = (pool.visibility ?? room.visibility) === "private";
+    const targetVisibility = isPrivate ? "public" : "private";
+    const body = {
+      policy_revision: pool.policy_revision,
+      visibility: targetVisibility,
+      ...(targetVisibility === "public"
+        ? {history_policy: visibilityHistoryPolicy?.value || "since_joining"}
+        : {retention_choice: "ordinary_backups"}),
+    };
+    await write({
+      working: "Updating room visibility…",
+      statusTarget: visibilityStatus,
+      run: () => request(roomVisibilityPath, {room: room.id}, {body}),
+      done: async () => {
+        setStatus("Room is now " + targetVisibility + ".", visibilityStatus);
+        await context.changed?.();
+        await loadPool();
+      },
+    });
   }
 
   async function loadPool() {
@@ -1140,6 +1196,7 @@ export function focusedRoomPanel(context) {
     status.textContent = "";
     if (poolStatus) poolStatus.textContent = "";
     if (inviteStatus) inviteStatus.textContent = "";
+    if (visibilityStatus) visibilityStatus.textContent = "";
   }
 
   extendForm.addEventListener("submit", async (event) => {
@@ -1164,6 +1221,10 @@ export function focusedRoomPanel(context) {
     if (ownerId) await updatePoolDirectly([], [ownerId]);
   });
   recoverBtn?.addEventListener("click", () => recoverLeadership());
+  visibilityForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await switchRoomVisibility();
+  });
   createForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     await createChild();

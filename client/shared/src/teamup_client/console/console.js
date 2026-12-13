@@ -662,6 +662,7 @@ function renderRoomView() {
   get("settings-open-board").hidden = !joined;
   get("settings-open-pool").hidden = !joined;
   get("settings-open-invite").hidden = !joined;
+  get("settings-open-visibility").hidden = !joined;
   get("settings-menu-divider").hidden = !joined;
   get("tasks-tab").setAttribute("aria-pressed", String(view === "tasks"));
   get("focus-tab").setAttribute("aria-pressed", String(view === "focus"));
@@ -680,6 +681,7 @@ const roomSettingsTitles = {
   board: "Edit board",
   pool: "Trusted accounts",
   invite: "Invite members",
+  visibility: "Room visibility",
 };
 let activeSettingsPane = null;
 
@@ -710,7 +712,7 @@ function openRoomSettingsDrawer(pane) {
   closeRoomSettingsMenu();
   activeSettingsPane = pane;
   get("room-settings-drawer-title").textContent = roomSettingsTitles[pane] ?? "Room settings";
-  for (const name of ["board", "pool", "invite"]) {
+  for (const name of ["board", "pool", "invite", "visibility"]) {
     get("settings-pane-" + name).hidden = name !== pane;
   }
   roomSettingsBackdrop.hidden = false;
@@ -1571,7 +1573,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     if (!readOnly()) {
       refreshRoomRoster();
       boardPanel.refresh();
-      if (activeSettingsPane === "pool" || activeSettingsPane === "invite") {
+      if (activeSettingsPane === "pool" || activeSettingsPane === "invite" || activeSettingsPane === "visibility") {
         void focused.refresh({forceSettings: true});
       }
     }
@@ -2065,6 +2067,7 @@ roomSettingsBtn?.addEventListener("click", () => toggleRoomSettingsMenu());
 get("settings-open-board")?.addEventListener("click", () => openRoomSettingsDrawer("board"));
 get("settings-open-pool")?.addEventListener("click", () => openRoomSettingsDrawer("pool"));
 get("settings-open-invite")?.addEventListener("click", () => openRoomSettingsDrawer("invite"));
+get("settings-open-visibility")?.addEventListener("click", () => openRoomSettingsDrawer("visibility"));
 get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDrawer());
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});

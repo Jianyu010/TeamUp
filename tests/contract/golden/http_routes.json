@@ -67,6 +67,7 @@
   "POST /v1/account/rooms/{room_id}/trusted-pool",
   "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
   "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject",
+  "POST /v1/account/rooms/{room_id}/visibility",
   "POST /v1/auth/console-session",
   "POST /v1/auth/login",
   "POST /v1/auth/session/renew",

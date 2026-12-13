@@ -7001,6 +7001,213 @@ class Collaboration:
             "approved_by_owner_id": approver_owner_id,
         }
 
+    def update_room_visibility(
+        self,
+        account_token: str,
+        room_id: str,
+        policy_revision: int,
+        visibility: str,
+        *,
+        history_policy: str | None = None,
+        retention_choice: str | None = None,
+        retention_approval_id: str | None = None,
+    ) -> dict:
+        """Signed-in trusted human owning leader/deputy switches an active room between public and private (#322)."""
+        if type(policy_revision) is not int or policy_revision < 1:
+            raise CollaborationError("invalid_request")
+        if visibility not in ("public", "private"):
+            raise CollaborationError("invalid_request")
+        if history_policy is not None and history_policy not in ("since_joining", "retained"):
+            raise CollaborationError("invalid_request")
+        if retention_choice is not None and retention_choice not in (
+            "ordinary_backups",
+            "indefinite_archive",
+        ):
+            raise CollaborationError("invalid_request")
+        notified: set[str] = set()
+        with self._transaction(write=True) as connection:
+            approver_owner_id = self._enrollment_owner(connection, account_token, allow_legacy=False)
+            now_dt = self._now_datetime()
+            now_us = _utc_micros(now_dt)
+            now_text = _rfc3339(now_dt)
+            room = connection.execute(
+                """
+                SELECT r.room_id, r.visibility, r.history_policy, r.policy_revision,
+                    r.archived_at, c.parent_room_id,
+                    c.expires_us <= teamup_now_us() AS lease_expired
+                FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id)
+                WHERE r.room_id = ?
+                """,
+                (room_id,),
+            ).fetchone()
+            if room is None:
+                raise CollaborationError("not_found")
+            if room["archived_at"] is not None or room["lease_expired"]:
+                raise CollaborationError("room_archived")
+            if not _is_trusted_owner(connection, room_id, approver_owner_id):
+                raise CollaborationError("forbidden")
+            state = _room_leader(connection, room_id)
+            if state is None:
+                raise CollaborationError("forbidden")
+            actor_member_id: str | None = None
+            for role_col in ("leader_member_id", "deputy_member_id"):
+                mid = state[role_col]
+                if mid is not None and _is_trusted_member(connection, room_id, mid):
+                    owner_row = connection.execute(
+                        "SELECT owner_id FROM members WHERE member_id = ?", (mid,)
+                    ).fetchone()
+                    if owner_row is not None and owner_row["owner_id"] == approver_owner_id:
+                        actor_member_id = mid
+                        break
+            if actor_member_id is None:
+                raise CollaborationError("forbidden")
+            if room["policy_revision"] != policy_revision or room["visibility"] == visibility:
+                raise CollaborationError("conflict")
+
+            new_revision = policy_revision + 1
+            revoked_invitations = 0
+            effective_history_policy = room["history_policy"]
+            effective_retention_choice = "ordinary_backups"
+            effective_retention_destination: str | None = None
+
+            if visibility == "private":
+                if not self._allow_private_room_creation:
+                    raise CollaborationError("conflict")
+                live_public_child = connection.execute(
+                    """
+                    SELECT 1 FROM child_rooms AS c JOIN rooms AS r USING (room_id)
+                    WHERE c.parent_room_id = ? AND r.archived_at IS NULL AND r.visibility = 'public'
+                    LIMIT 1
+                    """,
+                    (room_id,),
+                ).fetchone()
+                if live_public_child is not None:
+                    raise CollaborationError("conflict")
+                effective_retention_choice = retention_choice or "ordinary_backups"
+                effective_retention_destination = None
+                approved_by_owner_id: str | None = None
+                approved_digest: str | None = None
+                if effective_retention_choice == "indefinite_archive":
+                    if not retention_approval_id:
+                        raise CollaborationError("forbidden")
+                    policy = self._retention_policy_payload()
+                    if not policy["indefinite_archive_available"]:
+                        raise CollaborationError("conflict")
+                    approval = connection.execute(
+                        """
+                        SELECT approval_id, owner_id, member_id, policy_digest, destination,
+                            expires_us, consumed_at
+                        FROM private_retention_approvals WHERE approval_id = ?
+                        """,
+                        (retention_approval_id,),
+                    ).fetchone()
+                    if approval is None or approval["owner_id"] != approver_owner_id:
+                        raise CollaborationError("forbidden")
+                    if (
+                        approval["consumed_at"] is not None
+                        or approval["expires_us"] <= now_us
+                        or approval["policy_digest"] != policy["policy_digest"]
+                    ):
+                        raise CollaborationError("conflict")
+                    approved_by_owner_id = approval["owner_id"]
+                    approved_digest = approval["policy_digest"]
+                    effective_retention_destination = approval["destination"]
+                    connection.execute(
+                        "UPDATE private_retention_approvals SET consumed_at = ?, room_id = ? WHERE approval_id = ?",
+                        (now_text, room_id, retention_approval_id),
+                    )
+                connection.execute(
+                    """
+                    UPDATE rooms
+                    SET visibility = 'private',
+                        policy_revision = ?,
+                        retention_choice = ?,
+                        retention_approved_by_owner_id = ?,
+                        retention_policy_digest = ?,
+                        retention_destination = ?
+                    WHERE room_id = ?
+                    """,
+                    (
+                        new_revision,
+                        effective_retention_choice,
+                        approved_by_owner_id,
+                        approved_digest,
+                        effective_retention_destination,
+                        room_id,
+                    ),
+                )
+                self._evaluate_private_leadership(connection, room_id, now_dt, notified)
+                system_text = (
+                    "Room visibility changed from public to private. Future joins require an invitation. "
+                    "Existing members keep their membership; copies already received cannot be retrieved."
+                )
+            else:
+                if room["parent_room_id"] is not None:
+                    parent = connection.execute(
+                        "SELECT visibility FROM rooms WHERE room_id = ?",
+                        (room["parent_room_id"],),
+                    ).fetchone()
+                    if parent is not None and parent["visibility"] == "private":
+                        raise CollaborationError("conflict")
+                effective_history_policy = history_policy or "since_joining"
+                cur = connection.execute(
+                    """
+                    UPDATE room_invitations
+                    SET status = 'revoked', resolved_at = ?, revoked_by_member_id = ?
+                    WHERE room_id = ? AND status = 'pending'
+                    """,
+                    (now_text, actor_member_id, room_id),
+                )
+                revoked_invitations = cur.rowcount
+                connection.execute(
+                    """
+                    UPDATE rooms
+                    SET visibility = 'public',
+                        history_policy = ?,
+                        policy_revision = ?,
+                        leadership_grace_deadline_us = NULL,
+                        retention_choice = 'ordinary_backups',
+                        retention_destination = NULL
+                    WHERE room_id = ?
+                    """,
+                    (effective_history_policy, new_revision, room_id),
+                )
+                system_text = (
+                    f"Room visibility changed from private to public. New joiners can join without an "
+                    f"invitation (history policy: {effective_history_policy}). Pending private invitations were revoked."
+                )
+
+            notified.update(
+                self._post_system_line(
+                    connection,
+                    room_id,
+                    "visibility_changed",
+                    system_text,
+                    {"visibility": visibility, "history_policy": effective_history_policy},
+                )
+            )
+            self._log_room_event(
+                connection,
+                room_id,
+                "visibility_changed",
+                actor=actor_member_id,
+                detail={
+                    "visibility": visibility,
+                    "history_policy": effective_history_policy,
+                    "policy_revision": new_revision,
+                    "revoked_invitations": revoked_invitations,
+                },
+            )
+        self._notify(notified)
+        return {
+            "room_id": room_id,
+            "visibility": visibility,
+            "history_policy": effective_history_policy,
+            "policy_revision": new_revision,
+            "retention_choice": effective_retention_choice,
+            "revoked_invitations": revoked_invitations,
+        }
+
     def reject_trusted_pool_proposal(
         self, account_token: str, room_id: str, proposal_id: str
     ) -> dict:

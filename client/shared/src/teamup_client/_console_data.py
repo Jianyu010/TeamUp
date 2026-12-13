@@ -937,6 +937,18 @@ class ConsoleReader:
             return {"state": exc.code}
         return {"state": "ready", **result}
 
+    async def update_room_visibility(self, room_id: str, body: dict) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        try:
+            result = await self._lifecycle.console_account_post(
+                f"/account/rooms/{room_id}/visibility",
+                body,
+            )
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
     async def recover_room_leadership(self, room_id: str, body: dict) -> dict:
         if self._lifecycle is None:
             return {"state": "unauthorized"}

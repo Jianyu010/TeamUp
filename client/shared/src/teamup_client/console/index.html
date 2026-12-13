@@ -136,6 +136,16 @@
                     </span>
                     <span class="settings-menu-chevron" aria-hidden="true">›</span>
                   </button>
+                  <button type="button" id="settings-open-visibility" class="settings-menu-item" role="menuitem">
+                    <span class="settings-menu-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                    </span>
+                    <span class="settings-menu-text">
+                      <strong>Room visibility</strong>
+                      <small id="settings-visibility-sub">Switch between public and private</small>
+                    </span>
+                    <span class="settings-menu-chevron" aria-hidden="true">›</span>
+                  </button>
                   <div class="settings-menu-divider" id="settings-menu-divider"></div>
                   <div class="room-id settings-room-id">
                     <label for="room-id">Room ID</label>
@@ -355,6 +365,23 @@
             <button type="submit" id="focus-invite" class="settings-primary-btn">Send invitation</button>
           </form>
           <p id="focus-invite-hint" class="muted"></p>
+        </section>
+      </section>
+      <section id="settings-pane-visibility" class="settings-pane" hidden>
+        <p id="visibility-status" class="muted" role="status"></p>
+        <section id="visibility-section" class="settings-section" aria-labelledby="visibility-title">
+          <h3 id="visibility-title" class="sr-only">Room visibility</h3>
+          <p id="visibility-current" class="muted"></p>
+          <p id="visibility-warning" class="pool-proposal-warning"></p>
+          <form id="visibility-form" hidden>
+            <label id="visibility-history-label" hidden>New joiner history
+              <select id="visibility-history-policy">
+                <option value="since_joining" selected>Starts when joining (default)</option>
+                <option value="retained">Includes earlier messages</option>
+              </select>
+            </label>
+            <button type="submit" id="visibility-submit" class="settings-primary-btn">Switch visibility</button>
+          </form>
         </section>
       </section>
     </div>
