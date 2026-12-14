@@ -694,11 +694,21 @@ class Developer:
         return self.proc.log
 
     def start(self):
+        # Enroll under the Server's account for this developer: replace the legacy
+        # key, or refresh a token this fixture wrote earlier. A token a scenario
+        # wrote itself is left alone.
         token = enrollment_token(self.enrollment_key)
         config = json.loads(self.config_path.read_text())
-        if token != self.enrollment_key and config.get("account_token") != token:
+        ours = "enrollment_key" in config or (
+            config.get("account_token") == getattr(self, "_account_token", None)
+        )
+        if (
+            token != self.enrollment_key
+            and ours
+            and config.get("account_token") != token
+        ):
             config.pop("enrollment_key", None)
-            config["account_token"] = token
+            config["account_token"] = self._account_token = token
             self.config_path.write_text(json.dumps(config))
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
