@@ -236,7 +236,7 @@ class Developer:
         """Enroll the static binding under a human account instead of a legacy key."""
         self.account_token = account_token
         config = json.loads(self.config_path.read_text())
-        del config["enrollment_key"]
+        config.pop("enrollment_key", None)
         config["account_token"] = account_token
         self.config_path.write_text(json.dumps(config))
 
@@ -425,6 +425,7 @@ class Stack:
         # its static binding and member token and only signs its enrollment in.
         self.accounts = accounts
         self.keep_bindings = keep_bindings
+        self.usernames: dict[str, str] = {}  # agent name -> account username
         self.root = Path(
             tempfile.mkdtemp(
                 prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
@@ -461,6 +462,7 @@ class Stack:
                         password=password,
                     )
                     for name in names:
+                        self.usernames[name] = username
                         reply = await api.post(
                             f"http://127.0.0.1:{self.port}/v1/auth/login",
                             json={"username": username, "password": password},

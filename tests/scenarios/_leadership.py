@@ -135,7 +135,11 @@ class Crew:
         names = (
             self.keys
             if members is None
-            else {self.member_accounts[member.member_id] for member in members}
+            else {
+                self.member_accounts[member.member_id]
+                for member in members
+                if member.member_id in self.member_accounts
+            }
         )
         crew = {account_username(name) for name in names}
         add = [

@@ -7,6 +7,7 @@ module or opens the Server database.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -504,9 +505,18 @@ def sign_in_key(key, token):
 
 
 def account_username(name):
-    """A valid account username derived from a scenario developer ID."""
-    slug = "".join(c if c.isalnum() or c in "_-" else "-" for c in name.lower())
-    return f"dev-{slug}"[:64]
+    """A valid account username derived from a scenario developer ID.
+
+    A plain lowercase ID maps to ``dev-<id>``. Any other ID is rewritten and gets
+    a short digest of the original, so distinct IDs never share an account.
+    """
+    slug = "".join(
+        c if c.isascii() and (c.isalnum() or c in "_-") else "-" for c in name
+    )
+    if slug == name and name == name.lower() and len(name) <= 60:
+        return f"dev-{name}"
+    digest = hashlib.sha256(name.encode()).hexdigest()[:10]
+    return f"dev-{slug.lower()[:48]}-{digest}"
 
 
 def create_account(db, username, password=SCENARIO_PASSWORD, *, bin_dir=None):
@@ -516,22 +526,28 @@ def create_account(db, username, password=SCENARIO_PASSWORD, *, bin_dir=None):
     assert status == 0, output.replace(password, "[redacted]")[-1500:]
 
 
-def human_accounts(db, url, keys, *, verify=True, bin_dir=None, created=()):
-    """Create and sign in one human account per developer ID; return its tokens.
+def human_accounts(db, url, keys, *, verify=True, bin_dir=None):
+    """Sign in one human account per developer ID, creating it when missing.
 
-    ``created`` names accounts that already exist in ``db``. The result maps each
-    developer ID to its enrollment-purpose login token.
+    A database that already holds the account, such as a restored copy, is
+    signed in as it is. The result maps each developer ID to its
+    enrollment-purpose login token.
     """
     tokens = {}
     with httpx.Client(base_url=url, verify=verify, trust_env=False) as http:
-        for name, key in keys.items():
-            username = account_username(name)
-            if name not in created:
-                create_account(db, username, bin_dir=bin_dir)
-            response = http.post(
+
+        def login(username):
+            return http.post(
                 "/v1/auth/login",
                 json={"username": username, "password": SCENARIO_PASSWORD},
             )
+
+        for name, key in keys.items():
+            username = account_username(name)
+            response = login(username)
+            if response.status_code == 401:
+                create_account(db, username, bin_dir=bin_dir)
+                response = login(username)
             assert response.status_code == 200, response.text
             tokens[name] = sign_in_key(key, response.json()["access_token"])
     return tokens
@@ -568,7 +584,9 @@ class FakeHarness:
                 yield self
 
     def env(self):
-        assert self.socket_path is not None, "enter running() before launching the agent"
+        assert self.socket_path is not None, (
+            "enter running() before launching the agent"
+        )
         return {
             "CLAUDE_CODE_SESSION_ID": self.session_id,
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
@@ -653,9 +671,21 @@ class Developer:
         binding = self.bindings[index]
         argv, env = command("client", self.bin_dir)
         result = subprocess.run(
-            [*argv, "wake", "--config", str(self.config_path), binding["harness_instance_id"],
-             binding["session_key"], *(f"--room={room}" for room in rooms)],
-            capture_output=True, text=True, env=clean_env() | env, cwd=ROOT, timeout=60, check=False,
+            [
+                *argv,
+                "wake",
+                "--config",
+                str(self.config_path),
+                binding["harness_instance_id"],
+                binding["session_key"],
+                *(f"--room={room}" for room in rooms),
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env() | env,
+            cwd=ROOT,
+            timeout=60,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
 
@@ -666,8 +696,8 @@ class Developer:
     def start(self):
         token = enrollment_token(self.enrollment_key)
         config = json.loads(self.config_path.read_text())
-        if token != self.enrollment_key and "enrollment_key" in config:
-            del config["enrollment_key"]
+        if token != self.enrollment_key and config.get("account_token") != token:
+            config.pop("enrollment_key", None)
             config["account_token"] = token
             self.config_path.write_text(json.dumps(config))
         argv, env = command("client", self.bin_dir)
@@ -693,7 +723,11 @@ class Developer:
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.bindings[index]["binding_key"],
             }
-            | (self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}),
+            | (
+                self.harnesses[index].env()
+                if index in getattr(self, "harnesses", {})
+                else {}
+            ),
         )
         async with (
             stdio_client(launch) as (reader, writer),

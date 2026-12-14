@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import uvicorn
-from teamup_server.collaboration import Collaboration
+from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.main import LivenessPolicy, create_app
 
 from tests.scenarios import _stack
@@ -82,7 +82,11 @@ class FocusedServer:
             if index % 50 == 0:
                 store = Collaboration(self.db, {})
             username = _stack.account_username(name)
-            store.create_account(username, _stack.SCENARIO_PASSWORD)
+            try:
+                store.create_account(username, _stack.SCENARIO_PASSWORD)
+            except CollaborationError as error:  # A restored database has it.
+                if error.code != "conflict":
+                    raise
             session = store.login(username, _stack.SCENARIO_PASSWORD)
             tokens[name] = _stack.sign_in_key(key, session["access_token"])
         return tokens

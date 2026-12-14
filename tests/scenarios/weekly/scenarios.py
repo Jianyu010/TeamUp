@@ -796,6 +796,39 @@ async def we06(options) -> str:
 # --- WE-07 ------------------------------------------------------------------
 
 
+async def trust_account(run, room_id, leader, member):
+    """``leader``'s human adds ``member``'s account to the room's trusted pool.
+
+    Uses the direct human pool update (#302); the leader's agent reads the pool.
+    """
+    lead = run.stack.developers[leader]
+    username = run.stack.usernames[member]
+    async with httpx.AsyncClient(
+        base_url=f"http://127.0.0.1:{run.stack.port}/v1/", trust_env=False
+    ) as api:
+        pool = await api.get(
+            f"rooms/{room_id}/trusted-pool",
+            headers={"Authorization": f"Bearer {lead.member_token}"},
+        )
+        if not pool.is_success:
+            raise Failure(f"Could not read the trusted pool: {pool.status_code}")
+        pool = pool.json()
+        owners = [
+            row["owner_id"]
+            for row in pool["candidate_accounts"]
+            if row["username"] == username
+        ]
+        if len(owners) != 1:
+            raise Failure(f"{member}'s account is not a pool candidate: {pool}")
+        changed = await api.post(
+            f"account/rooms/{room_id}/trusted-pool",
+            headers={"Authorization": f"Bearer {lead.account_token}"},
+            json={"policy_revision": pool["policy_revision"], "add_owner_ids": owners},
+        )
+        if not changed.is_success:
+            raise Failure(f"Could not trust {member}'s account: {changed.text}")
+
+
 async def we07(options) -> str:
     # A focused child room: a DM invitation, a leadership handoff, and open work that
     # continues in the parent. Nothing wakes an agent; every turn is scheduled, and the
@@ -806,10 +839,11 @@ async def we07(options) -> str:
         Spec("A", "Coordinator"),
         Spec("B", "Verifier", facts=[f"The release smoke test passed on {fixture}."]),
     ]
-    # Both agents sign in to one human account, so the room has a trusted
-    # leader and the other agent is trusted to take over (#289).
+    # A and B sign in to separate human accounts, so the invitation crosses
+    # accounts; A's human then trusts B's account in the child room so B may
+    # take over its leadership (#289).
     async with Run(
-        "WE-07", specs, options, accounts=(("A", "B"),), keep_bindings=True
+        "WE-07", specs, options, accounts=(("A",), ("B",)), keep_bindings=True
     ) as run:
         # The invitee must exist before it can be found and invited.
         await run.turn("B", tasks.register())
@@ -831,6 +865,7 @@ async def we07(options) -> str:
             and "board" in invitation["text"].lower()
         ):
             raise Failure(f"The invitation is not the expected DM: {dm}")
+        await trust_account(run, child, "A", "B")
 
         # B has no DM wake grant, so it reads the passive invitation notice.
         await run.turn(
