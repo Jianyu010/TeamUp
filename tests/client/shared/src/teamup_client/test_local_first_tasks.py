@@ -621,6 +621,95 @@ def test_union_exactness_depends_on_whether_a_failure_is_a_by_design_exclusion(c
     asyncio.run(scenario())
 
 
+def test_room_sync_restores_task_counts_on_empty_head_delta_page(tmp_path):
+    async def scenario():
+        binding = FakeBinding("sess-a", MEMBER_A, "tok-a")
+        open_1 = _task(1, status="open")
+        responses = [
+            _baseline_response(
+                generation="gen-1",
+                member_id=MEMBER_A,
+                membership_id="mem-1",
+                tasks=[],
+                has_more_open=False,
+                has_more_finished=False,
+                window_floor_open=None,
+                window_floor_finished=None,
+                task_counts={
+                    "open": 0,
+                    "finished": 0,
+                    "open_unaddressed": 0,
+                    "finished_unaddressed": 0,
+                },
+                cursor="c-0",
+            ),
+            # Page 1 touches tasks and omits task_counts while has_more=True.
+            {
+                "server_generation": "gen-1",
+                "member_id": MEMBER_A,
+                "room_id": ROOM,
+                "membership_id": "mem-1",
+                "board_version": 1,
+                "next_cursor": "c-1",
+                "has_more": True,
+                "changes": [
+                    {"collection": "tasks", "entity_id": open_1["task_id"], "record": open_1}
+                ],
+            },
+            # Page 2 reaches head with empty changes (invisible groups only) and carries task_counts.
+            {
+                "server_generation": "gen-1",
+                "member_id": MEMBER_A,
+                "room_id": ROOM,
+                "membership_id": "mem-1",
+                "board_version": 1,
+                "next_cursor": "c-2",
+                "has_more": False,
+                "changes": [],
+                "task_counts": {
+                    "open": 1,
+                    "finished": 0,
+                    "open_unaddressed": 1,
+                    "finished_unaddressed": 0,
+                },
+            },
+        ]
+
+        async def sync_read(path, query):
+            if path == "/sync/capabilities":
+                return {"version": 1, "server_generation": "gen-1", "task_paging": True}
+            return responses.pop(0)
+
+        with open_room_store(tmp_path / "client.sock") as store:
+            async def confirmed(sid):
+                return binding if sid == "sess-a" else None
+
+            sync = RoomSync(store, confirmed, lambda b: True)
+            selected = {
+                "room_id": ROOM,
+                "membership_id": "mem-1",
+                "current_board_version": 1,
+                "acked_board_version": 1,
+            }
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.refresh(access, selected, sync_read)
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.refresh(access, selected, sync_read)
+
+            proj = sync.read_tasks("sess-a", ROOM, status="open")
+            assert proj is not None
+            assert [t["task_number"] for t in proj.tasks] == [1]
+            assert proj.task_counts == {
+                "open": 1,
+                "finished": 0,
+                "open_unaddressed": 1,
+                "finished_unaddressed": 0,
+            }
+            assert responses == []
+
+    asyncio.run(scenario())
+
+
 def test_console_reader_sends_include_counts_false_on_continuations_only():
     async def scenario():
         s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")

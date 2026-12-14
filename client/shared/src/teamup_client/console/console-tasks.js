@@ -56,8 +56,28 @@ export function openTaskLanes(items, actor) {
 
 // Reconciling an unexplained count change refetches the loaded prefix. Keep that within
 // the local baseline window (100 finished tasks) so it stays cheap; a deeper list keeps
-// its loaded rows, updates the heading, and reconciles on re-entry.
+// its loaded rows, updates the heading, and marks itself stale until re-entry.
 export const FINISHED_RECONCILE_LIMIT = 100;
+
+export function hasUnexplainedFinishedChange({
+  previousTotal,
+  nextTotal,
+  totalExact,
+  loadedCount,
+  freshCount,
+  fullyLoaded,
+  page1Count = 0,
+}) {
+  if (!totalExact) {
+    const next = Math.max(nextTotal, loadedCount);
+    return loadedCount > page1Count
+      && previousTotal !== null && next !== previousTotal
+      && next - previousTotal !== freshCount;
+  }
+  if (fullyLoaded && loadedCount + freshCount !== nextTotal) return true;
+  return previousTotal !== null && nextTotal !== previousTotal
+    && nextTotal - previousTotal !== freshCount;
+}
 
 export function shouldReloadFinished({
   previousTotal,
@@ -66,12 +86,20 @@ export function shouldReloadFinished({
   loadedCount,
   freshCount,
   fullyLoaded,
+  page1Count = 0,
+  force = false,
 }) {
-  // An inexact (lower-bound) total moves without telling us anything about loaded rows.
-  if (!totalExact || loadedCount > FINISHED_RECONCILE_LIMIT) return false;
-  if (fullyLoaded && loadedCount + freshCount !== nextTotal) return true;
-  return previousTotal !== null && nextTotal !== previousTotal
-    && nextTotal - previousTotal !== freshCount;
+  if (loadedCount > FINISHED_RECONCILE_LIMIT) return false;
+  if (force && loadedCount > page1Count) return true;
+  return hasUnexplainedFinishedChange({
+    previousTotal,
+    nextTotal,
+    totalExact,
+    loadedCount,
+    freshCount,
+    fullyLoaded,
+    page1Count,
+  });
 }
 
 export function taskPanel(context) {
@@ -95,6 +123,7 @@ export function taskPanel(context) {
   let finishedPaged = false;
   let finishedTotal = null;
   let finishedTotalExact = true;
+  let finishedDeepStale = false;
   let loadingMore = false;
 
   function clearFinishedState() {
@@ -103,6 +132,8 @@ export function taskPanel(context) {
     finishedPaged = false;
     finishedTotal = null;
     finishedTotalExact = true;
+    finishedDeepStale = false;
+    delete lanes.dataset.stale;
     loadingMore = false;
   }
 
@@ -212,6 +243,36 @@ export function taskPanel(context) {
     }
   }
 
+  function reconcileFinishedList(list, model, oldById, oldTop, fresh, removed, desc) {
+    const number = (task) => Number(task.task_number);
+    // Reuse unchanged cards and rebuild only fresh or changed ones, so a refresh never
+    // rebuilds the whole loaded list.
+    const nodes = new Map();
+    for (const child of Array.from(list.children)) {
+      const key = child.querySelector?.("[data-task-key]")?.dataset.taskKey;
+      if (key?.startsWith("Finished:")) nodes.set(key.slice("Finished:".length), child);
+    }
+    const nextNodes = model.map((task) => {
+      const node = nodes.get(task.task_id);
+      const old = oldById.get(task.task_id);
+      return node && old && JSON.stringify(old) === JSON.stringify(task)
+        ? node
+        : card(task, "Finished");
+    });
+    const current = Array.from(list.children);
+    if (nextNodes.length !== current.length || nextNodes.some((node, i) => node !== current[i])) {
+      const previousScroll = list.scrollTop;
+      const previousHeight = list.scrollHeight;
+      // Only rows added above the old top shift the content under the viewport.
+      const prependOnly = fresh.length > 0 && !removed.size
+        && fresh.every((task) => (desc ? number(task) > oldTop : number(task) < oldTop));
+      list.replaceChildren(...nextNodes);
+      list.scrollTop = prependOnly && previousScroll > 0
+        ? previousScroll + (list.scrollHeight - previousHeight)
+        : previousScroll;
+    }
+  }
+
   async function refreshFinished({force = false, revalidate = false} = {}) {
     const room = context.room();
     const request = ++sequence;
@@ -268,18 +329,21 @@ export function taskPanel(context) {
     finishedTotal = typeof result.total_count === "number" ? result.total_count : page1.length;
     finishedTotalExact = result.total_count_exact !== false;
     const existingList = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
+    const desc = page1Cursor === null || page1Cursor.kind === "before";
     let reloadPaged = false;
+    let oldById = null;
+    let oldTop = NaN;
     if (finishedPaged && existingList && finishedItems.length) {
       // Page 1 is authoritative for its own number range: reconcile the loaded rows in that
       // range (fresh, changed and removed tasks) whatever the total says, and keep every
       // loaded row below it.
       const number = (task) => Number(task.task_number);
-      const desc = page1Cursor === null || page1Cursor.kind === "before";
       const page1Ids = new Set(page1.map((task) => task.task_id));
       const bound = page1.length ? number(page1[page1.length - 1]) : NaN;
       const covered = (task) => page1Cursor === null
         || (Number.isFinite(bound) && (desc ? number(task) >= bound : number(task) <= bound));
-      const oldById = new Map(finishedItems.map((task) => [task.task_id, task]));
+      oldById = new Map(finishedItems.map((task) => [task.task_id, task]));
+      oldTop = number(finishedItems[0]);
       const removed = new Set(
         finishedItems.filter((task) => covered(task) && !page1Ids.has(task.task_id)),
       );
@@ -291,16 +355,21 @@ export function taskPanel(context) {
           .filter((task) => !removed.has(task))
           .map((task) => page1ById.get(task.task_id) ?? task),
       ].sort((a, b) => (desc ? number(b) - number(a) : number(a) - number(b)));
-      reloadPaged = shouldReloadFinished({
+      const reconcileArgs = {
         previousTotal,
         nextTotal: finishedTotal,
         totalExact: finishedTotalExact,
         loadedCount: previousCount,
         freshCount: fresh.length - removed.size,
         fullyLoaded: wasFullyLoaded,
-      });
+        page1Count: page1.length,
+        force,
+      };
+      reloadPaged = shouldReloadFinished(reconcileArgs);
       if (!reloadPaged) {
-        const oldTop = number(finishedItems[0]);
+        if (previousCount > FINISHED_RECONCILE_LIMIT && hasUnexplainedFinishedChange(reconcileArgs)) {
+          finishedDeepStale = true;
+        }
         finishedItems = model;
         if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
           finishedTotal = finishedItems.length;
@@ -308,35 +377,15 @@ export function taskPanel(context) {
         if (!model.length) {
           paint(finishedItems, true);
         } else {
-          // Reuse unchanged cards and rebuild only fresh or changed ones, so a refresh never
-          // rebuilds the whole loaded list.
-          const nodes = new Map();
-          for (const child of Array.from(existingList.children)) {
-            const key = child.querySelector?.("[data-task-key]")?.dataset.taskKey;
-            if (key?.startsWith("Finished:")) nodes.set(key.slice("Finished:".length), child);
-          }
-          const nextNodes = model.map((task) => {
-            const node = nodes.get(task.task_id);
-            const old = oldById.get(task.task_id);
-            return node && old && JSON.stringify(old) === JSON.stringify(task)
-              ? node
-              : card(task, "Finished");
-          });
-          const current = Array.from(existingList.children);
-          if (nextNodes.length !== current.length || nextNodes.some((node, i) => node !== current[i])) {
-            const previousScroll = existingList.scrollTop;
-            const previousHeight = existingList.scrollHeight;
-            // Only rows added above the old top shift the content under the viewport.
-            const prependOnly = !removed.size
-              && fresh.every((task) => (desc ? number(task) > oldTop : number(task) < oldTop));
-            existingList.replaceChildren(...nextNodes);
-            existingList.scrollTop = prependOnly && previousScroll > 0
-              ? previousScroll + (existingList.scrollHeight - previousHeight)
-              : previousScroll;
-          }
+          reconcileFinishedList(existingList, model, oldById, oldTop, fresh, removed, desc);
+          signature = paintKey(finishedItems, context.sessions(), context.actor());
         }
         const heading = existingList.parentElement?.querySelector("h3");
         if (heading) heading.textContent = finishedHeading();
+        if (finishedDeepStale) {
+          lanes.dataset.stale = "true";
+          if (!busy) status.textContent = "Older finished tasks changed · Reopen Finished to refresh";
+        }
         complete = true;
         return true;
       }
@@ -391,6 +440,8 @@ export function taskPanel(context) {
     finishedItems = items;
     finishedCursor = cursor;
     finishedPaged = paged;
+    finishedDeepStale = false;
+    delete lanes.dataset.stale;
     if (finishedTotalExact === false) {
       if (finishedItems.length > finishedTotal) finishedTotal = finishedItems.length;
       if (finishedCursor === null) {
@@ -398,7 +449,19 @@ export function taskPanel(context) {
         finishedTotal = finishedItems.length;
       }
     }
-    paint(finishedItems, force);
+    if (reloadPaged && existingList && finishedItems.length && oldById) {
+      const nextIds = new Set(finishedItems.map((task) => task.task_id));
+      const fresh = finishedItems.filter((task) => !oldById.has(task.task_id));
+      const removed = new Set(
+        Array.from(oldById.values()).filter((task) => !nextIds.has(task.task_id)),
+      );
+      reconcileFinishedList(existingList, finishedItems, oldById, oldTop, fresh, removed, desc);
+      signature = paintKey(finishedItems, context.sessions(), context.actor());
+      const heading = existingList.parentElement?.querySelector("h3");
+      if (heading) heading.textContent = finishedHeading();
+    } else {
+      paint(finishedItems, force);
+    }
     complete = true;
     return true;
   }
@@ -473,14 +536,18 @@ export function taskPanel(context) {
     return true;
   }
 
+  function paintKey(data, sessions, actor) {
+    const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
+    return JSON.stringify([
+      finished, finishedTotal, finishedTotalExact, actor?.id, actor?.member_id, sessionMembers, data,
+    ]);
+  }
+
   function paint(items, force = false) {
     const data = Array.from(new Map(items.map((task) => [task.task_id, task])).values());
     const actor = context.actor();
     const sessions = context.sessions();
-    const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
-    const key = JSON.stringify([
-      finished, finishedTotal, finishedTotalExact, actor?.id, actor?.member_id, sessionMembers, data,
-    ]);
+    const key = paintKey(data, sessions, actor);
     if (key === signature && !force) return;
     signature = key;
     render(data, sessions, actor);

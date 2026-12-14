@@ -507,13 +507,14 @@ def test_sync_status_aware_task_baseline_window_floor_and_counts(tmp_path):
             "finished_unaddressed": 105,
         }
 
-        # Delta touching invisible task (#2 finished by sender) does not leak task_counts to reader
+        # Delta touching invisible task (#2 finished by sender) returns no visible changes
+        # and keeps reader's visible task_counts unchanged (does not leak #2).
         assert post(client, "sender", f"{path}/tasks/{t2['task_id']}/finish").status_code == 200
         delta_hidden = _sync(
             client, "reader", path, reader_scope, cursor=baseline["next_cursor"]
         ).json()
         assert delta_hidden["changes"] == []
-        assert "task_counts" not in delta_hidden
+        assert delta_hidden["task_counts"] == baseline["task_counts"]
 
         # Delta touching visible task (#1 finished) includes updated task_counts
         assert post(client, "sender", f"{path}/tasks/{t1['task_id']}/finish").status_code == 200
@@ -614,5 +615,63 @@ def test_room_sync_head_page_carries_counts_after_task_changes_on_an_earlier_pag
 
         # An idle poll at head has no changes and skips the aggregate.
         idle = _sync(client, "reader", path, reader_scope, cursor=head["next_cursor"]).json()
+        assert idle["changes"] == []
+        assert "task_counts" not in idle
+
+
+def test_room_sync_empty_head_page_after_task_changes_carries_counts(tmp_path):
+    with api(tmp_path / "team.sqlite3") as client:
+        for name in ("sender", "reader"):
+            assert enroll(client, name).status_code == 200
+        path = room(client)
+        confirm(client, "sender", path)
+        join(client, "reader", path)
+        confirm(client, "reader", path)
+        sender_id = get(client, "sender", "/members/me").json()["member_id"]
+        reader_scope = _scope(client, "reader", path)
+        baseline = _sync(client, "reader", path, reader_scope).json()
+
+        # 100 visible task changes fill page 1; page 2 scans only an invisible commit group
+        # (private task addressed exclusively to sender) to reach head.
+        for idx in range(100):
+            created = post(
+                client,
+                "sender",
+                f"{path}/tasks",
+                json={"client_task_id": f"vis-{idx}", "title": f"Visible {idx}"},
+            )
+            assert created.status_code == 200, created.text
+        hidden = post(
+            client,
+            "sender",
+            f"{path}/tasks",
+            json={
+                "client_task_id": "hidden-head",
+                "title": "Hidden at head",
+                "addressed_member_ids": [sender_id],
+            },
+        )
+        assert hidden.status_code == 200, hidden.text
+
+        first = _sync(
+            client, "reader", path, reader_scope, cursor=baseline["next_cursor"]
+        ).json()
+        assert first["has_more"] is True
+        assert any(change["collection"] == "tasks" for change in first["changes"])
+        assert "task_counts" not in first
+
+        head = _sync(client, "reader", path, reader_scope, cursor=first["next_cursor"]).json()
+        assert head["has_more"] is False
+        assert head["changes"] == []
+        assert head["task_counts"] == {
+            "open": 100,
+            "finished": 0,
+            "open_unaddressed": 100,
+            "finished_unaddressed": 0,
+        }
+
+        # An idle poll already at head still omits task_counts.
+        idle = _sync(client, "reader", path, reader_scope, cursor=head["next_cursor"]).json()
+        assert idle["has_more"] is False
         assert idle["changes"] == []
         assert "task_counts" not in idle
