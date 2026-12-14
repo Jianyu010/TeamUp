@@ -1216,9 +1216,10 @@ class BindingManager:
 
     def note_poll(self, session: Session) -> None:
         """Record an Agent's teamup_notifications call; a new poller is reported at once."""
-        was_polling = self.polling(session)
+        before = self.reachability(session)
         session.last_poll_at = asyncio.get_running_loop().time()
-        if not was_polling:
+        # Only a real change in the report renews the heartbeat early (#341 review F10).
+        if self.reachability(session) != before:
             session.reachability_changed.set()
 
     def _base_reachability(self, session: Session) -> dict:

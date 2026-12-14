@@ -408,8 +408,10 @@ class NoticeStore:
                     f"WHERE binding_scope = ? AND event_id > ? AND event_id <= ? "
                     f"AND room_id IS NOT NULL "
                     f"AND lower(room_id) NOT IN (SELECT value FROM json_each(?)) "
+                    # Only the newest rows can survive the cap, so never write more (F9).
+                    f"ORDER BY event_id DESC LIMIT ? "
                     f"ON CONFLICT (binding_scope, event_id) DO NOTHING",
-                    (scope, after, through, rooms_json),
+                    (scope, after, through, rooms_json, _WITHHELD_KEPT),
                 )
             self._db.execute(
                 "DELETE FROM withheld_notices WHERE binding_scope = ? AND event_id < ("

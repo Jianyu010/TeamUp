@@ -711,3 +711,18 @@ def test_the_withheld_cap_never_drops_a_genuine_late_arrival(tmp_path, monkeypat
             assert notices._db.execute("SELECT COUNT(*) FROM withheld_notices").fetchone()[0] == 2
 
     asyncio.run(scenario())
+
+
+def test_a_read_that_changes_no_report_does_not_renew_the_heartbeat(tmp_path):
+    """#341 review F10: a sender-restricted session's reads never mark reachability changed."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [SENDER])
+            for _ in range(2):
+                session.reachability_changed.clear()
+                console.bindings.note_poll(session)
+                assert not session.reachability_changed.is_set()
+
+    asyncio.run(scenario())
