@@ -1629,9 +1629,10 @@ async function refreshVersions() {
     } else if (result.server_state === "cached" && typeof result.server_version === "string" && result.server_version) {
       lastServerVersion = result.server_version;
       get("server-version").textContent = lastServerVersion;
-    } else if (lastServerVersion !== null) {
-      get("server-version").textContent = lastServerVersion;
     } else {
+      // The Client answered without a version: it already applied the server-profile and
+      // generation scope, so never mask that answer with a value from another scope.
+      lastServerVersion = null;
       get("server-version").textContent = result.server_state === "unavailable" ? "Unavailable" : "Unknown";
     }
   } catch (error) {
