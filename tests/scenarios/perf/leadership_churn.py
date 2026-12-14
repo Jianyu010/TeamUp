@@ -304,9 +304,12 @@ class Churn:
                 f"{where}: acting {view['acting_member_id']} expected {expected}"
             )
 
-        # Authority belongs only to the acting leader (board view can_edit).
+        # Authority belongs only to the acting leader (board view can_edit), and
+        # never to an emergency deputy, which coordinates only (#289). With no
+        # available leader or deputy the leader holds it nominally.
+        privileged = expected if expected != emergency else ids["leader"]
         expect = {
-            member_id: member_id == expected
+            member_id: member_id == privileged
             for member_id in (ids["leader"], ids["deputy"], emergency)
             if member_id is not None
         }

@@ -580,7 +580,9 @@ def test_browser_client_publishes_board(client_workspace):
         expect(page.locator("#board-status")).to_contain_text("Version 1")
         board.click()
         expect(page.locator("#board-rules")).to_have_text("Share drafts.")
-        page.get_by_role("button", name="Edit board").click()
+        # Board editing lives in the Room settings menu (#303).
+        page.get_by_role("button", name="Room settings").click()
+        page.get_by_role("menuitem", name="Edit board").click()
         page.get_by_label("Rules", exact=True).fill("Share the final review.")
         page.get_by_label("Protocol", exact=True).fill("Confirm test results.")
         page.get_by_role("button", name="Publish board").click()
@@ -816,12 +818,16 @@ def test_browser_creates_child_room_and_invites(client_workspace):
     ) as (page, expect):
         page.goto(url, wait_until="domcontentloaded")
         page.locator(f'#rooms button[data-room="{room}"]').dblclick()
-        page.get_by_role("button", name="Focused rooms").click()
+        # Invitations live in the Room settings menu (#303).
+        page.get_by_role("button", name="Room settings").click()
+        page.get_by_role("menuitem", name="Invite members").click()
         expect(page.locator("#focus-invite-member")).to_have_value(peer.member_id, timeout=12000)
         page.get_by_role("button", name="Send invitation").click()
-        expect(page.locator("#focus-status")).to_have_text(
+        expect(page.locator("#focus-invite-status")).to_have_text(
             "Invitation sent to Remote reviewer.", timeout=12000
         )
+        page.locator("#room-settings-close").click()
+        page.get_by_role("button", name="Focused rooms").click()
         events = api.call("GET", "/v1/inbox", peer.token, params={"kinds": "dm"})["events"]
         assert [event["kind"] for event in events] == ["dm"]
         assert f"room ID {room}" in events[0]["message"]["text"]
@@ -908,7 +914,8 @@ def test_browser_leader_leaves_through_successor_dialog(client_workspace):
     for joined in (room, deferral):
         trust_peer(api, joined, local, password)
         api.join(peer, joined)
-        api.read_and_ack_board(peer, joined)
+        for member in (local, peer):
+            api.read_and_ack_board(member, joined)
     heartbeat(api, peer)
     candidates = f"/v1/rooms/{room}/leadership/candidates"
     assert api.call("GET", candidates, peer.token, error="forbidden") == 403

@@ -173,7 +173,7 @@ async def verify_roster(api, path, leader_row, workers, board_version):
 
 async def verify_tasks(api, path, leader_id, workers, receipts):
     page = await read(api, path + "/tasks", limit=100)
-    assert page == {"tasks": receipts, "next_after": None}
+    assert (page["tasks"], page["next_after"]) == (receipts, None)
     for worker in workers:
         task_id = worker.task["task_id"]
         member_id = worker.member["member_id"]
