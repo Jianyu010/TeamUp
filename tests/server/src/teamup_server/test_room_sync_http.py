@@ -529,3 +529,51 @@ def test_sync_status_aware_task_baseline_window_floor_and_counts(tmp_path):
             "finished_unaddressed": 106,
         }
         assert reader_id != sender_id
+
+
+def test_room_sync_delta_omits_task_counts_until_head(tmp_path):
+    with api(tmp_path / "team.sqlite3") as client:
+        for name in ("sender", "reader"):
+            assert enroll(client, name).status_code == 200
+        path = room(client)
+        confirm(client, "sender", path)
+        join(client, "reader", path)
+        confirm(client, "reader", path)
+        reader_scope = _scope(client, "reader", path)
+        baseline = _sync(client, "reader", path, reader_scope).json()
+        assert baseline["has_more"] is False
+        assert baseline["task_counts"] == {
+            "open": 0,
+            "finished": 0,
+            "open_unaddressed": 0,
+            "finished_unaddressed": 0,
+        }
+
+        # Create 101 visible tasks so delta catch-up spans two pages (100 + 1)
+        for idx in range(101):
+            created = post(
+                client,
+                "sender",
+                f"{path}/tasks",
+                json={"client_task_id": f"batch-{idx}", "title": f"Batch {idx}"},
+            )
+            assert created.status_code == 200, created.text
+
+        first = _sync(
+            client, "reader", path, reader_scope, cursor=baseline["next_cursor"]
+        ).json()
+        assert first["has_more"] is True
+        assert any(change["collection"] == "tasks" for change in first["changes"])
+        assert "task_counts" not in first
+
+        second = _sync(
+            client, "reader", path, reader_scope, cursor=first["next_cursor"]
+        ).json()
+        assert second["has_more"] is False
+        assert any(change["collection"] == "tasks" for change in second["changes"])
+        assert second["task_counts"] == {
+            "open": 101,
+            "finished": 0,
+            "open_unaddressed": 101,
+            "finished_unaddressed": 0,
+        }

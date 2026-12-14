@@ -7819,13 +7819,14 @@ class Collaboration:
                 raise CollaborationError("sync_reset_required")
             through, touched = room_change_page(connection, room_id, position, head)
             changes = self._sync_delta(connection, room_id, member_id, room, touched)
+            has_more = through < head
             response = {
                 **result,
                 "next_cursor": encode_cursor(key, through),
-                "has_more": through < head,
+                "has_more": has_more,
                 "changes": changes,
             }
-            if any(change["collection"] == "tasks" for change in changes):
+            if not has_more and any(change["collection"] == "tasks" for change in changes):
                 response["task_counts"] = self._task_counts(connection, room_id, member_id)
             return response
 
@@ -7837,6 +7838,7 @@ class Collaboration:
     def _task_counts(
         connection: sqlite3.Connection, room_id: str, member_id: str
     ) -> dict[str, int]:
+        # Visibility predicate matches _VISIBLE_TASK (creator, unaddressed, or addressee).
         row = connection.execute(
             """
             SELECT

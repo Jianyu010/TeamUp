@@ -269,6 +269,7 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
     // Scroll to bottom -> loads page 2 (#20..#11 excluding #15)
     const list = elements.get("task-lanes").querySelector(".task-list");
     assert.ok(list);
+    list.scrollTop = 420;
     list.dispatch("scroll");
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(list.querySelectorAll(".task-card").length, 59);
@@ -276,11 +277,12 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
     // Now older task #15 (inside the already-loaded #70..#11 range) finishes!
     finishedNums.push(15);
 
-    // Next refresh without re-entering Finished view reloads and includes #15
+    // Next refresh without re-entering Finished view reloads, includes #15, and preserves scrollTop
     await panel.refresh({force: true});
     const updatedList = elements.get("task-lanes").querySelector(".task-list");
     const keys = updatedList.querySelectorAll("[data-task-key]").map((el) => el.dataset.taskKey);
     assert.equal(updatedList.querySelectorAll(".task-card").length, 60);
+    assert.equal(updatedList.scrollTop, 420);
     assert.ok(
       keys.includes("Finished:task-15"),
       "expected late-finished task #15 to appear after refresh without re-entry",

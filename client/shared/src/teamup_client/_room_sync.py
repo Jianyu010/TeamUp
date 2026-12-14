@@ -340,10 +340,14 @@ def _page_records(
             }
     status_aware = bool(task_cov.get("status_aware"))
     parsed_counts = _parse_task_counts(response)
+    has_task_changes = any(
+        isinstance(change, dict) and change.get("collection") == "tasks"
+        for change in values
+    )
     task_counts = (
         parsed_counts
         if parsed_counts is not None
-        else (None if baseline else old_metadata.get("task_counts"))
+        else (None if baseline or has_task_changes else old_metadata.get("task_counts"))
     )
     rows = (
         {}
