@@ -99,10 +99,10 @@ def wake_readiness(
 ) -> dict:
     """Name the first reason the heartbeat ``report`` is not ``ready`` (mcp-client-v1.md#wake-readiness)."""
     state = report["state"]
-    if state == "ready":
-        blocker = None
-    elif not wake_connected:
+    if not wake_connected:
         blocker = "wake_disconnected"
+    elif state == "ready":
+        blocker = None
     elif state == "disabled":
         blocker = "no_wake_grant" if permission is None else "no_permitted_rooms"
     else:

@@ -423,3 +423,10 @@ def test_wake_readiness_names_each_non_grant_blocker(state, blocker):
     assert readiness == {
         "state": state, "rooms": [ROOM], "blocker": blocker, "action": BLOCKER_ACTIONS[blocker],
     }
+
+
+def test_wake_flag_off_is_the_blocker_even_if_a_report_reads_ready():
+    from teamup_client._reachability import wake_readiness
+
+    readiness = wake_readiness(report("ready"), wake_connected=False, permission=None)
+    assert readiness["blocker"] == "wake_disconnected"

@@ -668,27 +668,34 @@ class NoticeStore:
         arrived = added or bool(reset.rowcount)
         return arrived, arrived or dispatch_changed
 
-    def requeue_not_allowed(self, scope, epoch, admits, limit=500):
+    def requeue_not_allowed(self, scope, epoch, admits, batch=500):
         """Return unhandled `not_allowed` mentions the current policy admits to `waiting`.
 
         `not_allowed` is not final (mcp-client-v1.md#replaying-not_allowed-mentions).
-        A mention handled on the Server stays as it is, so it is never replayed.
+        Pages past rows that stay denied so a later admitted mention is never starved.
+        A mention handled on the Server stays as it is, so it is never replayed. DM and
+        room control notices live in their own tables and are not touched here.
         """
-        rows = self._db.execute(
-            """SELECT event_id, room_id, message_id, sender_member_id FROM notices
-               WHERE binding_scope = ? AND delivery_epoch = ?
-                 AND harness_state = 'not_allowed' AND completed_on_server = 0
-               ORDER BY event_id LIMIT ?""",
-            (scope, epoch, limit),
-        ).fetchall()
-        admitted = [
-            event_id
-            for event_id, room_id, message_id, sender in rows
-            if admits({
-                "event_id": event_id, "room_id": room_id,
-                "message_id": message_id, "sender_member_id": sender,
-            })
-        ]
+        admitted, after = [], 0
+        while True:
+            rows = self._db.execute(
+                """SELECT event_id, room_id, message_id, sender_member_id FROM notices
+                   WHERE binding_scope = ? AND delivery_epoch = ? AND event_id > ?
+                     AND harness_state = 'not_allowed' AND completed_on_server = 0
+                   ORDER BY event_id LIMIT ?""",
+                (scope, epoch, after, batch),
+            ).fetchall()
+            admitted.extend(
+                event_id
+                for event_id, room_id, message_id, sender in rows
+                if admits({
+                    "event_id": event_id, "room_id": room_id,
+                    "message_id": message_id, "sender_member_id": sender,
+                })
+            )
+            if len(rows) < batch:
+                break
+            after = rows[-1][0]
         if not admitted:
             return False
         with self._db:

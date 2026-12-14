@@ -594,3 +594,29 @@ def test_not_allowed_mentions_replay_once_a_grant_arrives_unless_already_handled
                 await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_requeue_pages_past_denied_mentions_and_leaves_dms_alone(tmp_path):
+    """Review of #339: a denied backlog cannot starve a later admitted mention."""
+    with open_store(tmp_path / "teamup.sock") as notices:
+        for event_id in range(1, 8):
+            room = OTHER if event_id < 7 else ROOM
+            notices.record("scope", {**NOTICE, "event_id": event_id, "message_id": event_id, "room_id": room})
+            notices.set_harness_state("scope", event_id, "not_allowed", epoch=1)
+        notices.record("scope", {**DM_NOTICE, "event_id": 8}, deliver_dm=True)
+        notices.set_harness_state("scope", 8, "not_allowed", epoch=1, kind="dm")
+        seen = []
+
+        def admits(notice):
+            seen.append(notice["event_id"])
+            return notice["room_id"] == ROOM
+
+        # Batches of 2 put the admitted mention in the fourth page.
+        assert notices.requeue_not_allowed("scope", 1, admits, batch=2)
+        assert seen == [1, 2, 3, 4, 5, 6, 7]
+        assert [row["event_id"] for row in notices.undecided("scope", epoch=1)] == [7]
+        dm_state = notices._db.execute(
+            "SELECT harness_state FROM dm_notices WHERE binding_scope = ? AND event_id = 8",
+            ("scope",),
+        ).fetchone()[0]
+        assert dm_state == "not_allowed"
