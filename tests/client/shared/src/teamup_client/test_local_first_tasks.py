@@ -157,8 +157,8 @@ def test_room_sync_window_floor_contiguity_with_outlier_late_finished_task(tmp_p
                     "tasks": older,
                     "next_after": None,
                     "next_before": older[-1]["task_number"] if older and older[-1]["task_number"] > 1 else None,
-                    "total_count": 151,
-                    "unaddressed_count": 151,
+                    "total_count": None,
+                    "unaddressed_count": None,
                 }
             raise AssertionError(f"Unexpected request {method} {path}")
 
@@ -219,6 +219,8 @@ def test_room_sync_window_floor_contiguity_with_outlier_late_finished_task(tmp_p
             p3 = await reader.tasks(ROOM, "finished", order="desc", before=101, limit=50)
             assert p3["freshness"] == "live"
             assert p3["tasks"][0]["task_number"] == "100"
+            assert p3["total_count"] == 50
+            assert p3["total_count_exact"] is False
             assert len(task_http_calls) == 1
             assert task_http_calls[0]["before"] == 101
 

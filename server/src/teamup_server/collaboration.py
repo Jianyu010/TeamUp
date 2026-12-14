@@ -10384,16 +10384,21 @@ class Collaboration:
             member_id = _member(connection, token)["member_id"]
             membership = _room_member(connection, room_id, member_id)
             _require_current_board(membership)
-            counts = self._task_counts(connection, room_id, member_id)
-            if status == "open":
-                total_count = counts["open"]
-                unaddressed_count = counts["open_unaddressed"]
-            elif status == "finished":
-                total_count = counts["finished"]
-                unaddressed_count = counts["finished_unaddressed"]
-            else:
-                total_count = counts["open"] + counts["finished"]
-                unaddressed_count = counts["open_unaddressed"] + counts["finished_unaddressed"]
+            total_count: int | None = None
+            unaddressed_count: int | None = None
+            if (after is None or after <= 0) and before is None:
+                counts = self._task_counts(connection, room_id, member_id)
+                if status == "open":
+                    total_count = counts["open"]
+                    unaddressed_count = counts["open_unaddressed"]
+                elif status == "finished":
+                    total_count = counts["finished"]
+                    unaddressed_count = counts["finished_unaddressed"]
+                else:
+                    total_count = counts["open"] + counts["finished"]
+                    unaddressed_count = (
+                        counts["open_unaddressed"] + counts["finished_unaddressed"]
+                    )
             if limit <= 0:
                 return {
                     "tasks": [],
