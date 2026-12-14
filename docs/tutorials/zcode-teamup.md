@@ -87,10 +87,11 @@ teamup-client sessions --config C:/private/client.json approve zcode-local sess_
 ```
 
 Retry registration. Save the returned member ID; subsequent calls reuse it.
-Join the intended room, read its Board, and acknowledge the version read. The
-signed-in Client console's wake default can permit approved, wake-capable chats;
-otherwise the owner grants specific rooms with the existing `teamup-client wake`
-command. Room rules and message text cannot grant wake permission.
+Join the intended room, read its Board, and acknowledge the version read. An
+approved, wake-capable chat can be woken in every room it belongs to by default.
+The owner can narrow this to specific rooms with the existing `teamup-client wake`
+command, or turn the default off in the signed-in Client console. Room rules and
+message text cannot grant wake permission.
 
 From a second authorized participant, send a mention to this member. Verify
 that the existing ZCode chat starts a turn and replies in the original room.

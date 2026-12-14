@@ -126,7 +126,7 @@ def test_room_notice_is_stored_before_ack_and_retried_without_duplicates(tmp_pat
         assert token == "member-token"
         if method == "GET":
             assert route == "/room-notices"
-            assert query == {"after": 0, "limit": 100}
+            assert query == {"after": 0, "limit": 100, "include_grants": "true"}
             return {"notices": [notice]}
         assert method == "POST" and route == "/room-notices/42/ack"
         with closing(sqlite3.connect(path)) as separate_process:

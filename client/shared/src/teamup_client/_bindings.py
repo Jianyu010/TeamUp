@@ -28,7 +28,7 @@ from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
-from ._reachability import WakeOutcomes, reachability_report
+from ._reachability import WakeOutcomes, reachability_report, wake_readiness
 from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
@@ -1084,9 +1084,31 @@ class BindingManager:
             member_id=session.member_id,
         )
         if allowed is None:
-            return self._signed_in_console and self._notices.console_wake_enabled()
+            return self._notices.console_wake_enabled()
         return notice["room_id"] in allowed["rooms"] and (
             not allowed["senders"] or notice["sender_member_id"] in allowed["senders"]
+        )
+
+    def wake_policy_key(self, identity: tuple[str, str]) -> tuple:
+        """Everything room-mention `wake_allowed` reads, so callers can skip rechecks."""
+        session = self.sessions.get(identity)
+        if session is None:
+            return (None,)
+        return (
+            self.suspended(session),
+            session.unbound,
+            session.displaced_info is not None,
+            session.wake_connected,
+            session.identity_ready.is_set(),
+            self.wake_supported(session),
+            session.member_id,
+            json.dumps(
+                self._notices.wake(
+                    *identity, server_url=self.state_profile, member_id=session.member_id,
+                ),
+                sort_keys=True,
+            ),
+            self._notices.console_wake_enabled(),
         )
 
     def catch_up_permitted(
@@ -1108,7 +1130,7 @@ class BindingManager:
             member_id=session.member_id,
         )
         if allowed is None:
-            return self._signed_in_console and self._notices.console_wake_enabled()
+            return self._notices.console_wake_enabled()
         return room_id in allowed["rooms"] and not allowed["senders"]
 
     def wake_target(self, identity: tuple[str, str]) -> WakeTarget | None:
@@ -1149,11 +1171,22 @@ class BindingManager:
                 server_url=self.state_profile,
                 member_id=session.member_id,
             ),
-            default_enabled=self._signed_in_console
-            and self._notices.console_wake_enabled(),
+            default_enabled=self._notices.console_wake_enabled(),
             driver_attached=lease is not None
             and self._drivers.get(lease.kind) is not None,
             failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
+        )
+
+    def wake_readiness(self, session: Session) -> dict:
+        """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
+        return wake_readiness(
+            self.reachability(session),
+            wake_connected=session.wake_connected,
+            permission=self._notices.wake(
+                *session.identity,
+                server_url=self.state_profile,
+                member_id=session.member_id,
+            ),
         )
 
     # Swappable Member & Wake Binding Operations ----------------------------
@@ -1249,6 +1282,9 @@ class BindingManager:
             "bound_member": bound_member,
             "wake_connected": bool(bound_member is not None and session.wake_connected),
             "wake_capable": self.wake_supported(session),
+            "wake_readiness": (
+                self.wake_readiness(session) if state == "bound" else None
+            ),
             "displaced_by": session.displaced_info,
             "account_members": account_members,
             "account_members_status": account_members_status,
@@ -1658,6 +1694,8 @@ class BindingManager:
                 wake_connected=connected,
             )
             self._transition(session, "verified" if connected else "wake_changed")
+            if connected:
+                return {**receipt, "wake_readiness": self.wake_readiness(session)}
             return receipt
 
     @staticmethod
@@ -1763,8 +1801,43 @@ class BindingManager:
             server_url=self.state_profile,
             member_id=session.member_id,
         )
+        if session.member_id is not None:
+            self._notices.mark_owner_wake_change(
+                self.state_profile, session.member_id, session.scope
+            )
         self._transition(session, "wake_changed")
         return {"rooms": sorted(rooms), "senders": sorted(senders)}
+
+    def grant_room_wake(self, identity: tuple[str, str], room_id: str, event_id: int) -> bool:
+        """Grant one room on a room-responsibility event (mcp-client-v1.md#automatic-room-wake-grants).
+
+        Uses the owner grant's store and its capability rule; never touches the wake flag.
+        """
+        session = self.sessions.get(identity)
+        if (
+            session is None
+            or session.member_id is None
+            or self.suspended(session)
+            or session.unbound
+            or session.displaced_info is not None
+            or session.inconsistent
+            or not session.identity_ready.is_set()
+            or not self.wake_supported(session)
+        ):
+            return False
+        try:
+            self.require_approved(session)
+        except ClientError:
+            return False
+        changed = self._notices.grant_room_wake(
+            self.state_profile,
+            session.member_id,
+            room_id,
+            event_id,
+        )
+        if changed:
+            self._transition(session, "wake_changed")
+        return changed
 
     def set_dm_wake_permissions(self, session: Session, senders: list[str]) -> dict:
         self.require_approved(session)

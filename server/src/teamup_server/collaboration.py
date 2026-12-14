@@ -725,6 +725,52 @@ def _member_reachable(
     )
 
 
+_GRANT_ROOM_WAKE = (
+    "Ask your owner to grant wake for this room in the TeamUp console or with "
+    "teamup-client wake --room {room_id}"
+)
+_DEAF_REASONS = {
+    "disabled": (
+        "wake is turned off for this session or its wake permission admits no rooms",
+        _GRANT_ROOM_WAKE,
+    ),
+    "excluded": ("this room is not in the session's wake permission", _GRANT_ROOM_WAKE),
+    "no_driver": (
+        "nothing is attached that TeamUp could wake",
+        "Reopen or resume the harness session so its TeamUp plugin reattaches",
+    ),
+    "restricted": (
+        "wake admits only selected senders, so TeamUp notices cannot start a turn",
+        "Ask your owner to remove the sender restriction for this room",
+    ),
+    "failing": (
+        "the last 3 wake attempts failed",
+        "Check that the harness session is running and can accept input",
+    ),
+}
+
+
+def _deaf_reason(
+    connection: sqlite3.Connection, member_id: str, room_id: str
+) -> tuple[str, str]:
+    """The first blocker in the member's stored report and the action that clears it.
+
+    Order and wording follow leadership.md#deaf-leader. Only called for a deaf member,
+    whose report is current and not reachable in the room.
+    """
+    row = connection.execute(
+        "SELECT reachability FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+    ).fetchone()
+    report = json.loads(row[0]) if row is not None and row[0] is not None else {}
+    state, rooms = report.get("state"), report.get("rooms")
+    if state != "disabled" and isinstance(rooms, list) and room_id.lower() not in {
+        room.lower() for room in rooms
+    }:
+        state = "excluded"
+    blocker, action = _DEAF_REASONS.get(str(state), _DEAF_REASONS["disabled"])
+    return blocker, action.format(room_id=room_id)
+
+
 def _auth_preview_v3(connection: sqlite3.Connection) -> bool:
     """Disambiguate the two v3 drafts by their table columns.
 
@@ -2338,6 +2384,18 @@ class Collaboration:
                 row["name"] for row in connection.execute("PRAGMA table_info(room_control_notices)")
             }:
                 connection.execute("ALTER TABLE room_control_notices ADD COLUMN detail TEXT")
+            # A room_joined grant notice lives only as long as its membership, so rows that
+            # readers without include_grants never acknowledge stay bounded (review F7).
+            connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS room_joined_notice_ends_with_membership
+                AFTER DELETE ON room_members BEGIN
+                    DELETE FROM room_control_notices
+                    WHERE member_id = OLD.member_id AND room_id = OLD.room_id
+                        AND kind = 'room_joined';
+                END
+                """
+            )
             self._liveness.initialize(connection)
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
@@ -5417,12 +5475,14 @@ class Collaboration:
     ) -> dict:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
-            return self._insert_room(
+            result = self._insert_room(
                 connection, member_id, name, rules, protocol, history_policy, self._now_datetime(),
                 visibility=visibility,
                 retention_choice=retention_choice,
                 retention_approval_id=retention_approval_id,
             )
+        self._notify([member_id])  # The creator has a room_joined notice.
+        return result
 
     def _insert_room(
         self, connection: sqlite3.Connection, member_id: str, name: str, rules: str | None,
@@ -5533,6 +5593,7 @@ class Collaboration:
         )
         if initial_leader is not None:
             self._record_leadership_change(connection, room_id, None, initial_leader, "created", 1, member_id)
+        self._add_room_joined_notice(connection, member_id, room_id, None)
         result = {
             "room_id": room_id,
             "name": name,
@@ -5606,7 +5667,8 @@ class Collaboration:
                 connection, parent_room_id, "child_created", actor=member_id, subject=member_id,
                 detail={"child_room_id": room["room_id"], "expires_at": child["expires_at"]},
             )
-            return {**room, **child}
+        self._notify([member_id])  # The creator has a room_joined notice.
+        return {**room, **child}
 
     def list_child_rooms(self, token: str, room_id: str, after: str | None, limit: int) -> dict:
         if not 1 <= limit <= 100:
@@ -6131,6 +6193,14 @@ class Collaboration:
             updated["leadership_epoch"], source=source,
             actor=leader if source == "appointed" else None,
         )
+        if deputy is not None:
+            # The recipient's Client grants room wake on this notice (mcp-client-v1.md).
+            self._add_room_notice(
+                connection, deputy, room_id, "deputy_assigned",
+                f"You are now the deputy of room {room_id}. You act for the leader only while "
+                "the leader is unavailable; read its Board and review open tasks.",
+            )
+            visible.append(deputy)
         if not chat:
             return updated
         if deputy is None:
@@ -6239,11 +6309,13 @@ class Collaboration:
                 detail={"since": _rfc3339(_EPOCH + timedelta(microseconds=now)), "grace_until": until},
             )
             minutes = grace // 60_000_000
+            blocker, action = _deaf_reason(connection, leader, room_id)
             self._add_room_notice(
                 connection, leader, room_id, "leadership_at_risk",
-                f"Wake is not available for this session in room {room_id}, so TeamUp cannot "
-                f"reach you as its leader. Enable wake for this room or attach the harness "
-                f"within {minutes} minutes, or TeamUp will pass leadership on.",
+                f"TeamUp cannot wake you as leader of room {room_id}: {blocker}. "
+                f"{action} within {minutes} minutes, or TeamUp will pass leadership on. "
+                f"teamup_connect_wake alone does not grant room wake permission; "
+                f"teamup_binding_status reports wake_readiness.",
                 leadership_epoch=state["leadership_epoch"],
             )
             notified.append(leader)
@@ -7499,6 +7571,7 @@ class Collaboration:
                     },
                     now_text,
                 )
+
             joined = connection.execute(
                 """
                 INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
@@ -7507,6 +7580,9 @@ class Collaboration:
                 """,
                 (room_id, member_id, room_id, uuid4().hex),
             )
+            if joined.rowcount or consumed_invitation_id is not None:
+                self._add_room_joined_notice(connection, member_id, room_id, consumed_invitation_id)
+                notified.add(member_id)
             if joined.rowcount:
                 connection.execute(
                     "UPDATE room_leadership SET next_check_at = ? WHERE room_id = ? AND leader_member_id IS NULL",
@@ -11256,7 +11332,24 @@ class Collaboration:
         )
         return notice_id
 
-    def room_notices(self, token: str, after: int = 0, limit: int = 50) -> dict:
+    def _add_room_joined_notice(
+        self, connection: sqlite3.Connection, member_id: str, room_id: str,
+        invitation_id: str | None,
+    ) -> None:
+        """A new membership: the member's Client grants room wake on it (mcp-client-v1.md).
+        Only readers that pass ``include_grants`` see it; it replaces any earlier one."""
+        connection.execute(
+            "DELETE FROM room_control_notices WHERE member_id = ? AND room_id = ? AND kind = 'room_joined'",
+            (member_id, room_id),
+        )
+        self._add_room_notice(
+            connection, member_id, room_id, "room_joined", f"You joined room {room_id}.",
+            detail=None if invitation_id is None else {"invitation_id": invitation_id},
+        )
+
+    def room_notices(
+        self, token: str, after: int = 0, limit: int = 50, *, include_grants: bool = False,
+    ) -> dict:
         """Page the recipient's unacknowledged notices that are still actionable.
 
         A leadership notice stays actionable only for its current epoch and
@@ -11277,6 +11370,7 @@ class Collaboration:
                 LEFT JOIN room_leadership AS l ON l.room_id = n.room_id
                 LEFT JOIN child_rooms AS c ON c.room_id = n.room_id
                 WHERE n.member_id = ? AND n.acknowledged = 0 AND n.notice_id > ?
+                    AND (? OR n.kind != 'room_joined')
                     AND (
                         n.kind = 'private_room_closed'
                         OR (
@@ -11302,7 +11396,7 @@ class Collaboration:
                     )
                 ORDER BY n.notice_id LIMIT ?
                 """,
-                (member_id, after, now, now, limit),
+                (member_id, after, include_grants, now, now, limit),
             )
             notices = []
             for row in rows:

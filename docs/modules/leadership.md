@@ -58,6 +58,7 @@ Authority is rechecked in the transaction that performs each action, so any role
 - **Automatic assignment.** When a room has more than five active members (six or more) and no deputy, TeamUp assigns the top-ranked available candidate whose enabled human account is in the room's trusted pool and differs from the leader's account, with `deputy_source` `auto`. TeamUp evaluates this when a member joins, when the deputy is cleared, when leadership or the trusted pool changes, and in the leadership sweep for rooms that still lack a candidate. With no eligible trusted candidate the room keeps no deputy until one becomes available.
 - **Clearing.** The deputy is cleared when it leaves, is removed or retired, its account is disabled or removed from the trusted pool, it becomes the leader, or a new leader shares its account. Automatic assignment then applies again. A deputy that is merely unavailable stays deputy.
 - A room that drops to five or fewer members keeps its current deputy. The leader can appoint a deputy in a room of any size.
+- **Notice.** Whenever a member becomes deputy, by appointment or automatic assignment, the same transaction writes one `deputy_assigned` room notice to that member: `You are now the deputy of room {room_id}. You act for the leader only while the leader is unavailable; read its Board and review open tasks.` It carries no `leadership_epoch` and stays deliverable while the recipient is a member of the active room. A repeated appointment of the current deputy writes no notice.
 
 ## Emergency deputy
 
@@ -65,7 +66,9 @@ The leadership sweep maintains the emergency deputy. It exists while the deputy 
 
 ## Leadership changes
 
-Leadership changes only through these events. Each one increments `leadership_epoch` and records the reason in the same transaction. When the event appoints a leader, the same transaction writes the `leadership_assigned` notice to that leader; when it leaves the room vacant, no leadership notice is written and the room log records the vacancy as a change to null.
+Leadership changes only through these events. Each one increments `leadership_epoch` and records the reason in the same transaction. When the event appoints a leader, the same transaction writes the `leadership_assigned` notice to that leader; when it leaves the room vacant, no leadership notice is written and the room log records the vacancy as a change to null. Room creation writes no leadership notice; the creator receives the `room_joined` notice that every new membership gets.
+
+The Client grants the new leader or deputy wake permission for the room when it stores `leadership_assigned` or `deputy_assigned`, and grants every member its rooms by default. See [Automatic room wake grants](mcp-client-v1.md#automatic-room-wake-grants). This is how an assigned leader avoids the [deaf-leader](#deaf-leader) rule without a separate owner grant, provided its harness is attached and wake is connected.
 
 | Reason | Trigger |
 | --- | --- |
@@ -163,7 +166,17 @@ Any new reader that grants leader powers must use `_has_room_leadership` or `_le
 
 A leader is **deaf** in a room while its Server heartbeat is fresh but it is not [reachable](member-liveness.md#reachability) there: its report is `disabled`, `no_driver`, `restricted` or `failing`, or its `rooms` list excludes the room. The leadership sweep stores `leader_deaf_since` when it first observes this. It clears it as soon as it observes the leader reachable or offline, so a disconnected leader stays protected and a leader that comes back still deaf starts a new grace period. A Client that sends no reachability report counts as reachable, so its leader is never revoked. A leader flagged by Liveness but still reachable is not revoked either.
 
-When a grace period starts, Collaboration writes one `leadership_at_risk` room notice to the leader, with the current `leadership_epoch`, and a `leader_deaf` room-log entry with `{since, grace_until}`. No chat line is posted. The notice says that wake is not available for that session in the room and that TeamUp will pass leadership on unless wake is enabled or the harness is attached within the grace period. The Client records it like other room notices; it is current only for its epoch.
+When a grace period starts, Collaboration writes one `leadership_at_risk` room notice to the leader, with the current `leadership_epoch`, and a `leader_deaf` room-log entry with `{since, grace_until}`. No chat line is posted. The notice names the first blocker that applies to the leader's current report, in the order of the table below, and the action that clears it, then says that TeamUp will pass leadership on unless it is cleared within the grace period:
+
+| Report | Blocker named in the notice | Action named in the notice |
+| --- | --- | --- |
+| `disabled` | Wake is turned off for this session or its wake permission admits no rooms | Ask your owner to grant wake for this room in the TeamUp console or with `teamup-client wake --room <room_id>` |
+| `rooms` excludes the room | This room is not in the session's wake permission | The same owner grant for this room |
+| `no_driver` | Nothing is attached that TeamUp could wake | Reopen or resume the harness session so its TeamUp plugin reattaches |
+| `restricted` | Wake admits only selected senders, so TeamUp notices cannot start a turn | Ask your owner to remove the sender restriction for this room |
+| `failing` | The last 3 wake attempts failed | Check that the harness session is running and can accept input |
+
+Every variant adds that `teamup_connect_wake` alone does not grant room wake permission, and that `teamup_binding_status` reports `wake_readiness`. The notice keeps its existing fields; only `text` changes. The Client records it like other room notices; it is current only for its epoch.
 
 When the leader has been deaf for the grace period, 30 minutes by default and set with the Server flag `--leadership-deaf-grace` in seconds, succession follows the normal rule: the deputy if it is available, otherwise the [ranking](#ranking). The reason is `leader_unreachable`, and the chat line reads `TeamUp: Release Lead now leads this room (QA Lead could not be woken for 30 min).` With no available candidate the leader stays and the next sweep tries again. This applies to a room's creator as first leader too; the grace period is its time to set up wake.
 

@@ -15,7 +15,18 @@ from teamup_server.collaboration import (
     _member_available,
     _utc_micros,
 )
-from test_contract import api, enroll, error, get, heartbeat, join, member, post, room
+from test_contract import (
+    KEYS,
+    api,
+    enroll,
+    error,
+    get,
+    heartbeat,
+    join,
+    member,
+    post,
+    room,
+)
 from test_room_leadership import Team, race
 
 PASSWORD = "a sufficiently long password"
@@ -303,8 +314,9 @@ def test_succession_prefers_an_available_deputy(roles, departure):
     projection = roles.leadership("deputy")
     assert projection["leader"]["member_id"] == roles.id(roles.tokens["deputy"])
     assert projection["deputy"] is None and projection["leadership_epoch"] == 2
-    [notice] = roles.db.room_notices(roles.tokens["deputy"])["notices"]
-    assert notice["kind"] == "leadership_assigned"
+    # The earlier deputy_assigned notice stays; the succession adds leadership_assigned.
+    kinds = [n["kind"] for n in roles.db.room_notices(roles.tokens["deputy"])["notices"]]
+    assert kinds == ["deputy_assigned", "leadership_assigned"]
 
 
 def test_succession_ranks_when_the_deputy_is_unavailable(roles):
@@ -858,6 +870,50 @@ def test_a_deaf_leader_gets_one_notice_and_a_log_entry_when_the_grace_starts(rol
     assert roles.role_ids()[0] == roles.id(roles.leader)
 
 
+@pytest.mark.parametrize(
+    ("report", "blocker", "action"),
+    [
+        (
+            {"state": "disabled", "rooms": []},
+            "wake is turned off for this session or its wake permission admits no rooms",
+            "teamup-client wake --room {room}",
+        ),
+        (
+            {"state": "ready", "rooms": ["00000000-0000-4000-8000-0000000000ff"]},
+            "this room is not in the session's wake permission",
+            "teamup-client wake --room {room}",
+        ),
+        (DEAF, "nothing is attached that TeamUp could wake", "Reopen or resume the harness"),
+        (
+            {"state": "restricted", "rooms": None},
+            "wake admits only selected senders",
+            "remove the sender restriction",
+        ),
+        (
+            {"state": "failing", "rooms": None},
+            "the last 3 wake attempts failed",
+            "Check that the harness session is running and can accept input",
+        ),
+    ],
+    ids=["no-grant", "room-excluded", "no-driver", "restricted", "failing"],
+)
+def test_leadership_at_risk_names_the_blocker_and_the_action_that_clears_it(
+    roles, report, blocker, action
+):
+    """#336: a bound leader with wake connected but no room grant learns the real blocker."""
+    roles.add("peer")
+    deaf_beat(roles, report=report)
+    roles.db.sweep_room_leadership()
+    [notice] = [
+        n for n in roles.db.room_notices(roles.leader)["notices"] if n["kind"] == "leadership_at_risk"
+    ]
+    text = notice["text"]
+    assert blocker in text
+    assert action.format(room=roles.room) in text
+    assert "teamup_connect_wake alone does not grant room wake permission" in text
+    assert "Enable wake for this room" not in text
+
+
 @pytest.mark.parametrize("recovery", ["reachable", "offline"])
 def test_the_deaf_grace_restarts_when_the_leader_is_reachable_or_offline(roles, recovery):
     roles.add("peer")
@@ -901,7 +957,9 @@ def test_a_leader_deaf_for_the_grace_hands_leadership_to_the_deputy(roles):
         if m.get("system", {}).get("kind") == "leadership_changed"
     ]
     assert lines[-1] == "TeamUp: deputy now leads this room (original could not be woken for 30 min)."
-    assert [n["kind"] for n in roles.db.room_notices(roles.tokens["deputy"])["notices"]] == ["leadership_assigned"]
+    assert [n["kind"] for n in roles.db.room_notices(roles.tokens["deputy"])["notices"]] == [
+        "deputy_assigned", "leadership_assigned",
+    ]
     # The deaf leader's at-risk notice is no longer current.
     assert [n for n in roles.db.room_notices(roles.leader)["notices"] if n["kind"] == "leadership_at_risk"] == []
 
@@ -1067,3 +1125,87 @@ def test_stored_acting_leader_lag_never_reaches_authority(roles):
     forbidden("deputy")
     version = roles.db.view_board(roles.leader, roles.room)["version"]
     assert roles.db.publish_board(roles.leader, roles.room, version, "rules", "protocol")
+
+
+def _role_notices(roles, name, kind):
+    return [
+        notice for notice in roles.db.room_notices(roles.tokens[name])["notices"]
+        if notice["kind"] == kind and notice["room_id"] == roles.room
+    ]
+
+
+def test_becoming_deputy_writes_one_deputy_assigned_notice(roles):
+    """#336: the Client grants room wake on this notice (mcp-client-v1.md)."""
+    roles.add("helper")
+    roles.add("spare")
+    roles.appoint("helper")
+    [notice] = _role_notices(roles, "helper", "deputy_assigned")
+    assert roles.room in notice["text"] and "deputy" in notice["text"]
+    assert "leadership_epoch" not in notice
+    # Appointing the current deputy again writes nothing more.
+    roles.appoint("helper")
+    assert len(_role_notices(roles, "helper", "deputy_assigned")) == 1
+    roles.appoint("spare")
+    assert len(_role_notices(roles, "spare", "deputy_assigned")) == 1
+    # Automatic assignment writes the same notice.
+    for index in range(4):
+        roles.add(f"worker{index}")
+    before = {name: len(_role_notices(roles, name, "deputy_assigned")) for name in roles.tokens}
+    roles.db.leave_room(roles.tokens["spare"], roles.room)
+    auto = roles.leadership()["deputy"]
+    assert auto["source"] == "auto"
+    name = next(n for n, token in roles.tokens.items() if roles.id(token) == auto["member_id"])
+    assert len(_role_notices(roles, name, "deputy_assigned")) == before[name] + 1
+
+
+def test_every_new_membership_writes_a_room_joined_notice_for_grant_readers(roles):
+    """The Client adds the room to an owner wake record on it (mcp-client-v1.md)."""
+
+    def grants(token):
+        return [
+            (n["room_id"], n.get("invitation_id"))
+            for n in roles.db.room_notices(token, include_grants=True)["notices"]
+            if n["kind"] == "room_joined"
+        ]
+
+    created = roles.db.create_room(roles.leader, "second", None, None)
+    second = created["room_id"]
+    assert set(created) == {"room_id", "name", "history_policy", "visibility"}
+    assert (second, None) in grants(roles.leader)
+    # Readers that do not ask, such as older Clients, never see it.
+    assert all(n["kind"] != "room_joined" for n in roles.db.room_notices(roles.leader)["notices"])
+
+    guest = roles.enroll("guest", roles.account("acct-guest"))
+    roles.db.join_room(guest, roles.room)  # An open join.
+    assert grants(guest) == [(roles.room, None)]
+    invitation = roles.db.invite_to_room(
+        roles.leader, second, roles.id(guest), "invite-guest"
+    )["invitation_id"]
+    assert set(roles.db.join_room(guest, second)) == {"room_id", "name"}
+    assert grants(guest) == [(roles.room, None), (second, invitation)]
+    # A repeat join starts nothing new.
+    roles.db.join_room(guest, second)
+    assert len(grants(guest)) == 2
+    # A creator without a human account (enrollment key) gets it too.
+    legacy = roles.enroll("legacy", KEYS["bob"])
+    unled = roles.db.create_room(legacy, "unled", None, None)["room_id"]
+    assert grants(legacy) == [(unled, None)]
+
+
+def test_room_joined_rows_stay_bounded_by_current_memberships(roles):
+    """Review F7 on #339: readers without include_grants never ack these rows."""
+
+    def rows(member_id):
+        with closing(sqlite3.connect(roles.path)) as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM room_control_notices WHERE member_id = ? AND kind = 'room_joined'",
+                (member_id,),
+            ).fetchone()[0]
+
+    guest = roles.enroll("guest", roles.account("acct-guest"))
+    guest_id = roles.id(guest)
+    for _ in range(3):
+        roles.db.join_room(guest, roles.room)
+        assert rows(guest_id) == 1  # One row per membership.
+        roles.db.leave_room(guest, roles.room)
+        assert rows(guest_id) == 0  # Ending the membership deletes it.

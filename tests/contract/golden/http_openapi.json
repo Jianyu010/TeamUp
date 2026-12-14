@@ -3308,6 +3308,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "include_grants",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Grants",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,

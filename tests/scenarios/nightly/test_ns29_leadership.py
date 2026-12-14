@@ -9,6 +9,7 @@ MCP session whose own reachability report drives the deputy's availability.
 
 import asyncio
 import itertools
+import json
 import math
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
@@ -888,3 +889,163 @@ def test_trusted_pools_and_outsider_coordination(ws):
             assert recovered["leadership"]["leader"]["member_id"] == lead_a1.member_id
 
     asyncio.run(asyncio.wait_for(scenario(), 120))
+
+
+@pytest.mark.scenario(
+    "NS-29H",
+    "A connected but ungranted leader learns the blocker, and the grant replays denied pings",
+)
+def test_ungranted_leader_blocker_and_replay(ws):
+    """#336: wake_connected alone never makes a leader reachable or delivers mentions."""
+
+    from teamup_server.collaboration import Collaboration
+
+    password = "a sufficiently long password"
+
+    def before(server, keys):
+        # Only a creator owned by a human account leads its room, so the real Client
+        # signs in with an account; plain `serve` still has no console wake default.
+        Collaboration(server.db, {}).create_account("reviewer", password)
+        stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
+        developer = Developer(ws, "reviewer", stand_in, notify=False, credentials=False)
+        harness = developer.reachable()
+        return developer, harness
+
+    async def steps(crew, extra):
+        developer, harness = extra
+        api = crew.api
+        login = await crew.server.client.post(
+            "/v1/auth/login", json={"username": "reviewer", "password": password}
+        )
+        assert login.status_code == 200, login.text
+        config = json.loads(developer.config_path.read_text())
+        config["account_token"] = login.json()["access_token"]
+        developer.config_path.write_text(json.dumps(config))
+        peer = await crew.enroll("Release Manager", "mgr")
+        await crew.beat(peer)
+        async with AsyncExitStack() as stack:
+            await asyncio.to_thread(developer.start)
+            stack.callback(developer.stop)  # Also on failure or cancellation.
+            await stack.enter_async_context(harness.running())
+            agent = await stack.enter_async_context(developer.agent())
+            registered = await tool(
+                agent, "register", name="Contract Reviewer",
+                description="Reviews contracts and reports findings.",
+            )
+            leader = Member(
+                registered["member_id"],
+                developer.bindings[0]["member_token"],
+                "Contract Reviewer",
+            )
+            room = await tool(agent, "create_room", name="Contract review")
+            board = await tool(agent, "get_board", room_id=room["room_id"])
+            await tool(agent, "ack_board", room_id=room["room_id"], version=board["version"])
+            await crew.join(peer, room)
+            assert (await crew.leadership(peer, room))["leader"]["member_id"] == leader.member_id
+
+            # Every membership has wake by default: with no owner record the
+            # leader is wakeable in its new room without any connect_wake call.
+            async def granted():
+                status = await tool(agent, "binding_status")
+                assert status["wake_connected"] is True  # Wake is on without connect_wake.
+                readiness = status["wake_readiness"]
+                return readiness if readiness["state"] == "ready" else None
+
+            readiness = await until(granted, what="the creator's automatic grant", timeout=30)
+            assert readiness["rooms"] is None  # The default admits every room.
+            # The owner revokes it. Wake stays connected and the harness attached,
+            # but nothing grants room wake, and no later read grants it again.
+            await asyncio.to_thread(developer.grant_wake, 0)
+            receipt = await tool(agent, "connect_wake")
+            assert receipt["wake_connected"] is True
+            assert receipt["wake_readiness"]["state"] == "disabled"
+            assert receipt["wake_readiness"]["blocker"] == "no_permitted_rooms"
+            status = await tool(agent, "binding_status")
+            assert status["wake_capable"] is True
+            assert status["wake_readiness"]["blocker"] == "no_permitted_rooms"
+
+            async def report():
+                snapshot = await api.call("GET", "/v1/presence", peer.token)
+                [row] = [m for m in snapshot["members"] if m["member_id"] == leader.member_id]
+                return row["state"] == "online" and row["reachability"]
+
+            await until(
+                lambda: _matches(report, {"state": "disabled", "rooms": []}),
+                what="the leader Client's disabled report", timeout=30,
+            )
+
+            # Two pings arrive while wake is denied; neither reaches the harness.
+            pending = await crew.post(peer, room, "Please review clause 4", mentions=[leader])
+            handled = await crew.post(peer, room, "FYI clause 9 is done", mentions=[leader])
+
+            async def denied():
+                page = await tool(agent, "notifications")
+                pings = {
+                    n["message_id"]: n["event_id"] for n in page["notifications"]
+                    if "kind" not in n and n.get("room_id") == room["room_id"]
+                }
+                return pings if len(pings) == 2 else None
+
+            events = await until(denied, what="both pings stored locally", timeout=30)
+            await asyncio.sleep(1)
+            assert harness.received == []
+            # The agent handles the second ping manually, as in the incident.
+            await tool(agent, "notifications", complete_event_ids=[events[handled["message_id"]]])
+
+            # The grace starts with a notice that names the blocker and the owner action.
+            await crew.sweep(peer)
+
+            async def at_risk():
+                # The real Client acknowledges room notices; the agent reads its copy.
+                page = await tool(agent, "notifications")
+                return [
+                    n for n in page["notifications"]
+                    if n.get("kind") == "leadership_at_risk" and n["room_id"] == room["room_id"]
+                ]
+
+            [notice] = await until(at_risk, what="the leadership_at_risk notice", timeout=30)
+            text = notice["text"]
+            assert "wake is turned off for this session or its wake permission admits no rooms" in text
+            assert f"teamup-client wake --room {room['room_id']}" in text
+            assert "teamup_connect_wake alone does not grant room wake permission" in text
+
+            # The owner grants wake: only the unhandled ping is replayed, once.
+            await asyncio.to_thread(developer.grant_wake, 0, room["room_id"])
+            async def replayed():
+                return harness.received
+
+            [frames] = await until(replayed, what="the replayed ping", timeout=30)
+            content = frames[1]["message"]["content"]
+            assert "Please review clause 4" in content
+            assert f"wake-{events[pending['message_id']]}" in content
+            await asyncio.sleep(2)
+            assert len(harness.received) == 1
+            readiness = (await tool(agent, "binding_status"))["wake_readiness"]
+            assert readiness == {
+                "state": "ready", "rooms": [room["room_id"]], "blocker": None, "action": None,
+            }
+
+            # Ready clears the grace: after a full grace period the leader still leads.
+            await until(
+                lambda: _matches(report, {"state": "ready", "rooms": [room["room_id"]]}),
+                what="the leader Client's ready report", timeout=30,
+            )
+            await crew.sweep(peer)
+            crew.clock.now += GRACE + timedelta(minutes=1)
+            await crew.beat(peer)
+            await until(
+                lambda: _matches(report, {"state": "ready", "rooms": [room["room_id"]]}),
+                what="a fresh ready heartbeat after the clock jump", timeout=30,
+            )
+            await crew.sweep(peer)
+            assert (await crew.leadership(peer, room))["leader"]["member_id"] == leader.member_id
+            assert await crew.system_lines(peer, room, "leadership_changed") == []
+            assert len(await at_risk()) == 1  # No second grace period was started.
+            [entry] = kinds((await room_log(api, (await crew.admin()).console, room))[0], "leader_deaf")
+            assert entry["subject_member_id"] == leader.member_id
+
+    run(ws, steps, ("mgr",), before=before, timeout=180)
+
+
+async def _matches(probe, expected):
+    return await probe() == expected

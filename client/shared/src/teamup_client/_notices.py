@@ -8,6 +8,7 @@ from typing import NamedTuple
 from ._local import private_file
 from ._protocol import frame
 
+_GRANT_EVENTS_KEPT = 500  # Per member; see grant_room_wake.
 
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
@@ -342,6 +343,22 @@ class NoticeStore:
                 ) WITHOUT ROWID
             """)
             db.execute("""
+                CREATE TABLE IF NOT EXISTS member_wake_owner_marks (
+                    server_url TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    through_event_id INTEGER NOT NULL,
+                    PRIMARY KEY (server_url, member_id)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS member_wake_grant_events (
+                    server_url TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    PRIMARY KEY (server_url, member_id, event_id)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS dm_wake_permissions (
                     binding_scope TEXT PRIMARY KEY,
                     senders TEXT NOT NULL
@@ -667,6 +684,45 @@ class NoticeStore:
                 dispatch_changed |= bool(requeued.rowcount)
         arrived = added or bool(reset.rowcount)
         return arrived, arrived or dispatch_changed
+
+    def requeue_not_allowed(self, scope, epoch, admits, batch=500):
+        """Return unhandled `not_allowed` mentions the current policy admits to `waiting`.
+
+        `not_allowed` is not final (mcp-client-v1.md#replaying-not_allowed-mentions).
+        Pages past rows that stay denied so a later admitted mention is never starved.
+        A mention handled on the Server stays as it is, so it is never replayed. DM and
+        room control notices live in their own tables and are not touched here.
+        """
+        admitted, after = [], 0
+        while True:
+            rows = self._db.execute(
+                """SELECT event_id, room_id, message_id, sender_member_id FROM notices
+                   WHERE binding_scope = ? AND delivery_epoch = ? AND event_id > ?
+                     AND harness_state = 'not_allowed' AND completed_on_server = 0
+                   ORDER BY event_id LIMIT ?""",
+                (scope, epoch, after, batch),
+            ).fetchall()
+            admitted.extend(
+                event_id
+                for event_id, room_id, message_id, sender in rows
+                if admits({
+                    "event_id": event_id, "room_id": room_id,
+                    "message_id": message_id, "sender_member_id": sender,
+                })
+            )
+            if len(rows) < batch:
+                break
+            after = rows[-1][0]
+        if not admitted:
+            return False
+        with self._db:
+            changed = self._db.executemany(
+                """UPDATE notices SET harness_state = 'waiting'
+                   WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
+                     AND harness_state = 'not_allowed' AND completed_on_server = 0""",
+                [(scope, event_id, epoch) for event_id in admitted],
+            )
+        return changed.rowcount > 0
 
     def record_room_notice(self, scope, notice):
         with self._db:
@@ -1293,6 +1349,78 @@ class NoticeStore:
                 (harness_instance_id, session_key),
             ).fetchone()
         return row and {"rooms": json.loads(row[0]), "senders": json.loads(row[1])}
+
+    def mark_owner_wake_change(self, server_url, member_id, scope) -> None:
+        """Remember the newest Server event stored for ``scope`` when the owner set wake.
+
+        Server event IDs share one sequence, so a grant notice at or below this mark
+        predates the owner's choice and must not undo it (review F6 on #339).
+        """
+        tables = ("notices", "dm_notices", "room_control_notices", "room_departure_notices")
+        newest = max(
+            self._db.execute(
+                f"SELECT COALESCE(MAX(event_id), 0) FROM {table} WHERE binding_scope = ?", (scope,)
+            ).fetchone()[0]
+            for table in tables
+        )
+        with self._db:
+            self._db.execute(
+                "INSERT INTO member_wake_owner_marks VALUES (?, ?, ?) "
+                "ON CONFLICT (server_url, member_id) DO UPDATE SET "
+                "through_event_id = MAX(through_event_id, excluded.through_event_id)",
+                (server_url, member_id.lower(), newest),
+            )
+            # The mark now refuses these events anyway, so their dedup rows can go.
+            self._db.execute(
+                "DELETE FROM member_wake_grant_events WHERE server_url = ? AND member_id = ? "
+                "AND event_id <= (SELECT through_event_id FROM member_wake_owner_marks "
+                "WHERE server_url = ? AND member_id = ?)",
+                (server_url, member_id.lower(), server_url, member_id.lower()),
+            )
+
+    def grant_room_wake(self, server_url, member_id, room_id, event_id) -> bool:
+        """Add one event's room to the member's owner record, at most once per event.
+
+        With no record the default decides, so nothing is written. A notice the owner's
+        last change already postdates grants nothing
+        (mcp-client-v1.md#automatic-room-wake-grants). Returns whether the record changed.
+        """
+        member_id = member_id.lower()
+        with self._db:
+            fresh = self._db.execute(
+                "INSERT OR IGNORE INTO member_wake_grant_events VALUES (?, ?, ?)",
+                (server_url, member_id, event_id),
+            )
+            if fresh.rowcount != 1:
+                return False
+            # A redelivery follows a failed ack within minutes, so the newest rows suffice.
+            self._db.execute(
+                "DELETE FROM member_wake_grant_events WHERE server_url = ? AND member_id = ? "
+                "AND event_id < (SELECT MIN(event_id) FROM (SELECT event_id FROM "
+                "member_wake_grant_events WHERE server_url = ? AND member_id = ? "
+                "ORDER BY event_id DESC LIMIT ?))",
+                (server_url, member_id, server_url, member_id, _GRANT_EVENTS_KEPT),
+            )
+            mark = self._db.execute(
+                "SELECT through_event_id FROM member_wake_owner_marks WHERE server_url = ? AND member_id = ?",
+                (server_url, member_id),
+            ).fetchone()
+            if mark is not None and event_id <= mark[0]:
+                return False
+            row = self._db.execute(
+                "SELECT rooms, senders FROM member_wake_permissions WHERE server_url = ? AND member_id = ?",
+                (server_url, member_id),
+            ).fetchone()
+            if row is None:
+                return False
+            rooms, senders = json.loads(row[0]), row[1]
+            if room_id in rooms:
+                return False
+            self._db.execute(
+                "INSERT OR REPLACE INTO member_wake_permissions VALUES (?, ?, ?, ?)",
+                (server_url, member_id, json.dumps(sorted([*rooms, room_id])), senders),
+            )
+            return True
 
     def sync_member_wake_permission(self, server_url, member_id, harness_instance_id, session_key):
         """Migrate a legacy or first-enrollment grant exactly once."""

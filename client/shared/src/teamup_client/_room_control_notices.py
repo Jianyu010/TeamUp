@@ -9,6 +9,7 @@ _MAX_ID = (1 << 63) - 1
 _KNOWN_KINDS = frozenset({
     "child_lease_due",
     "child_tasks_rolled_up",
+    "deputy_assigned",
     "leadership_assigned",
     "leadership_at_risk",
     "leadership_challenge",
@@ -21,6 +22,10 @@ LIVENESS_KINDS = frozenset({"liveness_check", "idle_check", "member_unresponsive
 # Notices that are only current for the leadership epoch they were written at.
 EPOCH_KINDS = frozenset({"leadership_at_risk", "leadership_challenge", "leadership_deferred"})
 LEADER_KINDS = EPOCH_KINDS | {"child_lease_due", "leadership_assigned"}
+# Taking responsibility for a room grants room wake (mcp-client-v1.md#automatic-room-wake-grants).
+ROLE_GRANT_KINDS = frozenset({"leadership_assigned", "deputy_assigned", "room_joined"})
+# Of those, this confirms the agent's own call: the Client grants and keeps no row.
+GRANT_ONLY_KINDS = frozenset({"room_joined"})
 OBSOLETE_CODES = ("not_found", "forbidden", "room_archived")
 _BRIEFED = 50
 
@@ -121,7 +126,8 @@ async def drain_room_notices(request, token, record) -> bool:
     while True:
         try:
             page = await request(
-                "GET", "/room-notices", token, query={"after": after, "limit": _LIMIT}
+                "GET", "/room-notices", token,
+                query={"after": after, "limit": _LIMIT, "include_grants": "true"},
             )
         except ClientError as exc:
             if exc.code == "not_found":

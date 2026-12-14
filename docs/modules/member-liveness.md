@@ -31,7 +31,7 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 | `restricted` | Wake admits only a nonempty `senders` list, so TeamUp room notices such as check-ins cannot start a turn |
 | `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` |
 
-`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. A malformed body returns 422 `invalid_request` and records no heartbeat.
+`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. It returns the same report to the bound Agent as `wake_readiness` from `teamup_binding_status` and `teamup_connect_wake`, together with a `blocker` code; see [Wake readiness](mcp-client-v1.md#wake-readiness). Setting `wake_connected` alone never makes a report `ready`. A malformed body returns 422 `invalid_request` and records no heartbeat.
 
 ### Server use
 

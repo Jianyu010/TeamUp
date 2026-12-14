@@ -458,13 +458,12 @@ def test_a_deferred_page_ends_the_drain_without_spinning(tmp_path):
     while service.sweep_room_leadership():
         pass
     assert service.sweep_child_rooms() is True
-    offers = Counter(
-        notice["room_id"]
-        for notice in service.room_notices(
-            token("target"), 0, _ROOM_ARCHIVE_BATCH + 1
-        )["notices"]
-        if notice["kind"] == "child_lease_due"
-    )
+    offers: Counter = Counter()
+    after = 0
+    while page := service.room_notices(token("target"), after, 100)["notices"]:
+        # The target was also made deputy of every room, so page past those notices.
+        offers.update(n["room_id"] for n in page if n["kind"] == "child_lease_due")
+        after = page[-1]["notice_id"]
     assert offers == Counter(rooms)
     assert service.sweep_child_rooms() is False
 

@@ -250,7 +250,8 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
     asyncio.run(scenario())
 
 
-def test_headless_and_legacy_still_need_an_explicit_room_permission(tmp_path):
+def test_headless_and_legacy_use_the_wake_default_like_the_console(tmp_path):
+    """#336: a missing grant is granted in every mode; an owner record still narrows it."""
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
             headless = build_coordinator(config(), None, notices, None, None, DRIVERS)
@@ -267,6 +268,11 @@ def test_headless_and_legacy_still_need_an_explicit_room_permission(tmp_path):
                 assert await coordinator.console_wake_settings(True) == {
                     "state": "unavailable"
                 }
+                assert coordinator._wake_allowed(
+                    coordinator._sessions[IDENTITY], NOTICE
+                )
+            await set_wake(headless, [], [])
+            for coordinator in (headless, legacy):
                 assert not coordinator._wake_allowed(
                     coordinator._sessions[IDENTITY], NOTICE
                 )
@@ -528,5 +534,129 @@ def test_declared_codex_binding_accepts_thread_uuid_case_changes(tmp_path):
                 {"id": thread.upper(), "kind": "codex"},
             )
             assert console._sessions[(binding.harness_instance_id, thread)].kind == "codex"
+
+    asyncio.run(scenario())
+
+
+def test_not_allowed_mentions_replay_once_a_grant_arrives_unless_already_handled(tmp_path):
+    """#336: a later grant replays unhandled `not_allowed` mentions without a new epoch."""
+
+    async def scenario():
+        seen = []
+        delivered = asyncio.Event()
+
+        class Server:
+            async def request(self, method, path, token, *, query=None, body=None):
+                if path == "/members/me":
+                    return await member_profile(method, path, token, query=query)
+                if path == f"/rooms/{ROOM}":
+                    return {"room_id": ROOM, "name": "Review room"}
+                message_id = query["after"] + 1
+                return {
+                    "messages": [{"message_id": message_id, "text": f"Mention {message_id}"}],
+                    "delivery_board": {"version": 1, "rules": "", "protocol": ""},
+                }
+
+        async def driver(address, token, prompt):
+            seen.append(prompt)
+            delivered.set()
+            return True
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            # The owner narrowed wake to no rooms, so both mentions are denied.
+            console = build_coordinator(
+                config(), Server(), notices, None, None, {"codex": driver}
+            )
+            await confirm(console)
+            await set_wake(console, [], [])
+            session = console._sessions[IDENTITY]
+            scope = session.scope
+            notices.remember_members(scope, [{"member_id": SENDER, "role_description": "Teammate"}])
+            pending, handled = (
+                {**NOTICE, "event_id": event, "message_id": event} for event in (11, 12)
+            )
+            notices.record(scope, pending)
+            notices.record(scope, handled)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            worker = asyncio.create_task(console.delivery.deliver_loop(BINDING, session))
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    states = {e: notices.state(scope, e)["harness_state"] for e in (11, 12)}
+                    if states == {11: "not_allowed", 12: "not_allowed"}:
+                        break
+                assert states == {11: "not_allowed", 12: "not_allowed"}
+                # The agent completed 12 through teamup_notifications, as in the incident.
+                notices.mark_handled(scope, 12)
+                assert not seen
+
+                await set_wake(console, [ROOM], [])
+                await asyncio.wait_for(delivered.wait(), timeout=5)
+                assert len(seen) == 1 and "wake-11" in seen[0]
+                assert notices.state(scope, 11)["harness_state"] == "submitted"
+                # A handled mention is never replayed, even once wake is granted.
+                assert notices.state(scope, 12)["harness_state"] == "not_allowed"
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_requeue_pages_past_denied_mentions_and_leaves_dms_alone(tmp_path):
+    """Review of #339: a denied backlog cannot starve a later admitted mention."""
+    with open_store(tmp_path / "teamup.sock") as notices:
+        for event_id in range(1, 8):
+            room = OTHER if event_id < 7 else ROOM
+            notices.record("scope", {**NOTICE, "event_id": event_id, "message_id": event_id, "room_id": room})
+            notices.set_harness_state("scope", event_id, "not_allowed", epoch=1)
+        notices.record("scope", {**DM_NOTICE, "event_id": 8}, deliver_dm=True)
+        notices.set_harness_state("scope", 8, "not_allowed", epoch=1, kind="dm")
+        seen = []
+
+        def admits(notice):
+            seen.append(notice["event_id"])
+            return notice["room_id"] == ROOM
+
+        # Batches of 2 put the admitted mention in the fourth page.
+        assert notices.requeue_not_allowed("scope", 1, admits, batch=2)
+        assert seen == [1, 2, 3, 4, 5, 6, 7]
+        assert [row["event_id"] for row in notices.undecided("scope", epoch=1)] == [7]
+        dm_state = notices._db.execute(
+            "SELECT harness_state FROM dm_notices WHERE binding_scope = ? AND event_id = 8",
+            ("scope",),
+        ).fetchone()[0]
+        assert dm_state == "not_allowed"
+
+
+def test_denied_backlog_is_rescanned_only_after_the_wake_policy_changes(tmp_path):
+    """Review of #339: the replay scan stays off the delivery hot path."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=member_profile), notices, None, None, DRIVERS
+            )
+            await confirm(console)
+            session = console._sessions[IDENTITY]
+            scans = []
+            original = notices.requeue_not_allowed
+
+            def counting(*args, **kwargs):
+                scans.append(args[0])
+                return original(*args, **kwargs)
+
+            notices.requeue_not_allowed = counting
+            delivery = console.delivery
+            for _ in range(3):
+                delivery._requeue_denied(session, session.scope, 1)
+            assert len(scans) == 1
+            await set_wake(console, [ROOM], [])
+            delivery._requeue_denied(session, session.scope, 1)
+            delivery._requeue_denied(session, session.scope, 1)
+            assert len(scans) == 2
+            session.wake_connected = False
+            delivery._requeue_denied(session, session.scope, 1)
+            assert len(scans) == 3
 
     asyncio.run(scenario())

@@ -1422,8 +1422,8 @@ def test_presence_heartbeats_are_isolated_and_require_approved_registered_bindin
                         )
 
                     def heartbeat(token):
-                        # Headless bindings without a wake permission report disabled.
-                        report = {"reachability": {"state": "disabled", "rooms": []}}
+                        # Headless bindings use the wake default (#336); nothing is attached.
+                        report = {"reachability": {"state": "no_driver", "rooms": None}}
                         return ("POST", "/v1/presence/heartbeat", {}, token, report)
 
                     try:

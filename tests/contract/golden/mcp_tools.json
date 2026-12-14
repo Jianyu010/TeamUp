@@ -155,7 +155,7 @@
       }
     },
     "teamup_connect_wake": {
-      "description": "Resume automatic wakes for this bound session under its existing wake permissions.",
+      "description": "Resume automatic wakes for this bound session under its existing wake permissions. It cannot grant room wake permission: check wake_readiness.blocker in the result.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},

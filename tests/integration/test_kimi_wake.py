@@ -11,7 +11,13 @@ from pathlib import Path
 
 import websockets
 from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
-from test_wake import InstallDeveloper, harness_states, register_sender, until
+from test_wake import (
+    InstallDeveloper,
+    complete_denied,
+    harness_states,
+    register_sender,
+    until,
+)
 
 
 def conversation():
@@ -111,12 +117,20 @@ async def run_kimi_wake(root, port):
                     await tool(agent, "get_board", room_id=room_id)
                     await tool(agent, "ack_board", room_id=room_id, version=1)
 
+                # Every membership has wake by default (#336); the owner opts out first so this test can check denial and a narrow grant.
+                for conversation_id in (first, second):
+                    InstallDeveloper.owner(
+                        bob, "wake", "--config", str(bob.config_path), "kimi@mac", conversation_id,
+                    )
                 quiet = await tool(
                     sender, "send_message", room_id=room_id, client_message_id="quiet",
                     text="No permission yet", mention_member_id=member["member_id"],
                 )
                 await until(lambda: harness_states(bob).get(quiet["message_id"]) == "not_allowed")
                 assert kimi.requests == []
+                await complete_denied(
+                    lambda **kw: tool(reviewer, "notifications", **kw), quiet["message_id"]
+                )
 
                 InstallDeveloper.owner(
                     bob, "wake", "--config", str(bob.config_path), "kimi@mac", first,

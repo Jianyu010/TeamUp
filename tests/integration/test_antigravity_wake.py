@@ -8,7 +8,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
-from test_wake import InstallDeveloper, harness_states, register_sender, until
+from test_wake import (
+    InstallDeveloper,
+    complete_denied,
+    harness_states,
+    register_sender,
+    until,
+)
 
 DENIED = "TeamUp Antigravity denied test mention"
 
@@ -49,12 +55,20 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
             board = await tool(bob, "get_board", room_id=room_id)
             await tool(bob, "ack_board", room_id=room_id, version=board["version"])
 
+            # Every membership has wake by default (#336); the owner opts out first so this test can check denial and a narrow grant.
+            InstallDeveloper.owner(
+                recipient, "wake", "--config", str(recipient.config_path),
+                "antigravity-test", conversation,
+            )
             denied = await tool(
                 alice, "send_message", room_id=room_id, client_message_id="denied",
                 text=DENIED, mention_member_id=member["member_id"],
             )
             await until(
                 lambda: harness_states(recipient).get(denied["message_id"]) == "not_allowed"
+            )
+            await complete_denied(
+                lambda **kw: tool(bob, "notifications", **kw), denied["message_id"]
             )
             InstallDeveloper.owner(
                 recipient, "wake", "--config", str(recipient.config_path),

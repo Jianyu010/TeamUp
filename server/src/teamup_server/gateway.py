@@ -1745,10 +1745,11 @@ class Gateway:
 
         @app.get("/v1/room-notices", dependencies=[Depends(_reject_body)])
         def room_notices(
-            token: _Bearer, response: Response, after: _After = 0, limit: _Limit = 50
+            token: _Bearer, response: Response, after: _After = 0, limit: _Limit = 50,
+            include_grants: bool = False,
         ) -> dict:
             _no_store(response)
-            return collaboration.room_notices(token, after, limit)
+            return collaboration.room_notices(token, after, limit, include_grants=include_grants)
 
         @app.post(
             "/v1/room-notices/{notice_id}/ack", dependencies=[Depends(_reject_body)]

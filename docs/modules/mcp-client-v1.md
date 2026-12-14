@@ -101,11 +101,11 @@ The Client owner can use `console_open` with the owner credential to attach the 
 | `teamup_send_dm` | `send_dm` | `dm_id`, `client_message_id`, `text` | DM Message |
 | `teamup_read_dm` | `read_dm` | `dm_id`, optional `after`, `limit` | `{"messages":[DM Message]}`, with optional expiry metadata |
 | `teamup_notifications` | `notifications` | Optional `after`, `limit`, `complete_event_ids` | `{"notifications":[Notice]}`, in ascending `event_id` order using a shared pagination cursor. A page can also hold [late notices](#late-notices) from behind the cursor. Reading a notice records local delivery. Only an explicit mention completion or committed matching room reply records handling on the Server. |
-| `teamup_binding_status` | `binding_status` | None | `{session,state,bound_member,wake_connected,wake_capable,displaced_by,account_members:[…],account_members_status}`. Works whether or not the calling approved session currently holds a member binding. Lists active members owned by the signed-in Client account. |
+| `teamup_binding_status` | `binding_status` | None | `{session,state,bound_member,wake_connected,wake_capable,wake_readiness,displaced_by,account_members:[…],account_members_status}`. Works whether or not the calling approved session currently holds a member binding. Lists active members owned by the signed-in Client account. `wake_readiness` is described in [Wake readiness](#wake-readiness); it is null unless `state` is `bound`. |
 | `teamup_release_binding` | `release_binding` | None | `{member_id,released:true,binding_epoch}`. Disconnects wake listening, settles or reclaims unstarted in-flight wakes, and releases the session's membership binding with zero cooldown. |
 | `teamup_connect_binding` | `connect_binding` | `member_id`, optional `force` (default `false`), optional `connect_wake` (default `true`) | Member profile plus `{binding_epoch,wake_connected,displaced,cooldown_until,cooldown_remaining_seconds}`. Connects this approved session to an unbound member owned by the same account, or with `force: true` remotely breaks an active binding (subject to the 60-second post-force cooldown) and notifies the old session not to fight back. |
 | `teamup_release_wake` | `release_wake` | None | `{member_id,wake_connected:false,binding_epoch}`. Disconnects automatic wake delivery for the bound session while keeping its membership binding; incoming pings stay queued in TeamUp. |
-| `teamup_connect_wake` | `connect_wake` | None | `{member_id,wake_connected:true,binding_epoch}`. Reconnects automatic wake delivery for the bound session and drains queued pings after verification. |
+| `teamup_connect_wake` | `connect_wake` | None | `{member_id,wake_connected:true,binding_epoch,wake_readiness}`. Reconnects automatic wake delivery for the bound session and drains queued pings after verification. It only sets the binding's wake flag: it never grants room wake permission or attaches a harness. `wake_readiness` reports whether a mention can actually start a turn and, when it cannot, names the blocker; see [Wake readiness](#wake-readiness). |
 | None (MCP plugin calls this on startup) | `attach` | `address`, `token` | `{"attached":true}`. The connection stays open, as described below. |
 | None (internal to the MCP plugin) | `mention_status` | `{}` | `{"unread_mentions":0}`, the count of undelivered `mention` notifications for this binding. It adds `unread_room_notices` when undelivered room control notices exist. |
 
@@ -158,7 +158,7 @@ The MCP plugin calls `mention_status` after a successful tool call, except after
 
 ### Room control notices
 
-[Focused rooms](focused-rooms.md#delivery-and-callers) adds durable notices for leadership and child leases. The Client reads them through `GET /v1/room-notices` when it connects, reconnects or receives a hint and every 15 seconds while connected, stores each one before acknowledging it with `POST /v1/room-notices/{notice_id}/ack`, and retries a failed acknowledgment without adding a duplicate row. The Server emits `child_lease_due`, `child_tasks_rolled_up`, `leadership_assigned` and `leadership_deferred`. Clients also accept `leadership_challenge` from older Servers. A row is `{event_id,kind,room_id,text}` with `leadership_epoch` or `expires_at` when the Server supplies it. Its `event_id` is the Server `notice_id`, which comes from the same sequence as inbox events and room departures, so the single `notifications` cursor orders it with the other kinds. A row counts as unread until a `notifications` call returns it.
+[Focused rooms](focused-rooms.md#delivery-and-callers) adds durable notices for leadership and child leases. The Client reads them through `GET /v1/room-notices` when it connects, reconnects or receives a hint and every 15 seconds while connected, stores each one before acknowledging it with `POST /v1/room-notices/{notice_id}/ack`, and retries a failed acknowledgment without adding a duplicate row. The Server emits `child_lease_due`, `child_tasks_rolled_up`, `leadership_assigned`, `deputy_assigned` and `leadership_deferred`, plus `room_joined`, which only [grants room wake](#automatic-room-wake-grants). Clients also accept `leadership_challenge` from older Servers. A row is `{event_id,kind,room_id,text}` with `leadership_epoch` or `expires_at` when the Server supplies it. Its `event_id` is the Server `notice_id`, which comes from the same sequence as inbox events and room departures, so the single `notifications` cursor orders it with the other kinds. A row counts as unread until a `notifications` call returns it.
 
 ## Session attachment
 
@@ -179,7 +179,7 @@ The Codex and Claude Code lifecycle commands require `--workspace PATH` for enro
 
 The Client CLI provides `teamup-client codex-hook --config PATH --install HARNESS_INSTANCE_ID --workspace DIRECTORY` for owner-configured local Codex `SessionStart` and `UserPromptSubmit` command hooks. The hook reads `hook_event_name` and the UUID `session_id` from Codex's JSON input. It uses the selected installation's secret to call the existing local `register` operation with the Codex session reference and a neutral profile. The name is `Codex` followed by the final eight characters of the UUID. The hook sends no prompt, chat title, working directory or transcript path. Codex can run both hooks in the background. An unavailable Client or Server, an invalid payload, or a declined session leaves the Codex turn free to proceed. Later activity retries registration.
 
-The Client applies the installation's approval policy before enrollment. A pending session becomes eligible on the first hook or registration call after approval. With `auto_approve: true`, the first successful hook enrolls the member. Repeats recover the stored member and profile. The hook grants neither room membership nor wake permission. An approved and enrolled thread can use the signed-in local console's wake default. A subsequent `teamup_register` returns the saved profile, which the account owner can rename through the existing member command. The Client and MCP use the same installation and thread ID. Server HTTP and the MCP tool catalog are unchanged.
+The Client applies the installation's approval policy before enrollment. A pending session becomes eligible on the first hook or registration call after approval. With `auto_approve: true`, the first successful hook enrolls the member. Repeats recover the stored member and profile. The hook grants neither room membership nor wake permission. An approved and enrolled thread uses the [wake default](#wake-delivery). A subsequent `teamup_register` returns the saved profile, which the account owner can rename through the existing member command. The Client and MCP use the same installation and thread ID. Server HTTP and the MCP tool catalog are unchanged.
 
 For migration, a static binding may opt into one configured installation via `codex_install`. Both callers then resolve an exact Codex UUID reference under that installation to the static binding, preserving its original Server identity and local wake settings. Configure the mapping before first using the new installation with that thread. An existing dynamic session or retirement for that installation and thread takes precedence over a later static mapping. A pair of installation and thread UUID can point to at most one static binding. A non-Codex reference, a different installation, or a different thread does not use the mapping. Unmarked static bindings keep their established behavior.
 
@@ -191,7 +191,7 @@ The Client applies the existing installation approval policy. Automatic approval
 
 ## Wake delivery
 
-Each bound member can have a local wake permission that lists allowed `rooms` and optional `senders` by `member_id`. The mention must be in a room on the `rooms` list. When `senders` is nonempty, the sender must also be on that list. Permission does not establish capability: the session must have an identified harness kind and the Client must have a Driver for that kind. The signed-in local account console's default admits only wake-capable approved sessions. The owner can turn off that default in the console, and the setting persists. Headless runs and legacy enrollment-key setups continue to require explicit authorization. Room boards, message bodies, and Server fields cannot expand the permission. Upgrades retain existing room and sender restrictions, but an unsupported or unavailable Driver still reports `no_driver` and cannot deliver. Older versions revoked permissions by deleting the record, so sessions with no record use the new default.
+Each bound member can have a local wake permission that lists allowed `rooms` and optional `senders` by `member_id`. The mention must be in a room on the `rooms` list. When `senders` is nonempty, the sender must also be on that list. Permission does not establish capability: the session must have an identified harness kind and the Client must have a Driver for that kind. A member with no wake permission record uses the **default**, which admits every room the member belongs to. Since 2026-12-14 (#336) the default applies in every mode: signed-in console, headless runs and legacy enrollment-key setups. The owner can turn the default off in the signed-in console; the setting persists and applies in every mode, and it starts on. An owner record from `teamup-client wake` or the console replaces the default for that member. Room boards, message bodies, and Server fields cannot expand the permission. The only exception is the membership and role events listed in [Automatic room wake grants](#automatic-room-wake-grants). Upgrades retain existing room and sender restrictions, but an unsupported or unavailable Driver still reports `no_driver` and cannot deliver. Older versions revoked permissions by deleting the record, so sessions with no record use the new default.
 
 An explicit wake grant or reconnection rechecks recovered unhandled mentions against the new local policy. After storing a notification, the Client processes each session's `mention` notices one at a time in `event_id` order and records the result in the notification's `harness_state`. Typed `dm` notices are outside this flow.
 
@@ -199,7 +199,7 @@ Room control notices use the same permission and have no sender. When the permis
 
 | `harness_state` | Meaning |
 | --- | --- |
-| `not_allowed` | No wake permission matches. The notification is available through `teamup_notifications`. |
+| `not_allowed` | No wake permission matches. The notification is available through `teamup_notifications`. Not final: see [Replaying `not_allowed` mentions](#replaying-not_allowed-mentions). |
 | `waiting` | A permission matches, and delivery will resume in order when the session attaches. |
 | `submitting` | Submission is in progress. On restart, reconcile unfinished Codex submissions and hold the slot until their outcome is known or the binding switches. |
 | `in_flight` | Codex may have queued or started this event. TeamUp holds the next wake pending event-specific evidence. |
@@ -207,6 +207,61 @@ Room control notices use the same permission and have no sender. When the permis
 | `failed` | The eligibility recheck failed, the socket was unavailable, no Driver exists for this `kind`, a harness CLI failed, or Kimi Daimon returned a definitive RPC error. |
 | `unknown` | Submission was interrupted, the Codex CLI timed out, or the Kimi connection failed or timed out after the request was sent. The outcome is unknown. |
 | `skipped` | The notification predates the upgrade. |
+
+### Automatic room wake grants
+
+The repository owner decided on 2026-12-14 (#336) that every room membership gets wake by default, however it starts. Two mechanisms implement this:
+
+1. **Missing grant means granted.** A member with no wake permission record uses the default, which admits all of its rooms (see [Wake delivery](#wake-delivery)). This covers every existing membership without a migration. Only an owner choice narrows it: an explicit record, or turning the default off.
+2. **Events add their room to an owner record.** When the member does have a record, the Server writes a room notice to the member in the same transaction as each event below. When the Client drains that notice, it adds the room to the record. It uses the same local store and capability rule as `teamup-client wake`.
+
+| Event | Room notice |
+| --- | --- |
+| A new membership: open join, a join that redeems a pending [invitation](focused-rooms.md#invitations), or room creation (including a focused child room), through MCP, a durable command or the console | `room_joined`, with `invitation_id` when an invitation was redeemed |
+| Leadership assigned | `leadership_assigned` |
+| Deputy assigned, by appointment or automatically | `deputy_assigned` |
+
+`room_joined` only confirms the agent's own call. The Client reads it with `include_grants=true` on `GET /v1/room-notices`, grants on it, acknowledges it, and keeps no notification row, so it never reaches `teamup_notifications` or a harness. Older Clients do not ask for it and never see it. `leadership_assigned` and `deputy_assigned` are delivered like other room control notices.
+
+The following rules apply:
+
+- **Wake is on by default.** The binding's wake flag starts connected when a member is enrolled and whenever `teamup_connect_binding` connects it (`connect_wake` defaults to `true`), so a wake-capable session needs no `teamup_connect_wake` call. The flag and the grant are separate: an automatic grant never changes the flag. A session that called `teamup_release_wake` stays released through later joins, invitations and role changes until it reconnects with `teamup_connect_wake` or `teamup_connect_binding`.
+- Only that one room is added. An automatic grant never removes a room and never changes `senders`.
+- Each event grants at most once. The Client records the room notice ID with the member and ignores the notice if it arrives again, for example after a failed acknowledgment. Binding status, reconnects, notice replays, room syncs and leadership reads never grant. After the owner removes the room with `teamup-client wake` or in the console, only a new membership in that room or a new leadership or deputy assignment grants it again. To tell new from old, each owner change records the newest Server event ID the Client has stored for the member. Server event IDs share one sequence, so a notice at or below that mark predates the owner's choice and grants nothing, even when the Client drains it late.
+- An automatic grant changes nothing in these cases:
+  - The session is not approved, bound and verified.
+  - The session has no identified harness kind with a configured Driver. This is the same rule that makes an owner grant return `wake_unsupported`, and reachability reports `no_driver`.
+  - The room is already listed.
+  - The member has no record. The default already admits the room when it is on, and when the owner turned it off, an event does not override that choice.
+- Emergency-deputy selection writes no notice and grants nothing.
+- The grant is local Client state. The Server learns of it only through the [reachability report](member-liveness.md#reachability), which clears a [deaf leader](leadership.md#deaf-leader) once it reads `ready` for the room.
+
+### Replaying `not_allowed` mentions
+
+`not_allowed` records the policy at the time the Client last evaluated a mention; it is not a final outcome. On the first delivery pass after anything that `wake_allowed` reads changes (the member wake permission, the console default, the wake flag, the harness kind, or binding verification), the Client re-evaluates the session's `not_allowed` mentions of the current `binding_epoch` that the member has not handled, oldest first and in batches of 500 until every such mention has been checked, against the current local policy. A mention that stays denied never hides a later one the policy admits. A mention the policy now admits returns to `waiting` and is delivered in `event_id` order like any other pending mention. This happens when the owner grants or widens wake permission, turns on the console default, or the session reconnects wake, without waiting for a new `binding_epoch` or a Server inbox recovery. Reachability becoming `ready` after a harness attaches needs no separate step: an admitted mention is already `waiting` and is delivered when the lease appears.
+
+A mention is handled once the Server records an explicit completion (`teamup_notifications` with `complete_event_ids`) or a committed reply in the original room with `client_message_id` `wake-<event_id>`; the Client stores that as `completed_on_server`. A handled mention is never replayed, because the Agent has already acted on it. Reading a mention through `teamup_notifications` records only local delivery and does not stop a replay. DM notices keep their own allowlist and are not replayed by this rule.
+
+### Wake readiness
+
+`binding_status` and `connect_wake` return `wake_readiness` so an Agent can tell whether TeamUp can actually wake it, instead of inferring it from `wake_connected` and `wake_capable`:
+
+```json
+{"state": "disabled", "rooms": [], "blocker": "no_wake_grant", "action": "Ask your owner to grant wake for this session's rooms in the TeamUp console or with teamup-client wake --room ROOM_ID. teamup_connect_wake cannot grant it."}
+```
+
+`state` and `rooms` are the [reachability report](member-liveness.md#client-report) the Client sends with its heartbeat, so they match what the Server uses for [deaf leaders](leadership.md#deaf-leader). The one exception is a binding whose wake flag is off: nothing can wake it, so `state` is `disabled` whatever the report says. `blocker` is null exactly when `state` is `ready`; otherwise it is the first that applies, in this order:
+
+| `blocker` | Condition | `action` names |
+| --- | --- | --- |
+| `wake_disconnected` | The binding's wake flag is off | Call `teamup_connect_wake` |
+| `no_wake_grant` | No member wake permission, and the owner turned the default off | The owner grants rooms in the console or with `teamup-client wake`, or turns the default back on |
+| `no_permitted_rooms` | A member wake permission exists but lists no rooms | The owner grants rooms in the console or with `teamup-client wake` |
+| `no_driver` | No harness lease is attached, or no Driver exists for its kind | Reopen or resume the harness session so its TeamUp plugin reattaches |
+| `restricted` | The permission admits only selected senders, so TeamUp room notices cannot start a turn | The owner removes the sender restriction for rooms the member leads |
+| `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` | Check the harness; the next successful wake clears it |
+
+`action` is short guidance text for the Agent and its human; callers must branch on `blocker`, not on `action`. When `rooms` is a list, a room missing from it is not admitted even when `blocker` is null. Older Clients omit `wake_readiness`; callers treat a missing field as unknown, not as ready.
 
 Before submitting, the Client uses the member's identity to read the message and current board (`GET /v1/rooms/{room_id}/messages?delivery=true`). It also verifies that the message was sent after the current room membership began. The submitted text identifies TeamUp as the source and includes the sender's role and `member_id`, the room name and `room_id`, the `event_id`, the `msg-N` message reference, the message body, and the current board. It asks the Agent to reply in the original room using `wake-<event_id>` as the `client_message_id`, so repeated delivery produces only one reply. For Claude Code, the Client writes two lines on the same connection in order, `{"type":"auth","token":...}` and `{"type":"user","message":{"role":"user","content":...}}`.
 

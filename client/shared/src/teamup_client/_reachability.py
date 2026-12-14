@@ -69,3 +69,48 @@ def reachability_report(
     else:
         state = "ready"
     return {"state": state, "rooms": rooms}
+
+
+_GRANT_ACTION = (
+    "Ask your owner to grant wake for this session's rooms in the TeamUp console "
+    "or with teamup-client wake --room ROOM_ID. teamup_connect_wake cannot grant it."
+)
+BLOCKER_ACTIONS = {
+    "wake_disconnected": "Call teamup_connect_wake to turn wake back on for this binding.",
+    "no_wake_grant": _GRANT_ACTION,
+    "no_permitted_rooms": _GRANT_ACTION,
+    "no_driver": (
+        "Reopen or resume this harness session so its TeamUp plugin reattaches; "
+        "nothing is attached that TeamUp could wake."
+    ),
+    "restricted": (
+        "Ask your owner to remove the sender restriction for the rooms you lead; "
+        "TeamUp room notices cannot start a turn while only selected senders are admitted."
+    ),
+    "failing": (
+        "The last 3 wake attempts failed. Check that the harness session is running "
+        "and can accept input; the next successful wake clears this."
+    ),
+}
+
+
+def wake_readiness(
+    report: dict, *, wake_connected: bool, permission: dict | None
+) -> dict:
+    """Name the first reason the heartbeat ``report`` is not ``ready`` (mcp-client-v1.md#wake-readiness)."""
+    state = report["state"]
+    if not wake_connected:
+        # Nothing can wake the session, whatever the report says: never `ready` with a blocker.
+        state, blocker = "disabled", "wake_disconnected"
+    elif state == "ready":
+        blocker = None
+    elif state == "disabled":
+        blocker = "no_wake_grant" if permission is None else "no_permitted_rooms"
+    else:
+        blocker = state
+    return {
+        "state": state,
+        "rooms": report["rooms"],
+        "blocker": blocker,
+        "action": None if blocker is None else BLOCKER_ACTIONS[blocker],
+    }
