@@ -259,6 +259,7 @@ class Coordinator:
                 await self.delivery.complete_mentions(session, event_ids)
             await self.delivery.sync_notifications(session)
             self.bindings.require_binding(session, revision)
+            self.bindings.note_poll(session)
             codex_thread = (
                 session_ref["id"] if session_ref is not None and session_ref["kind"] == "codex" else None
             )

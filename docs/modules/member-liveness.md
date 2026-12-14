@@ -30,6 +30,7 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 | `no_driver` | Nothing is attached that TeamUp could wake |
 | `restricted` | Wake admits only a nonempty `senders` list, so TeamUp room notices such as check-ins cannot start a turn |
 | `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` |
+| `polling` | The report would be `no_driver` or `failing`, but the Agent follows the Client's [poll instruction](mcp-client-v1.md#polling-when-wake-cannot-reach-the-harness) and read its notifications within the last 120 seconds |
 
 `rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. It returns the same report to the bound Agent as `wake_readiness` from `teamup_binding_status` and `teamup_connect_wake`, together with a `blocker` code; see [Wake readiness](mcp-client-v1.md#wake-readiness). Setting `wake_connected` alone never makes a report `ready`. A malformed body returns 422 `invalid_request` and records no heartbeat.
 
@@ -37,7 +38,7 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 
 Presence keeps the latest report with the heartbeat and expires both together after 45 seconds. `GET /v1/presence` adds `reachability` to each member entry while the member is online: `{state, rooms}`, where `rooms` is null or the report's list intersected with the rooms the requester currently shares with that member, so a member never learns about rooms outside its own scope. It is null when the member is offline or its Client sent no report. Collaboration stores the same report beside the member's leadership heartbeat for availability checks.
 
-A member is **deaf** in a room when it is online and its report is not `ready`, or `rooms` is a list that excludes the room. A member without a report is treated as reachable, so older Clients keep their current behavior.
+A member is **deaf** in a room when it is online and its report is neither `ready` nor `polling`, or `rooms` is a list that excludes the room. A `polling` member reads its notifications at least every two minutes, so it counts as reachable (#341). A member without a report is treated as reachable, so older Clients keep their current behavior.
 
 ### Display
 
@@ -45,11 +46,11 @@ The console and Team view show:
 
 | Dot | State | Tooltip |
 | --- | --- | --- |
-| Green | Online and reachable | "Online" |
+| Green | Online and reachable (`ready` or `polling`) | "Online" |
 | Orange | Online but deaf | The reason: "Online, but wake is turned off for this session" (`disabled`), "Online, but nothing is attached that TeamUp could wake" (`no_driver`), "Online, but wake admits only selected senders" (`restricted`), "Online, but the last 3 wake attempts failed" (`failing`), or, in a room roster, "Online, but wake is not permitted in this room" when `rooms` excludes the room |
 | Grey | Offline or unknown | As today |
 
-The Client checks the states in the order `disabled`, `no_driver`, `restricted`, `failing` and reports the first that applies. The Team view is not tied to a room, so it shows orange only for a state other than `ready`.
+The Client checks the states in the order `disabled`, `no_driver`, `restricted`, `failing` and reports the first that applies. The Team view is not tied to a room, so it shows orange only for a state other than `ready` or `polling`.
 
 When a roster refresh omits fresh presence (`presence_as_of` is `null` due to a transient `/v1/presence` timeout or a pending warm-preview observation) or while the Console is transitioning through `Connecting`/`Updating`, the Console retains each displayed member's last known presence observation and original request deadline instead of immediately flipping badges to `Unknown` (#312). Retained `Online` badges still age out via `age_ms + elapsed` against the 45-second heartbeat lease (`ONLINE_LEASE_MS`) and transition to `Unknown` once the lease expires without a fresh heartbeat; retained `Offline` badges stay `Offline` across transient read failures until a fresh authoritative observation (`presence_as_of` non-null) or scope loss.
 

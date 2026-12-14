@@ -90,7 +90,7 @@ def joined(event_id, room_id, invitation_id=None):
     return role_notice(event_id, "room_joined", room_id, **fields)
 
 
-READY = {"state": "ready", "rooms": None, "blocker": None, "action": None}
+READY = {"state": "ready", "rooms": None, "blocker": None, "action": None, "poll": None}
 
 
 def test_every_membership_has_wake_by_default_in_every_mode(tmp_path):

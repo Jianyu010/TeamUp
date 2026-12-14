@@ -14,7 +14,20 @@ FAILURE_WINDOW_SECONDS = 30 * 60
 FAILURE_COUNT = 3
 ROOM_LIMIT = 500
 FAILED_OUTCOMES = frozenset(("failed", "unknown"))
-STATES = ("ready", "disabled", "no_driver", "restricted", "failing")
+STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
+# The two states where the harness itself cannot receive a wake, so the Agent polls (#341).
+POLLABLE = frozenset(("no_driver", "failing"))
+POLL_INTERVAL_SECONDS = 60
+POLL_FRESH_SECONDS = 2 * POLL_INTERVAL_SECONDS
+POLL_INSTRUCTION = (
+    "TeamUp cannot wake this session, so arm a periodic poll in your harness "
+    "(a scheduled check, loop or timer). Every 60 seconds: call teamup_notifications, "
+    "paging with after while a page is full; treat each mention and room notice as if it "
+    "had woken you, reading recent room messages before acting; complete each mention by "
+    "replying in its room with wake_event_id and client_message_id wake-<event_id>, or with "
+    "complete_event_ids when no reply is needed. Every tenth poll, call "
+    "teamup_binding_status and stop polling once wake_readiness.state is ready."
+)
 
 
 class WakeOutcomes:
@@ -94,10 +107,21 @@ BLOCKER_ACTIONS = {
 }
 
 
+def with_polling(report: dict, polling: bool) -> dict:
+    """The heartbeat report while the Agent follows the poll instruction (member-liveness.md#client-report)."""
+    if polling and report["state"] in POLLABLE:
+        return {**report, "state": "polling"}
+    return report
+
+
 def wake_readiness(
-    report: dict, *, wake_connected: bool, permission: dict | None
+    report: dict, *, wake_connected: bool, permission: dict | None, polling: bool = False
 ) -> dict:
-    """Name the first reason the heartbeat ``report`` is not ``ready`` (mcp-client-v1.md#wake-readiness)."""
+    """Name the first reason the heartbeat ``report`` is not ``ready`` (mcp-client-v1.md#wake-readiness).
+
+    ``report`` is the report before polling applies; ``polling`` says whether the Agent
+    read its notifications recently enough to count as polling.
+    """
     state = report["state"]
     if not wake_connected:
         # Nothing can wake the session, whatever the report says: never `ready` with a blocker.
@@ -108,9 +132,17 @@ def wake_readiness(
         blocker = "no_wake_grant" if permission is None else "no_permitted_rooms"
     else:
         blocker = state
+    poll = (
+        {"interval_seconds": POLL_INTERVAL_SECONDS, "instruction": POLL_INSTRUCTION}
+        if blocker in POLLABLE
+        else None
+    )
+    if poll is not None and polling:
+        state = "polling"
     return {
         "state": state,
         "rooms": report["rooms"],
         "blocker": blocker,
         "action": None if blocker is None else BLOCKER_ACTIONS[blocker],
+        "poll": poll,
     }

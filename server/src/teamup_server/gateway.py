@@ -544,7 +544,7 @@ class _RoomCommand(_SyncRetirement):
 
 
 class _Reachability(_Body):
-    state: Literal["ready", "disabled", "no_driver", "restricted", "failing"]
+    state: Literal["ready", "disabled", "no_driver", "restricted", "failing", "polling"]
     rooms: Annotated[
         list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
         Field(max_length=500, json_schema_extra={"uniqueItems": True}),

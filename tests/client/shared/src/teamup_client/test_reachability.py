@@ -10,6 +10,8 @@ from teamup_client._config import Binding, owner_key
 from teamup_client._notices import open_store
 from teamup_client._reachability import (
     FAILURE_WINDOW_SECONDS,
+    POLL_FRESH_SECONDS,
+    POLL_INSTRUCTION,
     ROOM_LIMIT,
     WakeOutcomes,
     reachability_report,
@@ -404,7 +406,7 @@ def test_connect_wake_without_a_room_grant_reports_the_blocker_not_plain_success
             await set_wake(console, [ROOM], [])
             receipt = await console.execute(BINDING.binding_key, "connect_wake", {})
             assert receipt["wake_readiness"] == {
-                "state": "ready", "rooms": [ROOM], "blocker": None, "action": None,
+                "state": "ready", "rooms": [ROOM], "blocker": None, "action": None, "poll": None,
             }
 
             await console.execute(BINDING.binding_key, "release_wake", {})
@@ -424,8 +426,12 @@ def test_wake_readiness_names_each_non_grant_blocker(state, blocker):
     readiness = wake_readiness(
         report(state, [ROOM]), wake_connected=True, permission={"rooms": [ROOM], "senders": []}
     )
+    poll = None
+    if state in ("no_driver", "failing"):
+        poll = {"interval_seconds": 60, "instruction": POLL_INSTRUCTION}
     assert readiness == {
-        "state": state, "rooms": [ROOM], "blocker": blocker, "action": BLOCKER_ACTIONS[blocker],
+        "state": state, "rooms": [ROOM], "blocker": blocker,
+        "action": BLOCKER_ACTIONS[blocker], "poll": poll,
     }
 
 
@@ -436,3 +442,69 @@ def test_wake_flag_off_is_the_blocker_even_if_a_report_reads_ready():
     assert readiness["blocker"] == "wake_disconnected"
     # Review F8: `blocker` is null exactly when `state` is `ready`.
     assert readiness["state"] == "disabled"
+
+
+# Poll fallback (#341, mcp-client-v1.md#polling-when-wake-cannot-reach-the-harness).
+
+
+@pytest.mark.parametrize("state", ["no_driver", "failing"])
+def test_a_harness_that_cannot_be_woken_gets_a_poll_instruction(state):
+    from teamup_client._reachability import wake_readiness
+
+    idle = wake_readiness(report(state), wake_connected=True, permission=None)
+    assert idle["state"] == state and idle["blocker"] == state
+    assert idle["poll"]["interval_seconds"] == 60
+    for step in ("teamup_notifications", "wake_event_id", "teamup_binding_status"):
+        assert step in idle["poll"]["instruction"]
+    # While the Agent polls, the state says so and the blocker still names the cause.
+    polling = wake_readiness(report(state), wake_connected=True, permission=None, polling=True)
+    assert polling["state"] == "polling" and polling["blocker"] == state
+    assert polling["poll"] == idle["poll"]
+
+
+@pytest.mark.parametrize(
+    ("state", "connected", "permission"),
+    [
+        ("disabled", True, None),
+        ("disabled", True, {"rooms": [], "senders": []}),
+        ("restricted", True, {"rooms": [ROOM], "senders": [SENDER]}),
+        ("ready", False, None),
+        ("ready", True, None),
+    ],
+)
+def test_owner_and_agent_choices_never_ask_for_a_poll(state, connected, permission):
+    from teamup_client._reachability import wake_readiness, with_polling
+
+    readiness = wake_readiness(
+        report(state), wake_connected=connected, permission=permission, polling=True
+    )
+    assert readiness["poll"] is None
+    assert readiness["state"] != "polling"
+    assert with_polling(report(state), True) == report(state)
+
+
+def test_a_notifications_poll_makes_an_undriven_session_report_polling(tmp_path):
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            assert console.reachability(session) == report("no_driver")
+            session.reachability_changed.clear()
+            console.bindings.note_poll(session)
+            # A new poller is reported at once, not at the next heartbeat.
+            assert session.reachability_changed.is_set()
+            assert console.reachability(session) == report("polling")
+            readiness = console.bindings.wake_readiness(session)
+            assert (readiness["state"], readiness["blocker"]) == ("polling", "no_driver")
+            # Another poll inside the window changes nothing.
+            session.reachability_changed.clear()
+            console.bindings.note_poll(session)
+            assert not session.reachability_changed.is_set()
+            # An Agent that stops polling reverts after 120 seconds.
+            session.last_poll_at -= POLL_FRESH_SECONDS + 1
+            assert console.reachability(session) == report("no_driver")
+            # A woken session never reports polling, whatever the Agent reads.
+            console.bindings.note_poll(session)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert console.reachability(session) == report("ready")
+
+    asyncio.run(scenario())

@@ -28,7 +28,13 @@ from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
-from ._reachability import WakeOutcomes, reachability_report, wake_readiness
+from ._reachability import (
+    POLL_FRESH_SECONDS,
+    WakeOutcomes,
+    reachability_report,
+    wake_readiness,
+    with_polling,
+)
 from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
@@ -86,6 +92,8 @@ class Session:
     harness_changed: asyncio.Event = field(default_factory=asyncio.Event)
     reachability_changed: asyncio.Event = field(default_factory=asyncio.Event)
     wake_outcomes: WakeOutcomes = field(default_factory=WakeOutcomes)
+    # Loop time of the Agent's last teamup_notifications call (poll fallback, #341).
+    last_poll_at: float | None = None
     workers: list = field(default_factory=list)
     pending_bind: tuple[str, str] | None = field(default=None, repr=False)
     reconcile_hold: bool = False
@@ -1158,6 +1166,21 @@ class BindingManager:
             session.reachability_changed.set()
 
     def reachability(self, session: Session) -> dict:
+        return with_polling(self._base_reachability(session), self.polling(session))
+
+    def polling(self, session: Session) -> bool:
+        """Whether the Agent read its notifications within the poll freshness window."""
+        last = session.last_poll_at
+        return last is not None and asyncio.get_running_loop().time() - last <= POLL_FRESH_SECONDS
+
+    def note_poll(self, session: Session) -> None:
+        """Record an Agent's teamup_notifications call; a new poller is reported at once."""
+        was_polling = self.polling(session)
+        session.last_poll_at = asyncio.get_running_loop().time()
+        if not was_polling:
+            session.reachability_changed.set()
+
+    def _base_reachability(self, session: Session) -> dict:
         if (
             not session.wake_connected
             or session.unbound
@@ -1180,8 +1203,9 @@ class BindingManager:
     def wake_readiness(self, session: Session) -> dict:
         """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
         return wake_readiness(
-            self.reachability(session),
+            self._base_reachability(session),
             wake_connected=session.wake_connected,
+            polling=self.polling(session),
             permission=self._notices.wake(
                 *session.identity,
                 server_url=self.state_profile,
@@ -1657,7 +1681,7 @@ class BindingManager:
                     await self._sync_displacement(incumbent, sync_retirement)
             if await self._recover_bind(session, epoch) is None:
                 raise unavailable()
-            return result
+            return {**result, "wake_readiness": self.wake_readiness(session)}
 
     async def set_wake_connected(
         self, session: Session, connected: bool, sync_retirement: RetirementCheck

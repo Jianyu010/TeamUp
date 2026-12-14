@@ -110,6 +110,10 @@ MCP and bridge tests. Use a disposable room and synthetic text for the trial.
   `--console` requires the owner to sign in again after restart before IPC starts.
 - `wake_capable: false`: enable the extension, confirm its descriptor exists, and
   restart Client. An empty `zcode_state` disables discovery.
+- `wake_readiness.poll` in a TeamUp result: TeamUp cannot wake this chat right
+  now, so the chat should poll `teamup_notifications` every 60 seconds as the
+  instruction says. While it polls, `wake_readiness.state` is `polling` and the
+  chat counts as reachable, so it keeps any room it leads.
 - ZCode `not-granted`: grant session write in ZCode; do not change a grant file.
 - Unknown delivery: check the target chat before any manual recovery. The bridge
   persists uncertainty before submission and never automatically resends an

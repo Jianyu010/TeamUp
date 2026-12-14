@@ -704,6 +704,10 @@ def _member_online(connection: sqlite3.Connection, member_id: str, now: int) -> 
     return row is not None and row[0] > now - _HEARTBEAT_MICROS
 
 
+# A polling member reads its notifications at least every two minutes (#341).
+_REACHABLE_STATES = frozenset(("ready", "polling"))
+
+
 def _member_reachable(
     connection: sqlite3.Connection, member_id: str, room_id: str, now: int
 ) -> bool:
@@ -720,7 +724,7 @@ def _member_reachable(
         return True
     report = json.loads(row[1])
     rooms = report["rooms"]
-    return report["state"] == "ready" and (
+    return report["state"] in _REACHABLE_STATES and (
         rooms is None or room_id.lower() in {room.lower() for room in rooms}
     )
 
@@ -5755,7 +5759,7 @@ class Collaboration:
             ).fetchone()
             self._liveness.observe_heartbeat(
                 connection, member_id, None if previous is None else previous["observed_at"], now,
-                reachable=reachability is None or reachability.get("state") == "ready",
+                reachable=reachability is None or reachability.get("state") in _REACHABLE_STATES,
                 fresh_micros=_HEARTBEAT_MICROS,
             )
             connection.execute(
@@ -11443,7 +11447,7 @@ class Collaboration:
         except ValueError:
             return True
         # The gateway validates reports; anything else counts as no report.
-        return not isinstance(report, dict) or report.get("state", "ready") == "ready"
+        return not isinstance(report, dict) or report.get("state", "ready") in _REACHABLE_STATES
 
     def _liveness_presence(
         self, connection: sqlite3.Connection, room_id: str | None, member_id: str, now: int

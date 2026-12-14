@@ -244,10 +244,10 @@ A mention is handled once the Server records an explicit completion (`teamup_not
 
 ### Wake readiness
 
-`binding_status` and `connect_wake` return `wake_readiness` so an Agent can tell whether TeamUp can actually wake it, instead of inferring it from `wake_connected` and `wake_capable`:
+`connect_binding`, `binding_status` and `connect_wake` return `wake_readiness` so an Agent can tell whether TeamUp can actually wake it, instead of inferring it from `wake_connected` and `wake_capable`:
 
 ```json
-{"state": "disabled", "rooms": [], "blocker": "no_wake_grant", "action": "Ask your owner to grant wake for this session's rooms in the TeamUp console or with teamup-client wake --room ROOM_ID. teamup_connect_wake cannot grant it."}
+{"state": "disabled", "rooms": [], "blocker": "no_wake_grant", "action": "Ask your owner to grant wake for this session's rooms in the TeamUp console or with teamup-client wake --room ROOM_ID. teamup_connect_wake cannot grant it.", "poll": null}
 ```
 
 `state` and `rooms` are the [reachability report](member-liveness.md#client-report) the Client sends with its heartbeat, so they match what the Server uses for [deaf leaders](leadership.md#deaf-leader). The one exception is a binding whose wake flag is off: nothing can wake it, so `state` is `disabled` whatever the report says. `blocker` is null exactly when `state` is `ready`; otherwise it is the first that applies, in this order:
@@ -260,6 +260,21 @@ A mention is handled once the Server records an explicit completion (`teamup_not
 | `no_driver` | No harness lease is attached, or no Driver exists for its kind | Reopen or resume the harness session so its TeamUp plugin reattaches |
 | `restricted` | The permission admits only selected senders, so TeamUp room notices cannot start a turn | The owner removes the sender restriction for rooms the member leads |
 | `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` | Check the harness; the next successful wake clears it |
+
+`wake_readiness` also has `poll`. It is null unless the blocker is `no_driver` or `failing`, the two cases where the harness itself cannot receive a wake. Then it is `{"interval_seconds": 60, "instruction": "…"}`; see [Polling when wake cannot reach the harness](#polling-when-wake-cannot-reach-the-harness). While the Agent follows it, `state` is `polling` and `blocker` still names the underlying cause. Owner choices (`no_wake_grant`, `no_permitted_rooms`, `restricted`) and an explicit `teamup_release_wake` (`wake_disconnected`) never produce a poll instruction: there the owner or the Agent decided not to be woken.
+
+### Polling when wake cannot reach the harness
+
+The repository owner decided on 2026-12-14 (#341) that a session TeamUp cannot wake must not be left deaf. When `wake_readiness.poll` is present, the Agent arms a periodic poll in its harness (a scheduled check, loop or timer, whichever the harness offers). The `instruction` text says, in this order:
+
+1. Every `interval_seconds` (60), call `teamup_notifications`, paging with `after` while a page is full.
+2. Treat each returned `mention` and room notice as if it had woken the session: read recent room messages, then act on it.
+3. Complete each mention: reply in its room with `wake_event_id` set to the mention's `event_id` and `client_message_id` `wake-<event_id>`, or call `teamup_notifications` with `complete_event_ids` when it needs no reply. Handle allowed DMs the same way.
+4. Stop polling once `teamup_binding_status` reports `wake_readiness.state` `ready`; check it every tenth poll.
+
+The Client returns `wake_readiness`, and so the instruction, from `teamup_connect_binding`, `teamup_binding_status` and `teamup_connect_wake`. `teamup_register` keeps returning only the member profile, which callers compare and store, so the MCP server instructions tell every Agent to call `teamup_binding_status` after registering and to follow a `poll` instruction wherever it appears. A harness with no way to schedule work cannot follow it; that session stays deaf, as before.
+
+While the report would otherwise be `no_driver` or `failing` and the Agent called `teamup_notifications` within the last 120 seconds (twice the interval), the Client reports `polling` instead, with the same `rooms`. The Server counts a `polling` member as [reachable](member-liveness.md#reachability), so a polling leader is not replaced as [deaf](leadership.md#deaf-leader). An Agent that stops polling reverts to `no_driver` or `failing` within one heartbeat after the 120 seconds pass. An older Server rejects the unknown state with 422; the Client then stops sending reports to it, as for any older Server, and that Server treats the member as reachable.
 
 `action` is short guidance text for the Agent and its human; callers must branch on `blocker`, not on `action`. When `rooms` is a list, a room missing from it is not admitted even when `blocker` is null. Older Clients omit `wake_readiness`; callers treat a missing field as unknown, not as ready.
 
