@@ -577,3 +577,42 @@ def test_room_sync_delta_omits_task_counts_until_head(tmp_path):
             "open_unaddressed": 101,
             "finished_unaddressed": 0,
         }
+
+
+def test_room_sync_head_page_carries_counts_after_task_changes_on_an_earlier_page(tmp_path):
+    with api(tmp_path / "team.sqlite3") as client:
+        for name in ("sender", "reader"):
+            assert enroll(client, name).status_code == 200
+        path = room(client)
+        confirm(client, "sender", path)
+        join(client, "reader", path)
+        confirm(client, "reader", path)
+        reader_scope = _scope(client, "reader", path)
+        baseline = _sync(client, "reader", path, reader_scope).json()
+
+        # 100 task changes fill the first catch-up page; the head page holds only a message.
+        for idx in range(100):
+            created = post(
+                client,
+                "sender",
+                f"{path}/tasks",
+                json={"client_task_id": f"early-{idx}", "title": f"Early {idx}"},
+            )
+            assert created.status_code == 200, created.text
+        assert send(client, path, "after-tasks").status_code == 200
+
+        first = _sync(
+            client, "reader", path, reader_scope, cursor=baseline["next_cursor"]
+        ).json()
+        assert first["has_more"] is True
+        assert "task_counts" not in first
+        head = _sync(client, "reader", path, reader_scope, cursor=first["next_cursor"]).json()
+        assert head["has_more"] is False
+        assert head["changes"]
+        assert not any(change["collection"] == "tasks" for change in head["changes"])
+        assert head["task_counts"]["open"] == 100
+
+        # An idle poll at head has no changes and skips the aggregate.
+        idle = _sync(client, "reader", path, reader_scope, cursor=head["next_cursor"]).json()
+        assert idle["changes"] == []
+        assert "task_counts" not in idle

@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 
+import pytest
 from teamup_client._console import Handler
 from teamup_client._console_data import ConsoleReader, ConsoleSession
 from teamup_client._room_store import open_room_store
@@ -585,5 +586,33 @@ def test_local_projection_is_not_served_without_confirmed_membership():
         result = await reader.tasks(ROOM, "finished", order="desc", limit=5)
         assert result["state"] == "ready" and result["freshness"] == "live"
         assert calls == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("code", "exact"),
+    [("rate_limited", False), ("invalid_response", False), ("not_found", True), ("forbidden", True)],
+)
+def test_union_exactness_depends_on_whether_a_failure_is_a_by_design_exclusion(code, exact):
+    async def scenario():
+        s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        s_b = ConsoleSession("sess-b", "codex", "Beta", "tok-b")
+
+        async def request(method, path, token, *, query=None, body=None):
+            if token == "tok-b":
+                raise ClientError(code, "Reader failed")
+            return {
+                "tasks": [_task(10, status="finished")],
+                "next_after": None,
+                "next_before": None,
+                "total_count": 1,
+                "unaddressed_count": 1,
+            }
+
+        reader = ConsoleReader(lambda: (s_a, s_b), request)
+        result = await reader.tasks(ROOM, "finished", order="desc", limit=5)
+        assert result["state"] == "ready"
+        assert result["total_count_exact"] is exact
 
     asyncio.run(scenario())

@@ -54,6 +54,11 @@ export function openTaskLanes(items, actor) {
   return [["Available", available], ["Taken", taken], ["Ongoing", ongoing]];
 }
 
+// Reconciling an unexplained count change refetches the loaded prefix. Keep that within
+// the local baseline window (100 finished tasks) so it stays cheap; a deeper list keeps
+// its loaded rows, updates the heading, and reconciles on re-entry.
+export const FINISHED_RECONCILE_LIMIT = 100;
+
 export function shouldReloadFinished({
   previousTotal,
   nextTotal,
@@ -62,13 +67,11 @@ export function shouldReloadFinished({
   freshCount,
   fullyLoaded,
 }) {
-  if (fullyLoaded && totalExact && loadedCount + freshCount !== nextTotal) {
-    return true;
-  }
-  if (previousTotal !== null && nextTotal !== previousTotal) {
-    return nextTotal - previousTotal !== freshCount;
-  }
-  return false;
+  // An inexact (lower-bound) total moves without telling us anything about loaded rows.
+  if (!totalExact || loadedCount > FINISHED_RECONCILE_LIMIT) return false;
+  if (fullyLoaded && loadedCount + freshCount !== nextTotal) return true;
+  return previousTotal !== null && nextTotal !== previousTotal
+    && nextTotal - previousTotal !== freshCount;
 }
 
 export function taskPanel(context) {
@@ -204,7 +207,8 @@ export function taskPanel(context) {
         status.textContent = "Showing last loaded tasks · Refresh delayed";
       }
     } finally {
-      if (request === sequence) loadingMore = false;
+      // Always release the flag: a refresh that bumped `sequence` must not strand paging.
+      loadingMore = false;
     }
   }
 
@@ -280,6 +284,22 @@ export function taskPanel(context) {
         freshCount: fresh.length,
         fullyLoaded: wasFullyLoaded,
       });
+      // Newest-first lists place a fresh task by number: one that finished inside the
+      // loaded range belongs mid-list, so repaint the merged model instead of prepending.
+      const number = (task) => Number(task.task_number);
+      const top = finishedItems.length ? number(finishedItems[0]) : NaN;
+      const midList = page1Cursor?.kind === "before" && Number.isFinite(top)
+        && fresh.some((task) => number(task) < top);
+      if (!reloadPaged && midList) {
+        finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))]
+          .sort((a, b) => number(b) - number(a));
+        if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
+          finishedTotal = finishedItems.length;
+        }
+        paint(finishedItems, true);
+        complete = true;
+        return true;
+      }
       if (!reloadPaged) {
         if (fresh.length) {
           finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))];

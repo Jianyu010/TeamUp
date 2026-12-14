@@ -115,6 +115,21 @@ test("shouldReloadFinished detects late-finished older tasks and fully-loaded co
     previousTotal: 80, nextTotal: 80, totalExact: false,
     loadedCount: 75, freshCount: 0, fullyLoaded: true,
   }), false);
+  // An inexact (lower-bound) total that moves never forces a reload
+  assert.equal(shouldReloadFinished({
+    previousTotal: 80, nextTotal: 83, totalExact: false,
+    loadedCount: 75, freshCount: 0, fullyLoaded: false,
+  }), false);
+
+  // A deep list beyond the local window keeps its rows instead of refetching every page
+  assert.equal(shouldReloadFinished({
+    previousTotal: 400, nextTotal: 401, totalExact: true,
+    loadedCount: 300, freshCount: 0, fullyLoaded: false,
+  }), false);
+  assert.equal(shouldReloadFinished({
+    previousTotal: 400, nextTotal: 401, totalExact: true,
+    loadedCount: 400, freshCount: 0, fullyLoaded: true,
+  }), false);
 });
 
 test("refreshFinished reloads so a late-finished older task inside the loaded range appears without re-entry", async () => {
@@ -287,6 +302,17 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
       keys.includes("Finished:task-15"),
       "expected late-finished task #15 to appear after refresh without re-entry",
     );
+
+    // A task that finishes inside page 1's range (#65 below the top #70) is placed in
+    // number order rather than prepended above newer tasks.
+    finishedNums.splice(finishedNums.indexOf(65), 1);
+    await panel.refresh({force: true});
+    finishedNums.push(65);
+    await panel.refresh({force: true});
+    const ordered = elements.get("task-lanes").querySelector(".task-list")
+      .querySelectorAll("[data-task-key]").map((el) => Number(el.dataset.taskKey.split("-")[1]));
+    assert.ok(ordered.includes(65), "expected #65 to appear after it finished");
+    assert.deepEqual(ordered, [...ordered].sort((a, b) => b - a), "Finished stays newest-first");
   } finally {
     globalThis.document = prevDocument;
   }

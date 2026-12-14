@@ -30,6 +30,11 @@ TASK_OBSERVATION_PAGES = 2
 DIRECTORY_OBSERVATION_SECONDS = 3
 PRESENCE_OBSERVATION_SECONDS = 2
 VERSION_OBSERVATION_SECONDS = 2
+# Task-read failures that legitimately exclude a reader from the room task union: it
+# must acknowledge the Board first, or it is not (or no longer) a member of the room.
+_TASK_UNION_EXCLUDED = frozenset(
+    {"board_ack_required", "not_registered", "not_found", "forbidden", "membership_changed"}
+)
 MAX_BEFORE = 1 << 63  # The Server treats this as an unbounded latest-page read.
 
 # The reserved sender of TeamUp system lines; never a directory member.
@@ -1721,9 +1726,9 @@ class ConsoleReader:
             is_first_page=is_first_page,
             freshness="live",
         )
-        # A reader that failed transiently may hold private tasks the union cannot see.
-        # Sessions that need a Board acknowledgment are excluded by design.
-        if any(code == "unavailable" for code in failures.values()):
+        # A reader that failed for any reason other than a by-design exclusion may hold
+        # private tasks the union cannot see, so the union total is only a lower bound.
+        if any(code not in _TASK_UNION_EXCLUDED for code in failures.values()):
             aggregated["total_count_exact"] = False
         return aggregated
 
