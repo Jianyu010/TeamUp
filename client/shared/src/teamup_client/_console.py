@@ -39,6 +39,7 @@ CONSOLE_REQUEST_SECONDS = 18
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
 WORKSPACE_INVENTORY_SECONDS = 30
+NO_GRANT_MAX_VIEW_AGE_SECONDS = 15 * 60
 ROOM_SCOPE_READS = OFFLINE_VIEWS | {"/api/room-members", "/api/room-board"}
 WORKSPACE_RESPONSE_RESERVE_SECONDS = 0.5
 STATIC = {
@@ -80,6 +81,7 @@ class ConsoleSession:
     def __init__(
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
+        clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
@@ -87,17 +89,21 @@ class ConsoleSession:
         self._lock = asyncio.Lock()
         self._login_task = None
         self.cache = offline_cache
+        self._clock = clock
+        self._no_grant_max_view_age = no_grant_max_view_age
         self.connection = "live" if reader is not None else "connecting"
         self._account = None
         self._account_verified_at = None
         self._scopes = None
         self._view_revision = 0
+        self._authority_epoch = 0
         self._scope_revision = 0
         self._history_epoch = secrets.token_hex(16)
         self._needs_reauthentication = False
         self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
         self._sync = None
         self._inventory = None
+        self._last_workspace = None
         self._verify_saved_account = verify_saved_account
         self._saved_account_check = None
         self._writes = set()
@@ -120,6 +126,9 @@ class ConsoleSession:
 
     async def connection_status(self):
         return self.managed_connection.status()
+
+    def _now(self):
+        return monotonic() if self._clock is None else self._clock()
 
     def status(self):
         ready = self.reader is not None and not self._needs_reauthentication
@@ -146,11 +155,13 @@ class ConsoleSession:
 
     def _end_session(self, reason):
         self._reset_workspace_refresh()
+        self._last_workspace = None
         self.reader = None
         self.connection = "connecting"
         self._needs_reauthentication = False
         self._sign_out_reason = reason
         self._view_revision += 1
+        self._authority_epoch += 1
         for task in self._writes:
             task.cancel()
         if reason is not None:
@@ -214,15 +225,20 @@ class ConsoleSession:
                 self._end_if_offline_expired(grant)
                 if self._sign_out_reason:
                     return self._signed_out()
+            previous_account = self._account
             self._reset_workspace_refresh()
             self.reader = reader
             self._needs_reauthentication = False
             self._sign_out_reason = None
             result = self.status()
             if self.cache:
+                if owner != previous_account:
+                    self._last_workspace = None
                 self._account = owner
+                self._account_verified_at = self._now()
                 self.connection = "updating"
                 self._view_revision += 1
+                self._authority_epoch += 1
                 if private and remember_offline and owner and authenticated_scope == self.remember_scope:
                     result["offline_grant"] = self.cache.issue(
                         authenticated_scope, owner, grant, profile_credential=profile_credential,
@@ -234,10 +250,30 @@ class ConsoleSession:
                 result["authenticated_scope"] = authenticated_scope
             return result
 
-    def _workspace_response(self, result, admission):
+    def _workspace_authority(self, admission):
+        if self._sign_out_reason is not None:
+            return "denied"
+        if self._needs_reauthentication:
+            return "reauth_required"
+        if admission is not None:
+            if self.reader is not None and self._account is not None and self._account != admission[0]:
+                return "denied"
+            return "authorized"
+        if self.reader is None:
+            return "denied"
+        if (
+            self._account_verified_at is None
+            or self._now() - self._account_verified_at >= self._no_grant_max_view_age
+        ):
+            return "reauth_required"
+        return "authorized"
+
+    def _workspace_response(self, result, admission, *, authority=None):
+        resolved_authority = self._workspace_authority(admission) if authority is None else authority
         snapshot = {
             **(result or {"rooms": [], "sessions": []}),
             "connection": self.connection,
+            "authority": resolved_authority,
             "workspace_poll_supported": True,
             "room_previews_supported": True,
             "room_history_epoch": self._history_epoch,
@@ -247,6 +283,19 @@ class ConsoleSession:
         if self._needs_reauthentication:
             snapshot["reauthenticate"] = True
         return snapshot
+
+    def _fallback_workspace(self, grant, admission, authority):
+        if (
+            authority == "authorized"
+            and self.reader is not None
+            and self._last_workspace is not None
+            and self._last_workspace[0] == self._account
+            and self._last_workspace[1] == self._history_epoch
+        ):
+            return self.reader.workspace_with_wake_status(self._last_workspace[3])
+        if admission is not None:
+            return self.cache.view(grant, self.remember_scope, "/api/workspace", "")
+        return None
 
     def _cached_view(self, path, query, grant):
         admission = self.cache.admission(grant, self.remember_scope)
@@ -258,9 +307,15 @@ class ConsoleSession:
                 saved = self.cache.view(grant, self.remember_scope, "/api/workspace", "")
                 if saved and denied(saved):
                     self.cache.cutover()
+                    self._last_workspace = None
                     self._history_epoch = secrets.token_hex(16)
+                    self._authority_epoch += 1
         if path != "/api/workspace":
             if admission is None:
+                # Without an offline grant there are no saved pages. While the
+                # account is still authorized the pane read is only delayed.
+                if self.reader is not None and self._workspace_authority(None) == "authorized":
+                    return {"state": "unavailable"}
                 return {"state": "sign_in_required"}
             result = self.cache.view(grant, self.remember_scope, path, query)
             return {**result, "cached": True} if result is not None else {"state": "unavailable"}
@@ -269,8 +324,9 @@ class ConsoleSession:
             return self._signed_out()
         if admission is None and self.reader is None:
             return {"state": "sign_in_required"}
-        result = self.cache.view(grant, self.remember_scope, path, query) if admission else None
-        return self._workspace_response(result, admission)
+        authority = self._workspace_authority(admission)
+        result = self._fallback_workspace(grant, admission, authority)
+        return self._workspace_response(result, admission, authority=authority)
 
     def _probe_saved_account(self):
         if self._saved_account_check is None or self._saved_account_check.done():
@@ -303,6 +359,7 @@ class ConsoleSession:
                     self._previews.suspend()
                     if isinstance(error, ClientError) and error.code in {"session_expired", "unauthorized", "forbidden"}:
                         self._needs_reauthentication = True
+                        self._authority_epoch += 1
                         self._previews.reset()
             return False
         if reader is not self.reader:
@@ -310,8 +367,10 @@ class ConsoleSession:
         if owner != self._account:
             self._end_session(None)
             return False
+        if self._needs_reauthentication:
+            self._authority_epoch += 1
         self._needs_reauthentication = False
-        self._account_verified_at = monotonic()
+        self._account_verified_at = self._now()
         return True
 
     def _retry_workspace_update(self, reader):
@@ -325,7 +384,7 @@ class ConsoleSession:
         workspace_revision = reader.workspace_revision()
         if poll and self.connection == "live" and self._inventory is not None:
             snapshot, deadline, observed_revision = self._inventory
-            if workspace_revision == observed_revision and monotonic() < deadline:
+            if workspace_revision == observed_revision and self._now() < deadline:
                 return snapshot, self._view_revision, workspace_revision, True
         revision = self._view_revision
         try:
@@ -357,7 +416,8 @@ class ConsoleSession:
         if self._scopes:
             scopes = {key: item.with_observed_policy(self._scopes.get(key)) for key, item in scopes.items()}
         recovering = self.connection != "live"
-        reset = recovering or self._scopes != scopes
+        scopes_changed = self._scopes != scopes
+        reset = recovering or scopes_changed
         retained = {}
         if reset:
             retained = self.cache.saved_chat_scopes(scopes, owner=self._account, scope=self.remember_scope)
@@ -371,10 +431,13 @@ class ConsoleSession:
             if retained is None:
                 self._end_session("offline_expired")
                 return None
+            self._last_workspace = (self._account, self._history_epoch, workspace_revision, snapshot)
             self.connection = "updating"
             self._previews.suspend()
             self._view_revision += 1
             self._scope_revision += 1
+            if scopes_changed:
+                self._authority_epoch += 1
             revision = self._view_revision
             try:
                 async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
@@ -392,12 +455,16 @@ class ConsoleSession:
                 return None
             if any(row[1] != generation for row in retained.values()):
                 self._history_epoch = secrets.token_hex(16)
+                self._last_workspace = None
+                self._authority_epoch += 1
             retained = {key: row for key, row in retained.items() if row[1] == generation}
             for confirmed, _ in retained.values():
                 scopes[(confirmed.room, confirmed.session)] = confirmed
         if reset:
             self._view_revision += 1
             self._scope_revision += 1
+            if scopes_changed:
+                self._authority_epoch += 1
         self._scopes = scopes
         committed = self.cache.commit_workspace(
             snapshot, reset=reset, owner=self._account, scope=self.remember_scope, retain=retained,
@@ -407,7 +474,8 @@ class ConsoleSession:
             self._end_session("offline_expired")
             return None
         self.connection = "live"
-        self._inventory = snapshot, monotonic() + WORKSPACE_INVENTORY_SECONDS, workspace_revision
+        self._inventory = snapshot, self._now() + WORKSPACE_INVENTORY_SECONDS, workspace_revision
+        self._last_workspace = (self._account, self._history_epoch, workspace_revision, snapshot)
         self._reconcile_previews(reader, snapshot, workspace_revision)
         return snapshot, self._view_revision, workspace_revision, False
 
@@ -499,7 +567,7 @@ class ConsoleSession:
         return (
             self.reader is not None and self.connection == "live" and self._account is not None
             and self._account_verified_at is not None
-            and monotonic() - self._account_verified_at < WORKSPACE_INVENTORY_SECONDS
+            and self._now() - self._account_verified_at < WORKSPACE_INVENTORY_SECONDS
         )
 
     def _preview_authorized(self, scope):
@@ -526,7 +594,7 @@ class ConsoleSession:
         current = self._preview_bindings.get((room, session))
         if (
             current is None or reader is not self.reader
-            or self._inventory is None or monotonic() >= self._inventory[1]
+            or self._inventory is None or self._now() >= self._inventory[1]
             or not self._preview_authorized(current[0])
         ):
             return None
@@ -619,8 +687,12 @@ class ConsoleSession:
             if invalidate is not None:
                 invalidate(session, room)
         self._inventory = None
+        # Fail closed: a fallback snapshot must not list a room or session this
+        # session just invalidated.
+        self._last_workspace = None
         self._view_revision += 1
         self._scope_revision += 1
+        self._authority_epoch += 1
         if room is not None:
             self.cache.discard("/api/room", "", room=room)
         elif session is not None:
@@ -632,11 +704,13 @@ class ConsoleSession:
     def _preview_sync_reset(self, session, room):
         if room is None and session is None:
             self._history_epoch = secrets.token_hex(16)
+            self._last_workspace = None
             self._previews.invalidate_generation()
             self._preview_bindings.clear()
             self._inventory = None
             self._view_revision += 1
             self._scope_revision += 1
+            self._authority_epoch += 1
             self.cache.cutover()
         else:
             self._previews.rotate_revision()
@@ -678,7 +752,7 @@ class ConsoleSession:
             return self._cached_view(path, query, grant)
         if operation is None:
             return {"state": "not_found"}
-        revision = self._view_revision
+        authority_epoch = self._authority_epoch
         scope_revision = self._scope_revision
         snapshot = await operation
         if self.reader is not reader:
@@ -693,21 +767,27 @@ class ConsoleSession:
             if room is not None:
                 self._invalidate_preview_scopes(room=room, session=params.get("session", [None])[0])
                 return snapshot
-        if self.connection != "live":
-            return self._cached_view(path, query, grant)
-        if self._view_revision != revision:
+        if self._authority_epoch != authority_epoch:
             return {"state": "unavailable"}
+        if self.connection != "live":
+            admission = self.cache.admission(grant, self.remember_scope)
+            if self._workspace_authority(admission) != "authorized":
+                return self._cached_view(path, query, grant)
+            if state == "unavailable":
+                cached = self.cache.view(grant, self.remember_scope, path, query) if admission else None
+                return {**cached, "cached": True} if cached is not None else snapshot
+            return snapshot
         if path == "/api/room-board" and state == "ready":
             room = parse_qs(query).get("room", [None])[0]
             self._observe_preview_board(room, snapshot.get("board", {}).get("version"))
         if path in OFFLINE_VIEWS:
             if state == "unavailable":
                 params = parse_qs(query)
-                if path == "/api/room" and "limit" in params and self._preview_account_valid():
-                    if "before" in params or "after" in params:
+                if self._preview_account_valid():
+                    if path == "/api/room" and ("before" in params or "after" in params):
                         return snapshot
-                    if self.cache.view(grant, self.remember_scope, path, query) is None:
-                        return snapshot
+                    cached = self.cache.view(grant, self.remember_scope, path, query)
+                    return {**cached, "cached": True} if cached is not None else snapshot
                 self.connection = "connecting"
                 self._previews.suspend()
                 self._view_revision += 1

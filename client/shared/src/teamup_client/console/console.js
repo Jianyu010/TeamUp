@@ -1,8 +1,8 @@
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {
-  OlderTranscriptRead, RoomViewCache, mergeRecentTranscript, messageRow, readSavedTranscript,
-  readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard, transcriptAnchor,
-  transcriptAnchorTop, roomViewBytes, trimTranscript,
+  OlderTranscriptRead, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
+  readSavedTranscript, readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard,
+  snapshotAuthority, transcriptAnchor, transcriptAnchorTop, roomViewBytes, trimTranscript,
 } from "/console-history.mjs";
 import {roomBoard} from "/console-board.js";
 import {clearTeam, memberNames, roomMembers, renderSessionChoices, renderTeam, teamRendered,
@@ -42,6 +42,7 @@ const state = {
 };
 const refreshInterval = 5000;
 const transcriptCatchUpDelay = 250;
+const noGrantMaxViewAgeMs = 15 * 60 * 1000;
 const desktop = location.protocol === "teamup:";
 const warmRooms = () => desktop && state.workspace.room_previews_supported === true;
 const roomViews = new RoomViewCache();
@@ -64,7 +65,11 @@ let managedConnection;
 let connectionUnsupported = false;
 let changingConnection = false;
 let connectionRevision = 0;
+let authorityEpoch = 0;
+let currentAuthority = null;
+let lastAuthorizedAt = null;
 let offlineExpiry;
+let noGrantExpiry;
 const readOnly = () => desktopPhase === "connecting" || desktopPhase === "updating";
 let key;
 if (!desktop) {
@@ -85,7 +90,7 @@ function node(tag, text, className) {
 
 async function read(path, params, action) {
   if (action && readOnly() && path !== "/api/login") return {state: "unavailable"};
-  const revision = connectionRevision;
+  const epoch = authorityEpoch;
   const scope = action ? null : roomReadScope(path, params);
   const generation = roomViewGeneration;
   const scopedRoom = !action && warmRooms() && roomPaneRoutes.has(path);
@@ -111,7 +116,7 @@ async function read(path, params, action) {
   } catch {
     throw new Error("connection");
   }
-  const changedConnection = revision !== connectionRevision;
+  const changedAuthority = epoch !== authorityEpoch;
   const denied = response.ok && (lostRoomStates.has(result.state) || result.state === "board_ack_required");
   const deniedRoom = denied && generation === roomViewGeneration && scope !== null
     && scope === roomReadScope(path, params);
@@ -119,8 +124,8 @@ async function read(path, params, action) {
       && previewKey === readViewKey(params.room, params.session)) {
     if (invalidatePreview(previewKey)) scheduleWorkspacePoll(0);
   }
-  if (path !== "/api/workspace" && path !== "/api/login" && changedConnection && !deniedRoom) {
-    throw new Error("connection_changed");
+  if (path !== "/api/workspace" && path !== "/api/login" && changedAuthority && !deniedRoom) {
+    throw new Error("authority_changed");
   }
   if (!response.ok && !action) {
     if (desktop && path === "/api/workspace" && response.status === 503 &&
@@ -137,7 +142,7 @@ async function read(path, params, action) {
     showConnection({...state.workspace, connection: "connecting"});
     scheduleWorkspacePoll(1000);
   }
-  if (deniedRoom) clearDeniedRoom(path, result.state, changedConnection || Boolean(previewKey));
+  if (deniedRoom) clearDeniedRoom(path, result.state, changedAuthority || Boolean(previewKey));
   return result;
 }
 
@@ -1363,13 +1368,14 @@ function roomReadScope(path, params) {
     membership?.membership_id, membership?.current, membership?.acknowledged]);
 }
 
-function clearDeniedRoom(path, stateCode, changedConnection) {
+function clearDeniedRoom(path, stateCode, changedAuthority) {
+  authorityEpoch++;
   if (path === "/api/tasks") {
-    if (changedConnection) tasks.reset();
+    if (changedAuthority) tasks.reset();
     return;
   }
   if (warmRooms()) cancelOlderRead();
-  if (path !== "/api/room" || changedConnection) {
+  if (path !== "/api/room" || changedAuthority) {
     state.requestNumber++;
     state.roomRead = null;
     state.chat = {state: stateCode, messages: []};
@@ -1380,7 +1386,7 @@ function clearDeniedRoom(path, stateCode, changedConnection) {
     if (warmRooms()) members.reset();
     return;
   }
-  if (path !== "/api/room-members" || changedConnection) members.reset();
+  if (path !== "/api/room-members" || changedAuthority) members.reset();
   if (path !== "/api/room-board") boardPanel.setRoom(null, [], null);
   focused.reset();
 }
@@ -1445,7 +1451,7 @@ async function refreshRoom(before, {revalidate = false} = {}) {
     return !page.cached;
   } catch (error) {
     if (!valid()) return false;
-    if (error.message === "connection" || error.message === "connection_changed") return unavailable();
+    if (error.message === "connection" || error.message === "authority_changed") return unavailable();
     const key = warmRooms() ? currentViewKey() : null;
     if (key) {
       invalidatePreview(key);
@@ -1502,6 +1508,7 @@ function setConnection(message, live) {
 }
 
 function clearCachedViews() {
+  authorityEpoch++;
   clearRoomViews();
   state.requestNumber++;
   state.roomRead = null;
@@ -1519,13 +1526,22 @@ function clearCachedViews() {
 
 function showConnection(snapshot, {clear = true} = {}) {
   clearTimeout(offlineExpiry);
+  clearTimeout(noGrantExpiry);
   const disconnected = managedConnection?.state === "disconnected";
   const phase = disconnected ? "connecting" : snapshot?.connection ?? null;
+  const authority = snapshot ? snapshotAuthority(snapshot) : "denied";
   const wasReadOnly = readOnly();
+  if (currentAuthority !== null && currentAuthority !== authority) {
+    authorityEpoch++;
+  }
+  currentAuthority = snapshot ? authority : null;
+  if (authority === "authorized" && (phase === "live" || lastAuthorizedAt === null)) {
+    lastAuthorizedAt = Date.now();
+  } else if (authority !== "authorized") {
+    lastAuthorizedAt = null;
+  }
   if (desktopPhase !== phase) {
     connectionRevision++;
-    state.requestNumber++;
-    state.roomRead = null;
   }
   desktopPhase = phase;
   renderOlderControl();
@@ -1548,25 +1564,33 @@ function showConnection(snapshot, {clear = true} = {}) {
     const expires = snapshot?.offline_expires_at;
     if (expires) {
       offlineExpiry = setTimeout(() => {
-        connectionRevision++;
+        currentAuthority = "denied";
         clearCachedViews();
         state.workspace = {sessions: [], rooms: []};
         show("workspace");
         hint.textContent = "Saved access expired. Waiting for the server…";
         void refresh();
       }, Math.max(0, expires * 1000 - Date.now()));
+    } else if (authority === "authorized") {
+      const deadline = (lastAuthorizedAt ?? Date.now()) + noGrantMaxViewAgeMs;
+      noGrantExpiry = setTimeout(() => {
+        currentAuthority = "reauth_required";
+        clearCachedViews();
+        state.workspace = {sessions: [], rooms: []};
+        show("workspace");
+        hint.textContent = "Session verification expired. Waiting for the server…";
+        void refresh();
+      }, Math.max(0, deadline - Date.now()));
     }
   }
-  if (clear && readOnly()) {
-    if (snapshot?.offline_expires_at * 1000 > Date.now()) {
-      if (!wasReadOnly) {
-        members.markStale({preservePresence: warmRooms()});
-        state.teamNumber++;
-        state.teamPending = false;
-        clearTeam();
-      }
-    } else {
+  if (clear) {
+    if (authority !== "authorized") {
       clearCachedViews();
+    } else if (readOnly() && !wasReadOnly) {
+      members.markStale({preservePresence: warmRooms()});
+      state.teamNumber++;
+      state.teamPending = false;
+      clearTeam();
     }
   }
 }
@@ -1603,6 +1627,29 @@ async function refreshVersions() {
 
 function applyWorkspace(snapshot, {revalidate = false, background = false} = {}) {
   let taskRead;
+  if (snapshotAuthority(snapshot) !== "authorized") {
+    clearCachedViews();
+    state.workspace = {sessions: [], rooms: []};
+    if (state.page === "room") show("workspace");
+    else renderWorkspace();
+    return;
+  }
+  if (state.page === "room" && isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
+    const previousJoin = activeRoom()?.memberships.find((item) => item.session === state.reader);
+    if (previousJoin) {
+      snapshot = {
+        ...snapshot,
+        rooms: snapshot.rooms.map((room) => room.id !== state.room ? room : {
+          ...room,
+          memberships: room.memberships.map((join) => join.session !== state.reader ? join : {
+            ...join,
+            current: previousJoin.current,
+            acknowledged: previousJoin.acknowledged,
+          }),
+        }),
+      };
+    }
+  }
   const changed = JSON.stringify(snapshot) !== JSON.stringify(state.workspace);
   const oldReader = state.reader;
   const oldMember = sessionFor(oldReader)?.member_id;
@@ -1632,6 +1679,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     const scopeChanged = state.reader !== oldReader || sessionFor(state.reader)?.member_id !== oldMember ||
       board?.membership_id !== oldBoard?.membership_id;
     if (scopeChanged || !sameBoard(board, oldBoard)) {
+      authorityEpoch++;
       state.requestNumber++;
       state.chat = null;
       state.roomRead = null;
@@ -2049,11 +2097,15 @@ async function refresh({poll = false} = {}) {
     if (expire) maintenanceNotice.stop();
     if (desktop && !expire) {
       if (error.message === "connection" && readOnly()) return;
-      if (error.message === "connection" && state.workspace.offline_expires_at * 1000 > Date.now()) {
+      const withinNoGrantWindow = currentAuthority === "authorized" && lastAuthorizedAt !== null
+        && Date.now() - lastAuthorizedAt < noGrantMaxViewAgeMs;
+      if (error.message === "connection" && (
+        state.workspace.offline_expires_at * 1000 > Date.now() || withinNoGrantWindow
+      )) {
         showConnection({...state.workspace, connection: "connecting"});
         return;
       }
-      showConnection({connection: "connecting"});
+      showConnection({connection: "connecting", authority: "reauth_required"});
       displayWorkspace();
     } else {
       showConnection(null);

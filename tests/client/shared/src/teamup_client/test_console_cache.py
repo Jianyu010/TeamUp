@@ -701,7 +701,9 @@ def test_roster_denial_after_a_transport_failure_is_applied_only_in_its_original
             await console.desktop_read(reader, "/api/room", query, grant, page(saved))
             delayed = asyncio.create_task(console.desktop_read(reader, "/api/room-members", query, grant, roster()))
             await entered.wait()
-            await console.desktop_read(reader, "/api/tasks", query, grant, page({"state": "unavailable"}))
+            reader.account_error = "unavailable"
+            assert (await console.desktop_workspace(grant))["connection"] == "connecting"
+            reader.account_error = None
             if changed_scope:
                 reader.membership_id = "after"
                 assert (await console.desktop_workspace(grant))["connection"] == "updating"
@@ -802,6 +804,296 @@ def test_new_reader_fences_cached_views_after_a_denial_before_first_inventory(tm
                 result = await console.desktop_read(console.reader, "/api/room", "session=lost&room=one", grant, None)
                 assert result == {"state": "unavailable"}
                 assert cache.view(grant, "scope", "/api/workspace", "") is None
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("error", ["session_expired", "unauthorized", "forbidden"])
+def test_authority_becomes_reauth_required_on_auth_errors_while_connecting(tmp_path, error):
+    async def scenario():
+        now = [1000.0]
+        reader = WorkspaceReader()
+
+        async def sign_in(*args):
+            return reader, "scope", "fixture-account-credential", "alice"
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: int(now[0])) as cache:
+            console = ConsoleSession(None, sign_in, "scope", cache, clock=lambda: now[0])
+            try:
+                await console.login("alice", "fixture", private=True, remember_offline=False)
+                assert (await console.desktop_workspace(None))["connection"] == "updating"
+                live = await console.desktop_workspace(None)
+                assert live["connection"] == "live" and live["authority"] == "authorized"
+                reader.account_error = "unavailable"
+                connecting = await console.desktop_workspace(None)
+                assert connecting["connection"] == "connecting"
+                assert connecting["authority"] == "authorized"
+                assert connecting["rooms"][0]["id"] == "one"
+                reader.account_error = error
+                denied = await console.desktop_workspace(None)
+                assert denied["connection"] == "connecting"
+                assert denied["authority"] == "reauth_required"
+                assert denied["reauthenticate"] is True
+                assert denied["rooms"] == []
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_account_switch_while_connecting_denies_authority_and_clears_views(tmp_path):
+    async def scenario():
+        now = [1000.0]
+        reader = WorkspaceReader()
+
+        async def sign_in(*args):
+            return reader, "scope", "fixture-account-credential", "alice"
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: int(now[0])) as cache:
+            console = ConsoleSession(None, sign_in, "scope", cache, clock=lambda: now[0])
+            try:
+                await console.login("alice", "fixture", private=True, remember_offline=False)
+                await console.desktop_workspace(None)
+                live = await console.desktop_workspace(None)
+                assert live["authority"] == "authorized"
+                reader.account_error = "unavailable"
+                assert (await console.desktop_workspace(None))["authority"] == "authorized"
+                reader.account_error = None
+                reader.owner = "bob"
+                switched = await console.desktop_workspace(None)
+                assert switched == {"state": "sign_in_required"}
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_no_grant_authority_expires_after_fifteen_minutes_without_verification(tmp_path):
+    from teamup_client._console import NO_GRANT_MAX_VIEW_AGE_SECONDS
+
+    async def scenario():
+        now = [1000.0]
+        reader = WorkspaceReader()
+
+        async def sign_in(*args):
+            return reader, "scope", "fixture-account-credential", "alice"
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: int(now[0])) as cache:
+            console = ConsoleSession(None, sign_in, "scope", cache, clock=lambda: now[0])
+            try:
+                await console.login("alice", "fixture", private=True, remember_offline=False)
+                await console.desktop_workspace(None)
+                live = await console.desktop_workspace(None)
+                assert live["connection"] == "live" and live["authority"] == "authorized"
+                assert "offline_expires_at" not in live
+                reader.account_error = "unavailable"
+                now[0] += NO_GRANT_MAX_VIEW_AGE_SECONDS - 1
+                still_ok = await console.desktop_workspace(None)
+                assert still_ok["connection"] == "connecting"
+                assert still_ok["authority"] == "authorized"
+                assert still_ok["rooms"][0]["id"] == "one"
+                now[0] += 1
+                expired = await console.desktop_workspace(None)
+                assert expired["connection"] == "connecting"
+                assert expired["authority"] == "reauth_required"
+                assert expired["rooms"] == []
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_no_grant_live_connecting_updating_live_preserves_authorized_workspace(tmp_path):
+    async def scenario():
+        now = [1000.0]
+        reader = WorkspaceReader()
+
+        async def sign_in(*args):
+            return reader, "scope", "fixture-account-credential", "alice"
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: int(now[0])) as cache:
+            console = ConsoleSession(None, sign_in, "scope", cache, clock=lambda: now[0])
+            try:
+                await console.login("alice", "fixture", private=True, remember_offline=False)
+                await console.desktop_workspace(None)
+                live = await console.desktop_workspace(None)
+                assert live["connection"] == "live" and live["authority"] == "authorized"
+                assert live["rooms"][0]["id"] == "one"
+                reader.account_error = "unavailable"
+                connecting = await console.desktop_workspace(None)
+                assert connecting["connection"] == "connecting"
+                assert connecting["authority"] == "authorized"
+                assert connecting["rooms"][0]["id"] == "one"
+                reader.account_error = None
+                updating = await console.desktop_workspace(None)
+                assert updating["connection"] == "updating"
+                assert updating["authority"] == "authorized"
+                assert updating["rooms"][0]["id"] == "one"
+                recovered = await console.desktop_workspace(None)
+                assert recovered["connection"] == "live"
+                assert recovered["authority"] == "authorized"
+                assert recovered["rooms"][0]["id"] == "one"
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_stale_console_cache_cannot_downgrade_live_board_during_updating_but_new_epoch_can(tmp_path):
+    async def scenario():
+        class BoardReader(WorkspaceReader):
+            board_version = 5
+
+            async def workspace(self, **options):
+                return {
+                    "rooms": [{
+                        "id": "one",
+                        "memberships": [{
+                            "session": "s1",
+                            "membership_id": "m1",
+                            "current": self.board_version,
+                            "acknowledged": self.board_version,
+                        }],
+                    }],
+                    "sessions": [{"id": "s1", "state": "ready", "member_id": "mem-1"}],
+                }
+
+        reader = BoardReader()
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: 1000) as cache:
+            console, grant = await open_workspace(cache, reader)
+            try:
+                # Overwrite ConsoleCache with an older board version to simulate a stale cache row.
+                cache.save("/api/workspace", "", {
+                    "rooms": [{
+                        "id": "one",
+                        "memberships": [{
+                            "session": "s1", "membership_id": "m1", "current": 2, "acknowledged": 2,
+                        }],
+                    }],
+                    "sessions": [{"id": "s1", "state": "ready", "member_id": "mem-1"}],
+                })
+                reader.account_error = "unavailable"
+                connecting = await console.desktop_workspace(grant)
+                assert connecting["connection"] == "connecting"
+                assert connecting["authority"] == "authorized"
+                assert connecting["rooms"][0]["memberships"][0]["current"] == 5
+                reader.account_error = None
+                updating = await console.desktop_workspace(grant)
+                assert updating["connection"] == "updating"
+                assert updating["rooms"][0]["memberships"][0]["current"] == 5
+                # A generation reset (new room_history_epoch) allows a restored Server to present a lower board.
+                old_epoch = updating["room_history_epoch"]
+                console._preview_sync_reset(None, None)
+                reader.board_version = 1
+                recovered = await console.desktop_workspace(grant)
+                assert recovered["connection"] == "live"
+                assert recovered["room_history_epoch"] != old_epoch
+                assert recovered["rooms"][0]["memberships"][0]["current"] == 1
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_late_response_fenced_by_authority_epoch_not_freshness_only_transition(tmp_path):
+    async def scenario():
+        now = [1000.0]
+        reader = WorkspaceReader()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_read():
+            entered.set()
+            await release.wait()
+            return {"state": "ready", "messages": ["arrived"]}
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: int(now[0])) as cache:
+            console, grant = await open_workspace(cache, reader)
+            try:
+                # 1. Freshness-only transition (live -> connecting) does NOT discard an in-flight read.
+                read = asyncio.create_task(
+                    console.desktop_read(reader, "/api/room", "room=one&session=s1", grant, slow_read()),
+                )
+                await entered.wait()
+                reader.account_error = "unavailable"
+                assert (await console.desktop_workspace(grant))["connection"] == "connecting"
+                release.set()
+                assert await read == {"state": "ready", "messages": ["arrived"]}
+
+                # 2. Authority transition (session_expired) DOES discard an in-flight read.
+                reader.account_error = None
+                assert (await console.desktop_workspace(grant))["connection"] == "updating"
+                assert (await console.desktop_workspace(grant))["connection"] == "live"
+                entered.clear()
+                release.clear()
+                read2 = asyncio.create_task(
+                    console.desktop_read(reader, "/api/room", "room=one&session=s1", grant, slow_read()),
+                )
+                await entered.wait()
+                reader.account_error = "session_expired"
+                reauth = await console.desktop_workspace(grant)
+                assert reauth["authority"] == "reauth_required"
+                release.set()
+                assert await read2 == {"state": "unavailable"}
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("denial", ["membership_changed", "board_ack_required", "room_archived"])
+def test_authoritative_room_denials_clear_immediately(tmp_path, denial):
+    async def scenario():
+        reader = WorkspaceReader()
+        query = "room=one&session=s1"
+
+        async def page(result):
+            return result
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: 1000) as cache:
+            console, grant = await open_workspace(cache, reader)
+            try:
+                saved = {"state": "ready", "messages": ["secret"]}
+                assert await console.desktop_read(reader, "/api/room", query, grant, page(saved)) == saved
+                assert cache.view(grant, "scope", "/api/room", query) == saved
+                epoch_before = console._authority_epoch
+                result = await console.desktop_read(
+                    reader, "/api/room", query, grant, page({"state": denial, "messages": []}),
+                )
+                assert result["state"] == denial
+                assert console._authority_epoch == epoch_before + 1
+                assert cache.view(grant, "scope", "/api/room", query) is None
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
+def test_single_pane_unavailable_keeps_workspace_live_when_account_is_fresh(tmp_path):
+    async def scenario():
+        now = [1000.0]
+        reader = WorkspaceReader()
+
+        async def page(result):
+            return result
+
+        with open_console_cache(tmp_path / "client.sock", clock=lambda: int(now[0])) as cache:
+            console, grant = await open_workspace(cache, reader)
+            try:
+                # Single-pane unavailable with fresh account verification does not tear down global live phase.
+                result = await console.desktop_read(
+                    reader, "/api/tasks", "room=one", grant, page({"state": "unavailable"}),
+                )
+                assert result == {"state": "unavailable"}
+                assert console.connection == "live"
+                # Another pane continues working normally.
+                chat = {"state": "ready", "messages": ["ok"]}
+                assert await console.desktop_read(
+                    reader, "/api/room", "room=one&session=s1", grant, page(chat),
+                ) == chat
+                assert console.connection == "live"
             finally:
                 await console.close()
 

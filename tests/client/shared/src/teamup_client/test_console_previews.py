@@ -434,7 +434,7 @@ def test_latest_chat_failure_returns_saved_page_to_a_reopened_window(tmp_path):
                 )
                 result = await console.desktop_read(reader, "/api/room", query, grant, unavailable())
                 assert result == {**saved, "cached": True}
-                assert console.connection == "connecting"
+                assert console.connection == "live"
             finally:
                 await console.close()
 

@@ -424,3 +424,39 @@ export function messageRow(node, message, {expanded = false, dismissHover = fals
   row.append(time, content);
   return row;
 }
+
+export function snapshotAuthority(snapshot, now = Date.now()) {
+  if (!snapshot) return "denied";
+  if (typeof snapshot.authority === "string") return snapshot.authority;
+  if (!snapshot.connection || snapshot.connection === "live") return "authorized";
+  if (snapshot.offline_expires_at * 1000 > now) return "authorized";
+  return "denied";
+}
+
+export function isStaleFallbackBoard(previousWorkspace, incomingWorkspace, roomId, readerSession) {
+  if (!previousWorkspace || !incomingWorkspace || !roomId || !readerSession) return false;
+  if (incomingWorkspace.connection !== "connecting" && incomingWorkspace.connection !== "updating") return false;
+  if (previousWorkspace.room_history_epoch && incomingWorkspace.room_history_epoch
+      && previousWorkspace.room_history_epoch !== incomingWorkspace.room_history_epoch) {
+    return false;
+  }
+  const prevRoom = previousWorkspace.rooms?.find((room) => room.id === roomId);
+  const nextRoom = incomingWorkspace.rooms?.find((room) => room.id === roomId);
+  if (!prevRoom || !nextRoom) return false;
+  const prevJoin = prevRoom.memberships?.find((item) => item.session === readerSession);
+  const nextJoin = nextRoom.memberships?.find((item) => item.session === readerSession);
+  if (!prevJoin || !nextJoin) return false;
+  const prevSession = previousWorkspace.sessions?.find((item) => item.id === readerSession);
+  const nextSession = incomingWorkspace.sessions?.find((item) => item.id === readerSession);
+  if (prevSession?.member_id !== nextSession?.member_id) return false;
+  if (prevJoin.membership_id !== nextJoin.membership_id) return false;
+  if (typeof prevJoin.current === "number" && typeof nextJoin.current === "number"
+      && nextJoin.current < prevJoin.current) {
+    return true;
+  }
+  if (typeof prevJoin.acknowledged === "number" && typeof nextJoin.acknowledged === "number"
+      && nextJoin.acknowledged < prevJoin.acknowledged) {
+    return true;
+  }
+  return false;
+}
