@@ -428,7 +428,7 @@ def test_wake_readiness_names_each_non_grant_blocker(state, blocker):
     )
     poll = None
     if state in ("no_driver", "failing"):
-        poll = {"interval_seconds": 60, "instruction": POLL_INSTRUCTION}
+        poll = {"interval_seconds": 60, "rooms": [ROOM], "instruction": POLL_INSTRUCTION}
     assert readiness == {
         "state": state, "rooms": [ROOM], "blocker": blocker,
         "action": BLOCKER_ACTIONS[blocker], "poll": poll,
@@ -554,3 +554,21 @@ def test_failing_does_not_age_out_while_the_agent_polls(tmp_path):
             assert console.bindings.wake_readiness(session)["poll"] is None
 
     asyncio.run(scenario())
+
+
+def test_the_poll_keeps_the_owner_room_allowlist_and_says_when_to_stop():
+    """#341 review F3/F4: poll only in permitted rooms; stop once poll is null."""
+    from teamup_client._reachability import wake_readiness
+
+    scoped = wake_readiness(
+        report("no_driver", [ROOM]), wake_connected=True, permission={"rooms": [ROOM], "senders": []}
+    )
+    assert scoped["poll"]["rooms"] == [ROOM]
+    everywhere = wake_readiness(report("no_driver"), wake_connected=True, permission=None)
+    assert everywhere["poll"]["rooms"] is None
+    instruction = scoped["poll"]["instruction"]
+    assert "only in the rooms listed in wake_readiness.poll.rooms" in instruction
+    assert "stop polling as soon as wake_readiness.poll is null" in instruction
+    # A release or revoke removes poll, which is the Agent's signal to stop.
+    released = wake_readiness(report("no_driver"), wake_connected=False, permission=None)
+    assert released["poll"] is None
