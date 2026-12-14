@@ -127,7 +127,8 @@ TOOLS = [
     ),
     tool(
         "connect_wake",
-        "Resume automatic wakes for this bound session under its existing wake permissions.",
+        "Resume automatic wakes for this bound session under its existing wake permissions. "
+        "It cannot grant room wake permission: check wake_readiness.blocker in the result.",
     ),
     tool(
         "retire_identity",

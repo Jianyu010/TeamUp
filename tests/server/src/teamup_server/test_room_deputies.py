@@ -858,6 +858,46 @@ def test_a_deaf_leader_gets_one_notice_and_a_log_entry_when_the_grace_starts(rol
     assert roles.role_ids()[0] == roles.id(roles.leader)
 
 
+@pytest.mark.parametrize(
+    ("report", "blocker", "action"),
+    [
+        (
+            {"state": "disabled", "rooms": []},
+            "wake is turned off for this session or its wake permission admits no rooms",
+            "teamup-client wake --room {room}",
+        ),
+        (
+            {"state": "ready", "rooms": ["00000000-0000-4000-8000-0000000000ff"]},
+            "this room is not in the session's wake permission",
+            "teamup-client wake --room {room}",
+        ),
+        (DEAF, "nothing is attached that TeamUp could wake", "Reopen or resume the harness"),
+        (
+            {"state": "restricted", "rooms": None},
+            "wake admits only selected senders",
+            "remove the sender restriction",
+        ),
+        ({"state": "failing", "rooms": None}, "the last 3 wake attempts failed", "Check that"),
+    ],
+    ids=["no-grant", "room-excluded", "no-driver", "restricted", "failing"],
+)
+def test_leadership_at_risk_names_the_blocker_and_the_action_that_clears_it(
+    roles, report, blocker, action
+):
+    """#336: a bound leader with wake connected but no room grant learns the real blocker."""
+    roles.add("peer")
+    deaf_beat(roles, report=report)
+    roles.db.sweep_room_leadership()
+    [notice] = [
+        n for n in roles.db.room_notices(roles.leader)["notices"] if n["kind"] == "leadership_at_risk"
+    ]
+    text = notice["text"]
+    assert blocker in text
+    assert action.format(room=roles.room) in text
+    assert "teamup_connect_wake alone does not grant room wake permission" in text
+    assert "Enable wake for this room" not in text
+
+
 @pytest.mark.parametrize("recovery", ["reachable", "offline"])
 def test_the_deaf_grace_restarts_when_the_leader_is_reachable_or_offline(roles, recovery):
     roles.add("peer")

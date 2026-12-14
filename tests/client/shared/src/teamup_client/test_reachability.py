@@ -351,3 +351,75 @@ def test_failed_room_notice_wakes_mark_the_session_failing(tmp_path):
             assert console.reachability(session) == report("ready")
 
     asyncio.run(scenario())
+
+
+class WakeServer(Server):
+    """Accepts connect_wake and binding_status for a bound static member (#336)."""
+
+    wake = True
+
+    async def request(self, method, path, token, *, query=None, body=None, **kwargs):
+        if path == "/members/me":
+            return {**PROFILE, "binding_epoch": 1, "wake_connected": self.wake}
+        if path == "/members/me/wake":
+            assert (method, token) == ("POST", BINDING.member_token)
+            self.wake = body["connected"]
+            return {"member_id": OTHER, "binding_epoch": 1, "wake_connected": self.wake}
+        if path == "/account/members":
+            return {"members": []}
+        return await super().request(method, path, token, query=query, body=body)
+
+
+def test_connect_wake_without_a_room_grant_reports_the_blocker_not_plain_success(tmp_path):
+    """#336: wake_connected and a live lease are not enough when nothing grants room wake."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            # No member wake grant and no signed-in console, so no default applies.
+            console, session = await coordinator(notices, WakeServer())
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert session.wake_connected
+            assert console.reachability(session) == report("disabled", [])
+
+            receipt = await console.execute(BINDING.binding_key, "connect_wake", {})
+            assert receipt["wake_connected"] is True
+            readiness = receipt["wake_readiness"]
+            assert readiness["state"] != "ready"
+            assert readiness["blocker"] == "no_wake_grant"
+            assert "teamup-client wake" in readiness["action"]
+            assert "teamup_connect_wake cannot grant it" in readiness["action"]
+
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["state"] == "bound" and status["wake_connected"] is True
+            assert status["wake_readiness"] == readiness
+
+            await set_wake(console, [], [])
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["wake_readiness"]["blocker"] == "no_permitted_rooms"
+
+            await set_wake(console, [ROOM], [])
+            receipt = await console.execute(BINDING.binding_key, "connect_wake", {})
+            assert receipt["wake_readiness"] == {
+                "state": "ready", "rooms": [ROOM], "blocker": None, "action": None,
+            }
+
+            await console.execute(BINDING.binding_key, "release_wake", {})
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["wake_readiness"]["blocker"] == "wake_disconnected"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("state", "blocker"),
+    [("no_driver", "no_driver"), ("restricted", "restricted"), ("failing", "failing")],
+)
+def test_wake_readiness_names_each_non_grant_blocker(state, blocker):
+    from teamup_client._reachability import BLOCKER_ACTIONS, wake_readiness
+
+    readiness = wake_readiness(
+        report(state, [ROOM]), wake_connected=True, permission={"rooms": [ROOM], "senders": []}
+    )
+    assert readiness == {
+        "state": state, "rooms": [ROOM], "blocker": blocker, "action": BLOCKER_ACTIONS[blocker],
+    }

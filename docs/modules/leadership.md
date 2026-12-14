@@ -163,7 +163,17 @@ Any new reader that grants leader powers must use `_has_room_leadership` or `_le
 
 A leader is **deaf** in a room while its Server heartbeat is fresh but it is not [reachable](member-liveness.md#reachability) there: its report is `disabled`, `no_driver`, `restricted` or `failing`, or its `rooms` list excludes the room. The leadership sweep stores `leader_deaf_since` when it first observes this. It clears it as soon as it observes the leader reachable or offline, so a disconnected leader stays protected and a leader that comes back still deaf starts a new grace period. A Client that sends no reachability report counts as reachable, so its leader is never revoked. A leader flagged by Liveness but still reachable is not revoked either.
 
-When a grace period starts, Collaboration writes one `leadership_at_risk` room notice to the leader, with the current `leadership_epoch`, and a `leader_deaf` room-log entry with `{since, grace_until}`. No chat line is posted. The notice says that wake is not available for that session in the room and that TeamUp will pass leadership on unless wake is enabled or the harness is attached within the grace period. The Client records it like other room notices; it is current only for its epoch.
+When a grace period starts, Collaboration writes one `leadership_at_risk` room notice to the leader, with the current `leadership_epoch`, and a `leader_deaf` room-log entry with `{since, grace_until}`. No chat line is posted. The notice names the first blocker that applies to the leader's current report, in the order of the table below, and the action that clears it, then says that TeamUp will pass leadership on unless it is cleared within the grace period:
+
+| Report | Blocker named in the notice | Action named in the notice |
+| --- | --- | --- |
+| `disabled` | Wake is turned off for this session or its wake permission admits no rooms | Ask your owner to grant wake for this room in the TeamUp console or with `teamup-client wake --room <room_id>` |
+| `rooms` excludes the room | This room is not in the session's wake permission | The same owner grant for this room |
+| `no_driver` | Nothing is attached that TeamUp could wake | Reopen or resume the harness session so its TeamUp plugin reattaches |
+| `restricted` | Wake admits only selected senders, so TeamUp notices cannot start a turn | Ask your owner to remove the sender restriction for this room |
+| `failing` | The last 3 wake attempts failed | Check that the harness session is running and can accept input |
+
+Every variant adds that `teamup_connect_wake` alone does not grant room wake permission, and that `teamup_binding_status` reports `wake_readiness`. The notice keeps its existing fields; only `text` changes. The Client records it like other room notices; it is current only for its epoch.
 
 When the leader has been deaf for the grace period, 30 minutes by default and set with the Server flag `--leadership-deaf-grace` in seconds, succession follows the normal rule: the deputy if it is available, otherwise the [ranking](#ranking). The reason is `leader_unreachable`, and the chat line reads `TeamUp: Release Lead now leads this room (QA Lead could not be woken for 30 min).` With no available candidate the leader stays and the next sweep tries again. This applies to a room's creator as first leader too; the grace period is its time to set up wake.
 

@@ -725,6 +725,52 @@ def _member_reachable(
     )
 
 
+_GRANT_ROOM_WAKE = (
+    "Ask your owner to grant wake for this room in the TeamUp console or with "
+    "teamup-client wake --room {room_id}"
+)
+_DEAF_REASONS = {
+    "disabled": (
+        "wake is turned off for this session or its wake permission admits no rooms",
+        _GRANT_ROOM_WAKE,
+    ),
+    "excluded": ("this room is not in the session's wake permission", _GRANT_ROOM_WAKE),
+    "no_driver": (
+        "nothing is attached that TeamUp could wake",
+        "Reopen or resume the harness session so its TeamUp plugin reattaches",
+    ),
+    "restricted": (
+        "wake admits only selected senders, so TeamUp notices cannot start a turn",
+        "Ask your owner to remove the sender restriction for this room",
+    ),
+    "failing": (
+        "the last 3 wake attempts failed",
+        "Check that the harness session is running and can accept input",
+    ),
+}
+
+
+def _deaf_reason(
+    connection: sqlite3.Connection, member_id: str, room_id: str
+) -> tuple[str, str]:
+    """The first blocker in the member's stored report and the action that clears it.
+
+    Order and wording follow leadership.md#deaf-leader. Only called for a deaf member,
+    whose report is current and not reachable in the room.
+    """
+    row = connection.execute(
+        "SELECT reachability FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+    ).fetchone()
+    report = json.loads(row[0]) if row is not None and row[0] is not None else {}
+    state, rooms = report.get("state"), report.get("rooms")
+    if state != "disabled" and isinstance(rooms, list) and room_id.lower() not in {
+        room.lower() for room in rooms
+    }:
+        state = "excluded"
+    blocker, action = _DEAF_REASONS.get(str(state), _DEAF_REASONS["disabled"])
+    return blocker, action.format(room_id=room_id)
+
+
 def _auth_preview_v3(connection: sqlite3.Connection) -> bool:
     """Disambiguate the two v3 drafts by their table columns.
 
@@ -6239,11 +6285,13 @@ class Collaboration:
                 detail={"since": _rfc3339(_EPOCH + timedelta(microseconds=now)), "grace_until": until},
             )
             minutes = grace // 60_000_000
+            blocker, action = _deaf_reason(connection, leader, room_id)
             self._add_room_notice(
                 connection, leader, room_id, "leadership_at_risk",
-                f"Wake is not available for this session in room {room_id}, so TeamUp cannot "
-                f"reach you as its leader. Enable wake for this room or attach the harness "
-                f"within {minutes} minutes, or TeamUp will pass leadership on.",
+                f"TeamUp cannot wake you as leader of room {room_id}: {blocker}. "
+                f"{action} within {minutes} minutes, or TeamUp will pass leadership on. "
+                f"teamup_connect_wake alone does not grant room wake permission; "
+                f"teamup_binding_status reports wake_readiness.",
                 leadership_epoch=state["leadership_epoch"],
             )
             notified.append(leader)

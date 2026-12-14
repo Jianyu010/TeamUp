@@ -1225,6 +1225,10 @@ class DeliveryManager:
                             await session.harness_changed.wait()
                         continue
                     await self.sync_notifications(session)
+                    self._notices.requeue_not_allowed(
+                        scope, actor.binding_epoch,
+                        partial(self._bindings.wake_allowed, session.identity),
+                    )
                     busy = await self._settle_in_flight(session)
                     pending = self._notices.undecided(scope, epoch=actor.binding_epoch)
                     if busy and pending:

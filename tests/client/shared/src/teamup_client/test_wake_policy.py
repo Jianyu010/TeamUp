@@ -530,3 +530,67 @@ def test_declared_codex_binding_accepts_thread_uuid_case_changes(tmp_path):
             assert console._sessions[(binding.harness_instance_id, thread)].kind == "codex"
 
     asyncio.run(scenario())
+
+
+def test_not_allowed_mentions_replay_once_a_grant_arrives_unless_already_handled(tmp_path):
+    """#336: a later grant replays unhandled `not_allowed` mentions without a new epoch."""
+
+    async def scenario():
+        seen = []
+        delivered = asyncio.Event()
+
+        class Server:
+            async def request(self, method, path, token, *, query=None, body=None):
+                if path == "/members/me":
+                    return await member_profile(method, path, token, query=query)
+                if path == f"/rooms/{ROOM}":
+                    return {"room_id": ROOM, "name": "Review room"}
+                message_id = query["after"] + 1
+                return {
+                    "messages": [{"message_id": message_id, "text": f"Mention {message_id}"}],
+                    "delivery_board": {"version": 1, "rules": "", "protocol": ""},
+                }
+
+        async def driver(address, token, prompt):
+            seen.append(prompt)
+            delivered.set()
+            return True
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            # Headless: no signed-in console default and no member grant yet.
+            console = build_coordinator(
+                config(), Server(), notices, None, None, {"codex": driver}
+            )
+            await confirm(console)
+            session = console._sessions[IDENTITY]
+            scope = session.scope
+            notices.remember_members(scope, [{"member_id": SENDER, "role_description": "Teammate"}])
+            pending, handled = (
+                {**NOTICE, "event_id": event, "message_id": event} for event in (11, 12)
+            )
+            notices.record(scope, pending)
+            notices.record(scope, handled)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            worker = asyncio.create_task(console.delivery.deliver_loop(BINDING, session))
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    states = {e: notices.state(scope, e)["harness_state"] for e in (11, 12)}
+                    if states == {11: "not_allowed", 12: "not_allowed"}:
+                        break
+                assert states == {11: "not_allowed", 12: "not_allowed"}
+                # The agent completed 12 through teamup_notifications, as in the incident.
+                notices.mark_handled(scope, 12)
+                assert not seen
+
+                await set_wake(console, [ROOM], [])
+                await asyncio.wait_for(delivered.wait(), timeout=5)
+                assert len(seen) == 1 and "wake-11" in seen[0]
+                assert notices.state(scope, 11)["harness_state"] == "submitted"
+                # A handled mention is never replayed, even once wake is granted.
+                assert notices.state(scope, 12)["harness_state"] == "not_allowed"
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())

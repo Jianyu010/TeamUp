@@ -246,9 +246,12 @@ async def run_wake(root, port):
                 "--sender",
                 alice["member_id"],
             )
+            # The grant replays the unhandled ping it had denied (#336).
+            [replayed] = await until(lambda: first.received)
+            assert "Ping without permission" in replayed[1]["message"]["content"]
             sent = time.time()
             ping = await mention(reviewer, "ping-1", "Please review PR #14")
-            [frames] = await until(lambda: first.received)
+            _, frames = await until(lambda: len(first.received) == 2 and first.received)
             assert time.time() - sent < 5
             auth, user = frames
             assert auth == {"type": "auth", "token": first.token}

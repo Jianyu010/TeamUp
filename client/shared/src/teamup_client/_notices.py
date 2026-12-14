@@ -668,6 +668,38 @@ class NoticeStore:
         arrived = added or bool(reset.rowcount)
         return arrived, arrived or dispatch_changed
 
+    def requeue_not_allowed(self, scope, epoch, admits, limit=500):
+        """Return unhandled `not_allowed` mentions the current policy admits to `waiting`.
+
+        `not_allowed` is not final (mcp-client-v1.md#replaying-not_allowed-mentions).
+        A mention handled on the Server stays as it is, so it is never replayed.
+        """
+        rows = self._db.execute(
+            """SELECT event_id, room_id, message_id, sender_member_id FROM notices
+               WHERE binding_scope = ? AND delivery_epoch = ?
+                 AND harness_state = 'not_allowed' AND completed_on_server = 0
+               ORDER BY event_id LIMIT ?""",
+            (scope, epoch, limit),
+        ).fetchall()
+        admitted = [
+            event_id
+            for event_id, room_id, message_id, sender in rows
+            if admits({
+                "event_id": event_id, "room_id": room_id,
+                "message_id": message_id, "sender_member_id": sender,
+            })
+        ]
+        if not admitted:
+            return False
+        with self._db:
+            changed = self._db.executemany(
+                """UPDATE notices SET harness_state = 'waiting'
+                   WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
+                     AND harness_state = 'not_allowed' AND completed_on_server = 0""",
+                [(scope, event_id, epoch) for event_id in admitted],
+            )
+        return changed.rowcount > 0
+
     def record_room_notice(self, scope, notice):
         with self._db:
             inserted = self._db.execute(

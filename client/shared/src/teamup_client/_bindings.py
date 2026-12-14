@@ -28,7 +28,7 @@ from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
-from ._reachability import WakeOutcomes, reachability_report
+from ._reachability import WakeOutcomes, reachability_report, wake_readiness
 from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
@@ -1156,6 +1156,18 @@ class BindingManager:
             failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
         )
 
+    def wake_readiness(self, session: Session) -> dict:
+        """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
+        return wake_readiness(
+            self.reachability(session),
+            wake_connected=session.wake_connected,
+            permission=self._notices.wake(
+                *session.identity,
+                server_url=self.state_profile,
+                member_id=session.member_id,
+            ),
+        )
+
     # Swappable Member & Wake Binding Operations ----------------------------
 
     def reset_unbound_session_for_enroll(self, session: Session) -> None:
@@ -1249,6 +1261,9 @@ class BindingManager:
             "bound_member": bound_member,
             "wake_connected": bool(bound_member is not None and session.wake_connected),
             "wake_capable": self.wake_supported(session),
+            "wake_readiness": (
+                self.wake_readiness(session) if state == "bound" else None
+            ),
             "displaced_by": session.displaced_info,
             "account_members": account_members,
             "account_members_status": account_members_status,
@@ -1658,6 +1673,8 @@ class BindingManager:
                 wake_connected=connected,
             )
             self._transition(session, "verified" if connected else "wake_changed")
+            if connected:
+                return {**receipt, "wake_readiness": self.wake_readiness(session)}
             return receipt
 
     @staticmethod
