@@ -2,7 +2,6 @@ import asyncio
 
 from teamup_client._console import ConsoleSession
 from teamup_client._console_cache import open_console_cache
-
 from test_console_cache import WorkspaceReader
 
 
