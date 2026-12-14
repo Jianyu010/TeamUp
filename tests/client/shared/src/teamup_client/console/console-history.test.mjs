@@ -458,7 +458,10 @@ test("only a new Board acknowledgment denial invalidates in-flight room reads", 
   assert.equal(denials.repeated("/api/room", next, "not_found"), false);
   // A ready read or a changed authority ends the run of denials.
   denials.repeated("/api/room", next, "board_ack_required");
-  denials.allowed("/api/room");
+  // A ready read of another scope leaves this scope's denial in place.
+  denials.allowed("/api/room", other);
+  assert.equal(denials.repeated("/api/room", next, "board_ack_required"), true);
+  denials.allowed("/api/room", next);
   assert.equal(denials.repeated("/api/room", next, "board_ack_required"), false);
   denials.clear();
   assert.equal(denials.repeated("/api/room", next, "board_ack_required"), false);

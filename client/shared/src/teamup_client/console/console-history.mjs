@@ -440,10 +440,9 @@ export class RoomDenials {
     return repeat;
   }
 
-  allowed(path) {
-    for (const key of this.#last.keys()) {
-      if (JSON.parse(key)[0] === path) this.#last.delete(key);
-    }
+  // A ready read ends the run of denials for its own route and scope only.
+  allowed(path, scope) {
+    this.#last.delete(JSON.stringify([path, scope]));
   }
 
   clear() {

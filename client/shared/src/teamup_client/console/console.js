@@ -150,7 +150,7 @@ async function read(path, params, action) {
       clearDeniedRoom(path, result.state, changedAuthority || Boolean(previewKey));
     }
   } else if (result.state === "ready") {
-    roomDenials.allowed(path);
+    roomDenials.allowed(path, scope);
   }
   return result;
 }
