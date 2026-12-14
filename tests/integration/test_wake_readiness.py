@@ -34,6 +34,7 @@ async def run(root, port):
     config = json.loads(leader.config_path.read_text())
     config["bindings"][0].update(harness="claude-code", session_key=harness.session_id)
     leader.config_path.write_text(json.dumps(config))
+    leader.harness = harness  # The owner CLI addresses this session.
     # A real account makes the creator the room leader; plain `serve` has no
     # signed-in console, so no console default grants wake either.
     seed_accounts(root / "server.db", leader)
@@ -57,15 +58,28 @@ async def run(root, port):
             board = await tool(agent, "get_board", room_id=room_id)
             await tool(agent, "ack_board", room_id=room_id, version=board["version"])
 
-            # The harness is attached and wake is connected, but nothing grants room wake.
+            # Every membership has wake by default: with no owner record the
+            # leader is wakeable in its new room without any connect_wake call.
+            async with asyncio.timeout(30):
+                while True:
+                    status = await tool(agent, "binding_status")
+                    if status["wake_readiness"]["state"] == "ready":
+                        break
+                    await asyncio.sleep(0.2)
+            assert status["wake_connected"] is True
+            assert status["wake_readiness"] == {
+                "state": "ready", "rooms": None, "blocker": None, "action": None,
+            }
+            # The owner revokes it: wake stays connected, but nothing grants room wake.
+            await asyncio.to_thread(leader.grant_wake)
             receipt = await tool(agent, "connect_wake")
             assert receipt["wake_connected"] is True
             readiness = receipt["wake_readiness"]
             assert readiness["state"] == "disabled"
-            assert readiness["blocker"] == "no_wake_grant"
+            assert readiness["blocker"] == "no_permitted_rooms"
             status = await tool(agent, "binding_status")
             assert status["wake_connected"] is True
-            assert status["wake_readiness"]["blocker"] == "no_wake_grant"
+            assert status["wake_readiness"]["blocker"] == "no_permitted_rooms"
 
             notice = await at_risk_notice(agent, room_id)
             text = notice["text"]

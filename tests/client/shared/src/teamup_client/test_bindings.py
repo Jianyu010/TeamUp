@@ -248,7 +248,10 @@ def test_existing_member_keeps_its_inbox_and_wake_grants_when_session_changes_ro
             await manager.connect_binding(session, server.member_id, not_retired)
             assert session.scope != former_scope
             assert store.page(session.scope, 0, 50) == []
-            assert not manager.wake_allowed(session.identity, notice)
+            # The narrow grant stays with the former member; the new one uses the default.
+            assert store.wake(
+                *session.identity, server_url=manager.state_profile, member_id=server.member_id
+            ) is None
             await manager.release_binding(session, not_retired)
             server.member_id = MEMBER
             other = await manager.resolve(

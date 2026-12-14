@@ -250,7 +250,8 @@ def test_signed_in_console_defaults_to_wake_and_persists_owner_override(tmp_path
     asyncio.run(scenario())
 
 
-def test_headless_and_legacy_still_need_an_explicit_room_permission(tmp_path):
+def test_headless_and_legacy_use_the_wake_default_like_the_console(tmp_path):
+    """#336: a missing grant is granted in every mode; an owner record still narrows it."""
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
             headless = build_coordinator(config(), None, notices, None, None, DRIVERS)
@@ -267,6 +268,11 @@ def test_headless_and_legacy_still_need_an_explicit_room_permission(tmp_path):
                 assert await coordinator.console_wake_settings(True) == {
                     "state": "unavailable"
                 }
+                assert coordinator._wake_allowed(
+                    coordinator._sessions[IDENTITY], NOTICE
+                )
+            await set_wake(headless, [], [])
+            for coordinator in (headless, legacy):
                 assert not coordinator._wake_allowed(
                     coordinator._sessions[IDENTITY], NOTICE
                 )
@@ -557,11 +563,12 @@ def test_not_allowed_mentions_replay_once_a_grant_arrives_unless_already_handled
             return True
 
         with open_store(tmp_path / "teamup.sock") as notices:
-            # Headless: no signed-in console default and no member grant yet.
+            # The owner narrowed wake to no rooms, so both mentions are denied.
             console = build_coordinator(
                 config(), Server(), notices, None, None, {"codex": driver}
             )
             await confirm(console)
+            await set_wake(console, [], [])
             session = console._sessions[IDENTITY]
             scope = session.scope
             notices.remember_members(scope, [{"member_id": SENDER, "role_description": "Teammate"}])

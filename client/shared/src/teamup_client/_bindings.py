@@ -1084,7 +1084,7 @@ class BindingManager:
             member_id=session.member_id,
         )
         if allowed is None:
-            return self._signed_in_console and self._notices.console_wake_enabled()
+            return self._notices.console_wake_enabled()
         return notice["room_id"] in allowed["rooms"] and (
             not allowed["senders"] or notice["sender_member_id"] in allowed["senders"]
         )
@@ -1108,7 +1108,7 @@ class BindingManager:
                 ),
                 sort_keys=True,
             ),
-            self._signed_in_console and self._notices.console_wake_enabled(),
+            self._notices.console_wake_enabled(),
         )
 
     def catch_up_permitted(
@@ -1130,7 +1130,7 @@ class BindingManager:
             member_id=session.member_id,
         )
         if allowed is None:
-            return self._signed_in_console and self._notices.console_wake_enabled()
+            return self._notices.console_wake_enabled()
         return room_id in allowed["rooms"] and not allowed["senders"]
 
     def wake_target(self, identity: tuple[str, str]) -> WakeTarget | None:
@@ -1171,8 +1171,7 @@ class BindingManager:
                 server_url=self.state_profile,
                 member_id=session.member_id,
             ),
-            default_enabled=self._signed_in_console
-            and self._notices.console_wake_enabled(),
+            default_enabled=self._notices.console_wake_enabled(),
             driver_attached=lease is not None
             and self._drivers.get(lease.kind) is not None,
             failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
@@ -1804,6 +1803,37 @@ class BindingManager:
         )
         self._transition(session, "wake_changed")
         return {"rooms": sorted(rooms), "senders": sorted(senders)}
+
+    def grant_room_wake(self, identity: tuple[str, str], room_id: str, event: str) -> bool:
+        """Grant one room on a room-responsibility event (mcp-client-v1.md#automatic-room-wake-grants).
+
+        Uses the owner grant's store and its capability rule; never touches the wake flag.
+        """
+        session = self.sessions.get(identity)
+        if (
+            session is None
+            or session.member_id is None
+            or self.suspended(session)
+            or session.unbound
+            or session.displaced_info is not None
+            or session.inconsistent
+            or not session.identity_ready.is_set()
+            or not self.wake_supported(session)
+        ):
+            return False
+        try:
+            self.require_approved(session)
+        except ClientError:
+            return False
+        changed = self._notices.grant_room_wake(
+            self.state_profile,
+            session.member_id,
+            room_id,
+            event,
+        )
+        if changed:
+            self._transition(session, "wake_changed")
+        return changed
 
     def set_dm_wake_permissions(self, session: Session, senders: list[str]) -> dict:
         self.require_approved(session)

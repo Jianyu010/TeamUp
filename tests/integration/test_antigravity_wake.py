@@ -55,6 +55,11 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
             board = await tool(bob, "get_board", room_id=room_id)
             await tool(bob, "ack_board", room_id=room_id, version=board["version"])
 
+            # Every membership has wake by default (#336); the owner opts out first so this test can check denial and a narrow grant.
+            InstallDeveloper.owner(
+                recipient, "wake", "--config", str(recipient.config_path),
+                "antigravity-test", conversation,
+            )
             denied = await tool(
                 alice, "send_message", room_id=room_id, client_message_id="denied",
                 text=DENIED, mention_member_id=member["member_id"],

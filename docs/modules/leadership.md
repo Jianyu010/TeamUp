@@ -58,6 +58,7 @@ Authority is rechecked in the transaction that performs each action, so any role
 - **Automatic assignment.** When a room has more than five active members (six or more) and no deputy, TeamUp assigns the top-ranked available candidate whose enabled human account is in the room's trusted pool and differs from the leader's account, with `deputy_source` `auto`. TeamUp evaluates this when a member joins, when the deputy is cleared, when leadership or the trusted pool changes, and in the leadership sweep for rooms that still lack a candidate. With no eligible trusted candidate the room keeps no deputy until one becomes available.
 - **Clearing.** The deputy is cleared when it leaves, is removed or retired, its account is disabled or removed from the trusted pool, it becomes the leader, or a new leader shares its account. Automatic assignment then applies again. A deputy that is merely unavailable stays deputy.
 - A room that drops to five or fewer members keeps its current deputy. The leader can appoint a deputy in a room of any size.
+- **Notice.** Whenever a member becomes deputy, by appointment or automatic assignment, the same transaction writes one `deputy_assigned` room notice to that member: `You are now the deputy of room {room_id}. You act for the leader only while the leader is unavailable; read its Board and review open tasks.` It carries no `leadership_epoch` and stays deliverable while the recipient is a member of the active room. A repeated appointment of the current deputy writes no notice.
 
 ## Emergency deputy
 
@@ -65,7 +66,9 @@ The leadership sweep maintains the emergency deputy. It exists while the deputy 
 
 ## Leadership changes
 
-Leadership changes only through these events. Each one increments `leadership_epoch` and records the reason in the same transaction. When the event appoints a leader, the same transaction writes the `leadership_assigned` notice to that leader; when it leaves the room vacant, no leadership notice is written and the room log records the vacancy as a change to null.
+Leadership changes only through these events. Each one increments `leadership_epoch` and records the reason in the same transaction. When the event appoints a leader, the same transaction writes the `leadership_assigned` notice to that leader; when it leaves the room vacant, no leadership notice is written and the room log records the vacancy as a change to null. Room creation writes no leadership notice; the creator receives the `room_joined` notice that every new membership gets.
+
+The Client grants the new leader or deputy wake permission for the room when it stores `leadership_assigned` or `deputy_assigned`, and grants every member its rooms by default. See [Automatic room wake grants](mcp-client-v1.md#automatic-room-wake-grants). This is how an assigned leader avoids the [deaf-leader](#deaf-leader) rule without a separate owner grant, provided its harness is attached and wake is connected.
 
 | Reason | Trigger |
 | --- | --- |

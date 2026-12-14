@@ -193,8 +193,11 @@ def test_coordinator_reports_each_state_for_the_session(tmp_path):
             assert missing.reachability(session)["state"] == "no_driver"
 
         with open_store(tmp_path / "headless.sock") as notices:
+            # Headless uses the wake default too (#336); only the owner's off switch disables it.
             headless, session = await coordinator(notices)
             headless._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert headless.reachability(session) == report("ready")
+            notices.set_console_wake_enabled(False)
             assert headless.reachability(session) == report("disabled", [])
 
     asyncio.run(scenario())
@@ -375,7 +378,8 @@ def test_connect_wake_without_a_room_grant_reports_the_blocker_not_plain_success
 
     async def scenario():
         with open_store(tmp_path / "teamup.sock") as notices:
-            # No member wake grant and no signed-in console, so no default applies.
+            # No member wake grant, and the owner turned the wake default off.
+            notices.set_console_wake_enabled(False)
             console, session = await coordinator(notices, WakeServer())
             console._set_lease(IDENTITY, Lease("codex", "thread"))
             assert session.wake_connected

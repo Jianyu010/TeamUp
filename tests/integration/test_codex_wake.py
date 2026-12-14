@@ -224,6 +224,10 @@ async def run_codex_wake(root, port):
                     mention_member_id=member["member_id"],
                 )
 
+            # Every membership has wake by default (#336); the owner opts out first so this test can check denial and a narrow grant.
+            for thread in (first, second):
+                b.owner("wake", "--config", str(b.config_path), "codex@mac", thread)
+
             # Without wake permission: a desktop notice, and no CLI run.
             shown = len(b.desktop_notices())
             quiet = await mention(reviewer, "no-wake", "Ping without permission")

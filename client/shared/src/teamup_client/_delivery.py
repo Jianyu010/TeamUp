@@ -33,8 +33,10 @@ from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
 from ._notices import DispatchSlot
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_control_notices import (
+    GRANT_ONLY_KINDS,
     LEADER_KINDS,
     OBSOLETE_CODES,
+    ROLE_GRANT_KINDS,
     leadership_notice_is_current,
     wake_text,
     wakes_harness,
@@ -473,6 +475,13 @@ class DeliveryManager:
                 session.harness_changed.set()
 
     def enqueue_room_notice(self, session: DeliverySession, notice: dict) -> bool:
+        if notice["kind"] in ROLE_GRANT_KINDS:
+            # Granted at most once per notice, even if a failed ack delivers it again.
+            self._bindings.grant_room_wake(
+                session.identity, notice["room_id"], f"notice:{notice['event_id']}"
+            )
+            if notice["kind"] in GRANT_ONLY_KINDS:
+                return False
         if not self._notices.record_room_notice(self._target(session).scope, notice):
             return False
         self._notice_output.emit(

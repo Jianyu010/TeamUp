@@ -238,6 +238,11 @@ async def run_wake(root, port):
                     mention_member_id=member["member_id"],
                 )
 
+            # Every membership has wake by default (#336); the owner opts both sessions
+            # out with an empty grant so this test can check denial and a narrow grant.
+            for session in (first, second):
+                b.owner("wake", "--config", str(b.config_path), "claude-code@mac", session.session_id)
+
             # Without wake permission: a desktop notice, and no turn.
             shown_before = len(b.desktop_notices())
             await mention(reviewer, "no-wake", "Ping without permission")

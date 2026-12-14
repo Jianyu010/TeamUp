@@ -943,14 +943,26 @@ def test_ungranted_leader_blocker_and_replay(ws):
             await crew.join(peer, room)
             assert (await crew.leadership(peer, room))["leader"]["member_id"] == leader.member_id
 
-            # Wake is connected and the harness attached, but nothing grants room wake.
+            # Every membership has wake by default: with no owner record the
+            # leader is wakeable in its new room without any connect_wake call.
+            async def granted():
+                status = await tool(agent, "binding_status")
+                assert status["wake_connected"] is True  # Wake is on without connect_wake.
+                readiness = status["wake_readiness"]
+                return readiness if readiness["state"] == "ready" else None
+
+            readiness = await until(granted, what="the creator's automatic grant", timeout=30)
+            assert readiness["rooms"] is None  # The default admits every room.
+            # The owner revokes it. Wake stays connected and the harness attached,
+            # but nothing grants room wake, and no later read grants it again.
+            await asyncio.to_thread(developer.grant_wake, 0)
             receipt = await tool(agent, "connect_wake")
             assert receipt["wake_connected"] is True
             assert receipt["wake_readiness"]["state"] == "disabled"
-            assert receipt["wake_readiness"]["blocker"] == "no_wake_grant"
+            assert receipt["wake_readiness"]["blocker"] == "no_permitted_rooms"
             status = await tool(agent, "binding_status")
             assert status["wake_capable"] is True
-            assert status["wake_readiness"]["blocker"] == "no_wake_grant"
+            assert status["wake_readiness"]["blocker"] == "no_permitted_rooms"
 
             async def report():
                 snapshot = await api.call("GET", "/v1/presence", peer.token)
