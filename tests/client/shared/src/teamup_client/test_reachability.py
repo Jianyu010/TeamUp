@@ -673,11 +673,41 @@ def test_withheld_rows_stay_bounded_while_a_session_keeps_polling(tmp_path, monk
                 assert {n["room_id"] for n in page} == {ROOM}
                 cursor = page[-1]["event_id"]
             assert cursor == 100
-            late = notices._db.execute("SELECT COUNT(*) FROM late_notices").fetchone()[0]
-            assert late == 10
+            withheld = notices._db.execute("SELECT COUNT(*) FROM withheld_notices").fetchone()[0]
+            assert withheld == 10
             # The newest withheld notices are the ones an unfiltered read still lists.
             console._set_lease(IDENTITY, Lease("codex", "thread"))
             page = console.delivery.read_notifications(session, cursor, 50)["notifications"]
             assert [n["event_id"] for n in page] == list(range(90, 100))
+
+    asyncio.run(scenario())
+
+
+
+def test_the_withheld_cap_never_drops_a_genuine_late_arrival(tmp_path, monkeypatch):
+    """#341 review F8: only withheld rows are capped, never late_notices."""
+    from teamup_client import _notices
+
+    monkeypatch.setattr(_notices, "_WITHHELD_KEPT", 2)
+
+    def mention(event, room):
+        return {"event_id": event, "room_id": room, "sender_member_id": SENDER, "message_id": event}
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            console.delivery.enqueue_mention(session, mention(100, ROOM), "")
+            rooms = console.bindings.poll_rooms(session)
+            assert console.delivery.read_notifications(session, 0, 50, rooms=rooms)["notifications"]
+            # Event 50 arrives after a read passed it: a genuine late arrival in ROOM.
+            console.delivery.enqueue_mention(session, mention(50, ROOM), "")
+            for event in range(101, 111):
+                console.delivery.enqueue_mention(session, mention(event, OTHER), "")
+            console.delivery.enqueue_mention(session, mention(111, ROOM), "")
+            page = console.delivery.read_notifications(session, 100, 50, rooms=rooms)
+            assert [n["event_id"] for n in page["notifications"]] == [50, 111]
+            assert notices._db.execute("SELECT COUNT(*) FROM withheld_notices").fetchone()[0] == 2
 
     asyncio.run(scenario())

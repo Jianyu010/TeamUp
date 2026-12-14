@@ -9,7 +9,7 @@ from ._local import private_file
 from ._protocol import frame
 
 _GRANT_EVENTS_KEPT = 500  # Per member; see grant_room_wake.
-_WITHHELD_KEPT = 1000  # Late rows per scope; see withhold_outside.
+_WITHHELD_KEPT = 1000  # Withheld rows per scope; see withhold_outside.
 
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
@@ -292,6 +292,15 @@ class NoticeStore:
                     PRIMARY KEY (binding_scope, event_id)
                 ) WITHOUT ROWID
             """)
+            # Room notices a filtered poll read skipped behind the reader's cursor (#341).
+            # Kept apart from late_notices so its cap never drops a genuine late arrival.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS withheld_notices (
+                    binding_scope TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    PRIMARY KEY (binding_scope, event_id)
+                ) WITHOUT ROWID
+            """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS binding_members (
                     binding_scope TEXT NOT NULL PRIMARY KEY,
@@ -382,8 +391,10 @@ class NoticeStore:
         """Keep room notices a filtered read skipped behind the reader's cursor readable later.
 
         One statement in the store, and at most `_WITHHELD_KEPT` rows per scope: the
-        oldest withheld rows go first (#341 review F7). A dropped row only stops a later
-        unfiltered read from listing that notice again; the notice itself is kept.
+        oldest withheld rows go first (#341 review F7). They live in their own table, so
+        the cap never touches a genuine late arrival in late_notices (review F8). A
+        dropped row only stops a later unfiltered read from listing that notice again;
+        the notice itself is kept.
         """
         tables = (
             "notices", "room_departure_notices", "room_control_notices",
@@ -392,7 +403,7 @@ class NoticeStore:
         with self._db:
             for table in tables:
                 self._db.execute(
-                    f"INSERT INTO late_notices (binding_scope, event_id) "
+                    f"INSERT INTO withheld_notices (binding_scope, event_id) "
                     f"SELECT binding_scope, event_id FROM {table} "
                     f"WHERE binding_scope = ? AND event_id > ? AND event_id <= ? "
                     f"AND room_id IS NOT NULL "
@@ -401,8 +412,8 @@ class NoticeStore:
                     (scope, after, through, rooms_json),
                 )
             self._db.execute(
-                "DELETE FROM late_notices WHERE binding_scope = ? AND event_id < ("
-                "SELECT MIN(event_id) FROM (SELECT event_id FROM late_notices "
+                "DELETE FROM withheld_notices WHERE binding_scope = ? AND event_id < ("
+                "SELECT MIN(event_id) FROM (SELECT event_id FROM withheld_notices "
                 "WHERE binding_scope = ? ORDER BY event_id DESC LIMIT ?))",
                 (scope, scope, _WITHHELD_KEPT),
             )
@@ -455,6 +466,7 @@ class NoticeStore:
                 "local_notices",
                 "room_departure_notices",
                 "late_notices",
+                "withheld_notices",
                 "room_names",
                 "member_roles",
             ):
@@ -798,10 +810,11 @@ class NoticeStore:
                     "DELETE FROM local_notices WHERE binding_scope = ? AND event_id = ?",
                     (scope, replaces),
                 )
-                self._db.execute(
-                    "DELETE FROM late_notices WHERE binding_scope = ? AND event_id = ?",
-                    (scope, replaces),
-                )
+                for table in ("late_notices", "withheld_notices"):
+                    self._db.execute(
+                        f"DELETE FROM {table} WHERE binding_scope = ? AND event_id = ?",
+                        (scope, replaces),
+                    )
         return True
 
     def last_contact(self, scope):
@@ -874,7 +887,8 @@ class NoticeStore:
         )
         wanted = (
             "binding_scope = :scope AND (event_id > :after OR (:late AND event_id IN ("
-            "SELECT event_id FROM late_notices WHERE binding_scope = :scope)))"
+            "SELECT event_id FROM late_notices WHERE binding_scope = :scope "
+            "UNION ALL SELECT event_id FROM withheld_notices WHERE binding_scope = :scope)))"
         )
         cursor = self._db.execute(
             f"""
@@ -951,10 +965,11 @@ class NoticeStore:
                     """,
                     (scope, max([after, *event_ids])),
                 )
-                self._db.executemany(
-                    "DELETE FROM late_notices WHERE binding_scope = ? AND event_id = ?",
-                    addresses,
-                )
+                for table in ("late_notices", "withheld_notices"):
+                    self._db.executemany(
+                        f"DELETE FROM {table} WHERE binding_scope = ? AND event_id = ?",
+                        addresses,
+                    )
             self._db.executemany(
                 "UPDATE notices SET state = 'delivered' "
                 "WHERE binding_scope = ? AND event_id = ?",
