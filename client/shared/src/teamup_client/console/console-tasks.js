@@ -270,50 +270,70 @@ export function taskPanel(context) {
     const existingList = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
     let reloadPaged = false;
     if (finishedPaged && existingList && finishedItems.length) {
-      const byId = new Map(finishedItems.map((task) => [task.task_id, task]));
-      const fresh = [];
-      for (const task of page1) {
-        if (!byId.has(task.task_id)) fresh.push(task);
-        else byId.set(task.task_id, task);
-      }
+      // Page 1 is authoritative for its own number range: reconcile the loaded rows in that
+      // range (fresh, changed and removed tasks) whatever the total says, and keep every
+      // loaded row below it.
+      const number = (task) => Number(task.task_number);
+      const desc = page1Cursor === null || page1Cursor.kind === "before";
+      const page1Ids = new Set(page1.map((task) => task.task_id));
+      const bound = page1.length ? number(page1[page1.length - 1]) : NaN;
+      const covered = (task) => page1Cursor === null
+        || (Number.isFinite(bound) && (desc ? number(task) >= bound : number(task) <= bound));
+      const oldById = new Map(finishedItems.map((task) => [task.task_id, task]));
+      const removed = new Set(
+        finishedItems.filter((task) => covered(task) && !page1Ids.has(task.task_id)),
+      );
+      const fresh = page1.filter((task) => !oldById.has(task.task_id));
+      const page1ById = new Map(page1.map((task) => [task.task_id, task]));
+      const model = [
+        ...fresh,
+        ...finishedItems
+          .filter((task) => !removed.has(task))
+          .map((task) => page1ById.get(task.task_id) ?? task),
+      ].sort((a, b) => (desc ? number(b) - number(a) : number(a) - number(b)));
       reloadPaged = shouldReloadFinished({
         previousTotal,
         nextTotal: finishedTotal,
         totalExact: finishedTotalExact,
         loadedCount: previousCount,
-        freshCount: fresh.length,
+        freshCount: fresh.length - removed.size,
         fullyLoaded: wasFullyLoaded,
       });
-      // Newest-first lists place a fresh task by number: one that finished inside the
-      // loaded range belongs mid-list, so repaint the merged model instead of prepending.
-      const number = (task) => Number(task.task_number);
-      const top = finishedItems.length ? number(finishedItems[0]) : NaN;
-      const midList = page1Cursor?.kind === "before" && Number.isFinite(top)
-        && fresh.some((task) => number(task) < top);
-      if (!reloadPaged && midList) {
-        finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))]
-          .sort((a, b) => number(b) - number(a));
-        if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
-          finishedTotal = finishedItems.length;
-        }
-        paint(finishedItems, true);
-        complete = true;
-        return true;
-      }
       if (!reloadPaged) {
-        if (fresh.length) {
-          finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))];
-          const previousScroll = existingList.scrollTop;
-          const previousHeight = existingList.scrollHeight;
-          for (const task of fresh.reverse()) {
-            existingList.prepend(card(task, "Finished"));
-          }
-          if (previousScroll > 0) {
-            existingList.scrollTop = previousScroll + (existingList.scrollHeight - previousHeight);
-          }
-        }
+        const oldTop = number(finishedItems[0]);
+        finishedItems = model;
         if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
           finishedTotal = finishedItems.length;
+        }
+        if (!model.length) {
+          paint(finishedItems, true);
+        } else {
+          // Reuse unchanged cards and rebuild only fresh or changed ones, so a refresh never
+          // rebuilds the whole loaded list.
+          const nodes = new Map();
+          for (const child of Array.from(existingList.children)) {
+            const key = child.querySelector?.("[data-task-key]")?.dataset.taskKey;
+            if (key?.startsWith("Finished:")) nodes.set(key.slice("Finished:".length), child);
+          }
+          const nextNodes = model.map((task) => {
+            const node = nodes.get(task.task_id);
+            const old = oldById.get(task.task_id);
+            return node && old && JSON.stringify(old) === JSON.stringify(task)
+              ? node
+              : card(task, "Finished");
+          });
+          const current = Array.from(existingList.children);
+          if (nextNodes.length !== current.length || nextNodes.some((node, i) => node !== current[i])) {
+            const previousScroll = existingList.scrollTop;
+            const previousHeight = existingList.scrollHeight;
+            // Only rows added above the old top shift the content under the viewport.
+            const prependOnly = !removed.size
+              && fresh.every((task) => (desc ? number(task) > oldTop : number(task) < oldTop));
+            existingList.replaceChildren(...nextNodes);
+            existingList.scrollTop = prependOnly && previousScroll > 0
+              ? previousScroll + (existingList.scrollHeight - previousHeight)
+              : previousScroll;
+          }
         }
         const heading = existingList.parentElement?.querySelector("h3");
         if (heading) heading.textContent = finishedHeading();

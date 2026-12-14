@@ -608,7 +608,9 @@ class ConsoleSession:
                 scope.session for scope in self._scopes.values()
                 if scope.room == room and scope.member_id
             )
-            room_readers = prior_readers if prior_readers else joined
+            # No registered scope for the room yet is not a denial: pass None so the
+            # reader falls back to the Workspace's authorized room memberships.
+            room_readers = (prior_readers or joined) or None
         return await reader.tasks(
             room,
             status,

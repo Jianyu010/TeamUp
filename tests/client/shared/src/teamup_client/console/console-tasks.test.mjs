@@ -229,10 +229,12 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
   };
 
   try {
+    const titles = new Map();
+    let exact = true;
     const makeFinished = (num) => ({
       task_id: `task-${num}`,
       task_number: String(num),
-      title: `Task ${num}`,
+      title: titles.get(num) ?? `Task ${num}`,
       description: null,
       status: "finished",
       version: 2,
@@ -272,7 +274,7 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
           next_after: null,
           next_before: hasMore ? String(slice[slice.length - 1]) : null,
           total_count: ordered.length,
-          total_count_exact: true,
+          total_count_exact: exact,
         };
       },
     });
@@ -313,6 +315,29 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
       .querySelectorAll("[data-task-key]").map((el) => Number(el.dataset.taskKey.split("-")[1]));
     assert.ok(ordered.includes(65), "expected #65 to appear after it finished");
     assert.deepEqual(ordered, [...ordered].sort((a, b) => b - a), "Finished stays newest-first");
+
+    // F9: a loaded task inside page 1's range that leaves Finished disappears even when the
+    // total is an inexact lower bound, and another task finishing keeps the total unchanged.
+    exact = false;
+    finishedNums.splice(finishedNums.indexOf(60), 1);
+    await panel.refresh({force: true});
+    const afterRemoval = elements.get("task-lanes").querySelector(".task-list")
+      .querySelectorAll("[data-task-key]").map((el) => el.dataset.taskKey);
+    assert.ok(!afterRemoval.includes("Finished:task-60"), "expected reopened #60 to be removed");
+    exact = true;
+
+    // F11: an edited task already shown in page 1 is re-rendered in place.
+    const before = elements.get("task-lanes").querySelector(".task-list");
+    const untouched = before.children.find(
+      (node) => node.querySelector("[data-task-key]")?.dataset.taskKey === "Finished:task-69",
+    );
+    titles.set(70, "Renamed 70");
+    await panel.refresh({force: true});
+    const after = elements.get("task-lanes").querySelector(".task-list");
+    const renamed = after.querySelectorAll("[data-task-key]")
+      .find((el) => el.dataset.taskKey === "Finished:task-70");
+    assert.equal(renamed.textContent, "Renamed 70");
+    assert.ok(after.children.includes(untouched), "unchanged cards are reused, not rebuilt");
   } finally {
     globalThis.document = prevDocument;
   }
