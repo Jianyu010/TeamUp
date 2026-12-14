@@ -508,3 +508,49 @@ def test_a_notifications_poll_makes_an_undriven_session_report_polling(tmp_path)
             assert console.reachability(session) == report("ready")
 
     asyncio.run(scenario())
+
+
+def test_a_sender_restricted_grant_never_gets_a_poll_instruction(tmp_path):
+    """#341 review F1: polling would read past the owner's sender restriction."""
+    from teamup_client._reachability import wake_readiness
+
+    restricted = {"rooms": [ROOM], "senders": [SENDER]}
+    readiness = wake_readiness(
+        report("no_driver", [ROOM]), wake_connected=True, permission=restricted, polling=True
+    )
+    assert readiness["blocker"] == "no_driver"
+    assert (readiness["state"], readiness["poll"]) == ("no_driver", None)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [SENDER])
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("no_driver", [ROOM])
+            assert console.bindings.wake_readiness(session)["poll"] is None
+
+    asyncio.run(scenario())
+
+
+def test_failing_does_not_age_out_while_the_agent_polls(tmp_path):
+    """#341 review F2: only a successful wake ends the failing poll fallback."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            now = asyncio.get_running_loop().time()
+            for offset in (FAILURE_WINDOW_SECONDS + 30, FAILURE_WINDOW_SECONDS + 20, FAILURE_WINDOW_SECONDS + 10):
+                session.wake_outcomes.record(now - offset, "failed")
+            # Without polling the old failures have aged out.
+            assert console.reachability(session) == report("ready")
+            # While the Agent polls they still count, so the instruction stays.
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("polling")
+            assert console.bindings.wake_readiness(session)["poll"] is not None
+            # A successful wake ends the fallback.
+            console._record_wake_outcome(session, "delivered")
+            assert console.reachability(session) == report("ready")
+            assert console.bindings.wake_readiness(session)["poll"] is None
+
+    asyncio.run(scenario())

@@ -32,6 +32,7 @@ from ._reachability import (
     POLL_FRESH_SECONDS,
     WakeOutcomes,
     reachability_report,
+    restricts_senders,
     wake_readiness,
     with_polling,
 )
@@ -1169,9 +1170,17 @@ class BindingManager:
         return with_polling(self._base_reachability(session), self.polling(session))
 
     def polling(self, session: Session) -> bool:
-        """Whether the Agent read its notifications within the poll freshness window."""
+        """Whether the Agent follows the poll fallback: it read its notifications within
+        the freshness window and the owner did not restrict wake to selected senders."""
         last = session.last_poll_at
-        return last is not None and asyncio.get_running_loop().time() - last <= POLL_FRESH_SECONDS
+        if last is None or asyncio.get_running_loop().time() - last > POLL_FRESH_SECONDS:
+            return False
+        return not restricts_senders(self._permission(session))
+
+    def _permission(self, session: Session) -> dict | None:
+        return self._notices.wake(
+            *session.identity, server_url=self.state_profile, member_id=session.member_id
+        )
 
     def note_poll(self, session: Session) -> None:
         """Record an Agent's teamup_notifications call; a new poller is reported at once."""
@@ -1197,7 +1206,9 @@ class BindingManager:
             default_enabled=self._notices.console_wake_enabled(),
             driver_attached=lease is not None
             and self._drivers.get(lease.kind) is not None,
-            failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
+            failing=session.wake_outcomes.failing(
+                asyncio.get_running_loop().time(), sticky=self.polling(session)
+            ),
         )
 
     def wake_readiness(self, session: Session) -> dict:

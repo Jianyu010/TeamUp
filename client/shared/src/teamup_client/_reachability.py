@@ -39,10 +39,17 @@ class WakeOutcomes:
     def record(self, now: float, outcome: str) -> None:
         self._recent.append((now, outcome))
 
-    def failing(self, now: float) -> bool:
-        """True when the last three attempts all ended failed or unknown within 30 minutes."""
+    def failing(self, now: float, *, sticky: bool = False) -> bool:
+        """True when the last three attempts all ended failed or unknown within 30 minutes.
+
+        With ``sticky`` (the Agent is polling) the window does not apply, so failure
+        evidence never ages out while the poll fallback is in use; only a successful
+        wake clears it (#341 review F2).
+        """
         recent = [
-            outcome for at, outcome in self._recent if now - at <= FAILURE_WINDOW_SECONDS
+            outcome
+            for at, outcome in self._recent
+            if sticky or now - at <= FAILURE_WINDOW_SECONDS
         ]
         return len(recent) == FAILURE_COUNT and all(
             outcome in FAILED_OUTCOMES for outcome in recent
@@ -107,6 +114,11 @@ BLOCKER_ACTIONS = {
 }
 
 
+def restricts_senders(permission: dict | None) -> bool:
+    """Whether the owner admitted only selected senders: polling would read past that (#341 F1)."""
+    return permission is not None and bool(permission.get("senders"))
+
+
 def with_polling(report: dict, polling: bool) -> dict:
     """The heartbeat report while the Agent follows the poll instruction (member-liveness.md#client-report)."""
     if polling and report["state"] in POLLABLE:
@@ -134,7 +146,7 @@ def wake_readiness(
         blocker = state
     poll = (
         {"interval_seconds": POLL_INTERVAL_SECONDS, "instruction": POLL_INSTRUCTION}
-        if blocker in POLLABLE
+        if blocker in POLLABLE and not restricts_senders(permission)
         else None
     )
     if poll is not None and polling:
