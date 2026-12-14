@@ -268,13 +268,16 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
         const limit = params.limit ?? 50;
         const slice = filtered.slice(0, limit);
         const hasMore = filtered.length > limit;
+        const isContinuation = Boolean(params.before || params.after);
         return {
           state: "ready",
           tasks: slice.map(makeFinished),
           next_after: null,
           next_before: hasMore ? String(slice[slice.length - 1]) : null,
-          total_count: ordered.length,
-          total_count_exact: exact,
+          // Continuations skip count queries (include_counts=false), so the client
+          // returns an inexact page-local count while page 1 provides the exact total.
+          total_count: isContinuation ? slice.length : ordered.length,
+          total_count_exact: isContinuation ? false : exact,
         };
       },
     });
@@ -290,6 +293,8 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
     list.dispatch("scroll");
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(list.querySelectorAll(".task-card").length, 59);
+    // Page 1's exact total (59) is preserved across the flagged continuation
+    assert.equal(list.parentElement.querySelector("h3").textContent, "Finished (59)");
 
     // Now older task #15 (inside the already-loaded #70..#11 range) finishes!
     finishedNums.push(15);

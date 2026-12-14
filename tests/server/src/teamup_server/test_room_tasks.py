@@ -543,8 +543,8 @@ def test_task_desc_before_paging_validation_and_visibility_counts(tmp_path):
         assert [t["task_number"] for t in page2["tasks"]] == [1]
         assert page2["next_after"] is None
         assert page2["next_before"] is None
-        assert page2["total_count"] is None
-        assert page2["unaddressed_count"] is None
+        assert page2["total_count"] == 3
+        assert page2["unaddressed_count"] == 2
 
         # Visibility-scoped counts: reader cannot see #2 (finished) or #5 (open)
         reader_fin = get(client, "reader", f"{room_path}/tasks?status=finished&order=desc").json()
@@ -621,8 +621,8 @@ def test_task_counts_single_pass_matches_visibility_and_board_ack(tmp_path):
             assert sum(1 for t in body["tasks"] if not t["addressed_member_ids"]) == expected_unaddressed
 
 
-def test_task_counts_computed_on_first_page_only(tmp_path, monkeypatch):
-    """Verify _task_counts runs only on first pages (after=0/None and before=None), not continuation pages."""
+def test_task_counts_opt_in_via_include_counts(tmp_path, monkeypatch):
+    """Verify _task_counts runs by default (including continuations) and is skipped only when include_counts=false."""
     import asyncio
 
     calls = 0
@@ -679,10 +679,11 @@ def test_task_counts_computed_on_first_page_only(tmp_path, monkeypatch):
                     )
                 ).status_code == 200
 
-            # Unacked reader still gets 409 board_ack_required without computing counts
-            unacked = await client.get(f"{room_path}/tasks", headers=auth("reader"))
-            error(unacked, 409, "board_ack_required")
-            assert calls == 0
+            # Unacked reader still gets 409 board_ack_required regardless of include_counts
+            for query in ("", "?include_counts=false", "?after=1&limit=2&include_counts=false"):
+                unacked = await client.get(f"{room_path}/tasks{query}", headers=auth("reader"))
+                error(unacked, 409, "board_ack_required")
+                assert calls == 0
 
             assert (
                 await client.get(f"{room_path}/board", headers=auth("reader"))
@@ -706,8 +707,17 @@ def test_task_counts_computed_on_first_page_only(tmp_path, monkeypatch):
                 )
                 assert resp.status_code == 200, resp.text
 
-            # First pages (asc default, asc after=0, desc default) compute counts
-            for query in ("", "?after=0&limit=2", "?order=asc&after=0&limit=2", "?order=desc&limit=2"):
+            # First pages and continuation pages without include_counts=false compute counts (backward compatible)
+            for query in (
+                "",
+                "?after=0&limit=2",
+                "?order=asc&after=0&limit=2",
+                "?order=desc&limit=2",
+                "?after=1&limit=2",
+                "?order=asc&after=1&limit=2",
+                "?order=desc&before=4&limit=2",
+                "?order=desc&before=4&limit=2&include_counts=true",
+            ):
                 calls = 0
                 body = (
                     await client.get(f"{room_path}/tasks{query}", headers=auth("reader"))
@@ -715,9 +725,14 @@ def test_task_counts_computed_on_first_page_only(tmp_path, monkeypatch):
                 assert calls == 1, f"Expected 1 _task_counts call for {query!r}, got {calls}"
                 assert body["total_count"] == 3
                 assert body["unaddressed_count"] == 3
+                assert len(body["tasks"]) > 0
 
-            # Continuation pages (asc after>0, desc before is not None) skip _task_counts and return null
-            for query in ("?after=1&limit=2", "?order=asc&after=1&limit=2", "?order=desc&before=4&limit=2"):
+            # Continuation pages with include_counts=false skip _task_counts and return null
+            for query in (
+                "?after=1&limit=2&include_counts=false",
+                "?order=asc&after=1&limit=2&include_counts=false",
+                "?order=desc&before=4&limit=2&include_counts=false",
+            ):
                 calls = 0
                 body = (
                     await client.get(f"{room_path}/tasks{query}", headers=auth("reader"))

@@ -1658,12 +1658,16 @@ class ConsoleReader:
                 }
                 if before is not None:
                     query["before"] = before
+                    query["include_counts"] = "false"
             else:
+                effective_after = 0 if order == "desc" else after
                 query = {
                     "status": status,
-                    "after": 0 if order == "desc" else after,
+                    "after": effective_after,
                     "limit": page_size,
                 }
+                if effective_after > 0:
+                    query["include_counts"] = "false"
             try:
                 result = await self._read(session, path, query)
                 return session, result, "desc" if use_desc else "asc"

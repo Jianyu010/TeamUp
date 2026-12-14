@@ -10369,6 +10369,7 @@ class Collaboration:
         *,
         order: str = "asc",
         before: int | None = None,
+        include_counts: bool = True,
     ) -> dict:
         if status not in (None, "open", "finished") or order not in ("asc", "desc"):
             raise CollaborationError("invalid_request")
@@ -10386,7 +10387,7 @@ class Collaboration:
             _require_current_board(membership)
             total_count: int | None = None
             unaddressed_count: int | None = None
-            if (after is None or after <= 0) and before is None:
+            if include_counts:
                 counts = self._task_counts(connection, room_id, member_id)
                 if status == "open":
                     total_count = counts["open"]
