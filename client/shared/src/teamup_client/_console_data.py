@@ -1767,4 +1767,8 @@ class ConsoleReader:
             )
         except ClientError as exc:
             return {"state": exc.code}
+        finally:
+            # Even a rejected write (such as a conflict) shows the projection may be behind.
+            if self._room_sync is not None:
+                self._room_sync.note_task_write(room_id)
         return {"state": "ready", "task": result}

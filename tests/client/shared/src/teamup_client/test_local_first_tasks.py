@@ -753,3 +753,145 @@ def test_console_reader_sends_include_counts_false_on_continuations_only():
         assert p2_asc["total_count_exact"] is False
 
     asyncio.run(scenario())
+
+
+def test_console_task_write_reads_live_until_a_later_sync_refresh(tmp_path):
+    """A joined task leaves Available at once, even before the room view syncs again."""
+
+    async def scenario():
+        binding = FakeBinding("sess-a", MEMBER_A, "tok-a")
+        session = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        open_1 = _task(1, status="open")
+        joined_1 = {**open_1, "participant_member_ids": [MEMBER_A], "version": 2}
+        counts = {"open": 1, "finished": 0, "open_unaddressed": 1, "finished_unaddressed": 0}
+        sync_calls = 0
+        hold_sync: asyncio.Event | None = None
+        sync_started = asyncio.Event()
+        server_task = open_1
+        http_calls: list[tuple[str, str]] = []
+
+        async def sync_read(path, query):
+            nonlocal sync_calls
+            if path == "/sync/capabilities":
+                return {"version": 1, "server_generation": "gen-1", "task_paging": True}
+            sync_calls += 1
+            if sync_calls == 1:
+                return _baseline_response(
+                    generation="gen-1", member_id=MEMBER_A, membership_id="mem-1",
+                    tasks=[open_1], has_more_open=False, has_more_finished=False,
+                    window_floor_open=1, window_floor_finished=None, task_counts=counts,
+                )
+            sync_started.set()
+            if hold_sync is not None:
+                await hold_sync.wait()
+            return {
+                "server_generation": "gen-1", "member_id": MEMBER_A, "room_id": ROOM,
+                "membership_id": "mem-1", "board_version": 1,
+                "next_cursor": f"c-{sync_calls}", "has_more": False,
+                "changes": [
+                    {"collection": "tasks", "entity_id": open_1["task_id"], "record": joined_1}
+                ],
+                "task_counts": counts,
+            }
+
+        async def console_request(method, path, token, *, query=None, body=None):
+            nonlocal server_task
+            http_calls.append((method, path))
+            if method == "POST" and path == f"/rooms/{ROOM}/tasks/{open_1['task_id']}/join":
+                server_task = joined_1
+                return joined_1
+            if method == "GET" and path == f"/rooms/{ROOM}/tasks":
+                return {
+                    "tasks": [server_task], "next_after": None, "next_before": None,
+                    "total_count": 1, "unaddressed_count": 1,
+                }
+            raise AssertionError(f"Unexpected request {method} {path}")
+
+        selected = {
+            "room_id": ROOM, "membership_id": "mem-1",
+            "current_board_version": 1, "acked_board_version": 1,
+        }
+        with open_room_store(tmp_path / "client.sock") as store:
+            async def confirmed(sid):
+                return binding if sid == "sess-a" else None
+
+            sync = RoomSync(store, confirmed, lambda b: True)
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.refresh(access, selected, sync_read)
+            reader = ConsoleReader(lambda: (session,), console_request, room_sync=sync)
+            reader._room_memberships = {ROOM: {"sess-a": (1, 1, "mem-1", MEMBER_A)}}
+
+            before = await reader.tasks(ROOM, "open")
+            assert before["freshness"] == "cached"
+            assert before["tasks"][0]["participant_member_ids"] == []
+            assert http_calls == []
+
+            # A room sync already reading when the write lands cannot vouch for it.
+            hold_sync = asyncio.Event()
+
+            async def racing_refresh():
+                async with sync.open("sess-a", "tok-a", ROOM) as access:
+                    await sync.refresh(access, selected, sync_read)
+
+            racing = asyncio.create_task(racing_refresh())
+            await sync_started.wait()
+            joined = await reader.task_action("sess-a", ROOM, open_1["task_id"], "join", None)
+            assert joined["state"] == "ready"
+            hold_sync.set()
+            await racing
+            assert sync.read_tasks("sess-a", ROOM, status="open") is None
+
+            after = await reader.tasks(ROOM, "open")
+            assert after["freshness"] == "live"
+            assert after["tasks"][0]["participant_member_ids"] == [MEMBER_A]
+
+            # A sync that starts after the write serves the local projection again.
+            hold_sync = None
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.refresh(access, selected, sync_read)
+            synced = await reader.tasks(ROOM, "open")
+            assert synced["freshness"] == "cached"
+            assert synced["tasks"][0]["participant_member_ids"] == [MEMBER_A]
+
+    asyncio.run(scenario())
+
+
+def test_console_task_write_failure_also_expires_local_tasks(tmp_path):
+    async def scenario():
+        binding = FakeBinding("sess-a", MEMBER_A, "tok-a")
+        session = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        open_1 = _task(1, status="open")
+        counts = {"open": 1, "finished": 0, "open_unaddressed": 1, "finished_unaddressed": 0}
+
+        async def sync_read(path, query):
+            if path == "/sync/capabilities":
+                return {"version": 1, "server_generation": "gen-1", "task_paging": True}
+            return _baseline_response(
+                generation="gen-1", member_id=MEMBER_A, membership_id="mem-1",
+                tasks=[open_1], has_more_open=False, has_more_finished=False,
+                window_floor_open=1, window_floor_finished=None, task_counts=counts,
+            )
+
+        async def console_request(method, path, token, *, query=None, body=None):
+            raise ClientError("conflict", "Task changed")
+
+        with open_room_store(tmp_path / "client.sock") as store:
+            async def confirmed(sid):
+                return binding if sid == "sess-a" else None
+
+            sync = RoomSync(store, confirmed, lambda b: True)
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.refresh(access, selected := {
+                    "room_id": ROOM, "membership_id": "mem-1",
+                    "current_board_version": 1, "acked_board_version": 1,
+                }, sync_read)
+            assert sync.read_tasks("sess-a", ROOM, status="open") is not None
+            reader = ConsoleReader(lambda: (session,), console_request, room_sync=sync)
+            result = await reader.task_action("sess-a", ROOM, open_1["task_id"], "finish", None)
+            assert result == {"state": "conflict"}
+            assert sync.read_tasks("sess-a", ROOM, status="open") is None
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.refresh(access, selected, sync_read)
+            assert sync.read_tasks("sess-a", ROOM, status="open") is not None
+
+    asyncio.run(scenario())

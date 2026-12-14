@@ -435,3 +435,26 @@ test("isStaleFallbackBoard blocks monotonic downgrades within a scope but allows
   // Live responses are never treated as stale fallbacks.
   assert.equal(history.isStaleFallbackBoard(previous, {...staleFallback, connection: "live"}, "r1", "s1"), false);
 });
+
+test("only a new Board acknowledgment denial invalidates in-flight room reads", () => {
+  const denials = new history.RoomDenials();
+  const scope = JSON.stringify(["room-1", "session-a", "member-a", "membership-1", 2, 1]);
+  assert.equal(denials.repeated("/api/room", scope, "board_ack_required"), false);
+  // Each later poll returns the same denial for the same scope.
+  assert.equal(denials.repeated("/api/room", scope, "board_ack_required"), true);
+  assert.equal(denials.repeated("/api/room", scope, "board_ack_required"), true);
+  // Another route keeps its own denial history.
+  assert.equal(denials.repeated("/api/tasks", scope, "board_ack_required"), false);
+  // A new Board version changes the scope.
+  const next = JSON.stringify(["room-1", "session-a", "member-a", "membership-1", 3, 1]);
+  assert.equal(denials.repeated("/api/room", next, "board_ack_required"), false);
+  // A loss of access is never treated as a repeat.
+  assert.equal(denials.repeated("/api/room", next, "not_found"), false);
+  assert.equal(denials.repeated("/api/room", next, "not_found"), false);
+  // A ready read or a changed authority ends the run of denials.
+  denials.repeated("/api/room", next, "board_ack_required");
+  denials.allowed("/api/room");
+  assert.equal(denials.repeated("/api/room", next, "board_ack_required"), false);
+  denials.clear();
+  assert.equal(denials.repeated("/api/room", next, "board_ack_required"), false);
+});

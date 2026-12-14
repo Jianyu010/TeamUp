@@ -735,9 +735,24 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
             f"Finished ({count})", timeout=30000,
         )
         cards = finished.locator(".task-card")
+        # Finished is newest-first and loads the next page as the list nears its end.
+        expect(cards.first.locator("summary")).to_have_text(f"Finished backlog {count:04d}")
+        finished_list = finished.locator(".task-list")
+        for _ in range(200):
+            loaded = cards.count()
+            if loaded >= count:
+                break
+            finished_list.evaluate(
+                "list => { list.scrollTop = list.scrollHeight;"
+                " list.dispatchEvent(new Event('scroll')); }"
+            )
+            try:
+                expect(cards).not_to_have_count(loaded, timeout=1000)
+            except AssertionError:
+                pass  # A refresh was in flight; scroll again.
         expect(cards).to_have_count(count)
         last_finished = cards.last.locator("summary")
-        expect(last_finished).to_have_text(f"Finished backlog {count:04d}")
+        expect(last_finished).to_have_text("Finished backlog 0001")
         last_finished.scroll_into_view_if_needed()
         expect(last_finished).to_be_in_viewport()
         assert finished.locator(".task-list").evaluate("list => list.scrollTop") > 0

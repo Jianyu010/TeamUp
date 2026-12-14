@@ -425,6 +425,29 @@ export function messageRow(node, message, {expanded = false, dismissHover = fals
   return row;
 }
 
+// Room reads denied for a Board acknowledgment keep answering the same denial on every
+// poll until the reader acknowledges. Only a new denial changes what the reader may see, so
+// only a new denial should invalidate other room reads in flight.
+export class RoomDenials {
+  #last = new Map();
+
+  // Records a denied read and reports whether it repeats the previous denial of this path.
+  repeated(path, scope, stateCode) {
+    const denial = JSON.stringify([scope, stateCode]);
+    const repeat = stateCode === "board_ack_required" && this.#last.get(path) === denial;
+    this.#last.set(path, denial);
+    return repeat;
+  }
+
+  allowed(path) {
+    this.#last.delete(path);
+  }
+
+  clear() {
+    this.#last.clear();
+  }
+}
+
 export function snapshotAuthority(snapshot, now = Date.now()) {
   if (!snapshot) return "denied";
   if (typeof snapshot.authority === "string") return snapshot.authority;

@@ -1,6 +1,6 @@
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {
-  OlderTranscriptRead, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
+  OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
   readSavedTranscript, readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard,
   snapshotAuthority, transcriptAnchor, transcriptAnchorTop, roomViewBytes, trimTranscript,
 } from "/console-history.mjs";
@@ -66,6 +66,7 @@ let connectionUnsupported = false;
 let changingConnection = false;
 let connectionRevision = 0;
 let authorityEpoch = 0;
+const roomDenials = new RoomDenials();
 let currentAuthority = null;
 let lastAuthorizedAt = null;
 let offlineExpiry;
@@ -142,7 +143,15 @@ async function read(path, params, action) {
     showConnection({...state.workspace, connection: "connecting"});
     scheduleWorkspacePoll(1000);
   }
-  if (deniedRoom) clearDeniedRoom(path, result.state, changedAuthority || Boolean(previewKey));
+  if (deniedRoom) {
+    // An unchanged denial on every poll must not keep cancelling other room reads.
+    const repeated = roomDenials.repeated(path, scope, result.state);
+    if (!repeated || changedAuthority) {
+      clearDeniedRoom(path, result.state, changedAuthority || Boolean(previewKey));
+    }
+  } else if (scope !== null && result.state === "ready") {
+    roomDenials.allowed(path);
+  }
   return result;
 }
 
@@ -1182,6 +1191,8 @@ function openRoom(id, preferred = state.focused) {
   closeRoomSettingsDrawer();
   leaveRoomChat();
   state.room = id;
+  // Opening a room starts its reads afresh, so its first denial is never a repeat.
+  roomDenials.clear();
   // A deputy appointment result belongs to the room it was made in.
   get("leadership-action-status").textContent = "";
   state.reader = null;
@@ -1507,8 +1518,13 @@ function setConnection(message, live) {
   get("connection").dataset.live = String(live);
 }
 
-function clearCachedViews() {
+function changeAuthority() {
+  roomDenials.clear();
   authorityEpoch++;
+}
+
+function clearCachedViews() {
+  changeAuthority();
   clearRoomViews();
   state.requestNumber++;
   state.roomRead = null;
@@ -1532,7 +1548,7 @@ function showConnection(snapshot, {clear = true} = {}) {
   const authority = snapshot ? snapshotAuthority(snapshot) : "denied";
   const wasReadOnly = readOnly();
   if (currentAuthority !== null && currentAuthority !== authority) {
-    authorityEpoch++;
+    changeAuthority();
   }
   currentAuthority = snapshot ? authority : null;
   if (authority === "authorized" && (phase === "live" || lastAuthorizedAt === null)) {
@@ -1708,7 +1724,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     const scopeChanged = state.reader !== oldReader || sessionFor(state.reader)?.member_id !== oldMember ||
       board?.membership_id !== oldBoard?.membership_id;
     if (scopeChanged || !sameBoard(board, oldBoard)) {
-      authorityEpoch++;
+      changeAuthority();
       state.requestNumber++;
       state.chat = null;
       state.roomRead = null;

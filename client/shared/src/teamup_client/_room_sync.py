@@ -484,6 +484,9 @@ class RoomSync:
         self._reader_bindings: dict[str, ConfirmedRoomBinding] = {}
         self._invalidation_watchers: set[RoomInvalidation] = set()
         self._validated: dict[tuple[str, str], RoomHistoryScope] = {}
+        # Console task writes per room, and the count each validated reader's sync covers.
+        self._task_writes: dict[str, int] = {}
+        self._task_writes_seen: dict[tuple[str, str], int] = {}
         self._generation_reads = 0
         self._generations: dict[str, tuple[int, str | None]] = {}
         self._task_paging: dict[tuple[str, str], bool] = {}
@@ -629,6 +632,8 @@ class RoomSync:
             or (board_version is not None and stamp.board_version != board_version)
             or (member_id is not None and stamp.scope.member_id != member_id)
             or not self.history_scope_current(stamp)
+            or self._task_writes_seen.get((session, room_id), 0)
+            != self._task_writes.get(room_id, 0)
         ):
             return None
         projection = self._store.load(stamp.scope)
@@ -761,12 +766,17 @@ class RoomSync:
                 )
             self.invalidate(access.binding, access.room_id)
 
+    def note_task_write(self, room_id: str) -> None:
+        """Stop serving local tasks for the room until a sync started after this write."""
+        self._task_writes[room_id] = self._task_writes.get(room_id, 0) + 1
+
     async def refresh(
         self, access: RoomAccess, selected: dict, read: RoomRead
     ) -> RoomView | None:
         membership = selected.get("membership_id")
         version = selected.get("current_board_version")
         key = (access.session_id, access.room_id)
+        task_writes = self._task_writes.get(access.room_id, 0)
         previous_stamp = self._validated.get(key)
         if previous_stamp is not None and (
             previous_stamp.scope.membership_id != membership
@@ -810,6 +820,7 @@ class RoomSync:
                     membership_id=previous.membership_id,
                 )
         self._validated[key] = RoomHistoryScope(scope, view.revision, version, access.binding)
+        self._task_writes_seen[key] = task_writes
         return view
 
     async def _catch_up(
