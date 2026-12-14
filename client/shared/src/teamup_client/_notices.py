@@ -9,6 +9,7 @@ from ._local import private_file
 from ._protocol import frame
 
 _GRANT_EVENTS_KEPT = 500  # Per member; see grant_room_wake.
+_WITHHELD_KEPT = 1000  # Late rows per scope; see withhold_outside.
 
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
@@ -377,13 +378,33 @@ class NoticeStore:
             (event_id, scope, event_id),
         )
 
-    def withhold(self, scope, event_ids):
-        """Keep notices a filtered read skipped behind the reader's cursor visible to later reads."""
+    def withhold_outside(self, scope, after, through, rooms):
+        """Keep room notices a filtered read skipped behind the reader's cursor readable later.
+
+        One statement in the store, and at most `_WITHHELD_KEPT` rows per scope: the
+        oldest withheld rows go first (#341 review F7). A dropped row only stops a later
+        unfiltered read from listing that notice again; the notice itself is kept.
+        """
+        tables = (
+            "notices", "room_departure_notices", "room_control_notices",
+        )
+        rooms_json = json.dumps(sorted(rooms))
         with self._db:
-            self._db.executemany(
-                "INSERT INTO late_notices (binding_scope, event_id) VALUES (?, ?) "
-                "ON CONFLICT (binding_scope, event_id) DO NOTHING",
-                [(scope, event_id) for event_id in event_ids],
+            for table in tables:
+                self._db.execute(
+                    f"INSERT INTO late_notices (binding_scope, event_id) "
+                    f"SELECT binding_scope, event_id FROM {table} "
+                    f"WHERE binding_scope = ? AND event_id > ? AND event_id <= ? "
+                    f"AND room_id IS NOT NULL "
+                    f"AND lower(room_id) NOT IN (SELECT value FROM json_each(?)) "
+                    f"ON CONFLICT (binding_scope, event_id) DO NOTHING",
+                    (scope, after, through, rooms_json),
+                )
+            self._db.execute(
+                "DELETE FROM late_notices WHERE binding_scope = ? AND event_id < ("
+                "SELECT MIN(event_id) FROM (SELECT event_id FROM late_notices "
+                "WHERE binding_scope = ? ORDER BY event_id DESC LIMIT ?))",
+                (scope, scope, _WITHHELD_KEPT),
             )
 
     def binding_member(self, scope):
@@ -837,24 +858,20 @@ class NoticeStore:
                 (scope, event_id),
             )
 
-    def page(self, scope, after, limit, late=True, *, rooms=None, outside=False, through=None):
+    def page(self, scope, after, limit, late=True, *, rooms=None):
         """Notices after the cursor, in event order.
 
         With `late`, the page also holds notices recorded behind an event that an
         earlier read already returned, so a reader that keeps a cursor sees them.
         `rooms` keeps only notices without a room or in those rooms, filtered in the
-        query so excluded notices never use up `limit` (#341); with `outside` it keeps
-        only the notices in other rooms instead. `through` bounds the event IDs.
+        query so excluded notices never use up `limit` (#341).
         """
         if after >= 2**63 - 1:
             return []
-        if rooms is None:
-            room_filter = "1"
-        else:
-            inside = "room_id IS NULL OR lower(room_id) IN (SELECT value FROM json_each(:rooms))"
-            room_filter = f"NOT ({inside})" if outside else f"({inside})"
-        if through is not None:
-            room_filter += " AND event_id <= :through"
+        room_filter = (
+            "1" if rooms is None
+            else "(room_id IS NULL OR lower(room_id) IN (SELECT value FROM json_each(:rooms)))"
+        )
         wanted = (
             "binding_scope = :scope AND (event_id > :after OR (:late AND event_id IN ("
             "SELECT event_id FROM late_notices WHERE binding_scope = :scope)))"
@@ -882,7 +899,7 @@ class NoticeStore:
             """,
             {
                 "scope": scope, "after": after, "late": int(late), "limit": limit,
-                "rooms": json.dumps(sorted(rooms or ())), "through": through,
+                "rooms": json.dumps(sorted(rooms or ())),
             },
         )
         rows = []

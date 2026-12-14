@@ -649,3 +649,35 @@ def test_excluded_notices_never_starve_a_polling_read(tmp_path):
             assert page["notifications"] == []
 
     asyncio.run(scenario())
+
+
+def test_withheld_rows_stay_bounded_while_a_session_keeps_polling(tmp_path, monkeypatch):
+    """#341 review F7: withholding is one store statement with a per-scope cap."""
+    from teamup_client import _notices
+
+    monkeypatch.setattr(_notices, "_WITHHELD_KEPT", 10)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            for event in range(1, 101):
+                console.delivery.enqueue_mention(session, {
+                    "event_id": event, "room_id": ROOM if event % 25 == 0 else OTHER,
+                    "sender_member_id": SENDER, "message_id": event,
+                }, "")
+            rooms = console.bindings.poll_rooms(session)
+            cursor = 0
+            while page := console.delivery.read_notifications(session, cursor, 50, rooms=rooms)["notifications"]:
+                assert {n["room_id"] for n in page} == {ROOM}
+                cursor = page[-1]["event_id"]
+            assert cursor == 100
+            late = notices._db.execute("SELECT COUNT(*) FROM late_notices").fetchone()[0]
+            assert late == 10
+            # The newest withheld notices are the ones an unfiltered read still lists.
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            page = console.delivery.read_notifications(session, cursor, 50)["notifications"]
+            assert [n["event_id"] for n in page] == list(range(90, 100))
+
+    asyncio.run(scenario())

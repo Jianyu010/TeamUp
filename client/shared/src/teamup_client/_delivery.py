@@ -422,11 +422,9 @@ class DeliveryManager:
             notices = self._notices.page(target.scope, after, limit, rooms=rooms)
             if notices:
                 # Withheld notices the reader's cursor now passes stay readable later.
-                skipped = self._notices.page(
-                    target.scope, after, 2**31, late=False, rooms=rooms, outside=True,
-                    through=notices[-1]["event_id"],
+                self._notices.withhold_outside(
+                    target.scope, after, notices[-1]["event_id"], rooms
                 )
-                self._notices.withhold(target.scope, [n["event_id"] for n in skipped])
         self._notices.mark_delivered(
             target.scope, [n["event_id"] for n in notices], after
         )
