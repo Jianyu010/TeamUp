@@ -501,6 +501,34 @@ test("room roster preserves last known presence across presence_as_of: null and 
   assert.deepEqual(Object.fromEntries(badges()), {alice: "unknown"});
 });
 
+test("a stale roster render hides presence without dropping the retained observation", async (t) => {
+  let result = {
+    state: "ready",
+    presence_as_of: "2026-12-13T00:00:00Z",
+    members: [member("alice", "online", 40_000)],
+  };
+  const roster = room(t, [], [], {read: async () => result});
+  const badge = () => badgeOf(document.getElementById("roster").children[0]).dataset.presence;
+  await roster.refresh();
+  assert.equal(badge(), "online");
+
+  // A failed refresh renders the last loaded roster as stale and hides presence.
+  roster.advanceTime(1_000);
+  result = {state: "unavailable"};
+  await roster.refresh();
+  assert.equal(badge(), "unknown");
+
+  // The next unobserved refresh still has the retained observation and its original lease.
+  roster.advanceTime(1_000);
+  result = {state: "ready", presence_as_of: null, members: [{id: "alice", role: "alice", presence: null}]};
+  await roster.refresh();
+  assert.equal(badge(), "online");
+  roster.advanceTime(2_999);
+  assert.equal(badge(), "online");
+  roster.advanceTime(1);
+  assert.equal(badge(), "unknown");
+});
+
 test("Team view preserves last known presence across presence_as_of: null and still expires Online at 45s", (t) => {
   const {list, inactive} = teamPage(t);
   let now = 0;

@@ -415,53 +415,37 @@ class ConsoleReader:
             return self._version_scope()
         return None, None
 
+    def _cached_version_for(self, scope: tuple[str | None, str | None]) -> str | None:
+        cached = self._cached_server_version
+        if cached is not None and cached[:2] == scope:
+            return cached[2]
+        self._cached_server_version = None
+        return None
+
     async def versions(self) -> dict:
         requested_scope = self._current_version_scope()
-        server_version = None
+        result: dict | None = None
         try:
             async with asyncio.timeout(VERSION_OBSERVATION_SECONDS):
                 result = await self._request("GET", "/version", None)
         except ClientError as exc:
-            # Serve the cache only for the scope that is current when the answer arrives.
-            scope = self._current_version_scope()
-            if exc.code == "not_found":
-                self._cached_server_version = None
-                state = "unknown"
-            elif (
-                self._cached_server_version is not None
-                and self._cached_server_version[:2] == scope
-            ):
-                server_version = self._cached_server_version[2]
-                state = "cached"
-            else:
-                self._cached_server_version = None
-                state = "unavailable"
+            # Only a 404 is an authoritative answer; any other failure is transient.
+            authoritative = exc.code == "not_found"
         except TimeoutError:
-            scope = self._current_version_scope()
-            if (
-                self._cached_server_version is not None
-                and self._cached_server_version[:2] == scope
-            ):
-                server_version = self._cached_server_version[2]
-                state = "cached"
-            else:
-                self._cached_server_version = None
-                state = "unavailable"
+            authoritative = False
         else:
-            scope = self._current_version_scope()
-            reported = result.get("version")
+            authoritative = True
+        # Evaluate the scope when the answer arrives: an answer sent under another
+        # (server_profile, server_generation) cannot describe the current Server.
+        scope = self._current_version_scope()
+        server_version: str | None
+        if not authoritative or scope != requested_scope:
+            server_version = self._cached_version_for(scope)
+            state = "cached" if server_version is not None else "unavailable"
+        else:
+            reported = None if result is None else result.get("version")
             server_version = reported if is_string(reported, 100) else None
-            if server_version is not None and scope != requested_scope:
-                # The Server profile or generation changed while the request was in flight,
-                # so the answer cannot be attributed to the current scope.
-                server_version = None
-                if (
-                    self._cached_server_version is not None
-                    and self._cached_server_version[:2] != scope
-                ):
-                    self._cached_server_version = None
-                state = "unavailable"
-            elif server_version is not None:
+            if server_version is not None:
                 self._cached_server_version = (scope[0], scope[1], server_version)
                 state = "ready"
             else:

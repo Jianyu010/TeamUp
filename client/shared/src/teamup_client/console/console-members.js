@@ -504,8 +504,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       let observation = null;
       let observedAt = started;
       if (stale && !showStalePresence) {
-        entry.presence = null;
-        entry.presenceStarted = undefined;
+        // Hide presence on a stale roster, but keep the retained observation so a later
+        // unobserved refresh can still show it (it keeps aging out from presenceStarted).
       } else if (presenceUnobserved) {
         if (entry.presence !== null && entry.presenceStarted !== undefined) {
           observation = entry.presence;

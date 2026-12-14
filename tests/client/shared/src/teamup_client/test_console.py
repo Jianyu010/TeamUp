@@ -1665,6 +1665,77 @@ def test_versions_do_not_attribute_an_in_flight_answer_to_a_changed_scope():
     asyncio.run(scenario())
 
 
+def test_versions_serve_the_current_scope_cache_when_an_old_scope_answer_arrives():
+    async def scenario():
+        scope = ["profile-a", "gen-1"]
+        calls = 0
+        reader = None
+
+        async def request(method, path, token, *, query=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # While this gen-1 request is in flight, the generation rotates and a
+                # concurrent read confirms the gen-2 build.
+                scope[1] = "gen-2"
+                assert (await reader.versions())["server_state"] == "ready"
+                return {"version": "0.4.7"}
+            if calls == 2:
+                return {"version": "0.5.0"}
+            if calls == 3:
+                scope[1] = "gen-3"
+                return {"version": "0.5.1"}
+            return {"version": "0.6.0"}
+
+        reader = ConsoleReader(lambda: (), request, version_scope=lambda: tuple(scope))
+
+        async def check(server_version, server_state):
+            result = await reader.versions()
+            assert (result["server_version"], result["server_state"]) == (
+                server_version,
+                server_state,
+            )
+
+        # F6: the stale gen-1 answer does not hide the confirmed gen-2 build.
+        await check("0.5.0", "cached")
+        # An in-flight rotation with no cache for the new scope reports unavailable.
+        await check(None, "unavailable")
+        await check("0.6.0", "ready")
+
+    asyncio.run(scenario())
+
+
+def test_versions_ignore_a_404_that_arrives_after_a_scope_change():
+    async def scenario():
+        scope = ["profile-a", "gen-1"]
+        replies = iter(
+            [
+                ({"version": "0.4.7"}, None),
+                ({"version": "0.5.0"}, None),
+                (ClientError("not_found", "Old server"), "gen-1"),
+            ]
+        )
+
+        async def request(method, path, token, *, query=None):
+            reply, rotate = next(replies)
+            if rotate is not None:
+                scope[1] = rotate
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        reader = ConsoleReader(lambda: (), request, version_scope=lambda: tuple(scope))
+        assert (await reader.versions())["server_version"] == "0.4.7"
+        scope[1] = "gen-2"
+        assert (await reader.versions())["server_version"] == "0.5.0"
+        # F7: a 404 sent under gen-2 that completes after the scope returned to gen-1 is
+        # not authoritative for gen-1, so it reports unavailable rather than unknown.
+        result = await reader.versions()
+        assert (result["server_version"], result["server_state"]) == (None, "unavailable")
+
+    asyncio.run(scenario())
+
+
 def test_desktop_versions_bypasses_live_connection_gate_and_signed_out_state(tmp_path):
     from urllib.parse import urlsplit
 
