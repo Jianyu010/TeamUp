@@ -17,7 +17,7 @@ from mcp.client.stdio import stdio_client
 from teamup_client.ipc import call as ipc_call
 from teamup_server.collaboration import Collaboration
 from test_loop import ROOT, Developer, available_port, process, tcp_is_ready, wait_for
-from test_wake import InstallDeveloper, until
+from test_wake import InstallDeveloper, complete_denied, until
 
 FAKE_CODEX = """\
 import json, sys
@@ -233,6 +233,9 @@ async def run_codex_wake(root, port):
             # The notice row exists before its harness state is recorded.
             await until(
                 lambda: b.harness_states().get(quiet["message_id"]) == {"not_allowed"}
+            )
+            await complete_denied(
+                lambda **kw: call(codex_mcp, first, "notifications", **kw), quiet["message_id"]
             )
 
             b.owner(

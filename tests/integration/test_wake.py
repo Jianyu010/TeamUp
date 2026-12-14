@@ -101,6 +101,16 @@ async def until(predicate, timeout=8):
     return value
 
 
+async def complete_denied(notifications, message_id):
+    """Handle a denied mention so a later grant does not replay it (#336)."""
+    page = await notifications()
+    [event_id] = [
+        n["event_id"] for n in page["notifications"]
+        if n.get("message_id") == message_id and n.get("room_id")
+    ]
+    await notifications(complete_event_ids=[event_id])
+
+
 def harness_states(developer):
     path = developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
