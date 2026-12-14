@@ -1186,3 +1186,22 @@ def test_every_new_membership_writes_a_room_joined_notice_for_grant_readers(role
     legacy = roles.enroll("legacy", KEYS["bob"])
     unled = roles.db.create_room(legacy, "unled", None, None)["room_id"]
     assert grants(legacy) == [(unled, None)]
+
+
+def test_room_joined_rows_stay_bounded_by_current_memberships(roles):
+    """Review F7 on #339: readers without include_grants never ack these rows."""
+
+    def rows(member_id):
+        with closing(sqlite3.connect(roles.path)) as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM room_control_notices WHERE member_id = ? AND kind = 'room_joined'",
+                (member_id,),
+            ).fetchone()[0]
+
+    guest = roles.enroll("guest", roles.account("acct-guest"))
+    guest_id = roles.id(guest)
+    for _ in range(3):
+        roles.db.join_room(guest, roles.room)
+        assert rows(guest_id) == 1  # One row per membership.
+        roles.db.leave_room(guest, roles.room)
+        assert rows(guest_id) == 0  # Ending the membership deletes it.

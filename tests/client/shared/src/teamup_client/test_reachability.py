@@ -434,3 +434,5 @@ def test_wake_flag_off_is_the_blocker_even_if_a_report_reads_ready():
 
     readiness = wake_readiness(report("ready"), wake_connected=False, permission=None)
     assert readiness["blocker"] == "wake_disconnected"
+    # Review F8: `blocker` is null exactly when `state` is `ready`.
+    assert readiness["state"] == "disabled"

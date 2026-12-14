@@ -192,7 +192,7 @@ def test_an_owner_revoke_holds_until_a_new_membership_or_role_event(tmp_path):
             await set_wake(console, [])  # The owner revokes it.
             # Nothing that replays the same event grants again.
             assert not console.delivery.enqueue_room_notice(session, assigned)
-            assert not console.bindings.grant_room_wake(IDENTITY, ROOM, "notice:7")
+            assert not console.bindings.grant_room_wake(IDENTITY, ROOM, 7)
             await console.execute(BINDING.binding_key, "binding_status", {})
             await console.execute(BINDING.binding_key, "connect_wake", {})
             assert granted(notices) == []
@@ -226,5 +226,27 @@ def test_events_write_no_record_over_the_default_or_without_a_driver(tmp_path):
                 session, role_notice(7, "leadership_assigned", ROOM)
             )
             assert granted(notices) == []
+
+    asyncio.run(scenario())
+
+
+def test_a_notice_older_than_the_owner_change_does_not_undo_it(tmp_path):
+    """Review F6 on #339: a join the Client drains late cannot re-grant a revoked room."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, Server())
+            await set_wake(console, [ROOM])
+            # The Client has already stored Server event 30 when the owner revokes.
+            console.delivery.enqueue_room_notice(
+                session, role_notice(30, "child_tasks_rolled_up", OTHER_ROOM)
+            )
+            await set_wake(console, [])
+            # A membership from before the revoke, drained only now, grants nothing.
+            console.delivery.enqueue_room_notice(session, joined(25, ROOM))
+            assert granted(notices) == []
+            # A later membership grants as usual.
+            console.delivery.enqueue_room_notice(session, joined(40, ROOM))
+            assert granted(notices) == [ROOM]
 
     asyncio.run(scenario())

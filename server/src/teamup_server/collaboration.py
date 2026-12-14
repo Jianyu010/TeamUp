@@ -2384,6 +2384,18 @@ class Collaboration:
                 row["name"] for row in connection.execute("PRAGMA table_info(room_control_notices)")
             }:
                 connection.execute("ALTER TABLE room_control_notices ADD COLUMN detail TEXT")
+            # A room_joined grant notice lives only as long as its membership, so rows that
+            # readers without include_grants never acknowledge stay bounded (review F7).
+            connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS room_joined_notice_ends_with_membership
+                AFTER DELETE ON room_members BEGIN
+                    DELETE FROM room_control_notices
+                    WHERE member_id = OLD.member_id AND room_id = OLD.room_id
+                        AND kind = 'room_joined';
+                END
+                """
+            )
             self._liveness.initialize(connection)
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
@@ -11210,7 +11222,11 @@ class Collaboration:
         invitation_id: str | None,
     ) -> None:
         """A new membership: the member's Client grants room wake on it (mcp-client-v1.md).
-        Only readers that pass ``include_grants`` see it."""
+        Only readers that pass ``include_grants`` see it; it replaces any earlier one."""
+        connection.execute(
+            "DELETE FROM room_control_notices WHERE member_id = ? AND room_id = ? AND kind = 'room_joined'",
+            (member_id, room_id),
+        )
         self._add_room_notice(
             connection, member_id, room_id, "room_joined", f"You joined room {room_id}.",
             detail=None if invitation_id is None else {"invitation_id": invitation_id},

@@ -1801,10 +1801,14 @@ class BindingManager:
             server_url=self.state_profile,
             member_id=session.member_id,
         )
+        if session.member_id is not None:
+            self._notices.mark_owner_wake_change(
+                self.state_profile, session.member_id, session.scope
+            )
         self._transition(session, "wake_changed")
         return {"rooms": sorted(rooms), "senders": sorted(senders)}
 
-    def grant_room_wake(self, identity: tuple[str, str], room_id: str, event: str) -> bool:
+    def grant_room_wake(self, identity: tuple[str, str], room_id: str, event_id: int) -> bool:
         """Grant one room on a room-responsibility event (mcp-client-v1.md#automatic-room-wake-grants).
 
         Uses the owner grant's store and its capability rule; never touches the wake flag.
@@ -1829,7 +1833,8 @@ class BindingManager:
             self.state_profile,
             session.member_id,
             room_id,
-            event,
+            f"notice:{event_id}",
+            event_id,
         )
         if changed:
             self._transition(session, "wake_changed")

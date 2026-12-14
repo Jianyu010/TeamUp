@@ -100,7 +100,8 @@ def wake_readiness(
     """Name the first reason the heartbeat ``report`` is not ``ready`` (mcp-client-v1.md#wake-readiness)."""
     state = report["state"]
     if not wake_connected:
-        blocker = "wake_disconnected"
+        # Nothing can wake the session, whatever the report says: never `ready` with a blocker.
+        state, blocker = "disabled", "wake_disconnected"
     elif state == "ready":
         blocker = None
     elif state == "disabled":

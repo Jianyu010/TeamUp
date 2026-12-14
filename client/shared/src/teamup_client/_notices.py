@@ -342,6 +342,14 @@ class NoticeStore:
                 ) WITHOUT ROWID
             """)
             db.execute("""
+                CREATE TABLE IF NOT EXISTS member_wake_owner_marks (
+                    server_url TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    through_event_id INTEGER NOT NULL,
+                    PRIMARY KEY (server_url, member_id)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS member_wake_grant_events (
                     server_url TEXT NOT NULL,
                     member_id TEXT NOT NULL,
@@ -1341,10 +1349,32 @@ class NoticeStore:
             ).fetchone()
         return row and {"rooms": json.loads(row[0]), "senders": json.loads(row[1])}
 
-    def grant_room_wake(self, server_url, member_id, room_id, event) -> bool:
+    def mark_owner_wake_change(self, server_url, member_id, scope) -> None:
+        """Remember the newest Server event stored for ``scope`` when the owner set wake.
+
+        Server event IDs share one sequence, so a grant notice at or below this mark
+        predates the owner's choice and must not undo it (review F6 on #339).
+        """
+        tables = ("notices", "dm_notices", "room_control_notices", "room_departure_notices")
+        newest = max(
+            self._db.execute(
+                f"SELECT COALESCE(MAX(event_id), 0) FROM {table} WHERE binding_scope = ?", (scope,)
+            ).fetchone()[0]
+            for table in tables
+        )
+        with self._db:
+            self._db.execute(
+                "INSERT INTO member_wake_owner_marks VALUES (?, ?, ?) "
+                "ON CONFLICT (server_url, member_id) DO UPDATE SET "
+                "through_event_id = MAX(through_event_id, excluded.through_event_id)",
+                (server_url, member_id.lower(), newest),
+            )
+
+    def grant_room_wake(self, server_url, member_id, room_id, event, event_id) -> bool:
         """Add one event's room to the member's owner record, at most once per event.
 
-        With no record the default decides, so nothing is written
+        With no record the default decides, so nothing is written. A notice the owner's
+        last change already postdates grants nothing
         (mcp-client-v1.md#automatic-room-wake-grants). Returns whether the record changed.
         """
         member_id = member_id.lower()
@@ -1354,6 +1384,12 @@ class NoticeStore:
                 (server_url, member_id, event),
             )
             if fresh.rowcount != 1:
+                return False
+            mark = self._db.execute(
+                "SELECT through_event_id FROM member_wake_owner_marks WHERE server_url = ? AND member_id = ?",
+                (server_url, member_id),
+            ).fetchone()
+            if mark is not None and event_id <= mark[0]:
                 return False
             row = self._db.execute(
                 "SELECT rooms, senders FROM member_wake_permissions WHERE server_url = ? AND member_id = ?",

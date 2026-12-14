@@ -227,7 +227,7 @@ The following rules apply:
 
 - **Wake is on by default.** The binding's wake flag starts connected when a member is enrolled and whenever `teamup_connect_binding` connects it (`connect_wake` defaults to `true`), so a wake-capable session needs no `teamup_connect_wake` call. The flag and the grant are separate: an automatic grant never changes the flag. A session that called `teamup_release_wake` stays released through later joins, invitations and role changes until it reconnects with `teamup_connect_wake` or `teamup_connect_binding`.
 - Only that one room is added. An automatic grant never removes a room and never changes `senders`.
-- Each event grants at most once. The Client records the room notice ID with the member and ignores the notice if it arrives again, for example after a failed acknowledgment. Binding status, reconnects, notice replays, room syncs and leadership reads never grant. After the owner removes the room with `teamup-client wake` or in the console, only a new membership in that room or a new leadership or deputy assignment grants it again.
+- Each event grants at most once. The Client records the room notice ID with the member and ignores the notice if it arrives again, for example after a failed acknowledgment. Binding status, reconnects, notice replays, room syncs and leadership reads never grant. After the owner removes the room with `teamup-client wake` or in the console, only a new membership in that room or a new leadership or deputy assignment grants it again. To tell new from old, each owner change records the newest Server event ID the Client has stored for the member. Server event IDs share one sequence, so a notice at or below that mark predates the owner's choice and grants nothing, even when the Client drains it late.
 - An automatic grant changes nothing in these cases:
   - The session is not approved, bound and verified.
   - The session has no identified harness kind with a configured Driver. This is the same rule that makes an owner grant return `wake_unsupported`, and reachability reports `no_driver`.
@@ -250,7 +250,7 @@ A mention is handled once the Server records an explicit completion (`teamup_not
 {"state": "disabled", "rooms": [], "blocker": "no_wake_grant", "action": "Ask your owner to grant wake for this session's rooms in the TeamUp console or with teamup-client wake --room ROOM_ID. teamup_connect_wake cannot grant it."}
 ```
 
-`state` and `rooms` are exactly the [reachability report](member-liveness.md#client-report) the Client sends with its heartbeat, so they match what the Server uses for [deaf leaders](leadership.md#deaf-leader). `blocker` is null when `state` is `ready`; otherwise it is the first that applies, in this order:
+`state` and `rooms` are the [reachability report](member-liveness.md#client-report) the Client sends with its heartbeat, so they match what the Server uses for [deaf leaders](leadership.md#deaf-leader). The one exception is a binding whose wake flag is off: nothing can wake it, so `state` is `disabled` whatever the report says. `blocker` is null exactly when `state` is `ready`; otherwise it is the first that applies, in this order:
 
 | `blocker` | Condition | `action` names |
 | --- | --- | --- |

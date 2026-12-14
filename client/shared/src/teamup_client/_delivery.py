@@ -477,9 +477,7 @@ class DeliveryManager:
     def enqueue_room_notice(self, session: DeliverySession, notice: dict) -> bool:
         if notice["kind"] in ROLE_GRANT_KINDS:
             # Granted at most once per notice, even if a failed ack delivers it again.
-            self._bindings.grant_room_wake(
-                session.identity, notice["room_id"], f"notice:{notice['event_id']}"
-            )
+            self._bindings.grant_room_wake(session.identity, notice["room_id"], notice["event_id"])
             if notice["kind"] in GRANT_ONLY_KINDS:
                 return False
         if not self._notices.record_room_notice(self._target(session).scope, notice):
