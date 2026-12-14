@@ -193,6 +193,8 @@ def test_room_sync_window_floor_contiguity_with_outlier_late_finished_task(tmp_p
             assert len(proj.tasks) == 100
 
             reader = ConsoleReader(lambda: (session,), console_request, room_sync=sync)
+            # What the last Workspace read recorded for this reader's confirmed membership.
+            reader._room_memberships = {ROOM: {"sess-a": (1, 1, "mem-1", MEMBER_A)}}
 
             # Page 1 (200..151) served local-first with zero Server HTTP calls
             p1 = await reader.tasks(ROOM, "finished", order="desc", limit=50)
@@ -427,3 +429,57 @@ def test_console_api_tasks_accepts_five_query_params_and_validates_exclusivity()
             pass
         else:
             raise AssertionError(f"Expected ValueError for {bad_query}")
+
+
+def test_transient_reader_failure_makes_the_union_count_inexact():
+    async def scenario():
+        s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        s_b = ConsoleSession("sess-b", "codex", "Beta", "tok-b")
+
+        async def request(method, path, token, *, query=None, body=None):
+            if token == "tok-b":
+                raise ClientError("unavailable", "Server unavailable")
+            return {
+                "tasks": [_task(10, status="finished")],
+                "next_after": None,
+                "next_before": None,
+                "total_count": 1,
+                "unaddressed_count": 1,
+            }
+
+        reader = ConsoleReader(lambda: (s_a, s_b), request)
+        result = await reader.tasks(ROOM, "finished", order="desc", limit=5)
+        assert result["state"] == "ready"
+        assert result["total_count_exact"] is False
+
+    asyncio.run(scenario())
+
+
+def test_local_projection_is_not_served_without_confirmed_membership():
+    async def scenario():
+        s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        calls = []
+
+        class Sync:
+            def read_tasks(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                raise AssertionError("local projection read without membership metadata")
+
+            def task_paging_for_session(self, session):
+                return True
+
+        async def request(method, path, token, *, query=None, body=None):
+            return {
+                "tasks": [_task(10, status="finished")],
+                "next_after": None,
+                "next_before": None,
+                "total_count": 1,
+                "unaddressed_count": 1,
+            }
+
+        reader = ConsoleReader(lambda: (s_a,), request, room_sync=Sync())
+        result = await reader.tasks(ROOM, "finished", order="desc", limit=5)
+        assert result["state"] == "ready" and result["freshness"] == "live"
+        assert calls == []
+
+    asyncio.run(scenario())

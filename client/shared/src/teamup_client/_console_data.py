@@ -1583,13 +1583,18 @@ class ConsoleReader:
             room_meta = self._room_memberships.get(room_id, {})
             for session in candidates:
                 meta = room_meta.get(session.id)
+                if meta is None:
+                    # Without the workspace's membership, Board and member identity the
+                    # local projection cannot be checked against current authorization.
+                    local_results = []
+                    break
                 proj = self._room_sync.read_tasks(
                     session.id,
                     room_id,
                     status=status,
-                    membership_id=meta[2] if meta is not None else None,
-                    board_version=meta[0] if meta is not None else None,
-                    member_id=meta[3] if meta is not None else None,
+                    membership_id=meta[2],
+                    board_version=meta[0],
+                    member_id=meta[3],
                 )
                 if proj is None:
                     local_results = []
@@ -1684,13 +1689,18 @@ class ConsoleReader:
             )
             return {"state": state, "tasks": [], "next_after": None, "next_before": None}
         effective_order = "desc" if effective_orders == {"desc"} else "asc"
-        return self._aggregate_tasks(
+        aggregated = self._aggregate_tasks(
             session_results,
             effective_order=effective_order,
             page_size=page_size,
             is_first_page=is_first_page,
             freshness="live",
         )
+        # A reader that failed transiently may hold private tasks the union cannot see.
+        # Sessions that need a Board acknowledgment are excluded by design.
+        if any(code == "unavailable" for code in failures.values()):
+            aggregated["total_count_exact"] = False
+        return aggregated
 
     async def task_events(self, identity: str, room_id: str, task_id: str, after: int):
         session = self._current(identity)
