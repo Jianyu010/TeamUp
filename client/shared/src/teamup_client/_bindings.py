@@ -28,7 +28,14 @@ from ._config import Binding, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
-from ._reachability import WakeOutcomes, reachability_report, wake_readiness
+from ._reachability import (
+    POLL_FRESH_SECONDS,
+    WakeOutcomes,
+    reachability_report,
+    restricts_senders,
+    wake_readiness,
+    with_polling,
+)
 from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
@@ -86,6 +93,10 @@ class Session:
     harness_changed: asyncio.Event = field(default_factory=asyncio.Event)
     reachability_changed: asyncio.Event = field(default_factory=asyncio.Event)
     wake_outcomes: WakeOutcomes = field(default_factory=WakeOutcomes)
+    # Loop time of the Agent's last teamup_notifications call (poll fallback, #341).
+    last_poll_at: float | None = None
+    # Set once wake failed within the window while the Agent polled (#341 review F6).
+    failing_latched: bool = False
     workers: list = field(default_factory=list)
     pending_bind: tuple[str, str] | None = field(default=None, repr=False)
     reconcile_hold: bool = False
@@ -1158,6 +1169,60 @@ class BindingManager:
             session.reachability_changed.set()
 
     def reachability(self, session: Session) -> dict:
+        return with_polling(self._base_reachability(session), self.polling(session))
+
+    def polling(self, session: Session) -> bool:
+        """Whether the Agent follows the poll fallback: it read its notifications within
+        the freshness window and the owner did not restrict wake to selected senders."""
+        last = session.last_poll_at
+        if last is None or asyncio.get_running_loop().time() - last > POLL_FRESH_SECONDS:
+            return False
+        return not restricts_senders(self._permission(session))
+
+    def poll_rooms(self, session: Session) -> frozenset[str] | None:
+        """The rooms a polling read may return, or None when no room filter applies.
+
+        Only while ``wake_readiness.poll`` is present with a room list: the Client, not
+        the Agent, enforces the owner's room allowlist on the poll path (#341).
+        """
+        poll = self.wake_readiness(session)["poll"]
+        if poll is None or poll["rooms"] is None:
+            return None
+        return frozenset(room.lower() for room in poll["rooms"])
+
+    def _failing(self, session: Session) -> bool:
+        """Recent wake failures, held while the Agent keeps polling until a wake succeeds.
+
+        Only failures seen within the 30-minute window during the poll latch: older
+        ones never make a working session fail just because it read its notifications.
+        """
+        now = asyncio.get_running_loop().time()
+        outcomes = session.wake_outcomes
+        if not self.polling(session):
+            session.failing_latched = False
+            return outcomes.failing(now)
+        if outcomes.failing(now):
+            session.failing_latched = True
+            return True
+        if session.failing_latched and outcomes.failing(now, sticky=True):
+            return True
+        session.failing_latched = False
+        return False
+
+    def _permission(self, session: Session) -> dict | None:
+        return self._notices.wake(
+            *session.identity, server_url=self.state_profile, member_id=session.member_id
+        )
+
+    def note_poll(self, session: Session) -> None:
+        """Record an Agent's teamup_notifications call; a new poller is reported at once."""
+        before = self.reachability(session)
+        session.last_poll_at = asyncio.get_running_loop().time()
+        # Only a real change in the report renews the heartbeat early (#341 review F10).
+        if self.reachability(session) != before:
+            session.reachability_changed.set()
+
+    def _base_reachability(self, session: Session) -> dict:
         if (
             not session.wake_connected
             or session.unbound
@@ -1174,14 +1239,15 @@ class BindingManager:
             default_enabled=self._notices.console_wake_enabled(),
             driver_attached=lease is not None
             and self._drivers.get(lease.kind) is not None,
-            failing=session.wake_outcomes.failing(asyncio.get_running_loop().time()),
+            failing=self._failing(session),
         )
 
     def wake_readiness(self, session: Session) -> dict:
         """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
         return wake_readiness(
-            self.reachability(session),
+            self._base_reachability(session),
             wake_connected=session.wake_connected,
+            polling=self.polling(session),
             permission=self._notices.wake(
                 *session.identity,
                 server_url=self.state_profile,
@@ -1657,7 +1723,7 @@ class BindingManager:
                     await self._sync_displacement(incumbent, sync_retirement)
             if await self._recover_bind(session, epoch) is None:
                 raise unavailable()
-            return result
+            return {**result, "wake_readiness": self.wake_readiness(session)}
 
     async def set_wake_connected(
         self, session: Session, connected: bool, sync_retirement: RetirementCheck

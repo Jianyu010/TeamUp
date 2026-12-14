@@ -15,7 +15,8 @@ from time import monotonic, sleep
 
 import httpx
 import pytest
-from teamup_server.collaboration import _ACCOUNT_SCHEMA, _SCHEMA
+from teamup_server.collaboration import _ACCOUNT_SCHEMA, _SCHEMA, Collaboration
+from teamup_server.main import create_app
 
 
 def credential(label):
@@ -618,3 +619,127 @@ def test_task_counts_single_pass_matches_visibility_and_board_ack(tmp_path):
             assert body["total_count"] == expected_total
             assert body["unaddressed_count"] == expected_unaddressed
             assert sum(1 for t in body["tasks"] if not t["addressed_member_ids"]) == expected_unaddressed
+
+
+def test_task_counts_opt_in_via_include_counts(tmp_path, monkeypatch):
+    """Verify _task_counts runs by default (including continuations) and is skipped only when include_counts=false."""
+    import asyncio
+
+    calls = 0
+    original_task_counts = Collaboration._task_counts
+
+    def spy_task_counts(connection, room_id, member_id):
+        nonlocal calls
+        calls += 1
+        return original_task_counts(connection, room_id, member_id)
+
+    monkeypatch.setattr(Collaboration, "_task_counts", staticmethod(spy_task_counts))
+
+    async def scenario():
+        nonlocal calls
+        app = create_app(tmp_path / "team.sqlite3", enrollment_keys=KEYS)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://teamup.test"
+        ) as client:
+            members = {}
+            for label, owner in (("sender", "alice"), ("target", "bob"), ("reader", "bob")):
+                resp = await client.post(
+                    "/v1/members",
+                    headers={"Authorization": f"Bearer {KEYS[owner]}"},
+                    json={
+                        "harness_instance_id": "shared-harness",
+                        "session_key": label,
+                        "name": label,
+                        "description": "Coordinates assigned work.",
+                        "member_token": credential(label),
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                members[label] = resp.json()
+
+            room = (
+                await client.post(
+                    "/v1/rooms",
+                    headers=auth("sender"),
+                    json={"name": "counts-room"},
+                )
+            ).json()
+            room_path = f"/v1/rooms/{room['room_id']}"
+            for label in ("target", "reader"):
+                assert (
+                    await client.post(f"{room_path}/join", headers=auth(label))
+                ).status_code == 200
+            for label in ("sender", "target"):
+                assert (
+                    await client.get(f"{room_path}/board", headers=auth(label))
+                ).status_code == 200
+                assert (
+                    await client.post(
+                        f"{room_path}/board/ack", headers=auth(label), json={"version": 1}
+                    )
+                ).status_code == 200
+
+            # Unacked reader still gets 409 board_ack_required regardless of include_counts
+            for query in ("", "?include_counts=false", "?after=1&limit=2&include_counts=false"):
+                unacked = await client.get(f"{room_path}/tasks{query}", headers=auth("reader"))
+                error(unacked, 409, "board_ack_required")
+                assert calls == 0
+
+            assert (
+                await client.get(f"{room_path}/board", headers=auth("reader"))
+            ).status_code == 200
+            assert (
+                await client.post(
+                    f"{room_path}/board/ack", headers=auth("reader"), json={"version": 1}
+                )
+            ).status_code == 200
+
+            target_id = members["target"]["member_id"]
+            for idx, addressed in enumerate(([], [target_id], [], []), start=1):
+                resp = await client.post(
+                    f"{room_path}/tasks",
+                    headers=auth("sender"),
+                    json={
+                        "client_task_id": f"k-{idx}",
+                        "title": f"Task {idx}",
+                        "addressed_member_ids": addressed,
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+
+            # First pages and continuation pages without include_counts=false compute counts (backward compatible)
+            for query in (
+                "",
+                "?after=0&limit=2",
+                "?order=asc&after=0&limit=2",
+                "?order=desc&limit=2",
+                "?after=1&limit=2",
+                "?order=asc&after=1&limit=2",
+                "?order=desc&before=4&limit=2",
+                "?order=desc&before=4&limit=2&include_counts=true",
+            ):
+                calls = 0
+                body = (
+                    await client.get(f"{room_path}/tasks{query}", headers=auth("reader"))
+                ).json()
+                assert calls == 1, f"Expected 1 _task_counts call for {query!r}, got {calls}"
+                assert body["total_count"] == 3
+                assert body["unaddressed_count"] == 3
+                assert len(body["tasks"]) > 0
+
+            # Continuation pages with include_counts=false skip _task_counts and return null
+            for query in (
+                "?after=1&limit=2&include_counts=false",
+                "?order=asc&after=1&limit=2&include_counts=false",
+                "?order=desc&before=4&limit=2&include_counts=false",
+            ):
+                calls = 0
+                body = (
+                    await client.get(f"{room_path}/tasks{query}", headers=auth("reader"))
+                ).json()
+                assert calls == 0, f"Expected 0 _task_counts calls for {query!r}, got {calls}"
+                assert body["total_count"] is None
+                assert body["unaddressed_count"] is None
+                assert len(body["tasks"]) > 0
+
+    asyncio.run(scenario())

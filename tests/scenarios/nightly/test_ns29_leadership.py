@@ -1023,6 +1023,7 @@ def test_ungranted_leader_blocker_and_replay(ws):
             readiness = (await tool(agent, "binding_status"))["wake_readiness"]
             assert readiness == {
                 "state": "ready", "rooms": [room["room_id"]], "blocker": None, "action": None,
+                "poll": None,
             }
 
             # Ready clears the grace: after a full grace period the leader still leads.

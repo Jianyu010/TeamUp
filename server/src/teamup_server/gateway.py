@@ -544,7 +544,7 @@ class _RoomCommand(_SyncRetirement):
 
 
 class _Reachability(_Body):
-    state: Literal["ready", "disabled", "no_driver", "restricted", "failing"]
+    state: Literal["ready", "disabled", "no_driver", "restricted", "failing", "polling"]
     rooms: Annotated[
         list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
         Field(max_length=500, json_schema_extra={"uniqueItems": True}),
@@ -1650,9 +1650,17 @@ class Gateway:
             after: _After | None = None,
             before: _Before | None = None,
             limit: _Limit = 50,
+            include_counts: bool = True,
         ) -> dict:
             return collaboration.list_tasks(
-                token, room_id, status, after, limit, order=order, before=before
+                token,
+                room_id,
+                status,
+                after,
+                limit,
+                order=order,
+                before=before,
+                include_counts=include_counts,
             )
 
         @app.get(

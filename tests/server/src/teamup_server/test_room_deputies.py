@@ -1209,3 +1209,37 @@ def test_room_joined_rows_stay_bounded_by_current_memberships(roles):
         assert rows(guest_id) == 1  # One row per membership.
         roles.db.leave_room(guest, roles.room)
         assert rows(guest_id) == 0  # Ending the membership deletes it.
+
+
+
+POLLING = {"state": "polling", "rooms": None}
+
+
+def test_a_polling_leader_is_reachable_and_never_replaced_as_deaf(roles):
+    """#341: a leader whose harness cannot be woken but who polls keeps the room."""
+    roles.add("peer")
+    deaf_beat(roles)
+    roles.db.sweep_room_leadership()
+    assert leader_deaf_since(roles) is not None
+    # Polling clears the deaf mark at the next sweep.
+    deaf_beat(roles, report=POLLING)
+    roles.beat("peer")
+    roles.db.sweep_room_leadership()
+    assert leader_deaf_since(roles) is None
+    # Well past the grace period it is still the leader and never at risk again.
+    for _ in range(4):
+        roles.now += timedelta(minutes=15)
+        deaf_beat(roles, report=POLLING)
+        roles.beat("peer")
+        roles.db.sweep_room_leadership()
+    assert leader_deaf_since(roles) is None
+    assert roles.role_ids()[0] == roles.id(roles.leader)
+    assert len(_log(roles, "leader_deaf")) == 1
+
+
+def test_a_polling_report_excluding_the_room_is_still_deaf_there(roles):
+    roles.add("peer")
+    other = "00000000-0000-4000-8000-0000000000ff"
+    deaf_beat(roles, report={"state": "polling", "rooms": [other]})
+    roles.db.sweep_room_leadership()
+    assert leader_deaf_since(roles) is not None

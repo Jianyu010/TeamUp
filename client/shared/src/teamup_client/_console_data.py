@@ -165,7 +165,7 @@ def _linked_room_fields(room: dict) -> dict:
     return {field: room[field] for field in ("parent_room_id", "created_at", "expires_at") if field in room}
 
 
-_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing")
+_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
 
 
 def _valid_reachability(value: object) -> bool:
@@ -1658,12 +1658,16 @@ class ConsoleReader:
                 }
                 if before is not None:
                     query["before"] = before
+                    query["include_counts"] = "false"
             else:
+                effective_after = 0 if order == "desc" else after
                 query = {
                     "status": status,
-                    "after": 0 if order == "desc" else after,
+                    "after": effective_after,
                     "limit": page_size,
                 }
+                if effective_after > 0:
+                    query["include_counts"] = "false"
             try:
                 result = await self._read(session, path, query)
                 return session, result, "desc" if use_desc else "asc"

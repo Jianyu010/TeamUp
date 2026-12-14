@@ -5339,6 +5339,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "include_counts",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Counts",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -6936,7 +6946,8 @@
             "disabled",
             "no_driver",
             "restricted",
-            "failing"
+            "failing",
+            "polling"
           ],
           "title": "State",
           "type": "string"

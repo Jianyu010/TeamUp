@@ -68,7 +68,7 @@ async def run(root, port):
                     await asyncio.sleep(0.2)
             assert status["wake_connected"] is True
             assert status["wake_readiness"] == {
-                "state": "ready", "rooms": None, "blocker": None, "action": None,
+                "state": "ready", "rooms": None, "blocker": None, "action": None, "poll": None,
             }
             # The owner revokes it: wake stays connected, but nothing grants room wake.
             await asyncio.to_thread(leader.grant_wake)

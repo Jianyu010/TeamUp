@@ -101,6 +101,9 @@ Board，并确认刚读到的版本。已批准且可唤醒的聊天默认可以
   以 `--console` 启动的 Client 重启后需用户重新登录，才会启动 IPC。
 - `wake_capable: false`：启用扩展，确认描述文件存在，再重启 Client。
   `zcode_state` 为空字符串时禁用发现。
+- TeamUp 返回结果中出现 `wake_readiness.poll`：TeamUp 暂时无法唤醒该聊天，
+  聊天应按说明每 60 秒调用一次 `teamup_notifications`。轮询期间
+  `wake_readiness.state` 为 `polling`，该聊天视为可达，不会因此失去所领导的房间。
 - ZCode `not-granted`：在 ZCode 中授予会话写入权限，不直接改授权文件。
 - 投递结果未知：先检查目标聊天，再考虑手动恢复。扩展在提交前持久化未知
   状态，重启后也不会自动重发尚未确认的请求。
