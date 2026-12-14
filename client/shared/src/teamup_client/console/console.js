@@ -1606,6 +1606,8 @@ let serverVersionAnswered = false;
 function forgetServerVersion() {
   lastServerVersion = null;
   serverVersionAnswered = false;
+  // Clear the rendered text too, so the previous build is never visible before the next answer.
+  get("server-version").textContent = "";
 }
 
 function updateBrowserConnection() {
