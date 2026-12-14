@@ -57,13 +57,32 @@ def test_open_consoles_and_late_reconnect_see_restart_outcome(ws, outcome, title
 
         if outcome == "completed":
             expect(page.locator("#connection")).to_have_text("Live")
-            page.route(
-                "**/api/versions",
-                lambda route: route.fulfill(json={"server_state": "unavailable"}),
-            )
-            expect(page.locator("#server-version")).to_have_text("Unavailable")
+            expect(page.locator("#server-version")).not_to_have_text("")
+            known_version = page.locator("#server-version").inner_text()
+            # A failed /api/versions read is transient: the known version stays visible.
+            page.route("**/api/versions", lambda route: route.abort())
+            with page.expect_event(
+                "requestfailed", lambda request: "/api/versions" in request.url
+            ):
+                pass
+            expect(page.locator("#server-version")).to_have_text(known_version)
             assert page.locator("#connection").inner_text() == "Live"
             page.unroute("**/api/versions")
+            # An explicit unavailable answer means no version is confirmed for the current scope.
+            page.route(
+                "**/api/versions",
+                lambda route: route.fulfill(
+                    json={"server_state": "unavailable"}, headers={"x-ns33-routed": "1"}
+                ),
+            )
+            with page.expect_response(
+                lambda response: "/api/versions" in response.url
+                and response.headers.get("x-ns33-routed") == "1"
+            ):
+                pass
+            expect(page.locator("#server-version")).to_have_text("Unavailable")
+            page.unroute("**/api/versions")
+            expect(page.locator("#server-version")).to_have_text(known_version)
             server.stop()
             expect(other.locator("#connection")).to_have_text("Reconnecting…")
             expect(other.locator(BANNER)).to_be_hidden()

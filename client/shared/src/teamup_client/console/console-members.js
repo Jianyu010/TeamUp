@@ -160,6 +160,7 @@ function uptimeLabel(milliseconds) {
 
 // Team lists Online members; the rest wait under a closed toggle (client-console.md).
 let inactiveTeamOpen = false;
+const teamPresence = new Map();
 
 function showInactiveTeam(count) {
   const toggle = get("team-inactive-toggle");
@@ -176,6 +177,7 @@ export function toggleInactiveTeam() {
 
 export function clearTeam() {
   clearTimeout(expiryTimers.get(get("team-list")));
+  teamPresence.clear();
   get("team-list").replaceChildren();
   get("team-inactive").replaceChildren();
   showInactiveTeam(0);
@@ -190,18 +192,36 @@ export function renderTeam(result, requestedAt) {
   const inactive = get("team-inactive");
   const members = result.members || [];
   const names = memberNames(members);
+  const presenceUnobserved = result.presence_as_of === null;
+  const presentIds = new Set(members.map(({id}) => id));
+  for (const id of teamPresence.keys()) {
+    if (!presentIds.has(id)) teamPresence.delete(id);
+  }
   const rows = members.map((member, index) => {
     const row = element("tr");
     const identity = element("th");
     identity.scope = "row";
     names[index].view.title = names[index].label;
-    const badge = presenceBadge(member.presence, requestedAt);
+    let observation = member.presence ?? null;
+    let observedAt = requestedAt;
+    if (presenceUnobserved) {
+      const prior = teamPresence.get(member.id);
+      if (prior) {
+        observation = prior.presence;
+        observedAt = prior.started;
+      }
+    } else if (observation) {
+      teamPresence.set(member.id, {presence: observation, started: requestedAt});
+    } else {
+      teamPresence.delete(member.id);
+    }
+    const badge = presenceBadge(observation, observedAt);
     identity.append(names[index].view, badge);
     const since = element("td", "—", "team-since");
     const duration = element("td", "—", "team-uptime");
-    const start = member.presence?.online_since;
+    const start = observation?.online_since;
     const timestamp = Date.parse(start);
-    const onlineFor = member.presence?.online_for_ms;
+    const onlineFor = observation?.online_for_ms;
     if (badge.dataset.presence === "online" && Number.isFinite(timestamp) &&
         Number.isSafeInteger(onlineFor) && onlineFor >= 0) {
       const time = element("time", new Date(timestamp).toLocaleString());
@@ -466,6 +486,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     const existing = new Map(rows.map((entry) => [entry.row.dataset.member, entry]));
     const members = result.members || [];
     const names = memberNames(members);
+    const presenceUnobserved = result.presence_as_of === null;
     rows = members.map((member, index) => {
       let entry = existing.get(member.id);
       if (!entry) {
@@ -476,11 +497,26 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         button.dataset.member = member.id;
         button.setAttribute("aria-controls", panel.id);
         row.append(button);
-        entry = {row, button, control: null};
+        entry = {row, button, control: null, presence: null, presenceStarted: undefined};
       }
       existing.delete(member.id);
       entry.button.setAttribute("aria-expanded", String(selected === entry.button));
-      entry.badge = presenceBadge(stale && !showStalePresence ? null : member.presence, started, roomId);
+      let observation = null;
+      let observedAt = started;
+      if (stale && !showStalePresence) {
+        // Hide presence on a stale roster, but keep the retained observation so a later
+        // unobserved refresh can still show it (it keeps aging out from presenceStarted).
+      } else if (presenceUnobserved) {
+        if (entry.presence !== null && entry.presenceStarted !== undefined) {
+          observation = entry.presence;
+          observedAt = entry.presenceStarted;
+        }
+      } else {
+        observation = member.presence ?? null;
+        entry.presence = observation;
+        entry.presenceStarted = observation !== null ? started : undefined;
+      }
+      entry.badge = presenceBadge(observation, observedAt, roomId);
       entry.button.dataset.label = names[index].label;
       entry.role = Object.hasOwn(leadershipLabels, member.leadership_role) ? member.leadership_role : null;
       const parts = [names[index].view];

@@ -441,3 +441,125 @@ test("a warm roster retains a valid heartbeat through a transient refresh and ex
   roster.advanceTime(1);
   assert.equal(badge(), "unknown");
 });
+
+test("room roster preserves last known presence across presence_as_of: null and still expires Online at 45s", async (t) => {
+  let result = {
+    state: "ready",
+    presence_as_of: "2026-12-13T00:00:00Z",
+    members: [member("alice", "online", 40_000), member("bob", "offline", 10_000)],
+  };
+  const roster = room(t, [], [], {read: async () => result});
+  const badges = () => new Map(
+    document.getElementById("roster").children.map((row) => [row.dataset.member, badgeOf(row).dataset.presence]),
+  );
+
+  await roster.refresh();
+  assert.deepEqual(Object.fromEntries(badges()), {alice: "online", bob: "offline"});
+
+  // Unobserved refresh (presence_as_of: null) preserves existing badges and safely renders new member as unknown.
+  roster.advanceTime(2_000);
+  result = {
+    state: "ready",
+    presence_as_of: null,
+    members: [
+      {id: "alice", role: "alice", presence: null},
+      {id: "bob", role: "bob", presence: null},
+      {id: "carol", role: "carol", presence: null},
+    ],
+  };
+  await roster.refresh();
+  assert.deepEqual(Object.fromEntries(badges()), {alice: "online", bob: "offline", carol: "unknown"});
+
+  // Retained Online badge still expires on its original 45s lease (40_000 + 2_000 + 3_000 = 45_000).
+  roster.advanceTime(2_999);
+  assert.equal(badges().get("alice"), "online");
+  roster.advanceTime(1);
+  assert.equal(badges().get("alice"), "unknown");
+  // Retained Offline stays Offline across unobserved refreshes.
+  assert.equal(badges().get("bob"), "offline");
+
+  // Authoritative observation with unknown transitions Bob immediately.
+  result = {
+    state: "ready",
+    presence_as_of: "2026-12-13T00:01:00Z",
+    members: [
+      member("alice", "online", 0),
+      {id: "bob", role: "bob", presence: {state: "unknown", observed_at: null, age_ms: null}},
+    ],
+  };
+  await roster.refresh();
+  assert.deepEqual(Object.fromEntries(badges()), {alice: "online", bob: "unknown"});
+
+  // Reset clears retained presence so subsequent unobserved refresh shows unknown.
+  roster.reset();
+  result = {
+    state: "ready",
+    presence_as_of: null,
+    members: [{id: "alice", role: "alice", presence: null}],
+  };
+  await roster.refresh();
+  assert.deepEqual(Object.fromEntries(badges()), {alice: "unknown"});
+});
+
+test("a stale roster render hides presence without dropping the retained observation", async (t) => {
+  let result = {
+    state: "ready",
+    presence_as_of: "2026-12-13T00:00:00Z",
+    members: [member("alice", "online", 40_000)],
+  };
+  const roster = room(t, [], [], {read: async () => result});
+  const badge = () => badgeOf(document.getElementById("roster").children[0]).dataset.presence;
+  await roster.refresh();
+  assert.equal(badge(), "online");
+
+  // A failed refresh renders the last loaded roster as stale and hides presence.
+  roster.advanceTime(1_000);
+  result = {state: "unavailable"};
+  await roster.refresh();
+  assert.equal(badge(), "unknown");
+
+  // The next unobserved refresh still has the retained observation and its original lease.
+  roster.advanceTime(1_000);
+  result = {state: "ready", presence_as_of: null, members: [{id: "alice", role: "alice", presence: null}]};
+  await roster.refresh();
+  assert.equal(badge(), "online");
+  roster.advanceTime(2_999);
+  assert.equal(badge(), "online");
+  roster.advanceTime(1);
+  assert.equal(badge(), "unknown");
+});
+
+test("Team view preserves last known presence across presence_as_of: null and still expires Online at 45s", (t) => {
+  const {list, inactive} = teamPage(t);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const names = (group) => group.children.map(({children}) => children[0].children[0].children[0].textContent);
+
+  renderTeam({
+    presence_as_of: "2026-12-13T00:00:00Z",
+    members: [member("alice", "online", 40_000), member("bob", "offline", 5_000)],
+  }, now);
+  assert.deepEqual([names(list), names(inactive)], [["alice"], ["bob"]]);
+
+  now += 2_000;
+  renderTeam({
+    presence_as_of: null,
+    members: [
+      {id: "alice", role: "alice", presence: null},
+      {id: "bob", role: "bob", presence: null},
+    ],
+  }, now);
+  assert.deepEqual([names(list), names(inactive)], [["alice"], ["bob"]]);
+
+  now += 3_000;
+  t.mock.timers.tick(3_000);
+  assert.deepEqual([names(list), names(inactive)], [[], ["alice", "bob"]]);
+
+  clearTeam();
+  renderTeam({
+    presence_as_of: null,
+    members: [{id: "alice", role: "alice", presence: null}],
+  }, now);
+  assert.deepEqual([names(list), names(inactive)], [[], ["alice"]]);
+});

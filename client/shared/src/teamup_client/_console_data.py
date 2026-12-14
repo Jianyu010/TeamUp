@@ -204,14 +204,28 @@ def _leadership_projection(value) -> dict | None:
     }
 
 
-def _member_with_presence(member: dict, presence: dict[str, dict]) -> dict:
+def installed_client_version() -> str | None:
+    try:
+        installed = version("teamup-client")
+    except PackageNotFoundError:
+        return None
+    return None if installed == "0.0.0+unknown" else installed
+
+
+def _member_with_presence(
+    member: dict, presence: dict[str, dict] | None
+) -> dict:
     identifier = member["member_id"]
     return {
         "id": identifier,
         "role": member["role_description"],
         **_profile_fields(member),
-        "presence": presence.get(
-            identifier, {"state": "unknown", "observed_at": None, "age_ms": None}
+        "presence": (
+            None
+            if presence is None
+            else presence.get(
+                identifier, {"state": "unknown", "observed_at": None, "age_ms": None}
+            )
         ),
     }
 
@@ -301,6 +315,7 @@ class ConsoleReader:
         room_sync: RoomSync | None = None,
         wake_unconfirmed: Callable[[str], bool] | None = None,
         renew_account: Callable[[], Awaitable[None]] | None = None,
+        version_scope: Callable[[], tuple[str | None, str | None]] | None = None,
     ):
         self._sessions = sessions
         self._request = request
@@ -308,17 +323,13 @@ class ConsoleReader:
         self._room_sync = room_sync
         self._wake_unconfirmed = wake_unconfirmed
         self._renew_account = renew_account
+        self._version_scope = version_scope
+        self._cached_server_version: tuple[str | None, str | None, str] | None = None
         self._reads = asyncio.Semaphore(8)
         self._history_directories: OrderedDict[
             ConsoleSession, tuple[str, dict[str, _MessageMember]]
         ] = OrderedDict()
-        try:
-            installed_version = version("teamup-client")
-        except PackageNotFoundError:
-            installed_version = None
-        self._version = (
-            None if installed_version == "0.0.0+unknown" else installed_version
-        )
+        self._version = installed_client_version()
 
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
@@ -399,17 +410,47 @@ class ConsoleReader:
             return {"state": "unavailable"}
         return await self._lifecycle.console_wake_settings(enabled)
 
+    def _current_version_scope(self) -> tuple[str | None, str | None]:
+        if self._version_scope is not None:
+            return self._version_scope()
+        return None, None
+
+    def _cached_version_for(self, scope: tuple[str | None, str | None]) -> str | None:
+        cached = self._cached_server_version
+        if cached is not None and cached[:2] == scope:
+            return cached[2]
+        self._cached_server_version = None
+        return None
+
     async def versions(self) -> dict:
-        server_version = None
+        requested_scope = self._current_version_scope()
+        result: dict | None = None
         try:
             async with asyncio.timeout(VERSION_OBSERVATION_SECONDS):
                 result = await self._request("GET", "/version", None)
-        except (ClientError, TimeoutError):
-            state = "unavailable"
+        except ClientError as exc:
+            # Only a 404 is an authoritative answer; any other failure is transient.
+            authoritative = exc.code == "not_found"
+        except TimeoutError:
+            authoritative = False
         else:
-            reported = result.get("version")
+            authoritative = True
+        # Evaluate the scope when the answer arrives: an answer sent under another
+        # (server_profile, server_generation) cannot describe the current Server.
+        scope = self._current_version_scope()
+        server_version: str | None
+        if not authoritative or scope != requested_scope:
+            server_version = self._cached_version_for(scope)
+            state = "cached" if server_version is not None else "unavailable"
+        else:
+            reported = None if result is None else result.get("version")
             server_version = reported if is_string(reported, 100) else None
-            state = "ready" if server_version is not None else "unknown"
+            if server_version is not None:
+                self._cached_server_version = (scope[0], scope[1], server_version)
+                state = "ready"
+            else:
+                self._cached_server_version = None
+                state = "unknown"
         return {
             "client_version": self._version,
             "server_version": server_version,
@@ -763,11 +804,12 @@ class ConsoleReader:
             result = await self._read(session, "/members")
         except ClientError as exc:
             return {"state": exc.code, "members": []}
+        observed_presence = presence if as_of is not None else None
         return {
             "state": "ready",
             "presence_as_of": as_of,
             "members": [
-                _member_with_presence(member, presence) for member in result["members"]
+                _member_with_presence(member, observed_presence) for member in result["members"]
             ],
         }
 
@@ -1081,11 +1123,12 @@ class ConsoleReader:
             ))["members"]
         except ClientError as exc:
             return {"state": exc.code, "members": []}
+        observed_presence = presence if as_of is not None else None
         by_member = _tasks_by_member(members, tasks) if tasks is not None else {}
         roster = []
         for member in members:
             item = {
-                **_member_with_presence(member, presence),
+                **_member_with_presence(member, observed_presence),
                 "acknowledged": member["acked_board_version"],
                 "tasks": by_member.get(member["member_id"]),
             }
