@@ -312,6 +312,10 @@ class ConsoleSession:
                     self._authority_epoch += 1
         if path != "/api/workspace":
             if admission is None:
+                # Without an offline grant there are no saved pages. While the
+                # account is still authorized the pane read is only delayed.
+                if self.reader is not None and self._workspace_authority(None) == "authorized":
+                    return {"state": "unavailable"}
                 return {"state": "sign_in_required"}
             result = self.cache.view(grant, self.remember_scope, path, query)
             return {**result, "cached": True} if result is not None else {"state": "unavailable"}
@@ -683,6 +687,9 @@ class ConsoleSession:
             if invalidate is not None:
                 invalidate(session, room)
         self._inventory = None
+        # Fail closed: a fallback snapshot must not list a room or session this
+        # session just invalidated.
+        self._last_workspace = None
         self._view_revision += 1
         self._scope_revision += 1
         self._authority_epoch += 1
