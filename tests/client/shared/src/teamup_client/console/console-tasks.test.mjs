@@ -121,6 +121,36 @@ test("shouldReloadFinished detects late-finished older tasks and fully-loaded co
     previousTotal: 80, nextTotal: 83, totalExact: false,
     loadedCount: 75, freshCount: 0, fullyLoaded: false, page1Count: 50,
   }), true);
+  // F2: an inexact total change fully explained by page-1 freshCount does not reload or mark stale
+  assert.equal(hasUnexplainedFinishedChange({
+    previousTotal: 80, nextTotal: 82, totalExact: false,
+    loadedCount: 75, freshCount: 2, fullyLoaded: false, page1Count: 50,
+  }), false);
+  assert.equal(shouldReloadFinished({
+    previousTotal: 80, nextTotal: 82, totalExact: false,
+    loadedCount: 75, freshCount: 2, fullyLoaded: false, page1Count: 50,
+  }), false);
+  assert.equal(hasUnexplainedFinishedChange({
+    previousTotal: 200, nextTotal: 201, totalExact: false,
+    loadedCount: 150, freshCount: 1, fullyLoaded: false, page1Count: 50,
+  }), false);
+  // F2: an inexact total change NOT explained by page-1 freshCount reloads within limit or marks stale above limit
+  assert.equal(hasUnexplainedFinishedChange({
+    previousTotal: 80, nextTotal: 83, totalExact: false,
+    loadedCount: 75, freshCount: 1, fullyLoaded: false, page1Count: 50,
+  }), true);
+  assert.equal(shouldReloadFinished({
+    previousTotal: 80, nextTotal: 83, totalExact: false,
+    loadedCount: 75, freshCount: 1, fullyLoaded: false, page1Count: 50,
+  }), true);
+  assert.equal(hasUnexplainedFinishedChange({
+    previousTotal: 200, nextTotal: 203, totalExact: false,
+    loadedCount: 150, freshCount: 1, fullyLoaded: false, page1Count: 50,
+  }), true);
+  assert.equal(shouldReloadFinished({
+    previousTotal: 200, nextTotal: 203, totalExact: false,
+    loadedCount: 150, freshCount: 1, fullyLoaded: false, page1Count: 50,
+  }), false);
   // F14: inexact total drift does not reload when only page 1 is loaded
   assert.equal(shouldReloadFinished({
     previousTotal: 50, nextTotal: 53, totalExact: false,
@@ -567,9 +597,11 @@ test("refreshFinished marks deep list (>100) stale instead of silently dropping 
     assert.equal(lanes.dataset.stale, "true");
     assert.equal(status.textContent, "Older finished tasks changed · Reopen Finished to refresh");
 
-    // Reopening Finished clears stale state and loads fresh data
+    // Reopening Finished clears stale state immediately and loads fresh data (F1)
     elements.get("finished-tasks").dispatch("click");
+    assert.equal(lanes.dataset.stale, undefined, "leaving Finished clears stale marker immediately");
     elements.get("finished-tasks").dispatch("click");
+    assert.equal(lanes.dataset.stale, undefined, "reopening Finished keeps stale marker cleared");
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(lanes.dataset.stale, undefined);
     assert.equal(status.textContent, "");

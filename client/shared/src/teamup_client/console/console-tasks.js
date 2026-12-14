@@ -70,7 +70,8 @@ export function hasUnexplainedFinishedChange({
 }) {
   if (!totalExact) {
     return loadedCount > page1Count
-      && previousTotal !== null && nextTotal !== previousTotal;
+      && previousTotal !== null && nextTotal !== previousTotal
+      && nextTotal - previousTotal !== freshCount;
   }
   if (fullyLoaded && loadedCount + freshCount !== nextTotal) return true;
   return previousTotal !== null && nextTotal !== previousTotal
@@ -131,6 +132,7 @@ export function taskPanel(context) {
     finishedTotal = null;
     finishedTotalExact = true;
     finishedDeepStale = false;
+    delete lanes.dataset.stale;
     loadingMore = false;
   }
 
@@ -438,6 +440,7 @@ export function taskPanel(context) {
     finishedCursor = cursor;
     finishedPaged = paged;
     finishedDeepStale = false;
+    delete lanes.dataset.stale;
     if (finishedTotalExact === false) {
       if (finishedItems.length > finishedTotal) finishedTotal = finishedItems.length;
       if (finishedCursor === null) {
