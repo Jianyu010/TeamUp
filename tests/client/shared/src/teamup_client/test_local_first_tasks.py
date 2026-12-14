@@ -280,6 +280,110 @@ def test_task_paging_capability_cache_generation_invalidation_and_422_downgrade(
     asyncio.run(scenario())
 
 
+def test_bad_before_cursor_422_does_not_downgrade_task_paging(tmp_path):
+    async def scenario():
+        binding = FakeBinding("sess-a", MEMBER_A, "tok-a")
+        session = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        calls: list[dict] = []
+
+        async def sync_read(path, query):
+            assert path == "/sync/capabilities"
+            return {
+                "version": 1,
+                "server_generation": "gen-1",
+                "task_paging": True,
+            }
+
+        async def console_request(method, path, token, *, query=None, body=None):
+            calls.append(dict(query or {}))
+            if query and query.get("before") == 999:
+                raise ClientError("invalid_request", "Bad before cursor")
+            return {
+                "tasks": [_task(2, status="finished")],
+                "next_after": None,
+                "next_before": None,
+                "total_count": 1,
+                "unaddressed_count": 1,
+            }
+
+        with open_room_store(tmp_path / "client.sock") as store:
+            async def confirmed(sid):
+                return binding if sid == "sess-a" else None
+
+            sync = RoomSync(store, confirmed, lambda b: True)
+            async with sync.open("sess-a", "tok-a", ROOM) as access:
+                await sync.observe_generation(access, sync_read)
+            assert sync.task_paging_supported("profile-1") is True
+
+            reader = ConsoleReader(lambda: (session,), console_request, room_sync=sync)
+
+            # A 422 on a continuation page with `before` must NOT downgrade task_paging
+            bad = await reader.tasks(ROOM, "finished", order="desc", before=999, limit=50)
+            assert bad["state"] != "ready"
+            assert len(calls) == 1
+            assert calls[0]["order"] == "desc" and calls[0]["before"] == 999
+            assert sync.task_paging_supported("profile-1") is True
+
+            # Subsequent first-page call still uses order=desc
+            ok = await reader.tasks(ROOM, "finished", order="desc", limit=50)
+            assert ok["state"] == "ready"
+            assert len(calls) == 2
+            assert calls[1]["order"] == "desc"
+
+    asyncio.run(scenario())
+
+
+def test_console_reader_downgrade_resets_on_generation_change_without_room_sync():
+    async def scenario():
+        session = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        current_gen = "gen-1"
+        reject_desc = True
+        calls: list[dict] = []
+
+        async def console_request(method, path, token, *, query=None, body=None):
+            if path == "/sync/capabilities":
+                return {
+                    "version": 1,
+                    "server_generation": current_gen,
+                    "task_paging": not reject_desc,
+                }
+            calls.append(dict(query or {}))
+            if reject_desc and query and query.get("order") == "desc":
+                raise ClientError("invalid_request", "Unsupported order")
+            return {
+                "tasks": [_task(1, status="finished")],
+                "next_after": None,
+                "next_before": None,
+                "total_count": 1,
+                "unaddressed_count": 1,
+            }
+
+        reader = ConsoleReader(lambda: (session,), console_request)
+        assert await reader.room_preview_generation("sess-a", ROOM) == "gen-1"
+
+        # First-page desc 422 downgrades for gen-1 and retries asc
+        res1 = await reader.tasks(ROOM, "finished", order="desc", limit=50)
+        assert res1["state"] == "ready"
+        assert calls[0]["order"] == "desc"
+        assert "order" not in calls[1]
+
+        # Still downgraded within gen-1
+        res2 = await reader.tasks(ROOM, "finished", order="desc", limit=50)
+        assert res2["state"] == "ready"
+        assert "order" not in calls[2]
+
+        # Server upgrades to gen-2: downgrade clears automatically
+        current_gen = "gen-2"
+        reject_desc = False
+        assert await reader.room_preview_generation("sess-a", ROOM) == "gen-2"
+
+        res3 = await reader.tasks(ROOM, "finished", order="desc", limit=50)
+        assert res3["state"] == "ready"
+        assert calls[3]["order"] == "desc"
+
+    asyncio.run(scenario())
+
+
 def test_member_scoped_fanout_and_multi_session_union_counts():
     async def scenario():
         s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")

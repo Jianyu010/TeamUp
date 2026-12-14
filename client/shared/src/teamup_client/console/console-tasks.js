@@ -54,6 +54,23 @@ export function openTaskLanes(items, actor) {
   return [["Available", available], ["Taken", taken], ["Ongoing", ongoing]];
 }
 
+export function shouldReloadFinished({
+  previousTotal,
+  nextTotal,
+  totalExact,
+  loadedCount,
+  freshCount,
+  fullyLoaded,
+}) {
+  if (fullyLoaded && totalExact && loadedCount + freshCount !== nextTotal) {
+    return true;
+  }
+  if (previousTotal !== null && nextTotal !== previousTotal) {
+    return nextTotal - previousTotal !== freshCount;
+  }
+  return false;
+}
+
 export function taskPanel(context) {
   const lanes = byId("task-lanes");
   const status = byId("task-status");
@@ -241,9 +258,13 @@ export function taskPanel(context) {
         return false;
       }
     }
+    const previousTotal = finishedTotal;
+    const previousCount = finishedItems.length;
+    const wasFullyLoaded = finishedCursor === null;
     finishedTotal = typeof result.total_count === "number" ? result.total_count : page1.length;
     finishedTotalExact = result.total_count_exact !== false;
     const existingList = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
+    let reloadPaged = false;
     if (finishedPaged && existingList && finishedItems.length) {
       const byId = new Map(finishedItems.map((task) => [task.task_id, task]));
       const fresh = [];
@@ -251,28 +272,92 @@ export function taskPanel(context) {
         if (!byId.has(task.task_id)) fresh.push(task);
         else byId.set(task.task_id, task);
       }
-      if (fresh.length) {
-        finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))];
-        const previousScroll = existingList.scrollTop;
-        const previousHeight = existingList.scrollHeight;
-        for (const task of fresh.reverse()) {
-          existingList.prepend(card(task, "Finished"));
+      reloadPaged = shouldReloadFinished({
+        previousTotal,
+        nextTotal: finishedTotal,
+        totalExact: finishedTotalExact,
+        loadedCount: previousCount,
+        freshCount: fresh.length,
+        fullyLoaded: wasFullyLoaded,
+      });
+      if (!reloadPaged) {
+        if (fresh.length) {
+          finishedItems = [...fresh, ...finishedItems.map((task) => byId.get(task.task_id))];
+          const previousScroll = existingList.scrollTop;
+          const previousHeight = existingList.scrollHeight;
+          for (const task of fresh.reverse()) {
+            existingList.prepend(card(task, "Finished"));
+          }
+          if (previousScroll > 0) {
+            existingList.scrollTop = previousScroll + (existingList.scrollHeight - previousHeight);
+          }
         }
-        if (previousScroll > 0) {
-          existingList.scrollTop = previousScroll + (existingList.scrollHeight - previousHeight);
+        if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
+          finishedTotal = finishedItems.length;
         }
+        const heading = existingList.parentElement?.querySelector("h3");
+        if (heading) heading.textContent = finishedHeading();
+        complete = true;
+        return true;
       }
-      if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
+    }
+    let items = page1;
+    let cursor = page1Cursor;
+    let paged = false;
+    if (reloadPaged && cursor !== null) {
+      const seen = new Set(items.map((task) => task.task_id));
+      const target = wasFullyLoaded && finishedTotalExact
+        ? Math.max(previousCount, finishedTotal)
+        : previousCount;
+      let pages = 1;
+      pending = true;
+      try {
+        while (cursor !== null && items.length < target && pages < 20) {
+          const params = cursor.kind === "before"
+            ? {room, status: "finished", order: "desc", before: cursor.value, limit: 50}
+            : {room, status: "finished", after: cursor.value, limit: 50};
+          const pageResult = await context.request("/api/tasks", params);
+          if (request !== sequence || room !== context.room() || !context.active() || !finished) {
+            return;
+          }
+          if (pageResult.state !== "ready") break;
+          const next = cursor.kind === "before" ? pageResult.next_before : pageResult.next_after;
+          if (next !== null && next !== undefined) {
+            if (!validCursor(next)) break;
+            const monotonic = cursor.kind === "before"
+              ? BigInt(next) < BigInt(cursor.value)
+              : BigInt(next) > BigInt(cursor.value);
+            if (!monotonic) break;
+          }
+          for (const task of pageResult.tasks) {
+            if (!seen.has(task.task_id)) {
+              seen.add(task.task_id);
+              items.push(task);
+            }
+          }
+          paged = true;
+          pages++;
+          cursor = next !== null && next !== undefined ? {kind: cursor.kind, value: next} : null;
+        }
+      } catch {
+        // Keep the consistent prefix reloaded so far; the user can scroll for more.
+      } finally {
+        if (request === sequence) pending = false;
+      }
+      if (request !== sequence || room !== context.room() || !context.active() || !finished) {
+        return;
+      }
+    }
+    finishedItems = items;
+    finishedCursor = cursor;
+    finishedPaged = paged;
+    if (finishedTotalExact === false) {
+      if (finishedItems.length > finishedTotal) finishedTotal = finishedItems.length;
+      if (finishedCursor === null) {
+        finishedTotalExact = true;
         finishedTotal = finishedItems.length;
       }
-      const heading = existingList.parentElement?.querySelector("h3");
-      if (heading) heading.textContent = finishedHeading();
-      complete = true;
-      return true;
     }
-    finishedItems = page1;
-    finishedCursor = page1Cursor;
-    finishedPaged = false;
     paint(finishedItems, force);
     complete = true;
     return true;

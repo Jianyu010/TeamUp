@@ -7838,20 +7838,26 @@ class Collaboration:
         connection: sqlite3.Connection, room_id: str, member_id: str
     ) -> dict[str, int]:
         row = connection.execute(
-            f"""
+            """
             SELECT
-                COALESCE(SUM(CASE WHEN t.status = 'open' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.status = 'finished' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.status = 'open' AND NOT EXISTS (
-                    SELECT 1 FROM task_addressees AS ta WHERE ta.task_id = t.task_id
-                ) THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.status = 'finished' AND NOT EXISTS (
-                    SELECT 1 FROM task_addressees AS ta WHERE ta.task_id = t.task_id
-                ) THEN 1 ELSE 0 END), 0)
-            FROM tasks AS t
-            WHERE t.room_id = ? AND {_VISIBLE_TASK}
+                COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'open' AND unaddressed THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'finished' AND unaddressed THEN 1 ELSE 0 END), 0)
+            FROM (
+                SELECT
+                    t.status AS status,
+                    t.creator_member_id = ? AS is_creator,
+                    COUNT(ta.member_id) = 0 AS unaddressed,
+                    COALESCE(MAX(CASE WHEN ta.member_id = ? THEN 1 ELSE 0 END), 0) AS is_addressee
+                FROM tasks AS t
+                LEFT JOIN task_addressees AS ta ON ta.task_id = t.task_id
+                WHERE t.room_id = ?
+                GROUP BY t.task_id
+            )
+            WHERE is_creator OR unaddressed OR is_addressee
             """,
-            (room_id, member_id, member_id),
+            (member_id, member_id, room_id),
         ).fetchone()
         return {
             "open": int(row[0]),

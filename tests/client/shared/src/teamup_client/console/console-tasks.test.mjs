@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {openTaskLanes, roomCommandError} from "../../../../../../client/shared/src/teamup_client/console/console-tasks.js";
+import {
+  openTaskLanes,
+  roomCommandError,
+  shouldReloadFinished,
+  taskPanel,
+} from "../../../../../../client/shared/src/teamup_client/console/console-tasks.js";
 
 const first = {id: "first-session", member_id: "first"};
 const second = {id: "second-session", member_id: "second"};
@@ -71,5 +76,216 @@ test("Taken follows the authorized acting session while Ongoing includes remote 
       Taken: taken,
       Ongoing: tasks.map(({task_id}) => task_id),
     });
+  }
+});
+
+test("shouldReloadFinished detects late-finished older tasks and fully-loaded count drift", () => {
+  // Steady state: no reload needed
+  assert.equal(shouldReloadFinished({
+    previousTotal: 120, nextTotal: 120, totalExact: true,
+    loadedCount: 100, freshCount: 0, fullyLoaded: false,
+  }), false);
+
+  // Newest task finished in page 1: incremental prepend suffices
+  assert.equal(shouldReloadFinished({
+    previousTotal: 120, nextTotal: 121, totalExact: true,
+    loadedCount: 100, freshCount: 1, fullyLoaded: false,
+  }), false);
+
+  // Older task finished below page 1: total_count increased without fresh items in page 1
+  assert.equal(shouldReloadFinished({
+    previousTotal: 120, nextTotal: 121, totalExact: true,
+    loadedCount: 100, freshCount: 0, fullyLoaded: false,
+  }), true);
+
+  // Fully loaded exact list with count mismatch triggers reload even if previousTotal matched
+  assert.equal(shouldReloadFinished({
+    previousTotal: 76, nextTotal: 76, totalExact: true,
+    loadedCount: 75, freshCount: 0, fullyLoaded: true,
+  }), true);
+
+  // Fully loaded exact list with matching count does not reload
+  assert.equal(shouldReloadFinished({
+    previousTotal: 75, nextTotal: 75, totalExact: true,
+    loadedCount: 75, freshCount: 0, fullyLoaded: true,
+  }), false);
+
+  // Inexact total with no change does not trigger spurious reloads
+  assert.equal(shouldReloadFinished({
+    previousTotal: 80, nextTotal: 80, totalExact: false,
+    loadedCount: 75, freshCount: 0, fullyLoaded: true,
+  }), false);
+});
+
+test("refreshFinished reloads so a late-finished older task inside the loaded range appears without re-entry", async () => {
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.hidden = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 1000;
+      this.clientHeight = 900;
+      this.isConnected = true;
+    }
+
+    append(...nodes) {
+      for (const node of nodes) {
+        if (typeof node === "object" && node !== null) node.parentElement = this;
+        this.children.push(node);
+      }
+    }
+
+    prepend(...nodes) {
+      for (const node of nodes) {
+        if (typeof node === "object" && node !== null) node.parentElement = this;
+      }
+      this.children.unshift(...nodes);
+    }
+
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+
+    dispatch(type) {
+      for (const fn of this.listeners.get(type) ?? []) fn();
+    }
+
+    querySelectorAll(selector) {
+      const matches = [];
+      const visit = (node) => {
+        for (const child of node.children) {
+          if (typeof child !== "object" || child === null) continue;
+          const hit = (selector === ".task-list" && child.className.includes("task-list"))
+            || (selector === "[data-task-key]" && "taskKey" in child.dataset)
+            || (selector === "h3" && child.tagName === "H3")
+            || (selector === ".task-card" && child.className.includes("task-card"));
+          if (hit) matches.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return matches;
+    }
+
+    querySelector(selector) {
+      if (selector === '.task-lane[data-lane="Finished"] .task-list') {
+        const lane = this.children.find(
+          (child) => child.className.includes("task-lane") && child.dataset.lane === "Finished",
+        );
+        return lane?.querySelector(".task-list") ?? null;
+      }
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+  }
+
+  const elements = new Map([
+    ["task-lanes", new FakeElement("div")],
+    ["task-status", new FakeElement("div")],
+    ["finished-tasks", new FakeElement("button")],
+    ["task-lane-nav", new FakeElement("nav")],
+  ]);
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    getElementById: (id) => elements.get(id),
+    createElement: (tag) => new FakeElement(tag),
+    activeElement: null,
+  };
+
+  try {
+    const makeFinished = (num) => ({
+      task_id: `task-${num}`,
+      task_number: String(num),
+      title: `Task ${num}`,
+      description: null,
+      status: "finished",
+      version: 2,
+      creator_member_id: "m1",
+      addressed_member_ids: [],
+      participant_member_ids: ["m1"],
+      visible_to: ["s1"],
+      created_at: "2026-12-01T00:00:00Z",
+      finished_at: "2026-12-02T00:00:00Z",
+    });
+
+    // Start with 60 finished tasks (#70..#11) except #15 is still open.
+    const finishedNums = [];
+    for (let n = 70; n >= 11; n--) {
+      if (n !== 15) finishedNums.push(n);
+    }
+
+    const panel = taskPanel({
+      active: () => true,
+      room: () => "room-1",
+      actor: () => ({id: "s1", member_id: "m1", label: "Alpha"}),
+      sessions: () => [{id: "s1", member_id: "m1", label: "Alpha"}],
+      readOnly: () => false,
+      request: async (path, params) => {
+        assert.equal(path, "/api/tasks");
+        assert.equal(params.status, "finished");
+        const ordered = [...finishedNums].sort((a, b) => b - a);
+        const filtered = params.before
+          ? ordered.filter((n) => n < Number(params.before))
+          : ordered;
+        const limit = params.limit ?? 50;
+        const slice = filtered.slice(0, limit);
+        const hasMore = filtered.length > limit;
+        return {
+          state: "ready",
+          tasks: slice.map(makeFinished),
+          next_after: null,
+          next_before: hasMore ? String(slice[slice.length - 1]) : null,
+          total_count: ordered.length,
+          total_count_exact: true,
+        };
+      },
+    });
+
+    // Enter Finished view -> loads page 1 (50 items: #70..#21)
+    elements.get("finished-tasks").dispatch("click");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Scroll to bottom -> loads page 2 (#20..#11 excluding #15)
+    const list = elements.get("task-lanes").querySelector(".task-list");
+    assert.ok(list);
+    list.dispatch("scroll");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(list.querySelectorAll(".task-card").length, 59);
+
+    // Now older task #15 (inside the already-loaded #70..#11 range) finishes!
+    finishedNums.push(15);
+
+    // Next refresh without re-entering Finished view reloads and includes #15
+    await panel.refresh({force: true});
+    const updatedList = elements.get("task-lanes").querySelector(".task-list");
+    const keys = updatedList.querySelectorAll("[data-task-key]").map((el) => el.dataset.taskKey);
+    assert.equal(updatedList.querySelectorAll(".task-card").length, 60);
+    assert.ok(
+      keys.includes("Finished:task-15"),
+      "expected late-finished task #15 to appear after refresh without re-entry",
+    );
+  } finally {
+    globalThis.document = prevDocument;
   }
 });

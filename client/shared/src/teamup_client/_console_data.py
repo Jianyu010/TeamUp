@@ -335,7 +335,8 @@ class ConsoleReader:
             str, dict[str, tuple[int, int, str | None, str | None]]
         ] = {}
         self._workspace_observed = False
-        self._task_paging_downgraded = False
+        self._task_paging_downgraded: set[tuple[str, str | None]] = set()
+        self._task_paging_generations: dict[str, str | None] = {}
 
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
@@ -374,11 +375,15 @@ class ConsoleReader:
             return await self._read(session, path, query)
 
         if self._room_sync is None:
-            return await room_sync_generation(read)
+            generation = await room_sync_generation(read)
+            self._record_server_generation("", generation)
+            return generation
         async with self._room_sync.open(
             identity, session.token, room_id, partial(self._session_error, identity, session.revision),
         ) as access:
-            return await self._room_sync.observe_generation(access, read)
+            generation = await self._room_sync.observe_generation(access, read)
+            self._record_server_generation(access.binding.server_profile, generation)
+            return generation
 
     async def room_preview_presence(self, identity: str) -> tuple[str | None, dict]:
         session = self._current(identity)
@@ -1448,17 +1453,37 @@ class ConsoleReader:
             proj.task_counts[f"{status}_unaddressed"],
         )
 
+    def _record_server_generation(self, profile: str, generation: str | None) -> None:
+        previous = self._task_paging_generations.get(profile)
+        if profile not in self._task_paging_generations or previous != generation:
+            for key in tuple(self._task_paging_downgraded):
+                if key[0] == profile:
+                    self._task_paging_downgraded.discard(key)
+            self._task_paging_generations[profile] = generation
+
+    def _task_paging_scope(self, session: ConsoleSession) -> tuple[str, str | None]:
+        if self._room_sync is not None:
+            scope_lookup = getattr(self._room_sync, "task_paging_scope_for_session", None)
+            if scope_lookup is not None:
+                scope = scope_lookup(session.id)
+                if scope is not None:
+                    self._record_server_generation(scope[0], scope[1])
+                    return scope
+        return ("", self._task_paging_generations.get(""))
+
     def _task_paging_enabled(self, session: ConsoleSession) -> bool:
         if self._room_sync is not None:
             supported = self._room_sync.task_paging_for_session(session.id)
             if supported is not None:
                 return supported
-        return not self._task_paging_downgraded
+        return self._task_paging_scope(session) not in self._task_paging_downgraded
 
     def _downgrade_task_paging(self, session: ConsoleSession) -> None:
         if self._room_sync is not None:
             self._room_sync.downgrade_task_paging_for_session(session.id)
-        self._task_paging_downgraded = True
+            if self._room_sync.task_paging_for_session(session.id) is False:
+                return
+        self._task_paging_downgraded.add(self._task_paging_scope(session))
 
     @staticmethod
     def _aggregate_tasks(
@@ -1638,7 +1663,7 @@ class ConsoleReader:
                 result = await self._read(session, path, query)
                 return session, result, "desc" if use_desc else "asc"
             except ClientError as exc:
-                if use_desc and exc.code == "invalid_request":
+                if use_desc and before is None and exc.code == "invalid_request":
                     self._downgrade_task_paging(session)
                     try:
                         result = await self._read(

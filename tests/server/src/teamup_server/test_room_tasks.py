@@ -565,3 +565,56 @@ def test_task_desc_before_paging_validation_and_visibility_counts(tmp_path):
         target_all = get(client, "target", f"{room_path}/tasks").json()
         assert target_all["total_count"] == 5
         assert target_all["unaddressed_count"] == 3
+
+
+def test_task_counts_single_pass_matches_visibility_and_board_ack(tmp_path):
+    """Verify _task_counts matches _VISIBLE_TASK + _require_current_board across a mixed fixture."""
+    with live_server(tmp_path / "team.sqlite3") as client:
+        members, room_path = team_room(client)
+        for label in ("sender", "target"):
+            acknowledge(client, label, room_path)
+        target = members["target"]["member_id"]
+        viewer = members["reader"]["member_id"]
+
+        # Unacked reader cannot list tasks or read counts
+        error(get(client, "reader", f"{room_path}/tasks?status=open"), 409, "board_ack_required")
+        acknowledge(client, "reader", room_path)
+
+        # Mixed fixture: open/finished x (unaddressed / addressed-to-viewer / created-by-viewer / invisible)
+        fixture = [
+            ("sender", [], False),            # open, unaddressed -> visible to reader, unaddressed
+            ("sender", [viewer], False),      # open, addressed to reader -> visible, addressed
+            ("reader", [target], False),      # open, created by reader for target -> visible, addressed
+            ("sender", [target], False),      # open, sender->target -> invisible to reader
+            ("sender", [], True),             # finished, unaddressed -> visible to reader, unaddressed
+            ("sender", [viewer], True),       # finished, addressed to reader -> visible, addressed
+            ("reader", [target], True),       # finished, created by reader for target -> visible, addressed
+            ("sender", [target], True),       # finished, sender->target -> invisible to reader
+        ]
+        for idx, (creator, addressed, should_finish) in enumerate(fixture, start=1):
+            created = create(
+                client,
+                creator,
+                room_path,
+                key=f"mix-{idx}",
+                title=f"Mix {idx}",
+                addressed_member_ids=addressed,
+            ).json()
+            if should_finish:
+                assert (
+                    post(client, creator, f"{room_path}/tasks/{created['task_id']}/finish").status_code
+                    == 200
+                )
+
+        # For every status filter, total_count and unaddressed_count must exactly match the visible list
+        for status_param, expected_total, expected_unaddressed in (
+            ("status=open", 3, 1),
+            ("status=finished", 3, 1),
+            ("", 6, 2),
+        ):
+            suffix = f"?{status_param}" if status_param else ""
+            body = get(client, "reader", f"{room_path}/tasks{suffix}").json()
+            assert len(body["tasks"]) == expected_total
+            assert body["total_count"] == expected_total
+            assert body["unaddressed_count"] == expected_unaddressed
+            assert sum(1 for t in body["tasks"] if not t["addressed_member_ids"]) == expected_unaddressed

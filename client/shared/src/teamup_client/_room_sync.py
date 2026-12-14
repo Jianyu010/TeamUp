@@ -305,7 +305,7 @@ def _parse_task_counts(response: dict) -> dict[str, int] | None:
     parsed: dict[str, int] = {}
     for key in keys:
         value = counts.get(key)
-        if not is_integer(value, 0):
+        if not isinstance(value, int) or not is_integer(value, 0):
             raise unavailable()
         parsed[key] = value
     return parsed
@@ -591,6 +591,13 @@ class RoomSync:
         if len(self._generations) == 1:
             return next(iter(self._generations))
         return None
+
+    def task_paging_scope_for_session(self, session: str) -> tuple[str, str | None] | None:
+        profile = self._profile_for_session(session)
+        if profile is None:
+            return None
+        observed = self._generations.get(profile)
+        return (profile, None if observed is None else observed[1])
 
     def task_paging_for_session(self, session: str) -> bool | None:
         profile = self._profile_for_session(session)
