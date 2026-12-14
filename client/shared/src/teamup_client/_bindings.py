@@ -1177,6 +1177,17 @@ class BindingManager:
             return False
         return not restricts_senders(self._permission(session))
 
+    def poll_rooms(self, session: Session) -> frozenset[str] | None:
+        """The rooms a polling read may return, or None when no room filter applies.
+
+        Only while ``wake_readiness.poll`` is present with a room list: the Client, not
+        the Agent, enforces the owner's room allowlist on the poll path (#341).
+        """
+        poll = self.wake_readiness(session)["poll"]
+        if poll is None or poll["rooms"] is None:
+            return None
+        return frozenset(room.lower() for room in poll["rooms"])
+
     def _permission(self, session: Session) -> dict | None:
         return self._notices.wake(
             *session.identity, server_url=self.state_profile, member_id=session.member_id

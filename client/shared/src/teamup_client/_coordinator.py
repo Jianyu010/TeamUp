@@ -265,6 +265,7 @@ class Coordinator:
             )
             return self.delivery.read_notifications(
                 session, params.get("after", 0), params.get("limit", 50), codex_thread=codex_thread,
+                rooms=self.bindings.poll_rooms(session),
             )
         if method == "mention_status":
             return self.delivery.unread_status(session.scope)

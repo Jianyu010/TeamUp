@@ -66,6 +66,10 @@ BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
 
 
+# A filtered page reads this many notices to fill the caller's page (#341).
+_FILTERED_FETCH = 500
+
+
 @dataclass
 class _ConcurrentHandling:
     """Handling receipts observed while the Server's unprocessed page was in transit."""
@@ -400,10 +404,35 @@ class DeliveryManager:
             session.harness_changed.set()
 
     def read_notifications(
-        self, session: DeliverySession, after: int, limit: int, *, codex_thread: str | None = None,
+        self,
+        session: DeliverySession,
+        after: int,
+        limit: int,
+        *,
+        codex_thread: str | None = None,
+        rooms: frozenset[str] | None = None,
     ) -> dict:
+        """One page of the session's notices.
+
+        ``rooms`` is the owner's room allowlist while the session polls instead of
+        being woken (mcp-client-v1.md#polling-when-wake-cannot-reach-the-harness): room
+        notices outside it are withheld, not returned and not marked read.
+        """
         target = self._target(session)
-        notices = self._notices.page(target.scope, after, limit)
+        if rooms is None:
+            notices = self._notices.page(target.scope, after, limit)
+        else:
+            fetched = self._notices.page(target.scope, after, _FILTERED_FETCH)
+            notices = [
+                n for n in fetched if n.get("room_id") is None or n["room_id"].lower() in rooms
+            ][:limit]
+            if notices:
+                through = notices[-1]["event_id"]
+                # Withheld notices the reader's cursor now passes stay readable later.
+                self._notices.withhold(
+                    target.scope,
+                    [n["event_id"] for n in fetched if n not in notices and n["event_id"] < through],
+                )
         self._notices.mark_delivered(
             target.scope, [n["event_id"] for n in notices], after
         )

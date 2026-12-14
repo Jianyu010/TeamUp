@@ -567,8 +567,41 @@ def test_the_poll_keeps_the_owner_room_allowlist_and_says_when_to_stop():
     everywhere = wake_readiness(report("no_driver"), wake_connected=True, permission=None)
     assert everywhere["poll"]["rooms"] is None
     instruction = scoped["poll"]["instruction"]
-    assert "only in the rooms listed in wake_readiness.poll.rooms" in instruction
+    assert "wake_readiness.poll.rooms" in instruction
     assert "stop polling as soon as wake_readiness.poll is null" in instruction
     # A release or revoke removes poll, which is the Agent's signal to stop.
     released = wake_readiness(report("no_driver"), wake_connected=False, permission=None)
     assert released["poll"] is None
+
+
+def test_a_polling_read_withholds_mentions_in_rooms_the_owner_excluded(tmp_path):
+    """#341: the Client, not the Agent, enforces the room allowlist on the poll path."""
+
+    def mention(event, room):
+        return {"event_id": event, "room_id": room, "sender_member_id": SENDER, "message_id": event}
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            for event, room in ((1, ROOM), (2, OTHER), (3, ROOM)):
+                console.delivery.enqueue_mention(session, mention(event, room), "")
+            # No driver, so the session polls under the owner's allowlist [ROOM].
+            rooms = console.bindings.poll_rooms(session)
+            assert rooms == {ROOM}
+            page = console.delivery.read_notifications(session, 0, 50, rooms=rooms)
+            assert [n["event_id"] for n in page["notifications"]] == [1, 3]
+            # The excluded mention is withheld, not lost: once wake works and no filter
+            # applies, a read from the poller's cursor still returns it.
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert console.bindings.poll_rooms(session) is None
+            page = console.delivery.read_notifications(session, 3, 50)
+            assert [n["event_id"] for n in page["notifications"]] == [2]
+
+        # Without a room allowlist the poll path is not filtered.
+        with open_store(tmp_path / "open.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            assert console.bindings.poll_rooms(session) is None
+
+    asyncio.run(scenario())

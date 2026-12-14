@@ -377,6 +377,15 @@ class NoticeStore:
             (event_id, scope, event_id),
         )
 
+    def withhold(self, scope, event_ids):
+        """Keep notices a filtered read skipped behind the reader's cursor visible to later reads."""
+        with self._db:
+            self._db.executemany(
+                "INSERT INTO late_notices (binding_scope, event_id) VALUES (?, ?) "
+                "ON CONFLICT (binding_scope, event_id) DO NOTHING",
+                [(scope, event_id) for event_id in event_ids],
+            )
+
     def binding_member(self, scope):
         return self._db.execute(
             "SELECT member_id, owner_id, retirement_generation FROM binding_members "

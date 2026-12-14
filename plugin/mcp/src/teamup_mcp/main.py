@@ -599,7 +599,7 @@ def create_mcp(
             "explicitly asks in a new message. After registering, call teamup_binding_status. "
             "When a result's wake_readiness.poll is set, "
             "TeamUp cannot wake this session: follow its instruction and arm a periodic "
-            "teamup_notifications poll in your harness, acting only in its rooms, and stop "
+            "teamup_notifications poll in your harness, and stop "
             "as soon as wake_readiness.poll is null. "
             "For a replayed wake, check recent room "
             "messages first. Reply in the original room with wake_event_id set to the "
