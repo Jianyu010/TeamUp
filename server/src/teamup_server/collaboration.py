@@ -10373,6 +10373,7 @@ class Collaboration:
         *,
         order: str = "asc",
         before: int | None = None,
+        include_counts: bool = True,
     ) -> dict:
         if status not in (None, "open", "finished") or order not in ("asc", "desc"):
             raise CollaborationError("invalid_request")
@@ -10388,16 +10389,21 @@ class Collaboration:
             member_id = _member(connection, token)["member_id"]
             membership = _room_member(connection, room_id, member_id)
             _require_current_board(membership)
-            counts = self._task_counts(connection, room_id, member_id)
-            if status == "open":
-                total_count = counts["open"]
-                unaddressed_count = counts["open_unaddressed"]
-            elif status == "finished":
-                total_count = counts["finished"]
-                unaddressed_count = counts["finished_unaddressed"]
-            else:
-                total_count = counts["open"] + counts["finished"]
-                unaddressed_count = counts["open_unaddressed"] + counts["finished_unaddressed"]
+            total_count: int | None = None
+            unaddressed_count: int | None = None
+            if include_counts:
+                counts = self._task_counts(connection, room_id, member_id)
+                if status == "open":
+                    total_count = counts["open"]
+                    unaddressed_count = counts["open_unaddressed"]
+                elif status == "finished":
+                    total_count = counts["finished"]
+                    unaddressed_count = counts["finished_unaddressed"]
+                else:
+                    total_count = counts["open"] + counts["finished"]
+                    unaddressed_count = (
+                        counts["open_unaddressed"] + counts["finished_unaddressed"]
+                    )
             if limit <= 0:
                 return {
                     "tasks": [],

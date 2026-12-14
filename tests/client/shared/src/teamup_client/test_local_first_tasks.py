@@ -157,8 +157,8 @@ def test_room_sync_window_floor_contiguity_with_outlier_late_finished_task(tmp_p
                     "tasks": older,
                     "next_after": None,
                     "next_before": older[-1]["task_number"] if older and older[-1]["task_number"] > 1 else None,
-                    "total_count": 151,
-                    "unaddressed_count": 151,
+                    "total_count": None,
+                    "unaddressed_count": None,
                 }
             raise AssertionError(f"Unexpected request {method} {path}")
 
@@ -219,8 +219,11 @@ def test_room_sync_window_floor_contiguity_with_outlier_late_finished_task(tmp_p
             p3 = await reader.tasks(ROOM, "finished", order="desc", before=101, limit=50)
             assert p3["freshness"] == "live"
             assert p3["tasks"][0]["task_number"] == "100"
+            assert p3["total_count"] == 50
+            assert p3["total_count_exact"] is False
             assert len(task_http_calls) == 1
             assert task_http_calls[0]["before"] == 101
+            assert task_http_calls[0]["include_counts"] == "false"
 
     asyncio.run(scenario())
 
@@ -614,5 +617,50 @@ def test_union_exactness_depends_on_whether_a_failure_is_a_by_design_exclusion(c
         result = await reader.tasks(ROOM, "finished", order="desc", limit=5)
         assert result["state"] == "ready"
         assert result["total_count_exact"] is exact
+
+    asyncio.run(scenario())
+
+
+def test_console_reader_sends_include_counts_false_on_continuations_only():
+    async def scenario():
+        s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        calls: list[dict] = []
+
+        async def request(method, path, token, *, query=None, body=None):
+            calls.append(dict(query or {}))
+            skip_counts = (query or {}).get("include_counts") == "false"
+            return {
+                "tasks": [_task(10, status="finished")],
+                "next_after": None,
+                "next_before": None,
+                "total_count": None if skip_counts else 25,
+                "unaddressed_count": None if skip_counts else 25,
+            }
+
+        reader = ConsoleReader(lambda: (s_a,), request)
+
+        # Page 1 (desc and asc) must NOT send include_counts=false
+        p1_desc = await reader.tasks(ROOM, "finished", order="desc", limit=50)
+        assert p1_desc["total_count"] == 25
+        assert p1_desc["total_count_exact"] is True
+        assert "include_counts" not in calls[0]
+
+        p1_asc = await reader.tasks(ROOM, "finished", after=0, order="asc", limit=50)
+        assert p1_asc["total_count"] == 25
+        assert p1_asc["total_count_exact"] is True
+        assert "include_counts" not in calls[1]
+
+        # Continuation pages (before and after > 0) MUST send include_counts="false"
+        p2_desc = await reader.tasks(ROOM, "finished", order="desc", before=10, limit=50)
+        assert calls[2]["before"] == 10
+        assert calls[2]["include_counts"] == "false"
+        assert p2_desc["total_count"] == 1
+        assert p2_desc["total_count_exact"] is False
+
+        p2_asc = await reader.tasks(ROOM, "finished", after=10, order="asc", limit=50)
+        assert calls[3]["after"] == 10
+        assert calls[3]["include_counts"] == "false"
+        assert p2_asc["total_count"] == 1
+        assert p2_asc["total_count_exact"] is False
 
     asyncio.run(scenario())

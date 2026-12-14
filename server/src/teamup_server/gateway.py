@@ -1650,9 +1650,17 @@ class Gateway:
             after: _After | None = None,
             before: _Before | None = None,
             limit: _Limit = 50,
+            include_counts: bool = True,
         ) -> dict:
             return collaboration.list_tasks(
-                token, room_id, status, after, limit, order=order, before=before
+                token,
+                room_id,
+                status,
+                after,
+                limit,
+                order=order,
+                before=before,
+                include_counts=include_counts,
             )
 
         @app.get(
