@@ -7902,10 +7902,11 @@ class Collaboration:
                 "has_more": has_more,
                 "changes": changes,
             }
-            # A catch-up can touch tasks on an earlier page and end on a head page with only
-            # other changes, so any non-empty head page carries counts. An idle poll at head
-            # (no changes) does not pay for the aggregate.
-            if not has_more and changes:
+            # A catch-up can touch tasks on an earlier page and end on a head page whose
+            # scanned commit groups are invisible to this member (changes empty, touched
+            # non-empty), so any head page over a non-empty scanned range carries counts.
+            # An idle poll already at head (both empty) does not pay for the aggregate.
+            if not has_more and (changes or touched):
                 response["task_counts"] = self._task_counts(connection, room_id, member_id)
             return response
 
