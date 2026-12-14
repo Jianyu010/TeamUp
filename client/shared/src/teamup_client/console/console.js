@@ -1600,6 +1600,13 @@ let browserServerUnavailable = false;
 let browserWorkspaceAvailable = false;
 let lastClientVersion = null;
 let lastServerVersion = null;
+// True once a /api/versions answer has set the Server version text in this sign-in.
+let serverVersionAnswered = false;
+
+function forgetServerVersion() {
+  lastServerVersion = null;
+  serverVersionAnswered = false;
+}
 
 function updateBrowserConnection() {
   const live = state.workspace.sessions.some((session) => session.state === "ready");
@@ -1619,6 +1626,7 @@ async function refreshVersions() {
       lastClientVersion = result.client_version;
     }
     get("client-version").textContent = lastClientVersion ?? "Unknown";
+    serverVersionAnswered = true;
 
     if (result.server_state === "ready" && typeof result.server_version === "string" && result.server_version) {
       lastServerVersion = result.server_version;
@@ -1637,7 +1645,8 @@ async function refreshVersions() {
     }
   } catch (error) {
     if (lastClientVersion === null) get("client-version").textContent = "Unknown";
-    if (lastServerVersion === null) get("server-version").textContent = "Unavailable";
+    // A failed read keeps whatever the last answer showed (a version, Unknown or Unavailable).
+    if (!serverVersionAnswered) get("server-version").textContent = "Unavailable";
     if (error.message === "access") return;
   }
   if (!stage.hidden) versionsTimer = setTimeout(refreshVersions, refreshInterval);
@@ -1820,7 +1829,7 @@ function displaySignIn(reason) {
   get("versions").hidden = true;
   get("cached-view").hidden = true;
   get("back-to-workspace").hidden = !choosingSignIn;
-  if (!choosingSignIn) lastServerVersion = null;
+  if (!choosingSignIn) forgetServerVersion();
   clearTimeout(versionsTimer);
   if (!choosingSignIn && managedConnection?.state !== "disconnected") {
     setConnection("Sign-in required", false);
@@ -1888,6 +1897,8 @@ get("sign-in-form").addEventListener("submit", async (event) => {
       showPreferenceStatus(keychainMessage[result.keychain] ?? "");
       rememberLogin.checked = false;
       choosingSignIn = false;
+      // A new sign-in may target another Server profile: never carry the old build over.
+      forgetServerVersion();
       signOutReason = undefined;
       clearCachedViews();
       await refresh();
