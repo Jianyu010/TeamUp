@@ -149,7 +149,7 @@ async function read(path, params, action) {
     if (!repeated || changedAuthority) {
       clearDeniedRoom(path, result.state, changedAuthority || Boolean(previewKey));
     }
-  } else if (scope !== null && result.state === "ready") {
+  } else if (result.state === "ready") {
     roomDenials.allowed(path);
   }
   return result;

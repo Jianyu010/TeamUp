@@ -445,6 +445,11 @@ test("only a new Board acknowledgment denial invalidates in-flight room reads", 
   assert.equal(denials.repeated("/api/room", scope, "board_ack_required"), true);
   // Another route keeps its own denial history.
   assert.equal(denials.repeated("/api/tasks", scope, "board_ack_required"), false);
+  // Reads of another scope interleaving on the same route keep their own history.
+  const other = JSON.stringify(["room-1", "session-b", "member-b", "membership-2", 2, 1]);
+  assert.equal(denials.repeated("/api/room", other, "board_ack_required"), false);
+  assert.equal(denials.repeated("/api/room", scope, "board_ack_required"), true);
+  assert.equal(denials.repeated("/api/room", other, "board_ack_required"), true);
   // A new Board version changes the scope.
   const next = JSON.stringify(["room-1", "session-a", "member-a", "membership-1", 3, 1]);
   assert.equal(denials.repeated("/api/room", next, "board_ack_required"), false);

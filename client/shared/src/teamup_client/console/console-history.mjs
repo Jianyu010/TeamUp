@@ -431,16 +431,19 @@ export function messageRow(node, message, {expanded = false, dismissHover = fals
 export class RoomDenials {
   #last = new Map();
 
-  // Records a denied read and reports whether it repeats the previous denial of this path.
+  // Records a denied read and reports whether it repeats the last denial for this route and
+  // read scope, so interleaved reads of two scopes never count as new denials.
   repeated(path, scope, stateCode) {
-    const denial = JSON.stringify([scope, stateCode]);
-    const repeat = stateCode === "board_ack_required" && this.#last.get(path) === denial;
-    this.#last.set(path, denial);
+    const key = JSON.stringify([path, scope]);
+    const repeat = stateCode === "board_ack_required" && this.#last.get(key) === stateCode;
+    this.#last.set(key, stateCode);
     return repeat;
   }
 
   allowed(path) {
-    this.#last.delete(path);
+    for (const key of this.#last.keys()) {
+      if (JSON.parse(key)[0] === path) this.#last.delete(key);
+    }
   }
 
   clear() {
