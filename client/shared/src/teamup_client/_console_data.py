@@ -416,12 +416,14 @@ class ConsoleReader:
         return None, None
 
     async def versions(self) -> dict:
-        scope = self._current_version_scope()
+        requested_scope = self._current_version_scope()
         server_version = None
         try:
             async with asyncio.timeout(VERSION_OBSERVATION_SECONDS):
                 result = await self._request("GET", "/version", None)
         except ClientError as exc:
+            # Serve the cache only for the scope that is current when the answer arrives.
+            scope = self._current_version_scope()
             if exc.code == "not_found":
                 self._cached_server_version = None
                 state = "unknown"
@@ -435,6 +437,7 @@ class ConsoleReader:
                 self._cached_server_version = None
                 state = "unavailable"
         except TimeoutError:
+            scope = self._current_version_scope()
             if (
                 self._cached_server_version is not None
                 and self._cached_server_version[:2] == scope
@@ -445,9 +448,20 @@ class ConsoleReader:
                 self._cached_server_version = None
                 state = "unavailable"
         else:
+            scope = self._current_version_scope()
             reported = result.get("version")
             server_version = reported if is_string(reported, 100) else None
-            if server_version is not None:
+            if server_version is not None and scope != requested_scope:
+                # The Server profile or generation changed while the request was in flight,
+                # so the answer cannot be attributed to the current scope.
+                server_version = None
+                if (
+                    self._cached_server_version is not None
+                    and self._cached_server_version[:2] != scope
+                ):
+                    self._cached_server_version = None
+                state = "unavailable"
+            elif server_version is not None:
                 self._cached_server_version = (scope[0], scope[1], server_version)
                 state = "ready"
             else:

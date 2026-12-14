@@ -1624,6 +1624,47 @@ def test_versions_caches_last_server_version_and_clears_on_404_or_scope_change()
     asyncio.run(scenario())
 
 
+def test_versions_do_not_attribute_an_in_flight_answer_to_a_changed_scope():
+    async def scenario():
+        scope = ["profile-a", "gen-1"]
+        steps = iter(
+            [
+                ({"version": "0.4.7"}, None),
+                # The generation rotates while this request is in flight.
+                ({"version": "0.4.8"}, "gen-2"),
+                (ClientError("unavailable", "Down after rotation"), None),
+                ({"version": "0.4.9"}, None),
+                # A failure that completes after a rotation must not serve the old scope's cache.
+                (ClientError("unavailable", "Down during rotation"), "gen-3"),
+            ]
+        )
+
+        async def request(method, path, token, *, query=None):
+            reply, rotate = next(steps)
+            if rotate is not None:
+                scope[1] = rotate
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        reader = ConsoleReader(lambda: (), request, version_scope=lambda: tuple(scope))
+
+        async def check(server_version, server_state):
+            result = await reader.versions()
+            assert (result["server_version"], result["server_state"]) == (
+                server_version,
+                server_state,
+            )
+
+        await check("0.4.7", "ready")
+        await check(None, "unavailable")
+        await check(None, "unavailable")
+        await check("0.4.9", "ready")
+        await check(None, "unavailable")
+
+    asyncio.run(scenario())
+
+
 def test_desktop_versions_bypasses_live_connection_gate_and_signed_out_state(tmp_path):
     from urllib.parse import urlsplit
 

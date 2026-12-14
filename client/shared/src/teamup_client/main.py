@@ -133,12 +133,16 @@ async def _activate_client(
             WorkspaceRenewal(upstream, config.account_token, renewal_secret)
             if config.account_token is not None and renewal_secret is not None else None
         )
-        profile = coordinator.bindings.server_profile
+        def version_scope() -> tuple[str | None, str | None]:
+            # Read the active profile on every call so a profile switch changes the scope.
+            profile = coordinator.bindings.server_profile
+            return profile, room_sync.current_generation(profile)
+
         reader = ConsoleReader(
             coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
             wake_unconfirmed=coordinator.console_wake_unconfirmed,
             renew_account=renewal.check if renewal is not None else None,
-            version_scope=lambda: (profile, room_sync.current_generation(profile)),
+            version_scope=version_scope,
         )
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
