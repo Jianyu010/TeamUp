@@ -8,6 +8,7 @@ from typing import NamedTuple
 from ._local import private_file
 from ._protocol import frame
 
+_GRANT_EVENTS_KEPT = 500  # Per member; see grant_room_wake.
 
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
@@ -353,8 +354,8 @@ class NoticeStore:
                 CREATE TABLE IF NOT EXISTS member_wake_grant_events (
                     server_url TEXT NOT NULL,
                     member_id TEXT NOT NULL,
-                    event TEXT NOT NULL,
-                    PRIMARY KEY (server_url, member_id, event)
+                    event_id INTEGER NOT NULL,
+                    PRIMARY KEY (server_url, member_id, event_id)
                 ) WITHOUT ROWID
             """)
             db.execute("""
@@ -1369,8 +1370,15 @@ class NoticeStore:
                 "through_event_id = MAX(through_event_id, excluded.through_event_id)",
                 (server_url, member_id.lower(), newest),
             )
+            # The mark now refuses these events anyway, so their dedup rows can go.
+            self._db.execute(
+                "DELETE FROM member_wake_grant_events WHERE server_url = ? AND member_id = ? "
+                "AND event_id <= (SELECT through_event_id FROM member_wake_owner_marks "
+                "WHERE server_url = ? AND member_id = ?)",
+                (server_url, member_id.lower(), server_url, member_id.lower()),
+            )
 
-    def grant_room_wake(self, server_url, member_id, room_id, event, event_id) -> bool:
+    def grant_room_wake(self, server_url, member_id, room_id, event_id) -> bool:
         """Add one event's room to the member's owner record, at most once per event.
 
         With no record the default decides, so nothing is written. A notice the owner's
@@ -1381,10 +1389,18 @@ class NoticeStore:
         with self._db:
             fresh = self._db.execute(
                 "INSERT OR IGNORE INTO member_wake_grant_events VALUES (?, ?, ?)",
-                (server_url, member_id, event),
+                (server_url, member_id, event_id),
             )
             if fresh.rowcount != 1:
                 return False
+            # A redelivery follows a failed ack within minutes, so the newest rows suffice.
+            self._db.execute(
+                "DELETE FROM member_wake_grant_events WHERE server_url = ? AND member_id = ? "
+                "AND event_id < (SELECT MIN(event_id) FROM (SELECT event_id FROM "
+                "member_wake_grant_events WHERE server_url = ? AND member_id = ? "
+                "ORDER BY event_id DESC LIMIT ?))",
+                (server_url, member_id, server_url, member_id, _GRANT_EVENTS_KEPT),
+            )
             mark = self._db.execute(
                 "SELECT through_event_id FROM member_wake_owner_marks WHERE server_url = ? AND member_id = ?",
                 (server_url, member_id),

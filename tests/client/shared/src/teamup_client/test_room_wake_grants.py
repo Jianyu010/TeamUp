@@ -250,3 +250,25 @@ def test_a_notice_older_than_the_owner_change_does_not_undo_it(tmp_path):
             assert granted(notices) == [ROOM]
 
     asyncio.run(scenario())
+
+
+def test_grant_event_bookkeeping_stays_bounded(tmp_path):
+    """Review F10 on #339: the per-notice dedup rows are pruned."""
+    from teamup_client import _notices
+
+    def rows(notices):
+        return notices._db.execute("SELECT COUNT(*) FROM member_wake_grant_events").fetchone()[0]
+
+    with open_store(tmp_path / "teamup.sock") as notices:
+        notices.set_wake(*IDENTITY, [], [], server_url=SERVER_URL, member_id=ME)
+        for event_id in range(1, _notices._GRANT_EVENTS_KEPT + 101):
+            notices.grant_room_wake(SERVER_URL, ME, ROOM, event_id)
+        assert rows(notices) == _notices._GRANT_EVENTS_KEPT
+        # A redelivery of a recent notice is still recognized.
+        assert not notices.grant_room_wake(SERVER_URL, ME, OTHER_ROOM, _notices._GRANT_EVENTS_KEPT + 100)
+        # An owner change prunes every event its mark already refuses.
+        notices.record_room_notice("scope", {
+            "event_id": 10_000, "room_id": ROOM, "kind": "child_tasks_rolled_up", "text": "x",
+        })
+        notices.mark_owner_wake_change(SERVER_URL, ME, "scope")
+        assert rows(notices) == 0

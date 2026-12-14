@@ -889,7 +889,11 @@ def test_a_deaf_leader_gets_one_notice_and_a_log_entry_when_the_grace_starts(rol
             "wake admits only selected senders",
             "remove the sender restriction",
         ),
-        ({"state": "failing", "rooms": None}, "the last 3 wake attempts failed", "Check that"),
+        (
+            {"state": "failing", "rooms": None},
+            "the last 3 wake attempts failed",
+            "Check that the harness session is running and can accept input",
+        ),
     ],
     ids=["no-grant", "room-excluded", "no-driver", "restricted", "failing"],
 )

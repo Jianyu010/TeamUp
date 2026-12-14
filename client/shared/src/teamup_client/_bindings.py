@@ -1833,7 +1833,6 @@ class BindingManager:
             self.state_profile,
             session.member_id,
             room_id,
-            f"notice:{event_id}",
             event_id,
         )
         if changed:

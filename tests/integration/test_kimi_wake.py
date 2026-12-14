@@ -118,9 +118,9 @@ async def run_kimi_wake(root, port):
                     await tool(agent, "ack_board", room_id=room_id, version=1)
 
                 # Every membership has wake by default (#336); the owner opts out first so this test can check denial and a narrow grant.
-                for conversation in (first, second):
+                for conversation_id in (first, second):
                     InstallDeveloper.owner(
-                        bob, "wake", "--config", str(bob.config_path), "kimi@mac", conversation,
+                        bob, "wake", "--config", str(bob.config_path), "kimi@mac", conversation_id,
                     )
                 quiet = await tool(
                     sender, "send_message", room_id=room_id, client_message_id="quiet",
