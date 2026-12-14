@@ -1,6 +1,7 @@
 """The browser Console works against a real signed-in Client and Server."""
 
 import re
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
@@ -738,18 +739,19 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         # Finished is newest-first and loads the next page as the list nears its end.
         expect(cards.first.locator("summary")).to_have_text(f"Finished backlog {count:04d}")
         finished_list = finished.locator(".task-list")
-        for _ in range(200):
+        loaded = cards.count()
+        while loaded < count:
+            # A page may be skipped while a refresh is in flight, so scroll again until the
+            # next page arrives, but fail fast when paging stalls.
+            deadline = time.monotonic() + 15
+            while cards.count() == loaded:
+                assert time.monotonic() < deadline, f"Finished paging stalled at {loaded}/{count}"
+                finished_list.evaluate(
+                    "list => { list.scrollTop = list.scrollHeight;"
+                    " list.dispatchEvent(new Event('scroll')); }"
+                )
+                page.wait_for_timeout(200)
             loaded = cards.count()
-            if loaded >= count:
-                break
-            finished_list.evaluate(
-                "list => { list.scrollTop = list.scrollHeight;"
-                " list.dispatchEvent(new Event('scroll')); }"
-            )
-            try:
-                expect(cards).not_to_have_count(loaded, timeout=1000)
-            except AssertionError:
-                pass  # A refresh was in flight; scroll again.
         expect(cards).to_have_count(count)
         last_finished = cards.last.locator("summary")
         expect(last_finished).to_have_text("Finished backlog 0001")

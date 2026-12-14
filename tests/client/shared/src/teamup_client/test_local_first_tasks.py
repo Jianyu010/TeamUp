@@ -894,4 +894,11 @@ def test_console_task_write_failure_also_expires_local_tasks(tmp_path):
                 await sync.refresh(access, selected, sync_read)
             assert sync.read_tasks("sess-a", ROOM, status="open") is not None
 
+            # Write bookkeeping lasts only while the room has a validated reader.
+            await reader.task_action("sess-a", ROOM, open_1["task_id"], "finish", None)
+            assert ROOM in sync._task_writes
+            sync.invalidate_reader("sess-a", ROOM)
+            assert sync._task_writes == {}
+            assert sync._task_writes_seen == {}
+
     asyncio.run(scenario())
