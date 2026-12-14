@@ -69,9 +69,10 @@ export function hasUnexplainedFinishedChange({
   page1Count = 0,
 }) {
   if (!totalExact) {
+    const next = Math.max(nextTotal, loadedCount);
     return loadedCount > page1Count
-      && previousTotal !== null && nextTotal !== previousTotal
-      && nextTotal - previousTotal !== freshCount;
+      && previousTotal !== null && next !== previousTotal
+      && next - previousTotal !== freshCount;
   }
   if (fullyLoaded && loadedCount + freshCount !== nextTotal) return true;
   return previousTotal !== null && nextTotal !== previousTotal

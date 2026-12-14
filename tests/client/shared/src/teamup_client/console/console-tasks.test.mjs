@@ -156,6 +156,15 @@ test("shouldReloadFinished detects late-finished older tasks and fully-loaded co
     previousTotal: 50, nextTotal: 53, totalExact: false,
     loadedCount: 50, freshCount: 0, fullyLoaded: false, page1Count: 50,
   }), false);
+  // F3: an inexact server lower bound below loaded rows matches the clamped previousTotal
+  assert.equal(hasUnexplainedFinishedChange({
+    previousTotal: 70, nextTotal: 60, totalExact: false,
+    loadedCount: 70, freshCount: 0, fullyLoaded: false, page1Count: 50,
+  }), false);
+  assert.equal(shouldReloadFinished({
+    previousTotal: 70, nextTotal: 60, totalExact: false,
+    loadedCount: 70, freshCount: 0, fullyLoaded: false, page1Count: 50,
+  }), false);
   // F14: explicit force refresh reloads loaded prefix within limit when extended below page 1
   assert.equal(shouldReloadFinished({
     previousTotal: 75, nextTotal: 75, totalExact: true,
