@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from _stack import Api, Server, new_secret
+from _stack import Api, Server, account_username, new_secret
 
 from tests.scenarios._scenario_browser import (
     account_cli,
@@ -45,6 +45,28 @@ def client_workspace(ws, request):
         )
         peer = api.enroll(peer_key, "Remote reviewer", session="remote")
         yield api, developer, console, url, password, local, peer
+
+
+def trust_peer(api, room, local, password):
+    """Alice trusts the remote reviewer's account in ``room`` (#289, #302).
+
+    Only accounts in a room's trusted pool can take over its leadership.
+    """
+    human = api.call(
+        "POST", "/v1/auth/login", json={"username": "alice", "password": password}
+    )["access_token"]
+    pool = api.call("GET", f"/v1/rooms/{room}/trusted-pool", local.token)
+    [owner] = [
+        row["owner_id"]
+        for row in pool["candidate_accounts"]
+        if row["username"] == account_username("remote-owner")
+    ]
+    api.call(
+        "POST",
+        f"/v1/account/rooms/{room}/trusted-pool",
+        human,
+        json={"policy_revision": pool["policy_revision"], "add_owner_ids": [owner]},
+    )
 
 
 def room_session(console, local):
@@ -884,6 +906,7 @@ def test_browser_leader_leaves_through_successor_dialog(client_workspace):
     room = api.create_room(local, "Browser handoff", rules="Share drafts.")
     deferral = api.create_room(local, "Browser deferral", rules="Share drafts.")
     for joined in (room, deferral):
+        trust_peer(api, joined, local, password)
         api.join(peer, joined)
         api.read_and_ack_board(peer, joined)
     heartbeat(api, peer)

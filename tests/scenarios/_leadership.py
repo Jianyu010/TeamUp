@@ -17,8 +17,10 @@ from datetime import timedelta
 from tests.scenarios._focused_rooms import FocusedApi, room_path
 from tests.scenarios._stack import (
     Member,
+    account_username,
     clean_env,
     command,
+    enrollment_token,
     new_secret,
     run_process,
     run_with_tty,
@@ -102,6 +104,7 @@ class Crew:
     clock: object
     keys: dict
     names: dict = field(default_factory=dict)
+    member_accounts: dict = field(default_factory=dict)  # member_id -> account name
     _admin: Operator | None = None
 
     @classmethod
@@ -111,7 +114,42 @@ class Crew:
     async def enroll(self, name, account):
         member = await self.api.enroll(self.keys[account], name)
         self.names[member.member_id] = name
+        self.member_accounts[member.member_id] = account
         return member
+
+    async def trust_crew(self, leader, room, members=None):
+        """Trust every crew account in ``room``, as the leader's signed-in human.
+
+        Since #289 only accounts in a room's trusted pool can hold its privileged
+        roles, and a new room trusts only its creator's account. These scenarios
+        exercise the role rules among the whole crew, so the leader's human adds
+        the other crew accounts through the direct pool update (#302). Accounts the
+        crew did not create through its Server, such as NS-29G's, are left alone.
+        With ``members``, only those members' accounts are added.
+        """
+        account = self.member_accounts.get(leader.member_id)
+        if account is None:
+            return
+        path = room_path(room)
+        pool = await self.api.call("GET", f"{path}/trusted-pool", leader.token)
+        names = (
+            self.keys
+            if members is None
+            else {self.member_accounts[member.member_id] for member in members}
+        )
+        crew = {account_username(name) for name in names}
+        add = [
+            row["owner_id"]
+            for row in pool["candidate_accounts"]
+            if row["username"] in crew
+        ]
+        if add:
+            await self.api.call(
+                "POST",
+                f"/v1/account/rooms/{room['room_id']}/trusted-pool",
+                enrollment_token(self.keys[account]),
+                json={"policy_revision": pool["policy_revision"], "add_owner_ids": add},
+            )
 
     async def beat(self, *members, reachability=None):
         """Heartbeat now; ``reachability`` is the optional report body."""
@@ -192,6 +230,7 @@ class Crew:
             "POST", "/v1/rooms", leader.token, json={"name": name}
         )
         await self.api.acknowledge(room_path(room), leader.token)
+        await self.trust_crew(leader, room)
         for member in members:
             await self.join(member, room)
         return room

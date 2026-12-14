@@ -278,10 +278,23 @@ def make_certificate(directory):
 
 class Server:
     def __init__(
-        self, ws, keys, *, tls=None, bin_dir=None, db=None, port=None, server_args=()
+        self,
+        ws,
+        keys,
+        *,
+        tls=None,
+        bin_dir=None,
+        db=None,
+        port=None,
+        server_args=(),
+        accounts=True,
     ):
         self.ws = ws
         self.keys = keys
+        # With ``accounts`` each developer ID in ``keys`` is an enabled human
+        # account; see ``human_accounts``.
+        self.accounts = accounts
+        self.account_tokens = {}
         self.tls = tls
         self.bin_dir = bin_dir
         self.db = Path(db) if db else ws.path("server.db")
@@ -305,6 +318,15 @@ class Server:
         env["TEAMUP_ENROLLMENT_KEYS"] = json.dumps(self.keys)
         self.proc = self.ws.spawn("server", argv, env)
         wait_for(lambda: tcp_ready(self.port), self.proc, what="server port")
+        pending = {
+            name: key
+            for name, key in self.keys.items()
+            if self.accounts and name not in self.account_tokens
+        }
+        if pending:
+            self.account_tokens |= human_accounts(
+                self.db, self.url, pending, verify=self.verify, bin_dir=self.bin_dir
+            )
         return self
 
     def stop(self):
@@ -373,7 +395,7 @@ class Api:
         body = self.call(
             "POST",
             "/v1/members",
-            key,
+            enrollment_token(key),
             json={
                 "harness_instance_id": harness,
                 "session_key": session,
@@ -455,6 +477,64 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     finally:
         os.close(fd)
     return status, output.decode(errors="replace")
+
+
+# Human accounts --------------------------------------------------------------
+
+# Privileged room roles (leader, deputy) need an enabled human account in the
+# room's trusted pool (docs/modules/leadership.md, #289). A legacy enrollment key
+# has no such account, so a room its agents create has no leader at all. The
+# scenarios therefore treat each developer ID in ``keys`` as a human account:
+# ``human_accounts`` creates it through ``teamup-server accounts create``, signs
+# it in once, and records the login token under the legacy key so every enroll
+# path below enrolls under that account.
+SCENARIO_PASSWORD = "scenario account password"  # a test-only value
+_ENROLLMENT_TOKENS = {}
+
+
+def enrollment_token(key):
+    """The account login token that stands for ``key``, or ``key`` itself."""
+    return _ENROLLMENT_TOKENS.get(key, key)
+
+
+def sign_in_key(key, token):
+    """Enroll with the account login ``token`` wherever ``key`` is passed."""
+    _ENROLLMENT_TOKENS[key] = token
+    return token
+
+
+def account_username(name):
+    """A valid account username derived from a scenario developer ID."""
+    slug = "".join(c if c.isalnum() or c in "_-" else "-" for c in name.lower())
+    return f"dev-{slug}"[:64]
+
+
+def create_account(db, username, password=SCENARIO_PASSWORD, *, bin_dir=None):
+    argv, env = command("server", bin_dir)
+    argv += ["accounts", "--db", str(db), "create", username]
+    status, output = run_with_tty(argv, [password, password], env)
+    assert status == 0, output.replace(password, "[redacted]")[-1500:]
+
+
+def human_accounts(db, url, keys, *, verify=True, bin_dir=None, created=()):
+    """Create and sign in one human account per developer ID; return its tokens.
+
+    ``created`` names accounts that already exist in ``db``. The result maps each
+    developer ID to its enrollment-purpose login token.
+    """
+    tokens = {}
+    with httpx.Client(base_url=url, verify=verify, trust_env=False) as http:
+        for name, key in keys.items():
+            username = account_username(name)
+            if name not in created:
+                create_account(db, username, bin_dir=bin_dir)
+            response = http.post(
+                "/v1/auth/login",
+                json={"username": username, "password": SCENARIO_PASSWORD},
+            )
+            assert response.status_code == 200, response.text
+            tokens[name] = sign_in_key(key, response.json()["access_token"])
+    return tokens
 
 
 # Client daemon and MCP -------------------------------------------------------
@@ -584,6 +664,12 @@ class Developer:
         return self.proc.log
 
     def start(self):
+        token = enrollment_token(self.enrollment_key)
+        config = json.loads(self.config_path.read_text())
+        if token != self.enrollment_key and "enrollment_key" in config:
+            del config["enrollment_key"]
+            config["account_token"] = token
+            self.config_path.write_text(json.dumps(config))
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)

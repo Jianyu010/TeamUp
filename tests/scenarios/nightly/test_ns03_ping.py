@@ -1,5 +1,5 @@
 import pytest
-from _stack import Server, new_secret
+from _stack import Server, account_username, new_secret
 
 KEY = new_secret()
 
@@ -37,6 +37,7 @@ def test_ping_and_restart(ws):
         "role_description": "Backend",
         "name": "Backend",
         "description": "Handles the Backend work in this scenario.",
+        "owner_username": account_username("owner"),
     }
 
     # SSE is the live channel; it announces readiness with a comment frame.

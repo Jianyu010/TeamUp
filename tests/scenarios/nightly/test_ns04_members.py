@@ -1,7 +1,7 @@
 import asyncio
 
 import pytest
-from _stack import Server, deploy, new_secret, tool
+from _stack import Server, account_username, deploy, enrollment_token, new_secret, tool
 
 KEY = new_secret()
 
@@ -25,7 +25,7 @@ def test_register_and_find_http(ws):
             api.call(
                 "POST",
                 "/v1/members",
-                KEY,
+                enrollment_token(KEY),
                 json={
                     "harness_instance_id": "h",
                     "session_key": kwargs["session"],
@@ -76,6 +76,7 @@ def test_register_and_find_http(ws):
                 "role_description": "Frontend UI",
                 "name": "Frontend UI",
                 "description": "Handles the Frontend UI work in this scenario.",
+                "owner_username": account_username("owner"),
             }
         ]
     }

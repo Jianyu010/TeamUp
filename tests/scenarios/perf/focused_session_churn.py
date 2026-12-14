@@ -147,7 +147,7 @@ async def retire_worker(worker, api, enrollment_key):
     # An independent Server enrollment attempt cannot recreate the stable binding.
     response = await api.post(
         "/v1/members",
-        headers={"Authorization": f"Bearer {enrollment_key}"},
+        headers={"Authorization": f"Bearer {_stack.enrollment_token(enrollment_key)}"},
         json=profile
         | {
             "harness_instance_id": worker.harness_kind,

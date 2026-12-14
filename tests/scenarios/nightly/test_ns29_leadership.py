@@ -102,7 +102,10 @@ def test_projection_over_http_and_mcp(ws):
                 agent, "ack_board", room_id=room["room_id"], version=board["version"]
             )
 
-            # The Client reports the session deaf: wake has no permitted rooms yet.
+            # An account's memberships have wake by default (#336), so the owner
+            # revokes it: the Client then reports the session deaf, with no
+            # permitted rooms.
+            await asyncio.to_thread(developer.grant_wake, 0)
             async def deaf_report():
                 snapshot = await api.call("GET", "/v1/presence", leader.token)
                 [row] = [
@@ -142,7 +145,8 @@ def test_projection_over_http_and_mcp(ws):
             assert role_ids(projection) == ids(leader, deputy, reviewer)
             assert projection["acting_member_id"] == reviewer.member_id
             assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
-            assert await crew.publish(reviewer, room) == 200
+            # The emergency deputy acts for coordination only (#289).
+            assert await crew.publish(reviewer, room, expected=FORBIDDEN) == 403
 
             # Wake permitted in the room: the Client reports ready and the deputy acts.
             await asyncio.to_thread(developer.grant_wake, 0, room["room_id"])
@@ -379,7 +383,8 @@ def test_acting_authority_and_long_outage(ws):
         projection = await crew.leadership(captain, room)
         assert role_ids(projection) == ids(leader, deputy, captain)
         assert projection["acting_member_id"] == captain.member_id
-        assert await publish(captain, allowed=True)
+        # The emergency deputy coordinates but never holds privileged writes (#289).
+        assert await publish(captain, allowed=False)
         assert await publish(engineer, allowed=False)
         assert await publish(sibling, allowed=False)
         assert await publish(deputy, allowed=False)  # Unavailable: no authority.

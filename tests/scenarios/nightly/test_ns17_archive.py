@@ -6,7 +6,13 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from _stack import Server, new_secret
+from _stack import (
+    SCENARIO_PASSWORD,
+    Server,
+    account_username,
+    create_account,
+    new_secret,
+)
 from teamup_server.main import create_app
 
 
@@ -173,6 +179,9 @@ def test_archive_inactivity_at_exact_deadline(ws):
         key, token, peer_token = (new_secret() for _ in range(3))
         start = datetime(2026, 1, 1, tzinfo=UTC)
         now = start
+        # The creator's agents enroll under an enabled human account, so the room
+        # has a trusted leader that may archive it (#289).
+        create_account(ws.path("inactivity.db"), account_username("owner"))
         app = create_app(ws.path("inactivity.db"), {"owner": key}, clock=lambda: now)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -211,6 +220,16 @@ def test_archive_inactivity_at_exact_deadline(ws):
                                 return archived
                             await asyncio.sleep(0.02)
 
+            key = (
+                await call(
+                    "POST",
+                    "/v1/auth/login",
+                    body={
+                        "username": account_username("owner"),
+                        "password": SCENARIO_PASSWORD,
+                    },
+                )
+            )["access_token"]
             for identity, credential in (("creator", token), ("peer", peer_token)):
                 await call(
                     "POST",

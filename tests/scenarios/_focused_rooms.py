@@ -11,9 +11,11 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import uvicorn
+from teamup_server.collaboration import Collaboration
 from teamup_server.main import LivenessPolicy, create_app
 
-from tests.scenarios._stack import Member, free_port, new_secret
+from tests.scenarios import _stack
+from tests.scenarios._stack import Member, enrollment_token, free_port, new_secret
 
 LEASE = timedelta(hours=5)
 NOTICE_WINDOW = timedelta(minutes=15)
@@ -32,8 +34,14 @@ class FocusedServer:
     ``client`` never routes loopback traffic through a configured proxy.
     """
 
-    def __init__(self, ws, keys, clock, *, connections=32, liveness=None):
+    def __init__(
+        self, ws, keys, clock, *, connections=32, liveness=None, accounts=True
+    ):
         self.keys, self.clock = keys, clock
+        # Each developer ID in ``keys`` becomes an enabled human account, so the
+        # rooms its agents create have a trusted leader (see ``human_accounts``).
+        self.accounts = accounts
+        self.account_tokens = {}
         # ``liveness`` is a mapping of ``LivenessPolicy`` durations; it enables the
         # timers like ``teamup-server --liveness`` with the matching options.
         self.liveness = (
@@ -61,7 +69,32 @@ class FocusedServer:
         await self.stop()
         await self.client.aclose()
 
+    def _seed_accounts(self, keys):
+        """Create and sign in one human account per developer ID before startup.
+
+        This in-process fixture already composes the Server itself, so it seeds the
+        accounts on the database directly, like NS-29G: hundreds of accounts would
+        take minutes through the account CLI and the login rate limit, which allows
+        60 password checks a minute per Collaboration instance.
+        """
+        tokens, store = {}, None
+        for index, (name, key) in enumerate(keys.items()):
+            if index % 50 == 0:
+                store = Collaboration(self.db, {})
+            username = _stack.account_username(name)
+            store.create_account(username, _stack.SCENARIO_PASSWORD)
+            session = store.login(username, _stack.SCENARIO_PASSWORD)
+            tokens[name] = _stack.sign_in_key(key, session["access_token"])
+        return tokens
+
     async def start(self):
+        pending = {
+            name: key
+            for name, key in self.keys.items()
+            if self.accounts and name not in self.account_tokens
+        }
+        if pending:
+            self.account_tokens |= await asyncio.to_thread(self._seed_accounts, pending)
         app = create_app(
             self.db, self.keys, clock=lambda: self.clock.now, liveness=self.liveness
         )
@@ -134,7 +167,7 @@ class FocusedApi:
         profile = await self.call(
             "POST",
             "/v1/members",
-            key,
+            enrollment_token(key),
             json={
                 "harness_instance_id": "focused-scenarios",
                 "session_key": name,

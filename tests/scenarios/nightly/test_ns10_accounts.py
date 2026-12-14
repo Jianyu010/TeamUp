@@ -139,7 +139,9 @@ def test_account_login_and_disable(ws):
         cwd=ROOT,
         timeout=30,
     )
-    assert "alice\tdisabled" in listed.stdout
+    # A disabled account is permanently revoked and leaves the list (#293).
+    assert listed.returncode == 0, listed.stderr
+    assert "alice" not in listed.stdout.split()
 
     # New business requests fail at once for the account's agents and for login.
     for member_token in (token, agent.token):

@@ -203,7 +203,13 @@ def test_admin_account_creation_and_permissions(admin_workspace):
     assert listing.status_code == 200
     assert listing.headers["cache-control"] == "no-store"
     accounts = listing.json()["accounts"]
-    assert [item["username"] for item in accounts] == ["new-user", "operator", "reader"]
+    # ``dev-room-owner`` is the scenario's room owner, an account since #289.
+    assert [item["username"] for item in accounts] == [
+        "dev-room-owner",
+        "new-user",
+        "operator",
+        "reader",
+    ]
     for item in accounts:
         assert set(item) == {
             "username",
@@ -212,8 +218,9 @@ def test_admin_account_creation_and_permissions(admin_workspace):
             "can_reset_password",
         }
         assert item["disabled"] is False
-        assert item["can_disable"] is (item["username"] == "new-user")
-        assert item["can_reset_password"] is (item["username"] == "new-user")
+        ordinary = item["username"] in {"dev-room-owner", "new-user"}
+        assert item["can_disable"] is ordinary
+        assert item["can_reset_password"] is ordinary
 
     account_cli(server, "revoke-account-admin", "operator")
     assert api.call("GET", CAPABILITIES, admin)["accounts"] is False
@@ -325,9 +332,8 @@ def test_browser_admin_signs_in_and_manages_account(admin_workspace):
         expect(page.locator("#accountStatus")).to_have_text(
             "browser-user was disabled."
         )
-        expect(page.get_by_role("row").filter(has_text="browser-user")).to_contain_text(
-            "Disabled"
-        )
+        # A disabled account is permanently revoked and leaves the list (#293).
+        expect(page.get_by_role("row").filter(has_text="browser-user")).to_have_count(0)
         assert api.call("GET", ENTRY, new_session, error="unauthorized") == 401
 
 

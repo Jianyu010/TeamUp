@@ -232,6 +232,14 @@ class Developer:
             [self.account_token] if self.account_token else []
         )
 
+    def sign_in(self, account_token: str) -> None:
+        """Enroll the static binding under a human account instead of a legacy key."""
+        self.account_token = account_token
+        config = json.loads(self.config_path.read_text())
+        del config["enrollment_key"]
+        config["account_token"] = account_token
+        self.config_path.write_text(json.dumps(config))
+
     def sign_in_installation(self, account_token: str) -> None:
         self.account_token = account_token
         self.install_id = f"weekly-{self.name}"
@@ -405,8 +413,18 @@ async def call(session, operation: str, **arguments):
 class Stack:
     """A loopback Server plus one Developer per agent, in a private temp dir."""
 
-    def __init__(self, names: list[str], accounts: tuple[tuple[str, ...], ...] = ()):
+    def __init__(
+        self,
+        names: list[str],
+        accounts: tuple[tuple[str, ...], ...] = (),
+        *,
+        keep_bindings: bool = False,
+    ):
+        # ``accounts`` groups agents that share one human account. By default a
+        # signed-in agent moves to a per-session install; ``keep_bindings`` keeps
+        # its static binding and member token and only signs its enrollment in.
         self.accounts = accounts
+        self.keep_bindings = keep_bindings
         self.root = Path(
             tempfile.mkdtemp(
                 prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
@@ -448,9 +466,13 @@ class Stack:
                             json={"username": username, "password": password},
                         )
                         reply.raise_for_status()
-                        self.developers[name].sign_in_installation(
-                            reply.json()["access_token"]
+                        developer = self.developers[name]
+                        sign_in = (
+                            developer.sign_in
+                            if self.keep_bindings
+                            else developer.sign_in_installation
                         )
+                        sign_in(reply.json()["access_token"])
         for dev in self.developers.values():
             await dev.start_client()
 

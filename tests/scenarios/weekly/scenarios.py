@@ -395,7 +395,11 @@ async def we03(options) -> str:
 async def we04(options) -> str:
     secret = f"handoff-{uuid4().hex[:10]}"
     specs = [Spec("A", "Backend"), Spec("B", "Verifier")]
-    async with Run("WE-04", specs, options) as run:
+    # Both agents sign in to one human account, so the room has a trusted
+    # leader and the other agent is trusted to take over (#289).
+    async with Run(
+        "WE-04", specs, options, accounts=(("A", "B"),), keep_bindings=True
+    ) as run:
         await run.phase(("A", tasks.create_room("Board handoff", RULES, PROTOCOL)))
         room_id = run.room_id()
         await run.phase(("B", tasks.join_room(room_id, "Verifier ready.")))
@@ -802,7 +806,11 @@ async def we07(options) -> str:
         Spec("A", "Coordinator"),
         Spec("B", "Verifier", facts=[f"The release smoke test passed on {fixture}."]),
     ]
-    async with Run("WE-07", specs, options) as run:
+    # Both agents sign in to one human account, so the room has a trusted
+    # leader and the other agent is trusted to take over (#289).
+    async with Run(
+        "WE-07", specs, options, accounts=(("A", "B"),), keep_bindings=True
+    ) as run:
         # The invitee must exist before it can be found and invited.
         await run.turn("B", tasks.register())
         opened = await run.turn(
