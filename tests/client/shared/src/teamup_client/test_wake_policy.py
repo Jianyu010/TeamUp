@@ -620,3 +620,36 @@ def test_requeue_pages_past_denied_mentions_and_leaves_dms_alone(tmp_path):
             ("scope",),
         ).fetchone()[0]
         assert dm_state == "not_allowed"
+
+
+def test_denied_backlog_is_rescanned_only_after_the_wake_policy_changes(tmp_path):
+    """Review of #339: the replay scan stays off the delivery hot path."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=member_profile), notices, None, None, DRIVERS
+            )
+            await confirm(console)
+            session = console._sessions[IDENTITY]
+            scans = []
+            original = notices.requeue_not_allowed
+
+            def counting(*args, **kwargs):
+                scans.append(args[0])
+                return original(*args, **kwargs)
+
+            notices.requeue_not_allowed = counting
+            delivery = console.delivery
+            for _ in range(3):
+                delivery._requeue_denied(session, session.scope, 1)
+            assert len(scans) == 1
+            await set_wake(console, [ROOM], [])
+            delivery._requeue_denied(session, session.scope, 1)
+            delivery._requeue_denied(session, session.scope, 1)
+            assert len(scans) == 2
+            session.wake_connected = False
+            delivery._requeue_denied(session, session.scope, 1)
+            assert len(scans) == 3
+
+    asyncio.run(scenario())

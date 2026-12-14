@@ -1089,6 +1089,28 @@ class BindingManager:
             not allowed["senders"] or notice["sender_member_id"] in allowed["senders"]
         )
 
+    def wake_policy_key(self, identity: tuple[str, str]) -> tuple:
+        """Everything room-mention `wake_allowed` reads, so callers can skip rechecks."""
+        session = self.sessions.get(identity)
+        if session is None:
+            return (None,)
+        return (
+            self.suspended(session),
+            session.unbound,
+            session.displaced_info is not None,
+            session.wake_connected,
+            session.identity_ready.is_set(),
+            self.wake_supported(session),
+            session.member_id,
+            json.dumps(
+                self._notices.wake(
+                    *identity, server_url=self.state_profile, member_id=session.member_id,
+                ),
+                sort_keys=True,
+            ),
+            self._signed_in_console and self._notices.console_wake_enabled(),
+        )
+
     def catch_up_permitted(
         self, identity: tuple[str, str], room_id: str, drivers: dict
     ) -> bool:

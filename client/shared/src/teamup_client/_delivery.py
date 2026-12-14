@@ -120,6 +120,7 @@ class DeliveryManager:
         self._held_scopes: dict[str, int] = {}
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
+        self._requeue_keys: dict[str, tuple] = {}
         self._sync_generation: dict[str, object] = {}
         self._page_handling: dict[str, _ConcurrentHandling] = {}
         self._contacts: dict[str, Contact] = {}
@@ -199,6 +200,20 @@ class DeliveryManager:
             raise unavailable()
         self._remember_owner(target.scope, target.identity, target.binding_epoch)
         return target
+
+    def _requeue_denied(self, session: DeliverySession, scope: str, epoch: int) -> None:
+        """Replay denied mentions only when the wake policy may have changed.
+
+        A mention recorded `not_allowed` was checked against the current policy, so
+        the backlog needs another scan only after the policy key changes.
+        """
+        key = (epoch, self._bindings.wake_policy_key(session.identity))
+        if self._requeue_keys.get(scope) == key:
+            return
+        self._notices.requeue_not_allowed(
+            scope, epoch, partial(self._bindings.wake_allowed, session.identity)
+        )
+        self._requeue_keys[scope] = key
 
     def _invalidate_sync(self, scope: str) -> None:
         self._synced_epochs.pop(scope, None)
@@ -1225,10 +1240,7 @@ class DeliveryManager:
                             await session.harness_changed.wait()
                         continue
                     await self.sync_notifications(session)
-                    self._notices.requeue_not_allowed(
-                        scope, actor.binding_epoch,
-                        partial(self._bindings.wake_allowed, session.identity),
-                    )
+                    self._requeue_denied(session, scope, actor.binding_epoch)
                     busy = await self._settle_in_flight(session)
                     pending = self._notices.undecided(scope, epoch=actor.binding_epoch)
                     if busy and pending:
