@@ -7762,6 +7762,7 @@ class Collaboration:
                 "version": 1,
                 "server_generation": _server_generation(connection),
                 "commands": list(ROOM_COMMAND_KINDS),
+                "task_paging": True,
             }
 
     def rotate_server_generation(self) -> None:
@@ -7802,54 +7803,115 @@ class Collaboration:
                 **_expiry_metadata(room["expired_through_message_id"], floor, None),
             }
             if cursor is None:
-                changes, coverage = self._sync_baseline(connection, room_id, member_id, room)
+                changes, coverage, task_counts = self._sync_baseline(
+                    connection, room_id, member_id, room
+                )
                 return {
                     **result,
                     "next_cursor": encode_cursor(key, head),
                     "has_more": False,
                     "changes": changes,
                     "coverage": coverage,
+                    "task_counts": task_counts,
                 }
             position = decode_cursor(key, cursor, head, last_reset)
             if position is None:
                 raise CollaborationError("sync_reset_required")
             through, touched = room_change_page(connection, room_id, position, head)
             changes = self._sync_delta(connection, room_id, member_id, room, touched)
-            return {
+            has_more = through < head
+            response = {
                 **result,
                 "next_cursor": encode_cursor(key, through),
-                "has_more": through < head,
+                "has_more": has_more,
                 "changes": changes,
             }
+            # A catch-up can touch tasks on an earlier page and end on a head page with only
+            # other changes, so any non-empty head page carries counts. An idle poll at head
+            # (no changes) does not pay for the aggregate.
+            if not has_more and changes:
+                response["task_counts"] = self._task_counts(connection, room_id, member_id)
+            return response
 
     @staticmethod
     def _sync_change(collection: str, entity_id: str, record: dict | None) -> dict:
         return {"collection": collection, "entity_id": entity_id, "record": record}
 
+    @staticmethod
+    def _task_counts(
+        connection: sqlite3.Connection, room_id: str, member_id: str
+    ) -> dict[str, int]:
+        # Visibility predicate matches _VISIBLE_TASK (creator, unaddressed, or addressee).
+        row = connection.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'open' AND unaddressed THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'finished' AND unaddressed THEN 1 ELSE 0 END), 0)
+            FROM (
+                SELECT
+                    t.status AS status,
+                    t.creator_member_id = ? AS is_creator,
+                    COUNT(ta.member_id) = 0 AS unaddressed,
+                    COALESCE(MAX(CASE WHEN ta.member_id = ? THEN 1 ELSE 0 END), 0) AS is_addressee
+                FROM tasks AS t
+                LEFT JOIN task_addressees AS ta ON ta.task_id = t.task_id
+                WHERE t.room_id = ?
+                GROUP BY t.task_id
+            )
+            WHERE is_creator OR unaddressed OR is_addressee
+            """,
+            (member_id, member_id, room_id),
+        ).fetchone()
+        return {
+            "open": int(row[0]),
+            "finished": int(row[1]),
+            "open_unaddressed": int(row[2]),
+            "finished_unaddressed": int(row[3]),
+        }
+
     def _sync_baseline(
         self, connection: sqlite3.Connection, room_id: str, member_id: str, room: sqlite3.Row
-    ) -> tuple[list[dict], dict]:
+    ) -> tuple[list[dict], dict, dict[str, int]]:
         messages = _room_transcript(
             connection, room_id, after=_transcript_floor(room), newest_first=True, limit=_SYNC_WINDOW + 1
         )
         roster = self._room_roster(connection, room_id, True, limit=_SYNC_WINDOW + 1)
-        tasks = self._sync_tasks(connection, room_id, member_id)
+        open_tasks = self._sync_tasks(connection, room_id, member_id, status="open")
+        finished_tasks = self._sync_tasks(connection, room_id, member_id, status="finished")
+        open_window = open_tasks[:_SYNC_WINDOW]
+        finished_window = finished_tasks[:_SYNC_WINDOW]
+        has_more_open = len(open_tasks) > _SYNC_WINDOW
+        has_more_finished = len(finished_tasks) > _SYNC_WINDOW
+        task_window = sorted(
+            (*open_window, *finished_window), key=lambda row: row["task_number"]
+        )
         changes = [
             self._sync_change("room", room_id, self._room_detail_projection(connection, room_id, room)),
             self._sync_change("board", room_id, self._view_board_projection(connection, room_id, member_id, room)),
             *(self._sync_change("roster", row["member_id"], row) for row in roster[:_SYNC_WINDOW]),
             *(self._sync_change("messages", str(row["message_id"]), _sync_history_message(connection, row))
               for row in messages[-_SYNC_WINDOW:]),
-            *(self._sync_change("tasks", row["task_id"], row) for row in reversed(tasks[:_SYNC_WINDOW])),
+            *(self._sync_change("tasks", row["task_id"], row) for row in task_window),
         ]
         coverage = {
             "room": {"has_more": False},
             "board": {"has_more": False},
             "roster": {"has_more": len(roster) > _SYNC_WINDOW},
             "messages": {"has_older": len(messages) > _SYNC_WINDOW},
-            "tasks": {"has_more": len(tasks) > _SYNC_WINDOW},
+            "tasks": {
+                "has_more": has_more_open or has_more_finished,
+                "has_more_open": has_more_open,
+                "has_more_finished": has_more_finished,
+                "window_floor_open": open_window[-1]["task_number"] if open_window else None,
+                "window_floor_finished": (
+                    finished_window[-1]["task_number"] if finished_window else None
+                ),
+            },
         }
-        return changes, coverage
+        task_counts = self._task_counts(connection, room_id, member_id)
+        return changes, coverage, task_counts
 
     def _sync_delta(
         self,
@@ -7901,23 +7963,32 @@ class Collaboration:
         room_id: str,
         member_id: str,
         entity_ids: list[str] | None = None,
+        *,
+        status: str | None = None,
     ) -> list[dict]:
         if entity_ids == []:
             return []
+        status_filter = " AND t.status = ?" if status is not None else ""
         query = f"""
             SELECT {_TASK} FROM tasks AS t
             LEFT JOIN task_assignments AS a USING (task_id)
-            WHERE t.room_id = ? AND {_VISIBLE_TASK}
+            WHERE t.room_id = ?{status_filter} AND {_VISIBLE_TASK}
         """
+        params: list[object] = [room_id]
+        if status is not None:
+            params.append(status)
+        params.extend((member_id, member_id))
         if entity_ids is None:
+            params.append(_SYNC_WINDOW + 1)
             rows = connection.execute(
                 f"{query} ORDER BY t.task_number DESC LIMIT ?",
-                (room_id, member_id, member_id, _SYNC_WINDOW + 1),
+                params,
             ).fetchall()
         else:
+            params.append(json.dumps(entity_ids))
             rows = connection.execute(
                 f"{query} AND t.task_id IN (SELECT value FROM json_each(?))",
-                (room_id, member_id, member_id, json.dumps(entity_ids)),
+                params,
             ).fetchall()
         return self._projections(connection, rows, member_id, include_origin=False)
 
@@ -10217,20 +10288,59 @@ class Collaboration:
         token: str,
         room_id: str,
         status: str | None = None,
-        after: int = 0,
+        after: int | None = None,
         limit: int = 50,
+        *,
+        order: str = "asc",
+        before: int | None = None,
     ) -> dict:
-        if status not in (None, "open", "finished"):
+        if status not in (None, "open", "finished") or order not in ("asc", "desc"):
+            raise CollaborationError("invalid_request")
+        if after is not None and before is not None:
+            raise CollaborationError("invalid_request")
+        if order == "asc" and before is not None:
+            raise CollaborationError("invalid_request")
+        if order == "desc" and after is not None:
+            raise CollaborationError("invalid_request")
+        if before is not None and before < 1:
             raise CollaborationError("invalid_request")
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
             membership = _room_member(connection, room_id, member_id)
             _require_current_board(membership)
+            counts = self._task_counts(connection, room_id, member_id)
+            if status == "open":
+                total_count = counts["open"]
+                unaddressed_count = counts["open_unaddressed"]
+            elif status == "finished":
+                total_count = counts["finished"]
+                unaddressed_count = counts["finished_unaddressed"]
+            else:
+                total_count = counts["open"] + counts["finished"]
+                unaddressed_count = counts["open_unaddressed"] + counts["finished_unaddressed"]
             if limit <= 0:
-                return {"tasks": [], "next_after": None}
-            cursor = min(max(after, 0), _SQLITE_MAX_ID)
+                return {
+                    "tasks": [],
+                    "next_after": None,
+                    "next_before": None,
+                    "total_count": total_count,
+                    "unaddressed_count": unaddressed_count,
+                }
             status_filter = " AND t.status = ?" if status is not None else ""
-            values: list[object] = [room_id, cursor]
+            values: list[object] = [room_id]
+            if order == "asc":
+                cursor = min(max(0 if after is None else after, 0), _SQLITE_MAX_ID)
+                cursor_filter = " AND t.task_number > ?"
+                values.append(cursor)
+                order_clause = "ORDER BY t.task_number ASC"
+            else:
+                if before is not None:
+                    cursor = min(max(before, 1), _SQLITE_MAX_ID)
+                    cursor_filter = " AND t.task_number < ?"
+                    values.append(cursor)
+                else:
+                    cursor_filter = ""
+                order_clause = "ORDER BY t.task_number DESC"
             if status is not None:
                 values.append(status)
             values.extend((member_id, member_id, limit + 1))
@@ -10238,17 +10348,22 @@ class Collaboration:
                 f"""
                 SELECT {_TASK} FROM tasks AS t
                 LEFT JOIN task_assignments AS a USING (task_id)
-                WHERE t.room_id = ? AND t.task_number > ?{status_filter}
+                WHERE t.room_id = ?{cursor_filter}{status_filter}
                     AND {_VISIBLE_TASK}
-                ORDER BY t.task_number
+                {order_clause}
                 LIMIT ?
                 """,
                 values,
             ).fetchall()
-            next_after = rows[limit - 1]["task_number"] if len(rows) > limit else None
+            has_next = len(rows) > limit
+            next_after = rows[limit - 1]["task_number"] if order == "asc" and has_next else None
+            next_before = rows[limit - 1]["task_number"] if order == "desc" and has_next else None
             return {
                 "tasks": self._projections(connection, rows[:limit], member_id),
                 "next_after": next_after,
+                "next_before": next_before,
+                "total_count": total_count,
+                "unaddressed_count": unaddressed_count,
             }
 
     def get_task(self, token: str, room_id: str, task_id: str) -> dict:

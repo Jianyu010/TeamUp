@@ -54,6 +54,26 @@ export function openTaskLanes(items, actor) {
   return [["Available", available], ["Taken", taken], ["Ongoing", ongoing]];
 }
 
+// Reconciling an unexplained count change refetches the loaded prefix. Keep that within
+// the local baseline window (100 finished tasks) so it stays cheap; a deeper list keeps
+// its loaded rows, updates the heading, and reconciles on re-entry.
+export const FINISHED_RECONCILE_LIMIT = 100;
+
+export function shouldReloadFinished({
+  previousTotal,
+  nextTotal,
+  totalExact,
+  loadedCount,
+  freshCount,
+  fullyLoaded,
+}) {
+  // An inexact (lower-bound) total moves without telling us anything about loaded rows.
+  if (!totalExact || loadedCount > FINISHED_RECONCILE_LIMIT) return false;
+  if (fullyLoaded && loadedCount + freshCount !== nextTotal) return true;
+  return previousTotal !== null && nextTotal !== previousTotal
+    && nextTotal - previousTotal !== freshCount;
+}
+
 export function taskPanel(context) {
   const lanes = byId("task-lanes");
   const status = byId("task-status");
@@ -70,6 +90,21 @@ export function taskPanel(context) {
   let busy = false;
   let pending = false;
   let nextPoll = 0;
+  let finishedItems = [];
+  let finishedCursor = null;
+  let finishedPaged = false;
+  let finishedTotal = null;
+  let finishedTotalExact = true;
+  let loadingMore = false;
+
+  function clearFinishedState() {
+    finishedItems = [];
+    finishedCursor = null;
+    finishedPaged = false;
+    finishedTotal = null;
+    finishedTotalExact = true;
+    loadingMore = false;
+  }
 
   function reset() {
     sequence++;
@@ -80,6 +115,7 @@ export function taskPanel(context) {
     busy = false;
     pending = false;
     nextPoll = 0;
+    clearFinishedState();
     delete lanes.dataset.stale;
     selectedLane = "Available";
     expanded.clear();
@@ -88,11 +124,291 @@ export function taskPanel(context) {
     status.textContent = "";
   }
 
+  function finishedHeading() {
+    const count = finishedTotal ?? finishedItems.length;
+    return "Finished (" + count + (finishedTotalExact === false ? "+" : "") + ")";
+  }
+
+  function validCursor(value) {
+    return typeof value === "string" && /^[1-9][0-9]*$/.test(value);
+  }
+
+  function extractFinishedCursor(result) {
+    if (result.next_before !== null && result.next_before !== undefined) {
+      return {kind: "before", value: result.next_before};
+    }
+    if (result.next_after !== null && result.next_after !== undefined) {
+      return {kind: "after", value: result.next_after};
+    }
+    return null;
+  }
+
+  async function loadMoreFinished(list) {
+    if (!finished || !finishedCursor || loadingMore || pending || !context.active()) return;
+    const room = context.room();
+    const request = sequence;
+    const cursor = finishedCursor;
+    loadingMore = true;
+    try {
+      const params = cursor.kind === "before"
+        ? {room, status: "finished", order: "desc", before: cursor.value, limit: 50}
+        : {room, status: "finished", after: cursor.value, limit: 50};
+      const result = await context.request("/api/tasks", params);
+      if (request !== sequence || room !== context.room() || !context.active() || !finished) return;
+      if (result.state !== "ready") {
+        lanes.dataset.stale = "true";
+        status.textContent = "Showing last loaded tasks · Refresh delayed";
+        return;
+      }
+      const next = cursor.kind === "before" ? result.next_before : result.next_after;
+      if (next !== null && next !== undefined) {
+        if (!validCursor(next)) {
+          lanes.dataset.stale = "true";
+          status.textContent = "Showing last loaded tasks · Refresh delayed";
+          return;
+        }
+        const monotonic = cursor.kind === "before"
+          ? BigInt(next) < BigInt(cursor.value)
+          : BigInt(next) > BigInt(cursor.value);
+        if (!monotonic) {
+          lanes.dataset.stale = "true";
+          status.textContent = "Showing last loaded tasks · Refresh delayed";
+          return;
+        }
+      }
+      const seen = new Set(finishedItems.map((task) => task.task_id));
+      const added = [];
+      for (const task of result.tasks) {
+        if (!seen.has(task.task_id)) {
+          seen.add(task.task_id);
+          finishedItems.push(task);
+          added.push(task);
+        }
+      }
+      finishedPaged = true;
+      finishedCursor = next !== null && next !== undefined ? {kind: cursor.kind, value: next} : null;
+      if (finishedTotalExact === false) {
+        if (finishedTotal === null || finishedItems.length > finishedTotal) {
+          finishedTotal = finishedItems.length;
+        }
+        if (finishedCursor === null) {
+          finishedTotalExact = true;
+          finishedTotal = finishedItems.length;
+        }
+      }
+      if (list.isConnected) {
+        for (const task of added) list.append(card(task, "Finished"));
+        const heading = list.parentElement?.querySelector("h3");
+        if (heading) heading.textContent = finishedHeading();
+      }
+    } catch {
+      if (request === sequence && room === context.room() && context.active() && finished) {
+        lanes.dataset.stale = "true";
+        status.textContent = "Showing last loaded tasks · Refresh delayed";
+      }
+    } finally {
+      // Always release the flag: a refresh that bumped `sequence` must not strand paging.
+      loadingMore = false;
+    }
+  }
+
+  async function refreshFinished({force = false, revalidate = false} = {}) {
+    const room = context.room();
+    const request = ++sequence;
+    pending = true;
+    if (!signature && !busy) status.textContent = "Loading tasks…";
+    let result;
+    let problem;
+    try {
+      result = await context.request("/api/tasks", {
+        room, status: "finished", order: "desc", limit: 50,
+      });
+      if (request !== sequence || room !== context.room() || !context.active()) return;
+      if (revalidate && result.cached) {
+        problem = "unavailable";
+      } else if (result.state !== "ready") {
+        problem = result.state;
+      }
+    } catch (error) {
+      problem = error.message === "connection" || error.message === "connection_changed"
+        ? "unavailable" : "unauthorized";
+    } finally {
+      if (request === sequence) pending = false;
+    }
+    if (request !== sequence || room !== context.room() || !context.active()) return;
+    nextPoll = context.readOnly?.() ? 0 : performance.now() + 500;
+    if (problem === "unavailable" && signature) {
+      lanes.dataset.stale = "true";
+      status.textContent = "Showing last loaded tasks · Refresh delayed";
+      return false;
+    }
+    delete lanes.dataset.stale;
+    if (problem) {
+      lanes.replaceChildren();
+      signature = "";
+      complete = false;
+      clearFinishedState();
+      status.textContent = problem === "board_ack_required"
+        ? errors[problem] : "Room tasks are unavailable to your current sessions.";
+      return problem !== "unavailable";
+    }
+    if (!busy) status.textContent = "";
+    const page1 = Array.from(new Map(result.tasks.map((task) => [task.task_id, task])).values());
+    const page1Cursor = extractFinishedCursor(result);
+    if (page1Cursor !== null && !validCursor(page1Cursor.value)) {
+      if (signature) {
+        lanes.dataset.stale = "true";
+        status.textContent = "Showing last loaded tasks · Refresh delayed";
+        return false;
+      }
+    }
+    const previousTotal = finishedTotal;
+    const previousCount = finishedItems.length;
+    const wasFullyLoaded = finishedCursor === null;
+    finishedTotal = typeof result.total_count === "number" ? result.total_count : page1.length;
+    finishedTotalExact = result.total_count_exact !== false;
+    const existingList = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
+    let reloadPaged = false;
+    if (finishedPaged && existingList && finishedItems.length) {
+      // Page 1 is authoritative for its own number range: reconcile the loaded rows in that
+      // range (fresh, changed and removed tasks) whatever the total says, and keep every
+      // loaded row below it.
+      const number = (task) => Number(task.task_number);
+      const desc = page1Cursor === null || page1Cursor.kind === "before";
+      const page1Ids = new Set(page1.map((task) => task.task_id));
+      const bound = page1.length ? number(page1[page1.length - 1]) : NaN;
+      const covered = (task) => page1Cursor === null
+        || (Number.isFinite(bound) && (desc ? number(task) >= bound : number(task) <= bound));
+      const oldById = new Map(finishedItems.map((task) => [task.task_id, task]));
+      const removed = new Set(
+        finishedItems.filter((task) => covered(task) && !page1Ids.has(task.task_id)),
+      );
+      const fresh = page1.filter((task) => !oldById.has(task.task_id));
+      const page1ById = new Map(page1.map((task) => [task.task_id, task]));
+      const model = [
+        ...fresh,
+        ...finishedItems
+          .filter((task) => !removed.has(task))
+          .map((task) => page1ById.get(task.task_id) ?? task),
+      ].sort((a, b) => (desc ? number(b) - number(a) : number(a) - number(b)));
+      reloadPaged = shouldReloadFinished({
+        previousTotal,
+        nextTotal: finishedTotal,
+        totalExact: finishedTotalExact,
+        loadedCount: previousCount,
+        freshCount: fresh.length - removed.size,
+        fullyLoaded: wasFullyLoaded,
+      });
+      if (!reloadPaged) {
+        const oldTop = number(finishedItems[0]);
+        finishedItems = model;
+        if (finishedTotalExact === false && finishedItems.length > finishedTotal) {
+          finishedTotal = finishedItems.length;
+        }
+        if (!model.length) {
+          paint(finishedItems, true);
+        } else {
+          // Reuse unchanged cards and rebuild only fresh or changed ones, so a refresh never
+          // rebuilds the whole loaded list.
+          const nodes = new Map();
+          for (const child of Array.from(existingList.children)) {
+            const key = child.querySelector?.("[data-task-key]")?.dataset.taskKey;
+            if (key?.startsWith("Finished:")) nodes.set(key.slice("Finished:".length), child);
+          }
+          const nextNodes = model.map((task) => {
+            const node = nodes.get(task.task_id);
+            const old = oldById.get(task.task_id);
+            return node && old && JSON.stringify(old) === JSON.stringify(task)
+              ? node
+              : card(task, "Finished");
+          });
+          const current = Array.from(existingList.children);
+          if (nextNodes.length !== current.length || nextNodes.some((node, i) => node !== current[i])) {
+            const previousScroll = existingList.scrollTop;
+            const previousHeight = existingList.scrollHeight;
+            // Only rows added above the old top shift the content under the viewport.
+            const prependOnly = !removed.size
+              && fresh.every((task) => (desc ? number(task) > oldTop : number(task) < oldTop));
+            existingList.replaceChildren(...nextNodes);
+            existingList.scrollTop = prependOnly && previousScroll > 0
+              ? previousScroll + (existingList.scrollHeight - previousHeight)
+              : previousScroll;
+          }
+        }
+        const heading = existingList.parentElement?.querySelector("h3");
+        if (heading) heading.textContent = finishedHeading();
+        complete = true;
+        return true;
+      }
+    }
+    let items = page1;
+    let cursor = page1Cursor;
+    let paged = false;
+    if (reloadPaged && cursor !== null) {
+      const seen = new Set(items.map((task) => task.task_id));
+      const target = wasFullyLoaded && finishedTotalExact
+        ? Math.max(previousCount, finishedTotal)
+        : previousCount;
+      let pages = 1;
+      pending = true;
+      try {
+        while (cursor !== null && items.length < target && pages < 20) {
+          const params = cursor.kind === "before"
+            ? {room, status: "finished", order: "desc", before: cursor.value, limit: 50}
+            : {room, status: "finished", after: cursor.value, limit: 50};
+          const pageResult = await context.request("/api/tasks", params);
+          if (request !== sequence || room !== context.room() || !context.active() || !finished) {
+            return;
+          }
+          if (pageResult.state !== "ready") break;
+          const next = cursor.kind === "before" ? pageResult.next_before : pageResult.next_after;
+          if (next !== null && next !== undefined) {
+            if (!validCursor(next)) break;
+            const monotonic = cursor.kind === "before"
+              ? BigInt(next) < BigInt(cursor.value)
+              : BigInt(next) > BigInt(cursor.value);
+            if (!monotonic) break;
+          }
+          for (const task of pageResult.tasks) {
+            if (!seen.has(task.task_id)) {
+              seen.add(task.task_id);
+              items.push(task);
+            }
+          }
+          paged = true;
+          pages++;
+          cursor = next !== null && next !== undefined ? {kind: cursor.kind, value: next} : null;
+        }
+      } catch {
+        // Keep the consistent prefix reloaded so far; the user can scroll for more.
+      } finally {
+        if (request === sequence) pending = false;
+      }
+      if (request !== sequence || room !== context.room() || !context.active() || !finished) {
+        return;
+      }
+    }
+    finishedItems = items;
+    finishedCursor = cursor;
+    finishedPaged = paged;
+    if (finishedTotalExact === false) {
+      if (finishedItems.length > finishedTotal) finishedTotal = finishedItems.length;
+      if (finishedCursor === null) {
+        finishedTotalExact = true;
+        finishedTotal = finishedItems.length;
+      }
+    }
+    paint(finishedItems, force);
+    complete = true;
+    return true;
+  }
+
   async function refresh({force = false, revalidate = false, background = false} = {}) {
     if (!context.active() || (!force && (busy || pending || (background && performance.now() < nextPoll)
         || document.activeElement?.matches("#task-board textarea")))) return;
+    if (finished) return refreshFinished({force, revalidate});
     const room = context.room();
-    const view = finished ? "finished" : "open";
+    const view = "open";
     const request = ++sequence;
     pending = true;
     if (!signature && !busy) status.textContent = "Loading tasks…";
@@ -162,7 +478,9 @@ export function taskPanel(context) {
     const actor = context.actor();
     const sessions = context.sessions();
     const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
-    const key = JSON.stringify([finished, actor?.id, actor?.member_id, sessionMembers, data]);
+    const key = JSON.stringify([
+      finished, finishedTotal, finishedTotalExact, actor?.id, actor?.member_id, sessionMembers, data,
+    ]);
     if (key === signature && !force) return;
     signature = key;
     render(data, sessions, actor);
@@ -172,6 +490,7 @@ export function taskPanel(context) {
     lanes.replaceChildren();
     signature = "";
     complete = false;
+    clearFinishedState();
     status.textContent = "";
     return refresh({force: true, revalidate});
   }
@@ -220,7 +539,15 @@ export function taskPanel(context) {
         for (const task of tasks) list.append(card(task, name));
       }
       if (!tasks.length) list.append(element("p", "No tasks", "muted"));
-      lane.append(element("h3", name + " (" + tasks.length + ")"), list);
+      if (name === "Finished") {
+        list.addEventListener("scroll", () => {
+          if (list.scrollHeight - list.scrollTop - list.clientHeight < 200) {
+            loadMoreFinished(list);
+          }
+        });
+      }
+      const titleText = name === "Finished" ? finishedHeading() : name + " (" + tasks.length + ")";
+      lane.append(element("h3", titleText), list);
       return lane;
     }));
     showLane();
@@ -416,6 +743,7 @@ export function taskPanel(context) {
     finished = !finished;
     signature = "";
     complete = false;
+    clearFinishedState();
     lanes.replaceChildren();
     archive.setAttribute("aria-pressed", String(finished));
     refresh({force: true});

@@ -1646,10 +1646,14 @@ class Gateway:
             token: _Bearer,
             room_id: _Identifier,
             status: Literal["open", "finished"] | None = None,
-            after: _After = 0,
+            order: Literal["asc", "desc"] = "asc",
+            after: _After | None = None,
+            before: _Before | None = None,
             limit: _Limit = 50,
         ) -> dict:
-            return collaboration.list_tasks(token, room_id, status, after, limit)
+            return collaboration.list_tasks(
+                token, room_id, status, after, limit, order=order, before=before
+            )
 
         @app.get(
             "/v1/rooms/{room_id}/tasks/{task_id}",

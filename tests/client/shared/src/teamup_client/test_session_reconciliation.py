@@ -530,7 +530,7 @@ def test_console_reads_remain_retryable_across_member_verification_failure(
                 assert await reader.room_members(session.id, room) == {"state": "unavailable", "members": []}
                 assert await reader.room_board(session.id, room) == {"state": "unavailable"}
                 assert await reader.tasks(room, "open", 0) == {
-                    "state": "unavailable", "tasks": [], "next_after": None,
+                    "state": "unavailable", "tasks": [], "next_after": None, "next_before": None,
                 }
                 assert await reader.room("other-session", room) == {"state": "not_found"}
                 if reconfirmed:
@@ -541,7 +541,9 @@ def test_console_reads_remain_retryable_across_member_verification_failure(
                 server.release.set()
                 delayed, delayed_tasks = await asyncio.gather(pending, pending_tasks)
             assert delayed == {"state": "unavailable"}
-            assert delayed_tasks == {"state": "unavailable", "tasks": [], "next_after": None}
+            assert delayed_tasks == {
+                "state": "unavailable", "tasks": [], "next_after": None, "next_before": None,
+            }
             server.failing = False
             if owner_id is None:
                 server.member_id = REPLACEMENT
@@ -647,9 +649,20 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
             visible_tasks = []
             if expected == "ready":
                 visible_tasks.append({**task, "task_number": "1", "visible_to": [sessions[-1].id]})
-            assert await reader.tasks(room, "open", 0) == {
-                "state": expected, "tasks": visible_tasks, "next_after": None,
-            }
+            expected_payload = (
+                {
+                    "state": expected,
+                    "tasks": visible_tasks,
+                    "next_after": None,
+                    "next_before": None,
+                    "total_count": len(visible_tasks),
+                    "total_count_exact": True,
+                    "freshness": "live",
+                }
+                if expected == "ready"
+                else {"state": expected, "tasks": [], "next_after": None, "next_before": None}
+            )
+            assert await reader.tasks(room, "open", 0) == expected_payload
             first = frozenset(session.id for session in sessions[:1])
             for prior_readers, state in (
                 (first, first_reader_state),
@@ -658,9 +671,20 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
                 (first | {"removed-reader"},
                  first_reader_state if first_reader_state in {"ready", "not_registered"} else "not_found"),
             ):
-                assert await reader.tasks(room, "open", 0, prior_readers=prior_readers) == {
-                    "state": state, "tasks": visible_tasks, "next_after": None,
-                }
+                prior_payload = (
+                    {
+                        "state": state,
+                        "tasks": visible_tasks,
+                        "next_after": None,
+                        "next_before": None,
+                        "total_count": len(visible_tasks),
+                        "total_count_exact": True,
+                        "freshness": "live",
+                    }
+                    if state == "ready"
+                    else {"state": state, "tasks": [], "next_after": None, "next_before": None}
+                )
+                assert await reader.tasks(room, "open", 0, prior_readers=prior_readers) == prior_payload
             assert coordinator.console_bindings_pending() is workspace_waits
             for session, member_error in zip(sessions, member_errors, strict=True):
                 saved = {"sessions": [{"id": session.id, "state": "ready", "member_id": MEMBER}]}
@@ -704,7 +728,9 @@ def test_reconfirmed_room_reader_can_retry_after_an_outsiders_inflight_task_read
         await asyncio.wait_for(started.wait(), 1)
         sessions.append(ConsoleSession("prior-reader", "codex", "Reconnected", "member-token"))
         release.set()
-        assert await result == {"state": "unavailable", "tasks": [], "next_after": None}
+        assert await result == {
+            "state": "unavailable", "tasks": [], "next_after": None, "next_before": None,
+        }
 
     asyncio.run(scenario())
 

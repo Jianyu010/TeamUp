@@ -61,12 +61,12 @@ class ConfirmedRoomBinding(Protocol):
     def account_id(self) -> str: ...
 
 
-async def room_sync_generation(read: RoomRead) -> str | None:
+async def room_sync_capabilities(read: RoomRead) -> tuple[str | None, bool]:
     try:
         result = await read("/sync/capabilities", None)
     except ClientError as error:
         if error.code == "not_found":
-            return None
+            return None, False
         raise
     generation = result.get("server_generation")
     if (
@@ -75,6 +75,11 @@ async def room_sync_generation(read: RoomRead) -> str | None:
         or not is_string(generation)
     ):
         raise unavailable()
+    return generation, result.get("task_paging") is True
+
+
+async def room_sync_generation(read: RoomRead) -> str | None:
+    generation, _ = await room_sync_capabilities(read)
     return generation
 
 
@@ -139,6 +144,19 @@ class RoomHistoryScope:
 class RoomHistoryPage:
     messages: list[dict]
     has_older: bool
+
+
+@dataclass(frozen=True)
+class RoomTaskProjection:
+    scope: RoomScope
+    revision: str
+    board_version: int
+    tasks: list[dict]
+    has_more_open: bool
+    has_more_finished: bool
+    window_floor_open: int | None
+    window_floor_finished: int | None
+    task_counts: dict[str, int] | None
 
 
 def _identity(binding: ConfirmedRoomBinding) -> tuple[str, str, str]:
@@ -247,7 +265,7 @@ def _message_window(records: Iterable[RoomChange]) -> list[dict]:
     return [dict(row.record) for row in messages if row.record is not None]
 
 
-def _coverage(response: dict) -> dict[str, bool]:
+def _coverage(response: dict) -> tuple[dict[str, bool], dict[str, object]]:
     entries = response.get("coverage")
     if not isinstance(entries, dict):
         raise unavailable()
@@ -257,7 +275,40 @@ def _coverage(response: dict) -> dict[str, bool]:
         if not isinstance(entry, dict) or type(entry.get(flag)) is not bool:
             raise unavailable()
         flags[collection] = entry[flag]
-    return flags
+    tasks_entry = entries["tasks"]
+    has_more_open = tasks_entry.get("has_more_open")
+    has_more_finished = tasks_entry.get("has_more_finished")
+    status_aware = type(has_more_open) is bool and type(has_more_finished) is bool
+    floor_open = tasks_entry.get("window_floor_open")
+    floor_finished = tasks_entry.get("window_floor_finished")
+    if floor_open is not None and not is_integer(floor_open, 1):
+        raise unavailable()
+    if floor_finished is not None and not is_integer(floor_finished, 1):
+        raise unavailable()
+    task_coverage: dict[str, object] = {
+        "status_aware": status_aware,
+        "has_more_open": has_more_open if status_aware else flags["tasks"],
+        "has_more_finished": has_more_finished if status_aware else flags["tasks"],
+        "window_floor_open": floor_open if status_aware else None,
+        "window_floor_finished": floor_finished if status_aware else None,
+    }
+    return flags, task_coverage
+
+
+def _parse_task_counts(response: dict) -> dict[str, int] | None:
+    if "task_counts" not in response or response["task_counts"] is None:
+        return None
+    counts = response["task_counts"]
+    if not isinstance(counts, dict):
+        raise unavailable()
+    keys = ("open", "finished", "open_unaddressed", "finished_unaddressed")
+    parsed: dict[str, int] = {}
+    for key in keys:
+        value = counts.get(key)
+        if not isinstance(value, int) or not is_integer(value, 0):
+            raise unavailable()
+        parsed[key] = value
+    return parsed
 
 
 def _page_records(
@@ -272,17 +323,45 @@ def _page_records(
     if not isinstance(values, list):
         raise unavailable()
     old_metadata = _metadata(previous)
-    flags = _coverage(response) if baseline else dict(old_metadata["coverage"])
+    if baseline:
+        flags, task_cov = _coverage(response)
+    else:
+        flags = dict(old_metadata["coverage"])
+        stored_tc = old_metadata.get("task_coverage")
+        if isinstance(stored_tc, dict):
+            task_cov = dict(stored_tc)
+        else:
+            task_cov = {
+                "status_aware": False,
+                "has_more_open": flags["tasks"],
+                "has_more_finished": flags["tasks"],
+                "window_floor_open": None,
+                "window_floor_finished": None,
+            }
+    status_aware = bool(task_cov.get("status_aware"))
+    parsed_counts = _parse_task_counts(response)
+    has_task_changes = any(
+        isinstance(change, dict) and change.get("collection") == "tasks"
+        for change in values
+    )
+    task_counts = (
+        parsed_counts
+        if parsed_counts is not None
+        else (None if baseline or has_task_changes else old_metadata.get("task_counts"))
+    )
     rows = (
         {}
         if baseline
         else {(row.collection, row.entity_id): row for row in previous.records}
     )
+    bounded_collections = (
+        ("messages", "roster") if status_aware else tuple(WINDOW_FLAGS)
+    )
     boundaries = {
         collection: max(
             _window_order(row) for row in rows.values() if row.collection == collection
         )
-        for collection in WINDOW_FLAGS
+        for collection in bounded_collections
         if not baseline and flags[collection]
     }
     for value in values:
@@ -299,7 +378,7 @@ def _page_records(
     if not all((collection, scope.room_id) in rows for collection in ("room", "board")):
         raise unavailable()
     partial = False
-    for collection in WINDOW_FLAGS:
+    for collection in bounded_collections:
         window = [row for row in rows.values() if row.collection == collection]
         if len(window) > WINDOW:
             window.sort(key=_window_order)
@@ -307,6 +386,64 @@ def _page_records(
                 del rows[(row.collection, row.entity_id)]
             flags[collection] = True
         partial |= flags[collection] and len(window) < WINDOW
+    if status_aware:
+        for task_status, more_key, floor_key in (
+            ("open", "has_more_open", "window_floor_open"),
+            ("finished", "has_more_finished", "window_floor_finished"),
+        ):
+            s_more = bool(task_cov[more_key])
+            s_floor = task_cov[floor_key]
+            assert s_floor is None or isinstance(s_floor, int)
+            window = [
+                row
+                for row in rows.values()
+                if row.collection == "tasks"
+                and row.record is not None
+                and row.record.get("status") == task_status
+            ]
+            if not baseline and s_more and s_floor is not None:
+                kept = []
+                for row in window:
+                    assert row.record is not None
+                    number = row.record["task_number"]
+                    assert isinstance(number, int)
+                    if number < s_floor:
+                        del rows[(row.collection, row.entity_id)]
+                    else:
+                        kept.append(row)
+                window = kept
+            if len(window) > WINDOW:
+                window.sort(key=_window_order)
+                for row in window[WINDOW:]:
+                    del rows[(row.collection, row.entity_id)]
+                window = window[:WINDOW]
+                s_more = True
+                s_floor = min(
+                    row.record["task_number"]
+                    for row in window
+                    if row.record is not None and isinstance(row.record["task_number"], int)
+                )
+            elif not s_more:
+                s_floor = (
+                    min(
+                        row.record["task_number"]
+                        for row in window
+                        if row.record is not None
+                        and isinstance(row.record["task_number"], int)
+                    )
+                    if window
+                    else None
+                )
+            elif baseline and s_floor is None and window:
+                s_floor = min(
+                    row.record["task_number"]
+                    for row in window
+                    if row.record is not None and isinstance(row.record["task_number"], int)
+                )
+            task_cov[more_key] = s_more
+            task_cov[floor_key] = s_floor
+            partial |= s_more and len(window) < WINDOW
+        flags["tasks"] = bool(task_cov["has_more_open"]) or bool(task_cov["has_more_finished"])
     if partial and baseline:
         raise unavailable()
     expiry = response.get("expired_through_message_id")
@@ -318,6 +455,9 @@ def _page_records(
         *METADATA,
         {
             "coverage": flags,
+            "task_coverage": task_cov,
+            "task_counts": task_counts,
+            "at_head": response.get("has_more") is False,
             "board_version": version,
             "partial": partial,
             "expiry_reported": expiry is not None
@@ -346,6 +486,7 @@ class RoomSync:
         self._validated: dict[tuple[str, str], RoomHistoryScope] = {}
         self._generation_reads = 0
         self._generations: dict[str, tuple[int, str | None]] = {}
+        self._task_paging: dict[tuple[str, str], bool] = {}
 
     @asynccontextmanager
     async def open(
@@ -413,7 +554,7 @@ class RoomSync:
     async def observe_generation(self, access: RoomAccess, read: RoomRead) -> str | None:
         self._generation_reads += 1
         sequence = self._generation_reads
-        generation = await room_sync_generation(read)
+        generation, task_paging = await room_sync_capabilities(read)
         access.check()
         profile = access.binding.server_profile
         observed = self._generations.get(profile)
@@ -423,13 +564,106 @@ class RoomSync:
             return generation
         self._generations[profile] = sequence, generation
         if observed is None or observed[1] != generation:
+            for key in tuple(self._task_paging):
+                if key[0] == profile:
+                    del self._task_paging[key]
             self._store.invalidate_other_generations(profile, generation)
             for key, stamp in tuple(self._validated.items()):
                 if stamp.scope.server_profile == profile:
                     del self._validated[key]
             if observed is not None:
                 self._notify_invalidation(None, None)
+        if generation is not None and self._task_paging.get((profile, generation)) is not False:
+            self._task_paging[(profile, generation)] = task_paging
         return generation
+
+    def task_paging_supported(self, server_profile: str) -> bool | None:
+        observed = self._generations.get(server_profile)
+        if observed is None or observed[1] is None:
+            return None
+        return self._task_paging.get((server_profile, observed[1]))
+
+    def downgrade_task_paging(self, server_profile: str) -> None:
+        observed = self._generations.get(server_profile)
+        if observed is not None and observed[1] is not None:
+            self._task_paging[(server_profile, observed[1])] = False
+
+    def _profile_for_session(self, session: str) -> str | None:
+        binding = self._reader_bindings.get(session)
+        if binding is not None:
+            return binding.server_profile
+        if len(self._generations) == 1:
+            return next(iter(self._generations))
+        return None
+
+    def task_paging_scope_for_session(self, session: str) -> tuple[str, str | None] | None:
+        profile = self._profile_for_session(session)
+        if profile is None:
+            return None
+        observed = self._generations.get(profile)
+        return (profile, None if observed is None else observed[1])
+
+    def task_paging_for_session(self, session: str) -> bool | None:
+        profile = self._profile_for_session(session)
+        return None if profile is None else self.task_paging_supported(profile)
+
+    def downgrade_task_paging_for_session(self, session: str) -> None:
+        profile = self._profile_for_session(session)
+        if profile is not None:
+            self.downgrade_task_paging(profile)
+
+    def read_tasks(
+        self,
+        session: str,
+        room_id: str,
+        *,
+        status: str | None = None,
+        membership_id: str | None = None,
+        board_version: int | None = None,
+        member_id: str | None = None,
+    ) -> RoomTaskProjection | None:
+        stamp = self._validated.get((session, room_id))
+        if (
+            stamp is None
+            or (membership_id is not None and stamp.scope.membership_id != membership_id)
+            or (board_version is not None and stamp.board_version != board_version)
+            or (member_id is not None and stamp.scope.member_id != member_id)
+            or not self.history_scope_current(stamp)
+        ):
+            return None
+        projection = self._store.load(stamp.scope)
+        if projection is None or projection.revision != stamp.revision:
+            return None
+        metadata = _metadata(projection)
+        if metadata.get("board_version") != stamp.board_version or metadata.get("partial"):
+            return None
+        task_cov = metadata.get("task_coverage")
+        if not isinstance(task_cov, dict) or not task_cov.get("status_aware"):
+            return None
+        tasks = [
+            dict(row.record)
+            for row in projection.records
+            if row.collection == "tasks"
+            and row.record is not None
+            and (status is None or row.record.get("status") == status)
+        ]
+        counts = (
+            dict(metadata["task_counts"])
+            if metadata.get("at_head") is True
+            and isinstance(metadata.get("task_counts"), dict)
+            else None
+        )
+        return RoomTaskProjection(
+            scope=stamp.scope,
+            revision=stamp.revision,
+            board_version=stamp.board_version,
+            tasks=tasks,
+            has_more_open=bool(task_cov["has_more_open"]),
+            has_more_finished=bool(task_cov["has_more_finished"]),
+            window_floor_open=task_cov.get("window_floor_open"),
+            window_floor_finished=task_cov.get("window_floor_finished"),
+            task_counts=counts,
+        )
 
     def _generation_current(self, scope: RoomScope) -> bool:
         return self.generation_current(scope.server_profile, scope.server_generation)
