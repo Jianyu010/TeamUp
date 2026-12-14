@@ -165,7 +165,7 @@ def _linked_room_fields(room: dict) -> dict:
     return {field: room[field] for field in ("parent_room_id", "created_at", "expires_at") if field in room}
 
 
-_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing")
+_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
 
 
 def _valid_reachability(value: object) -> bool:

@@ -6936,7 +6936,8 @@
             "disabled",
             "no_driver",
             "restricted",
-            "failing"
+            "failing",
+            "polling"
           ],
           "title": "State",
           "type": "string"

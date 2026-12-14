@@ -22,7 +22,8 @@ export function leadershipRank(role) {
 export function deafReason(reachability, roomId) {
   if (!reachability || typeof reachability !== "object") return null;
   if (Object.hasOwn(deafReasons, reachability.state)) return deafReasons[reachability.state];
-  if (reachability.state === "ready" && typeof roomId === "string" && Array.isArray(reachability.rooms) &&
+  // A polling member is reachable too (member-liveness.md#client-report).
+  if ((reachability.state === "ready" || reachability.state === "polling") && typeof roomId === "string" && Array.isArray(reachability.rooms) &&
       !reachability.rooms.some((room) => String(room).toLowerCase() === roomId.toLowerCase())) {
     return roomExcluded;
   }

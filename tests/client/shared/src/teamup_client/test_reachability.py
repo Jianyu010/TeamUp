@@ -10,6 +10,8 @@ from teamup_client._config import Binding, owner_key
 from teamup_client._notices import open_store
 from teamup_client._reachability import (
     FAILURE_WINDOW_SECONDS,
+    POLL_FRESH_SECONDS,
+    POLL_INSTRUCTION,
     ROOM_LIMIT,
     WakeOutcomes,
     reachability_report,
@@ -404,7 +406,7 @@ def test_connect_wake_without_a_room_grant_reports_the_blocker_not_plain_success
             await set_wake(console, [ROOM], [])
             receipt = await console.execute(BINDING.binding_key, "connect_wake", {})
             assert receipt["wake_readiness"] == {
-                "state": "ready", "rooms": [ROOM], "blocker": None, "action": None,
+                "state": "ready", "rooms": [ROOM], "blocker": None, "action": None, "poll": None,
             }
 
             await console.execute(BINDING.binding_key, "release_wake", {})
@@ -424,8 +426,12 @@ def test_wake_readiness_names_each_non_grant_blocker(state, blocker):
     readiness = wake_readiness(
         report(state, [ROOM]), wake_connected=True, permission={"rooms": [ROOM], "senders": []}
     )
+    poll = None
+    if state in ("no_driver", "failing"):
+        poll = {"interval_seconds": 60, "rooms": [ROOM], "instruction": POLL_INSTRUCTION}
     assert readiness == {
-        "state": state, "rooms": [ROOM], "blocker": blocker, "action": BLOCKER_ACTIONS[blocker],
+        "state": state, "rooms": [ROOM], "blocker": blocker,
+        "action": BLOCKER_ACTIONS[blocker], "poll": poll,
     }
 
 
@@ -436,3 +442,287 @@ def test_wake_flag_off_is_the_blocker_even_if_a_report_reads_ready():
     assert readiness["blocker"] == "wake_disconnected"
     # Review F8: `blocker` is null exactly when `state` is `ready`.
     assert readiness["state"] == "disabled"
+
+
+# Poll fallback (#341, mcp-client-v1.md#polling-when-wake-cannot-reach-the-harness).
+
+
+@pytest.mark.parametrize("state", ["no_driver", "failing"])
+def test_a_harness_that_cannot_be_woken_gets_a_poll_instruction(state):
+    from teamup_client._reachability import wake_readiness
+
+    idle = wake_readiness(report(state), wake_connected=True, permission=None)
+    assert idle["state"] == state and idle["blocker"] == state
+    assert idle["poll"]["interval_seconds"] == 60
+    for step in ("teamup_notifications", "wake_event_id", "teamup_binding_status"):
+        assert step in idle["poll"]["instruction"]
+    # While the Agent polls, the state says so and the blocker still names the cause.
+    polling = wake_readiness(report(state), wake_connected=True, permission=None, polling=True)
+    assert polling["state"] == "polling" and polling["blocker"] == state
+    assert polling["poll"] == idle["poll"]
+
+
+@pytest.mark.parametrize(
+    ("state", "connected", "permission"),
+    [
+        ("disabled", True, None),
+        ("disabled", True, {"rooms": [], "senders": []}),
+        ("restricted", True, {"rooms": [ROOM], "senders": [SENDER]}),
+        ("ready", False, None),
+        ("ready", True, None),
+    ],
+)
+def test_owner_and_agent_choices_never_ask_for_a_poll(state, connected, permission):
+    from teamup_client._reachability import wake_readiness, with_polling
+
+    readiness = wake_readiness(
+        report(state), wake_connected=connected, permission=permission, polling=True
+    )
+    assert readiness["poll"] is None
+    assert readiness["state"] != "polling"
+    assert with_polling(report(state), True) == report(state)
+
+
+def test_a_notifications_poll_makes_an_undriven_session_report_polling(tmp_path):
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            assert console.reachability(session) == report("no_driver")
+            session.reachability_changed.clear()
+            console.bindings.note_poll(session)
+            # A new poller is reported at once, not at the next heartbeat.
+            assert session.reachability_changed.is_set()
+            assert console.reachability(session) == report("polling")
+            readiness = console.bindings.wake_readiness(session)
+            assert (readiness["state"], readiness["blocker"]) == ("polling", "no_driver")
+            # Another poll inside the window changes nothing.
+            session.reachability_changed.clear()
+            console.bindings.note_poll(session)
+            assert not session.reachability_changed.is_set()
+            # An Agent that stops polling reverts after 120 seconds.
+            session.last_poll_at -= POLL_FRESH_SECONDS + 1
+            assert console.reachability(session) == report("no_driver")
+            # A woken session never reports polling, whatever the Agent reads.
+            console.bindings.note_poll(session)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert console.reachability(session) == report("ready")
+
+    asyncio.run(scenario())
+
+
+def test_a_sender_restricted_grant_never_gets_a_poll_instruction(tmp_path):
+    """#341 review F1: polling would read past the owner's sender restriction."""
+    from teamup_client._reachability import wake_readiness
+
+    restricted = {"rooms": [ROOM], "senders": [SENDER]}
+    readiness = wake_readiness(
+        report("no_driver", [ROOM]), wake_connected=True, permission=restricted, polling=True
+    )
+    assert readiness["blocker"] == "no_driver"
+    assert (readiness["state"], readiness["poll"]) == ("no_driver", None)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [SENDER])
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("no_driver", [ROOM])
+            assert console.bindings.wake_readiness(session)["poll"] is None
+
+    asyncio.run(scenario())
+
+
+def test_failing_does_not_age_out_while_the_agent_polls(tmp_path):
+    """#341 review F2: only a successful wake ends the failing poll fallback."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            for _ in range(3):
+                console._record_wake_outcome(session, "failed")
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("polling")
+            # The failures age out of the 30-minute window while the Agent keeps polling.
+            now = asyncio.get_running_loop().time()
+            session.wake_outcomes = WakeOutcomes()
+            for offset in (FAILURE_WINDOW_SECONDS + 30, FAILURE_WINDOW_SECONDS + 20, FAILURE_WINDOW_SECONDS + 10):
+                session.wake_outcomes.record(now - offset, "failed")
+            assert console.reachability(session) == report("polling")
+            assert console.bindings.wake_readiness(session)["poll"] is not None
+            # A successful wake ends the fallback.
+            console._record_wake_outcome(session, "delivered")
+            assert console.reachability(session) == report("ready")
+            assert console.bindings.wake_readiness(session)["poll"] is None
+
+    asyncio.run(scenario())
+
+
+def test_old_failures_do_not_start_a_poll_when_a_working_session_reads(tmp_path):
+    """#341 review F6: a read never turns aged-out failures into a poll or a filter."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            await set_wake(console, [ROOM], [])
+            now = asyncio.get_running_loop().time()
+            for offset in (FAILURE_WINDOW_SECONDS + 30, FAILURE_WINDOW_SECONDS + 20, FAILURE_WINDOW_SECONDS + 10):
+                session.wake_outcomes.record(now - offset, "failed")
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("ready", [ROOM])
+            assert console.bindings.wake_readiness(session)["poll"] is None
+            assert console.bindings.poll_rooms(session) is None
+
+    asyncio.run(scenario())
+
+def test_the_poll_keeps_the_owner_room_allowlist_and_says_when_to_stop():
+    """#341 review F3/F4: poll only in permitted rooms; stop once poll is null."""
+    from teamup_client._reachability import wake_readiness
+
+    scoped = wake_readiness(
+        report("no_driver", [ROOM]), wake_connected=True, permission={"rooms": [ROOM], "senders": []}
+    )
+    assert scoped["poll"]["rooms"] == [ROOM]
+    everywhere = wake_readiness(report("no_driver"), wake_connected=True, permission=None)
+    assert everywhere["poll"]["rooms"] is None
+    instruction = scoped["poll"]["instruction"]
+    assert "wake_readiness.poll.rooms" in instruction
+    assert "stop polling as soon as wake_readiness.poll is null" in instruction
+    # A release or revoke removes poll, which is the Agent's signal to stop.
+    released = wake_readiness(report("no_driver"), wake_connected=False, permission=None)
+    assert released["poll"] is None
+
+
+def test_a_polling_read_withholds_mentions_in_rooms_the_owner_excluded(tmp_path):
+    """#341: the Client, not the Agent, enforces the room allowlist on the poll path."""
+
+    def mention(event, room):
+        return {"event_id": event, "room_id": room, "sender_member_id": SENDER, "message_id": event}
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            for event, room in ((1, ROOM), (2, OTHER), (3, ROOM)):
+                console.delivery.enqueue_mention(session, mention(event, room), "")
+            # No driver, so the session polls under the owner's allowlist [ROOM].
+            rooms = console.bindings.poll_rooms(session)
+            assert rooms == {ROOM}
+            page = console.delivery.read_notifications(session, 0, 50, rooms=rooms)
+            assert [n["event_id"] for n in page["notifications"]] == [1, 3]
+            # The excluded mention is withheld, not lost: once wake works and no filter
+            # applies, a read from the poller's cursor still returns it.
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert console.bindings.poll_rooms(session) is None
+            page = console.delivery.read_notifications(session, 3, 50)
+            assert [n["event_id"] for n in page["notifications"]] == [2]
+
+        # Without a room allowlist the poll path is not filtered.
+        with open_store(tmp_path / "open.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            assert console.bindings.poll_rooms(session) is None
+
+    asyncio.run(scenario())
+
+
+
+def test_excluded_notices_never_starve_a_polling_read(tmp_path):
+    """#341 review F5: the room filter runs in the store query, not on a bounded fetch."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            for event in range(1, 602):
+                console.delivery.enqueue_mention(session, {
+                    "event_id": event, "room_id": ROOM if event == 601 else OTHER,
+                    "sender_member_id": SENDER, "message_id": event,
+                }, "")
+            rooms = console.bindings.poll_rooms(session)
+            page = console.delivery.read_notifications(session, 0, 50, rooms=rooms)
+            assert [n["event_id"] for n in page["notifications"]] == [601]
+            # Repeated polls from the new cursor do not stall on the withheld ones.
+            page = console.delivery.read_notifications(session, 601, 50, rooms=rooms)
+            assert page["notifications"] == []
+
+    asyncio.run(scenario())
+
+
+def test_withheld_rows_stay_bounded_while_a_session_keeps_polling(tmp_path, monkeypatch):
+    """#341 review F7: withholding is one store statement with a per-scope cap."""
+    from teamup_client import _notices
+
+    monkeypatch.setattr(_notices, "_WITHHELD_KEPT", 10)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            for event in range(1, 101):
+                console.delivery.enqueue_mention(session, {
+                    "event_id": event, "room_id": ROOM if event % 25 == 0 else OTHER,
+                    "sender_member_id": SENDER, "message_id": event,
+                }, "")
+            rooms = console.bindings.poll_rooms(session)
+            cursor = 0
+            while page := console.delivery.read_notifications(session, cursor, 50, rooms=rooms)["notifications"]:
+                assert {n["room_id"] for n in page} == {ROOM}
+                cursor = page[-1]["event_id"]
+            assert cursor == 100
+            withheld = notices._db.execute("SELECT COUNT(*) FROM withheld_notices").fetchone()[0]
+            assert withheld == 10
+            # The newest withheld notices are the ones an unfiltered read still lists.
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            page = console.delivery.read_notifications(session, cursor, 50)["notifications"]
+            assert [n["event_id"] for n in page] == list(range(90, 100))
+
+    asyncio.run(scenario())
+
+
+
+def test_the_withheld_cap_never_drops_a_genuine_late_arrival(tmp_path, monkeypatch):
+    """#341 review F8: only withheld rows are capped, never late_notices."""
+    from teamup_client import _notices
+
+    monkeypatch.setattr(_notices, "_WITHHELD_KEPT", 2)
+
+    def mention(event, room):
+        return {"event_id": event, "room_id": room, "sender_member_id": SENDER, "message_id": event}
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            console.delivery.enqueue_mention(session, mention(100, ROOM), "")
+            rooms = console.bindings.poll_rooms(session)
+            assert console.delivery.read_notifications(session, 0, 50, rooms=rooms)["notifications"]
+            # Event 50 arrives after a read passed it: a genuine late arrival in ROOM.
+            console.delivery.enqueue_mention(session, mention(50, ROOM), "")
+            for event in range(101, 111):
+                console.delivery.enqueue_mention(session, mention(event, OTHER), "")
+            console.delivery.enqueue_mention(session, mention(111, ROOM), "")
+            page = console.delivery.read_notifications(session, 100, 50, rooms=rooms)
+            assert [n["event_id"] for n in page["notifications"]] == [50, 111]
+            assert notices._db.execute("SELECT COUNT(*) FROM withheld_notices").fetchone()[0] == 2
+
+    asyncio.run(scenario())
+
+
+def test_a_read_that_changes_no_report_does_not_renew_the_heartbeat(tmp_path):
+    """#341 review F10: a sender-restricted session's reads never mark reachability changed."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [SENDER])
+            for _ in range(2):
+                session.reachability_changed.clear()
+                console.bindings.note_poll(session)
+                assert not session.reachability_changed.is_set()
+
+    asyncio.run(scenario())

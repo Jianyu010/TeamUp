@@ -400,10 +400,31 @@ class DeliveryManager:
             session.harness_changed.set()
 
     def read_notifications(
-        self, session: DeliverySession, after: int, limit: int, *, codex_thread: str | None = None,
+        self,
+        session: DeliverySession,
+        after: int,
+        limit: int,
+        *,
+        codex_thread: str | None = None,
+        rooms: frozenset[str] | None = None,
     ) -> dict:
+        """One page of the session's notices.
+
+        ``rooms`` is the owner's room allowlist while the session polls instead of
+        being woken (mcp-client-v1.md#polling-when-wake-cannot-reach-the-harness): room
+        notices outside it are withheld, not returned and not marked read.
+        """
         target = self._target(session)
-        notices = self._notices.page(target.scope, after, limit)
+        if rooms is None:
+            notices = self._notices.page(target.scope, after, limit)
+        else:
+            # Filtered in the store query, so excluded notices never crowd out allowed ones.
+            notices = self._notices.page(target.scope, after, limit, rooms=rooms)
+            if notices:
+                # Withheld notices the reader's cursor now passes stay readable later.
+                self._notices.withhold_outside(
+                    target.scope, after, notices[-1]["event_id"], rooms
+                )
         self._notices.mark_delivered(
             target.scope, [n["event_id"] for n in notices], after
         )
