@@ -837,14 +837,24 @@ class NoticeStore:
                 (scope, event_id),
             )
 
-    def page(self, scope, after, limit, late=True):
+    def page(self, scope, after, limit, late=True, *, rooms=None, outside=False, through=None):
         """Notices after the cursor, in event order.
 
         With `late`, the page also holds notices recorded behind an event that an
         earlier read already returned, so a reader that keeps a cursor sees them.
+        `rooms` keeps only notices without a room or in those rooms, filtered in the
+        query so excluded notices never use up `limit` (#341); with `outside` it keeps
+        only the notices in other rooms instead. `through` bounds the event IDs.
         """
         if after >= 2**63 - 1:
             return []
+        if rooms is None:
+            room_filter = "1"
+        else:
+            inside = "room_id IS NULL OR lower(room_id) IN (SELECT value FROM json_each(:rooms))"
+            room_filter = f"NOT ({inside})" if outside else f"({inside})"
+        if through is not None:
+            room_filter += " AND event_id <= :through"
         wanted = (
             "binding_scope = :scope AND (event_id > :after OR (:late AND event_id IN ("
             "SELECT event_id FROM late_notices WHERE binding_scope = :scope)))"
@@ -868,9 +878,12 @@ class NoticeStore:
                 UNION ALL
                 SELECT event_id, NULL, NULL, NULL, NULL, kind, payload
                 FROM local_notices WHERE {wanted}
-            ) ORDER BY event_id LIMIT :limit
+            ) WHERE {room_filter} ORDER BY event_id LIMIT :limit
             """,
-            {"scope": scope, "after": after, "late": int(late), "limit": limit},
+            {
+                "scope": scope, "after": after, "late": int(late), "limit": limit,
+                "rooms": json.dumps(sorted(rooms or ())), "through": through,
+            },
         )
         rows = []
         for event_id, room_id, dm_id, message_id, sender, kind, payload in cursor:

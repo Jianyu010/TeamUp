@@ -66,10 +66,6 @@ BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
 
 
-# A filtered page reads this many notices to fill the caller's page (#341).
-_FILTERED_FETCH = 500
-
-
 @dataclass
 class _ConcurrentHandling:
     """Handling receipts observed while the Server's unprocessed page was in transit."""
@@ -422,17 +418,15 @@ class DeliveryManager:
         if rooms is None:
             notices = self._notices.page(target.scope, after, limit)
         else:
-            fetched = self._notices.page(target.scope, after, _FILTERED_FETCH)
-            notices = [
-                n for n in fetched if n.get("room_id") is None or n["room_id"].lower() in rooms
-            ][:limit]
+            # Filtered in the store query, so excluded notices never crowd out allowed ones.
+            notices = self._notices.page(target.scope, after, limit, rooms=rooms)
             if notices:
-                through = notices[-1]["event_id"]
                 # Withheld notices the reader's cursor now passes stay readable later.
-                self._notices.withhold(
-                    target.scope,
-                    [n["event_id"] for n in fetched if n not in notices and n["event_id"] < through],
+                skipped = self._notices.page(
+                    target.scope, after, 2**31, late=False, rooms=rooms, outside=True,
+                    through=notices[-1]["event_id"],
                 )
+                self._notices.withhold(target.scope, [n["event_id"] for n in skipped])
         self._notices.mark_delivered(
             target.scope, [n["event_id"] for n in notices], after
         )

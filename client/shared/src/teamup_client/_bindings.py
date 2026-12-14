@@ -95,6 +95,8 @@ class Session:
     wake_outcomes: WakeOutcomes = field(default_factory=WakeOutcomes)
     # Loop time of the Agent's last teamup_notifications call (poll fallback, #341).
     last_poll_at: float | None = None
+    # Set once wake failed within the window while the Agent polled (#341 review F6).
+    failing_latched: bool = False
     workers: list = field(default_factory=list)
     pending_bind: tuple[str, str] | None = field(default=None, repr=False)
     reconcile_hold: bool = False
@@ -1188,6 +1190,25 @@ class BindingManager:
             return None
         return frozenset(room.lower() for room in poll["rooms"])
 
+    def _failing(self, session: Session) -> bool:
+        """Recent wake failures, held while the Agent keeps polling until a wake succeeds.
+
+        Only failures seen within the 30-minute window during the poll latch: older
+        ones never make a working session fail just because it read its notifications.
+        """
+        now = asyncio.get_running_loop().time()
+        outcomes = session.wake_outcomes
+        if not self.polling(session):
+            session.failing_latched = False
+            return outcomes.failing(now)
+        if outcomes.failing(now):
+            session.failing_latched = True
+            return True
+        if session.failing_latched and outcomes.failing(now, sticky=True):
+            return True
+        session.failing_latched = False
+        return False
+
     def _permission(self, session: Session) -> dict | None:
         return self._notices.wake(
             *session.identity, server_url=self.state_profile, member_id=session.member_id
@@ -1217,9 +1238,7 @@ class BindingManager:
             default_enabled=self._notices.console_wake_enabled(),
             driver_attached=lease is not None
             and self._drivers.get(lease.kind) is not None,
-            failing=session.wake_outcomes.failing(
-                asyncio.get_running_loop().time(), sticky=self.polling(session)
-            ),
+            failing=self._failing(session),
         )
 
     def wake_readiness(self, session: Session) -> dict:

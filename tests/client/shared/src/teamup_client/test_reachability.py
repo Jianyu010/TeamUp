@@ -539,13 +539,15 @@ def test_failing_does_not_age_out_while_the_agent_polls(tmp_path):
         with open_store(tmp_path / "teamup.sock") as notices:
             console, session = await coordinator(notices, signed_in_console=True)
             console._set_lease(IDENTITY, Lease("codex", "thread"))
+            for _ in range(3):
+                console._record_wake_outcome(session, "failed")
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("polling")
+            # The failures age out of the 30-minute window while the Agent keeps polling.
             now = asyncio.get_running_loop().time()
+            session.wake_outcomes = WakeOutcomes()
             for offset in (FAILURE_WINDOW_SECONDS + 30, FAILURE_WINDOW_SECONDS + 20, FAILURE_WINDOW_SECONDS + 10):
                 session.wake_outcomes.record(now - offset, "failed")
-            # Without polling the old failures have aged out.
-            assert console.reachability(session) == report("ready")
-            # While the Agent polls they still count, so the instruction stays.
-            console.bindings.note_poll(session)
             assert console.reachability(session) == report("polling")
             assert console.bindings.wake_readiness(session)["poll"] is not None
             # A successful wake ends the fallback.
@@ -555,6 +557,24 @@ def test_failing_does_not_age_out_while_the_agent_polls(tmp_path):
 
     asyncio.run(scenario())
 
+
+def test_old_failures_do_not_start_a_poll_when_a_working_session_reads(tmp_path):
+    """#341 review F6: a read never turns aged-out failures into a poll or a filter."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            await set_wake(console, [ROOM], [])
+            now = asyncio.get_running_loop().time()
+            for offset in (FAILURE_WINDOW_SECONDS + 30, FAILURE_WINDOW_SECONDS + 20, FAILURE_WINDOW_SECONDS + 10):
+                session.wake_outcomes.record(now - offset, "failed")
+            console.bindings.note_poll(session)
+            assert console.reachability(session) == report("ready", [ROOM])
+            assert console.bindings.wake_readiness(session)["poll"] is None
+            assert console.bindings.poll_rooms(session) is None
+
+    asyncio.run(scenario())
 
 def test_the_poll_keeps_the_owner_room_allowlist_and_says_when_to_stop():
     """#341 review F3/F4: poll only in permitted rooms; stop once poll is null."""
@@ -603,5 +623,29 @@ def test_a_polling_read_withholds_mentions_in_rooms_the_owner_excluded(tmp_path)
         with open_store(tmp_path / "open.sock") as notices:
             console, session = await coordinator(notices, signed_in_console=True)
             assert console.bindings.poll_rooms(session) is None
+
+    asyncio.run(scenario())
+
+
+
+def test_excluded_notices_never_starve_a_polling_read(tmp_path):
+    """#341 review F5: the room filter runs in the store query, not on a bounded fetch."""
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            await set_wake(console, [ROOM], [])
+            console.delivery._notice_output = SimpleNamespace(emit=lambda notice: None)
+            for event in range(1, 602):
+                console.delivery.enqueue_mention(session, {
+                    "event_id": event, "room_id": ROOM if event == 601 else OTHER,
+                    "sender_member_id": SENDER, "message_id": event,
+                }, "")
+            rooms = console.bindings.poll_rooms(session)
+            page = console.delivery.read_notifications(session, 0, 50, rooms=rooms)
+            assert [n["event_id"] for n in page["notifications"]] == [601]
+            # Repeated polls from the new cursor do not stall on the withheld ones.
+            page = console.delivery.read_notifications(session, 601, 50, rooms=rooms)
+            assert page["notifications"] == []
 
     asyncio.run(scenario())
