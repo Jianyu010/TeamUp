@@ -24,6 +24,9 @@ from _focused_rooms import (
 from _stack import new_secret
 
 KEY = new_secret()
+# The one human account behind every member; FocusedServer swaps the legacy key for
+# that account's enrollment login token on entry, so its rooms have a trusted leader.
+KEYS = {"owner": KEY}
 GENERIC_TITLE = "Coordinate continuation of restricted work"
 CONFLICT = {409: {"conflict"}}
 ARCHIVED = {409: {"room_archived"}}
@@ -46,10 +49,10 @@ async def seed(api, clock, *, sentinels=(), lead=None):
     ``sentinels`` are child rooms created after it, each at a chosen clock time.
     With ``lead``, a control child comes first and its lease ends that much earlier.
     """
-    owner = await api.enroll(KEY, "Release Coordinator")
-    worker = await api.enroll(KEY, "Release Engineer")
-    observer = await api.enroll(KEY, "Release Observer")
-    stranger = await api.enroll(KEY, "Outsider")
+    owner = await api.enroll(KEYS["owner"], "Release Coordinator")
+    worker = await api.enroll(KEYS["owner"], "Release Engineer")
+    observer = await api.enroll(KEYS["owner"], "Release Observer")
+    stranger = await api.enroll(KEYS["owner"], "Outsider")
     parent = await api.call("POST", "/v1/rooms", owner.token, json={"name": "Release"})
     await api.acknowledge(room_path(parent), owner.token)
     await api.call("POST", f"{room_path(parent)}/join", observer.token)
@@ -190,7 +193,8 @@ async def parent_tasks(api, member, parent):
 def run(ws, steps, *, timeout=90):
     async def scenario():
         clock = RoomClock()
-        async with FocusedServer(ws, {"owner": KEY}, clock) as server:
+        KEYS["owner"] = KEY
+        async with FocusedServer(ws, KEYS, clock, accounts=True) as server:
             await steps(FocusedApi(server.client), server, clock)
 
     asyncio.run(asyncio.wait_for(scenario(), timeout))

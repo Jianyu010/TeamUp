@@ -7,13 +7,15 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from _stack import Server, new_secret
+from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
 
 @pytest.fixture
 def archive_api(ws):
-    keys = {"creator": new_secret(), "other": new_secret()}
-    server = Server(ws, keys).start()
+    server = Server(ws, {}).start()
+    # Human accounts own the members, so the creator leads its rooms (#289).
+    keys = {name: server.account_key(name) for name in ("creator", "other")}
     with closing(server.api()) as api:
         creator = api.enroll(keys["creator"], "Creator", session="creator")
         peer = api.enroll(keys["other"], "Peer", session="peer")
@@ -170,14 +172,22 @@ def test_archived_reads_and_pagination(archive_api):
 )
 def test_archive_inactivity_at_exact_deadline(ws):
     async def run():
-        key, token, peer_token = (new_secret() for _ in range(3))
+        password, token, peer_token = (new_secret() for _ in range(3))
         start = datetime(2026, 1, 1, tzinfo=UTC)
         now = start
-        app = create_app(ws.path("inactivity.db"), {"owner": key}, clock=lambda: now)
+        db = ws.path("inactivity.db")
+        # Only a creator owned by an enabled human account leads its room (#289).
+        Collaboration(db, {}).create_account("inactivity", password)
+        app = create_app(db, {}, clock=lambda: now)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1"
         ) as client:
+            login = await client.post(
+                "/v1/auth/login", json={"username": "inactivity", "password": password}
+            )
+            assert login.status_code == 200, login.text
+            key = login.json()["access_token"]
 
             async def call(
                 method, path, *, credential=token, body=None, rejected=False

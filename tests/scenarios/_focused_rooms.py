@@ -32,8 +32,16 @@ class FocusedServer:
     ``client`` never routes loopback traffic through a configured proxy.
     """
 
-    def __init__(self, ws, keys, clock, *, connections=32, liveness=None):
+    def __init__(self, ws, keys, clock, *, connections=32, liveness=None, accounts=False):
         self.keys, self.clock = keys, clock
+        # With ``accounts``, every name in ``keys`` becomes an enabled human account
+        # on entry and its value an enrollment login token for that account, so the
+        # members it enrolls can hold trusted room roles (leadership.md, #289).
+        # ``owners`` maps each name to the account's ``owner_id``.
+        self.accounts = accounts
+        self.owners = {}
+        self._passwords = {}
+        self._app_keys = None  # The legacy keys the app serves once ``accounts`` signs in.
         # ``liveness`` is a mapping of ``LivenessPolicy`` durations; it enables the
         # timers like ``teamup-server --liveness`` with the matching options.
         self.liveness = (
@@ -54,8 +62,45 @@ class FocusedServer:
         )
 
     async def __aenter__(self):
+        if self.accounts:
+            self._create_accounts()
         await self.start()
+        if self.accounts:
+            await self._sign_in()
         return self
+
+    @staticmethod
+    def username(name):
+        """A valid account username (3-64 lowercase characters) for a key name."""
+        return "acct-" + "".join(c if c.isalnum() else "-" for c in name.lower())
+
+    def _create_accounts(self):
+        # Before the Server starts, so no timer is armed and no request races it.
+        from teamup_server.collaboration import Collaboration
+
+        self._app_keys = dict(self.keys)
+        accounts = Collaboration(self.db, {})
+        for name in self.keys:
+            if name not in self._passwords:
+                self._passwords[name] = new_secret()
+                accounts.create_account(self.username(name), self._passwords[name])
+
+    async def _sign_in(self):
+        for name, password in self._passwords.items():
+            response = await self.client.post(
+                "/v1/auth/login",
+                json={"username": self.username(name), "password": password},
+            )
+            assert response.status_code == 200, response.text
+            token = response.json()["access_token"]
+            response = await self.client.get(
+                "/v1/auth/capabilities",
+                params={"include_owner": "true"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200, response.text
+            self.keys[name] = token
+            self.owners[name] = response.json()["owner_id"]
 
     async def __aexit__(self, *exc):
         await self.stop()
@@ -63,7 +108,10 @@ class FocusedServer:
 
     async def start(self):
         app = create_app(
-            self.db, self.keys, clock=lambda: self.clock.now, liveness=self.liveness
+            self.db,
+            self.keys if self._app_keys is None else self._app_keys,
+            clock=lambda: self.clock.now,
+            liveness=self.liveness,
         )
         config = uvicorn.Config(
             app,

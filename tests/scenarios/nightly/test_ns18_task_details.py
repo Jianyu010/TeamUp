@@ -10,8 +10,8 @@ from _stack import Server, deploy, new_secret, tool, wait_for
     "NS-18-addressed", "Addressed tasks stay private through board changes and retries"
 )
 def test_addressed_task_visibility(ws):
-    key = new_secret()
-    server = Server(ws, {"owner": key}).start()
+    server = Server(ws, {}).start()
+    key = server.account_key("owner")  # A human account owns the creator (#289).
     api = server.api()
     try:
         creator, assignee, observer = [

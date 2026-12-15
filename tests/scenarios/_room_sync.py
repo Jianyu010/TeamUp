@@ -272,12 +272,20 @@ class ExchangePause:
 
 class RoomSyncStack:
     account = "reader"
+    writer_account = "writer"
 
-    def __init__(self, ws, relay, api, enrollment_key, password):
+    def __init__(self, ws, relay, api, password, writer_password):
         self.ws, self.relay, self.api = ws, relay, api
         self.password = password
         self.bin_dir = relay.upstream.bin_dir
-        self.writer = api.enroll(enrollment_key, "Legacy writer", session="writer")
+        # The writer creates every room, so a human account owns it: only such a
+        # creator leads its room (leadership.md#trusted-account-pool-289).
+        writer_key = api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": self.writer_account, "password": writer_password},
+        )["access_token"]
+        self.writer = api.enroll(writer_key, "Legacy writer", session="writer")
         self.first_reader = self.profile("warm")
         self.binding = self.first_reader.bindings[0]
         reader_key = api.call(
@@ -331,16 +339,20 @@ class RoomSyncStack:
 
 @contextmanager
 def room_sync_stack(ws, bin_dir=None, *, desktop=False, forward_events=False):
-    password, key = new_secret(), new_secret()
+    password, writer_password, key = new_secret(), new_secret(), new_secret()
+    # The legacy key stays for scenarios that enroll an outsider without an account.
     server = Server(ws, {"writer": key}, bin_dir=bin_dir)
     account_cli(server, "create", RoomSyncStack.account, password=password)
+    account_cli(
+        server, "create", RoomSyncStack.writer_account, password=writer_password
+    )
     server.start()
     socket = ws.path("relay.sock") if desktop else None
     with (
         LoopbackRelay(server, socket, forward_events=forward_events) as relay,
         closing(Api(server.url, trust_env=False)) as api,
     ):
-        yield RoomSyncStack(ws, relay, api, key, password)
+        yield RoomSyncStack(ws, relay, api, password, writer_password)
 
 
 def console_session_id(console, member):
