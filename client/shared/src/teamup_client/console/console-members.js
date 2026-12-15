@@ -304,6 +304,8 @@ function actionIcon(kind) {
   return icon;
 }
 
+const nonDenialStates = new Set(["ready", "unavailable", "directory_only"]);
+
 export function roomMembers({read, subject, chat, policyChanged, namesChanged, actionFor, detailActionFor}) {
   const rail = get("roster");
   const panel = get("member-detail");
@@ -591,7 +593,17 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
       const result = await read("/api/room-members", scope);
-      if (request !== pending || (result.state === "unavailable" && retain(scope, preservePresence))) return;
+      if (request !== pending) {
+        // A Connecting or Updating transition supersedes the read but cannot
+        // undo an authoritative denial for the same room and reader.
+        const current = subject();
+        if (!nonDenialStates.has(result.state) && current?.room === scope.room &&
+            current?.session === scope.session && !(pageStarted > started)) {
+          render({...result, members: []}, started, scope.room);
+        }
+        return;
+      }
+      if (result.state === "unavailable" && retain(scope, preservePresence)) return;
       if (result.state === "ready" && started < pageStarted) return;
       render(result, started, scope.room);
     } catch (error) {

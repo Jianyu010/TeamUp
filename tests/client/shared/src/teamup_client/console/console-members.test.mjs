@@ -116,6 +116,7 @@ function room(t, members, messages, options = {}) {
   return {
     refresh: roster.refresh,
     reset: roster.reset,
+    markStale: roster.markStale,
     orderedIds: () => rail.children.map((row) => row.dataset.member),
     action: (id) => rail.children.find((row) => row.dataset.member === id)?.children
       .find((child) => child.className === "member-action"),
@@ -425,6 +426,41 @@ test("a transient roster failure preserves names and removes live actions until 
   result = {state: "not_found", members: []};
   await roster.refresh();
   assert.deepEqual(roster.orderedIds(), []);
+});
+
+test("an authoritative denial clears the roster even when a connection change superseded the read", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh({preservePresence: true});
+  assert.deepEqual(roster.orderedIds(), ["reader"]);
+
+  result = null;
+  roster.advanceTime(1);
+  const pending = roster.refresh({preservePresence: true});
+  roster.markStale({preservePresence: true});
+  assert.deepEqual(roster.orderedIds(), ["reader"]);
+  respond({state: "not_found", members: []});
+  await pending;
+  assert.deepEqual(roster.orderedIds(), []);
+  assert.equal(document.getElementById("roster-status").textContent, "Room members unavailable.");
+});
+
+test("a superseded transient roster failure keeps the retained roster", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh({preservePresence: true});
+  result = null;
+  const pending = roster.refresh({preservePresence: true});
+  roster.markStale({preservePresence: true});
+  respond({state: "unavailable", members: []});
+  await pending;
+  assert.deepEqual(roster.orderedIds(), ["reader"]);
 });
 
 test("a warm roster retains a valid heartbeat through a transient refresh and expires on its original deadline", async (t) => {
