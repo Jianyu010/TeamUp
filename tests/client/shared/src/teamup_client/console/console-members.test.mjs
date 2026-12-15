@@ -533,6 +533,25 @@ test("a denial read before a newer published page leaves that page", async (t) =
   assert.deepEqual(roster.orderedIds(), ["writer"]);
 });
 
+test("a denial still clears a page published from data older than the read", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh();
+  roster.advanceTime(1);
+  const older = performance.now();
+  roster.advanceTime(1);
+  result = null;
+  const pending = roster.refresh();
+  roster.publish({state: "ready", members: [member("writer", "online")]}, older);
+  assert.deepEqual(roster.orderedIds(), ["writer"]);
+  respond({state: "not_found", members: []});
+  await pending;
+  assert.deepEqual(roster.orderedIds(), []);
+});
+
 test("a superseded read with an unrecognized state keeps the retained roster", async (t) => {
   let respond;
   let result = {state: "ready", members: [member("reader", "online")]};

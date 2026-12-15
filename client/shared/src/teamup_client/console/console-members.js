@@ -595,6 +595,12 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     render(result, started, scope.room, {lastLoaded, preservePresence: lastLoaded});
   }
 
+  // A page rendered since the read started whose data is at least as recent as the
+  // read (an equal start counts as newer, so same-instant pages keep their order).
+  function newerPageShown(pending, started) {
+    return renders !== pending.renders && !(started > pageStarted);
+  }
+
   async function refresh({preservePresence = false} = {}) {
     const scope = subject();
     if (!scope || request) return;
@@ -609,7 +615,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         // undo an authoritative denial for the same room and reader.
         const current = subject();
         if (pending.superseded && resets === pending.resets && roomDenialStates.has(result.state) && current?.room === scope.room &&
-            current?.session === scope.session && renders === pending.renders) {
+            current?.session === scope.session && !newerPageShown(pending, started)) {
           render({...result, members: []}, started, scope.room);
         }
         return;
@@ -617,7 +623,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       if (result.state === "unavailable" && retain(scope, preservePresence)) return;
       if (result.state === "ready" && started < pageStarted) return;
       // A denial read before a page that publish() has since shown is out of date too.
-      if (result.state !== "ready" && renders !== pending.renders) return;
+      if (result.state !== "ready" && newerPageShown(pending, started)) return;
       render(result, started, scope.room);
     } catch (error) {
       const delayed = error.message === "connection" || error.message === "connection_changed";
