@@ -17,14 +17,16 @@ from tests.scenarios._scenario_browser import (
 )
 
 ROOM_BOARD = "/api/room-board"
+# member_id -> (account enrollment token, owner_id): trusted authority needs accounts (#289).
+ACCOUNTS = {}
 
 
 @pytest.fixture
 def client_workspace(ws, request):
-    password = new_secret()
-    peer_key = new_secret()
-    server = Server(ws, {"remote-owner": peer_key})
+    password, peer_password = new_secret(), new_secret()
+    server = Server(ws, {})
     account_cli(server, "create", "alice", password=password)
+    account_cli(server, "create", "remote", password=peer_password)
     server.start()
     bindings = getattr(request, "param", 1)
     with (
@@ -44,8 +46,34 @@ def client_workspace(ws, request):
             session=binding["session_key"],
             token=binding["member_token"],
         )
+        peer_key = api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": "remote", "password": peer_password},
+        )["access_token"]
         peer = api.enroll(peer_key, "Remote reviewer", session="remote")
+        ACCOUNTS.clear()
+        for member, key in ((local, enrollment), (peer, peer_key)):
+            owner = api.call(
+                "GET", "/v1/auth/capabilities", key, params={"include_owner": "true"}
+            )["owner_id"]
+            ACCOUNTS[member.member_id] = (key, owner)
         yield api, developer, console, url, password, local, peer
+
+
+def trust(api, leader, room, *members):
+    """The leader's account adds the members' accounts to the room's trusted pool."""
+    pool = api.call("GET", f"/v1/rooms/{room}/trusted-pool", leader.token)
+    api.call(
+        "POST",
+        f"/v1/account/rooms/{room}/trusted-pool",
+        ACCOUNTS[leader.member_id][0],
+        json={
+            "policy_revision": pool["policy_revision"],
+            "add_owner_ids": [ACCOUNTS[m.member_id][1] for m in members],
+            "remove_owner_ids": [],
+        },
+    )
 
 
 def room_session(console, local):
@@ -559,10 +587,12 @@ def test_browser_client_publishes_board(client_workspace):
         expect(page.locator("#board-status")).to_contain_text("Version 1")
         board.click()
         expect(page.locator("#board-rules")).to_have_text("Share drafts.")
-        page.get_by_role("button", name="Edit board").click()
+        # Board editing lives in the Room Settings menu and drawer (#303).
+        open_room_settings(page, "Edit board")
         page.get_by_label("Rules", exact=True).fill("Share the final review.")
         page.get_by_label("Protocol", exact=True).fill("Confirm test results.")
-        page.get_by_role("button", name="Publish board").click()
+        page.get_by_role("button", name="Save & publish board").click()
+        expect(page.locator("#room-settings-drawer")).to_be_hidden()
         expect(page.locator("#board-status")).to_contain_text("Version 2")
         expect(page.locator("#board-rules")).to_have_text("Share the final review.")
         expect(page.locator("#chat-status")).to_contain_text(
@@ -776,6 +806,11 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
             expect(panel.get_by_text(f"Available backlog {count:04d}", exact=True)).to_be_visible()
 
 
+def open_room_settings(page, item):
+    page.get_by_role("button", name="Room settings").click()
+    page.get_by_role("menuitem", name=item).click()
+
+
 def heartbeat(api, member):
     api.call("POST", "/v1/presence/heartbeat", member.token)
 
@@ -812,11 +847,15 @@ def test_browser_creates_child_room_and_invites(client_workspace):
         page.goto(url, wait_until="domcontentloaded")
         page.locator(f'#rooms button[data-room="{room}"]').dblclick()
         page.get_by_role("button", name="Focused rooms").click()
+        # Invitations live in the Room Settings menu and drawer (#303).
+        open_room_settings(page, "Invite members")
         expect(page.locator("#focus-invite-member")).to_have_value(peer.member_id, timeout=12000)
         page.get_by_role("button", name="Send invitation").click()
-        expect(page.locator("#focus-status")).to_have_text(
+        expect(page.locator("#focus-invite-status")).to_have_text(
             "Invitation sent to Remote reviewer.", timeout=12000
         )
+        page.get_by_role("button", name="Close settings").click()
+        expect(page.locator("#focus-status")).to_have_text("Invitation sent to Remote reviewer.")
         events = api.call("GET", "/v1/inbox", peer.token, params={"kinds": "dm"})["events"]
         assert [event["kind"] for event in events] == ["dm"]
         assert f"room ID {room}" in events[0]["message"]["text"]
@@ -903,6 +942,7 @@ def test_browser_leader_leaves_through_successor_dialog(client_workspace):
     for joined in (room, deferral):
         api.join(peer, joined)
         api.read_and_ack_board(peer, joined)
+        trust(api, local, joined, peer)  # A successor must be a trusted account.
     heartbeat(api, peer)
     candidates = f"/v1/rooms/{room}/leadership/candidates"
     assert api.call("GET", candidates, peer.token, error="forbidden") == 403

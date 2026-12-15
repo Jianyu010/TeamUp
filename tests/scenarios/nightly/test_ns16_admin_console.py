@@ -325,9 +325,8 @@ def test_browser_admin_signs_in_and_manages_account(admin_workspace):
         expect(page.locator("#accountStatus")).to_have_text(
             "browser-user was disabled."
         )
-        expect(page.get_by_role("row").filter(has_text="browser-user")).to_contain_text(
-            "Disabled"
-        )
+        # Disabling deletes the live account row (#293), so it leaves the table.
+        expect(page.get_by_role("row").filter(has_text="browser-user")).to_have_count(0)
         assert api.call("GET", ENTRY, new_session, error="unauthorized") == 401
 
 
