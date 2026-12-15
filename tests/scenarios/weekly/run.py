@@ -151,19 +151,25 @@ class Run:
         """The leader's account adds the named developers' accounts to the room's
         trusted pool, so they may lead or succeed (#289). Each developer must be
         account-backed (``Run(..., accounts=...)``)."""
-        pool = await self.read(leader, "room_trusted_pool", room_id=room_id)
+        groups = dict(enumerate(self.stack.accounts, start=1))
+        missing = [n for n in names if not any(n in g for g in groups.values())]
+        if not names or missing:
+            raise Failure(f"Run.trust needs account-backed developers, not {missing or names}")
         usernames = {
-            f"weekly-owner-{index}"
-            for index, group in enumerate(self.stack.accounts, start=1)
-            if set(group) & set(names)
+            f"weekly-owner-{index}" for index, group in groups.items() if set(group) & set(names)
         }
+        pool = await self.read(leader, "room_trusted_pool", room_id=room_id)
+        pooled = {row.get("username") for row in pool.get("accounts", [])}
+        wanted = usernames - pooled
+        if not wanted:
+            return
         owners = [
             row["owner_id"]
             for row in pool.get("candidate_accounts", [])
-            if row.get("username") in usernames
+            if row.get("username") in wanted
         ]
-        if len(owners) != len(usernames):
-            raise Failure(f"Could not find {sorted(usernames)} among candidates: {pool}")
+        if len(owners) != len(wanted):
+            raise Failure(f"Could not find {sorted(wanted)} among candidates: {pool}")
         token = self.stack.developers[leader].account_token
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{self.stack.port}/v1/", trust_env=False

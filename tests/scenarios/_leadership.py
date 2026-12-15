@@ -113,9 +113,12 @@ class Crew:
         pool-289); only pooled accounts can be deputy, successor or acting leader.
         """
         owners = getattr(self.server, "owners", {})
+        if not owners:
+            return  # A server without accounts has no trusted pool to fill.
         account = self.account_of.get(leader.member_id)
-        if account not in owners:
-            return
+        assert account in owners, (
+            f"{leader.member_id} has no known account; enroll it with Crew.enroll"
+        )
         wanted = {owners[name] for name in (owners if accounts is None else accounts)}
         path = room_path(room)
         pool = await self.api.call("GET", f"{path}/trusted-pool", leader.token)

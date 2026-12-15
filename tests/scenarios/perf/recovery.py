@@ -165,7 +165,9 @@ async def archive_reads(ws, quick, profile):
     key = server.account_key("owner")  # A human account owns the creator (#289).
     with closing(server.api()) as api:
         creator = api.enroll(key, "Archive reader", session="reader")
-        outsider = api.enroll(key, "Archive outsider", session="outsider")
+        # A separate account, so the outsider is never trusted in the creator's rooms.
+        outsider_key = server.account_key("outsider")
+        outsider = api.enroll(outsider_key, "Archive outsider", session="outsider")
         live = api.create_room(creator, "Active room")
 
     async with httpx.AsyncClient(

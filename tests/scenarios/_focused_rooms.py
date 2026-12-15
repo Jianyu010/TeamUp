@@ -6,6 +6,7 @@ time is replaced: leases, deadlines and heartbeats read ``RoomClock``.
 """
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -71,8 +72,10 @@ class FocusedServer:
 
     @staticmethod
     def username(name):
-        """A valid account username (3-64 lowercase characters) for a key name."""
-        return "acct-" + "".join(c if c.isalnum() else "-" for c in name.lower())
+        """A valid, distinct account username (3-64 lowercase characters) per key name."""
+        digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+        readable = "".join(c if c.isalnum() else "-" for c in name.lower())[:40]
+        return f"acct-{readable}-{digest}"
 
     def _create_accounts(self):
         # Before the Server starts, so no timer is armed and no request races it.
