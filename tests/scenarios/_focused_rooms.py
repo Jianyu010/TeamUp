@@ -42,6 +42,7 @@ class FocusedServer:
         self.accounts = accounts
         self.owners = {}
         self._passwords = {}
+        self._tokens = {}
         self._app_keys = None  # The legacy keys the app serves once ``accounts`` signs in.
         # ``liveness`` is a mapping of ``LivenessPolicy`` durations; it enables the
         # timers like ``teamup-server --liveness`` with the matching options.
@@ -78,24 +79,23 @@ class FocusedServer:
         return f"acct-{readable}-{digest}"
 
     def _create_accounts(self):
-        # Before the Server starts, so no timer is armed and no request races it.
+        # Before the Server starts, so no timer is armed and no request races it. Login
+        # here too: a large crew (NP-21 weekly signs in ~330 accounts) would exceed the
+        # 60 password checks per minute that one Collaboration instance allows.
         from teamup_server.collaboration import Collaboration
 
         self._app_keys = dict(self.keys)
-        accounts = Collaboration(self.db, {})
-        for name in self.keys:
-            if name not in self._passwords:
+        created = [name for name in self.keys if name not in self._passwords]
+        for start in range(0, len(created), 50):
+            accounts = Collaboration(self.db, {})
+            for name in created[start : start + 50]:
                 self._passwords[name] = new_secret()
                 accounts.create_account(self.username(name), self._passwords[name])
+                login = accounts.login(self.username(name), self._passwords[name])
+                self._tokens[name] = login["access_token"]
 
     async def _sign_in(self):
-        for name, password in self._passwords.items():
-            response = await self.client.post(
-                "/v1/auth/login",
-                json={"username": self.username(name), "password": password},
-            )
-            assert response.status_code == 200, response.text
-            token = response.json()["access_token"]
+        for name, token in self._tokens.items():
             response = await self.client.get(
                 "/v1/auth/capabilities",
                 params={"include_owner": "true"},
