@@ -1,6 +1,6 @@
 # 场景与性能基准
 
-本目录放 PR 门禁之外的跨进程套件。目录、命令和结果格式以 [CI 套件共享契约](../../docs/ci/contract.md) 为准。所有场景不调用模型，只经公开入口访问各组件：Server 的 HTTP 与 SSE、`teamup-server` 和 `teamup-client` 命令行、Client 的 IPC socket、`teamup-mcp` 的 stdio 工具。测试不导入内部模块，也不打开 Server 数据库。
+本目录放 PR 门禁之外的跨进程套件。目录、命令和结果格式以 [CI 套件共享契约](../../docs/ci/contract.md) 为准。所有场景不调用模型，只经公开入口访问各组件：Server 的 HTTP 与 SSE、`teamup-server` 和 `teamup-client` 命令行、Client 的 IPC socket、`teamup-mcp` 的 stdio 工具。测试不导入内部模块，也不打开 Server 数据库。例外只有进程内的夹具：`FocusedServer` 和 NS-17 用 `create_app` 自行组装 Server；`FocusedServer._seed_accounts` 以及 NS-29G、NS-29H 在 Server 启动前用 `Collaboration` 直接在数据库上建账号并登录，因为数百个账号走账号命令行和登录限流会耗时数分钟。`_stack.Server` 和其他子进程场景仍经 `teamup-server accounts` 命令行建账号，所以公开的账号入口仍有覆盖。
 
 房间的 leader 和 deputy 只能由房间受信任池中已启用的人类账号持有（见 [leadership.md](../../docs/modules/leadership.md#trusted-account-pool-289)），旧的登记密钥没有这样的账号。因此 `_stack.Server` 和 `FocusedServer` 默认把 `keys` 中的每个开发者 ID 建成人类账号并登录一次，各登记入口用这个登录 token 代替对应的登记密钥；`Crew.open_room` 还会把 Crew 的账号加入新房间的受信任池。进程内运行的 `FocusedServer` 本就自行组装 Server，为避开账号命令行和每分钟 60 次登录的限制，它在启动前直接在数据库上建账号，与 NS-29G 相同。
 

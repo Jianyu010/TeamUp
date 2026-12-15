@@ -75,7 +75,10 @@ class FocusedServer:
         This in-process fixture already composes the Server itself, so it seeds the
         accounts on the database directly, like NS-29G: hundreds of accounts would
         take minutes through the account CLI and the login rate limit, which allows
-        60 password checks a minute per Collaboration instance.
+        60 password checks a minute per Collaboration instance. This is the only
+        place the fixtures write accounts in-process; ``_stack.Server`` and every
+        subprocess scenario use the ``teamup-server accounts`` CLI, so the public
+        account path stays covered (README, "public entry points").
         """
         tokens, store = {}, None
         for index, (name, key) in enumerate(keys.items()):
@@ -87,7 +90,16 @@ class FocusedServer:
             except CollaborationError as error:  # A restored database has it.
                 if error.code != "conflict":
                     raise
-            session = store.login(username, _stack.SCENARIO_PASSWORD)
+            try:
+                session = store.login(username, _stack.SCENARIO_PASSWORD)
+            except CollaborationError as error:
+                # There is no supported way to re-enable or reset an account, so
+                # name the account instead of failing somewhere inside startup.
+                raise AssertionError(
+                    f"FocusedServer cannot sign in existing account {username!r} "
+                    f"for {name!r} ({error.code}): it must be enabled and use "
+                    "the scenario password"
+                ) from error
             tokens[name] = _stack.sign_in_key(key, session["access_token"])
         return tokens
 
