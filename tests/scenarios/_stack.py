@@ -699,8 +699,9 @@ class Developer:
         # wrote itself is left alone.
         token = enrollment_token(self.enrollment_key)
         config = json.loads(self.config_path.read_text())
+        written = getattr(self, "_account_token", None)
         ours = "enrollment_key" in config or (
-            config.get("account_token") == getattr(self, "_account_token", None)
+            written is not None and config.get("account_token") == written
         )
         if (
             token != self.enrollment_key
