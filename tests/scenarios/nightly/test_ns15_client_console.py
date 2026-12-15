@@ -23,10 +23,12 @@ ROOM_BOARD = "/api/room-board"
 def client_workspace(ws, request):
     password = new_secret()
     peer_key = new_secret()
-    server = Server(ws, {"remote-owner": peer_key})
+    options = getattr(request, "param", {})
+    args = ("--private-archive-dir", str(ws.path("archive"))) if options.get("archive") else ()
+    server = Server(ws, {"remote-owner": peer_key}, server_args=args)
     account_cli(server, "create", "alice", password=password)
     server.start()
-    bindings = getattr(request, "param", 1)
+    bindings = options.get("bindings", 1)
     with (
         closing(Api(server.url, trust_env=False)) as api,
         client_console(ws, server, "alice", bindings=bindings) as (developer, console, url),
@@ -306,7 +308,7 @@ def test_browser_client_signs_in(client_workspace):
         )
 
 
-@pytest.mark.parametrize("client_workspace", [2], indirect=True)
+@pytest.mark.parametrize("client_workspace", [{"bindings": 2}], indirect=True)
 @pytest.mark.scenario("NS-15.13", "Browser confirms retirement from the session context menu")
 def test_browser_retires_the_session_from_its_context_menu(client_workspace):
     api, developer, console, url, password, local, peer = client_workspace
@@ -386,7 +388,7 @@ def test_browser_retires_the_session_from_its_context_menu(client_workspace):
         assert retirement_posts == [editor_id]
 
 
-@pytest.mark.parametrize("client_workspace", [3], indirect=True)
+@pytest.mark.parametrize("client_workspace", [{"bindings": 3}], indirect=True)
 @pytest.mark.scenario("NS-15.12", "Browser selects and opens workspace rooms")
 def test_browser_selects_and_opens_workspace_rooms(client_workspace):
     api, developer, console, url, password, local, peer = client_workspace
@@ -1065,3 +1067,45 @@ def test_browser_connections_follow_both_scroll_panels(ws):
             page.get_by_role("searchbox", name="Find a session").fill("Reviewer")
             expect(sessions).to_have_js_property("scrollTop", 0)
             expect(page.locator("#sessions button")).to_have_count(12)
+
+
+@pytest.mark.scenario("NS-15.17", "Browser approves private retention before room creation")
+@pytest.mark.parametrize("client_workspace", [{"archive": True}], indirect=True)
+def test_browser_private_creation_approval(client_workspace):
+    api, _, console, url, password, local, _ = client_workspace
+    console_login(console, "alice", password)
+    actor = room_session(console, local)
+    with browser_page(str(console.base_url), redact=(password, url.split("#", 1)[1])) as (page, expect):
+        page.goto(url, wait_until="domcontentloaded")
+        expect(page.locator("#sessions-title")).to_contain_text("(1)")
+        page.locator("#open-retention").click()
+        approve = page.locator("#retention-approve")
+        expect(approve).to_be_disabled()
+        page.locator("#retention-session").select_option(actor)
+        expect(page.locator("#retention-disclosure")).to_contain_text("24 hours")
+        expect(approve).to_be_enabled()
+        approve.click()
+        field = page.locator("#retention-id")
+        expect(field).to_be_visible()
+        approval = field.input_value()
+        assert approval
+        page.locator("#creation-retention").get_by_role("button", name="Close").click()
+        expect(field).to_have_value("")
+        room = api.call("POST", "/v1/rooms", local.token, json={
+            "name": "Consented private room", "visibility": "private",
+            "retention_choice": "indefinite_archive", "retention_approval_id": approval,
+        })
+        assert room["visibility"] == "private"
+
+        room_id = room["room_id"]
+        page.goto(url, wait_until="domcontentloaded")
+        page.locator(f'#rooms button[data-room="{room_id}"]').dblclick(timeout=15000)
+        page.get_by_role("button", name="Focused rooms").click()
+        expect(page.locator("#focus-private")).to_be_checked()
+        expect(page.locator("#focus-private")).to_be_disabled()
+        page.locator("#focus-create-name").fill("Private child")
+        page.locator("#focus-indefinite").check()
+        page.locator("#focus-create").click()
+        expect(page.locator("#focus-children")).to_contain_text("Private child", timeout=12000)
+        (child,) = api.call("GET", f"/v1/rooms/{room_id}/children", local.token)["rooms"]
+        assert child["visibility"] == "private"

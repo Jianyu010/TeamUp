@@ -1378,7 +1378,12 @@ class Handler(BaseHTTPRequestHandler):
             required = {"name", "client_request_id"}
             text = {"rules", "protocol"}
             if (
-                not required <= fields <= required | text | {"history_policy"}
+                not required <= fields <= required | text | {
+                    "history_policy", "visibility", "retention_choice", "retention_approval_id"
+                }
+                or body.get("visibility", "public") not in ("public", "private")
+                or body.get("retention_choice", "ordinary_backups") not in ("ordinary_backups", "indefinite_archive")
+                or ("retention_approval_id" in fields and not is_uuid(body["retention_approval_id"]))
                 or not is_string(body["name"], 200)
                 or not is_string(body["client_request_id"], 128)
                 or any(not is_string(body[key], 8000) for key in fields & text)

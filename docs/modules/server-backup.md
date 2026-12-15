@@ -130,14 +130,6 @@ teamup-server reconcile-restore \
 
 Promotion is blocked (nonzero exit) if the ledger is missing, unreadable, truncated, corrupted, or belongs to a different deployment. A valid run applies all post-snapshot decisions idempotently, preserves original private-room expiry deadlines, purges expired private rooms, denies revoked accounts/memberships/invitations, rotates the sync generation, invalidates stale command receipts, and records a durable reconciliation attestation.
 
+A private closure in the verified ledger takes precedence over a public room in an older snapshot with the same ID. Reconciliation applies private admission and the original closure and production expiry times, including the deadline in the closure notice. Replaying the decision cannot reopen the room or extend that deadline. Each private room has its own closure record. For recoverable closures the ledger stores the trusted account IDs at closure. If an older record omits them and the snapshot was still active, the restored room stays closed without revival authority.
+
 The backup and restore commands run outside TeamUp Server and Client. Deploy them independently of application releases.
-
-### Reconcile a restored database before production promotion (#292)
-
-Disaster-recovery backups follow their independent schedule and may contain private rooms or invitations that expired after the snapshot was taken. Before promoting a restored SQLite copy to live production traffic, run:
-
-```sh
-teamup-server reconcile-restore --db /path/to/private-restore/teamup.db
-```
-
-This offline command purges any expired private rooms (`production_expires_us <= now`), revokes expired pending invitations, removes any disabled or revoked `accounts` rows and their live sessions/grants/memberships/bindings (#293), and rotates `server_generation` (clearing pre-recovery command receipts) so stale snapshots cannot reopen expired rooms, spent invitations, or disabled credentials. Keep the restored database isolated until reconciliation succeeds.

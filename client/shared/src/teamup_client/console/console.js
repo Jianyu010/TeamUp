@@ -12,7 +12,7 @@ import {sessionControls} from "/console-sessions.js";
 import {sessionPage} from "/console-sessions.mjs";
 import {startDesktopUpdates} from "/console-updates.mjs";
 import {
-  deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
+  creationRetentionDialog, deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
   leadershipDialog, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
 } from "/console-focused-rooms.mjs";
 
@@ -459,6 +459,11 @@ let sessionMenuTarget = null;
 const leadership = leadershipDialog({
   get, node, request: read, departed: membershipEnded, refresh,
 });
+
+const creationRetention = creationRetentionDialog({
+  get, node, request: read, sessions: () => state.workspace.sessions,
+});
+get("open-retention").addEventListener("click", creationRetention.open);
 
 const focused = focusedRoomPanel({
   get, node, request: read,
@@ -1519,6 +1524,7 @@ function setConnection(message, live) {
 }
 
 function changeAuthority() {
+  creationRetention.close();
   roomDenials.clear();
   authorityEpoch++;
 }
@@ -1709,6 +1715,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();
   leadership.observe(snapshot);
+  creationRetention.observe();
   if (!sessionFor(state.focused)) state.focused = null;
   const active = activeRoom();
   if (!snapshot.connection) {

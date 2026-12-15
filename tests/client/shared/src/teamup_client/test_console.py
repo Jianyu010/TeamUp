@@ -1332,6 +1332,10 @@ def test_room_page_limit_is_validated_on_the_private_listener():
     [
         ("room-invitations", "invitations", {"member_id": REMOTE, "client_request_id": "invite"}),
         ("child-rooms", "children", {"name": "Investigate", "client_request_id": "new-child"}),
+        ("child-rooms", "children", {
+            "name": "Private", "client_request_id": "private-child", "visibility": "private",
+            "retention_choice": "indefinite_archive", "retention_approval_id": REMOTE,
+        }),
         ("room-lease", "lease/extend", {"seconds": 3600, "expected_expires_at": "2026-11-29T00:00:00Z"}),
         ("room-leadership", "leadership/handoff", {
             "leadership_epoch": 7, "mode": "choose", "leave": True,
@@ -1847,5 +1851,42 @@ def test_room_members_omits_presence_on_presence_timeout_instead_of_unknown():
         assert by_id[BACKEND]["state"] == "online"
         assert by_id[REMOTE]["state"] == "offline"
         assert by_id[REVIEWER] == {"state": "unknown", "observed_at": None, "age_ms": None}
+
+    asyncio.run(scenario())
+
+
+def test_private_retention_before_room_creation_reads_as_member_and_approves_as_human():
+    async def scenario():
+        actor = "9" * 64
+        member = ConsoleSession(actor, "codex", "api", "selected-secret")
+        body = {"member_id": REVIEWER, "policy_digest": "a" * 64}
+        approvals = []
+
+        class Account:
+            async def console_account_post(self, path, payload):
+                approvals.append((path, payload))
+                return {"approval_id": REMOTE}
+
+        async def upstream(method, path, token, *, query=None):
+            assert (method, path, token) == ("GET", "/rooms/private-retention-policy", "selected-secret")
+            return {"policy_digest": body["policy_digest"]}
+
+        async with (
+            serve_console(ConsoleReader(lambda: (member,), upstream, Account())) as url,
+            httpx.AsyncClient(trust_env=False) as client,
+        ):
+            origin, token = url.split("#")
+            headers = {"Authorization": "Bearer " + token}
+            policy = await client.get(
+                origin + "api/private-retention-policy", params={"session": actor}, headers=headers
+            )
+            assert policy.json() == {"state": "ready", "policy_digest": body["policy_digest"]}
+            address = origin + "api/private-retention-approvals"
+            assert (await client.post(address, json=body, headers=headers)).status_code == 403
+            assert approvals == []
+            headers["Origin"] = origin.rstrip("/")
+            response = await client.post(address, json=body, headers=headers)
+            assert response.json() == {"state": "ready", "approval_id": REMOTE}
+            assert approvals == [("/account/private-retention-approvals", body)]
 
     asyncio.run(scenario())
