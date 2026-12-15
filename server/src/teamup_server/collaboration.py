@@ -8222,11 +8222,6 @@ class Collaboration:
         self, connection: sqlite3.Connection, child: sqlite3.Row, now: str
     ) -> list[str]:
         parent, room_id = child["parent_room_id"], child["room_id"]
-        parent_row = connection.execute(
-            "SELECT archived_at FROM rooms WHERE room_id = ?", (parent,)
-        ).fetchone()
-        if parent_row is None or parent_row["archived_at"] is not None:
-            return []
         child_row = connection.execute(
             "SELECT visibility FROM rooms WHERE room_id = ?", (room_id,)
         ).fetchone()
@@ -8411,9 +8406,17 @@ class Collaboration:
                 )
             if restored_closure is None and room_meta["retention_choice"] == "indefinite_archive":
                 self._export_private_room_archive(connection, room_id, now)
-        child = _child_row(connection, room_id)
-        if child is not None and not skip_rollup:
-            notified.extend(self._roll_up_child_tasks(connection, child, now))
+        if not skip_rollup:
+            # Legacy closure records omit skip_rollup. Only an active parent can receive work.
+            child = connection.execute(
+                """
+                SELECT c.* FROM child_rooms AS c JOIN rooms AS parent ON parent.room_id = c.parent_room_id
+                WHERE c.room_id = ? AND parent.archived_at IS NULL
+                """,
+                (room_id,),
+            ).fetchone()
+            if child is not None:
+                notified.extend(self._roll_up_child_tasks(connection, child, now))
         return record, notified
 
     def archive_room(self, token: str, room_id: str) -> dict:

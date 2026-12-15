@@ -515,7 +515,7 @@ export function focusedRoomPanel(context) {
 
   function enter(room, actor) {
     reset();
-    scope = {room: room.id, actor: actor.id, member: actor.member_id};
+    scope = {room: room.id, actor: actor.id, member: actor.member_id, visibility: room.visibility};
   }
 
   function leader(room, actor) {
@@ -1380,7 +1380,10 @@ export function focusedRoomPanel(context) {
       if (scope) clear();
       return;
     }
-    if (scope?.room !== room.id || scope.actor !== actor.id || scope.member !== actor.member_id) enter(room, actor);
+    if (scope?.room !== room.id || scope.actor !== actor.id ||
+        scope.member !== actor.member_id || scope.visibility !== room.visibility) {
+      enter(room, actor);
+    }
     render();
     const leads = leader(room, actor);
     const canInvite = inviter(room, actor);
@@ -1498,6 +1501,7 @@ export function creationRetentionDialog({get, node, request, sessions}) {
   }
 
   function open() {
+    if (dialog.open) return;
     clear();
     const options = ready().map((s) => {
       const option = node("option", s.label + " · " + s.member_id);

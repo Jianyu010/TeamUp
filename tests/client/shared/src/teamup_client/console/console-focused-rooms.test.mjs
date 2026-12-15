@@ -816,6 +816,8 @@ test("creation approval needs no room, follows the selected ready member and cle
   assert.deepEqual(writes, [["/api/private-retention-approvals", {member_id: peer.member_id, policy_digest: "digest"}]]);
   assert.equal(get("retention-id").value, "one-use");
   assert.equal(get("retention-approve").disabled, true);
+  api.open();
+  assert.equal(get("retention-id").value, "one-use");
   api.close();
   assert.equal(get("retention-id").value, "");
 });
@@ -910,4 +912,18 @@ test("changing rooms resets private child choices and isolates late policy respo
   await pending;
   assert.equal(view.get("focus-indefinite").disabled, false);
   assert.match(view.text("focus-disclosure"), /Archive A/);
+});
+
+test("making the same parent public clears private child and archive selections", async (t) => {
+  const view = panel(t, {
+    room: {...root, visibility: "private"},
+    respond: (path) => path === "/api/private-retention-policy" ? archivePolicy : empty,
+  });
+  await view.api.refresh();
+  view.get("focus-indefinite").checked = true;
+  view.state.room.visibility = "public";
+  await view.api.refresh();
+  assert.equal(view.get("focus-private").checked, false);
+  assert.equal(view.get("focus-indefinite").checked, false);
+  assert.equal(view.get("focus-retention").hidden, true);
 });

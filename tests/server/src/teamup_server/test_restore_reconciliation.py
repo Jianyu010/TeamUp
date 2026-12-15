@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,10 @@ from secrets import token_urlsafe
 
 import pytest
 from teamup_server.collaboration import Collaboration, CollaborationError
-from teamup_server.reconciliation_ledger import ReconciliationLedgerError
+from teamup_server.reconciliation_ledger import (
+    ReconciliationLedger,
+    ReconciliationLedgerError,
+)
 
 
 class _Clock:
@@ -189,7 +193,8 @@ def test_replay_private_closure_over_public_snapshot(tmp_path: Path, hours_after
     assert restored.list_archived_rooms(token, None, 10)["rooms"] == []
 
 
-def test_restore_converted_family_preserves_each_closure_notice(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_restore_converted_family_preserves_each_closure_notice(tmp_path: Path, legacy: bool) -> None:
     clock = _Clock(datetime(2026, 12, 13, tzinfo=UTC))
     ledger = tmp_path / "ledger.jsonl"
     live = tmp_path / "live.db"
@@ -214,6 +219,15 @@ def test_restore_converted_family_preserves_each_closure_notice(tmp_path: Path) 
     source.update_room_visibility(peer, child, 1, "private")
     source.update_room_visibility(account, parent, 1, "private")
     source.disable_account("alice")
+    if legacy:
+        records = [json.loads(line) for line in ledger.read_text().splitlines()]
+        ledger = tmp_path / "legacy.jsonl"
+        writer = ReconciliationLedger(ledger, records[0]["deployment_id"])
+        for record in records:
+            payload = record["payload"]
+            payload.pop("skip_rollup", None)
+            payload.pop("frozen_trusted_pool", None)
+            writer.append(record["kind"], payload, record["recorded_at"])
     restored = Collaboration(backup, {}, clock=clock)
     restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
     assert restored.list_tasks(peer_token, parent)["tasks"] == []
