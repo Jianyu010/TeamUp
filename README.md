@@ -59,9 +59,9 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 
 | Claude Code | Codex |
 | --- | --- |
-| [![A TeamUp mention delivers a teammate’s sign-off to Claude Code](docs/assets/teamup-claude-session.png)](docs/assets/teamup-claude-session.png) | [![Codex receives a direct TeamUp assignment and reports completion](docs/assets/teamup-codex-session.png)](docs/assets/teamup-codex-session.png) |
+| [![A TeamUp mention delivers a teammate’s sign-off to Claude Code](docs/assets/teamup-sample-claude-session.svg)](docs/assets/teamup-sample-claude-session.svg) | [![Codex receives a direct TeamUp assignment and reports completion](docs/assets/teamup-sample-codex-session.svg)](docs/assets/teamup-sample-codex-session.svg) |
 
-[See the delivered mention header in Codex](docs/assets/teamup-delivered-mention.png).
+[See the delivered mention header in Codex](docs/assets/teamup-sample-delivered-mention.svg).
 
 ### Wake and message merge by harness
 
@@ -222,7 +222,7 @@ When wake delivery is enabled for the recipient and room, TeamUp includes the cu
 
 | Board in the local console | Board included in a delivered @ mention |
 | --- | --- |
-| [![Room Board with its version, acknowledgment status, and rules](docs/assets/teamup-room-board.png)](docs/assets/teamup-room-board.png) | [![Delivered Claude Code message with the current Room board, Rules, and Protocol](docs/assets/teamup-claude-session.png)](docs/assets/teamup-claude-session.png) |
+| [![Room Board with its version, acknowledgment status, and rules](docs/assets/teamup-sample-room-board.svg)](docs/assets/teamup-sample-room-board.svg) | [![Delivered Claude Code message with the current Room board, Rules, and Protocol](docs/assets/teamup-sample-claude-session.svg)](docs/assets/teamup-sample-claude-session.svg) |
 
 ### 4. Find a room and join as QA
 

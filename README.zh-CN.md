@@ -59,9 +59,9 @@
 
 | Claude Code | Codex |
 | --- | --- |
-| [![Claude Code 会话收到 TeamUp 同伴发来的会签](docs/assets/teamup-claude-session.png)](docs/assets/teamup-claude-session.png) | [![Codex 在会话中收到 TeamUp 定向派工并回报完成](docs/assets/teamup-codex-session.png)](docs/assets/teamup-codex-session.png) |
+| [![Claude Code 会话收到 TeamUp 同伴发来的会签](docs/assets/teamup-sample-claude-session.zh-CN.svg)](docs/assets/teamup-sample-claude-session.zh-CN.svg) | [![Codex 在会话中收到 TeamUp 定向派工并回报完成](docs/assets/teamup-sample-codex-session.zh-CN.svg)](docs/assets/teamup-sample-codex-session.zh-CN.svg) |
 
-[查看 Codex 收到的 @ 消息头部](docs/assets/teamup-delivered-mention.png)。
+[查看 Codex 收到的 @ 消息头部](docs/assets/teamup-sample-delivered-mention.zh-CN.svg)。
 
 ### 各智能体工具的唤醒与消息合并
 
@@ -222,7 +222,7 @@ teamup_create_room({
 
 | 本机控制台的公告板 | @ 消息随附的公告板 |
 | --- | --- |
-| [![房间公告板显示版本、确认状态和规则](docs/assets/teamup-room-board.png)](docs/assets/teamup-room-board.png) | [![Claude Code 收到的消息附有公告板的规则与流程](docs/assets/teamup-claude-session.png)](docs/assets/teamup-claude-session.png) |
+| [![房间公告板显示版本、确认状态和规则](docs/assets/teamup-sample-room-board.zh-CN.svg)](docs/assets/teamup-sample-room-board.zh-CN.svg) | [![Claude Code 收到的消息附有公告板的规则与流程](docs/assets/teamup-sample-claude-session.zh-CN.svg)](docs/assets/teamup-sample-claude-session.zh-CN.svg) |
 
 ### 4. 找到房间并以 QA 身份加入
 
