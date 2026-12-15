@@ -304,11 +304,20 @@ function actionIcon(kind) {
   return icon;
 }
 
+// The room-loss states that clear the room in console.js (lostRoomStates), plus the
+// sign-out answer, which also clears protected views (client-console.md).
+const roomDenialStates = new Set([
+  "not_found", "unauthorized", "forbidden", "not_registered", "membership_changed",
+  "member_identity_changed", "member_retired", "room_archived", "sign_in_required",
+]);
+
 export function roomMembers({read, subject, chat, policyChanged, namesChanged, actionFor, detailActionFor}) {
   const rail = get("roster");
   const panel = get("member-detail");
   let page = null;
   let pageStarted;
+  let renders = 0;
+  let resets = 0;
   let stale = false;
   let showStalePresence = false;
   let request = null;
@@ -460,6 +469,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     pageStarted = undefined;
     stale = false;
     showStalePresence = false;
+    resets++;  // Cancels every read in flight, even one markStale() superseded first.
     request = null;
     rows = [];
     recentCommunication.clear();
@@ -472,6 +482,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   }
 
   function render(result, started, roomId, {lastLoaded = false, preservePresence = false} = {}) {
+    if (result !== page) renders++;  // A new page, not a retained re-render.
     page = result;
     pageStarted = started;
     stale = lastLoaded;
@@ -571,6 +582,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   }
 
   function markStale({preservePresence = false} = {}) {
+    // Only a freshness transition may still show this read's denial; reset() does not.
+    if (request) request.superseded = true;
     request = null;
     const scope = subject();
     if (scope) retain(scope, preservePresence);
@@ -582,17 +595,35 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     render(result, started, scope.room, {lastLoaded, preservePresence: lastLoaded});
   }
 
+  // A page rendered since the read started whose data is at least as recent as the
+  // read (an equal start counts as newer, so same-instant pages keep their order).
+  function newerPageShown(pending, started) {
+    return renders !== pending.renders && !(started > pageStarted);
+  }
+
   async function refresh({preservePresence = false} = {}) {
     const scope = subject();
     if (!scope || request) return;
     const started = performance.now();
-    const pending = {};
+    const pending = {renders, resets};
     request = pending;
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
       const result = await read("/api/room-members", scope);
-      if (request !== pending || (result.state === "unavailable" && retain(scope, preservePresence))) return;
+      if (request !== pending) {
+        // A Connecting or Updating transition supersedes the read but cannot
+        // undo an authoritative denial for the same room and reader.
+        const current = subject();
+        if (pending.superseded && resets === pending.resets && roomDenialStates.has(result.state) && current?.room === scope.room &&
+            current?.session === scope.session && !newerPageShown(pending, started)) {
+          render({...result, members: []}, started, scope.room);
+        }
+        return;
+      }
+      if (result.state === "unavailable" && retain(scope, preservePresence)) return;
       if (result.state === "ready" && started < pageStarted) return;
+      // A denial read before a page that publish() has since shown is out of date too.
+      if (result.state !== "ready" && newerPageShown(pending, started)) return;
       render(result, started, scope.room);
     } catch (error) {
       const delayed = error.message === "connection" || error.message === "connection_changed";

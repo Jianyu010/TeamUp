@@ -315,6 +315,11 @@ class ConsoleSession:
                     self._last_workspace = None
                     self._history_epoch = secrets.token_hex(16)
                     self._authority_epoch += 1
+        # An expired offline grant ends the session before any pane or
+        # Workspace answer, so pane reads report the sign-out reason too.
+        self._end_if_offline_expired(grant)
+        if self._sign_out_reason:
+            return self._signed_out()
         if path != "/api/workspace":
             if admission is None:
                 # Without an offline grant there are no saved pages. While the
@@ -324,9 +329,6 @@ class ConsoleSession:
                 return {"state": "sign_in_required"}
             result = self.cache.view(grant, self.remember_scope, path, query)
             return {**result, "cached": True} if result is not None else {"state": "unavailable"}
-        self._end_if_offline_expired(grant)
-        if self._sign_out_reason:
-            return self._signed_out()
         if admission is None and self.reader is None:
             return {"state": "sign_in_required"}
         authority = self._workspace_authority(admission)
