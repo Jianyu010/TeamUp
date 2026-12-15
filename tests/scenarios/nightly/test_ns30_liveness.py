@@ -42,7 +42,7 @@ def run(ws, steps, accounts, *, timeout=150, before=None):
     async def scenario():
         clock = RoomClock()
         keys = Crew.accounts(*accounts)
-        server = FocusedServer(ws, keys, clock, liveness={})
+        server = FocusedServer(ws, keys, clock, liveness={}, accounts=True)
         extra = before(server, keys) if before else None
         async with server:
             crew = Crew(FocusedApi(server.client), server, clock, keys)
@@ -537,6 +537,7 @@ def test_catch_up_prompt_after_outage(ws):
         quiet = await crew.open_room(sender, "Quiet room")
 
         async def session(stack):
+            crew.sign_in(developer, "reviewer")
             await asyncio.to_thread(developer.start)
             stack.callback(developer.stop)  # Also on failure or cancellation.
             return await stack.enter_async_context(developer.agent())

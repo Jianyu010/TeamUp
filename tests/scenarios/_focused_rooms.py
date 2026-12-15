@@ -6,6 +6,7 @@ time is replaced: leases, deadlines and heartbeats read ``RoomClock``.
 """
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -32,8 +33,17 @@ class FocusedServer:
     ``client`` never routes loopback traffic through a configured proxy.
     """
 
-    def __init__(self, ws, keys, clock, *, connections=32, liveness=None):
+    def __init__(self, ws, keys, clock, *, connections=32, liveness=None, accounts=False):
         self.keys, self.clock = keys, clock
+        # With ``accounts``, every name in ``keys`` becomes an enabled human account
+        # on entry and its value an enrollment login token for that account, so the
+        # members it enrolls can hold trusted room roles (leadership.md, #289).
+        # ``owners`` maps each name to the account's ``owner_id``.
+        self.accounts = accounts
+        self.owners = {}
+        self._passwords = {}
+        self._tokens = {}
+        self._app_keys = None  # The legacy keys the app serves once ``accounts`` signs in.
         # ``liveness`` is a mapping of ``LivenessPolicy`` durations; it enables the
         # timers like ``teamup-server --liveness`` with the matching options.
         self.liveness = (
@@ -54,8 +64,46 @@ class FocusedServer:
         )
 
     async def __aenter__(self):
+        if self.accounts:
+            self._create_accounts()
         await self.start()
+        if self.accounts:
+            await self._sign_in()
         return self
+
+    @staticmethod
+    def username(name):
+        """A valid, distinct account username (3-64 lowercase characters) per key name."""
+        digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+        readable = "".join(c if c.isalnum() else "-" for c in name.lower())[:40]
+        return f"acct-{readable}-{digest}"
+
+    def _create_accounts(self):
+        # Before the Server starts, so no timer is armed and no request races it. Login
+        # here too: a large crew (NP-21 weekly signs in ~330 accounts) would exceed the
+        # 60 password checks per minute that one Collaboration instance allows.
+        from teamup_server.collaboration import Collaboration
+
+        self._app_keys = dict(self.keys)
+        created = [name for name in self.keys if name not in self._passwords]
+        for start in range(0, len(created), 50):
+            accounts = Collaboration(self.db, {})
+            for name in created[start : start + 50]:
+                self._passwords[name] = new_secret()
+                accounts.create_account(self.username(name), self._passwords[name])
+                login = accounts.login(self.username(name), self._passwords[name])
+                self._tokens[name] = login["access_token"]
+
+    async def _sign_in(self):
+        for name, token in self._tokens.items():
+            response = await self.client.get(
+                "/v1/auth/capabilities",
+                params={"include_owner": "true"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200, response.text
+            self.keys[name] = token
+            self.owners[name] = response.json()["owner_id"]
 
     async def __aexit__(self, *exc):
         await self.stop()
@@ -63,7 +111,10 @@ class FocusedServer:
 
     async def start(self):
         app = create_app(
-            self.db, self.keys, clock=lambda: self.clock.now, liveness=self.liveness
+            self.db,
+            self.keys if self._app_keys is None else self._app_keys,
+            clock=lambda: self.clock.now,
+            liveness=self.liveness,
         )
         config = uvicorn.Config(
             app,

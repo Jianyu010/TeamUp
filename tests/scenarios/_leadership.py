@@ -11,17 +11,15 @@ the ``teamup-server accounts`` command line.
 """
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from datetime import timedelta
 
 from tests.scenarios._focused_rooms import FocusedApi, room_path
 from tests.scenarios._stack import (
     Member,
-    clean_env,
-    command,
+    accounts_cli,
     new_secret,
-    run_process,
-    run_with_tty,
 )
 
 FRESH = timedelta(seconds=45)  # leadership.md#availability
@@ -39,20 +37,6 @@ def role_ids(projection):
         (projection[key] or {}).get("member_id")
         for key in ("leader", "deputy", "emergency_deputy")
     )
-
-
-def accounts_cli(db, *args, password=None):
-    """Run ``teamup-server accounts --db <db> ...``; passwords go through a terminal."""
-    argv, env = command("server")
-    argv += ["accounts", "--db", str(db), *args]
-    if password is not None:
-        status, output = run_with_tty(argv, [password, password], env)
-        assert status == 0, output.replace(password, "[redacted]")[-1500:]
-        return
-    result = run_process(
-        argv, capture_output=True, text=True, env=clean_env() | env, timeout=60
-    )
-    assert result.returncode == 0, result.stderr[-1500:]
 
 
 @dataclass
@@ -102,6 +86,7 @@ class Crew:
     clock: object
     keys: dict
     names: dict = field(default_factory=dict)
+    account_of: dict = field(default_factory=dict)  # member_id -> account name
     _admin: Operator | None = None
 
     @classmethod
@@ -111,7 +96,47 @@ class Crew:
     async def enroll(self, name, account):
         member = await self.api.enroll(self.keys[account], name)
         self.names[member.member_id] = name
+        self.account_of[member.member_id] = account
         return member
+
+    def sign_in(self, developer, account):
+        """Sign ``developer``'s real Client in as ``account`` before it starts."""
+        config = json.loads(developer.config_path.read_text())
+        config.pop("enrollment_key", None)  # The Client takes one credential.
+        config["account_token"] = self.keys[account]
+        developer.config_path.write_text(json.dumps(config))
+
+    async def trust(self, leader, room, accounts=None):
+        """Add the crew's accounts to the room's trusted pool as the leader's human.
+
+        A room's pool starts with its creator's account (leadership.md#trusted-account-
+        pool-289); only pooled accounts can be deputy, successor or acting leader.
+        """
+        owners = getattr(self.server, "owners", {})
+        if not owners:
+            return  # A server without accounts has no trusted pool to fill.
+        account = self.account_of.get(leader.member_id)
+        assert account in owners, (
+            f"{leader.member_id} has no known account; enroll it with Crew.enroll"
+        )
+        wanted = {owners[name] for name in (owners if accounts is None else accounts)}
+        path = room_path(room)
+        while True:
+            pool = await self.api.call("GET", f"{path}/trusted-pool", leader.token)
+            missing = sorted(wanted - {row["owner_id"] for row in pool["accounts"]})
+            if not missing:
+                return
+            # One update adds at most 50 accounts; re-read the revision for the next.
+            await self.api.call(
+                "POST",
+                path.replace("/v1/rooms/", "/v1/account/rooms/", 1) + "/trusted-pool",
+                self.keys[account],
+                json={
+                    "policy_revision": pool["policy_revision"],
+                    "add_owner_ids": missing[:50],
+                    "remove_owner_ids": [],
+                },
+            )
 
     async def beat(self, *members, reachability=None):
         """Heartbeat now; ``reachability`` is the optional report body."""
@@ -192,6 +217,7 @@ class Crew:
             "POST", "/v1/rooms", leader.token, json={"name": name}
         )
         await self.api.acknowledge(room_path(room), leader.token)
+        await self.trust(leader, room)
         for member in members:
             await self.join(member, room)
         return room

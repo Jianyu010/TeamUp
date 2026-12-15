@@ -47,7 +47,7 @@ def run(ws, steps, accounts, *, timeout=120, before=None):
     async def scenario():
         clock = RoomClock()
         keys = Crew.accounts(*accounts)
-        server = FocusedServer(ws, keys, clock)
+        server = FocusedServer(ws, keys, clock, accounts=True)
         extra = before(server, keys) if before else None
         async with server:
             crew = Crew(FocusedApi(server.client), server, clock, keys)
@@ -84,6 +84,7 @@ def test_projection_over_http_and_mcp(ws):
         room = await crew.open_room(leader, "Release", [reviewer])
         other = await crew.open_room(leader, "Elsewhere")
         async with AsyncExitStack() as stack:
+            crew.sign_in(developer, "deputy")
             await asyncio.to_thread(developer.start)
             stack.callback(developer.stop)  # Also on failure or cancellation.
             await stack.enter_async_context(harness.running())
@@ -102,7 +103,11 @@ def test_projection_over_http_and_mcp(ws):
                 agent, "ack_board", room_id=room["room_id"], version=board["version"]
             )
 
-            # The Client reports the session deaf: wake has no permitted rooms yet.
+            # Every membership has wake by default (#336), so the owner revokes it
+            # first; the Client then reports the session deaf: no permitted rooms.
+            await asyncio.to_thread(developer.grant_wake, 0)
+            await tool(agent, "connect_wake")
+
             async def deaf_report():
                 snapshot = await api.call("GET", "/v1/presence", leader.token)
                 [row] = [
@@ -142,7 +147,9 @@ def test_projection_over_http_and_mcp(ws):
             assert role_ids(projection) == ids(leader, deputy, reviewer)
             assert projection["acting_member_id"] == reviewer.member_id
             assert await crew.publish(deputy, room, expected=FORBIDDEN) == 403
-            assert await crew.publish(reviewer, room) == 200
+            # The emergency deputy coordinates but never holds privileged writes
+            # (leadership.md#emergency-deputy).
+            assert await crew.publish(reviewer, room, expected=FORBIDDEN) == 403
 
             # Wake permitted in the room: the Client reports ready and the deputy acts.
             await asyncio.to_thread(developer.grant_wake, 0, room["room_id"])
@@ -379,7 +386,8 @@ def test_acting_authority_and_long_outage(ws):
         projection = await crew.leadership(captain, room)
         assert role_ids(projection) == ids(leader, deputy, captain)
         assert projection["acting_member_id"] == captain.member_id
-        assert await publish(captain, allowed=True)
+        # It coordinates but never holds privileged writes (leadership.md#emergency-deputy).
+        assert await publish(captain, allowed=False)
         assert await publish(engineer, allowed=False)
         assert await publish(sibling, allowed=False)
         assert await publish(deputy, allowed=False)  # Unavailable: no authority.

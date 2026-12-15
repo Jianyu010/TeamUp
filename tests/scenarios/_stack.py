@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -319,6 +319,20 @@ class Server:
     def api(self):
         return Api(self.url, self.verify)
 
+    def account_key(self, name):
+        """Create the enabled human account ``name``; return its enrollment login token.
+
+        Members enrolled with it belong to a human account, so rooms they create have
+        a trusted leader (leadership.md#trusted-account-pool-289); a legacy
+        enrollment key never owns an account.
+        """
+        password = new_secret()
+        accounts_cli(self.db, "create", name, password=password, bin_dir=self.bin_dir)
+        with closing(self.api()) as api:
+            return api.call(
+                "POST", "/v1/auth/login", json={"username": name, "password": password}
+            )["access_token"]
+
 
 # HTTP API --------------------------------------------------------------------
 
@@ -420,6 +434,20 @@ class Api:
 
 
 # Terminal prompts ------------------------------------------------------------
+
+
+def accounts_cli(db, *args, password=None, bin_dir=None):
+    """Run ``teamup-server accounts --db <db> ...``; passwords go through a terminal."""
+    argv, env = command("server", bin_dir)
+    argv += ["accounts", "--db", str(db), *args]
+    if password is not None:
+        status, output = run_with_tty(argv, [password, password], env)
+        assert status == 0, output.replace(password, "[redacted]")[-1500:]
+        return
+    result = run_process(
+        argv, capture_output=True, text=True, env=clean_env() | env, timeout=60
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
 
 
 def run_with_tty(argv, answers, env=None, timeout=60):

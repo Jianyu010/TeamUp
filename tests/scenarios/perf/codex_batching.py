@@ -430,11 +430,14 @@ class Exercise:
 
 
 async def sample(ws, load, profile):
-    sender_key = _stack.new_secret()
-    server = _stack.Server(ws, {"writers": sender_key})
-    password = _stack.new_secret()
+    server = _stack.Server(ws, {})
+    password, writer_password = _stack.new_secret(), _stack.new_secret()
     await asyncio.to_thread(
         account_cli, server, "create", "batchowner", password=password
+    )
+    # The sender creates and revises the rooms, so a human account owns it (#289).
+    await asyncio.to_thread(
+        account_cli, server, "create", "batchwriter", password=writer_password
     )
     await asyncio.to_thread(server.start)
     async with httpx.AsyncClient(base_url=server.url, trust_env=False) as http:
@@ -443,8 +446,13 @@ async def sample(ws, load, profile):
         )
         login.raise_for_status()
         owner = login.json()["access_token"]
+        login = await http.post(
+            "/v1/auth/login",
+            json={"username": "batchwriter", "password": writer_password},
+        )
+        login.raise_for_status()
         api = FocusedApi(http)
-        sender = await api.enroll(sender_key, "Artifact Writer")
+        sender = await api.enroll(login.json()["access_token"], "Artifact Writer")
         client = Installation(ws, "batch-client", server, owner, codex_mode="load")
         await asyncio.to_thread(client.start)
         try:

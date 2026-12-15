@@ -78,8 +78,8 @@ async def archive_writes(ws, quick, profile):
     background, races = (
         (12, 6) if quick else ((2500, 120) if profile == "weekly" else (300, 30))
     )
-    key = _stack.new_secret()
-    server = _stack.Server(ws, {"owner": key}).start()
+    server = _stack.Server(ws, {}).start()
+    key = server.account_key("owner")  # A human account owns the creator (#289).
     with closing(server.api()) as api:
         creator = api.enroll(key, "Archive load creator", session="creator")
 
@@ -161,11 +161,13 @@ async def archive_reads(ws, quick, profile):
         (24, 2) if quick else ((3000, 8) if profile == "weekly" else (300, 4))
     )
     page_size = 10 if quick else 50
-    key = _stack.new_secret()
-    server = _stack.Server(ws, {"owner": key}).start()
+    server = _stack.Server(ws, {}).start()
+    key = server.account_key("owner")  # A human account owns the creator (#289).
     with closing(server.api()) as api:
         creator = api.enroll(key, "Archive reader", session="reader")
-        outsider = api.enroll(key, "Archive outsider", session="outsider")
+        # A separate account, so the outsider is never trusted in the creator's rooms.
+        outsider_key = server.account_key("outsider")
+        outsider = api.enroll(outsider_key, "Archive outsider", session="outsider")
         live = api.create_room(creator, "Active room")
 
     async with httpx.AsyncClient(

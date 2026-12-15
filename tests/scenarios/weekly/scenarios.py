@@ -395,7 +395,10 @@ async def we03(options) -> str:
 async def we04(options) -> str:
     secret = f"handoff-{uuid4().hex[:10]}"
     specs = [Spec("A", "Backend"), Spec("B", "Verifier")]
-    async with Run("WE-04", specs, options) as run:
+    # A human account owns the creator so it may publish the Board (#289).
+    async with Run(
+        "WE-04", specs, options, accounts=(("A",),), static_accounts=True
+    ) as run:
         await run.phase(("A", tasks.create_room("Board handoff", RULES, PROTOCOL)))
         room_id = run.room_id()
         await run.phase(("B", tasks.join_room(room_id, "Verifier ready.")))
@@ -417,7 +420,10 @@ async def we04(options) -> str:
             if not all(
                 response.is_success for response in (a_listing, b_listing, capability)
             ):
-                raise Failure("Could not resolve the Board handoff scope")
+                raise Failure(
+                    "Could not resolve the Board handoff scope: "
+                    f"{[(r.status_code, r.text[:200]) for r in (a_listing, b_listing, capability)]}"
+                )
             a_room = next(
                 row for row in a_listing.json()["rooms"] if row["room_id"] == room_id
             )
@@ -802,7 +808,8 @@ async def we07(options) -> str:
         Spec("A", "Coordinator"),
         Spec("B", "Verifier", facts=[f"The release smoke test passed on {fixture}."]),
     ]
-    async with Run("WE-07", specs, options) as run:
+    # Human accounts own both: A leads and invites, B must be trusted to succeed (#289).
+    async with Run("WE-07", specs, options, accounts=(("A",), ("B",))) as run:
         # The invitee must exist before it can be found and invited.
         await run.turn("B", tasks.register())
         opened = await run.turn(
@@ -817,12 +824,15 @@ async def we07(options) -> str:
             task["title"]: task for task in opened.output_of("teamup_create_task")
         }
         dm = await run.dm_messages(invitation["dm_id"], "A")
-        if dm != [invitation] or not (
+        # The receipt is the DM message plus the invitation's own fields (mcp-client-v1.md).
+        receipt_only = {"invitation_id", "expires_at", "status", "invitation_token"}
+        message = {k: v for k, v in invitation.items() if k not in receipt_only}
+        if dm != [message] or invitation.get("status") != "pending" or not (
             child in invitation["text"]
             and "Release verification" in invitation["text"]
             and "board" in invitation["text"].lower()
         ):
-            raise Failure(f"The invitation is not the expected DM: {dm}")
+            raise Failure(f"The invitation is not the expected DM: {dm} vs {invitation}")
 
         # B has no DM wake grant, so it reads the passive invitation notice.
         await run.turn(
@@ -855,6 +865,7 @@ async def we07(options) -> str:
         # Both sessions are wakeable in the focused room, as a normal harness pair
         # would be: succession ranks only members the Server can reach.
         await run.reachable(parent, child)
+        await run.trust("A", child, "B")
         await run.eventually(successor, "a fresh heartbeat from B")
         handed = await run.turn("A", tasks.hand_over(child))
         [receipt] = handed.output_of("teamup_handoff_room_leadership")

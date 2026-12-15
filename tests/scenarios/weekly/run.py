@@ -10,6 +10,8 @@ import re
 import time
 from pathlib import Path
 
+import httpx
+
 from .agents import OpencodeAgent, ScriptedAgent, Scrubber, Spec, Turn, write_transcript
 from .stack import Stack, call
 from .tasks import Task, wake
@@ -24,13 +26,21 @@ class BudgetExceeded(Failure):
 
 
 class Run:
-    def __init__(self, scenario_id: str, specs: list[Spec], options: dict, *, accounts=()):
+    def __init__(
+        self,
+        scenario_id: str,
+        specs: list[Spec],
+        options: dict,
+        *,
+        accounts=(),
+        static_accounts=False,
+    ):
         self.id = scenario_id
         self.specs = {spec.name: spec for spec in specs}
         self.options = options
         self.max_turns = options["max_turns"]
         self.deadline = time.monotonic() + options["max_seconds"]
-        self.stack = Stack(list(self.specs), accounts)
+        self.stack = Stack(list(self.specs), accounts, static_accounts=static_accounts)
         self.agents: dict = {}
         self.turns: list[Turn] = []
         self.started_turns = 0
@@ -136,6 +146,45 @@ class Run:
         if failed:
             raise Failure(f"{reader} could not {operation}: {result}")
         return result
+
+    async def trust(self, leader: str, room_id: str, *names: str) -> None:
+        """The leader's account adds the named developers' accounts to the room's
+        trusted pool, so they may lead or succeed (#289). Each developer must be
+        account-backed (``Run(..., accounts=...)``)."""
+        groups = dict(enumerate(self.stack.accounts, start=1))
+        missing = [n for n in names if not any(n in g for g in groups.values())]
+        if not names or missing:
+            raise Failure(f"Run.trust needs account-backed developers, not {missing or names}")
+        usernames = {
+            f"weekly-owner-{index}" for index, group in groups.items() if set(group) & set(names)
+        }
+        pool = await self.read(leader, "room_trusted_pool", room_id=room_id)
+        pooled = {row.get("username") for row in pool.get("accounts", [])}
+        wanted = usernames - pooled
+        if not wanted:
+            return
+        owners = [
+            row["owner_id"]
+            for row in pool.get("candidate_accounts", [])
+            if row.get("username") in wanted
+        ]
+        if len(owners) != len(wanted):
+            raise Failure(f"Could not find {sorted(wanted)} among candidates: {pool}")
+        token = self.stack.developers[leader].account_token
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{self.stack.port}/v1/", trust_env=False
+        ) as api:
+            reply = await api.post(
+                f"account/rooms/{room_id}/trusted-pool",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "policy_revision": pool["policy_revision"],
+                    "add_owner_ids": owners,
+                    "remove_owner_ids": [],
+                },
+            )
+        if reply.status_code != 200:
+            raise Failure(f"Trusted pool update failed: {reply.text}")
 
     async def has_acked(self, name: str, room_id: str) -> bool:
         """TeamUp refuses reads until the member acked the current board."""

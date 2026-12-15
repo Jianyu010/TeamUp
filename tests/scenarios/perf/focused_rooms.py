@@ -611,7 +611,7 @@ async def focused_pressure(ws, quick, profile):
     key, clock = _stack.new_secret(), RoomClock()
     try:
         async with FocusedServer(
-            ws, {"owner": key}, clock, connections=3 * concurrency + 8
+            ws, {"owner": key}, clock, connections=3 * concurrency + 8, accounts=True
         ) as server:
             async with asyncio.timeout(budget):
                 work = await Workload.build(

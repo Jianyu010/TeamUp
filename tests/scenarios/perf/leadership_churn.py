@@ -140,6 +140,10 @@ class Churn:
                 json={"name": state.names[0][0]},
             )
             await self.api.acknowledge(state.path, state.leader.token)
+            # Only this room's accounts: a pool update adds at most 50 at a time.
+            await self.crew.trust(
+                state.leader, state.room, {account for _, account in state.names}
+            )
             for member in members[1:]:
                 await self.crew.join(member, state.room)
             projection = await self.crew.leadership(state.leader, state.room)
@@ -302,9 +306,14 @@ class Churn:
                 f"{where}: acting {view['acting_member_id']} expected {expected}"
             )
 
-        # Authority belongs only to the acting leader (board view can_edit).
+        # Privileged authority (board view can_edit) belongs to the available leader,
+        # else the available deputy, else the leader nominally; an emergency deputy
+        # acts for coordination only and never edits (leadership.md#authority).
+        privileged = next(
+            (m for m in (ids["leader"], ids["deputy"]) if available(m)), ids["leader"]
+        )
         expect = {
-            member_id: member_id == expected
+            member_id: member_id == privileged
             for member_id in (ids["leader"], ids["deputy"], emergency)
             if member_id is not None
         }
@@ -671,7 +680,7 @@ async def leadership_churn(ws, quick, profile):
     keys = Crew.accounts(*sorted({account for room in names for _, account in room}))
     try:
         async with FocusedServer(
-            ws, keys, clock, connections=concurrency + 8, liveness={}
+            ws, keys, clock, connections=concurrency + 8, liveness={}, accounts=True
         ) as server:
             crew = Crew(FocusedApi(server.client), server, clock, keys)
             churn = Churn(crew, samples, names, concurrency)

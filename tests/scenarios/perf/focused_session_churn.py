@@ -173,7 +173,10 @@ async def verify_roster(api, path, leader_row, workers, board_version):
 
 async def verify_tasks(api, path, leader_id, workers, receipts):
     page = await read(api, path + "/tasks", limit=100)
-    assert page == {"tasks": receipts, "next_after": None}
+    # The page also carries next_before and the visible counts (room-tasks.md, #311).
+    assert page["tasks"] == receipts
+    assert page["next_after"] is None
+    assert page["total_count"] == len(receipts)
     for worker in workers:
         task_id = worker.task["task_id"]
         member_id = worker.member["member_id"]
@@ -238,7 +241,9 @@ async def churn(api, developer, installs, count, cohort_size):
         tasks.append(task)
     cohorts = [tasks[i : i + cohort_size] for i in range(0, count, cohort_size)]
 
-    retire = partial(retire_worker, api=api, enrollment_key=developer.enrollment_key)
+    # Re-enroll as the binding's own owner: the account the Client signs in with.
+    owner_token = json.loads(developer.config_path.read_text())["account_token"]
+    retire = partial(retire_worker, api=api, enrollment_key=owner_token)
     workers, outgoing, receipts, lifetimes = [], [], [], []
     for transition, cohort_tasks in enumerate([*cohorts, []]):
         incoming = await batch(
@@ -311,8 +316,11 @@ async def focused_session_churn(ws, quick, profile):
         for kind, key in installs.items()
     ]
     config["codex_command"] = []
-    developer.config_path.write_text(json.dumps(config))
     server.start()
+    # A human account owns the leader so it holds trusted room authority (#289).
+    config.pop("enrollment_key", None)
+    config["account_token"] = server.account_key("churn")
+    developer.config_path.write_text(json.dumps(config))
     developer.start()
     async with (
         asyncio.timeout(90),
