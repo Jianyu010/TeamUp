@@ -484,6 +484,11 @@ class RoomSync:
         self._reader_bindings: dict[str, ConfirmedRoomBinding] = {}
         self._invalidation_watchers: set[RoomInvalidation] = set()
         self._validated: dict[tuple[str, str], RoomHistoryScope] = {}
+        # Serial of the latest Console task write per room, and the serial each validated
+        # reader's sync started after. Both live only as long as the room has a reader.
+        self._task_write_serial = 0
+        self._task_writes: dict[str, int] = {}
+        self._task_writes_seen: dict[tuple[str, str], int] = {}
         self._generation_reads = 0
         self._generations: dict[str, tuple[int, str | None]] = {}
         self._task_paging: dict[tuple[str, str], bool] = {}
@@ -513,6 +518,7 @@ class RoomSync:
                 yield access
             finally:
                 self._active.remove(access)
+                self._prune_task_writes(room_id)
 
     def invalidate(
         self, binding: ConfirmedRoomBinding, room_id: str | None = None
@@ -527,7 +533,7 @@ class RoomSync:
             if _identity(stamp.binding) == identity and (
                 room_id is None or stamp.scope.room_id == room_id
             ):
-                del self._validated[key]
+                self._drop_validated(key)
         if room_id is None:
             for session, confirmed in tuple(self._reader_bindings.items()):
                 if _identity(confirmed) == identity:
@@ -570,7 +576,7 @@ class RoomSync:
             self._store.invalidate_other_generations(profile, generation)
             for key, stamp in tuple(self._validated.items()):
                 if stamp.scope.server_profile == profile:
-                    del self._validated[key]
+                    self._drop_validated(key)
             if observed is not None:
                 self._notify_invalidation(None, None)
         if generation is not None and self._task_paging.get((profile, generation)) is not False:
@@ -629,6 +635,8 @@ class RoomSync:
             or (board_version is not None and stamp.board_version != board_version)
             or (member_id is not None and stamp.scope.member_id != member_id)
             or not self.history_scope_current(stamp)
+            or self._task_writes.get(room_id, 0)
+            > self._task_writes_seen.get((session, room_id), 0)
         ):
             return None
         projection = self._store.load(stamp.scope)
@@ -761,12 +769,31 @@ class RoomSync:
                 )
             self.invalidate(access.binding, access.room_id)
 
+    def note_task_write(self, room_id: str) -> None:
+        """Stop serving local tasks for the room until a sync started after this write."""
+        self._task_write_serial += 1
+        self._task_writes[room_id] = self._task_write_serial
+
+    def _drop_validated(self, key: tuple[str, str]) -> None:
+        del self._validated[key]
+        self._task_writes_seen.pop(key, None)
+        self._prune_task_writes(key[1])
+
+    def _prune_task_writes(self, room_id: str) -> None:
+        # A sync that starts later records a serial past every write, so a room with no
+        # validated or in-flight reader no longer needs its write serial.
+        if room_id in self._task_writes and not any(
+            key[1] == room_id for key in self._validated
+        ) and not any(access.room_id == room_id for access in self._active):
+            del self._task_writes[room_id]
+
     async def refresh(
         self, access: RoomAccess, selected: dict, read: RoomRead
     ) -> RoomView | None:
         membership = selected.get("membership_id")
         version = selected.get("current_board_version")
         key = (access.session_id, access.room_id)
+        task_writes = self._task_write_serial
         previous_stamp = self._validated.get(key)
         if previous_stamp is not None and (
             previous_stamp.scope.membership_id != membership
@@ -775,7 +802,7 @@ class RoomSync:
         ):
             if previous_stamp.scope.membership_id == membership:
                 self._store.invalidate(previous_stamp.scope)
-            del self._validated[key]
+            self._drop_validated(key)
         generation = await self.observe_generation(access, read)
         if generation is None:
             return None
@@ -810,6 +837,7 @@ class RoomSync:
                     membership_id=previous.membership_id,
                 )
         self._validated[key] = RoomHistoryScope(scope, view.revision, version, access.binding)
+        self._task_writes_seen[key] = task_writes
         return view
 
     async def _catch_up(
@@ -846,7 +874,7 @@ class RoomSync:
                 affected = {access.session_id}
                 for key, stamp in tuple(self._validated.items()):
                     if stamp.scope == scope:
-                        del self._validated[key]
+                        self._drop_validated(key)
                         affected.add(key[0])
                 self._store.invalidate(scope)
                 for session in affected:
