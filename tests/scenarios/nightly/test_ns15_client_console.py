@@ -1048,7 +1048,9 @@ def test_browser_connections_follow_both_scroll_panels(ws):
         with browser_page(
             str(console.base_url), redact=(password, url.split("#", 1)[1])
         ) as (page, expect):
-            page.set_viewport_size({"width": 1000, "height": 460})
+            # Sized so revealing the wake control clips exactly one session card; the
+            # Private room retention button (#349) sits below the session list.
+            page.set_viewport_size({"width": 1000, "height": 480})
             wake_requests = []
             page.route(
                 "**/api/wake-settings", lambda route: wake_requests.append(route)
