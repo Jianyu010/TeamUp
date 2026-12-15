@@ -885,3 +885,29 @@ for (const replacement of [{...archivePolicy, policy_digest: "new"}, {state: "un
     assert.equal(view.get("focus-indefinite").disabled, replacement.state !== "ready");
   });
 }
+
+test("changing rooms resets private child choices and isolates late policy responses", async (t) => {
+  let finish;
+  const delayed = new Promise((resolve) => { finish = resolve; });
+  let reads = 0;
+  const view = panel(t, {
+    room: {...root, visibility: "private"},
+    respond: (path) => {
+      if (path !== "/api/private-retention-policy") return empty;
+      return ++reads === 2 ? delayed : archivePolicy;
+    },
+  });
+  await view.api.refresh();
+  view.get("focus-indefinite").checked = true;
+  view.state.room = {...root, id: "public", visibility: "public"};
+  const pending = view.api.refresh({forceSettings: true});
+  assert.equal(view.get("focus-private").checked, false);
+  assert.equal(view.get("focus-indefinite").checked, false);
+  view.state.room = {...root, id: "next", visibility: "private"};
+  await view.api.refresh();
+  assert.equal(view.get("focus-create").disabled, false);
+  finish({state: "unavailable"});
+  await pending;
+  assert.equal(view.get("focus-indefinite").disabled, false);
+  assert.match(view.text("focus-disclosure"), /Archive A/);
+});

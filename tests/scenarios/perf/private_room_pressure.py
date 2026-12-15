@@ -150,7 +150,9 @@ SCRUBBED = """
 async def _expect(db, expected, condition):
     # Startup launches maintenance in the background. Let it advance its
     # own batch cursor on one server, without driving inline room reads.
-    async with asyncio.timeout(10):
+    # Allow one readiness window per 100-room maintenance batch.
+    batches = max(1, (len(expected) + 99) // 100)
+    async with asyncio.timeout(10 * batches):
         while not expected <= _observed(db, condition):
             await asyncio.sleep(0.05)
 
@@ -191,13 +193,11 @@ async def private_room_pressure(ws, quick: bool, profile: str):
     except Exception as exc:  # noqa: BLE001 - sanitize all fixture failures
         # HTTP assertion bodies may include credentials. Keep only synthetic
         # operation tags and the failing source line in the report.
-        frame = next(
-            f
-            for f in reversed(traceback.extract_tb(exc.__traceback__))
-            if f.filename == __file__
-        )
+        frames = reversed(traceback.extract_tb(exc.__traceback__))
+        frame = next((f for f in frames if f.filename == __file__), None)
+        location = f"{frame.name}:{frame.lineno}" if frame else "unknown"
         raise BenchmarkFailure(
-            f"NP-29 seed={seed} {type(exc).__name__} at {frame.name}:{frame.lineno} "
+            f"NP-29 seed={seed} {type(exc).__name__} at {location} "
             f"recent={list(trace)[-5:]}",
             [duration()],
         ) from None

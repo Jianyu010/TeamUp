@@ -514,7 +514,7 @@ export function focusedRoomPanel(context) {
   }
 
   function enter(room, actor) {
-    clear();
+    reset();
     scope = {room: room.id, actor: actor.id, member: actor.member_id};
   }
 
@@ -1401,8 +1401,6 @@ export function focusedRoomPanel(context) {
     poolLoading = false;
     pendingInvites = null;
     invitesLoading = false;
-    retentionPolicy = null;
-    retentionLoading = false;
     status.textContent = "";
     if (poolStatus) poolStatus.textContent = "";
     if (inviteStatus) inviteStatus.textContent = "";

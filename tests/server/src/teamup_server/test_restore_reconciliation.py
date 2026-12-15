@@ -206,12 +206,18 @@ def test_restore_converted_family_preserves_each_closure_notice(tmp_path: Path) 
     child = source.create_linked_room(
         peer_token, parent, "Child", "R", "P", "since_joining", "create-child"
     )["room_id"]
+    for room in (parent, child):
+        source.read_board(peer_token, room)
+        source.confirm_board(peer_token, room, 1)
+    source.create_task(peer_token, child, "work", "Child only", None, None)
     _snapshot_sqlite(live, backup)
     source.update_room_visibility(peer, child, 1, "private")
     source.update_room_visibility(account, parent, 1, "private")
     source.disable_account("alice")
     restored = Collaboration(backup, {}, clock=clock)
     restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    assert restored.list_tasks(peer_token, parent)["tasks"] == []
+    assert len(restored.list_tasks(peer_token, child)["tasks"]) == 1
     notices = restored.room_notices(peer_token)["notices"]
     assert {n["room_id"] for n in notices if n["kind"] == "private_room_closed"} == {parent, child}
 

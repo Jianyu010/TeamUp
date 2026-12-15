@@ -31,6 +31,8 @@ def test_failure_retains_bounded_replay_without_response_bodies(
             raise AssertionError("sensitive response")
         return [1.0]
 
+    if fail_request:
+        monkeypatch.setattr(pressure, "__file__", "relative/private_room_pressure.py")
     monkeypatch.setattr(pressure, "_exercise", incomplete)
     monkeypatch.setenv("TEAMUP_PRIVATE_PRESSURE_SEED", "42")
     with pytest.raises(pressure.BenchmarkFailure) as caught:

@@ -8306,7 +8306,9 @@ class Collaboration:
             "SELECT visibility, name, retention_choice, retention_destination FROM rooms WHERE room_id = ?",
             (room_id,),
         ).fetchone()
-        is_private = room_meta is not None and room_meta["visibility"] == "private"
+        if room_meta is None:
+            raise CollaborationError("not_found")
+        is_private = room_meta["visibility"] == "private"
         view = _leadership_view(connection, room_id, now_us)
         members = [
             {**row, "leadership_role": _leadership_role(view, row["member_id"])}
@@ -8368,6 +8370,7 @@ class Collaboration:
                         "archive_reason": reason,
                         "production_expires_us": production_expires_us,
                         "frozen_trusted_pool": enabled_owners if reason == "trusted_leadership_lost" else [],
+                        "skip_rollup": skip_rollup,
                     },
                     now,
                 )
@@ -8387,7 +8390,7 @@ class Collaboration:
                     notified.extend(child_notified)
             expires_at = _rfc3339(_EPOCH + timedelta(microseconds=production_expires_us))
             revivable = reason == "trusted_leadership_lost" and bool(enabled_owners)
-            room_name = room_meta["name"] if room_meta is not None else ""
+            room_name = room_meta["name"]
             notice_text = (
                 f"Private room '{room_name}' ({room_id}) closed ({reason}). "
                 "Contact a trusted lead outside TeamUp to coordinate next steps."
@@ -9318,6 +9321,7 @@ class Collaboration:
                                 rid,
                                 str(payload["archived_at"]),
                                 str(payload["archive_reason"]),
+                                skip_rollup=payload.get("skip_rollup", False),
                                 restored_closure=entry,
                             )
                             notified_reconcile.update(closed_notified)
