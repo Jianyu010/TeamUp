@@ -22,7 +22,7 @@ const assets = new Map([
 ]);
 const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
-  "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events",
+  "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events", "/api/task-count",
   "/api/child-rooms", "/api/room-leadership", "/api/room-trusted-pool",
   "/api/room-invitations", "/api/my-invitations", "/api/private-retention-policy",
 ]);

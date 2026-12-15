@@ -1657,6 +1657,12 @@ class Handler(BaseHTTPRequestHandler):
                 before=before,
                 limit=limit,
             )
+        if path == "/api/task-count":
+            if params.keys() != {"room", "status"}:
+                raise ValueError
+            if not is_uuid(params["room"]) or params["status"] not in {"open", "finished"}:
+                raise ValueError
+            return self._reader.task_count(params["room"], params["status"])
         if path == "/api/task-events":
             if (
                 not {"session", "room", "task"}

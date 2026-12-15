@@ -10477,6 +10477,59 @@ class Collaboration:
                 "unaddressed_count": unaddressed_count,
             }
 
+    def addressed_task_numbers(
+        self,
+        token: str,
+        room_id: str,
+        status: str,
+        after: int = 0,
+        limit: int = 1000,
+    ) -> dict:
+        """Numbers of visible addressed tasks, so a Client can count a multi-session union."""
+        if status not in ("open", "finished") or after < 0 or not 1 <= limit <= 5000:
+            raise CollaborationError("invalid_request")
+        with self._transaction() as connection:
+            member_id = _member(connection, token)["member_id"]
+            membership = _room_member(connection, room_id, member_id)
+            _require_current_board(membership)
+            unaddressed_count: int | None = None
+            if after == 0:
+                unaddressed_count = self._task_counts(connection, room_id, member_id)[
+                    f"{status}_unaddressed"
+                ]
+            rows = connection.execute(
+                """
+                SELECT t.task_number FROM tasks AS t
+                WHERE t.room_id = ? AND t.status = ? AND t.task_number > ?
+                    AND EXISTS (
+                        SELECT 1 FROM task_addressees AS a WHERE a.task_id = t.task_id
+                    )
+                    AND (
+                        t.creator_member_id = ?
+                        OR EXISTS (
+                            SELECT 1 FROM task_addressees AS a
+                            WHERE a.task_id = t.task_id AND a.member_id = ?
+                        )
+                    )
+                ORDER BY t.task_number ASC
+                LIMIT ?
+                """,
+                (
+                    room_id,
+                    status,
+                    min(after, _SQLITE_MAX_ID),
+                    member_id,
+                    member_id,
+                    limit + 1,
+                ),
+            ).fetchall()
+            numbers = [int(row[0]) for row in rows[:limit]]
+            return {
+                "task_numbers": numbers,
+                "next_after": numbers[-1] if len(rows) > limit else None,
+                "unaddressed_count": unaddressed_count,
+            }
+
     def get_task(self, token: str, room_id: str, task_id: str) -> dict:
         with self._transaction() as connection:
             member_id, task = _authorized_task(connection, token, room_id, task_id)
