@@ -140,7 +140,10 @@ class Churn:
                 json={"name": state.names[0][0]},
             )
             await self.api.acknowledge(state.path, state.leader.token)
-            await self.crew.trust(state.leader, state.room)
+            # Only this room's accounts: a pool update adds at most 50 at a time.
+            await self.crew.trust(
+                state.leader, state.room, {account for _, account in state.names}
+            )
             for member in members[1:]:
                 await self.crew.join(member, state.room)
             projection = await self.crew.leadership(state.leader, state.room)
