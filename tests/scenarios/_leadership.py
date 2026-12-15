@@ -121,20 +121,22 @@ class Crew:
         )
         wanted = {owners[name] for name in (owners if accounts is None else accounts)}
         path = room_path(room)
-        pool = await self.api.call("GET", f"{path}/trusted-pool", leader.token)
-        pooled = {row["owner_id"] for row in pool["accounts"]}
-        if wanted <= pooled:
-            return
-        await self.api.call(
-            "POST",
-            path.replace("/v1/rooms/", "/v1/account/rooms/", 1) + "/trusted-pool",
-            self.keys[account],
-            json={
-                "policy_revision": pool["policy_revision"],
-                "add_owner_ids": sorted(wanted - pooled),
-                "remove_owner_ids": [],
-            },
-        )
+        while True:
+            pool = await self.api.call("GET", f"{path}/trusted-pool", leader.token)
+            missing = sorted(wanted - {row["owner_id"] for row in pool["accounts"]})
+            if not missing:
+                return
+            # One update adds at most 50 accounts; re-read the revision for the next.
+            await self.api.call(
+                "POST",
+                path.replace("/v1/rooms/", "/v1/account/rooms/", 1) + "/trusted-pool",
+                self.keys[account],
+                json={
+                    "policy_revision": pool["policy_revision"],
+                    "add_owner_ids": missing[:50],
+                    "remove_owner_ids": [],
+                },
+            )
 
     async def beat(self, *members, reachability=None):
         """Heartbeat now; ``reachability`` is the optional report body."""
