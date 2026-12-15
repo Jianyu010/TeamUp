@@ -304,10 +304,11 @@ function actionIcon(kind) {
   return icon;
 }
 
-// The room-loss states that clear the room in console.js (lostRoomStates).
+// The room-loss states that clear the room in console.js (lostRoomStates), plus the
+// sign-out answer, which also clears protected views (client-console.md).
 const roomDenialStates = new Set([
   "not_found", "unauthorized", "forbidden", "not_registered", "membership_changed",
-  "member_identity_changed", "member_retired", "room_archived",
+  "member_identity_changed", "member_retired", "room_archived", "sign_in_required",
 ]);
 
 export function roomMembers({read, subject, chat, policyChanged, namesChanged, actionFor, detailActionFor}) {
@@ -315,6 +316,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   const panel = get("member-detail");
   let page = null;
   let pageStarted;
+  let renders = 0;
   let stale = false;
   let showStalePresence = false;
   let request = null;
@@ -478,6 +480,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   }
 
   function render(result, started, roomId, {lastLoaded = false, preservePresence = false} = {}) {
+    if (result !== page) renders++;  // A new page, not a retained re-render.
     page = result;
     pageStarted = started;
     stale = lastLoaded;
@@ -594,7 +597,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     const scope = subject();
     if (!scope || request) return;
     const started = performance.now();
-    const pending = {};
+    const pending = {renders};
     request = pending;
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
@@ -604,7 +607,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         // undo an authoritative denial for the same room and reader.
         const current = subject();
         if (pending.superseded && roomDenialStates.has(result.state) && current?.room === scope.room &&
-            current?.session === scope.session && !(pageStarted > started)) {
+            current?.session === scope.session && renders === pending.renders) {
           render({...result, members: []}, started, scope.room);
         }
         return;

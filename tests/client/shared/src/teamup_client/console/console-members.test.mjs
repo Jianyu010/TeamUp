@@ -463,6 +463,39 @@ test("a superseded transient roster failure keeps the retained roster", async (t
   assert.deepEqual(roster.orderedIds(), ["reader"]);
 });
 
+test("a superseded sign-out answer clears the roster", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh({preservePresence: true});
+  result = null;
+  const pending = roster.refresh({preservePresence: true});
+  roster.markStale({preservePresence: true});
+  respond({state: "sign_in_required", members: []});
+  await pending;
+  assert.deepEqual(roster.orderedIds(), []);
+});
+
+test("a superseded denial cannot replace a newer page loaded at the same instant", async (t) => {
+  const replies = [];
+  const roster = room(t, [], [], {
+    read: () => new Promise((resolve) => replies.push(resolve)),
+  });
+  const first = roster.refresh();
+  replies[0]({state: "ready", members: [member("reader", "online")]});
+  await first;
+  const older = roster.refresh();  // The clock does not move between these reads.
+  roster.markStale();
+  const newer = roster.refresh();
+  replies[2]({state: "ready", members: [member("writer", "online")]});
+  await newer;
+  replies[1]({state: "not_found", members: []});
+  await older;
+  assert.deepEqual(roster.orderedIds(), ["writer"]);
+});
+
 test("a superseded read with an unrecognized state keeps the retained roster", async (t) => {
   let respond;
   let result = {state: "ready", members: [member("reader", "online")]};
