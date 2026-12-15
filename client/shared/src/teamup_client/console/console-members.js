@@ -317,6 +317,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   let page = null;
   let pageStarted;
   let renders = 0;
+  let resets = 0;
   let stale = false;
   let showStalePresence = false;
   let request = null;
@@ -468,6 +469,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     pageStarted = undefined;
     stale = false;
     showStalePresence = false;
+    resets++;  // Cancels every read in flight, even one markStale() superseded first.
     request = null;
     rows = [];
     recentCommunication.clear();
@@ -597,7 +599,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     const scope = subject();
     if (!scope || request) return;
     const started = performance.now();
-    const pending = {renders};
+    const pending = {renders, resets};
     request = pending;
     if (!page) get("roster-status").textContent = "Reading room members…";
     try {
@@ -606,7 +608,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         // A Connecting or Updating transition supersedes the read but cannot
         // undo an authoritative denial for the same room and reader.
         const current = subject();
-        if (pending.superseded && roomDenialStates.has(result.state) && current?.room === scope.room &&
+        if (pending.superseded && resets === pending.resets && roomDenialStates.has(result.state) && current?.room === scope.room &&
             current?.session === scope.session && renders === pending.renders) {
           render({...result, members: []}, started, scope.room);
         }
@@ -614,6 +616,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
       }
       if (result.state === "unavailable" && retain(scope, preservePresence)) return;
       if (result.state === "ready" && started < pageStarted) return;
+      // A denial read before a page that publish() has since shown is out of date too.
+      if (result.state !== "ready" && renders !== pending.renders) return;
       render(result, started, scope.room);
     } catch (error) {
       const delayed = error.message === "connection" || error.message === "connection_changed";

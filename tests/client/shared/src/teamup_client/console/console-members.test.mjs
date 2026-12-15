@@ -117,6 +117,7 @@ function room(t, members, messages, options = {}) {
     refresh: roster.refresh,
     reset: roster.reset,
     markStale: roster.markStale,
+    publish: roster.publish,
     orderedIds: () => rail.children.map((row) => row.dataset.member),
     action: (id) => rail.children.find((row) => row.dataset.member === id)?.children
       .find((child) => child.className === "member-action"),
@@ -493,6 +494,42 @@ test("a superseded denial cannot replace a newer page loaded at the same instant
   await newer;
   replies[1]({state: "not_found", members: []});
   await older;
+  assert.deepEqual(roster.orderedIds(), ["writer"]);
+});
+
+test("a reset after markStale still cancels the read's late denial", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh();
+  result = null;
+  const pending = roster.refresh();
+  roster.markStale();
+  roster.reset();
+  const status = document.getElementById("roster-status").textContent;
+  respond({state: "not_found", members: []});
+  await pending;
+  assert.equal(document.getElementById("roster-status").textContent, status);
+  assert.notEqual(status, "Room members unavailable.");
+});
+
+test("a denial read before a newer published page leaves that page", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh();
+  result = null;
+  roster.advanceTime(1);
+  const pending = roster.refresh();
+  roster.advanceTime(1);
+  roster.publish({state: "ready", members: [member("writer", "online")]}, performance.now());
+  assert.deepEqual(roster.orderedIds(), ["writer"]);
+  respond({state: "not_found", members: []});
+  await pending;
   assert.deepEqual(roster.orderedIds(), ["writer"]);
 });
 
