@@ -172,38 +172,43 @@ export function taskPanel(context) {
   }
 
   // The lower bound N+ means several local sessions see private tasks the first page
-  // cannot deduplicate. Reuse a recent exact count for the same bound, otherwise ask the
-  // Client for the exact union once; keep the lower bound if it cannot be had.
+  // cannot deduplicate. Ask the Client for the exact union at most once per lower bound
+  // and TTL, whatever the outcome, and apply only an answer for the current bound.
   function settleFinishedTotal(room) {
     if (finishedTotalExact !== false) return;
     const bound = finishedTotal;
-    const known = exactCount && exactCount.room === room && exactCount.bound === bound;
-    if (known) {
-      finishedTotal = Math.max(exactCount.total, finishedItems.length);
-      finishedTotalExact = true;
+    const fresh = exactCount && exactCount.room === room && exactCount.bound === bound
+      && performance.now() - exactCount.at < EXACT_COUNT_TTL_MS;
+    if (fresh) {
+      if (exactCount.total !== null) {
+        finishedTotal = Math.max(exactCount.total, finishedItems.length);
+        finishedTotalExact = true;
+      }
+      return;
     }
-    const fresh = known && performance.now() - exactCount.at < EXACT_COUNT_TTL_MS;
-    if (!fresh && !exactCountInFlight) requestExactCount(room, bound);
+    if (!exactCountInFlight) requestExactCount(room, bound);
   }
 
   async function requestExactCount(room, bound) {
     exactCountInFlight = true;
+    let total = null;
     try {
       const result = await context.request("/api/task-count", {room, status: "finished"});
-      if (result?.state !== "ready" || result.total_count_exact !== true
-        || typeof result.total_count !== "number") return;
-      exactCount = {room, bound, total: result.total_count, at: performance.now()};
-      if (!finished || room !== context.room() || !context.active()) return;
-      if (finishedTotalExact !== false) return;
-      finishedTotal = Math.max(result.total_count, finishedItems.length);
-      finishedTotalExact = true;
-      const heading = finishedHeadingNode();
-      if (heading) heading.textContent = finishedHeading();
+      if (result?.state === "ready" && result.total_count_exact === true
+        && typeof result.total_count === "number") total = result.total_count;
     } catch {
       // Older Clients and single-session bridges lack the route: keep the lower bound.
     } finally {
       exactCountInFlight = false;
     }
+    // Remember failures as well, so a poll does not ask again until the TTL passes.
+    exactCount = {room, bound, total, at: performance.now()};
+    if (total === null || !finished || room !== context.room() || !context.active()) return;
+    if (finishedTotalExact !== false || finishedTotal !== bound) return;
+    finishedTotal = Math.max(total, finishedItems.length);
+    finishedTotalExact = true;
+    const heading = finishedHeadingNode();
+    if (heading) heading.textContent = finishedHeading();
   }
 
   function validCursor(value) {

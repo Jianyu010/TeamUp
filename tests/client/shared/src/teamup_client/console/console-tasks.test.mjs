@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  EXACT_COUNT_TTL_MS,
   hasUnexplainedFinishedChange,
   openTaskLanes,
   roomCommandError,
@@ -742,8 +743,9 @@ test("Finished replaces an N+ lower bound with the exact union count from /api/t
         calls.push(path);
         if (path === "/api/task-count") {
           assert.deepEqual(params, {room: "room-1", status: "finished"});
-          if (countResult instanceof Error) throw countResult;
-          return countResult;
+          const answer = await countResult;
+          if (answer instanceof Error) throw answer;
+          return answer;
         }
         const slice = Array.from({length: 50}, (_, i) => 300 - i);
         return {
@@ -780,6 +782,28 @@ test("Finished replaces an N+ lower bound with the exact union count from /api/t
     await panel.refresh({force: true});
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(lanes.querySelector("h3").textContent, "Finished (247+)");
+    // F2: a non-exact answer is remembered, so polls do not ask again within the TTL.
+    assert.equal(calls.filter((path) => path === "/api/task-count").length, 2);
+
+    // After the TTL the same bound asks again, and a stale count is never shown as exact.
+    const realNow = performance.now.bind(performance);
+    let skew = EXACT_COUNT_TTL_MS + 1;
+    performance.now = () => realNow() + skew;
+    try {
+      let release;
+      countResult = new Promise((resolve) => { release = resolve; });
+      await panel.refresh({force: true});
+      assert.equal(calls.filter((path) => path === "/api/task-count").length, 3);
+      assert.equal(lanes.querySelector("h3").textContent, "Finished (247+)");
+      // F1: the reply for bound 247 arrives after the bound moved to 248; it is not applied.
+      lowerBound = 248;
+      await panel.refresh({force: true});
+      release({state: "ready", total_count: 252, total_count_exact: true});
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(lanes.querySelector("h3").textContent, "Finished (248+)");
+    } finally {
+      performance.now = realNow;
+    }
   } finally {
     globalThis.document = prevDocument;
   }
