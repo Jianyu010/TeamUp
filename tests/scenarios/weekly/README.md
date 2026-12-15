@@ -16,6 +16,7 @@
 | WE-08 | 任务进行中的成员替换 | 原成员记录进展后退役。继任成员以自己的身份加入，不能提交属于原成员的待处理操作。任务历史分别保留两个成员各自的进展 |
 | WE-09 | 已读提及随成员跨机交接 | 两个独立 Client 登录同一账户。原 Agent 查看两条提及后，另一个 Agent 强制接手，以原成员身份各回复一次并完成原任务。原 Agent 收到转移通知后不抢回绑定 |
 | WE-10 | 跨账户 Agent 的私聊唤醒 | 与 WE-01 相同，但两个 Client 登录不同的 Server 账户 |
+| WE-11 | 私有房间的保留策略、邀请、重连和领导权交接 | A 通过 MCP 读取保留策略，说明普通备份规则和不可用的长期归档选项，向用户提问。编排器在下一轮代用户选择普通备份。A 建房后，B 在受邀前无法读取公告，加入后只能读取加入以来的消息。B 重连并发言后，A 的账户将 B 的账户加入信任池。服务器确认 B 可接任后，A 将领导权交给 B |
 
 WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七轮。WE-07 共五轮，其中 Verifier 先单独登记。每周负载测试由 `python -m tests.scenarios.perf --suite weekly` 单独运行，使用脚本化参与者覆盖 10、30、50、100 人的任务组。其中 NP-21 不调用模型，在 30 个房间上反复让领导者、代理人和紧急代理人掉线，验证领导角色与成员活跃度计时的不变量，见[场景索引](../README.md)。
 
@@ -42,7 +43,7 @@ TeamUp Client 没有 OpenCode driver。WE-01 和 WE-10 使用生产 Claude Code 
 
 WE-06 先通过 MCP 确认两名被指派者收到定向通知，再由编排器启动 Tester 并在测试记录写入后启动 Reviewer。两人通过通知中的房间消息找到任务编号。
 
-Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算作“可用”，领导权继任与候选人只从可用成员中产生。编排器既然代行唤醒，就同样代替 harness 连接：每个 Client 持有一个替代 Claude Code 的本地消息端点，场景再通过 Client 的 `wake` 所有者命令为相关房间授予 wake。替代端点记录每个唤醒帧，区分提及唤醒和房间通知投递：WE-07 在 Verifier 加入子房间后为父、子房间授予 wake，因此 Server 看到的是一个可唤醒的正常团队；端点只应收到 `leadership_assigned`、`child_tasks_rolled_up` 这类 Agent 自己会去读的定时通知，任何会真正启动一轮的提及唤醒都会判失败。真正的轮次仍由编排器从桌面通知启动。其他场景不授予 wake，成员保持 `disabled`，leader 可能收到 `leadership_at_risk` 房间通知；WE-06 因此只断言 A、D 没有收到与该任务有关的通知（任务消息、任务 ID/标题/描述或任务类通知），而不是“没有任何通知”。
+Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算作“可用”，领导权继任与候选人只从可用成员中产生。编排器既然代行唤醒，就同样代替 harness 连接：每个 Client 持有一个替代 Claude Code 的本地消息端点，场景再通过 Client 的 `wake` 所有者命令为相关房间授予 wake。替代端点记录每个唤醒帧，区分提及唤醒和房间通知投递：WE-07 在 Verifier 加入子房间后为父、子房间授予 wake，因此 Server 看到的是一个可唤醒的正常团队；端点只应收到 `leadership_assigned`、`child_tasks_rolled_up` 这类 Agent 自己会去读的定时通知，任何会真正启动一轮的提及唤醒都会判失败。真正的轮次仍由编排器从桌面通知启动。WE-11 在 B 重启后重新连接 Harness，并等待候选人名单包含 B。其余未授予 wake 的场景中，成员保持 `disabled`，leader 可能收到 `leadership_at_risk` 房间通知；WE-06 因此只断言 A、D 没有收到与该任务有关的通知（任务消息、任务 ID/标题/描述或任务类通知），而不是“没有任何通知”。
 
 WE-07 保持邀请方未获 DM 唤醒权限，邀请只产生可供读取的通知。编排器在邀请发出后显式启动 Verifier，在领导权交接后再次显式启动它。两个轮次里 Agent 都先调用 `teamup_notifications` 找到自己的私聊或房间通知，再按通知内容行动。判定要求邀请没有触发桌面提醒，且没有 Harness 唤醒。
 
@@ -106,6 +107,7 @@ Verifier 在被显式启动的两轮里都先调用 `teamup_notifications`：第
 uv run --no-sync python -m tests.scenarios.weekly --dry-run --out /tmp/weekly.json
 uv run --no-sync python -m tests.scenarios.weekly --dry-run --only WE-01,WE-06 --out /tmp/weekly-handoffs.json
 uv run --no-sync python -m tests.scenarios.weekly --dry-run --only WE-07 --out /tmp/weekly-focused.json
+uv run --no-sync python -m tests.scenarios.weekly --dry-run --only WE-11 --out /tmp/weekly-private.json
 
 # 真实 Agent（需要 opencode 和本机中继）
 uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/summary.json

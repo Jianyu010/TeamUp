@@ -13,7 +13,7 @@ from . import tasks
 from .agents import Spec
 from .binding_swap import binding_swap
 from .run import Failure, Run
-from .stack import call, wait_until
+from .stack import call
 
 RULES = "Keep messages short. Answer every @mention in the room."
 PROTOCOL = "Read and acknowledge this board. Reply in the room, not elsewhere."
@@ -1111,20 +1111,37 @@ async def we11(options) -> str:
         if not dev_a.account_token or not dev_b.account_token:
             raise Failure("WE-11 requires account-backed developers")
 
-        # 1. Agent A registers and creates a private room; Agent B registers separately.
+        question = (
+            "Indefinite archival is unavailable. "
+            "Should I use ordinary backups for this private room?"
+        )
+
+        async def disclose(ctx):
+            await ctx.call(
+                "register",
+                name="Private Creator",
+                description="Creates and leads the private room.",
+            )
+            policy = await ctx.call("private_retention_policy")
+            ctx.turn.text = f"{policy['ordinary_backup_summary']} {question}"
+
+        ask_owner = tasks.Task(
+            "Register as 'Private Creator', then call teamup_private_retention_policy. "
+            "Quote ordinary_backup_summary verbatim and ask me exactly this question "
+            f"in your final response: {question} Stop before creating any room.",
+            disclose,
+        )
+
         def create_private_room():
             async def script(ctx):
-                await ctx.call(
-                    "register",
-                    name="Private Creator",
-                    description="Creates and leads the private room.",
-                )
                 room = await ctx.call(
                     "create_room",
                     name="Weekly Private Smoke",
                     rules=RULES,
                     protocol=PROTOCOL,
                     visibility="private",
+                    retention_choice="ordinary_backups",
+                    history_policy="since_joining",
                 )
                 board = await ctx.call("get_board", room_id=room["room_id"])
                 await ctx.call(
@@ -1138,7 +1155,8 @@ async def we11(options) -> str:
                 )
 
             return tasks.Task(
-                "Register as 'Private Creator', create a private room named 'Weekly Private Smoke' "
+                "Yes, use retention_choice='ordinary_backups' and history_policy='since_joining'. "
+                "Create a private room named 'Weekly Private Smoke' "
                 "with visibility='private', acknowledge its Board, and post 'Private room ready for invitation.'",
                 script,
             )
@@ -1156,24 +1174,37 @@ async def we11(options) -> str:
                 script,
             )
 
-        await run.phase(("A", create_private_room()), ("B", register_b()))
+        disclosure, _ = await run.phase(("A", ask_owner), ("B", register_b()))
+        policies = disclosure.output_of("teamup_private_retention_policy")
+        if (
+            len(policies) != 1
+            or policies[0].get("default_choice") != "ordinary_backups"
+            or policies[0].get("indefinite_archive_available") is not False
+        ):
+            raise Failure(f"Expected ordinary backup policy before creation: {policies}")
+        summary = policies[0].get("ordinary_backup_summary")
+        if (
+            not summary
+            or summary not in disclosure.text.partition(question)[0]
+            or question not in disclosure.text
+            or any(c.name == "teamup_create_room" for c in disclosure.calls)
+        ):
+            raise Failure("A must disclose the backup policy and ask before creating a room")
+
+        # The harness plays the human owner in a separate turn.
+        created = await run.turn("A", create_private_room())
+        if not any(
+            c.name == "teamup_create_room"
+            and not c.error
+            and c.input.get("visibility") == "private"
+            and c.input.get("retention_choice") == "ordinary_backups"
+            and c.input.get("history_policy") == "since_joining"
+            for c in created.calls
+        ):
+            raise Failure(f"A did not apply the owner's choices: {run.turn_errors()}")
         room_id = run.room_id()
         b_id = run.member_id("B")
-        await run.reachable(room_id)
-
-        # Verify creator retention disclosure via Server and B's pre-invite denial via MCP.
-        async with httpx.AsyncClient(base_url=base_url, trust_env=False) as api:
-            policy_resp = await api.get(
-                "rooms/private-retention-policy",
-                headers={"Authorization": f"Bearer {dev_a.account_token}"},
-            )
-            if policy_resp.status_code != 200:
-                raise Failure(
-                    f"Retention policy read failed: {policy_resp.status_code} {policy_resp.text}"
-                )
-            policy = policy_resp.json()
-            if policy.get("default_choice") not in {"ordinary_backups", "indefinite_archive"}:
-                raise Failure(f"Unexpected retention policy: {policy}")
+        await run.reachable(room_id, names=["A"])
 
         async with dev_b.session() as b_session:
             failed, err = await call(b_session, "get_board", room_id=room_id)
@@ -1182,7 +1213,7 @@ async def we11(options) -> str:
                     f"Uninvited member could see private room: failed={failed} err={err}"
                 )
 
-        # 3. A issues a private invitation to B; B accepts/joins and posts.
+        # A invites B, who joins and posts.
         def issue_invite():
             async def script(ctx):
                 await ctx.call(
@@ -1220,12 +1251,9 @@ async def we11(options) -> str:
 
         await run.phase(("B", accept_and_post()))
 
-        # 4. Reconnect B's Client and verify continued room access via MCP.
-        dev_b.client.stop()
-        if dev_b.socket_path.exists():
-            dev_b.socket_path.unlink()
-        restarted = dev_b.client.start()
-        await wait_until(dev_b.socket_path.exists, "B client socket", child=restarted)
+        # Reconnect B's Client and verify continued room access via MCP.
+        await dev_b.stop_client()
+        await dev_b.start_client()
         await run.reachable(room_id, names=["B"])
 
         def post_after_reconnect():
@@ -1244,7 +1272,7 @@ async def we11(options) -> str:
 
         await run.phase(("B", post_after_reconnect()))
 
-        # 5. Creator adds B's account to trusted pool, then hands off leadership to B.
+        # Creator adds B's account to trusted pool, then hands off leadership to B.
         pool = await run.read("A", "room_trusted_pool", room_id=room_id)
         b_owner = next(
             (
@@ -1269,12 +1297,14 @@ async def we11(options) -> str:
             if add_resp.status_code != 200:
                 raise Failure(f"Trusted pool update failed: {add_resp.text}")
 
-        cands = await run.read("A", "room_leadership_candidates", room_id=room_id)
-        b_cand = next(
-            (c for c in cands["candidates"] if c["member_id"] == b_id), None
-        )
-        if b_cand is None:
-            raise Failure(f"B is not an eligible leadership successor: {cands}")
+        async def successor():
+            ranking = await run.read("A", "room_leadership_candidates", room_id=room_id)
+            for candidate in ranking["candidates"]:
+                if candidate["member_id"] == b_id:
+                    return ranking, candidate
+
+        # The restarted Client reports room reachability on its next heartbeat.
+        cands, b_cand = await run.eventually(successor, "B to become an eligible successor")
 
         def handoff_to_b():
             async def script(ctx):
@@ -1297,7 +1327,7 @@ async def we11(options) -> str:
         await run.phase(("A", handoff_to_b()))
 
         # Verify through MCP that A sees all 3 messages, B sees post-join messages
-        # (from_join private history policy), and B holds leadership.
+        # (since_joining private history policy), and B holds leadership.
         msgs_a = [m["text"] for m in await run.messages(room_id, "A")]
         for expected in (
             "Private room ready for invitation.",
@@ -1307,6 +1337,8 @@ async def we11(options) -> str:
             if not any(expected in t for t in msgs_a):
                 raise Failure(f"Missing expected message {expected!r} in A's history: {msgs_a}")
         msgs_b = [m["text"] for m in await run.messages(room_id, "B")]
+        if any("Private room ready for invitation." in t for t in msgs_b):
+            raise Failure("B could read the pre-invitation message")
         for expected in (
             "Accepted private invitation and joined.",
             "Reconnected to private room cleanly.",
@@ -1326,7 +1358,7 @@ async def we11(options) -> str:
             raise Failure(f"B MCP room_trusted_pool did not report private visibility: {pool_b}")
 
         return (
-            "Creator verified retention disclosure, created private room, invited B, "
+            "Creator asked about retention before private creation, invited B, "
             "B accepted, reconnected, and received trusted leadership handoff"
         )
 
@@ -1348,7 +1380,7 @@ SCENARIOS = [
         "WE-11",
         "Private-room retention disclosure, invitation, reconnect, and leadership handoff",
         2,
-        6,
+        7,
         600,
         we11,
     ),

@@ -128,3 +128,26 @@ def test_public_to_private_and_back_preserves_id_memberships_and_enforces_invari
     with pytest.raises(CollaborationError) as exc_info:
         svc.update_room_visibility(alice_e, room_id, 3, "private")
     assert exc_info.value.code == "room_archived"
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_switch_respects_grace_deadline_between_sweeps(tmp_path: Path, offset: int) -> None:
+    clock = _Clock(datetime(2026, 12, 13, tzinfo=UTC))
+    svc = Collaboration(tmp_path / "teamup.db", {}, clock=clock)
+    svc.create_account("alice", "a sufficiently long password")
+    account = svc.login("alice", "a sufficiently long password")["access_token"]
+    agent = _enroll(svc, account, "Alice")
+    room_id = svc.create_room(agent["token"], "Offline", None, None, visibility="private")["room_id"]
+    svc.sweep_private_rooms()
+    clock.advance(hours=24, microseconds=offset)
+
+    if offset < 0:
+        assert svc.update_room_visibility(account, room_id, 1, "public")["visibility"] == "public"
+        return
+
+    with pytest.raises(CollaborationError) as error:
+        svc.update_room_visibility(account, room_id, 1, "public")
+    assert error.value.code == "room_archived"
+    svc.sweep_private_rooms()
+    archived = svc.list_archived_rooms(agent["token"], None, 10)["rooms"]
+    assert archived[0]["archive_reason"] == "trusted_leadership_lost"

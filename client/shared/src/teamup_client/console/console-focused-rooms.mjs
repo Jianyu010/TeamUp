@@ -429,6 +429,9 @@ export function focusedRoomPanel(context) {
   const createProtocol = get("focus-create-protocol");
   const createHistory = get("focus-create-history");
   const create = get("focus-create");
+  const createPrivate = get("focus-private");
+  const createIndefinite = get("focus-indefinite");
+  const childApprovals = new Map();
   const regions = [lease, children, inviteMember];
   const drawn = new WeakMap();
   const requestIds = new Map();
@@ -484,6 +487,12 @@ export function focusedRoomPanel(context) {
     read++;
     teamRead++;
     scope = null;
+    retentionPolicy = null;
+    retentionLoading = false;
+    childApprovals.clear();
+    createPrivate.checked = createIndefinite.checked = false;
+    visibilityRetentionIndefinite.checked = false;
+    visibilityRetentionDefault.checked = true;
     rows = null;
     nextAfter = null;
     reading = false;
@@ -505,8 +514,8 @@ export function focusedRoomPanel(context) {
   }
 
   function enter(room, actor) {
-    clear();
-    scope = {room: room.id, actor: actor.id};
+    reset();
+    scope = {room: room.id, actor: actor.id, member: actor.member_id, visibility: room.visibility};
   }
 
   function leader(room, actor) {
@@ -570,7 +579,12 @@ export function focusedRoomPanel(context) {
     childrenSection.hidden = child;
     createSection.hidden = child;
     if (child) renderLease(room, leads);
-    create.disabled = busy;
+    if (room.visibility === "private") createPrivate.checked = true;
+    createPrivate.disabled = busy || room.visibility === "private";
+    get("focus-retention").hidden = !createPrivate.checked;
+    get("focus-disclosure").textContent = retentionLoading ? "Loading retention policy…" : disclosure(retentionPolicy);
+    createIndefinite.disabled = busy || !createPrivate.checked || !archiveAvailable(retentionPolicy);
+    create.disabled = busy || (createPrivate.checked && retentionLoading);
     inviteForm.hidden = !canInvite;
     inviteHint.textContent = canInvite ? "" : "Only the current trusted leader or trusted deputy can send invitations.";
     if (canInvite) renderInvite(room);
@@ -827,13 +841,14 @@ export function focusedRoomPanel(context) {
     if (visibilityHistoryLabel) visibilityHistoryLabel.hidden = !isPrivate;
     if (visibilityRetentionBox) {
       visibilityRetentionBox.hidden = isPrivate || !manageable;
-      if (!visibilityRetentionBox.hidden && retentionPolicy) {
+      if (!visibilityRetentionBox.hidden) {
+        const policy = retentionPolicy ?? {};
         if (visibilityRetentionOrdinary) {
-          visibilityRetentionOrdinary.textContent = retentionPolicy.ordinary_backup_summary || "";
+          visibilityRetentionOrdinary.textContent = policy.ordinary_backup_summary || "";
         }
-        const avail = retentionPolicy.indefinite_archive_available === true;
+        const avail = archiveAvailable(policy);
         if (visibilityRetentionIndefinite) {
-          visibilityRetentionIndefinite.disabled = !avail || busy;
+          visibilityRetentionIndefinite.disabled = !avail || busy || retentionLoading;
           if (!avail) {
             visibilityRetentionIndefinite.checked = false;
             if (visibilityRetentionDefault) visibilityRetentionDefault.checked = true;
@@ -854,7 +869,7 @@ export function focusedRoomPanel(context) {
     }
     if (visibilitySubmit) {
       visibilitySubmit.textContent = isPrivate ? "Switch to public" : "Switch to private";
-      visibilitySubmit.disabled = busy || !manageable;
+      visibilitySubmit.disabled = busy || !manageable || (!isPrivate && retentionLoading);
     }
   }
 
@@ -862,6 +877,7 @@ export function focusedRoomPanel(context) {
     if (!scope || !visibilityRetentionBox) return;
     const current = scope;
     retentionLoading = true;
+    render();
     let result;
     try {
       result = await request(retentionPolicyPath, {session: current.actor});
@@ -870,7 +886,13 @@ export function focusedRoomPanel(context) {
     }
     if (scope !== current) return;
     retentionLoading = false;
+    const previousDigest = retentionPolicy?.policy_digest;
     retentionPolicy = result.state === "ready" ? result : null;
+    if (!archiveAvailable(retentionPolicy) || previousDigest !== retentionPolicy.policy_digest) {
+      visibilityRetentionIndefinite.checked = createIndefinite.checked = false;
+      visibilityRetentionDefault.checked = true;
+      childApprovals.clear();
+    }
     render();
   }
 
@@ -1245,7 +1267,8 @@ export function focusedRoomPanel(context) {
   async function createChild() {
     const room = context.room();
     const actor = context.actor();
-    if (busy || !scope || !actor || room.parent_room_id) return;
+    if (busy || !scope || !actor || room.parent_room_id || create.disabled ||
+        scope.actor !== actor.id || scope.member !== actor.member_id || scope.room !== room.id) return;
     const draft = {name: createName.value.trim(), history_policy: createHistory.value};
     for (const [field, key] of [[createRules, "rules"], [createProtocol, "protocol"]]) {
       if (field.value.trim()) draft[key] = field.value.trim();
@@ -1255,12 +1278,37 @@ export function focusedRoomPanel(context) {
       createName.focus();
       return;
     }
-    const key = JSON.stringify([actor.id, room.id, draft]);
+    const current = scope;
+    const archive = createPrivate.checked && createIndefinite.checked;
+    if (createPrivate.checked) {
+      draft.visibility = "private";
+      draft.retention_choice = archive ? "indefinite_archive" : "ordinary_backups";
+    }
+    const key = JSON.stringify([actor.id, actor.member_id, room.id, draft]);
     const body = {...draft, client_request_id: retryId(key)};
     await write({
       working: "Creating child room…",
-      run: () => request(childPath, {room: room.id, session: actor.id}, {body}),
-      settled: () => requestIds.delete(key),
+      run: async () => {
+        if (archive) {
+          if (!archiveAvailable(retentionPolicy) || !actor.member_id) return {state: "conflict"};
+          if (!childApprovals.has(key)) {
+            const approval = await request(retentionApprovePath, {}, {
+              body: {member_id: actor.member_id, policy_digest: retentionPolicy.policy_digest},
+            });
+            if (scope !== current || approval.state !== "ready") return approval;
+            if (!approval.approval_id) return {state: "conflict"};
+            childApprovals.set(key, approval.approval_id);
+          }
+          body.retention_approval_id = childApprovals.get(key);
+        }
+        return request(childPath, {room: room.id, session: actor.id}, {body});
+      },
+      settled: () => {
+        requestIds.delete(key);
+        childApprovals.delete(key);
+        createIndefinite.checked = false;
+        if (archive) void loadRetentionPolicy();
+      },
       done: async (result) => {
         createName.value = createRules.value = createProtocol.value = "";
         createHistory.value = "since_joining";
@@ -1332,7 +1380,10 @@ export function focusedRoomPanel(context) {
       if (scope) clear();
       return;
     }
-    if (scope?.room !== room.id || scope.actor !== actor.id) enter(room, actor);
+    if (scope?.room !== room.id || scope.actor !== actor.id ||
+        scope.member !== actor.member_id || scope.visibility !== room.visibility) {
+      enter(room, actor);
+    }
     render();
     const leads = leader(room, actor);
     const canInvite = inviter(room, actor);
@@ -1342,7 +1393,7 @@ export function focusedRoomPanel(context) {
       canInvite && team == null && !teamLoading ? loadTeam() : null,
       canInvite && forceSettings && !invitesLoading ? loadPendingInvitations() : null,
       poolSection && (forceSettings || pool === null) && !poolLoading ? loadPool() : null,
-      forceSettings && retentionPolicy === null && !retentionLoading ? loadRetentionPolicy() : null,
+      (forceSettings || createPrivate.checked) && retentionPolicy === null && !retentionLoading ? loadRetentionPolicy() : null,
     ]);
   }
 
@@ -1353,8 +1404,6 @@ export function focusedRoomPanel(context) {
     poolLoading = false;
     pendingInvites = null;
     invitesLoading = false;
-    retentionPolicy = null;
-    retentionLoading = false;
     status.textContent = "";
     if (poolStatus) poolStatus.textContent = "";
     if (inviteStatus) inviteStatus.textContent = "";
@@ -1387,6 +1436,11 @@ export function focusedRoomPanel(context) {
     event.preventDefault();
     await switchRoomVisibility();
   });
+  createPrivate.addEventListener("change", () => {
+    createIndefinite.checked = false;
+    if (createPrivate.checked && !retentionPolicy && !retentionLoading) return loadRetentionPolicy();
+    render();
+  });
   createForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     await createChild();
@@ -1401,4 +1455,102 @@ export function focusedRoomPanel(context) {
     setStatus("One-time token copied and cleared.", inviteStatus);
   });
   return {refresh, reset, closePoolContextMenu, clearOneTimeToken};
+}
+
+function archiveAvailable(policy) {
+  return policy?.indefinite_archive_available === true && Boolean(
+    policy.destination && policy.policy_summary && policy.policy_digest && policy.ordinary_backup_summary);
+}
+
+function disclosure(policy) {
+  const ordinary = "Ordinary backups apply by default. The production copy expires 24 hours after closure. ";
+  if (!policy) return ordinary + "Backup policy details are unavailable.";
+  return ordinary + policy.ordinary_backup_summary + (archiveAvailable(policy)
+    ? " Indefinite archive: " + policy.policy_summary + " Destination: " + policy.destination
+    : " Indefinite archive is unavailable.");
+}
+
+export function creationRetentionDialog({get, node, request, sessions}) {
+  const dialog = get("creation-retention");
+  const picker = get("retention-session");
+  const approve = get("retention-approve");
+  const details = get("retention-disclosure");
+  const status = get("retention-status");
+  const result = get("retention-result");
+  const id = get("retention-id");
+  let selected = null;
+
+  function clear() {
+    selected = null;
+    approve.disabled = true;
+    result.hidden = true;
+    details.textContent = status.textContent = id.value = "";
+  }
+
+  function close() {
+    clear();
+    if (dialog.open) dialog.close();
+  }
+
+  function ready() {
+    return sessions().filter((s) => s.state === "ready" && s.member_id);
+  }
+
+  function observe() {
+    if (selected && !ready().some((s) => s.id === selected.session && s.member_id === selected.member)) close();
+  }
+
+  function open() {
+    if (dialog.open) return;
+    clear();
+    const options = ready().map((s) => {
+      const option = node("option", s.label + " · " + s.member_id);
+      option.value = s.id;
+      return option;
+    });
+    const prompt = node("option", "Choose a session");
+    prompt.value = "";
+    picker.replaceChildren(prompt, ...options);
+    picker.value = "";
+    if (!options.length) status.textContent = "Register a session first.";
+    dialog.showModal();
+  }
+
+  picker.addEventListener("change", async () => {
+    clear();
+    const actor = ready().find((s) => s.id === picker.value);
+    if (!actor) return;
+    const current = {session: actor.id, member: actor.member_id};
+    selected = current;
+    status.textContent = "Loading retention policy…";
+    const policy = await request(retentionPolicyPath, {session: actor.id}).catch(() => ({state: "unavailable"}));
+    if (current !== selected) return;
+    status.textContent = "";
+    details.textContent = disclosure(policy.state === "ready" ? policy : null);
+    if (policy.state === "ready" && archiveAvailable(policy)) {
+      current.digest = policy.policy_digest;
+      approve.disabled = false;
+    }
+  });
+  approve.addEventListener("click", async () => {
+    observe();
+    const current = selected;
+    if (approve.disabled || !current?.digest) return;
+    approve.disabled = true;
+    status.textContent = "Requesting approval…";
+    const response = await request(retentionApprovePath, {}, {
+      body: {member_id: current.member, policy_digest: current.digest},
+    }).catch(() => ({state: "unavailable"}));
+    if (current !== selected) return;
+    if (response.state !== "ready" || !response.approval_id) {
+      status.textContent = "Approval unavailable. Check your sign-in and reselect the session to review the current policy.";
+      return;
+    }
+    result.hidden = false;
+    id.value = response.approval_id;
+    status.textContent = "Copy this ID only to the selected agent before " + localDate(response.expires_at) + ".";
+    id.select();
+  });
+  dialog.addEventListener("close", clear);
+  return {open, close, observe};
 }
