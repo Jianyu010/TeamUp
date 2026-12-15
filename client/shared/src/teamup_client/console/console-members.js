@@ -304,7 +304,11 @@ function actionIcon(kind) {
   return icon;
 }
 
-const nonDenialStates = new Set(["ready", "unavailable", "directory_only"]);
+// The room-loss states that clear the room in console.js (lostRoomStates).
+const roomDenialStates = new Set([
+  "not_found", "unauthorized", "forbidden", "not_registered", "membership_changed",
+  "member_identity_changed", "member_retired", "room_archived",
+]);
 
 export function roomMembers({read, subject, chat, policyChanged, namesChanged, actionFor, detailActionFor}) {
   const rail = get("roster");
@@ -573,6 +577,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
   }
 
   function markStale({preservePresence = false} = {}) {
+    // Only a freshness transition may still show this read's denial; reset() does not.
+    if (request) request.superseded = true;
     request = null;
     const scope = subject();
     if (scope) retain(scope, preservePresence);
@@ -597,7 +603,7 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
         // A Connecting or Updating transition supersedes the read but cannot
         // undo an authoritative denial for the same room and reader.
         const current = subject();
-        if (!nonDenialStates.has(result.state) && current?.room === scope.room &&
+        if (pending.superseded && roomDenialStates.has(result.state) && current?.room === scope.room &&
             current?.session === scope.session && !(pageStarted > started)) {
           render({...result, members: []}, started, scope.room);
         }

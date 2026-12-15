@@ -463,6 +463,38 @@ test("a superseded transient roster failure keeps the retained roster", async (t
   assert.deepEqual(roster.orderedIds(), ["reader"]);
 });
 
+test("a superseded read with an unrecognized state keeps the retained roster", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh({preservePresence: true});
+  result = null;
+  const pending = roster.refresh({preservePresence: true});
+  roster.markStale({preservePresence: true});
+  respond({state: "retry_later", members: []});
+  await pending;
+  assert.deepEqual(roster.orderedIds(), ["reader"]);
+});
+
+test("a late denial from a read cancelled by reset leaves the reset roster alone", async (t) => {
+  let respond;
+  let result = {state: "ready", members: [member("reader", "online")]};
+  const roster = room(t, [], [], {
+    read: () => result ?? new Promise((resolve) => { respond = resolve; }),
+  });
+  await roster.refresh();
+  result = null;
+  const pending = roster.refresh();
+  roster.reset();
+  const status = document.getElementById("roster-status").textContent;
+  respond({state: "not_found", members: []});
+  await pending;
+  assert.equal(document.getElementById("roster-status").textContent, status);
+  assert.notEqual(status, "Room members unavailable.");
+});
+
 test("a warm roster retains a valid heartbeat through a transient refresh and expires on its original deadline", async (t) => {
   let result = {state: "ready", members: [member("reader", "online", 41_000)]};
   const roster = room(t, [], [], {read: async () => result});
