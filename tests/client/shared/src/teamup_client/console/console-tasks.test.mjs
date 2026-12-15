@@ -322,6 +322,7 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
       sessions: () => [{id: "s1", member_id: "m1", label: "Alpha"}],
       readOnly: () => false,
       request: async (path, params) => {
+        if (path === "/api/task-count") return {state: "unsupported"};
         assert.equal(path, "/api/tasks");
         assert.equal(params.status, "finished");
         const ordered = [...finishedNums].sort((a, b) => b - a);
@@ -619,6 +620,166 @@ test("refreshFinished marks deep list (>100) stale instead of silently dropping 
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(lanes.dataset.stale, undefined);
     assert.equal(status.textContent, "");
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test("Finished replaces an N+ lower bound with the exact union count from /api/task-count", async () => {
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.hidden = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 1000;
+      this.clientHeight = 900;
+      this.isConnected = true;
+    }
+
+    append(...nodes) {
+      for (const node of nodes) {
+        if (typeof node === "object" && node !== null) node.parentElement = this;
+        this.children.push(node);
+      }
+    }
+
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+
+    dispatch(type) {
+      for (const fn of this.listeners.get(type) ?? []) fn();
+    }
+
+    querySelectorAll(selector) {
+      const matches = [];
+      const visit = (node) => {
+        for (const child of node.children) {
+          if (typeof child !== "object" || child === null) continue;
+          const hit = (selector === ".task-list" && child.className.includes("task-list"))
+            || (selector === "[data-task-key]" && "taskKey" in child.dataset)
+            || (selector === "h3" && child.tagName === "H3")
+            || (selector === ".task-card" && child.className.includes("task-card"));
+          if (hit) matches.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return matches;
+    }
+
+    querySelector(selector) {
+      if (selector === '.task-lane[data-lane="Finished"] .task-list') {
+        const lane = this.children.find(
+          (child) => child.className.includes("task-lane") && child.dataset.lane === "Finished",
+        );
+        return lane?.querySelector(".task-list") ?? null;
+      }
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+  }
+
+  const elements = new Map([
+    ["task-lanes", new FakeElement("div")],
+    ["task-status", new FakeElement("div")],
+    ["finished-tasks", new FakeElement("button")],
+    ["task-lane-nav", new FakeElement("nav")],
+  ]);
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    getElementById: (id) => elements.get(id),
+    createElement: (tag) => new FakeElement(tag),
+    activeElement: null,
+  };
+
+  try {
+    const makeFinished = (num) => ({
+      task_id: `task-${num}`,
+      task_number: String(num),
+      title: `Task ${num}`,
+      description: null,
+      status: "finished",
+      version: 2,
+      creator_member_id: "m1",
+      addressed_member_ids: [],
+      participant_member_ids: ["m1"],
+      visible_to: ["s1"],
+      created_at: "2026-12-01T00:00:00Z",
+      finished_at: "2026-12-02T00:00:00Z",
+    });
+    const calls = [];
+    let countResult = {state: "ready", total_count: 251, total_count_exact: true};
+    let lowerBound = 246;
+    const panel = taskPanel({
+      active: () => true,
+      room: () => "room-1",
+      actor: () => ({id: "s1", member_id: "m1", label: "Alpha"}),
+      sessions: () => [{id: "s1", member_id: "m1", label: "Alpha"}],
+      readOnly: () => false,
+      request: async (path, params) => {
+        calls.push(path);
+        if (path === "/api/task-count") {
+          assert.deepEqual(params, {room: "room-1", status: "finished"});
+          if (countResult instanceof Error) throw countResult;
+          return countResult;
+        }
+        const slice = Array.from({length: 50}, (_, i) => 300 - i);
+        return {
+          state: "ready",
+          tasks: slice.map(makeFinished),
+          next_after: null,
+          next_before: "251",
+          total_count: lowerBound,
+          total_count_exact: false,
+        };
+      },
+    });
+
+    elements.get("finished-tasks").dispatch("click");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const lanes = elements.get("task-lanes");
+    assert.equal(lanes.querySelector("h3").textContent, "Finished (251)");
+    assert.equal(calls.filter((path) => path === "/api/task-count").length, 1);
+
+    // A background poll with the same lower bound reuses the exact count without asking again.
+    await panel.refresh();
+    assert.equal(lanes.querySelector("h3").textContent, "Finished (251)");
+    assert.equal(calls.filter((path) => path === "/api/task-count").length, 1);
+
+    // A new lower bound asks again; without an exact answer (older Client or bridge) the
+    // honest lower bound stays.
+    lowerBound = 247;
+    countResult = {state: "ready", total_count: 247, total_count_exact: false};
+    await panel.refresh({force: true});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(lanes.querySelector("h3").textContent, "Finished (247+)");
+    assert.equal(calls.filter((path) => path === "/api/task-count").length, 2);
+    countResult = new Error("connection");
+    await panel.refresh({force: true});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(lanes.querySelector("h3").textContent, "Finished (247+)");
   } finally {
     globalThis.document = prevDocument;
   }

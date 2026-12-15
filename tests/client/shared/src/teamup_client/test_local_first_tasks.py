@@ -753,3 +753,67 @@ def test_console_reader_sends_include_counts_false_on_continuations_only():
         assert p2_asc["total_count_exact"] is False
 
     asyncio.run(scenario())
+
+
+def test_task_count_unions_addressed_numbers_across_sessions():
+    async def scenario():
+        s_a = ConsoleSession("sess-a", "codex", "Alpha", "tok-a")
+        s_b = ConsoleSession("sess-b", "codex", "Beta", "tok-b")
+        s_c = ConsoleSession("sess-c", "codex", "Gamma", "tok-c")
+        numbers = {"tok-a": [3, 5, 9], "tok-b": [5, 8]}
+        behaviour = {"tok-c": ClientError("board_ack_required", "Ack board")}
+        calls: list[tuple[str, dict]] = []
+
+        async def request(method, path, token, *, query=None, body=None):
+            assert path == f"/rooms/{ROOM}/addressed-task-numbers"
+            assert query["status"] == "finished"
+            calls.append((token, dict(query)))
+            if token in behaviour:
+                raise behaviour[token]
+            after, limit = query["after"], 2
+            remaining = [n for n in numbers[token] if n > after]
+            page = remaining[:limit]
+            return {
+                "task_numbers": page,
+                "next_after": page[-1] if len(remaining) > limit else None,
+                "unaddressed_count": 240 if after == 0 else None,
+            }
+
+        reader = ConsoleReader(lambda: (s_a, s_b, s_c), request)
+        result = await reader.task_count(ROOM, "finished")
+        # 240 unaddressed + {3, 5, 8, 9}; a stale-Board session is excluded by design.
+        assert result == {"state": "ready", "total_count": 244, "total_count_exact": True}
+        assert [q["after"] for t, q in calls if t == "tok-a"] == [0, 5]
+
+        # An older Server without the route answers 404: its private tasks are unknown.
+        behaviour["tok-c"] = ClientError("not_found", "Not found")
+        result = await reader.task_count(ROOM, "finished")
+        assert result == {"state": "ready", "total_count": 244, "total_count_exact": False}
+
+        behaviour.update({token: ClientError("unavailable", "down") for token in numbers})
+        assert (await reader.task_count(ROOM, "finished"))["state"] == "not_found"
+        behaviour["tok-c"] = ClientError("unavailable", "down")
+        assert (await reader.task_count(ROOM, "finished"))["state"] == "unavailable"
+
+    asyncio.run(scenario())
+
+
+def test_console_api_task_count_validates_query():
+    handler = Handler.__new__(Handler)
+
+    class Reader:
+        def task_count(self, room, status):
+            return ("count", room, status)
+
+    handler._reader = Reader()
+    assert handler._operation("/api/task-count", f"room={ROOM}&status=finished") == (
+        "count", ROOM, "finished",
+    )
+    for query in (
+        f"room={ROOM}",
+        f"room={ROOM}&status=archived",
+        "room=nope&status=open",
+        f"room={ROOM}&status=open&limit=5",
+    ):
+        with pytest.raises(ValueError):
+            handler._operation("/api/task-count", query)

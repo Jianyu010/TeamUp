@@ -1664,6 +1664,21 @@ class Gateway:
             )
 
         @app.get(
+            "/v1/rooms/{room_id}/addressed-task-numbers",
+            dependencies=[Depends(_require_query_utf8)],
+        )
+        def addressed_task_numbers(
+            token: _Bearer,
+            room_id: _Identifier,
+            status: Literal["open", "finished"],
+            after: _After = 0,
+            limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
+        ) -> dict:
+            return collaboration.addressed_task_numbers(
+                token, room_id, status, after, limit
+            )
+
+        @app.get(
             "/v1/rooms/{room_id}/tasks/{task_id}",
             dependencies=[Depends(_reject_body)],
         )

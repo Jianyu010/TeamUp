@@ -58,6 +58,8 @@ export function openTaskLanes(items, actor) {
 // the local baseline window (100 finished tasks) so it stays cheap; a deeper list keeps
 // its loaded rows, updates the heading, and marks itself stale until re-entry.
 export const FINISHED_RECONCILE_LIMIT = 100;
+// How long an exact Finished count stays trusted while its lower bound is unchanged.
+export const EXACT_COUNT_TTL_MS = 30_000;
 
 export function hasUnexplainedFinishedChange({
   previousTotal,
@@ -125,6 +127,9 @@ export function taskPanel(context) {
   let finishedTotalExact = true;
   let finishedDeepStale = false;
   let loadingMore = false;
+  // Exact union count from /api/task-count, keyed by the room and the lower bound it upgraded.
+  let exactCount = null;
+  let exactCountInFlight = false;
 
   function clearFinishedState() {
     finishedItems = [];
@@ -147,6 +152,7 @@ export function taskPanel(context) {
     pending = false;
     nextPoll = 0;
     clearFinishedState();
+    exactCount = null;
     delete lanes.dataset.stale;
     selectedLane = "Available";
     expanded.clear();
@@ -158,6 +164,46 @@ export function taskPanel(context) {
   function finishedHeading() {
     const count = finishedTotal ?? finishedItems.length;
     return "Finished (" + count + (finishedTotalExact === false ? "+" : "") + ")";
+  }
+
+  function finishedHeadingNode() {
+    const list = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
+    return list?.parentElement?.querySelector("h3") ?? null;
+  }
+
+  // The lower bound N+ means several local sessions see private tasks the first page
+  // cannot deduplicate. Reuse a recent exact count for the same bound, otherwise ask the
+  // Client for the exact union once; keep the lower bound if it cannot be had.
+  function settleFinishedTotal(room) {
+    if (finishedTotalExact !== false) return;
+    const bound = finishedTotal;
+    const known = exactCount && exactCount.room === room && exactCount.bound === bound;
+    if (known) {
+      finishedTotal = Math.max(exactCount.total, finishedItems.length);
+      finishedTotalExact = true;
+    }
+    const fresh = known && performance.now() - exactCount.at < EXACT_COUNT_TTL_MS;
+    if (!fresh && !exactCountInFlight) requestExactCount(room, bound);
+  }
+
+  async function requestExactCount(room, bound) {
+    exactCountInFlight = true;
+    try {
+      const result = await context.request("/api/task-count", {room, status: "finished"});
+      if (result?.state !== "ready" || result.total_count_exact !== true
+        || typeof result.total_count !== "number") return;
+      exactCount = {room, bound, total: result.total_count, at: performance.now()};
+      if (!finished || room !== context.room() || !context.active()) return;
+      if (finishedTotalExact !== false) return;
+      finishedTotal = Math.max(result.total_count, finishedItems.length);
+      finishedTotalExact = true;
+      const heading = finishedHeadingNode();
+      if (heading) heading.textContent = finishedHeading();
+    } catch {
+      // Older Clients and single-session bridges lack the route: keep the lower bound.
+    } finally {
+      exactCountInFlight = false;
+    }
   }
 
   function validCursor(value) {
@@ -328,6 +374,7 @@ export function taskPanel(context) {
     const wasFullyLoaded = finishedCursor === null;
     finishedTotal = typeof result.total_count === "number" ? result.total_count : page1.length;
     finishedTotalExact = result.total_count_exact !== false;
+    settleFinishedTotal(room);
     const existingList = lanes.querySelector('.task-lane[data-lane="Finished"] .task-list');
     const desc = page1Cursor === null || page1Cursor.kind === "before";
     let reloadPaged = false;

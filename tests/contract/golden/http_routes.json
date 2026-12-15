@@ -39,6 +39,7 @@
   "GET /v1/rooms/archive",
   "GET /v1/rooms/private-retention-policy",
   "GET /v1/rooms/{room_id}",
+  "GET /v1/rooms/{room_id}/addressed-task-numbers",
   "GET /v1/rooms/{room_id}/board",
   "GET /v1/rooms/{room_id}/board/view",
   "GET /v1/rooms/{room_id}/children",

@@ -35,6 +35,8 @@ VERSION_OBSERVATION_SECONDS = 2
 _TASK_UNION_EXCLUDED = frozenset(
     {"board_ack_required", "not_registered", "not_found", "forbidden", "membership_changed"}
 )
+TASK_COUNT_PAGE = 5000
+TASK_COUNT_PAGES = 20
 MAX_BEFORE = 1 << 63  # The Server treats this as an unbounded latest-page read.
 
 # The reserved sender of TeamUp system lines; never a directory member.
@@ -1573,6 +1575,90 @@ class ConsoleReader:
             "freshness": freshness,
         }
 
+    def _task_candidates(
+        self, room_id: str, room_readers: frozenset[str] | None = None
+    ) -> list[ConsoleSession]:
+        all_sessions = self._sessions()
+        if room_readers is not None:
+            return [item for item in all_sessions if item.id in room_readers]
+        if not self._workspace_observed:
+            return list(all_sessions)
+        members = self._room_memberships.get(room_id)
+        if not members:
+            return []
+        acked = [
+            item
+            for item in all_sessions
+            if item.id in members and members[item.id][0] == members[item.id][1]
+        ]
+        return acked if acked else [item for item in all_sessions if item.id in members]
+
+    async def task_count(self, room_id: str, status: str) -> dict:
+        """Exact count of distinct tasks visible to the room's local sessions.
+
+        Every member sees every unaddressed task, so the union is the largest
+        unaddressed count plus the distinct addressed task numbers each session
+        can see (room-tasks contract, "Addressed task numbers").
+        """
+        candidates = self._task_candidates(room_id)
+        path = f"/rooms/{room_id}/addressed-task-numbers"
+
+        async def read_numbers(session):
+            numbers: set[int] = set()
+            unaddressed = None
+            after = 0
+            try:
+                for _ in range(TASK_COUNT_PAGES):
+                    query = {"status": status, "after": after, "limit": TASK_COUNT_PAGE}
+                    result = await self._read(session, path, query)
+                    if after == 0:
+                        unaddressed = result.get("unaddressed_count")
+                        if not is_integer(unaddressed, 0):
+                            return session, None, "unavailable"
+                    page = result.get("task_numbers")
+                    if not isinstance(page, list) or not all(
+                        is_integer(item, 1) for item in page
+                    ):
+                        return session, None, "unavailable"
+                    numbers.update(page)
+                    following = result.get("next_after")
+                    if following is None:
+                        return session, (unaddressed, numbers), None
+                    if not is_integer(following, after + 1):
+                        return session, None, "unavailable"
+                    after = following
+            except ClientError as exc:
+                return session, None, exc.code
+            return session, None, "too_many"
+
+        reports = await asyncio.gather(*(read_numbers(item) for item in candidates))
+        unaddressed_counts: list[int] = []
+        union: set[int] = set()
+        failures: dict[str, str] = {}
+        for session, value, code in reports:
+            if self._current(session.id) != session:
+                failures[session.id] = self._session_error(session.id, session.revision).code
+            elif value is None:
+                failures[session.id] = code
+            else:
+                unaddressed_counts.append(value[0])
+                union |= value[1]
+        if not unaddressed_counts:
+            errors = self._task_read_errors(failures, None)
+            state = next(
+                (code for code in ("board_ack_required", "not_registered") if code in errors),
+                "unavailable" if errors == {"unavailable"} else "not_found",
+            )
+            return {"state": state}
+        # Only a stale Board is a by-design exclusion here. A not_found can also mean an
+        # older Server without the route, whose private tasks would then be missed.
+        exact = all(code == "board_ack_required" for code in failures.values())
+        return {
+            "state": "ready",
+            "total_count": max(unaddressed_counts) + len(union),
+            "total_count_exact": exact,
+        }
+
     async def tasks(
         self,
         room_id: str,
@@ -1587,24 +1673,7 @@ class ConsoleReader:
     ) -> dict:
         page_size = PAGE if limit is None else limit
         is_first_page = after == 0 and before is None
-        all_sessions = self._sessions()
-        if room_readers is not None:
-            candidates = [item for item in all_sessions if item.id in room_readers]
-        elif self._workspace_observed:
-            members = self._room_memberships.get(room_id)
-            if members:
-                acked = [
-                    item
-                    for item in all_sessions
-                    if item.id in members and members[item.id][0] == members[item.id][1]
-                ]
-                candidates = acked if acked else [
-                    item for item in all_sessions if item.id in members
-                ]
-            else:
-                candidates = []
-        else:
-            candidates = list(all_sessions)
+        candidates = self._task_candidates(room_id, room_readers)
 
         if self._room_sync is not None and candidates:
             local_results: list[

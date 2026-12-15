@@ -743,3 +743,59 @@ def test_task_counts_opt_in_via_include_counts(tmp_path, monkeypatch):
                 assert len(body["tasks"]) > 0
 
     asyncio.run(scenario())
+
+
+def test_addressed_task_numbers_union_counts_and_authorization(tmp_path):
+    """Addressed numbers are scoped like the task list and give an exact multi-session union."""
+    with live_server(tmp_path / "team.sqlite3") as client:
+        members, room_path = team_room(client)
+        numbers_path = f"{room_path}/addressed-task-numbers"
+        for label in ("sender", "target"):
+            acknowledge(client, label, room_path)
+        target = members["target"]["member_id"]
+        viewer = members["reader"]["member_id"]
+
+        # Board acknowledgment is enforced before the read.
+        error(get(client, "reader", f"{numbers_path}?status=finished"), 409, "board_ack_required")
+        acknowledge(client, "reader", room_path)
+
+        fixture = [
+            ("sender", []),          # 1 unaddressed: visible to everyone
+            ("sender", [viewer]),    # 2 sender + reader
+            ("reader", [target]),    # 3 reader + target (reader created it)
+            ("sender", [target]),    # 4 sender + target, invisible to reader
+            ("sender", []),          # 5 unaddressed
+        ]
+        for idx, (creator, addressed) in enumerate(fixture, start=1):
+            created = create(
+                client, creator, room_path, key=f"n-{idx}", title=f"N {idx}",
+                addressed_member_ids=addressed,
+            ).json()
+            finish = post(client, creator, f"{room_path}/tasks/{created['task_id']}/finish")
+            assert finish.status_code == 200, finish.text
+        create(client, "sender", room_path, key="open-1", addressed_member_ids=[viewer])
+
+        expected = {"sender": [2, 4], "target": [3, 4], "reader": [2, 3]}
+        for label, numbers in expected.items():
+            body = get(client, label, f"{numbers_path}?status=finished").json()
+            assert body == {"task_numbers": numbers, "next_after": None, "unaddressed_count": 2}
+            listed = get(client, label, f"{room_path}/tasks?status=finished").json()
+            assert listed["total_count"] == listed["unaddressed_count"] + len(numbers)
+        union = set().union(*expected.values())
+        assert 2 + len(union) == 5
+
+        assert get(client, "reader", f"{numbers_path}?status=open").json()["task_numbers"] == [6]
+
+        # Paging: unaddressed_count only on the first page, cursor is exclusive.
+        first = get(client, "sender", f"{numbers_path}?status=finished&limit=1").json()
+        assert first == {"task_numbers": [2], "next_after": 2, "unaddressed_count": 2}
+        second = get(client, "sender", f"{numbers_path}?status=finished&after=2&limit=1").json()
+        assert second == {"task_numbers": [4], "next_after": None, "unaddressed_count": None}
+
+        for query in ("", "?status=bogus", "?status=open&limit=0", "?status=open&limit=5001",
+                      "?status=open&after=-1"):
+            error(get(client, "reader", f"{numbers_path}{query}"), 422, "invalid_request")
+
+        # Non-members get the same not_found as a missing room.
+        enroll(client, "outsider", owner="bob")
+        error(get(client, "outsider", f"{numbers_path}?status=finished"), 404, "not_found")
