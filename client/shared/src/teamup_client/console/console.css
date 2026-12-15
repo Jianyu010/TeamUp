@@ -717,3 +717,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   font: 11.5px/1.35 ui-monospace, monospace; word-break: break-all; color: #b8e3d4;
 }
 .retention-box h4 { margin: 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+
+#creation-retention, #focus-disclosure { overflow-wrap: anywhere; }
+#creation-retention :is(input, select) { width: 100%; }

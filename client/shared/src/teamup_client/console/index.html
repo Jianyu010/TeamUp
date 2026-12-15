@@ -78,6 +78,7 @@
         <div class="scroll-frame" id="session-scroll">
           <div class="nodes" id="sessions"></div>
         </div>
+        <button type="button" id="open-retention" aria-haspopup="dialog">Private room retention</button>
         <label id="wake-settings" class="checkbox-label" hidden><input id="wake-on-mention" type="checkbox"> Wake sessions by default</label>
         <details id="retired-sessions">
           <summary id="retired-summary">Retired sessions (0)</summary>
@@ -267,6 +268,11 @@
                       <option value="retained">Includes earlier messages</option>
                     </select>
                   </label>
+                  <label class="checkbox-label"><input type="checkbox" id="focus-private"> Private child (invitation only)</label>
+                  <div class="retention-box" id="focus-retention" hidden>
+                    <p id="focus-disclosure"></p>
+                    <label class="checkbox-label"><input type="checkbox" id="focus-indefinite" disabled> Approve indefinite archive when creating this child</label>
+                  </div>
                   <button type="submit" id="focus-create">Create child room</button>
                 </form>
                 <p class="muted">The acting session joins and leads the new room. Its lease lasts five hours.</p>
@@ -414,6 +420,20 @@
   <div id="session-menu" role="group" aria-label="Session actions" hidden>
     <button type="button" id="retire-identity">Retire identity…</button>
   </div>
+  <dialog id="creation-retention" class="session-dialog" aria-labelledby="retention-heading">
+    <h2 id="retention-heading">Private room retention</h2>
+    <p>Choose the agent that will create the room or child. For ordinary backups, close this dialog without approving.</p>
+    <label>Creating session <select id="retention-session"></select></label>
+    <p id="retention-disclosure"></p>
+    <p role="status" id="retention-status"></p>
+    <label id="retention-result" hidden>Single-use approval ID
+      <input readonly autocomplete="off" id="retention-id">
+    </label>
+    <form method="dialog" class="session-dialog-actions">
+      <button type="submit" autofocus>Close</button>
+      <button type="button" id="retention-approve" disabled>Approve indefinite archive once</button>
+    </form>
+  </dialog>
   <dialog id="maintenance-notice-dialog" aria-labelledby="maintenance-notice-title" aria-describedby="maintenance-notice-details" class="session-dialog">
     <h2 id="maintenance-notice-title">Planned Server maintenance</h2>
     <p id="maintenance-notice-details"></p>

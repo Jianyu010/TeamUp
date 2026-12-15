@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  focusedRoomPanel, isRoomLeader, leadershipDialog, leadershipKnown, leaseWindow,
+  creationRetentionDialog, focusedRoomPanel, isRoomLeader, leadershipDialog, leadershipKnown, leaseWindow,
 } from "../../../../../../client/shared/src/teamup_client/console/console-focused-rooms.mjs";
 
 const room = {id: "room", name: "Release"};
@@ -772,3 +772,116 @@ test("Room visibility switch to private with opt-in indefinite archive gets huma
     ],
   ]);
 });
+
+const archivePolicy = {
+  state: "ready", indefinite_archive_available: true, destination: "Archive A",
+  policy_summary: "Stored indefinitely.", ordinary_backup_summary: "Daily backups.", policy_digest: "digest",
+};
+
+test("creation approval needs no room, follows the selected ready member and clears on close", async () => {
+  const elements = new Map();
+  const get = (name) => {
+    if (!elements.has(name)) elements.set(name, new Element());
+    return elements.get(name);
+  };
+  get("retention-id").select = () => {};
+  const writes = [];
+  let finish;
+  const api = creationRetentionDialog({
+    get, node: (_tag, textContent) => Object.assign(new Element(), {textContent}),
+    sessions: () => [{...leader, state: "ready"}, {...peer, state: "ready"}, {state: "offline"}],
+    request: async (path, params, action) => {
+      if (action) {
+        writes.push([path, action.body]);
+        return {state: "ready", approval_id: "one-use", expires_at: future(10)};
+      }
+      assert.equal(path, "/api/private-retention-policy");
+      if (params.session === leader.id) return new Promise((resolve) => { finish = resolve; });
+      return archivePolicy;
+    },
+  });
+  api.open();
+  const picker = get("retention-session");
+  assert.equal(picker.children.length, 3);
+  assert.equal(get("retention-approve").disabled, true);
+  picker.value = leader.id;
+  const stale = picker.listeners.get("change")();
+  picker.value = peer.id;
+  await picker.listeners.get("change")();
+  finish({...archivePolicy, destination: "Wrong", policy_digest: "old"});
+  await stale;
+  assert.match(get("retention-disclosure").textContent, /Daily backups.*Stored indefinitely.*Archive A/);
+  assert.deepEqual(writes, []);
+  await get("retention-approve").click();
+  assert.deepEqual(writes, [["/api/private-retention-approvals", {member_id: peer.member_id, policy_digest: "digest"}]]);
+  assert.equal(get("retention-id").value, "one-use");
+  assert.equal(get("retention-approve").disabled, true);
+  api.close();
+  assert.equal(get("retention-id").value, "");
+});
+
+test("private parent forces a private child with ordinary backups when archive is unavailable", async (t) => {
+  const view = panel(t, {room: {...root, visibility: "private"}, respond: (path) =>
+    path === "/api/private-retention-policy" ? {...archivePolicy, indefinite_archive_available: false} : empty});
+  await view.api.refresh();
+  assert.equal(view.get("focus-private").disabled, true);
+  assert.equal(view.get("focus-indefinite").disabled, true);
+  view.get("focus-create-name").value = "Private";
+  await view.get("focus-create-form").submit();
+  assert.equal(view.writes().length, 1);
+  const body = view.writes()[0][2];
+  assert.equal(body.visibility, "private");
+  assert.equal(body.retention_choice, "ordinary_backups");
+  assert.equal(body.retention_approval_id, undefined);
+});
+
+test("private child opt-in retains the original approval and request ID on retry", async (t) => {
+  let attempts = 0;
+  const view = panel(t, {respond: (path, params, action) => {
+    if (path === "/api/private-retention-policy") return archivePolicy;
+    if (path === "/api/private-retention-approvals") return {state: "ready", approval_id: "approved"};
+    if (action) return ++attempts === 1 ? {state: "unavailable"} : {state: "ready", name: "Child", expires_at: future(300)};
+    return empty;
+  }});
+  await view.api.refresh();
+  view.get("focus-private").checked = true;
+  await view.get("focus-private").listeners.get("change")();
+  assert.match(view.text("focus-disclosure"), /Archive A/);
+  assert.equal(view.get("focus-indefinite").checked, false);
+  view.get("focus-indefinite").checked = true;
+  view.get("focus-create-name").value = "Child";
+  await view.get("focus-create-form").submit();
+  await view.get("focus-create-form").submit();
+  const writes = view.writes();
+  assert.equal(writes.length, 3);
+  assert.deepEqual(writes[0], ["/api/private-retention-approvals", {}, {member_id: leader.member_id, policy_digest: "digest"}]);
+  assert.equal(writes[1][2].retention_approval_id, "approved");
+  assert.equal(writes[1][2].retention_choice, "indefinite_archive");
+  assert.deepEqual(writes[1], writes[2]);
+  assert.equal(view.get("focus-indefinite").checked, false);
+});
+
+for (const replacement of [{...archivePolicy, policy_digest: "new"}, {state: "unavailable"}]) {
+  test("child settlement resets both archive choices after policy refresh: " + replacement.state, async (t) => {
+    let policy = archivePolicy;
+    const view = panel(t, {respond: (path, params, action) => {
+      if (path === "/api/private-retention-policy") return policy;
+      if (path === "/api/private-retention-approvals") {
+        policy = replacement;
+        return {state: "conflict"};
+      }
+      return empty;
+    }});
+    await view.api.refresh({forceSettings: true});
+    view.get("focus-private").checked = true;
+    view.get("visibility-retention-indefinite").checked = true;
+    view.get("focus-indefinite").checked = true;
+    view.get("focus-create-name").value = "Child";
+    await view.get("focus-create-form").submit();
+    assert.equal(view.writes().length, 1);
+    assert.equal(view.get("visibility-retention-indefinite").checked, false);
+    assert.equal(view.get("visibility-retention-default").checked, true);
+    assert.equal(view.get("focus-indefinite").checked, false);
+    assert.equal(view.get("focus-indefinite").disabled, replacement.state !== "ready");
+  });
+}

@@ -17,9 +17,13 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import sqlite3
 import time
-from collections import Counter
-from datetime import timedelta
+import traceback
+from collections import Counter, deque
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from tests.scenarios import _results
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
@@ -32,6 +36,12 @@ DEFAULT_SEED = 20260323
 NO_DRIVER = {"state": "no_driver", "rooms": None}
 REQUIRED_TRANSITIONS = (
     "handoff",
+    "authority_verified",
+    "revoked_sessions",
+    "public_reconnect",
+    "pool_loss",
+    "partial_pool_loss",
+    "purged_rooms",
     "dropout",
     "disablement",
     "grace_closure",
@@ -66,7 +76,7 @@ async def _enroll(
         "/v1/members",
         account_token,
         json={
-            "harness_instance_id": "np28-pressure",
+            "harness_instance_id": "np29-pressure",
             "session_key": session_key,
             "member_token": member_token,
             "name": name,
@@ -91,388 +101,432 @@ async def _beat(api: FocusedApi, token: str, state: dict = READY) -> None:
     )
 
 
-async def private_room_pressure(ws, quick: bool, profile: str):
-    seed = int(os.environ.get("TEAMUP_PRIVATE_PRESSURE_SEED", str(DEFAULT_SEED)))
+@dataclass(frozen=True)
+class Plan:
+    tag: str
+    owners: tuple[str, ...]
+    session: int
+    target: int | None = None
+
+
+def _plans(seed, size):
     rng = random.Random(seed)
-    # Always cross the 100-room sweep batch boundary even in quick mode.
-    private_count = 105 if quick else (120 if profile == "weekly" else 110)
-    public_count = 2 if quick else 4
-    concurrency = 12 if quick else 24
+    plans = [Plan(f"loss-{i}", ("lost",), i % 2) for i in range(3)]
+    plans.append(Plan("return", ("core", "lost"), 1))
+    # Reserve two rooms for expiry and competing revivals. The remaining
+    # leaders and handoff targets all go offline together, across both sessions.
+    plans.extend([Plan("revive", ("blue",), 0), Plan("expire", ("red",), 1)])
+    for i in range(size - len(plans)):
+        owners = rng.sample(["blue", "red", "green"], 2 + rng.randrange(2))
+        if i % 3 == 0:
+            owners.append("lost")
+        target = rng.randrange(2) if i < 3 or rng.random() < 0.25 else None
+        plans.append(Plan(f"mix-{i}", tuple(owners), rng.randrange(2), target))
+    rng.shuffle(plans)
+    return plans
 
-    counts: Counter[str] = Counter()
-    trace: list[dict[str, object]] = []
-    latencies: list[float] = []
 
-    def record(op: str, room_tag: str, outcome: str) -> None:
-        if len(trace) < TRACE_LIMIT:
-            trace.append({"op": op, "room": room_tag, "outcome": outcome})
-
-    clock = RoomClock()
-    server = FocusedServer(ws, {}, clock, connections=concurrency * 2)
-    started = time.perf_counter()
-
-    async with server:
-        api = FocusedApi(server.client)
-        gate = asyncio.Semaphore(concurrency)
-
-        # Synthetic accounts:
-        # - acct_0..acct_3: active trusted accounts with overlapping pools (2 sessions each)
-        # - acct_disable: trusted account that will be disabled mid-run
-        # - acct_guest: non-trusted guest account for invitation/closure checks
-        acct_names = [f"acct_{i}" for i in range(4)] + ["acct_disable", "acct_guest"]
-        acct_tokens: dict[str, str] = {}
-        for uname in acct_names:
-            acct_tokens[uname] = await _create_human(server, uname)
-
-        sessions: dict[str, list[tuple[str, str]]] = {}
-        for uname in acct_names:
-            count = 2 if uname.startswith("acct_") and uname != "acct_guest" else 1
-            sessions[uname] = []
-            for s_idx in range(count):
-                mid, mtok = await _enroll(
-                    api, acct_tokens[uname], f"{uname}-s{s_idx}", f"{uname}-s{s_idx}"
-                )
-                sessions[uname].append((mid, mtok))
-
-        # Resolve owner_ids via a bootstrap public room's trusted-pool read.
-        boot_room = (
-            await api.call(
-                "POST",
-                "/v1/rooms",
-                sessions["acct_0"][0][1],
-                json={
-                    "name": "NP28 Bootstrap Public",
-                    "rules": "Synthetic rules.",
-                    "protocol": "Synthetic protocol.",
-                    "visibility": "public",
-                },
+def _observed(db, condition):
+    # Reads alone cannot distinguish access denial from physical cleanup.
+    with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as con:
+        return {
+            row[0]
+            for row in con.execute(
+                f"SELECT room_id FROM rooms WHERE visibility='private' AND {condition}"
             )
-        )["room_id"]
-        pool_info = await api.call(
-            "GET", f"/v1/rooms/{boot_room}/trusted-pool", sessions["acct_0"][0][1]
-        )
-        owner_ids = {
-            row["username"]: row["owner_id"]
-            for row in pool_info["accounts"] + pool_info["candidate_accounts"]
         }
 
-        guest_id, guest_tok = sessions["acct_guest"][0]
 
-        # Create public control rooms concurrently.
-        async def make_public(idx: int) -> str:
+SCRUBBED = """
+    purged_at IS NOT NULL AND name='' AND rules='' AND protocol=''
+    AND archive_roster IS NULL AND frozen_trusted_pool IS NULL
+    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.room_id=rooms.room_id)
+    AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id=rooms.room_id)
+    AND NOT EXISTS (SELECT 1 FROM room_invitations i WHERE i.room_id=rooms.room_id)
+    AND NOT EXISTS (SELECT 1 FROM room_trusted_pool p WHERE p.room_id=rooms.room_id)
+"""
+
+
+async def _expect(db, expected, condition):
+    # Startup launches maintenance in the background. Let it advance its
+    # own batch cursor on one server, without driving inline room reads.
+    async with asyncio.timeout(10):
+        while not expected <= _observed(db, condition):
+            await asyncio.sleep(0.05)
+
+
+async def private_room_pressure(ws, quick: bool, profile: str):
+    seed = int(os.environ.get("TEAMUP_PRIVATE_PRESSURE_SEED", str(DEFAULT_SEED)))
+    plans = _plans(seed, 105 if quick else 120)
+    counts = Counter()
+    trace = deque(maxlen=TRACE_LIMIT)
+    labels = {"profile": profile, "private_rooms": len(plans)}
+    started = time.perf_counter()
+
+    def observation(name, stats):
+        return metric(
+            BENCHMARK,
+            name,
+            "ms",
+            labels,
+            stats,
+            seed=seed,
+            transition_counts=dict(counts),
+            trace_sample=list(trace),
+        )
+
+    def duration():
+        return observation(
+            "private_room_pressure_total_time",
+            _results.single(ms(time.perf_counter() - started)),
+        )
+
+    try:
+        async with asyncio.timeout(180):
+            latencies = await _exercise(ws, plans, quick, counts, trace)
+        missing = [key for key in REQUIRED_TRANSITIONS if not counts[key]]
+        if missing or counts["grace_closure"] <= 100 or counts["public_reconnect"] < 2:
+            trace.append(f"coverage missing={missing}")
+            raise AssertionError
+    except Exception as exc:  # noqa: BLE001 - sanitize all fixture failures
+        # HTTP assertion bodies may include credentials. Keep only synthetic
+        # operation tags and the failing source line in the report.
+        frame = next(
+            f
+            for f in reversed(traceback.extract_tb(exc.__traceback__))
+            if f.filename == __file__
+        )
+        raise BenchmarkFailure(
+            f"NP-29 seed={seed} {type(exc).__name__} at {frame.name}:{frame.lineno} "
+            f"recent={list(trace)[-5:]}",
+            [duration()],
+        ) from None
+    return [
+        observation("private_room_create_latency", _results.stats(latencies)),
+        duration(),
+    ]
+
+
+async def _exercise(ws, plans, quick, counts, trace):
+    # The account CLI uses wall time. Start close to its clock before advancing
+    # the room clock so permanent loss and grace closures expire in this run.
+    clock = RoomClock(datetime.now(UTC))
+    gate = asyncio.Semaphore(12 if quick else 24)
+    latencies = []
+    async with FocusedServer(ws, {}, clock, connections=48) as server:
+        api = FocusedApi(server.client)
+        accounts, agents = {}, {}
+        for name in ("core", "blue", "red", "green", "lost", "guest"):
+            trace.append(f"enroll {name}")
+            accounts[name] = await _create_human(server, name)
+            for index in range(1 if name == "guest" else 2):
+                key = f"{name}-{index}"
+                agents[name, index] = await _enroll(api, accounts[name], key, key)
+
+        core = agents["core", 0][1]
+        guest_id, guest = agents["guest", 0]
+
+        async def create(tag, token, visibility):
+            room = await api.call(
+                "POST",
+                "/v1/rooms",
+                token,
+                json={
+                    "name": f"NP29 {tag}",
+                    "rules": "Shared rules.",
+                    "protocol": "Coordinate.",
+                    "visibility": visibility,
+                },
+            )
+            rid = room["room_id"]
+            await api.acknowledge(f"/v1/rooms/{rid}", token)
+            return rid
+
+        quiet = await create("quiet", core, "public")
+        pool = await api.call("GET", f"/v1/rooms/{quiet}/trusted-pool", core)
+        ids = {
+            r["username"]: r["owner_id"]
+            for r in pool["accounts"] + pool["candidate_accounts"]
+        }
+        active = []
+        for i in range(1 if quick else 3):
+            rid = await create(f"active-{i}", core, "public")
+            await api.call("POST", f"/v1/rooms/{rid}/join", guest, json={})
+            await api.acknowledge(f"/v1/rooms/{rid}", guest)
+            active.append(rid)
+
+        rooms = {}
+
+        def owner(p):
+            return agents[p.owners[0], p.session][1]
+
+        async def prepare(p):
             async with gate:
-                r = await api.call(
-                    "POST",
-                    "/v1/rooms",
-                    sessions["acct_0"][0][1],
-                    json={
-                        "name": f"NP28 Public {idx}",
-                        "rules": "Public rules.",
-                        "protocol": "Public protocol.",
-                        "visibility": "public",
-                    },
-                )
-                rid = r["room_id"]
-                b = await api.call("GET", f"/v1/rooms/{rid}/board", sessions["acct_0"][0][1])
-                await api.call(
-                    "POST",
-                    f"/v1/rooms/{rid}/board/ack",
-                    sessions["acct_0"][0][1],
-                    json={"version": b["version"]},
-                )
-                return rid
-
-        public_rooms = await asyncio.gather(*(make_public(i) for i in range(public_count)))
-
-        # Create >100 private rooms with varying pool sizes & roles:
-        # - Rooms 0..private_count-6: owned by acct_disable (will all close & expire across >100 sweep boundary!)
-        # - Room private_count-5: handoff room (pool {acct_0, acct_1})
-        # - Room private_count-4: dropout & return before grace room (pool {acct_1, acct_2})
-        # - Room private_count-3: grace closure + revival + stale invitation room (pool {acct_3})
-        # - Room private_count-2: grace closure + 24h production expiry room (pool {acct_3})
-        # - Room private_count-1: overlapping pool {acct_0, acct_2, acct_3}
-        bulk_count = private_count - 5
-
-        async def make_private(
-            tag: str, creator_uname: str, extra_owners: list[str]
-        ) -> str:
-            async with gate:
-                t0 = time.perf_counter()
-                _, lead_tok = sessions[creator_uname][0]
-                r = await api.call(
-                    "POST",
-                    "/v1/rooms",
-                    lead_tok,
-                    json={
-                        "name": f"NP28 {tag}",
-                        "rules": "Private synthetic rules.",
-                        "protocol": "Private synthetic protocol.",
-                        "visibility": "private",
-                    },
-                )
-                rid = r["room_id"]
-                b = await api.call("GET", f"/v1/rooms/{rid}/board", lead_tok)
-                await api.call(
-                    "POST",
-                    f"/v1/rooms/{rid}/board/ack",
-                    lead_tok,
-                    json={"version": b["version"]},
-                )
-                if extra_owners:
+                trace.append(f"create {p.tag} {p.owners} s{p.session}")
+                start = time.perf_counter()
+                lead = owner(p)
+                rid = rooms[p.tag] = await create(p.tag, lead, "private")
+                path = f"/v1/rooms/{rid}"
+                if len(p.owners) > 1:
                     await api.call(
                         "POST",
                         f"/v1/account/rooms/{rid}/trusted-pool",
-                        acct_tokens[creator_uname],
+                        accounts[p.owners[0]],
                         json={
                             "policy_revision": 1,
-                            "add_owner_ids": [owner_ids[u] for u in extra_owners],
+                            "add_owner_ids": [ids[n] for n in p.owners[1:]],
                             "remove_owner_ids": [],
                         },
                     )
-                latencies.append(ms(time.perf_counter() - t0))
-                return rid
+                latencies.append(ms(time.perf_counter() - start))
+                if p.target is None and p.tag != "revive":
+                    return
+                mid, tok = (
+                    (guest_id, guest)
+                    if p.target is None
+                    else agents[p.owners[1], p.target]
+                )
+                await api.call(
+                    "POST",
+                    path + "/invitations",
+                    lead,
+                    json={"member_id": mid, "client_request_id": "invite-" + p.tag},
+                )
+                await api.call("POST", path + "/join", tok, json={})
+                await api.acknowledge(path, tok)
+                if p.target is not None:
+                    trace.append(f"handoff {p.tag} {p.owners[1]} s{p.target}")
+                    candidates = await api.call(
+                        "GET", path + "/leadership/candidates", lead
+                    )
+                    candidate = next(
+                        c for c in candidates["candidates"] if c["member_id"] == mid
+                    )
+                    result = await api.call(
+                        "POST",
+                        path + "/leadership/handoff",
+                        lead,
+                        json={
+                            "leadership_epoch": candidates["leadership_epoch"],
+                            "mode": "choose",
+                            "member_id": mid,
+                            "membership_id": candidate["membership_id"],
+                        },
+                    )
+                    assert result["leader_member_id"] == mid
+                    roster = await api.call(
+                        "GET",
+                        path + "/members",
+                        tok,
+                        params={"include_membership": "true"},
+                    )
+                    assert [
+                        r["member_id"]
+                        for r in roster["members"]
+                        if r["leadership_role"] == "leader"
+                    ] == [mid]
+                    counts["authority_verified"] += 1
+                    counts["handoff"] += 1
+                    trace.append(f"committed {p.tag}")
 
-        bulk_rooms = await asyncio.gather(
-            *(make_private(f"bulk-{i:03d}", "acct_disable", []) for i in range(bulk_count))
-        )
-        # Shuffle a few bulk indices with fixed seed to sample for deep checks.
-        sampled_bulk = rng.sample(bulk_rooms, k=min(5, len(bulk_rooms)))
-        # Ensure room past index 100 (the last bulk room) is always checked!
-        if bulk_rooms[-1] not in sampled_bulk:
-            sampled_bulk.append(bulk_rooms[-1])
-
-        handoff_room = await make_private("handoff", "acct_0", ["acct_1"])
-        dropout_room = await make_private("dropout", "acct_1", ["acct_2"])
-        revive_room = await make_private("revive", "acct_3", [])
-        expire_room = await make_private("expire", "acct_3", [])
-        overlap_room = await make_private("overlap", "acct_0", ["acct_2", "acct_3"])
-        record("setup", f"bulk={bulk_count}+5", "created")
-
-        # 1. Handoff transition on handoff_room (acct_0 -> acct_1)
-        acct1_id, acct1_tok = sessions["acct_1"][0]
-        await api.call(
+        await asyncio.gather(*(prepare(p) for p in plans))
+        grace = [p for p in plans if p.owners[0] in {"blue", "red", "green"}]
+        due = {rooms[p.tag] for p in grace}
+        lost = {rooms[p.tag] for p in plans if p.owners == ("lost",)}
+        partial = {
+            rooms[p.tag] for p in plans if len(p.owners) > 1 and "lost" in p.owners
+        }
+        revive = rooms["revive"]
+        blue = agents["blue", 0][1]
+        stale = await api.call(
             "POST",
-            f"/v1/rooms/{handoff_room}/invitations",
-            sessions["acct_0"][0][1],
-            json={"member_id": acct1_id, "client_request_id": "np28-ho-inv"},
-        )
-        await api.call("POST", f"/v1/rooms/{handoff_room}/join", acct1_tok, json={})
-        b = await api.call("GET", f"/v1/rooms/{handoff_room}/board", acct1_tok)
-        await api.call(
-            "POST",
-            f"/v1/rooms/{handoff_room}/board/ack",
-            acct1_tok,
-            json={"version": b["version"]},
-        )
-        cands = await api.call(
-            "GET",
-            f"/v1/rooms/{handoff_room}/leadership/candidates",
-            sessions["acct_0"][0][1],
-        )
-        acct1_cand = next(c for c in cands["candidates"] if c["member_id"] == acct1_id)
-        ho_res = await api.call(
-            "POST",
-            f"/v1/rooms/{handoff_room}/leadership/handoff",
-            sessions["acct_0"][0][1],
+            f"/v1/rooms/{revive}/invitations",
+            blue,
             json={
-                "leadership_epoch": cands["leadership_epoch"],
-                "mode": "choose",
-                "member_id": acct1_id,
-                "membership_id": acct1_cand["membership_id"],
-            },
-        )
-        assert ho_res["leader_member_id"] == acct1_id
-        counts["handoff"] += 1
-        record("handoff", "handoff", "committed")
-
-        # 2. Prepare revive_room with guest + stale invitation for acct_0
-        await api.call(
-            "POST",
-            f"/v1/rooms/{revive_room}/invitations",
-            sessions["acct_3"][0][1],
-            json={"member_id": guest_id, "client_request_id": "np28-rev-guest"},
-        )
-        await api.call("POST", f"/v1/rooms/{revive_room}/join", guest_tok, json={})
-        b_rev = await api.call("GET", f"/v1/rooms/{revive_room}/board", guest_tok)
-        await api.call(
-            "POST",
-            f"/v1/rooms/{revive_room}/board/ack",
-            guest_tok,
-            json={"version": b_rev["version"]},
-        )
-        stale_inv = await api.call(
-            "POST",
-            f"/v1/rooms/{revive_room}/invitations",
-            sessions["acct_3"][0][1],
-            json={
-                "member_id": sessions["acct_0"][0][0],
-                "client_request_id": "np28-rev-stale",
+                "member_id": agents["core", 0][0],
+                "client_request_id": "stale",
                 "issue_token": True,
             },
         )
-        stale_token = stale_inv["invitation_token"]
 
-        # Prepare dropout_room with acct_2 joined
-        acct2_id, acct2_tok = sessions["acct_2"][0]
-        await api.call(
-            "POST",
-            f"/v1/rooms/{dropout_room}/invitations",
-            sessions["acct_1"][0][1],
-            json={"member_id": acct2_id, "client_request_id": "np28-drop-a2"},
-        )
-        await api.call("POST", f"/v1/rooms/{dropout_room}/join", acct2_tok, json={})
-
-        # 3. Disable acct_disable (affecting >100 bulk private rooms!) and drop acct_1, acct_2, acct_3
-        await asyncio.to_thread(accounts_cli, server.db, "disable", "acct_disable")
-        counts["disablement"] += 1
-        record("disablement", "acct_disable", "disabled")
-
-        for uname in ("acct_1", "acct_2", "acct_3"):
-            for _, mtok in sessions[uname]:
-                await _beat(api, mtok, NO_DRIVER)
-        await server.restart()  # Arms grace on bulk_rooms, dropout_room, revive_room, expire_room
-
-        # 4. Dropout return just before 24h grace on dropout_room (acct_2 returns at 23h55m)
-        clock.now += timedelta(hours=23, minutes=55)
-        await _beat(api, acct2_tok, READY)
-        await _beat(api, sessions["acct_0"][0][1], READY)
-        await _beat(api, guest_tok, READY)
-        await server.restart()
-        counts["dropout"] += 1
-        record("dropout", "dropout", "returned_before_grace")
-
-        # 5. Cross 24h grace deadline -> run multiple startup sweeps so >100 rooms all close!
-        clock.now += timedelta(minutes=6)
-        await _beat(api, acct2_tok, READY)
-        await _beat(api, sessions["acct_0"][0][1], READY)
-        await _beat(api, guest_tok, READY)
-        # Sweep twice to cross the 100-room batch limit (cursor rotates through all rooms).
-        await server.restart()
-        await server.restart()
-
-        # Verify dropout_room & overlap_room survived, while revive_room & expire_room closed.
-        assert (await api.call("GET", f"/v1/rooms/{dropout_room}/board", acct2_tok))[
-            "room_id"
-        ] == dropout_room
-        assert (
-            await api.call("GET", f"/v1/rooms/{overlap_room}/board", sessions["acct_0"][0][1])
-        )["room_id"] == overlap_room
-
-        # Verify exactly one closure notice per recipient on revive_room.
-        for tok in (sessions["acct_3"][0][1], guest_tok):
-            notices = (await api.call("GET", "/v1/room-notices", tok))["notices"]
-            closed = [
-                n
-                for n in notices
-                if n.get("room_id") == revive_room
-                and n.get("kind") in {"room_archived", "private_room_closed"}
-            ]
-            if len(closed) != 1:
-                raise BenchmarkFailure(
-                    f"Expected 1 closure notice for revive_room, got {len(closed)}"
+        async def send(rid, token, text):
+            async with gate:
+                await api.call(
+                    "POST",
+                    f"/v1/rooms/{rid}/messages",
+                    token,
+                    json={"client_message_id": text, "text": text},
                 )
-        counts["closure_notice_once"] += 1
-        counts["grace_closure"] += bulk_count + 2
-        record("grace_closure", f"bulk={bulk_count}+2", "closed")
 
-        # Verify stale invitation from closed revive_room is denied.
+        async def cycle(i):
+            trace.append(f"public drop {i}")
+            await _beat(api, core, NO_DRIVER)
+            await _beat(api, guest)
+            await asyncio.gather(
+                *(send(r, guest, f"guest-{i}-{j}") for j, r in enumerate(active))
+            )
+            await _beat(api, core)
+            await asyncio.gather(
+                *(send(r, core, f"back-{i}-{j}") for j, r in enumerate(active))
+            )
+            counts["public_reconnect"] += 1
+            trace.append(f"public back {i}")
+
+        trace.append("disable lost")
+        await asyncio.gather(
+            asyncio.to_thread(accounts_cli, server.db, "disable", "lost"), cycle(0)
+        )
+        for i in range(2):
+            await api.reject(
+                "GET", "/v1/members/me", agents["lost", i][1], {401: {"unauthorized"}}
+            )
+            counts["revoked_sessions"] += 1
+        counts["disablement"] += 1
+        assert lost == _observed(server.db, "archive_reason='trusted_pool_lost'")
+        assert partial <= _observed(server.db, "archived_at IS NULL")
+        counts["pool_loss"] = len(lost)
+        counts["partial_pool_loss"] = len(partial)
+        returning = agents["core", 1][1]
+        trace.append("drop trusted sessions")
+        await asyncio.gather(
+            *(
+                _beat(api, tok, NO_DRIVER)
+                for (name, index), (_, tok) in agents.items()
+                if name in {"blue", "green", "red"} or tok == returning
+            )
+        )
+        await server.restart()
+        await _expect(
+            server.db,
+            due | {rooms["return"]},
+            "leadership_grace_deadline_us IS NOT NULL AND archived_at IS NULL",
+        )
+
+        clock.now += timedelta(hours=12)
+        trace.append("chat in grace")
+        # Make inactivity ineligible for every room, including the last batch.
+        await asyncio.gather(
+            cycle(1), *(send(rooms[p.tag], owner(p), "chat-" + p.tag) for p in grace)
+        )
+        clock.now += timedelta(hours=11, minutes=55)
+        trace.append("return before grace")
+        await _beat(api, returning)
+        await send(rooms["return"], returning, "returned")
+        await server.restart()
+        await _expect(
+            server.db,
+            {rooms["return"]},
+            "leadership_grace_deadline_us IS NULL AND archived_at IS NULL",
+        )
+        clock.now += timedelta(minutes=6)
+        await _beat(api, returning)
+        trace.append(f"grace deadline {len(due)}")
+        await server.restart()
+        await _expect(
+            server.db,
+            due,
+            "archive_reason='trusted_leadership_lost' AND purged_at IS NULL",
+        )
+        counts["grace_closure"] = len(due)
+        await send(rooms["return"], returning, "still-active")
+        counts["dropout"] += 1
+        await cycle(2)
+        for token in (blue, guest):
+            notices = []
+            after = 0
+            while True:
+                page = await api.call("GET", "/v1/room-notices", token, params={"after": after})
+                if not page["notices"]:
+                    break
+                notices.extend(page["notices"])
+                assert notices[-1]["notice_id"] > after
+                after = notices[-1]["notice_id"]
+            assert (
+                sum(
+                    n.get("room_id") == revive
+                    and n.get("kind") == "private_room_closed"
+                    for n in notices
+                )
+                == 1
+            )
+            counts["closure_notice_once"] += 1
         await api.reject(
             "POST",
-            f"/v1/rooms/{revive_room}/join",
-            sessions["acct_0"][0][1],
-            {403: {"forbidden"}, 404: {"not_found"}, 409: {"conflict", "room_archived"}},
-            json={"invitation_token": stale_token},
+            f"/v1/rooms/{revive}/join",
+            core,
+            {
+                403: {"forbidden"},
+                404: {"not_found"},
+                409: {"conflict", "room_archived"},
+            },
+            json={"invitation_token": stale["invitation_token"]},
         )
         counts["stale_invitation_denied"] += 1
-        record("stale_invitation", "revive", "denied")
 
-        # 6. Revival before 24h expiry on revive_room (single successor invariant).
         clock.now += timedelta(hours=12)
-        await _beat(api, sessions["acct_3"][0][1], READY)
-        rev1 = await api.call(
-            "POST",
-            f"/v1/account/rooms/{revive_room}/revive",
-            acct_tokens["acct_3"],
-            json={"member_id": sessions["acct_3"][0][0]},
-        )
-        rev2 = await api.call(
-            "POST",
-            f"/v1/account/rooms/{revive_room}/revive",
-            acct_tokens["acct_3"],
-            json={"member_id": sessions["acct_3"][0][0]},
-        )
-        if rev1["successor_room_id"] != rev2["successor_room_id"] or not rev2.get(
-            "already_revived"
-        ):
-            raise BenchmarkFailure("Competing revival did not converge to one successor")
-        counts["revival"] += 1
-        record("revival", "revive", "single_successor")
+        trace.append("race revival")
 
-        # 7. Cross 24h production expiry -> expire_room + all >100 bulk rooms purge across batches!
-        clock.now += timedelta(hours=13)
-        await _beat(api, sessions["acct_0"][0][1], READY)
-        await _beat(api, sessions["acct_3"][0][1], READY)
-        await _beat(api, guest_tok, READY)
-        await server.restart()
-        await server.restart()
+        async def recover(i):
+            mid, token = agents["blue", i]
+            await _beat(api, token)
+            return await api.call(
+                "POST",
+                f"/v1/account/rooms/{revive}/revive",
+                accounts["blue"],
+                json={"member_id": mid},
+            )
 
-        # Revival at/past 24h expiry MUST be denied on expire_room.
+        a, b = await asyncio.gather(recover(0), recover(1))
+        assert a["successor_room_id"] == b["successor_room_id"] != revive
+        assert bool(a.get("already_revived")) != bool(b.get("already_revived"))
         await api.reject(
             "POST",
-            f"/v1/account/rooms/{expire_room}/revive",
-            acct_tokens["acct_3"],
+            f"/v1/rooms/{a['successor_room_id']}/join",
+            core,
+            {403: {"forbidden"}, 404: {"not_found"}, 409: {"conflict"}},
+            json={"invitation_token": stale["invitation_token"]},
+        )
+        counts["stale_invitation_denied"] += 1
+        counts["revival"] += 1
+        await cycle(3)
+
+        clock.now += timedelta(hours=13)
+        trace.append("expiry denial")
+        mid, tok = agents["red", 1]
+        await _beat(api, tok)
+        await api.reject(
+            "POST",
+            f"/v1/account/rooms/{rooms['expire']}/revive",
+            accounts["red"],
             {404: {"not_found"}, 409: {"conflict"}},
-            json={"member_id": sessions["acct_3"][0][0]},
+            json={"member_id": mid},
+        )
+        await api.reject(
+            "GET", f"/v1/rooms/{rooms['expire']}/messages", tok, {404: {"not_found"}}
         )
         counts["production_expiry"] += 1
-        record("production_expiry", "expire", "denied_and_purged")
-
-        # Verify sampled bulk rooms (including room past index 100) are purged/inaccessible.
-        for rid in sampled_bulk:
-            await api.reject(
-                "GET",
-                f"/v1/rooms/{rid}/board",
-                sessions["acct_0"][0][1],
-                {404: {"not_found"}},
+        trace.append(f"purge {len(due | lost)}")
+        await server.restart()
+        await _expect(server.db, due | lost, SCRUBBED)
+        counts["purged_rooms"] = len(due | lost)
+        counts["multi_batch_sweep"] += 1
+        await cycle(4)
+        for j, rid in enumerate(active):
+            history = await api.call(
+                "GET", f"/v1/rooms/{rid}/messages", guest, params={"limit": 50}
             )
-        if bulk_count >= 100:
-            counts["multi_batch_sweep"] += 1
-            record("multi_batch_sweep", f"rooms={bulk_count}", "all_purged")
-
-        # Verify public control rooms exist (archived cleanly for inactivity, not purged).
-        pub_archive = (
-            await api.call("GET", "/v1/rooms/archive", sessions["acct_0"][0][1])
-        )["rooms"]
-        pub_ids = {r["room_id"] for r in pub_archive}
-        if not set(public_rooms).issubset(pub_ids):
-            raise BenchmarkFailure("Public control rooms missing from archive")
-
-    missing = [k for k in REQUIRED_TRANSITIONS if counts[k] < 1]
-    if missing:
-        raise BenchmarkFailure(f"Required private-room transitions skipped: {missing}")
-
-    total_ms = ms(time.perf_counter() - started)
-    return [
-        metric(
-            BENCHMARK,
-            "private_room_create_latency",
-            "ms",
-            {"profile": profile, "private_rooms": private_count},
-            _results.stats(latencies),
-            seed=seed,
-            transition_counts=dict(counts),
-            trace_sample=trace,
-        ),
-        metric(
-            BENCHMARK,
-            "private_room_pressure_total_time",
-            "ms",
-            {"profile": profile, "private_rooms": private_count},
-            _results.single(total_ms),
-            seed=seed,
-            transition_counts=dict(counts),
-        ),
-    ]
+            texts = [m["text"] for m in history["messages"]]
+            assert all(
+                texts.count(f"{actor}-{i}-{j}") == 1
+                for actor in ("guest", "back")
+                for i in range(5)
+            )
+        archive = (await api.call("GET", "/v1/rooms/archive", core))["rooms"]
+        assert any(
+            r["room_id"] == quiet and r["archive_reason"] == "inactive" for r in archive
+        )
+        trace.append("public history verified")
+        return latencies
 
 
 PRIVATE_PRESSURE_BENCHMARKS = {

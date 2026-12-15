@@ -151,3 +151,94 @@ def test_restore_reconciliation_preserves_post_snapshot_decisions_and_blocks_inc
     # 4. Dave's revoked invitation cannot be redeemed.
     with pytest.raises(CollaborationError):
         restored.join_room(dave["token"], priv_id)
+
+
+@pytest.mark.parametrize("hours_after_closure", [12, 24])
+def test_replay_private_closure_over_public_snapshot(tmp_path: Path, hours_after_closure: int) -> None:
+    clock = _Clock(datetime(2026, 12, 13, tzinfo=UTC))
+    ledger = tmp_path / "ledger.jsonl"
+    live = tmp_path / "live.db"
+    backup = tmp_path / "backup.db"
+    source = Collaboration(live, {}, clock=clock, reconciliation_ledger_path=ledger)
+    source.create_account("alice", "a sufficiently long password")
+    account = source.login("alice", "a sufficiently long password")["access_token"]
+    agent = _enroll(source, account, "Alice")
+    token = agent["token"]
+    room_id = source.create_room(token, "Converted", None, None)["room_id"]
+    _snapshot_sqlite(live, backup)
+    source.update_room_visibility(account, room_id, 1, "private")
+    source.archive_room(token, room_id)
+    original = source.list_archived_rooms(token, None, 10)["rooms"][0]
+    clock.advance(hours=hours_after_closure)
+    restored = Collaboration(backup, {}, clock=clock)
+    result = restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    assert result["applied_private_closures"] == 1
+    assert result["purged_private_rooms"] == int(hours_after_closure == 24)
+    assert restored.list_rooms(token) == []
+    retry = restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    assert retry["applied_private_closures"] == 0
+    notices = restored.room_notices(token)["notices"]
+    closures = [n for n in notices if n["kind"] == "private_room_closed"]
+    assert len(closures) == 1
+    assert closures[0]["production_expires_at"] == original["production_expires_at"]
+    if hours_after_closure < 24:
+        archived = restored.list_archived_rooms(token, None, 10)["rooms"][0]
+        assert archived["visibility"] == "private"
+        assert archived["production_expires_at"] == original["production_expires_at"]
+        clock.advance(hours=24 - hours_after_closure)
+    assert restored.list_archived_rooms(token, None, 10)["rooms"] == []
+
+
+def test_restore_converted_family_preserves_each_closure_notice(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 12, 13, tzinfo=UTC))
+    ledger = tmp_path / "ledger.jsonl"
+    live = tmp_path / "live.db"
+    backup = tmp_path / "backup.db"
+    source = Collaboration(live, {}, clock=clock, reconciliation_ledger_path=ledger)
+    source.create_account("alice", "a sufficiently long password")
+    account = source.login("alice", "a sufficiently long password")["access_token"]
+    token = _enroll(source, account, "Alice")["token"]
+    parent = source.create_room(token, "Parent", None, None)["room_id"]
+    source.create_account("bob", "a sufficiently long password")
+    peer = source.login("bob", "a sufficiently long password")["access_token"]
+    peer_token = _enroll(source, peer, "Bob")["token"]
+    source.join_room(peer_token, parent)
+    child = source.create_linked_room(
+        peer_token, parent, "Child", "R", "P", "since_joining", "create-child"
+    )["room_id"]
+    _snapshot_sqlite(live, backup)
+    source.update_room_visibility(peer, child, 1, "private")
+    source.update_room_visibility(account, parent, 1, "private")
+    source.disable_account("alice")
+    restored = Collaboration(backup, {}, clock=clock)
+    restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    notices = restored.room_notices(peer_token)["notices"]
+    assert {n["room_id"] for n in notices if n["kind"] == "private_room_closed"} == {parent, child}
+
+
+def test_restore_uses_trusted_pool_at_closure(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 12, 13, tzinfo=UTC))
+    ledger = tmp_path / "ledger.jsonl"
+    live = tmp_path / "live.db"
+    backup = tmp_path / "backup.db"
+    source = Collaboration(live, {}, clock=clock, reconciliation_ledger_path=ledger)
+    for username in ("alice", "bob"):
+        source.create_account(username, "a sufficiently long password")
+    alice = source.login("alice", "a sufficiently long password")["access_token"]
+    bob = source.login("bob", "a sufficiently long password")["access_token"]
+    lead = _enroll(source, alice, "Alice")
+    successor = _enroll(source, bob, "Bob")
+    room = source.create_room(lead["token"], "Project", None, None)["room_id"]
+    source.join_room(successor["token"], room)
+    owners = {row["username"]: row["owner_id"] for row in source.list_accounts()}
+    _snapshot_sqlite(live, backup)
+    source.update_room_visibility(alice, room, 1, "private")
+    source.update_trusted_pool_directly(alice, room, 2, [owners["bob"]], [owners["alice"]])
+    clock.advance(hours=24)
+    source.sweep_private_rooms()
+    restored = Collaboration(backup, {}, clock=clock)
+    restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    with pytest.raises(CollaborationError) as error:
+        restored.revive_private_room(alice, room, lead["member_id"])
+    assert error.value.code == "forbidden"
+    assert restored.revive_private_room(bob, room, successor["member_id"])["successor_room_id"]

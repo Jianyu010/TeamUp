@@ -54,6 +54,7 @@ from ._room_changes import (
 from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
 from .reconciliation_ledger import (
+    LedgerEntry,
     ReconciliationLedger,
     ReconciliationLedgerError,
     load_and_verify_ledger,
@@ -7109,7 +7110,7 @@ class Collaboration:
             room = connection.execute(
                 """
                 SELECT r.room_id, r.visibility, r.history_policy, r.policy_revision,
-                    r.archived_at, c.parent_room_id,
+                    r.archived_at, r.leadership_grace_deadline_us, c.parent_room_id,
                     c.expires_us <= teamup_now_us() AS lease_expired
                 FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id)
                 WHERE r.room_id = ?
@@ -7118,7 +7119,12 @@ class Collaboration:
             ).fetchone()
             if room is None:
                 raise CollaborationError("not_found")
-            if room["archived_at"] is not None or room["lease_expired"]:
+            deadline = room["leadership_grace_deadline_us"]
+            if (
+                room["archived_at"] is not None
+                or room["lease_expired"]
+                or (deadline is not None and deadline <= now_us)
+            ):
                 raise CollaborationError("room_archived")
             if not _is_trusted_owner(connection, room_id, approver_owner_id):
                 raise CollaborationError("forbidden")
@@ -8292,6 +8298,7 @@ class Collaboration:
     def _archive_room(
         self, connection: sqlite3.Connection, room_id: str, now: str, reason: str,
         actor: str | None = None, *, skip_rollup: bool = False,
+        restored_closure: LedgerEntry | None = None,
     ) -> tuple[sqlite3.Row, list[str]]:
         now_dt = self._now_datetime()
         now_us = _utc_micros(now_dt)
@@ -8317,9 +8324,14 @@ class Collaboration:
         production_expires_us: int | None = None
         enabled_owners: list[str] = []
         if is_private:
-            enabled_owners = self._enabled_trusted_owners(connection, room_id)
+            if restored_closure is None:
+                enabled_owners = self._enabled_trusted_owners(connection, room_id)
+                production_expires_us = now_us + _PRIVATE_PRODUCTION_RETENTION_MICROS
+            else:
+                # A backup can predate a trust change. Never grant revival from stale roles.
+                enabled_owners = restored_closure.payload.get("frozen_trusted_pool", [])
+                production_expires_us = int(restored_closure.payload["production_expires_us"])
             frozen_pool_json = json.dumps(enabled_owners)
-            production_expires_us = now_us + _PRIVATE_PRODUCTION_RETENTION_MICROS
         record = connection.execute(
             """
             UPDATE rooms
@@ -8346,31 +8358,33 @@ class Collaboration:
         notified = [member["member_id"] for member in members]
         if is_private:
             assert production_expires_us is not None
-            self._record_ledger(
-                "private_room_closed",
-                {
-                    "room_id": room_id,
-                    "archived_at": now,
-                    "archive_reason": reason,
-                    "production_expires_us": production_expires_us,
-                },
-                now,
-            )
-            # Close any live private children in the same transition without rolling up work into the closing parent.
-            live_children = connection.execute(
-                """
-                SELECT c.room_id FROM child_rooms AS c JOIN rooms AS r USING (room_id)
-                WHERE c.parent_room_id = ? AND r.archived_at IS NULL
-                ORDER BY c.room_id
-                """,
-                (room_id,),
-            ).fetchall()
-            for child_row in live_children:
-                _, child_notified = self._archive_room(
-                    connection, child_row["room_id"], now, reason, actor=actor, skip_rollup=True
+            # During restore every child replays its own closure, deadline and trusted pool.
+            if restored_closure is None:
+                self._record_ledger(
+                    "private_room_closed",
+                    {
+                        "room_id": room_id,
+                        "archived_at": now,
+                        "archive_reason": reason,
+                        "production_expires_us": production_expires_us,
+                        "frozen_trusted_pool": enabled_owners if reason == "trusted_leadership_lost" else [],
+                    },
+                    now,
                 )
-                notified.extend(child_notified)
-            assert production_expires_us is not None
+                # Close any live private children in the same transition without rolling up work into the closing parent.
+                live_children = connection.execute(
+                    """
+                    SELECT c.room_id FROM child_rooms AS c JOIN rooms AS r USING (room_id)
+                    WHERE c.parent_room_id = ? AND r.archived_at IS NULL
+                    ORDER BY c.room_id
+                    """,
+                    (room_id,),
+                ).fetchall()
+                for child_row in live_children:
+                    _, child_notified = self._archive_room(
+                        connection, child_row["room_id"], now, reason, actor=actor, skip_rollup=True,
+                    )
+                    notified.extend(child_notified)
             expires_at = _rfc3339(_EPOCH + timedelta(microseconds=production_expires_us))
             revivable = reason == "trusted_leadership_lost" and bool(enabled_owners)
             room_name = room_meta["name"] if room_meta is not None else ""
@@ -8392,7 +8406,7 @@ class Collaboration:
                         "production_expires_at": expires_at,
                     },
                 )
-            if room_meta is not None and room_meta["retention_choice"] == "indefinite_archive":
+            if restored_closure is None and room_meta["retention_choice"] == "indefinite_archive":
                 self._export_private_room_archive(connection, room_id, now)
         child = _child_row(connection, room_id)
         if child is not None and not skip_rollup:
@@ -9290,7 +9304,13 @@ class Collaboration:
                         "SELECT room_id, visibility, archived_at, production_expires_us, purged_at FROM rooms WHERE room_id = ?",
                         (rid,),
                     ).fetchone()
-                    if room is not None and room["visibility"] == "private" and room["purged_at"] is None:
+                    if room is not None and room["purged_at"] is None:
+                        # The snapshot may predate the switch to invite-only admission.
+                        if room["visibility"] == "public":
+                            connection.execute(
+                                "UPDATE rooms SET visibility = 'private' WHERE room_id = ?",
+                                (rid,),
+                            )
                         orig_exp = int(payload["production_expires_us"])
                         if room["archived_at"] is None:
                             _, closed_notified = self._archive_room(
@@ -9298,12 +9318,9 @@ class Collaboration:
                                 rid,
                                 str(payload["archived_at"]),
                                 str(payload["archive_reason"]),
+                                restored_closure=entry,
                             )
                             notified_reconcile.update(closed_notified)
-                            connection.execute(
-                                "UPDATE rooms SET production_expires_us = ? WHERE room_id = ?",
-                                (orig_exp, rid),
-                            )
                             applied_closures += 1
                         elif (
                             room["production_expires_us"] is None

@@ -64,6 +64,18 @@ On 2026-12-03, a local run on macOS arm64 with 12 logical CPUs and Python 3.13.1
 
 With the grouped prompt format, the same environment processed all 276 Nightly mentions in 20.4 seconds and all 2,760 Weekly mentions in 135.4 seconds. The Weekly profiles reached 64 mentions for short messages and 35,867 rendered bytes for long messages. The four NS-36 cases passed against the grouped format, covering steer races and binding handoff.
 
+### Private room pressure
+
+Weekly NP-29 uses a controlled Server clock and creates 120 private rooms (105 in quick mode). The seed chooses overlapping trusted pools, sessions, handoffs and the order of concurrent work. The benchmark distinguishes permanent pool loss from trusted leadership grace expiry, checks recovery before the deadline and races revival requests. A guest keeps public rooms active across repeated trusted team outages while a quiet control archives for inactivity.
+
+The benchmark must observe more than 100 grace closures and verify cleanup of every expired production copy. Read-only persistence checks distinguish scrubbed tombstones and deleted content from API denial. Success and failure metrics retain transition counts, the seed and a bounded trace of synthetic operations. Replay the workload with the same profile and seed. Concurrent completion order can vary.
+
+```sh
+TEAMUP_PRIVATE_PRESSURE_SEED=20260323 uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-29
+```
+
+On 2026-12-15, local runs on macOS arm64 with Python 3.13.13 passed for seeds 20260323, 7 and 991 in 5.6–5.8 seconds each. Each run verified 116 grace closures, three permanent pool losses, 119 purges and five public reconnects. The runs verified 31, 31 and 34 handoffs respectively. Adding `--quick` with the default seed verified 101 grace closures and 104 purges in 5.1 seconds.
+
 ### Deployment scenarios
 
 Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.
