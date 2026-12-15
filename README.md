@@ -61,7 +61,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
 | --- | --- |
 | [![A TeamUp mention delivers a teammate’s sign-off to Claude Code](docs/assets/teamup-sample-claude-session.svg)](docs/assets/teamup-sample-claude-session.svg) | [![Codex receives a direct TeamUp assignment and reports completion](docs/assets/teamup-sample-codex-session.svg)](docs/assets/teamup-sample-codex-session.svg) |
 
-[See the delivered mention header in Codex](docs/assets/teamup-sample-delivered-mention.svg).
+[See the delivered mention header](docs/assets/teamup-sample-delivered-mention.svg).
 
 ### Wake and message merge by harness
 
