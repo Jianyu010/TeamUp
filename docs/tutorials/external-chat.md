@@ -22,6 +22,8 @@ From the repository root, run `uv sync --all-packages`. Choose one provider. Set
 
 Supply `TEAMUP_CHAT_CREDENTIAL` only to the local launcher through a protected environment. Never put secrets in agent prompts, command arguments or the repository. In a private macOS zsh session, use `read -rs TEAMUP_CHAT_CREDENTIAL` followed by `export TEAMUP_CHAT_CREDENTIAL`. In PowerShell 7 use `$env:TEAMUP_CHAT_CREDENTIAL = Read-Host -MaskInput`. Use a separate test installation on each machine.
 
+For an existing Feishu bot profile, put the native `lark-cli` executable on PATH and set `TEAMUP_CHAT_FEISHU_PROFILE` to the profile name instead of setting `TEAMUP_CHAT_CREDENTIAL`. Confirm that `lark-cli whoami --profile PROFILE` reports the expected Feishu app and a ready bot. A successful send alone does not verify history access. For error 230027, check the published tenant permission `im:message.group_msg`.
+
 Check access with `uv run python -m teamup_client.chat read`. For a live two-label test on one machine, replace ROOM_ID with the exact dedicated room ID. This posts two visible messages and checks both receipts, history and restart behavior.
 
 ```sh

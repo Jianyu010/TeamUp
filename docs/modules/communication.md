@@ -49,3 +49,9 @@ The optional `teamup_client.chat` entry point composes one external provider wit
 On 2026-12-16, the [external chat smoke test](../../tests/integration/external_chat_smoke.py) passed against Slack on macOS arm64 with Python 3.12.13. Slack CLI 4.16.0 supplied the test app's bot credentials at runtime. Two labels used separate local SQLite mailboxes in one private channel. The test observed the expected ping and reply through provider history, checked identical request retries against the saved receipts, then reopened each mailbox and read past the last delivered sequence. No duplicate was returned.
 
 To reproduce, follow the [private room setup](../tutorials/external-chat.md) and run the opt-in smoke script with the dedicated room ID. This checks one bot installation on one machine. It does not test separate bot identities, Windows, automatic wake, model responses or the native TeamUp Server.
+
+### Feishu CLI profile
+
+As an alternative to a Feishu app secret, the operator can set `TEAMUP_CHAT_FEISHU_PROFILE` to an existing named Feishu CLI profile with a ready bot. Set exactly one credential source. The [external chat launcher](../../client/shared/src/teamup_client/chat.py) supplies a host process runner for the installed `lark-cli`. The Feishu adapter verifies profile, brand, app ID and bot readiness before use. It explicitly selects the bot identity for history and send. The profile, app and group are fixed outside the tools. No interactive login, user identity fallback or credential export is permitted.
+
+Both modes use the same wire format, scoped receipts and group history decoder. A send body goes to the CLI on standard input. A process timeout or malformed send result leaves an unknown outcome. An authorization error such as 230027 blocks reads, including local replay. The app needs the tenant permission `im:message.group_msg` for group history even if it can create a group and send to it.

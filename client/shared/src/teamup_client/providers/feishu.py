@@ -1,6 +1,9 @@
 """Feishu internal app, scoped to one group chat."""
 
 import json
+from abc import abstractmethod
+from collections.abc import Awaitable, Callable
+from json import dumps
 from time import monotonic
 
 import httpx
@@ -10,12 +13,94 @@ from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessag
 _API = "https://open.feishu.cn/open-apis"
 
 
-class Feishu(HistoryRoom):
+class _FeishuRoom(HistoryRoom):
+    def __init__(self, app_id: str, chat: str):
+        self.app_id = app_id
+        self.chat = chat
+
+    @abstractmethod
+    async def _messages(
+        self, method: str, *, params: dict, json: dict | None = None
+    ) -> dict: ...
+
+    async def send_message(self, message: TextMessage) -> str:
+        if message.conversation != self.chat or message.targets:
+            raise ProviderError("invalid_request")
+        result = await self._messages(
+            "POST",
+            params={"receive_id_type": "chat_id"},
+            json={
+                "receive_id": self.chat,
+                "msg_type": "text",
+                "uuid": message.request_id,
+                "content": json.dumps({"text": message.text}, ensure_ascii=False),
+            },
+        )
+        data = result.get("data")
+        if (
+            not isinstance(data, dict)
+            or data.get("chat_id") != self.chat
+            or not isinstance(data.get("message_id"), str)
+            or not data["message_id"]
+        ):
+            raise ProviderError("outcome_unknown")
+        return data["message_id"]
+
+    async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
+        params = {
+            "container_id_type": "chat",
+            "container_id": self.chat,
+            "sort_type": "ByCreateTimeDesc",
+            "page_size": "50",
+        }
+        if checkpoint:
+            params["page_token"] = checkpoint
+        result = await self._messages("GET", params=params)
+        data = result.get("data")
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("items"), list)
+            or type(data.get("has_more")) is not bool
+        ):
+            raise ProviderError("invalid_page")
+        cursor = data.get("page_token") if data["has_more"] else None
+        if data["has_more"] and (not isinstance(cursor, str) or not cursor):
+            raise ProviderError("history_gap")
+        changes = []
+        for row in data["items"]:
+            if not isinstance(row, dict) or row.get("chat_id") != self.chat:
+                raise ProviderError("invalid_page")
+            ref = row.get("message_id")
+            if not isinstance(ref, str) or not ref:
+                raise ProviderError("invalid_page")
+            sender = row.get("sender")
+            author = sender.get("id") if isinstance(sender, dict) else None
+            text = ""
+            if row.get("msg_type") == "text" and not row.get("deleted"):
+                try:
+                    text = json.loads(row["body"]["content"])["text"]
+                except (KeyError, TypeError, ValueError):
+                    raise ProviderError("invalid_page") from None
+                if not isinstance(text, str):
+                    raise ProviderError("invalid_page")
+            changes.append(
+                Change(
+                    ref,
+                    "message",
+                    self.chat,
+                    ref,
+                    author if isinstance(author, str) else None,
+                    text,
+                )
+            )
+        return Page(tuple(changes), cursor)
+
+
+class Feishu(_FeishuRoom):
     def __init__(self, http: httpx.AsyncClient, secret: str, app_id: str, chat: str):
         self.http = http
         self._secret = secret
-        self.app_id = app_id
-        self.chat = chat
+        super().__init__(app_id, chat)
         self._token = ""
         self._expires = 0.0
 
@@ -63,81 +148,80 @@ class Feishu(HistoryRoom):
         self._token = token
         self._expires = monotonic() + ttl - 60
 
-    def _headers(self):
-        return {"Authorization": f"Bearer {self._token}"}
-
-    async def send_message(self, message: TextMessage) -> str:
-        if message.conversation != self.chat or message.targets:
-            raise ProviderError("invalid_request")
-        result = await self._call(
-            "POST",
+    async def _messages(
+        self, method: str, *, params: dict, json: dict | None = None
+    ) -> dict:
+        return await self._call(
+            method,
             "/im/v1/messages",
-            headers=self._headers(),
-            params={"receive_id_type": "chat_id"},
-            json={
-                "receive_id": self.chat,
-                "msg_type": "text",
-                "uuid": message.request_id,
-                "content": json.dumps({"text": message.text}, ensure_ascii=False),
-            },
+            params=params,
+            json=json,
+            headers={"Authorization": f"Bearer {self._token}"},
         )
-        data = result.get("data")
-        if (
-            not isinstance(data, dict)
-            or data.get("chat_id") != self.chat
-            or not isinstance(data.get("message_id"), str)
-            or not data["message_id"]
-        ):
-            raise ProviderError("outcome_unknown")
-        return data["message_id"]
 
-    async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
-        params = {
-            "container_id_type": "chat",
-            "container_id": self.chat,
-            "sort_type": "ByCreateTimeDesc",
-            "page_size": "50",
-        }
-        if checkpoint:
-            params["page_token"] = checkpoint
-        result = await self._call(
-            "GET", "/im/v1/messages", params=params, headers=self._headers()
-        )
-        data = result.get("data")
+
+class FeishuProfile(_FeishuRoom):
+    def __init__(
+        self,
+        run: Callable[[list[str], bytes | None], Awaitable[tuple[int, bytes]]],
+        profile: str,
+        app_id: str,
+        chat: str,
+    ):
+        super().__init__(app_id, chat)
+        self._run = run
+        self._profile = profile
+
+    async def _invoke(self, args: list[str], body: bytes | None = None) -> dict:
+        failure = "outcome_unknown" if body is not None else "unavailable"
+        try:
+            status, raw = await self._run([*args, "--profile", self._profile], body)
+            result = json.loads(raw)
+        except (ValueError, OSError, TimeoutError):
+            raise ProviderError(failure) from None
+        if not isinstance(result, dict):
+            raise ProviderError(failure)
+        if status or result.get("ok") is False:
+            error = result.get("error")
+            if isinstance(error, dict):
+                if error.get("type") in ("authorization", "authentication"):
+                    raise ProviderError("access_denied")
+                if error.get("code") in (99991400, 230020):
+                    raise ProviderError("rate_limited")
+            raise ProviderError(failure)
+        return result
+
+    async def authorize(self) -> None:
+        state = await self._invoke(["whoami"])
         if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("items"), list)
-            or type(data.get("has_more")) is not bool
+            state.get("brand") != "feishu"
+            or state.get("profile") != self._profile
+            or state.get("appId") != self.app_id
+            or state.get("available") is not True
+            or state.get("identity") != "bot"
+            or state.get("tokenStatus") != "ready"
         ):
-            raise ProviderError("invalid_page")
-        cursor = data.get("page_token") if data["has_more"] else None
-        if data["has_more"] and (not isinstance(cursor, str) or not cursor):
-            raise ProviderError("history_gap")
-        changes = []
-        for row in data["items"]:
-            if not isinstance(row, dict) or row.get("chat_id") != self.chat:
-                raise ProviderError("invalid_page")
-            ref = row.get("message_id")
-            if not isinstance(ref, str) or not ref:
-                raise ProviderError("invalid_page")
-            sender = row.get("sender")
-            author = sender.get("id") if isinstance(sender, dict) else None
-            text = ""
-            if row.get("msg_type") == "text" and not row.get("deleted"):
-                try:
-                    text = json.loads(row["body"]["content"])["text"]
-                except (KeyError, TypeError, ValueError):
-                    raise ProviderError("invalid_page") from None
-                if not isinstance(text, str):
-                    raise ProviderError("invalid_page")
-            changes.append(
-                Change(
-                    ref,
-                    "message",
-                    self.chat,
-                    ref,
-                    author if isinstance(author, str) else None,
-                    text,
-                )
+            raise ProviderError("access_denied")
+
+    async def _messages(
+        self, method: str, *, params: dict, json: dict | None = None
+    ) -> dict:
+        args = [
+            "api",
+            method,
+            "/open-apis/im/v1/messages",
+            "--as",
+            "bot",
+            "--params",
+            dumps(params),
+        ]
+        body = None
+        if json is not None:
+            args.extend(["--data", "-"])
+            body = dumps(json).encode()
+        result = await self._invoke(args, body)
+        if result.get("identity") != "bot" or result.get("ok") is not True:
+            raise ProviderError(
+                "outcome_unknown" if body is not None else "invalid_page"
             )
-        return Page(tuple(changes), cursor)
+        return result

@@ -22,6 +22,8 @@
 
 仅通过受保护的环境变量向本地启动程序提供 `TEAMUP_CHAT_CREDENTIAL`。不要把密钥写进提示词、命令参数或仓库。macOS 上可在私密 zsh 终端依次运行 `read -rs TEAMUP_CHAT_CREDENTIAL` 和 `export TEAMUP_CHAT_CREDENTIAL`。PowerShell 7 使用 `$env:TEAMUP_CHAT_CREDENTIAL = Read-Host -MaskInput`。每台机器单独安装测试应用。
 
+如果已经通过飞书 CLI 配置了机器人，请将原生 `lark-cli` 可执行文件放在 PATH 中，设置 `TEAMUP_CHAT_FEISHU_PROFILE` 为对应配置名，并取消设置 `TEAMUP_CHAT_CREDENTIAL`。用 `lark-cli whoami --profile PROFILE` 核对飞书应用和机器人就绪状态。发送成功并不代表可以读取群历史。遇到错误 230027 时，请检查已发布版本的应用身份权限 `im:message.group_msg`。
+
 运行 `uv run python -m teamup_client.chat read` 检查读取权限。要在一台机器上用两个标签实测，请把 ROOM_ID 替换成专用测试群的完整 ID。脚本会发两条群内可见的消息，检查回执、历史记录和重启后的行为。
 
 ```sh

@@ -6,15 +6,17 @@ import json
 import os
 import sqlite3
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
 import httpx
 
 from ._external import Mailbox
+from ._provider_process import run_json_command
 from .communication import HistoryRoom, ProviderError
-from .providers.feishu import Feishu
+from .providers.feishu import Feishu, FeishuProfile
 from .providers.slack import Slack
 
 
@@ -25,15 +27,20 @@ async def open_chat() -> AsyncIterator[Mailbox]:
             os.environ[f"TEAMUP_CHAT_{key}"]
             for key in ("PROVIDER", "WORKSPACE", "ROOM", "AGENT")
         )
-        token = os.environ["TEAMUP_CHAT_CREDENTIAL"]
+        token = os.environ.get("TEAMUP_CHAT_CREDENTIAL", "")
+        profile = (
+            os.environ.get("TEAMUP_CHAT_FEISHU_PROFILE", "") if name == "feishu" else ""
+        )
     except KeyError:
         raise ProviderError("missing_configuration") from None
-    if not all(value.strip() for value in (name, workspace, room, agent, token)):
+    if not all(
+        value.strip() for value in (name, workspace, room, agent, token or profile)
+    ):
         raise ProviderError("missing_configuration")
     root = Path.home() / ".teamup" / "external"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     scope = sha256(json.dumps([name, workspace, room, agent]).encode()).hexdigest()
-    async with httpx.AsyncClient(timeout=15) as http:
+    async with AsyncExitStack() as resources:
         provider: HistoryRoom
         if name == "slack":
             if (
@@ -42,6 +49,7 @@ async def open_chat() -> AsyncIterator[Mailbox]:
                 or not room.startswith(("C", "G"))
             ):
                 raise ProviderError("invalid_configuration")
+            http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
             provider = Slack(http, token, workspace, room)
         elif name == "feishu":
             if (
@@ -50,7 +58,15 @@ async def open_chat() -> AsyncIterator[Mailbox]:
                 or token.startswith("xox")
             ):
                 raise ProviderError("invalid_configuration")
-            provider = Feishu(http, token, workspace, room)
+            if profile and token:
+                raise ProviderError("ambiguous_configuration")
+            if profile:
+                provider = FeishuProfile(
+                    partial(run_json_command, "lark-cli"), profile, workspace, room
+                )
+            else:
+                http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
+                provider = Feishu(http, token, workspace, room)
         else:
             raise ProviderError("invalid_provider")
         mailbox = Mailbox(provider, root / f"{scope}.sqlite3", scope, room, agent)
