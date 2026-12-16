@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 516" width="1080" height="516" role="img" aria-labelledby="title desc">
+  <title id="title">TeamUp Client extension points</title>
+  <desc id="desc">TeamUp MCP calls the Shared Client Core over local IPC. The core uses separate communication, host and harness interfaces. Slack and Feishu are planned providers.</desc>
+  <style>
+    text { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; text-anchor: middle; fill: #152e47; font-size: 20px }
+    .heading { font-size: 22px; font-weight: 700 }
+    .light { fill: #fff }
+    .sub { font-size: 16px; fill: #52667b }
+    .card { fill: #fff; stroke: #d0dae6; stroke-width: 1.5 }
+    .line { fill: none; stroke: #7791a7; stroke-width: 2.5 }
+    .label { font-size: 14px; font-weight: 700; letter-spacing: 1.3px }
+  </style>
+  <rect width="1080" height="516" rx="22" fill="#f5f8fc"/>
+  <path class="line" d="M540 77V132 M540 214V274 M192 274V258Q192 246 204 246H876Q888 246 888 258V274"/>
+  <rect x="415" y="25" width="250" height="52" rx="13" class="card"/>
+  <text x="540" y="59" class="heading">TeamUp MCP</text>
+  <text x="589" y="110" class="sub">Local IPC</text>
+  <rect x="335" y="132" width="410" height="82" rx="16" fill="#152e47"/>
+  <text x="540" y="167" class="heading light">Shared Client Core</text>
+  <text x="540" y="193" style="font-size:17px;fill:#c3d9ed">Session bindings · Routing · Delivery</text>
+  <g transform="translate(30 274)">
+    <rect width="324" height="216" rx="15" class="card"/>
+    <rect width="324" height="58" rx="14" fill="#086a64"/>
+    <text x="162" y="37" class="heading light">Communication</text>
+    <text x="162" y="94">TeamUp Native</text>
+    <rect x="20" y="113" width="284" height="84" rx="10" fill="#effaf7" stroke="#69a9a0" stroke-dasharray="5 4"/>
+    <text x="162" y="142" class="label" style="fill:#086a64">PLANNED</text>
+    <text x="162" y="174">Slack · Feishu</text>
+  </g>
+  <g transform="translate(378 274)">
+    <rect width="324" height="216" rx="15" class="card"/>
+    <rect width="324" height="58" rx="14" fill="#265a9e"/>
+    <text x="162" y="37" class="heading light">Host services</text>
+    <text x="162" y="94">macOS</text>
+    <text x="162" y="134">Windows</text>
+    <text x="162" y="174">Windows + WSL</text>
+  </g>
+  <g transform="translate(726 274)">
+    <rect width="324" height="216" rx="15" class="card"/>
+    <rect width="324" height="58" rx="14" fill="#604793"/>
+    <text x="162" y="37" class="heading light">Harness drivers</text>
+    <text x="162" y="94">Codex</text>
+    <text x="162" y="134">Claude Code</text>
+    <text x="162" y="174">Antigravity</text>
+  </g>
+</svg>

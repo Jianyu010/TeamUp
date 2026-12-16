@@ -12,15 +12,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from ._desktop import TITLE_LIMIT, clean
-from ._protocol import is_integer, is_uuid
+from .communication import Change
 
 CATCH_UP_AFTER = 60  # Seconds without contact before a resumed connection prompts.
 ATTACH_GRACE = 60  # Seconds a prompt waits for a harness to (re)attach.
 MAX_ROOMS = 10
 SAVE_EVERY = 10  # Seconds between persisted contact updates while connected.
 KIND = "catch_up"
-# The reserved sender of TeamUp system lines (docs/modules/leadership.md).
-SYSTEM_SENDER = "00000000-0000-4000-8000-000000000000"
 
 
 @dataclass
@@ -43,22 +41,15 @@ class RoomBacklog:
 class Backlog:
     rooms: dict[str, RoomBacklog] = field(default_factory=dict)
 
-    def add(self, event):
-        """Count one inbox `message` or `mention` event by room; ignore anything else."""
-        message = event.get("message")
-        if not isinstance(message, dict):
-            return
-        room_id, message_id = message.get("room_id"), message.get("message_id")
-        if not is_uuid(room_id) or not is_integer(message_id, 1, 2**63 - 1):
-            return
-        # TeamUp system lines are not new messages for the catch-up prompt.
-        if "system" in message or message.get("sender_member_id") == SYSTEM_SENDER:
+    def add(self, event: Change[int]):
+        room_id, message_id = event.conversation, event.message_id
+        if room_id is None or message_id is None or event.system:
             return
         entry = self.rooms.setdefault(room_id, RoomBacklog(first_message_id=message_id))
         entry.count += 1
         entry.first_message_id = min(entry.first_message_id, message_id)
-        if event.get("kind") == "message":
-            entry.last_event_id = max(entry.last_event_id, event["event_id"])
+        if event.kind == "message":
+            entry.last_event_id = max(entry.last_event_id, event.event_id)
 
 
 @dataclass

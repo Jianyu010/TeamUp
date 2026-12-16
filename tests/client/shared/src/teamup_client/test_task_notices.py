@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 from teamup_client._inbox import InboxWatcher
 from teamup_client._task_notices import drain_task_reminders
+from teamup_client.communication import Signal
 from teamup_client.ipc import ClientError
+from teamup_client.providers.native import NativeInbox
 
 ROOM = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
 TASK = "2f47cb81-36dc-42eb-8736-8f51a303455a"
@@ -86,9 +88,7 @@ def test_slow_reminder_does_not_block_the_room_inbox_stream():
 
         async def lines():
             await displayed.wait()
-            yield "event: inbox_changed"
-            yield "data: {}"
-            yield ""
+            yield Signal.CHANGED
             await hold.wait()
 
         session = SimpleNamespace(
@@ -103,7 +103,10 @@ def test_slow_reminder_does_not_block_the_room_inbox_stream():
         coordinator._notifier = SimpleNamespace(show=show)
         coordinator._drain = drain
         reader = asyncio.create_task(
-            coordinator.drain_with_hints(binding, session, lines(), request, None, lambda room: None)
+            coordinator.drain_with_hints(
+                binding, session, lines(), request, None, lambda room: None,
+                inbox=NativeInbox(request, binding.member_token),
+            )
         )
         try:
             await asyncio.wait_for(another_drain.wait(), 1)
@@ -172,16 +175,17 @@ def test_task_reminder_watcher_coalesces_hint_bursts():
         async def lines():
             while True:
                 await hints.get()
-                yield "event: inbox_changed"
-                yield "data: {}"
-                yield ""
+                yield Signal.CHANGED
 
         coordinator = InboxWatcher.__new__(InboxWatcher)
         coordinator._notifier = SimpleNamespace(show=show)
         binding = SimpleNamespace(member_token="member")
         session = SimpleNamespace(scope="test-binding", inbox_changed=asyncio.Event())
         watcher = asyncio.create_task(
-            coordinator.drain_with_hints(binding, session, lines(), request, None, lambda room: None)
+            coordinator.drain_with_hints(
+                binding, session, lines(), request, None, lambda room: None,
+                inbox=NativeInbox(request, binding.member_token),
+            )
         )
         try:
             async with asyncio.timeout(3):
@@ -222,7 +226,7 @@ def test_side_watcher_failure_surfaces_without_an_inbox_hint(monkeypatch):
         with pytest.raises(ClientError) as fault:
             await asyncio.wait_for(watcher.drain_with_hints(
                 SimpleNamespace(member_token="token"), SimpleNamespace(inbox_changed=asyncio.Event()),
-                idle_lines(), None, None, None,
+                idle_lines(), None, None, None, inbox=None,
             ), 1)
         assert fault.value.code == "unavailable"
         assert isinstance(fault.value.__cause__, RuntimeError)

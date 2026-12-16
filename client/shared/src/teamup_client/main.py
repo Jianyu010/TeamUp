@@ -55,6 +55,7 @@ from ._session_hook import register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from .ipc import ClientError, call
+from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
 
 def build_coordinator(
@@ -70,7 +71,10 @@ def build_coordinator(
     )
     inbox = InboxWatcher(delivery, notices, notice_output, notifier, clock)
     lifecycle = SessionLifecycle(bindings, upstream, notices)
-    coordinator = Coordinator(bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console)
+    coordinator = Coordinator(
+        bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console,
+        sender=NativeSender, watcher=partial(NativeWatcher, upstream), inbox_reader=NativeInbox,
+    )
     bindings.set_lifecycle_callbacks(
         start_session=coordinator.start_session, stop_session=coordinator.stop_session,
         invalidate_binding=coordinator.invalidate_binding, invalidate_rooms=coordinator.invalidate_rooms,

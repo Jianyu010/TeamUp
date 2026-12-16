@@ -11,6 +11,7 @@ from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession
 from ._ipc_operations import OPERATIONS, OWNER_OPERATIONS, valid_params
 from ._protocol import is_integer
+from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError
 
 PRESENCE_INTERVAL = 15
@@ -22,7 +23,10 @@ MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identit
 
 
 class Coordinator:
-    def __init__(self, bindings, delivery, inbox, lifecycle, upstream, notices, *, open_console=None):
+    def __init__(
+        self, bindings, delivery, inbox, lifecycle, upstream, notices, *,
+        sender, watcher, inbox_reader, open_console=None,
+    ):
         self.bindings = bindings
         self.delivery = delivery
         self.inbox = inbox
@@ -31,6 +35,9 @@ class Coordinator:
         self._leases = bindings.leases
         self._notices = notices
         self._upstream = upstream
+        self._sender = sender
+        self._watcher = watcher
+        self._inbox_reader = inbox_reader
         self._room_commands = None
         self._room_invalidator = None
         self._console_room_hints = set()
@@ -272,29 +279,22 @@ class Coordinator:
         if method == "turn_settled":
             self.delivery.note_session_activity(session, method, params)
             return {"accepted": True}
-        path = operation.route.format(**params)
-        fields = {
-            name: value
-            for name, value in params.items()
-            if f"{{{name}}}" not in operation.route
-        }
-        if method == "list_room_members":
-            fields["include_membership"] = "true"
-        if method in {"join_room", "leave_room"}:
-            fields.pop("client_request_id", None)
         try:
-            if durable:
-                result = await self._dispatch_room_command(session, method, params)
-            else:
-                result = None
-            self.bindings.require_binding(session, revision)
-            if result is None and operation.verb == "GET":
-                result = await self._upstream.request(
-                    operation.verb, path, binding.member_token, query=fields
+            if method == "send_message":
+                submit = partial(self._dispatch_room_command, session, method) if durable else None
+                sender: MessageSender[dict] = self._sender(
+                    partial(self._bound_request, session, revision), binding.member_token,
+                    submit, params.get("wake_event_id"),
                 )
-            elif result is None:
-                result = await self._upstream.request(
-                    operation.verb, path, binding.member_token, body=fields or None
+                target = params.get("mention_member_id")
+                message = TextMessage(
+                    params["room_id"], params["client_message_id"], params["text"],
+                    (target,) if target else tuple(params.get("mention_member_ids", ())),
+                )
+                result = await sender.send_message(message)
+            else:
+                result = await self._dispatch_operation(
+                    session, revision, binding, method, operation, params, durable
                 )
         except ClientError as exc:
             if exc.code == "not_registered":
@@ -328,6 +328,32 @@ class Coordinator:
         elif method == "find_members" and isinstance(result.get("members"), list):
             self.delivery.remember_members(session.scope, result["members"])
         self.delivery.note_session_activity(session, method, params, result)
+        return result
+
+    async def _dispatch_operation(self, session, revision, binding, method, operation, params, durable):
+        path = operation.route.format(**params)
+        fields = {
+            name: value
+            for name, value in params.items()
+            if f"{{{name}}}" not in operation.route
+        }
+        if method == "list_room_members":
+            fields["include_membership"] = "true"
+        if method in {"join_room", "leave_room"}:
+            fields.pop("client_request_id", None)
+        if durable:
+            result = await self._dispatch_room_command(session, method, params)
+        else:
+            result = None
+        self.bindings.require_binding(session, revision)
+        if result is None and operation.verb == "GET":
+            result = await self._upstream.request(
+                operation.verb, path, binding.member_token, query=fields
+            )
+        elif result is None:
+            result = await self._upstream.request(
+                operation.verb, path, binding.member_token, body=fields or None
+            )
         return result
 
     async def _check_retirement(self, session):
@@ -553,8 +579,9 @@ class Coordinator:
                     await self._verify_member(session)
                     if binding is not session.binding:
                         return
-                    async with self._upstream.events(binding.member_token) as lines:
-                        await self._watch_stream(binding, session, lines)
+                    watcher: ChangeWatcher = self._watcher(binding.member_token)
+                    async with watcher.watch_changes() as signals:
+                        await self._watch_stream(binding, session, signals)
                     delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
@@ -585,15 +612,15 @@ class Coordinator:
                     delay = min(delay * 2, 5)
             session.registered.clear()
 
-    async def _watch_stream(self, binding, session, lines):
+    async def _watch_stream(self, binding, session, signals):
         request = partial(self._bound_request, session, session.revision)
         contact = self.delivery.contact_for(session.scope)
         if self._room_commands is None:
-            await self._drain_with_hints(binding, session, lines, request, contact)
+            await self._drain_with_hints(binding, session, signals, request, contact)
             return
         recovery = asyncio.create_task(self._room_commands.retry_pending(self._binding(session)))
         try:
-            await self._drain_with_hints(binding, session, lines, request, contact)
+            await self._drain_with_hints(binding, session, signals, request, contact)
         finally:
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
@@ -655,13 +682,16 @@ class Coordinator:
         self.bindings.require_binding(session, revision)
         return result
 
-    async def _drain_with_hints(self, binding, session, lines, request, contact=None):
+    async def _drain_with_hints(self, binding, session, signals, request, contact=None):
         def room_changed(room_id, *, departed=False):
             if departed:
                 self.invalidate_rooms(session, room_id)
             else:
                 self._console_room_changed(session, room_id)
-        await self.inbox.drain_with_hints(binding, session, lines, request, contact, room_changed)
+        await self.inbox.drain_with_hints(
+            binding, session, signals, request, contact, room_changed,
+            inbox=self._inbox_reader(request, binding.member_token),
+        )
 
     async def _watch_task_reminders(self, binding, wake, request):
         await self.inbox.watch_task_reminders(binding, wake, request)

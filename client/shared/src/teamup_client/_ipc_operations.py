@@ -221,10 +221,8 @@ OPERATIONS = {
         "POST", "/rooms/{room_id}/board/ack", {**ROOM, "version": POSITIVE}
     ),
     "send_message": Operation(
-        "POST",
-        "/rooms/{room_id}/messages",
-        {**ROOM, "client_message_id": MESSAGE_KEY, "text": BOARD_TEXT},
-        {
+        required={**ROOM, "client_message_id": MESSAGE_KEY, "text": BOARD_TEXT},
+        optional={
             "wake_event_id": partial(is_integer, minimum=1, maximum=2**63 - 1),
             "mention_member_id": _mention,
             "mention_member_ids": partial(_addresses, minimum=1, maximum=16),
