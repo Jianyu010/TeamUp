@@ -21,7 +21,7 @@ class Slack(HistoryRoom):
         failure = "outcome_unknown" if sending else "unavailable"
         try:
             response = await self.http.request(
-                "POST" if sending else "GET",
+                "GET" if method == "conversations.history" else "POST",
                 f"https://slack.com/api/{method}",
                 headers={"Authorization": f"Bearer {self._token}"},
                 **kwargs,

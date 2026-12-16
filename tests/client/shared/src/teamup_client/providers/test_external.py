@@ -36,6 +36,7 @@ class Workspace:
             "Bearer secret" if slack else "Bearer tenant"
         )
         if path == "/api/auth.test":
+            assert request.method == "POST"
             return httpx.Response(
                 200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
             )
