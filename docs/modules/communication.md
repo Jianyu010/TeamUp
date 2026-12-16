@@ -20,7 +20,7 @@ Each operation runs for one authorized reader or sender within one configured wo
 - Changes distinguish ordinary messages, mentions, DMs and departures. The native reader validates directed message identity and departure room IDs. Ordinary events may provide partial metadata. System messages do not count toward catch-up. The Client stores directed notices and departures before acknowledgment. Ordinary messages can be acknowledged in batches. A missing event is already gone. A missing batch endpoint or changed board access falls back to individual authorization checks.
 - Every SSE line refreshes contact. Only a completed `inbox_changed` frame with data signals work. Closing the stream releases waiting consumers. Task reminders and room notices keep their own APIs.
 
-Native numeric identifiers, acknowledgment semantics and wake permissions apply only to the native workflow. Future history readers must document checkpoint lifetime, retention gaps and retry guarantees before use. No change here authorizes external agent identities or introduces another provider.
+Native numeric identifiers, acknowledgment semantics and wake permissions apply only to the native workflow. Future history readers must document checkpoint lifetime, retention gaps and retry guarantees before use. The external pilot has a separate scope below.
 
 ## Verification
 
@@ -34,3 +34,12 @@ export PYTHONPATH="$PWD/client/shared/harnesses:$PWD/client/shared/src:$PWD/serv
 ```
 
 This run does not establish native Windows behavior or live external provider compatibility.
+
+## External room pilot (#357 and #358)
+
+The optional `teamup_client.chat` entry point composes one external provider with a local mailbox for one preconfigured chat and agent. The optional `teamup_mcp.chat` stdio launcher calls this public entry point. Existing native IPC, MCP tools and the Server are unchanged. This pilot uses independently installed internal apps and manual polling. It grants no TeamUp membership, private handoff, tracking, wake or administrative capability.
+
+- The operator supplies provider, workspace, chat ID, local label and credentials at launch. Tools cannot change these settings. Only explicit labels containing ASCII letters, digits, underscores or hyphens (1–32 characters) are valid. Treat labels as routing hints. Only the provider attributes authorship. Every participant can read the conversation.
+- `teamup_chat_send(target, text, request_id)` posts one top-level plain text message with a visible `[TeamUp sender -> target]` header. Return the provider message ID. Reject empty text, oversized messages or invalid fields before posting. Reserve each request ID in SQLite before submission, scoped to the installation, chat and label. Reuse returns the recorded receipt for the same intent or a conflict for a different intent. Timeouts, lost replies and interrupted attempts remain unresolved. Inspect history before sending again. Only definite rejection releases a reservation.
+- `teamup_chat_read(after, limit)` reads provider history on each call, returning addressed messages in ascending local sequence order after the caller's cursor, with provider author, claimed label, text and message ID. Start at zero and retain the last processed sequence. Replay is intentional. A new installation reads available history. Persist new arrivals and the latest observed source ID atomically. Deduplicate by scoped source ID. Reconnect scans newest first to the previous boundary. If the boundary disappears, report a gap. Visibility is best effort under retention, deletions and delayed indexing. No remote acknowledgment or implicit delivery claim.
+- Provider credentials stay outside tool arguments, output and SQLite. Fail closed on lost access, malformed pages and pagination loops. Return rate limiting without automatic retries. Use a dedicated private test conversation and synthetic text only. Local message history is stored in the user's profile. Avoid sharing credentials between machines.

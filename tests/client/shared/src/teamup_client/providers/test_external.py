@@ -1,0 +1,209 @@
+"""Identical mailbox scenarios over simulated Slack and Feishu HTTPS APIs."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from teamup_client._external import Mailbox
+from teamup_client.communication import ProviderError
+from teamup_client.providers.feishu import Feishu
+from teamup_client.providers.slack import Slack
+
+ROOM = "private-test"
+
+
+class Workspace:
+    def __init__(self, provider):
+        self.provider = provider
+        self.rows = []
+        self.denied = self.timeout = self.limited = self.loop = False
+        self.posts = 0
+
+    def handle(self, request):
+        slack = self.provider is Slack
+        path = request.url.path
+        assert request.url.host == ("slack.com" if slack else "open.feishu.cn")
+        if path == "/open-apis/auth/v3/tenant_access_token/internal":
+            assert json.loads(request.content) == {
+                "app_id": "workspace",
+                "app_secret": "secret",
+            }
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "tenant", "expire": 3600}
+            )
+        assert request.headers["Authorization"] == (
+            "Bearer secret" if slack else "Bearer tenant"
+        )
+        if path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+            )
+        if self.denied:
+            return httpx.Response(
+                200,
+                json={"ok": False, "error": "not_in_channel"}
+                if slack
+                else {"code": 230002},
+            )
+        if self.limited:
+            return httpx.Response(429)
+        if request.method == "POST":
+            self.posts += 1
+            body = json.loads(request.content)
+            ref = str(self.posts)
+            if slack:
+                assert path == "/api/chat.postMessage" and body["channel"] == ROOM
+                assert not body["mrkdwn"] and not body["unfurl_links"]
+                self.rows.insert(
+                    0,
+                    {
+                        "type": "message",
+                        "ts": ref,
+                        "text": body["text"],
+                        "bot_id": "B1",
+                    },
+                )
+                result = {"ok": True, "channel": ROOM, "ts": ref}
+            else:
+                assert (
+                    path == "/open-apis/im/v1/messages" and body["receive_id"] == ROOM
+                )
+                assert (
+                    request.url.params["receive_id_type"] == "chat_id" and body["uuid"]
+                )
+                self.rows.insert(
+                    0,
+                    {
+                        "msg_type": "text",
+                        "message_id": ref,
+                        "chat_id": ROOM,
+                        "body": {"content": body["content"]},
+                        "sender": {"id": "B1"},
+                    },
+                )
+                result = {"code": 0, "data": {"chat_id": ROOM, "message_id": ref}}
+            if self.timeout:
+                raise httpx.ReadTimeout("reply lost after commit")
+            return httpx.Response(200, json=result)
+        query = request.url.params
+        assert query["channel" if slack else "container_id"] == ROOM
+        assert path == (
+            "/api/conversations.history" if slack else "/open-apis/im/v1/messages"
+        )
+        offset = int(query.get("cursor" if slack else "page_token", "0"))
+        page = self.rows[offset : offset + 1]
+        cursor = (
+            "1" if self.loop else str(offset + 1) if len(self.rows) > offset + 1 else ""
+        )
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": page,
+                "response_metadata": {"next_cursor": cursor},
+            }
+            if slack
+            else {
+                "code": 0,
+                "data": {"items": page, "page_token": cursor, "has_more": bool(cursor)},
+            },
+        )
+
+
+@pytest.fixture(params=[Slack, Feishu], ids=["slack", "feishu"])
+def workspace(request):
+    return Workspace(request.param)
+
+
+def run_case(workspace, tmp_path, test):
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(workspace.handle)
+        ) as client:
+            boxes = []
+
+            def open_box(name):
+                box = Mailbox(
+                    workspace.provider(client, "secret", "workspace", ROOM),
+                    tmp_path / f"{name}.sqlite3",
+                    name,
+                    ROOM,
+                    name,
+                )
+                boxes.append(box)
+                return box
+
+            try:
+                await test(open_box)
+            finally:
+                for box in boxes:
+                    box.close()
+
+    asyncio.run(run())
+
+
+def test_addressed_exchange_restart_and_paging(workspace, tmp_path):
+    async def case(open_box):
+        a, b = open_box("alice"), open_box("bob")
+        assert (await b.read())["messages"] == []
+        receipt = await a.send("bob", "你好 🌍", "r1")
+        assert await a.send("bob", "你好 🌍", "r1") == receipt
+        with pytest.raises(ProviderError, match="conflict"):
+            await a.send("bob", "changed", "r1")
+        assert workspace.posts == 1
+        await a.send("carol", "elsewhere", "r2")
+        await a.send("bob", "second", "r3")
+        page = await b.read(limit=1)
+        assert page["messages"] == [
+            {
+                "sequence": 1,
+                "message_id": "1",
+                "provider_author": "B1",
+                "claimed_sender": "alice",
+                "text": "你好 🌍",
+            }
+        ]
+        b.close()
+        b = open_box("bob")
+        assert (await b.read(page["after"]))["messages"][0]["text"] == "second"
+        assert (await b.read(2))["messages"] == []
+        await b.send("alice", "done", "r1")
+        assert (await a.read())["messages"][0]["text"] == "done"
+        workspace.denied = True
+        with pytest.raises(ProviderError, match="access_denied"):
+            await b.read()
+
+    run_case(workspace, tmp_path, case)
+
+
+def test_lost_response_does_not_resend_after_restart(workspace, tmp_path):
+    async def case(open_box):
+        workspace.timeout = True
+        for _ in range(2):
+            with pytest.raises(ProviderError, match="outcome_unknown"):
+                await open_box("alice").send("bob", "once", "id")
+        assert workspace.posts == 1
+        assert len((await open_box("bob").read())["messages"]) == 1
+
+    run_case(workspace, tmp_path, case)
+
+
+def test_quota_and_incomplete_history(workspace, tmp_path):
+    async def case(open_box):
+        a, b = open_box("alice"), open_box("bob")
+        workspace.limited = True
+        with pytest.raises(ProviderError, match="rate_limited"):
+            await a.send("bob", "test", "r")
+        workspace.limited = False
+        await a.send("bob", "test", "r")
+        workspace.loop = True
+        with pytest.raises(ProviderError, match="history_gap"):
+            await b.read()
+        workspace.loop = False
+        assert (await b.read())["after"] == 1
+        workspace.rows.clear()
+        with pytest.raises(ProviderError, match="history_gap"):
+            await b.read()
+
+    run_case(workspace, tmp_path, case)

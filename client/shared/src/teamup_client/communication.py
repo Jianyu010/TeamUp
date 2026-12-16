@@ -51,3 +51,17 @@ class Signal(Enum):
 
 class ChangeWatcher(Protocol):
     def watch_changes(self) -> AbstractAsyncContextManager[AsyncIterator[Signal]]: ...
+
+
+class ProviderError(Exception):
+    """A stable error code. Do not expose provider payloads or credentials."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class HistoryRoom(MessageSender[str], ChangeReader[str, str], Protocol):
+    """Bound conversation with newest-first pages and opaque page tokens."""
+
+    async def authorize(self) -> None: ...

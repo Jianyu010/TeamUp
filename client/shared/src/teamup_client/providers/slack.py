@@ -1,0 +1,114 @@
+"""Slack Web API for a single internal application conversation."""
+
+from html import unescape
+
+import httpx
+
+from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessage
+
+
+class Slack(HistoryRoom):
+    def __init__(
+        self, http: httpx.AsyncClient, token: str, workspace: str, channel: str
+    ):
+        self.http = http
+        self._token = token
+        self.workspace = workspace
+        self.channel = channel
+
+    async def _call(self, method: str, **kwargs) -> dict:
+        sending = method == "chat.postMessage"
+        failure = "outcome_unknown" if sending else "unavailable"
+        try:
+            response = await self.http.request(
+                "POST" if sending else "GET",
+                f"https://slack.com/api/{method}",
+                headers={"Authorization": f"Bearer {self._token}"},
+                **kwargs,
+            )
+            if response.status_code == 429:
+                raise ProviderError("rate_limited")
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or type(data.get("ok")) is not bool:
+                raise ProviderError(failure)
+        except (httpx.HTTPError, ValueError):
+            raise ProviderError(failure) from None
+        if not data["ok"]:
+            error = data.get("error")
+            if error in ("ratelimited", "rate_limited"):
+                raise ProviderError("rate_limited")
+            if error in (
+                "invalid_auth",
+                "token_revoked",
+                "token_expired",
+                "not_authed",
+                "missing_scope",
+                "not_in_channel",
+                "channel_not_found",
+                "account_inactive",
+            ):
+                raise ProviderError("access_denied")
+            raise ProviderError(failure)
+        return data
+
+    async def authorize(self) -> None:
+        data = await self._call("auth.test")
+        if data.get("team_id") != self.workspace or not data.get("bot_id"):
+            raise ProviderError("access_denied")
+
+    async def send_message(self, message: TextMessage) -> str:
+        if message.conversation != self.channel or message.targets:
+            raise ProviderError("invalid_request")
+        data = await self._call(
+            "chat.postMessage",
+            json={
+                "channel": self.channel,
+                "text": message.text,
+                "mrkdwn": False,
+                "parse": "none",
+                "unfurl_links": False,
+                "unfurl_media": False,
+            },
+        )
+        ref = data.get("ts")
+        if not isinstance(ref, str) or not ref or data.get("channel") != self.channel:
+            raise ProviderError("outcome_unknown")
+        return ref
+
+    async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
+        params = {"channel": self.channel, "limit": "100"}
+        if checkpoint:
+            params["cursor"] = checkpoint
+        data = await self._call("conversations.history", params=params)
+        rows = data.get("messages")
+        meta = data.get("response_metadata", {})
+        if not isinstance(rows, list) or not isinstance(meta, dict):
+            raise ProviderError("invalid_page")
+        cursor = meta.get("next_cursor", "")
+        if not isinstance(cursor, str) or (data.get("has_more") and not cursor):
+            raise ProviderError("history_gap")
+        changes = []
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("ts"), str)
+                or not row["ts"]
+            ):
+                raise ProviderError("invalid_page")
+            author = row.get("bot_id") or row.get("user")
+            text = row.get("text", "")
+            if not isinstance(text, str):
+                raise ProviderError("invalid_page")
+            ref = row["ts"]
+            changes.append(
+                Change(
+                    ref,
+                    "message",
+                    self.channel,
+                    ref,
+                    author if isinstance(author, str) else None,
+                    unescape(text) if row.get("type") == "message" else "",
+                )
+            )
+        return Page(tuple(changes), cursor or None)

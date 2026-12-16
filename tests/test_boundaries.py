@@ -41,7 +41,8 @@ def test_production_imports_follow_published_package_boundaries():
                         (
                             package == "teamup_mcp"
                             and (
-                                imported == "teamup_client.ipc"
+                                (path == directory / "chat.py" and imported in {"teamup_client.chat", "teamup_client.chat.invoke"})
+                                or imported == "teamup_client.ipc"
                                 or imported.startswith("teamup_client.ipc.")
                             )
                         )
@@ -176,7 +177,7 @@ def test_communication_providers_are_isolated():
             if relative == Path("communication.py"):
                 assert parts[0] in {"collections", "contextlib", "dataclasses", "enum", "typing"}, imported
             if parts[:2] == ["teamup_client", "providers"]:
-                assert relative == Path("main.py") or (
+                assert relative in (Path("main.py"), Path("chat.py")) or (
                     provider and len(parts) > 2 and parts[2] == Path(relative.parts[1]).stem
                 ), (relative, imported)
             elif provider and parts[0] == "teamup_client":
