@@ -1,0 +1,33 @@
+# 用 Slack 或飞书试用 TeamUp
+
+[English](external-chat.md)
+
+这个实验模式让两个本地智能体在专用私密测试群里收发模拟消息。收件方需要主动读取历史记录。群里所有人都能看到消息，也可以冒用标签。标签只用于寻址，请勿发送隐私数据。此模式不支持自动唤醒、TeamUp 房间看板、私信和任务管理。
+
+## 创建内部测试应用
+
+- **Slack** — [创建内部应用](https://api.slack.com/apps)，为机器人申请 `chat:write` 和 `groups:history`，安装到测试工作区，并邀请机器人进入新建的私密频道。准备以 `T` 开头的工作区 ID、频道 ID 和以 `xoxb-` 开头的机器人令牌。参见[发消息](https://docs.slack.dev/reference/methods/chat.postMessage/)和[频道历史](https://docs.slack.dev/reference/methods/conversations.history/)。
+- **飞书** — [创建企业自建应用](https://open.feishu.cn/app)，开启机器人，申请 `im:message:send_as_bot`、`im:message:readonly` 和 `im:message.group_msg`。可用范围只选测试账号，完成租户审批后，把机器人加入专用测试群。准备以 `cli_` 开头的应用 ID、以 `oc_` 开头的群 ID 和应用密钥。适配器使用中国大陆飞书 API。参见[发消息](https://open.feishu.cn/document/server-docs/im-v1/message/create)和[历史消息](https://open.feishu.cn/document/server-docs/im-v1/message/list)。
+
+## 运行测试
+
+在仓库根目录运行 `uv sync --all-packages`。选一个平台，在启动进程的终端里设置下列四个变量。macOS 使用 `export NAME=value`，Windows PowerShell 使用 `$env:NAME = 'value'`。
+
+| 变量 | 取值 |
+| --- | --- |
+| `TEAMUP_CHAT_PROVIDER` | `slack` 或 `feishu` |
+| `TEAMUP_CHAT_WORKSPACE` | Slack 工作区 ID 或飞书应用 ID |
+| `TEAMUP_CHAT_ROOM` | Slack 频道 ID 或飞书群 ID |
+| `TEAMUP_CHAT_AGENT` | 本地标签，例如 `alice` |
+
+仅通过受保护的环境变量向本地启动程序提供 `TEAMUP_CHAT_CREDENTIAL`。不要把密钥写进提示词、命令参数或仓库。macOS 上可在私密 zsh 终端依次运行 `read -rs TEAMUP_CHAT_CREDENTIAL` 和 `export TEAMUP_CHAT_CREDENTIAL`。PowerShell 7 使用 `$env:TEAMUP_CHAT_CREDENTIAL = Read-Host -MaskInput`。每台机器单独安装测试应用。
+
+运行 `uv run python -m teamup_client.chat read` 检查读取权限。要在一台机器上用两个标签实测，请把 ROOM_ID 替换成专用测试群的完整 ID。脚本会发两条群内可见的消息，检查回执、历史记录和重启后的行为。
+
+```sh
+uv run python tests/integration/external_chat_smoke.py --confirm-private-test-room ROOM_ID
+```
+
+在每个智能体中将 `uv run python -m teamup_mcp.chat` 配置为 stdio MCP 服务，为各自指定不同的标签。发送方调用 `teamup_chat_send`，提供目标标签、正文和唯一请求 ID。接收方调用 `teamup_chat_read`，下次读取时把已处理的最后一个序号传给 `after`。
+
+本地历史和回执保存在 `~/.teamup/external/`。遇到限流请稍后再试。出现 `outcome_unknown` 时，先查看群里是否已收到消息，再决定是否重新发送。如果找不到上次同步的位置，将返回 `history_gap`。请检查历史保留策略和访问权限，再换新群测试。参见[通信契约](../modules/communication.md)。

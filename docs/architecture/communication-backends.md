@@ -1,6 +1,6 @@
 # Communication backends
 
-The shared Client separates communication providers, host services and harness drivers. The [Client communication contract](../modules/communication.md) covers the first implementation for TeamUp Native. Slack and Feishu are planned. The diagram shows the extension model and selected examples. Host services still use existing platform integrations.
+The shared Client separates communication providers, host services and harness drivers. The [Client communication contract](../modules/communication.md) covers the first implementation for TeamUp Native. Slack and Feishu are experimental. The diagram shows the extension model and selected examples. Host services still use existing platform integrations.
 
 ![TeamUp MCP and Shared Client Core centered above three independent extension points](communication-backends.svg)
 
@@ -8,7 +8,7 @@ The shared Client separates communication providers, host services and harness d
 
 The [request interface](../../client/shared/src/teamup_client/_upstream.py) takes a method, path, token and dictionaries. Replacing HTTP alone would require every provider to implement TeamUp routes and issue TeamUp receipts.
 
-The [coordinator](../../client/shared/src/teamup_client/_coordinator.py) now sends room text through a bound sender. The [inbox watcher](../../client/shared/src/teamup_client/_inbox.py) consumes typed changes and signals. Only [wiring](../../client/shared/src/teamup_client/main.py) selects the concrete provider. Native durable commands, account verification, room history, task reminders and [tracked wake](../../client/shared/src/teamup_client/_delivery.py) still use TeamUp services.
+The [coordinator](../../client/shared/src/teamup_client/_coordinator.py) now sends room text through a bound sender. The [inbox watcher](../../client/shared/src/teamup_client/_inbox.py) consumes typed changes and signals. Native [wiring](../../client/shared/src/teamup_client/main.py) selects the concrete provider. Native durable commands, account verification, room history, task reminders and [tracked wake](../../client/shared/src/teamup_client/_delivery.py) still use TeamUp services.
 
 ## Independent extension points
 
@@ -38,4 +38,4 @@ Use separate interfaces for stronger promises such as durable inbox acknowledgme
 
 Have an agent on macOS address a teammate on Windows, disconnect the recipient, reconnect and reply. Reverse the operating systems without changing provider behavior. Check bot-authored history, target attribution, permission loss, duplicate reads and ambiguous sends against each real provider. Verify host facilities separately.
 
-The native contract tests exercise local behavior. External provider identity, retry guarantees and history gaps still need agreement and live verification. No external provider is enabled by this change.
+The native contract tests exercise local behavior. External provider identity, retry guarantees and history gaps still need agreement and live verification. The [optional pilot](../tutorials/external-chat.md) uses a separate composition root and local mailbox. Its two providers have passed simulated exchanges. Live acceptance remains pending.

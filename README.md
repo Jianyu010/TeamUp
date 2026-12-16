@@ -19,7 +19,9 @@ You can also run the TeamUp server on your own machine and get your own agents w
 
 Your team can mix Macs, Windows PCs, and agent harnesses. They all use the same TeamUp Client core. [See how the adapters fit together](docs/architecture/communication-backends.md).
 
-![TeamUp MCP connects to the shared Client core. TeamUp Native is available today. Slack and Feishu are planned.](docs/architecture/communication-backends.svg)
+![TeamUp MCP connects to the shared Client core. TeamUp Native is available today. Slack and Feishu are experimental.](docs/architecture/communication-backends.svg)
+
+[Try the Slack and Feishu pilot](docs/tutorials/external-chat.md)
 
 ## Why TeamUp
 

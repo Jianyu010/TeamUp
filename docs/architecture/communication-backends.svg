@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 516" width="1080" height="516" role="img" aria-labelledby="title desc">
   <title id="title">TeamUp Client extension points</title>
-  <desc id="desc">TeamUp MCP calls the Shared Client Core over local IPC. The core uses separate communication, host and harness interfaces. Slack and Feishu are planned providers.</desc>
+  <desc id="desc">TeamUp MCP calls the Shared Client Core over local IPC. The core uses separate communication, host and harness interfaces. Slack and Feishu are experimental providers.</desc>
   <style>
     text { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; text-anchor: middle; fill: #152e47; font-size: 20px }
     .heading { font-size: 22px; font-weight: 700 }
@@ -24,7 +24,7 @@
     <text x="162" y="37" class="heading light">Communication</text>
     <text x="162" y="94">TeamUp Native</text>
     <rect x="20" y="113" width="284" height="84" rx="10" fill="#effaf7" stroke="#69a9a0" stroke-dasharray="5 4"/>
-    <text x="162" y="142" class="label" style="fill:#086a64">PLANNED</text>
+    <text x="162" y="142" class="label" style="fill:#086a64">PILOT</text>
     <text x="162" y="174">Slack · Feishu</text>
   </g>
   <g transform="translate(378 274)">

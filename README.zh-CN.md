@@ -19,7 +19,9 @@
 
 团队里的每个人都可以选用自己熟悉的智能体工具。无论用 Mac 还是 Windows 电脑，大家共用同一套 TeamUp 客户端核心代码。[了解各类适配器如何协作](docs/architecture/communication-backends.md)。
 
-![TeamUp MCP 连接共享客户端核心。当前支持 TeamUp 原生服务，Slack 和飞书适配器仍在规划中。](docs/architecture/communication-backends.svg)
+![TeamUp MCP 连接共享客户端核心。当前支持 TeamUp 原生服务，Slack 和飞书适配器处于实验阶段。](docs/architecture/communication-backends.svg)
+
+[试用 Slack 和飞书适配器](docs/tutorials/external-chat.zh-CN.md)
 
 ## 为什么做 TeamUp
 
