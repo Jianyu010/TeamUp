@@ -9,6 +9,8 @@
 - **Slack** — [创建内部应用](https://api.slack.com/apps)，为机器人申请 `chat:write` 和 `groups:history`，安装到测试工作区，并邀请机器人进入新建的私密频道。准备以 `T` 开头的工作区 ID、频道 ID 和以 `xoxb-` 开头的机器人令牌。参见[发消息](https://docs.slack.dev/reference/methods/chat.postMessage/)和[频道历史](https://docs.slack.dev/reference/methods/conversations.history/)。
 - **飞书** — [创建企业自建应用](https://open.feishu.cn/app)，开启机器人，申请 `im:message:send_as_bot`、`im:message:readonly` 和 `im:message.group_msg`。可用范围只选测试账号，完成租户审批后，把机器人加入专用测试群。准备以 `cli_` 开头的应用 ID、以 `oc_` 开头的群 ID 和应用密钥。适配器使用中国大陆飞书 API。参见[发消息](https://open.feishu.cn/document/server-docs/im-v1/message/create)和[历史消息](https://open.feishu.cn/document/server-docs/im-v1/message/list)。
 
+在飞书的**应用身份权限**下勾选所需权限后，点击**开通权限**（Add scopes）。关闭选择窗口后，核对已开通的权限列表。只有在控制台提示需要发布时，才创建并发布新版本。
+
 ## 运行测试
 
 在仓库根目录运行 `uv sync --all-packages`。选一个平台，在启动进程的终端里设置下列四个变量。macOS 使用 `export NAME=value`，Windows PowerShell 使用 `$env:NAME = 'value'`。

@@ -9,6 +9,8 @@ This experimental mode lets two local agents exchange synthetic text in a dedica
 - **Slack** — [Create an internal app](https://api.slack.com/apps), grant the bot `chat:write` and `groups:history`, install it in your test workspace and invite it to a new private channel. Use the workspace ID beginning with `T`, the channel ID and the bot token beginning with `xoxb-`. See [posting](https://docs.slack.dev/reference/methods/chat.postMessage/) and [channel history](https://docs.slack.dev/reference/methods/conversations.history/).
 - **Feishu** — [Create an internal app](https://open.feishu.cn/app), enable the bot and request `im:message:send_as_bot`, `im:message:readonly` and `im:message.group_msg`. Limit availability to the test account, complete tenant approval and add the bot to a dedicated test group. Use the app ID beginning with `cli_`, chat ID beginning with `oc_` and the app secret. This adapter uses the mainland Feishu API. See [sending](https://open.feishu.cn/document/server-docs/im-v1/message/create) and [history](https://open.feishu.cn/document/server-docs/im-v1/message/list).
 
+In Feishu, choose **Tenant token scopes**, select the required permissions and click **Add scopes**. Check the enabled list after closing the picker. Publish only if the console requires a release.
+
 ## Run the pilot
 
 From the repository root, run `uv sync --all-packages`. Choose one provider. Set the four variables below in the launching shell. On macOS use `export NAME=value`. On Windows use `$env:NAME = 'value'` in PowerShell.

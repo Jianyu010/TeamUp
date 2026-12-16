@@ -48,6 +48,8 @@ The optional `teamup_client.chat` entry point composes one external provider wit
 
 On 2026-12-16, the [external chat smoke test](../../tests/integration/external_chat_smoke.py) passed against Slack on macOS arm64 with Python 3.12.13. Slack CLI 4.16.0 supplied the test app's bot credentials at runtime. Two labels used separate local SQLite mailboxes in one private channel. The test observed the expected ping and reply through provider history, checked identical request retries against the saved receipts, then reopened each mailbox and read past the last delivered sequence. No duplicate was returned.
 
+On 2026-12-16, the same smoke test passed in a private Feishu group using a named bot profile with Lark CLI 1.0.101 on macOS arm64 and Python 3.12.13. Before adding the tenant scopes, posting and fetching a known message by ID worked while group history returned 230027. After the operator confirmed **Add scopes**, the published app listed both `im:message.group_msg` and `im:message.group_msg.include_bot:read` under the same version ID. History returned the earlier bot message. The two-label ping, reply, receipt replay and mailbox restart checks passed. This run did not isolate the second scope or exercise real-time event subscriptions.
+
 To reproduce, follow the [private room setup](../tutorials/external-chat.md) and run the opt-in smoke script with the dedicated room ID. This checks one bot installation on one machine. It does not test separate bot identities, Windows, automatic wake, model responses or the native TeamUp Server.
 
 ### Feishu CLI profile
