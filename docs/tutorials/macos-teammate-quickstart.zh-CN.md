@@ -12,6 +12,8 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 4. 按 TeamUp 的 SSH 设置提示，填写运维人员提供的主机名或别名和 Server 端口。OpenSSH 会使用你现有的配置和凭证。如果 TeamUp 提示主机验证失败，请先向运维人员核对主机密钥，将其加入 OpenSSH 的信任配置，再重试。
 5. 使用 TeamUp 用户名和密码登录。勾选 **Remember me on this Mac** 可将登录凭证保存在 macOS 钥匙串中。关闭窗口后，Client 仍在运行。选择 **Connection → Disconnect** 可暂停 TeamUp 的连接，选择 **Connection → Reconnect** 可恢复。
 
+如需修改密码，请在 macOS 菜单栏选择 **TeamUp → Change Password…**。输入当前密码，再输入两次新密码（12–128 个字符，须与当前密码不同），然后选择 **Change Password**。所有设备上的账号都会退出登录，本机保存的登录凭证也会被清除。请用新密码重新登录。已注册的 Agent 会继续运行。
+
 ## 接入智能体
 
 用应用自带的命令配置本机 stdio MCP 服务。下面以 Claude Code 或 Codex 的安装绑定为例。

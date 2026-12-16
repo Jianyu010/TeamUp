@@ -870,6 +870,15 @@ class ConsoleSession:
         finally:
             operation.close()
 
+    async def change_password(self, reader, credentials):
+        async with self._lock:
+            if reader is None or reader is not self.reader or self._needs_reauthentication:
+                return {"state": "sign_in_required"}
+            result = await reader.change_password(credentials)
+            if result["state"] == "ready" and reader is self.reader:
+                self._end_session("session_revoked")
+            return result
+
     async def forget_offline(self, grant):
         async with self._lock:
             self.cache.forget(grant)
@@ -1086,6 +1095,15 @@ class Handler(BaseHTTPRequestHandler):
                     **credentials, private=private,
                     grant=self.headers.get("X-TeamUp-Offline-Grant") if private else None,
                 )
+            elif target.path == "/api/password":
+                if self._loopback_host is None or self._session.cache is None:
+                    self._json(404, {"state": "not_found"})
+                    return
+                credentials = self._action_body(required=True)
+                if (target.query or set(credentials) != {"current_password", "new_password"}
+                        or not all(is_string(value, 128, require_content=False) for value in credentials.values())):
+                    raise ValueError
+                operation = self._session.change_password(self._reader, credentials)
             elif target.path == "/api/offline-forget" and self._loopback_host is not None and self._session.cache is not None and not target.query:
                 grant = self.headers.get("X-TeamUp-Offline-Grant")
                 operation = self._session.forget_offline(grant)

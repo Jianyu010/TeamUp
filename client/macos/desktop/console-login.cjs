@@ -1,5 +1,5 @@
 const {setTimeout: delay} = require("node:timers/promises");
-const {requestPrivateLogin, requestPrivateForget} = require("./console-protocol.cjs");
+const {requestPrivateLogin, requestPrivatePassword, requestPrivateForget} = require("./console-protocol.cjs");
 
 const grantPattern = /^[A-Za-z0-9_-]{43}$/;
 const restoreTimeout = 35_000;
@@ -78,6 +78,10 @@ function createDesktopLogin(keychain, profile) {
     lastEndpoint = endpoint;
     const current = entry(endpoint);
     if (current.terminal) return;
+    if (current.changingPassword) {
+      current.restorePending = true;
+      return;
+    }
     if (current.restoring) return current.restoring;
     const controller = new AbortController();
     current.controller = controller;
@@ -178,6 +182,36 @@ function createDesktopLogin(keychain, profile) {
         }
         return {status, result: view};
       });
+    },
+
+    async changePassword(endpoint, currentPassword, newPassword) {
+      const current = entry(endpoint);
+      if (current.changingPassword) return "unavailable";
+      current.changingPassword = true;
+      current.restorePending = Boolean(current.restoring);
+      current.controller?.abort();
+      try {
+        // Let the aborted restore release its slot before a possible retry.
+        await current.restoring;
+        return await run(async () => {
+          const state = await requestPrivatePassword(endpoint, currentPassword, newPassword);
+          if (state !== "ready") return state;
+          current.terminal = true;
+          current.grant = undefined;
+          try {
+            await keychain.forget(profile);
+            return "ready";
+          } catch {
+            return "forget_failed";
+          }
+        });
+      } finally {
+        current.changingPassword = false;
+        if (current.restorePending && !current.terminal && lastEndpoint === endpoint) {
+          void restore(endpoint);
+        }
+        current.restorePending = false;
+      }
     },
 
     forget(endpoint = lastEndpoint) {

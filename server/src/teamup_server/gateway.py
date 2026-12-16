@@ -187,6 +187,11 @@ class _Login(_Body):
     renewal_secret: _MemberToken | None = None
 
 
+class _PasswordChange(_Body):
+    current_password: Annotated[str, StringConstraints(strict=True, max_length=128)]
+    new_password: Annotated[str, StringConstraints(strict=True, min_length=12, max_length=128)]
+
+
 class _SessionRenewal(_Body):
     renewal_secret: _MemberToken
 
@@ -717,7 +722,7 @@ class Gateway:
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             if _error_route(request) in {
-                "/v1/auth/capabilities", "/v1/auth/session/renew",
+                "/v1/auth/capabilities", "/v1/auth/session/renew", "/v1/auth/password",
                 "/v1/maintenance-notice", admin_updates.PATH, _COMPLETION_ROUTE,
             }:
                 _no_store(response)
@@ -729,7 +734,7 @@ class Gateway:
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = "invalid_request"
             response = _error("invalid_request")
-            if _error_route(request) in {admin_updates.PATH, _COMPLETION_ROUTE, "/v1/auth/session/renew"}:
+            if _error_route(request) in {admin_updates.PATH, _COMPLETION_ROUTE, "/v1/auth/session/renew", "/v1/auth/password"}:
                 _no_store(response)
             return response
 
@@ -780,6 +785,12 @@ class Gateway:
                 body.username, body.password, body.purpose or "enrollment",
                 renewal_secret=body.renewal_secret,
             )
+
+        @app.post("/v1/auth/password", dependencies=[Depends(_require_utf8)])
+        def change_password(token: _Bearer, body: _PasswordChange, response: Response) -> dict:
+            _no_store(response)
+            collaboration.change_password(token, body.current_password, body.new_password)
+            return {"state": "ready"}
 
         @app.post("/v1/auth/session/renew", dependencies=[Depends(_require_utf8)])
         def renew_account_session(token: _Bearer, body: _SessionRenewal, response: Response) -> dict:

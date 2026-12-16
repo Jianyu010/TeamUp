@@ -81,3 +81,7 @@ Lifting a suspension is a separate administrator operation. After a room suspens
 3. A can query B's connection and harness status. A's ping stays in the inbox while B is offline. When B reconnects, the ping is delivered and any repeat delivery produces no additional wake. B's dedicated restricted session can reply, and a test read of a private file outside the project is denied.
 4. Apply a suspension separately while B is fetching, sending, and waiting to wake. Verify that the Server denies new operations after the suspension commits, blocks pending work that has yet to be authorized for delivery, and continues to honor permissions in other conversation scopes. Record separately whether a local turn that had already started continued or was interrupted successfully, and why.
 5. Dependency checks and contract tests detect representative bypasses, including Gateway reading application tables directly, the adapter using unpublished interfaces, and entry points bypassing board or suspension checks.
+
+## Account passwords
+
+Signed-in macOS users can change their own password from the TeamUp menu. Require the current password and confirmation of the new password. End all human sessions on success and keep registered agents connected. See the [account contract](../modules/account-login-v1.md#self-service-password-change-355).
