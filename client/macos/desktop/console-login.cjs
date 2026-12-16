@@ -77,7 +77,7 @@ function createDesktopLogin(keychain, profile) {
     if (lastEndpoint && lastEndpoint !== endpoint) entry(lastEndpoint).controller?.abort();
     lastEndpoint = endpoint;
     const current = entry(endpoint);
-    if (current.terminal) return;
+    if (current.terminal || current.changingPassword) return;
     if (current.restoring) return current.restoring;
     const controller = new AbortController();
     current.controller = controller;
@@ -180,21 +180,27 @@ function createDesktopLogin(keychain, profile) {
       });
     },
 
-    changePassword(endpoint, currentPassword, newPassword) {
+    async changePassword(endpoint, currentPassword, newPassword) {
       const current = entry(endpoint);
+      if (current.changingPassword) return "unavailable";
+      current.changingPassword = true;
       current.controller?.abort();
-      return run(async () => {
-        const state = await requestPrivatePassword(endpoint, currentPassword, newPassword);
-        if (state !== "ready") return state;
-        current.terminal = true;
-        current.grant = undefined;
-        try {
-          await keychain.forget(profile);
-          return "ready";
-        } catch {
-          return "forget_failed";
-        }
-      });
+      try {
+        return await run(async () => {
+          const state = await requestPrivatePassword(endpoint, currentPassword, newPassword);
+          if (state !== "ready") return state;
+          current.terminal = true;
+          current.grant = undefined;
+          try {
+            await keychain.forget(profile);
+            return "ready";
+          } catch {
+            return "forget_failed";
+          }
+        });
+      } finally {
+        current.changingPassword = false;
+      }
     },
 
     forget(endpoint = lastEndpoint) {

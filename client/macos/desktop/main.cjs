@@ -256,7 +256,7 @@ async function changePassword(event, currentPassword, newPassword) {
     if (result === "ready" || result === "forget_failed") {
       adminWindow.close();
       sheet.destroy();
-      window?.reload();
+      window?.webContents.reload();
       await dialog.showMessageBox({
         message: "Password changed. Sign in again with your new password.",
         detail: result === "forget_failed"

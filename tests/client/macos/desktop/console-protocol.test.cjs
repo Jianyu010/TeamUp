@@ -640,3 +640,37 @@ test("password changes use only the private socket and clear Keychain after succ
   assert.equal(await manager.changePassword(endpoint, "old test password", "new test password"), "ready");
   assert.deepEqual(forgotten, ["profile"]);
 });
+
+test("a restore cannot read old credentials during a password change", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const endpoint = {port: 1234, token, loginSocket: join(directory, "login.sock")};
+  const events = [];
+  const manager = createDesktopLogin({
+    get: async () => events.push("read"),
+    forget: async () => events.push("forget"),
+  }, "profile");
+  const pending = Promise.withResolvers();
+  const server = http.createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/api/password") {
+      request.resume();
+      pending.resolve(response);
+    } else {
+      response.end(JSON.stringify({state: "sign_in_required", remember_scope: "scope"}));
+    }
+  });
+  server.listen(endpoint.loginSocket);
+  await once(server, "listening");
+  t.after(async () => {
+    server.close();
+    await rm(directory, {recursive: true});
+  });
+  const change = manager.changePassword(endpoint, "old test password", "new test password");
+  const response = await pending.promise;
+  await manager.restore(endpoint);
+  response.end(JSON.stringify({state: "ready"}));
+  assert.equal(await change, "ready");
+  await manager.restore(endpoint);
+  assert.deepEqual(events, ["forget"]);
+});
