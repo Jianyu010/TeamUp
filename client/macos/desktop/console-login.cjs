@@ -77,7 +77,11 @@ function createDesktopLogin(keychain, profile) {
     if (lastEndpoint && lastEndpoint !== endpoint) entry(lastEndpoint).controller?.abort();
     lastEndpoint = endpoint;
     const current = entry(endpoint);
-    if (current.terminal || current.changingPassword) return;
+    if (current.terminal) return;
+    if (current.changingPassword) {
+      current.restorePending = true;
+      return;
+    }
     if (current.restoring) return current.restoring;
     const controller = new AbortController();
     current.controller = controller;
@@ -184,8 +188,11 @@ function createDesktopLogin(keychain, profile) {
       const current = entry(endpoint);
       if (current.changingPassword) return "unavailable";
       current.changingPassword = true;
+      current.restorePending = Boolean(current.restoring);
       current.controller?.abort();
       try {
+        // Let the aborted restore release its slot before a possible retry.
+        await current.restoring;
         return await run(async () => {
           const state = await requestPrivatePassword(endpoint, currentPassword, newPassword);
           if (state !== "ready") return state;
@@ -200,6 +207,10 @@ function createDesktopLogin(keychain, profile) {
         });
       } finally {
         current.changingPassword = false;
+        if (current.restorePending && !current.terminal && lastEndpoint === endpoint) {
+          void restore(endpoint);
+        }
+        current.restorePending = false;
       }
     },
 
