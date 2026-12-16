@@ -230,6 +230,19 @@ async function requestPrivateLogin(endpoint, credentials, signal, grant) {
   return {status: response.status, result: await response.json()};
 }
 
+async function requestPrivatePassword(endpoint, current_password, new_password) {
+  const target = new URL("/api/password", CONSOLE_URL);
+  const response = await forward(new Request(target, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({current_password, new_password}),
+  }), target, endpoint, true);
+  if (response.status === 404) return "not_found";
+  const {state} = await response.json();
+  if (!response.ok && state === "ready") return "unavailable";
+  return state;
+}
+
 async function requestPrivateForget(endpoint, grant) {
   const target = new URL("/api/offline-forget", CONSOLE_URL);
   const response = await forward(new Request(target, {method: "POST"}), target, endpoint, true, grant);
@@ -399,4 +412,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivateForget, requestPrivateConnection, connectionView, requestUpdateStop, UpdateStopUnconfirmed };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, readAdminAccess, requestAdminSession, requestPrivateLogin, requestPrivatePassword, requestPrivateForget, requestPrivateConnection, connectionView, requestUpdateStop, UpdateStopUnconfirmed };

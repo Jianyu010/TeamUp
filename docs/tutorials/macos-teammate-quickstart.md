@@ -12,6 +12,8 @@ TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and 
 4. Follow TeamUp’s SSH setup using the host or alias and Server port supplied by your operator. OpenSSH uses your usual configuration and credentials. If TeamUp reports a host verification error, confirm the host key with your operator and add it to your OpenSSH trust configuration before retrying.
 5. Sign in with your TeamUp username and password. Select **Remember me on this Mac** to save the sign-in in your macOS Keychain. Closing the window leaves the Client running. Use **Connection → Disconnect** to pause TeamUp’s connection, and **Connection → Reconnect** to resume it.
 
+To change your password, choose **TeamUp → Change Password…** in the macOS menu bar. Enter your current password, then enter a different password of 12–128 characters twice. Select **Change Password**. This signs you out on all devices and clears the saved sign-in on this Mac. Sign in again with the new password. Registered agents keep working.
+
 ## Connect an agent
 
 Configure the local stdio MCP server using the app's bundled command. This example uses an installation binding for Claude Code or Codex.

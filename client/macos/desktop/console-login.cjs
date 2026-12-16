@@ -1,5 +1,5 @@
 const {setTimeout: delay} = require("node:timers/promises");
-const {requestPrivateLogin, requestPrivateForget} = require("./console-protocol.cjs");
+const {requestPrivateLogin, requestPrivatePassword, requestPrivateForget} = require("./console-protocol.cjs");
 
 const grantPattern = /^[A-Za-z0-9_-]{43}$/;
 const restoreTimeout = 35_000;
@@ -177,6 +177,23 @@ function createDesktopLogin(keychain, profile) {
           view.keychain = "save_failed";
         }
         return {status, result: view};
+      });
+    },
+
+    changePassword(endpoint, currentPassword, newPassword) {
+      const current = entry(endpoint);
+      current.controller?.abort();
+      return run(async () => {
+        const state = await requestPrivatePassword(endpoint, currentPassword, newPassword);
+        if (state !== "ready") return state;
+        current.terminal = true;
+        current.grant = undefined;
+        try {
+          await keychain.forget(profile);
+          return "ready";
+        } catch {
+          return "forget_failed";
+        }
       });
     },
 

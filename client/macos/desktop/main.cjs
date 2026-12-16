@@ -205,6 +205,73 @@ function showConsole() {
   }
 }
 
+let passwordWindow;
+let passwordPending = false;
+
+async function openPasswordWindow() {
+  if (preparingUpdate) return;
+  showConsole();
+  await opening;
+  if (!window) return;
+  if (passwordWindow) return passwordWindow.focus();
+  const sheet = new BrowserWindow({
+    parent: window, modal: true, show: false, title: "Change Password",
+    width: 440, height: 410, resizable: false, minimizable: false, fullscreenable: false,
+    webPreferences: {
+      sandbox: true, contextIsolation: true, nodeIntegration: false,
+      preload: join(__dirname, "password-preload.cjs"),
+    },
+  });
+  passwordWindow = sheet;
+  sheet.once("closed", () => { passwordWindow = null; });
+  sheet.on("close", (event) => { if (passwordPending) event.preventDefault(); });
+  sheet.webContents.on("will-navigate", (event) => event.preventDefault());
+  sheet.webContents.setWindowOpenHandler(() => ({action: "deny"}));
+  try {
+    const endpoint = await getEndpoint();
+    if (!endpoint?.loginSocket ||
+        (await desktopLogin.status(endpoint)).result.state !== "ready") {
+      sheet.destroy();
+      await dialog.showMessageBox({message: "Sign in to TeamUp before changing your password."});
+      return;
+    }
+    sheet.passwordEndpoint = endpoint;
+    await sheet.loadFile(join(__dirname, "password.html"));
+    sheet.show();
+  } catch {
+    if (!sheet.isDestroyed()) sheet.destroy();
+    dialog.showErrorBox("Could not open Change Password", "Check your TeamUp connection and try again.");
+  }
+}
+
+async function changePassword(event, currentPassword, newPassword) {
+  const sheet = passwordWindow;
+  if (!sheet || passwordPending || event.sender !== sheet.webContents ||
+      event.senderFrame !== sheet.webContents.mainFrame) return "unavailable";
+  passwordPending = true;
+  try {
+    const endpoint = await getEndpoint();
+    if (!endpoint || endpoint !== sheet.passwordEndpoint) return "sign_in_required";
+    const result = await desktopLogin.changePassword(endpoint, currentPassword, newPassword);
+    if (result === "ready" || result === "forget_failed") {
+      adminWindow.close();
+      sheet.destroy();
+      window?.reload();
+      await dialog.showMessageBox({
+        message: "Password changed. Sign in again with your new password.",
+        detail: result === "forget_failed"
+          ? "The old password could not be removed from Keychain. Choose TeamUp → Forget Saved Credentials."
+          : "Your registered agents are still connected.",
+      });
+    }
+    return result;
+  } catch {
+    return "unavailable";
+  } finally {
+    passwordPending = false;
+  }
+}
+
 async function forgetSavedCredentials() {
   try {
     await desktopLogin.forget(await getEndpoint().catch(() => undefined));
@@ -295,6 +362,7 @@ if (!app.requestSingleInstanceLock()) {
       BrowserWindow, session.fromPartition("teamup-admin", {cache: false}),
       async (access) => requestAdminSession(await getEndpoint(), access),
     );
+    ipcMain.handle("teamup:change-password", changePassword);
     ipcMain.handle("teamup:admin-sign-in", (event) => adminWindow.signIn(event));
     consoleSession.setPermissionCheckHandler(() => false);
     consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -327,6 +395,7 @@ if (!app.requestSingleInstanceLock()) {
       Menu.setApplicationMenu(Menu.buildFromTemplate([
         {label: app.name, submenu: [
           {role: "about"},
+          {label: "Change Password…", click: openPasswordWindow},
           {label: "Forget Saved Credentials", click: forgetSavedCredentials},
           {label: "Prepare for Update", click: prepareForUpdate, visible: app.isPackaged},
           {type: "separator"},

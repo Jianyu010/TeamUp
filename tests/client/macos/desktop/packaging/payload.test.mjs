@@ -18,14 +18,16 @@ const resources = [
   "runtime/bin/teamup-mcp",
   "runtime/skills/teamup-collaboration/SKILL.md",
 ];
-const app = ["/main.cjs", "/package.json", "/console/index.html"];
+const app = ["/main.cjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
 
 test("archives contain the app, launcher, local Client, MCP and collaboration skill", () => {
   assert.doesNotThrow(() => validatePayload(resources, app));
   for (const missing of resources) {
     assert.throws(() => validatePayload(resources.filter((name) => name !== missing), app), /missing/);
   }
-  assert.throws(() => validatePayload(resources, ["/main.cjs", "/package.json"]), /missing/);
+  for (const missing of app) {
+    assert.throws(() => validatePayload(resources, app.filter((name) => name !== missing)), /missing/);
+  }
 });
 
 test("archives exclude Server provisioning even when nested inside resources or app code", () => {

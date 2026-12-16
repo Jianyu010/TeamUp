@@ -15,7 +15,7 @@ from teamup_server.main import create_app
 
 @pytest.mark.skipif(sys.platform == "win32", reason="The macOS Workspace uses Unix sockets")
 @pytest.mark.parametrize(
-    "scenario", ["connected", "reconnect", "expired", "older_server", "rollback", "plain_http"],
+    "scenario", ["password", "connected", "reconnect", "expired", "older_server", "rollback", "plain_http"],
 )
 def test_workspace_session_renewal(tmp_path, monkeypatch, scenario):
     async def exercise(socket_path):
@@ -92,6 +92,18 @@ def test_workspace_session_renewal(tmp_path, monkeypatch, scenario):
 
                 assert (await workspace())["connection"] == "updating"
                 assert (await workspace())["connection"] == "live"
+                if scenario == "password":
+                    body = {"current_password": password, "new_password": "New Workspace password"}
+                    wrong = await desktop.post("/api/password", json={**body, "current_password": "wrong"})
+                    assert wrong.json()["state"] == "wrong_credentials"
+                    changed = await desktop.post("/api/password", json=body)
+                    assert changed.json() == {"state": "ready"}
+                    assert (await desktop.get("/api/login")).json()["state"] == "sign_in_required"
+                    again = await desktop.post("/api/login", json={
+                        "username": "alice", "password": body["new_password"],
+                    })
+                    assert again.status_code == 200, again.text
+                    return
                 saved = json.loads(profile.read_text())
                 elapsed += 7 * 3600
                 now += 7 * 3600

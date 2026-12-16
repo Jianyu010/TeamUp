@@ -430,3 +430,39 @@ def test_v0_database_upgrade_keeps_member_credentials_and_history(tmp_path):
             bind(client, login_token(client, "alice", PASSWORD), "sender").status_code
             == 200
         )
+
+
+def test_change_password(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    db = tmp_path / "teamup.db"
+    owner = collaboration.Collaboration(db, {})
+    owner.create_account("alice", PASSWORD)
+    owner.create_account("bob", PASSWORD)
+    path = "/v1/auth/password"
+    body = {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+    with TestClient(create_app(db)) as client:
+        alice = login_token(client, "alice", PASSWORD)
+        other = login_token(client, "alice", PASSWORD)
+        console = owner.login("alice", PASSWORD, "console")["access_token"]
+        agent = bind(client, alice, "sender").json()["member_id"]
+
+        def change(token, **fields):
+            response = client.post(path, headers=auth(token), json=body | fields)
+            assert response.headers["cache-control"] == "no-store"
+            return response.status_code
+
+        assert change(console) == change(credential("sender")) == 401
+        assert change(alice, username="bob") == 422
+        assert change(alice, current_password=WRONG_PASSWORD) == 401
+        assert change(alice, new_password="short") == change(alice, new_password=PASSWORD) == 422
+        with ThreadPoolExecutor(2) as pool:
+            assert sorted(pool.map(change, [alice, other])) == [200, 401]
+        assert change(alice) == change(other) == 401
+        assert client.get("/v1/console/capabilities", headers=auth(console)).status_code == 401
+        assert member(client, "sender") == agent
+        assert login(client, "alice", PASSWORD).status_code == 401
+        assert login_token(client, "alice", NEW_PASSWORD)
+        assert login_token(client, "bob", PASSWORD)

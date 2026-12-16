@@ -71,6 +71,7 @@
   "POST /v1/account/rooms/{room_id}/visibility",
   "POST /v1/auth/console-session",
   "POST /v1/auth/login",
+  "POST /v1/auth/password",
   "POST /v1/auth/session/renew",
   "POST /v1/console/accounts",
   "POST /v1/console/accounts/{username}/disable",

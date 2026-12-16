@@ -102,3 +102,7 @@ Within Collaboration, responsibilities are divided among members and credentials
 - [Technology choices](technology.md) describes the MVP stack and the reasoning behind it.
 - [Module design and interaction sequences](../modules/README.md) covers public operations and end-to-end interactions.
 - [Client local storage and synchronization](local-storage-and-sync.md) describes the proposed SQLite ownership, session reconciliation, and room sync contracts.
+
+## Self-service password changes
+
+The macOS menu uses the [private Console listener](../modules/client-console.md#change-password-on-macos-355). The Client supplies the signed-in account bearer to Gateway. [Collaboration](../modules/account-login-v1.md#self-service-password-change-355) owns password verification, replacement and human session revocation.
