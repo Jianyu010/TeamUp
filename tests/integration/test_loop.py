@@ -15,6 +15,8 @@ from mcp.client.stdio import stdio_client
 
 from tests._source import CLIENT_PYTHONPATH, ROOT
 
+WINDOWS_ENDPOINT = sys.platform == "win32"
+
 # Stands in for osascript: records each desktop notice instead of showing it.
 RECORDER = (
     "import json, sys, time\n"
@@ -50,8 +52,33 @@ def tcp_is_ready(port):
         return False
 
 
+def endpoint_snapshot(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def client_is_ready(path, child=None):
+    if not WINDOWS_ENDPOINT:
+        return path.is_socket()
+    try:
+        contents = endpoint_snapshot(path)
+        if contents is None or (child is not None and contents == child.previous_endpoint):
+            return False
+        endpoint = json.loads(contents)
+        return tcp_is_ready(endpoint["port"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 @contextmanager
 def process(module, source, args, log, env=None):
+    previous_endpoint = None
+    if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
+        config = Path(args[args.index("--config") + 1])
+        endpoint = Path(json.loads(config.read_text(encoding="utf-8"))["socket_path"])
+        previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
@@ -62,6 +89,7 @@ def process(module, source, args, log, env=None):
             stdout=output,
             stderr=output,
         )
+        child.previous_endpoint = previous_endpoint
         try:
             yield child
         except BaseException:
@@ -120,7 +148,7 @@ class Developer:
             ["serve", "--config", self.config_path],
             self.log,
         ) as child:
-            wait_for(self.socket_path.is_socket, child)
+            wait_for(lambda: client_is_ready(self.socket_path, child), child)
             yield child
 
     @asynccontextmanager
@@ -129,7 +157,7 @@ class Developer:
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
             env={
-                "PYTHONPATH": f"{ROOT / 'plugin/mcp/src'}:{ROOT / 'client/shared/src'}",
+                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), CLIENT_PYTHONPATH)),
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.binding_key,
                 **(env or {}),

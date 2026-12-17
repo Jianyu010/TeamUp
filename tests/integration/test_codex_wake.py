@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import sqlite3
 import sys
 import tempfile
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import httpx
@@ -16,7 +17,15 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import call as ipc_call
 from teamup_server.collaboration import Collaboration
-from test_loop import ROOT, Developer, available_port, process, tcp_is_ready, wait_for
+from test_loop import (
+    ROOT,
+    Developer,
+    available_port,
+    endpoint_snapshot,
+    process,
+    tcp_is_ready,
+    wait_for,
+)
 from test_wake import InstallDeveloper, complete_denied, until
 
 FAKE_CODEX = """\
@@ -72,7 +81,7 @@ class CodexDeveloper(InstallDeveloper):
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
             env={
-                "PYTHONPATH": f"{ROOT / 'plugin/mcp/src'}:{ROOT / 'client/shared/src'}",
+                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), str(ROOT / "client/shared/src"), str(ROOT / "client/shared/harnesses"))),
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.install_key,
             },
@@ -108,7 +117,10 @@ class CodexDeveloper(InstallDeveloper):
                 headers={"Authorization": f"Bearer {token}", "Origin": url},
                 trust_env=False,
             ) as console:
-                assert not self.socket_path.exists()
+                if sys.platform == "win32":
+                    assert endpoint_snapshot(self.socket_path) in (None, child.previous_endpoint)
+                else:
+                    assert not self.socket_path.exists()
                 response = await console.post(
                     "/api/login", json={"username": "bob", "password": password}
                 )
@@ -127,7 +139,7 @@ class CodexDeveloper(InstallDeveloper):
 
     def harness_states(self):
         path = self.socket_path.with_name(f"{self.socket_path.name}.notices.sqlite3")
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             rows = db.execute("SELECT message_id, harness_state FROM notices")
             states = {}
             for message_id, state in rows:
@@ -336,7 +348,7 @@ async def run_codex_wake(root, port):
 
 
 def test_mention_wakes_only_the_permitted_codex_thread():
-    with tempfile.TemporaryDirectory(prefix="tu-codex-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-codex-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(90):
@@ -407,7 +419,7 @@ async def check_signed_in_console_wake(root, port):
 
 
 def test_signed_in_console_wakes_an_approved_thread_without_a_wake_command():
-    with tempfile.TemporaryDirectory(prefix="tu-default-wake-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-default-wake-", dir=None if sys.platform == "win32" else "/tmp") as root:
         asyncio.run(check_signed_in_console_wake(Path(root), available_port()))
 
 
@@ -503,7 +515,7 @@ async def run_codex_wake_across_restart(root, port):
 
 
 def test_codex_wake_survives_client_restart():
-    with tempfile.TemporaryDirectory(prefix="tu-codex-restart-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-codex-restart-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(90):
@@ -596,5 +608,5 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
                         ]
                     assert len(inputs()) == len(alerts()) == 2
 
-    with tempfile.TemporaryDirectory(prefix="tu-codex-dm-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-codex-dm-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(run(Path(directory), available_port()))
