@@ -711,7 +711,7 @@ test('legacy and complementary leadership preserve identities without downgrade 
   assert.equal('leader_member_id' in room,false); assert.equal('leadership' in room,false);
   sources[1].room={leadership_epoch:3,leader_member_id:'stale'};
   room=(await workspaces.workspace()).rooms[0];
-  assert.equal(room.leadership_epoch,'4'); assert.equal('leader_member_id' in room,false);
+  assert.equal(room.leadership_epoch,4); assert.equal('leader_member_id' in room,false);
 });
 
 test('workspace indexes memberships once while preserving all projected routes',async()=>{
@@ -724,4 +724,43 @@ test('workspace indexes memberships once while preserving all projected routes',
   const data=await workspaces.workspace();
   assert.equal(data.rooms[0].memberships.length,count);
   assert.ok(reads < count*8,`membership entries read ${reads} times`);
+});
+
+test('initial dispatch and recovery require the displayed route and fresh inventory to be ready and guarded',async()=>{
+  for(const stale of ['ready','supported']) {
+    const {workspaces,handler,snapshots,calls}=setup();
+    const snapshot=snapshots.get('worker');
+    if(stale==='ready') snapshot.sessions[0].state='starting';
+    else snapshot.expected_actor_supported=false;
+    const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker');
+    snapshot.sessions[0].state='ready'; snapshot.expected_actor_supported=true;
+    const path='/api/room?session='+worker.id+'&room='+ROOM;
+    assert.equal((await handler(request(path))).status,stale==='ready'?409:503);
+    assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
+    await workspaces.workspace();
+    let attempts=0; const original=workspaces.call;
+    workspaces.call=async(...args)=>{
+      if(args[2].pathname==='/api/room' && ++attempts===1)
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      return original(...args);
+    };
+    assert.equal((await handler(request(path))).status,200);
+    assert.equal(attempts,2);
+  }
+  for(const changed of ['ready','supported']) {
+    const {workspaces,handler,snapshots}=setup();
+    const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker');
+    let attempts=0; const original=workspaces.call;
+    workspaces.call=async(...args)=>{
+      if(args[2].pathname==='/api/room') {
+        attempts++;
+        if(changed==='ready') snapshots.get('worker').sessions[0].state='starting';
+        else snapshots.get('worker').expected_actor_supported=false;
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      }
+      return original(...args);
+    };
+    assert.equal((await handler(request('/api/room?session='+worker.id+'&room='+ROOM))).status,409);
+    assert.equal(attempts,1);
+  }
 });

@@ -96,7 +96,7 @@ function mergeLeadership(target, source) {
   }
   const ids = [...identities(target), ...identities(fields)];
   if (new Set(ids).size > 1) {
-    if (incoming > current) target.leadership_epoch = incoming.toString();
+    if (incoming > current) target.leadership_epoch = top === incoming ? source.leadership_epoch : source.leadership.leadership_epoch;
     return;
   }
   for (const [key, value] of Object.entries(fields)) if (!(key in target)) target[key] = value;
@@ -282,6 +282,8 @@ class Workspaces {
       return failure(404,'not_found');
     }
     if (route.retired && (request.method !== 'GET' || target.pathname !== '/api/retired')) return failure(404,'not_found');
+    if (!route.supported) return failure(503,'unavailable');
+    if (!route.ready) return failure(409,'membership_changed');
     const latest = await this.read(route.profile, '/api/workspace', signal);
     if (latest.expected_actor_supported !== true || typeof latest.room_history_epoch !== 'string' || !latest.room_history_epoch || typeof route.member !== 'string' || !route.member) {
       return failure(503,'unavailable');
