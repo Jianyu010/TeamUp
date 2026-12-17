@@ -241,7 +241,7 @@ class Upstream:
                     **options,
                 )
                 break
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError):
                 if method != "GET" or attempt:
                     raise unavailable() from None
             except httpx.HTTPError:

@@ -66,7 +66,7 @@ def test_slow_room_read_uses_room_deadline_without_extending_writes_or_other_rea
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError])
+@pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError])
 def test_interrupted_get_retries_the_same_authorized_request_once(error):
     async def scenario():
         seen = []
@@ -88,7 +88,7 @@ def test_interrupted_get_retries_the_same_authorized_request_once(error):
 
 
 @pytest.mark.parametrize("method,problem", [
-    ("POST", httpx.ReadError), ("GET", httpx.ReadTimeout), ("GET", 401),
+    ("POST", httpx.ReadError), ("POST", httpx.WriteError), ("GET", httpx.ReadTimeout), ("GET", 401),
 ])
 def test_writes_timeouts_and_authorization_denials_are_not_retried(method, problem):
     async def scenario():

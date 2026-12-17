@@ -791,6 +791,12 @@ class ConsoleSession:
             after, inventory_current=self.reader.workspace_revision() == self._preview_workspace_revision,
         )
 
+    def _invalidate_native_generation(self):
+        if self._native_generation_seen:
+            self._history_epoch = secrets.token_hex(16)
+            self._native_generation_seen = False
+            self._native_generation = None
+
     async def native_workspace(self, reader, deadline):
         async with self._native_workspace_lock:
             selected = None
@@ -815,6 +821,8 @@ class ConsoleSession:
                         selected, generation = session, observed
                         self._native_generation_cursor = index
                         break
+            if selected is None or (self._native_generation_seen and generation != self._native_generation):
+                self._invalidate_native_generation()
             snapshot = await reader.live_workspace(directory_deadline=deadline)
             joined = any(room.get("memberships") for room in snapshot.get("rooms", []))
             if selected is None:
@@ -822,8 +830,10 @@ class ConsoleSession:
             try:
                 async with asyncio.timeout_at(deadline):
                     if await reader.native_server_generation(selected) != generation:
+                        self._invalidate_native_generation()
                         return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
             except (ClientError, OSError, TimeoutError):
+                self._invalidate_native_generation()
                 return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
             if self._native_generation_seen and generation != self._native_generation:
                 self._history_epoch = secrets.token_hex(16)

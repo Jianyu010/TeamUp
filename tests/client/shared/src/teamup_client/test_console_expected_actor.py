@@ -21,7 +21,7 @@ def test_replacement_after_actor_selection_cannot_dispatch_as_successor(write):
         class Barrier:
             async def __aenter__(self):
                 entered.set()
-                await release.wait()
+                await asyncio.wait_for(release.wait(), 5)
             async def __aexit__(self, *args):
                 return False
 
@@ -68,7 +68,7 @@ def test_coordinator_rechecks_actor_after_member_verification():
         coordinator.bindings = SimpleNamespace(console_session=lambda identity: selected[0])
         async def verify(session):
             started.set()
-            await resume.wait()
+            await asyncio.wait_for(resume.wait(), 5)
         dispatched = []
         async def dispatch(*args):
             dispatched.append(args)
@@ -77,11 +77,11 @@ def test_coordinator_rechecks_actor_after_member_verification():
         scope = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
         try:
             task = asyncio.create_task(coordinator.room_command(ACTOR, 'publish_board', {}))
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 5)
             selected[0] = new
             resume.set()
             with pytest.raises(ClientError) as error:
-                await task
+                await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert dispatched == []
         finally:
@@ -159,16 +159,16 @@ def test_retired_history_rejects_replacement_during_owner_verification():
         entered, release = asyncio.Event(), asyncio.Event()
         async def verify(*args):
             entered.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), 5)
         lifecycle.authorize_legacy_archive = verify
         scope = expected_actor.set((ACTOR, OLD, None, None))
         try:
             pending = asyncio.create_task(lifecycle.console_retired_history(ACTOR))
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 5)
             binding.retired[identity] = {'scope': 'new', 'member_id': NEW, 'owner_id': None}
             release.set()
             with pytest.raises(ClientError) as error:
-                await pending
+                await asyncio.wait_for(pending, 5)
             assert error.value.code == 'member_identity_changed'
         finally:
             expected_actor.reset(scope)
@@ -274,7 +274,7 @@ def test_retirement_rechecks_actor_after_waiting_for_retirement_lock():
             session.binding = SimpleNamespace(member_token='new-token')
             session.retirement.release()
             with pytest.raises(ClientError) as error:
-                await task
+                await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert calls == []
         finally:
@@ -317,7 +317,7 @@ def test_leave_rechecks_actor_after_waiting_for_verification_lock():
             session.binding = SimpleNamespace(member_token='new-token')
             session.verification.release()
             with pytest.raises(ClientError) as error:
-                await task
+                await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert calls == []
         finally:
@@ -386,19 +386,19 @@ def test_retirement_rechecks_actor_after_archive_authorization():
         entered, release = asyncio.Event(), asyncio.Event()
         async def authorize(*args):
             entered.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), 5)
         lifecycle._prepare_retirement = prepare
         lifecycle._member_request = request
         lifecycle._authorize_retirement_archive = authorize
         token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
         try:
             task = asyncio.create_task(lifecycle.retire(session))
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 5)
             session.member_id, session.revision = NEW, 2
             session.binding = SimpleNamespace(member_token='new-token')
             release.set()
             with pytest.raises(ClientError) as error:
-                await task
+                await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert archived == []
         finally:
@@ -437,12 +437,12 @@ def test_retirement_rechecks_actor_after_waiting_for_member_verification():
         token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
         try:
             task = asyncio.create_task(lifecycle.retire(session))
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 5)
             session.member_id, session.revision = NEW, 2
             session.binding = SimpleNamespace(member_token='new-token')
             session.verification.release()
             with pytest.raises(ClientError) as error:
-                await task
+                await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert calls == []
         finally:
@@ -467,18 +467,18 @@ def test_retirement_sync_does_not_archive_replacement_after_lookup():
         entered, release = asyncio.Event(), asyncio.Event()
         async def lookup(selected):
             entered.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), 5)
             return {'retired': True, 'member_id': OLD}
         lifecycle._lookup_retirement = lookup
         token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
         try:
             task = asyncio.create_task(lifecycle.sync_retirement(session))
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 5)
             session.member_id, session.revision = NEW, 2
             session.binding = SimpleNamespace(member_token='new-token')
             release.set()
             with pytest.raises(ClientError) as error:
-                await task
+                await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert archived == []
         finally:
@@ -610,7 +610,7 @@ def test_cached_workspace_discards_inventory_crossing_generation_change():
                 reads += 1
                 if reads == 2:
                     started.set()
-                    await release.wait()
+                    await asyncio.wait_for(release.wait(), 5)
                 return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': ACTOR}]}]}
             def native_generation_sessions(self): return (ACTOR,)
             async def native_server_generation(self, session): return generation[0]
@@ -618,7 +618,7 @@ def test_cached_workspace_discards_inventory_crossing_generation_change():
         controller = Controller(reader, None, None, None)
         first = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
         request = asyncio.create_task(controller.native_workspace(reader, asyncio.get_running_loop().time() + 18))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         generation[0] = 'new'
         release.set()
         assert (await request)['state'] == 'unavailable'
@@ -642,7 +642,7 @@ def test_cached_workspace_revalidates_replacement_during_inventory():
                 calls += 1
                 if calls == 2:
                     started.set()
-                    await release.wait()
+                    await asyncio.wait_for(release.wait(), 5)
                 return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': current[0]}]}]}
             def native_generation_sessions(self): return (current[0],)
             async def native_server_generation(self, identity):
@@ -652,10 +652,10 @@ def test_cached_workspace_revalidates_replacement_during_inventory():
         controller = Controller(reader, None, None, None)
         await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
         task = asyncio.create_task(controller.native_workspace(reader, asyncio.get_running_loop().time() + 18))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         current[0] = 'b' * 64
         release.set()
-        result = await task
+        result = await asyncio.wait_for(task, 5)
         assert result['state'] == 'unavailable'
         fresh = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
         assert fresh['rooms'][0]['memberships'][0]['session'] == current[0]
@@ -711,19 +711,19 @@ def test_action_rejects_replaced_session_object_after_wait(action):
         coordinator._room_commands = SimpleNamespace(supports=lambda method: True)
         async def verify(value):
             entered.set()
-            await resume.wait()
+            await asyncio.wait_for(resume.wait(), 5)
         async def dispatch(*args): calls.append(args)
         coordinator._verify_member, coordinator._dispatch_room_command = verify, dispatch
         if action == 'retire': await old.retirement.acquire()
         scope = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
         try:
             pending = asyncio.create_task(coordinator._session_action(identity, ROOM if action == 'leave' else None))
-            if action == 'leave': await entered.wait()
+            if action == 'leave': await asyncio.wait_for(entered.wait(), 5)
             else: await asyncio.sleep(0)
             sessions[identity] = new
             if action == 'leave': resume.set()
             else: old.retirement.release()
-            with pytest.raises(ClientError) as error: await pending
+            with pytest.raises(ClientError) as error: await asyncio.wait_for(pending, 5)
             assert error.value.code == 'member_identity_changed'
             assert calls == []
         finally:
@@ -767,7 +767,7 @@ def test_generation_selection_rotates_past_hung_bindings(monkeypatch):
         class Reader:
             def native_generation_sessions(self): return ('slow1', 'slow2', 'healthy')
             async def native_server_generation(self, session):
-                if session != 'healthy': await asyncio.Event().wait()
+                if session != 'healthy': await asyncio.wait_for(asyncio.Event().wait(), 5)
                 return 'generation'
             async def live_workspace(self, *, directory_deadline):
                 return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': ACTOR}]}]}
@@ -792,14 +792,14 @@ def test_generation_probe_rejects_session_replacement_during_upstream_read():
         async def upstream(method, path, token, *, query=None):
             assert (method, path, token) == ('GET', '/sync/capabilities', 'old-token')
             started.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), 5)
             return {'version': 1, 'server_generation': 'generation'}
         reader = ConsoleReader(lambda: tuple(current), upstream)
         task = asyncio.create_task(reader.native_server_generation(old))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         current[0] = new
         release.set()
-        assert await task is None
+        assert await asyncio.wait_for(task, 5) is None
     asyncio.run(scenario())
 
 
@@ -831,20 +831,28 @@ def test_retirement_rechecks_binding_after_generation_before_mutation():
         started, release = asyncio.Event(), asyncio.Event()
         async def generation(session):
             started.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), 5)
             return 'generation'
         lifecycle._read_retirement_generation = generation
         token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        task = asyncio.create_task(lifecycle._prepare_retirement(old))
+        waiter = asyncio.create_task(started.wait())
         try:
-            task = asyncio.create_task(lifecycle._prepare_retirement(old))
-            await started.wait()
+            done, _ = await asyncio.wait((task, waiter), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                await asyncio.wait_for(task, 5)
+                raise AssertionError('retirement completed before generation read')
+            assert waiter in done, 'generation read was not reached'
             sessions[identity] = replacement
             release.set()
-            with pytest.raises(ClientError) as error: await task
+            with pytest.raises(ClientError) as error: await asyncio.wait_for(task, 5)
             assert error.value.code == 'member_identity_changed'
             assert not mutations
         finally:
             release.set()
+            for pending in (task, waiter):
+                if not pending.done(): pending.cancel()
+            await asyncio.gather(task, waiter, return_exceptions=True)
             expected_actor.reset(token)
     asyncio.run(scenario())
 
@@ -938,4 +946,111 @@ def test_authorized_chunked_post_is_not_accepted():
             finally:
                 outgoing.close()
                 await outgoing.wait_closed()
+    asyncio.run(scenario())
+
+
+def test_guarded_pending_only_receipt_uses_real_coordinator_and_lifecycle():
+    from types import SimpleNamespace
+
+    from teamup_client._coordinator import Coordinator
+    from teamup_client._session_lifecycle import SessionLifecycle
+
+    async def scenario():
+        identity = ('codex', 'actor')
+        original = SimpleNamespace(identity=identity, member_id=OLD, revision=7,
+            binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock())
+        receipt = {'member_id': OLD, 'role_description': 'Actor', 'retired': True}
+        archived = []
+        class Bindings:
+            def __init__(self):
+                self.retired = {}
+                self.sessions = {}
+                self.pending_retirements = {identity:(original, receipt)}
+            def console_id(self, value): return ACTOR
+            def archive_session(self, selected, stored):
+                archived.append((selected, stored))
+                return stored
+        bindings = Bindings()
+        lifecycle = SessionLifecycle(bindings, None, None)
+        coordinator = Coordinator.__new__(Coordinator)
+        coordinator.bindings, coordinator._sessions, coordinator.lifecycle = bindings, bindings.sessions, lifecycle
+        coordinator._console_id = lambda value: ACTOR
+        reader = ConsoleReader(lambda: (), lambda *args, **kwargs: None, coordinator)
+        async with serve_console(reader) as url:
+            origin, credential = url.split('#')
+            headers = {'Authorization':f'Bearer {credential}', 'Origin':origin.rstrip('/')}
+            async with httpx.AsyncClient(trust_env=False) as client:
+                target = origin + f'api/sessions/retire?session={ACTOR}'
+                result = await client.post(target, headers={**headers, 'X-TeamUp-Expected-Member':OLD})
+                assert result.status_code == 200
+                assert result.json()['member_id'] == OLD
+                denied = await client.post(target, headers={**headers, 'X-TeamUp-Expected-Member':NEW})
+                assert denied.status_code == 409
+                bindings.sessions[identity] = SimpleNamespace(member_id=NEW, revision=8,
+                    binding=SimpleNamespace(member_token='new-token'))
+                denied = await client.post(target, headers={**headers, 'X-TeamUp-Expected-Member':OLD})
+                assert denied.status_code == 409
+        assert archived == [(original, receipt)]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('outcome', ['changed', 'missing', 'error', 'no-sessions'])
+def test_empty_workspace_generation_loss_invalidates_once(outcome):
+    from teamup_client._console import ConsoleSession as Controller
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        calls = []
+        phase = ['initial']
+        class Reader:
+            def native_generation_sessions(self):
+                return () if phase[0] == 'after' and outcome == 'no-sessions' else (ACTOR,)
+            async def native_server_generation(self, session):
+                calls.append((phase[0], session))
+                if phase[0] == 'initial': return 'old'
+                if outcome == 'changed': return 'new'
+                if outcome == 'error': raise ClientError('unavailable', 'offline')
+                return None
+            async def live_workspace(self, *, directory_deadline):
+                return {'sessions':[{'id':ACTOR, 'state':'ready'}], 'rooms':[]}
+        reader = Reader()
+        controller = Controller(reader, None, None, None)
+        deadline = lambda: asyncio.get_running_loop().time() + 18
+        first = await controller.native_workspace(reader, deadline())
+        assert calls == [('initial', ACTOR), ('initial', ACTOR)]
+        phase[0] = 'after'
+        second = await controller.native_workspace(reader, deadline())
+        assert second['rooms'] == []
+        assert second['room_history_epoch'] != first['room_history_epoch']
+        third = await controller.native_workspace(reader, deadline())
+        assert third['room_history_epoch'] == second['room_history_epoch']
+        assert len([item for item in calls if item[0] == 'after']) == (0 if outcome == 'no-sessions' else 4 if outcome == 'changed' else 2)
+        await controller.close()
+    asyncio.run(scenario())
+
+
+def test_empty_workspace_rotates_epoch_when_post_probe_detects_restore():
+    from teamup_client._console import ConsoleSession as Controller
+
+    async def scenario():
+        observations = iter(['old', 'old', 'old', 'new', 'new', 'new'])
+        calls = []
+        class Reader:
+            def native_generation_sessions(self): return (ACTOR,)
+            async def native_server_generation(self, session):
+                value = next(observations)
+                calls.append((session, value))
+                return value
+            async def live_workspace(self, *, directory_deadline):
+                return {'sessions': [], 'rooms': []}
+        reader = Reader()
+        controller = Controller(reader, None, None, None)
+        deadline = lambda: asyncio.get_running_loop().time() + 18
+        first = await controller.native_workspace(reader, deadline())
+        changed = await controller.native_workspace(reader, deadline())
+        stable = await controller.native_workspace(reader, deadline())
+        assert calls == [(ACTOR, value) for value in ['old', 'old', 'old', 'new', 'new', 'new']]
+        assert changed['room_history_epoch'] != first['room_history_epoch']
+        assert stable['room_history_epoch'] == changed['room_history_epoch']
+        await controller.close()
     asyncio.run(scenario())

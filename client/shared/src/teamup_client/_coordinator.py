@@ -383,7 +383,15 @@ class Coordinator:
         if pending := self.bindings.pending_retirements.get(identity):
             if room_id is not None:
                 raise self.bindings.retired_error()
-            return await self.lifecycle.retire(pending[0])
+            session, receipt = pending
+            if expected_actor.get() is not None:
+                require_expected_actor(self._console_id(identity), session)
+                active = self._sessions.get(identity)
+                if ((active is not None and active is not session) or
+                        not isinstance(receipt.get("member_id"), str) or
+                        receipt["member_id"].lower() != session.member_id):
+                    raise ClientError("member_identity_changed", "Local actor changed")
+            return await self.lifecycle.retire(session)
         session = self._sessions.get(identity)
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
