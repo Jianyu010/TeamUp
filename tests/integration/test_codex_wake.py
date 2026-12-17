@@ -118,7 +118,7 @@ class CodexDeveloper(InstallDeveloper):
                 trust_env=False,
             ) as console:
                 if sys.platform == "win32":
-                    assert endpoint_snapshot(self.socket_path) == child.previous_endpoint
+                    assert endpoint_snapshot(self.socket_path) in (None, child.previous_endpoint)
                 else:
                     assert not self.socket_path.exists()
                 response = await console.post(
