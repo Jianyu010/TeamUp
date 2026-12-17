@@ -3,7 +3,8 @@ import {spawn} from 'node:child_process';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {once} from 'node:events';
 import test from 'node:test';
 
@@ -14,7 +15,7 @@ test('desktop serves the complete renderer module graph, including session list 
   const port = probe.address().port;
   await new Promise(r => probe.close(r));
   await writeFile(join(dir, 'profile.json'), JSON.stringify({command:process.execPath,args:[],memberId:'20000000-0000-0000-0000-000000000000',port}));
-  const child = spawn(process.execPath, [resolve('client/windows/desktop/bridge.mjs'), dir], {stdio:['ignore','pipe','pipe']});
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../../../../client/windows/desktop/bridge.mjs', import.meta.url)), dir], {stdio:['ignore','pipe','pipe']});
   try {
     await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => {throw new Error('bridge exited');})]);
     const base = `http://127.0.0.1:${port}`;
@@ -43,8 +44,11 @@ test('desktop serves the complete renderer module graph, including session list 
     const sessions = Array.from({length: 25}, (_, i) => ({id:String(i),label:`Session ${i}`,harness:'codex',state:'ready'}));
     assert.equal(module.sessionPage({rooms:[], sessions}).sessions.length, 25);
   } finally {
-    child.kill();
-    await once(child, 'exit').catch(() => {});
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
     await rm(dir, {recursive:true, force:true});
   }
 });
