@@ -6,6 +6,7 @@ import hmac
 import json
 import re
 import secrets
+import socket
 import socketserver
 import sqlite3
 import sys
@@ -821,7 +822,7 @@ class ConsoleSession:
             try:
                 async with asyncio.timeout_at(deadline):
                     if await reader.native_server_generation(selected) != generation:
-                        return {"state": "unavailable"}
+                        return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
             except (ClientError, OSError, TimeoutError):
                 return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
             if self._native_generation_seen and generation != self._native_generation:
@@ -964,11 +965,13 @@ class Handler(BaseHTTPRequestHandler):
         self._reader = session.reader
         self._secret = secret
         self._body_consumed = False
+        self._body_bytes_read = 0
         self._rejected_body_incomplete = False
         super().__init__(*args, **kwargs)
 
     def handle_one_request(self):
         self._body_consumed = False
+        self._body_bytes_read = 0
         self._rejected_body_incomplete = False
         super().handle_one_request()
 
@@ -996,39 +999,63 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _read_body(self, length, *, partial=False):
+        data = self.rfile.read1(length) if partial else self.rfile.read(length)
+        self._body_bytes_read += len(data)
+        try:
+            declared = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            declared = -1
+        self._body_consumed = not self.headers.get("Transfer-Encoding") and 0 <= declared <= self._body_bytes_read
+        return data
+
+    def _discard_body(self, length):
+        original_timeout = self.connection.gettimeout()
+        deadline = monotonic() + REJECT_DRAIN_SECONDS
+        try:
+            while length:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return False
+                self.connection.settimeout(remaining)
+                chunk = self._read_body(min(length, 8192), partial=True)
+                if not chunk:
+                    return False
+                length -= len(chunk)
+            return True
+        except OSError:
+            return False
+        finally:
+            self.connection.settimeout(original_timeout)
+
     def _json(self, status, document):
-        # Closing a Windows socket with unread request bytes can reset the
-        # connection before the client receives the rejection response.
+        # Drain complete bounded bodies before replying to avoid Windows resets.
+        # For invalid framing or oversized bodies, reply first and half-close;
+        # then discard only a bounded raw prefix without interpreting chunks.
+        after_response = False
         if self.command == "POST" and not self._body_consumed:
-            original_timeout = self.connection.gettimeout()
-            incomplete = False
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if self.headers.get("Transfer-Encoding") or not 0 <= length <= REQUEST_LIMIT:
-                    self.close_connection = incomplete = True
-                else:
-                    deadline = monotonic() + REJECT_DRAIN_SECONDS
-                    while length:
-                        remaining = deadline - monotonic()
-                        if remaining <= 0:
-                            self.close_connection = incomplete = True
-                            break
-                        self.connection.settimeout(remaining)
-                        chunk = self.rfile.read1(min(length, 8192))
-                        if not chunk:
-                            self.close_connection = incomplete = True
-                            break
-                        length -= len(chunk)
-            except (ValueError, OSError):
-                self.close_connection = incomplete = True
-            finally:
-                if incomplete:
-                    self._rejected_body_incomplete = True
-                self.connection.settimeout(original_timeout)
-                self._body_consumed = True
+            except ValueError:
+                length = -1
+            if self.headers.get("Transfer-Encoding") or not 0 <= length <= REQUEST_LIMIT:
+                self.close_connection = self._rejected_body_incomplete = True
+                after_response = True
+            else:
+                remaining = max(0, length - self._body_bytes_read)
+                if not self._discard_body(remaining):
+                    self.close_connection = self._rejected_body_incomplete = True
+            self._body_consumed = True
         self._respond(
             status, "application/json; charset=utf-8", json.dumps(document).encode()
         )
+        if after_response:
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            self._discard_body(REQUEST_LIMIT)
 
     def _origin_allowed(self, *, write=False):
         host = self._loopback_host or f"127.0.0.1:{self.server.server_address[1]}"
@@ -1559,8 +1586,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if not length or self.headers.get_content_type() != "application/json":
             raise ValueError
-        raw = self.rfile.read(length)
-        self._body_consumed = True
+        raw = self._read_body(length)
         data = decode_json(raw)
         if not isinstance(data, dict):
             raise TypeError

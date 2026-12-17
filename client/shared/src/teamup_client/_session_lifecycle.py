@@ -153,6 +153,7 @@ class SessionLifecycle:
         self._require_expected_actor(session)
         revision = session.revision
         generation = await self._read_retirement_generation(session)
+        self._require_expected_actor(session)
         self.bindings.require_binding(session, revision)
         if generation is None:
             return

@@ -572,17 +572,23 @@ def test_rejected_post_drain_has_total_deadline_under_drip(monkeypatch):
             incoming, outgoing = await asyncio.open_connection(endpoint.hostname, endpoint.port)
             outgoing.write(f'POST /api/room-board HTTP/1.1\r\nHost: {endpoint.netloc}\r\nContent-Length: 100\r\n\r\n'.encode())
             await outgoing.drain()
+            sent = []
+            started = asyncio.get_running_loop().time()
             async def drip():
                 with suppress(ConnectionError, OSError):
-                    for _ in range(20):
+                    for _ in range(60):
                         outgoing.write(b'x')
+                        sent.append(1)
                         await outgoing.drain()
                         await asyncio.sleep(0.05)
             sender = asyncio.create_task(drip())
             try:
                 response = await asyncio.wait_for(incoming.readuntil(b'\r\n\r\n'), 2)
+                elapsed = asyncio.get_running_loop().time() - started
                 assert b'403 Forbidden' in response
                 assert b'Connection: close' in response
+                assert len(sent) >= 2
+                assert elapsed < 1.5
             finally:
                 sender.cancel()
                 await asyncio.gather(sender, return_exceptions=True)
@@ -794,4 +800,142 @@ def test_generation_probe_rejects_session_replacement_during_upstream_read():
         current[0] = new
         release.set()
         assert await task is None
+    asyncio.run(scenario())
+
+
+def test_retirement_rechecks_binding_after_generation_before_mutation():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        identity = ('codex', 'actor')
+        old = SimpleNamespace(identity=identity, member_id=OLD, revision=1,
+                              binding=SimpleNamespace(member_token='old-token'))
+        replacement = SimpleNamespace(identity=identity, member_id=NEW, revision=2,
+                                      binding=SimpleNamespace(member_token='new-token'))
+        sessions = {identity:old}
+        mutations = []
+        class Bindings:
+            def __init__(self): self.pending_retirements = {}
+            def console_id(self, value): return ACTOR
+            async def verify_member(self, *args): pass
+            def require_binding(self, *args): pass
+            def begin_retirement(self, *args): mutations.append(args)
+        bindings = Bindings()
+        bindings.sessions = sessions
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = bindings
+        started, release = asyncio.Event(), asyncio.Event()
+        async def generation(session):
+            started.set()
+            await release.wait()
+            return 'generation'
+        lifecycle._read_retirement_generation = generation
+        token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            task = asyncio.create_task(lifecycle._prepare_retirement(old))
+            await started.wait()
+            sessions[identity] = replacement
+            release.set()
+            with pytest.raises(ClientError) as error: await task
+            assert error.value.code == 'member_identity_changed'
+            assert not mutations
+        finally:
+            release.set()
+            expected_actor.reset(token)
+    asyncio.run(scenario())
+
+
+def test_no_room_workspace_survives_generation_change():
+    from teamup_client._console import ConsoleSession as Controller
+
+    async def scenario():
+        calls = []
+        class Reader:
+            def native_generation_sessions(self): return (ACTOR,)
+            async def native_server_generation(self, session):
+                calls.append(session)
+                return 'old' if len(calls) == 1 else 'new'
+            async def live_workspace(self, *, directory_deadline):
+                return {'sessions': [{'id': ACTOR, 'state': 'ready'}], 'rooms': []}
+        controller = Controller(Reader(), None, None, None)
+        result = await controller.native_workspace(controller.reader, asyncio.get_running_loop().time() + 18)
+        assert result['sessions'][0]['id'] == ACTOR
+        assert result['rooms'] == []
+        await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('framing,body', [
+    ('Transfer-Encoding: chunked', b'3\r\nabc\r\n0\r\n\r\n'),
+    ('Content-Length: 131073', b'x' * 4096),
+])
+def test_invalid_or_oversized_rejection_is_sent_before_bounded_discard(framing, body):
+    from urllib.parse import urlsplit
+
+    async def scenario():
+        reader = ConsoleReader(lambda: (), lambda *args, **kwargs: None)
+        async with serve_console(reader) as url:
+            endpoint = urlsplit(url.split('#')[0])
+            incoming, outgoing = await asyncio.open_connection(endpoint.hostname, endpoint.port)
+            try:
+                outgoing.write(f'POST /api/room-board HTTP/1.1\r\nHost: {endpoint.netloc}\r\n{framing}\r\n\r\n'.encode() + body)
+                await outgoing.drain()
+                header = await asyncio.wait_for(incoming.readuntil(b'\r\n\r\n'), 2)
+                assert b'403 Forbidden' in header
+                assert b'Connection: close' in header
+                size = int(next(line.split(b':', 1)[1] for line in header.split(b'\r\n') if line.lower().startswith(b'content-length:')))
+                assert b'forbidden' in await asyncio.wait_for(incoming.readexactly(size), 2)
+            finally:
+                outgoing.close()
+                await outgoing.wait_closed()
+    asyncio.run(scenario())
+
+
+def test_login_body_is_consumed_without_a_second_drain(monkeypatch):
+    from teamup_client import _console
+
+    async def scenario():
+        calls = []
+        async def sign_in(username, password, scope):
+            calls.append((username, password))
+            return ConsoleReader(lambda: (), lambda *args, **kwargs: None), None
+        def unexpected_drain(*args):
+            raise AssertionError('a consumed body must not be drained again')
+        monkeypatch.setattr(_console.Handler, '_discard_body', unexpected_drain)
+        async with serve_console(None, sign_in=sign_in) as url:
+            origin, credential = url.split('#')
+            headers = {'Authorization': f'Bearer {credential}', 'Origin': origin.rstrip('/')}
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.post(origin + 'api/login', headers=headers,
+                                             json={'username': 'user', 'password': 'pass'})
+        assert response.status_code == 200
+        assert response.json()['state'] == 'ready'
+        assert calls == [('user', 'pass')]
+    asyncio.run(scenario())
+
+
+def test_authorized_chunked_post_is_not_accepted():
+    from urllib.parse import urlsplit
+
+    async def scenario():
+        async with serve_console(ConsoleReader(lambda: (), lambda *args, **kwargs: None)) as url:
+            origin, credential = url.split('#')
+            endpoint = urlsplit(origin)
+            incoming, outgoing = await asyncio.open_connection(endpoint.hostname, endpoint.port)
+            try:
+                outgoing.write((f'POST /api/login HTTP/1.1\r\nHost: {endpoint.netloc}\r\n'
+                                f'Origin: {origin.rstrip("/")}\r\nAuthorization: Bearer {credential}\r\n'
+                                'Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n').encode()
+                               + b'2\r\n{}\r\n0\r\n\r\n')
+                await outgoing.drain()
+                response = await asyncio.wait_for(incoming.readuntil(b'\r\n\r\n'), 2)
+                assert b'400 Bad Request' in response
+                assert b'Connection: close' in response
+            finally:
+                outgoing.close()
+                await outgoing.wait_closed()
     asyncio.run(scenario())
