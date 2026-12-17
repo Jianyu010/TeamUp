@@ -50,6 +50,16 @@ def tcp_is_ready(port):
         return False
 
 
+def client_is_ready(path):
+    if sys.platform != "win32":
+        return path.is_socket()
+    try:
+        endpoint = json.loads(path.read_text())
+        return tcp_is_ready(endpoint["port"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 @contextmanager
 def process(module, source, args, log, env=None):
     with log.open("ab") as output:
@@ -120,7 +130,7 @@ class Developer:
             ["serve", "--config", self.config_path],
             self.log,
         ) as child:
-            wait_for(self.socket_path.is_socket, child)
+            wait_for(lambda: client_is_ready(self.socket_path), child)
             yield child
 
     @asynccontextmanager
@@ -129,7 +139,7 @@ class Developer:
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
             env={
-                "PYTHONPATH": f"{ROOT / 'plugin/mcp/src'}:{ROOT / 'client/shared/src'}",
+                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), CLIENT_PYTHONPATH)),
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.binding_key,
                 **(env or {}),

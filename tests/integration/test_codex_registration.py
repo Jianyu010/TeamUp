@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import secrets
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -91,7 +92,10 @@ def test_hook_requires_workspace_opt_in(command):
         outside = root / "operator-other"
         outside.mkdir()
         escape = workspace / "escape"
-        escape.symlink_to(outside, target_is_directory=True)
+        if sys.platform == "win32":
+            await asyncio.to_thread(subprocess.run, ["cmd", "/c", "mklink", "/J", str(escape), str(outside)], check=True, capture_output=True)
+        else:
+            escape.symlink_to(outside, target_is_directory=True)
         child = workspace / "child"
         child.mkdir()
         case_alias = workspace.with_name(workspace.name.upper())
@@ -107,7 +111,7 @@ def test_hook_requires_workspace_opt_in(command):
             await hook(developer, allowed, "UserPromptSubmit", command=command, cwd=child)
             assert set(developer.sessions()) == {allowed}
 
-    with tempfile.TemporaryDirectory(prefix="tu-scope-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-scope-", dir=None if sys.platform == "win32" else "/tmp") as root:
         asyncio.run(verify(Path(root)))
 
 
@@ -212,10 +216,10 @@ async def check_owner_approval(root, port):
 
 
 def test_codex_hook_registers_persistently_and_preserves_existing_identity():
-    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir=None if sys.platform == "win32" else "/tmp") as root:
         asyncio.run(check_auto_registration(Path(root), available_port()))
 
 
 def test_codex_hook_respects_owner_approval_and_rejection():
-    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir=None if sys.platform == "win32" else "/tmp") as root:
         asyncio.run(check_owner_approval(Path(root), available_port()))

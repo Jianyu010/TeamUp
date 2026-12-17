@@ -7,7 +7,15 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    client_is_ready,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 from test_wake import (
     InstallDeveloper,
     complete_denied,
@@ -42,7 +50,7 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
         ) as client,
     ):
         wait_for(lambda: tcp_is_ready(port), server)
-        wait_for(recipient.socket_path.is_socket, client)
+        wait_for(lambda: client_is_ready(recipient.socket_path), client)
         async with (
             sender.agent() as alice,
             recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}) as bob,
@@ -86,7 +94,7 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
 
 
 def test_antigravity_sidecar_only_targets_the_permitted_conversation():
-    with tempfile.TemporaryDirectory(prefix="tu-agy-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-agy-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         root = Path(directory)
         argv_log = root / "agentapi.jsonl"
         fake_agentapi = root / "agentapi.py"
