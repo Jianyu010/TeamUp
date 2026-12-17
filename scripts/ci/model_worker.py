@@ -145,14 +145,19 @@ def publish_review(gh: GitHub, pr: int, sha: str, force: str) -> None:
 
 
 def ask_for_labels(messages: list[dict[str, str]], model: str, max_tokens: int) -> str:
+    return ask_for_text(messages, model, max_tokens)
+
+
+def ask_for_text(messages: list[dict[str, str]], model: str, max_tokens: int) -> str:
+    """Use the worker's text-only label transport without agent tools."""
     payload = json.dumps(
         {"messages": messages, "model": model, "max_tokens": max_tokens}
     )
     if len(payload.encode()) > 50_000:
-        raise ValueError("the issue labeling request exceeds the dispatch size limit")
+        raise ValueError("the text request exceeds the dispatch size limit")
     answer = result("label", prompt=payload).get("answer")
     if not isinstance(answer, str):
-        raise TypeError("the issue labeling result did not contain model text")
+        raise TypeError("the text result did not contain model text")
     return answer
 
 

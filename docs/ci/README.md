@@ -184,3 +184,19 @@ before applying `ready`. Admission never grants merge permission.
   - Read-only for Metadata.
   - Optional read-only access to Administration for traffic statistics.
 - **Add a runner.** Follow the comments in the registration script and pass the registration token through stdin to keep it out of command-line arguments.
+
+### Advisory review for accepted forks
+
+After all required jobs succeed on the same native run, the hosted queue
+checks the admission again. It sends complete public text patches to the
+private worker's chat-only interface. The worker receives no checkout or
+tools. Set `FORK_REVIEW_MODEL` to select a supported relay model. Otherwise
+the job uses `AUTOLABEL_MODEL` or its checked-in default.
+
+Each reviewed head gets one advisory comment. Check P0/P1 findings against
+the code and read the contributor's responses to P2 findings. A partial
+patch, unavailable model or invalid response requires manual inspection.
+The collaborator OpenCode ledger remains separate. During rollout, even
+documentation candidates require a maintainer's final `ready`. Record the
+first live approval, follow-up push, hold, revocation, and final review
+before considering unattended merges.
