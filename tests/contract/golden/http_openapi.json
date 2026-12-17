@@ -768,6 +768,53 @@
         "summary": "Login"
       }
     },
+    "/v1/auth/password": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_PasswordChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Change Password V1 Auth Password Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Change Password"
+      }
+    },
     "/v1/auth/session/renew": {
       "post": {
         "parameters": [
@@ -6973,6 +7020,28 @@
         "binding_epoch"
       ],
       "title": "_OwnerReleaseBinding",
+      "type": "object"
+    },
+    "_PasswordChange": {
+      "additionalProperties": false,
+      "properties": {
+        "current_password": {
+          "maxLength": 128,
+          "title": "Current Password",
+          "type": "string"
+        },
+        "new_password": {
+          "maxLength": 128,
+          "minLength": 12,
+          "title": "New Password",
+          "type": "string"
+        }
+      },
+      "required": [
+        "current_password",
+        "new_password"
+      ],
+      "title": "_PasswordChange",
       "type": "object"
     },
     "_PublishBoard": {

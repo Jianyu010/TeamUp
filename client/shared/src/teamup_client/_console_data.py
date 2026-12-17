@@ -418,6 +418,21 @@ class ConsoleReader:
             return {}
         return await self._lifecycle.console_access(private=private)
 
+    async def change_password(self, credentials: dict) -> dict:
+        if self._lifecycle is None:
+            return {"state": "sign_in_required"}
+        try:
+            result = await self._lifecycle.console_account_post("/auth/password", credentials)
+        except ClientError as error:
+            if error.code == "unauthorized":
+                return {"state": "wrong_credentials"}
+            if error.code in {"session_expired", "session_revoked"}:
+                return {"state": "sign_in_required"}
+            if error.code in {"invalid_request", "rate_limited", "not_found"}:
+                return {"state": error.code}
+            return {"state": "unavailable"}
+        return result if result == {"state": "ready"} else {"state": "unavailable"}
+
     async def admin_session(self) -> dict:
         if self._lifecycle is None:
             return {"state": "unavailable"}

@@ -43,7 +43,7 @@ try {
   const keychain = join(staging, "teamup-keychain");
   await mkdir(source);
   await Promise.all([
-    ...["main.cjs", "admin-window.cjs", "admin-preload.cjs", "console-protocol.cjs", "console-login.cjs", "keychain.cjs"].map((name) =>
+    ...["main.cjs", "admin-window.cjs", "admin-preload.cjs", "password.html", "password-preload.cjs", "console-protocol.cjs", "console-login.cjs", "keychain.cjs"].map((name) =>
       copyFile(join(desktop, name), join(source, name))),
     cp(join(desktop, "updates"), join(source, "updates"), {recursive: true}),
     writeFile(join(source, "package.json"), JSON.stringify({...manifest, teamupVersion})),

@@ -3237,6 +3237,43 @@ class Collaboration:
             )
         )
 
+    def change_password(self, token: str, current_password: str, new_password: str) -> None:
+        _validate_password(current_password)
+        _validate_password(new_password, minimum=12)
+        if current_password == new_password:
+            raise CollaborationError("invalid_request")
+        token_digest = _credential_digest(token)
+        with self._transaction() as connection:
+            session = self._enrollment_session(connection, token_digest, include_session_status=True)
+            if session is None:
+                raise CollaborationError("unauthorized")
+            owner = session["owner_id"]
+            digest = connection.execute(
+                "SELECT password_digest FROM accounts WHERE owner_id = ?", (owner,)
+            ).fetchone()["password_digest"]
+
+        # Keep Argon2 work outside the database write transaction.
+        check = self._start_password_check(session["username"])
+        with self._password_checks:
+            try:
+                _PASSWORD_HASHER.verify(digest, current_password)
+            except VerifyMismatchError:
+                raise CollaborationError("unauthorized") from None
+        with self._login_checks_lock:
+            check.succeeded = True
+        replacement = self._new_password_digest(new_password, None)
+        with self._transaction(write=True) as connection:
+            live = self._enrollment_session(connection, token_digest, include_session_status=True)
+            if live is None or live["owner_id"] != owner:
+                raise CollaborationError("unauthorized")
+            updated = connection.execute(
+                "UPDATE accounts SET password_digest = ? WHERE owner_id = ? AND password_digest = ?",
+                (replacement, owner, digest),
+            )
+            if updated.rowcount != 1:
+                raise CollaborationError("unauthorized")
+            self._revoke_account_sessions(connection, owner)
+
     def reset_account_password(
         self, username: str, password: str, *, operator_token: str | None = None
     ) -> None:

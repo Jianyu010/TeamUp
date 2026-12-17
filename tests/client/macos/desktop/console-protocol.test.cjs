@@ -607,3 +607,76 @@ test("legacy Client stays unmanaged and connection status omits private transpor
   legacy = false;
   assert.deepEqual(await requestPrivateConnection(endpoint), {state: "connecting", intent: "connected"});
 });
+
+test("password changes use only the private socket and clear Keychain after success", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const directory = await mkdtemp("/tmp/teamup-console-");
+  const endpoint = {port: 1234, token, loginSocket: join(directory, "login.sock")};
+  const forgotten = [];
+  const manager = createDesktopLogin({forget: async (profile) => forgotten.push(profile)}, "profile");
+  const server = http.createServer(async (request, response) => {
+    assert.equal(request.url, "/api/password");
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.authorization, "Bearer " + token);
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    assert.deepEqual(Object.keys(body).sort(), ["current_password", "new_password"]);
+    assert.equal(body.new_password, "new test password");
+    const ok = body.current_password === "old test password";
+    response.writeHead(ok ? 200 : 401, {"Content-Type": "application/json"});
+    response.end(JSON.stringify({state: ok ? "ready" : "wrong_credentials"}));
+  });
+  server.listen(endpoint.loginSocket);
+  await once(server, "listening");
+  t.after(async () => {
+    server.close();
+    await rm(directory, {recursive: true});
+  });
+  const handle = createConsoleHandler(assets, () => endpoint, undefined, manager);
+  assert.equal((await handle(consoleRequest("/api/password", {method: "POST"}))).status, 404);
+  assert.equal(await manager.changePassword(endpoint, "wrong", "new test password"), "wrong_credentials");
+  assert.deepEqual(forgotten, []);
+  assert.equal(await manager.changePassword(endpoint, "old test password", "new test password"), "ready");
+  assert.deepEqual(forgotten, ["profile"]);
+});
+
+for (const success of [true, false]) {
+  test(`a pending restore is ${success ? "discarded after success" : "resumed after failure"}`, {timeout: 5000}, async (t) => {
+    const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+    const directory = await mkdtemp("/tmp/teamup-console-");
+    const endpoint = {port: 1234, token, loginSocket: join(directory, "login.sock")};
+    const events = [];
+    const restored = Promise.withResolvers();
+    const manager = createDesktopLogin({
+      get: async () => { events.push("read"); restored.resolve(); },
+      forget: async () => events.push("forget"),
+    }, "profile");
+    const pending = Promise.withResolvers();
+    const server = http.createServer((request, response) => {
+      response.setHeader("Content-Type", "application/json");
+      if (request.url === "/api/password") {
+        request.resume();
+        pending.resolve(response);
+      } else {
+        response.end(JSON.stringify({state: "sign_in_required", remember_scope: "scope"}));
+      }
+    });
+    server.listen(endpoint.loginSocket);
+    await once(server, "listening");
+    t.after(async () => {
+      server.close();
+      await rm(directory, {recursive: true});
+    });
+    const change = manager.changePassword(endpoint, "old test password", "new test password");
+    const response = await pending.promise;
+    await manager.restore(endpoint);
+    assert.deepEqual(events, []);
+    response.writeHead(success ? 200 : 401);
+    response.end(JSON.stringify({state: success ? "ready" : "wrong_credentials"}));
+    assert.equal(await change, success ? "ready" : "wrong_credentials");
+    if (success) await manager.restore(endpoint);
+    else await restored.promise;
+    assert.deepEqual(events, success ? ["forget"] : ["read"]);
+  });
+}
