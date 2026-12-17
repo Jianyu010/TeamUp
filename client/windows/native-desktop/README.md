@@ -34,6 +34,11 @@ and nested backup directories are not combined. Restart the shell to deliberatel
 select a different Server. New matching profiles and new sessions in existing
 Clients appear on the next successful refresh; no app restart is needed.
 
+The Tasks view is unavailable in this shell until the Client provides a guarded
+owner-wide task union. Task reads and counts fail closed, including when a room
+has multiple source Clients; the shell does not display partial counts or choose
+an arbitrary actor. Other guarded room views remain available.
+
 The Console polls every five seconds and refreshes on focus. An unavailable
 profile cannot supply a selected actor. Room reads and writes always return to
 the selected Client, which retains its own authorization checks. Wake settings

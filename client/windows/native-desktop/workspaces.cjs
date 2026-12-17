@@ -127,6 +127,10 @@ class Workspaces {
 
   async handle(request, target) {
     if (target.pathname === '/api/workspace' && request.method === 'GET') return reply(await this.workspace());
+    // The owner union is sessionless and has no expected-actor guard.
+    if (request.method === 'GET' && ['/api/tasks', '/api/task-count'].includes(target.pathname)) {
+      return failure(503,'unavailable');
+    }
     if (target.pathname === '/api/versions' && request.method === 'GET') return reply(await this.first('/api/versions'));
     if (target.pathname === '/api/login') return request.method === 'GET' ? reply({state:'ready'}) : failure(409,'invalid_request');
     if (target.pathname === '/api/wake-settings') return request.method==='GET' ? reply({state:'unavailable'}) : failure(409,'invalid_request');

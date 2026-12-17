@@ -189,3 +189,51 @@ test('a timed out old inventory cannot overwrite a newer source epoch',async()=>
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal((await workspaces.workspace()).room_history_epoch,fresh.room_history_epoch);
 });
+
+
+test('sessionless task union and counts fail closed for every source state',async()=>{
+  const {workspaces,handler,snapshots,calls,failures}=setup();
+  await workspaces.workspace();
+  for (const change of [
+    ()=>{},
+    ()=>{snapshots.get('worker').sessions=[];snapshots.get('worker').rooms[0].memberships=[];},
+    ()=>{failures.add('worker');},
+  ]) {
+    change();
+    for (const path of ['/api/tasks?room='+ROOM+'&status=finished&order=desc&before=20&limit=10',
+      '/api/task-count?room='+ROOM+'&status=finished']) {
+      const before=calls.length;
+      const response=await handler(request(path));
+      assert.equal(response.status,503);
+      assert.deepEqual(await response.json(),{state:'unavailable'});
+      assert.equal(calls.length,before);
+    }
+  }
+});
+
+
+test('task pane reports unavailable instead of showing an empty task list',async()=>{
+  const {pathToFileURL}=require('node:url');
+  const {resolve}=require('node:path');
+  const {taskPanel}=await import(pathToFileURL(resolve(__dirname,'../../../../client/shared/src/teamup_client/console/console-tasks.js')));
+  const elements=new Map(['task-lanes','task-status','finished-tasks','task-lane-nav'].map(id=>[id,{
+    dataset:{},textContent:'',children:[],addEventListener(){},setAttribute(){},
+    replaceChildren(...children){this.children=children;},
+  }]));
+  const previous=globalThis.document;
+  globalThis.document={getElementById:id=>elements.get(id),activeElement:null};
+  try {
+    const {handler}=setup();
+    const panel=taskPanel({active:()=>true,room:()=>ROOM,readOnly:()=>false,
+      request:async(path,params)=>{
+        const query=new URLSearchParams(Object.entries(params).filter(([,value])=>value!=null));
+        const response=await handler(request(path+'?'+query));
+        if(!response.ok) throw new Error(response.status>=500?'connection':'request');
+        return response.json();
+      },
+    });
+    await panel.refresh({force:true});
+    assert.match(elements.get('task-status').textContent,/tasks are unavailable/i);
+    assert.deepEqual(elements.get('task-lanes').children,[]);
+  } finally {globalThis.document=previous;}
+});
