@@ -47,15 +47,21 @@ const slowDesktopReads = new Set([
   "/api/task-events", "/api/room-archive",
 ]);
 function consoleReadTimeout(workspace, path, action) {
-  return workspace.native_shell === true && !action && slowDesktopReads.has(path) ? 70000 : 21000;
+  return workspace?.native_shell === true && !action && slowDesktopReads.has(path) ? 70000 : 21000;
 }
 function shouldRefreshOnFocus(startupHidden, stageHidden, workspace) {
-  return !startupHidden || (!stageHidden && (workspace.native_shell === true || Boolean(workspace.workspace_poll_supported)));
+  return !startupHidden || (!stageHidden && (workspace?.native_shell === true || Boolean(workspace?.workspace_poll_supported)));
+}
+function sameWorkspaceHistory(previous, incoming) {
+  return previous?.room_history_epoch === incoming?.room_history_epoch;
+}
+function workspaceHistoryChanged(previous, incoming) {
+  return Boolean(previous?.room_history_epoch) && !sameWorkspaceHistory(previous, incoming);
 }
 const transcriptCatchUpDelay = 250;
 const noGrantMaxViewAgeMs = 15 * 60 * 1000;
 const desktop = location.protocol === "teamup:";
-const warmRooms = () => desktop && state.workspace.room_previews_supported === true;
+const warmRooms = () => desktop && state.workspace?.room_previews_supported === true;
 const roomViews = new RoomViewCache();
 const deniedPreviews = new Map();
 const olderTranscript = new OlderTranscriptRead((cursor) => readScopedHistory(cursor));
@@ -1713,7 +1719,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     else renderWorkspace();
     return;
   }
-  if (state.page === "room" && state.workspace.room_history_epoch === snapshot.room_history_epoch &&
+  if (state.page === "room" && sameWorkspaceHistory(state.workspace, snapshot) &&
       isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
     const previousJoin = activeRoom()?.memberships.find((item) => item.session === state.reader);
     if (previousJoin) {
@@ -1737,7 +1743,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   const oldBoard = previousRoom?.memberships.find((item) => item.session === oldReader);
   const previousTaskScope = taskReadScope(previousRoom);
   const usedWarmRooms = warmRooms();
-  if (state.workspace.room_history_epoch && state.workspace.room_history_epoch !== snapshot.room_history_epoch) {
+  if (workspaceHistoryChanged(state.workspace, snapshot)) {
     clearCachedViews();
   }
   state.workspace = snapshot;
@@ -2117,7 +2123,7 @@ async function refresh({poll = false} = {}) {
       if (managedConnection?.state === "setup_required") return;
     }
     if (signOutReason) return;
-    const params = poll && state.workspace.workspace_poll_supported ? {poll: "1"} : undefined;
+    const params = poll && state.workspace?.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
       clientStartup.hidden = true;

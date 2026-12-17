@@ -7,11 +7,22 @@ const vm=require('node:vm');
 test('only advertised native shell changes read deadlines and focus refresh',()=>{
   const source=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/console.js'),'utf8');
   const snippet=source.slice(source.indexOf('const slowDesktopReads ='),source.indexOf('const transcriptCatchUpDelay ='));
-  const {timeout,focus}=vm.runInNewContext(snippet+';({timeout:consoleReadTimeout,focus:shouldRefreshOnFocus})');
-  for (const workspace of [{}, {workspace_poll_supported:true}]) {
+  const {timeout,focus,sameEpoch,changedEpoch}=vm.runInNewContext(snippet+
+    ';({timeout:consoleReadTimeout,focus:shouldRefreshOnFocus,sameEpoch:sameWorkspaceHistory,changedEpoch:workspaceHistoryChanged})');
+  for (const workspace of [undefined, null, {}, {sessions:[],rooms:[]}, {workspace_poll_supported:true}]) {
     assert.equal(timeout(workspace,'/api/room',null),21000);
     assert.equal(timeout(workspace,'/api/room',{body:{}}),21000);
   }
+  for (const workspace of [undefined, null, {}, {sessions:[],rooms:[]}]) {
+    assert.equal(focus(false,true,workspace),true);
+    assert.equal(focus(true,false,workspace),false);
+    assert.equal(changedEpoch(workspace,{room_history_epoch:'new'}),false);
+  }
+  assert.equal(sameEpoch(null,{}),true);
+  assert.equal(sameEpoch(null,{room_history_epoch:'new'}),false);
+  assert.equal(changedEpoch({room_history_epoch:'old'},{room_history_epoch:'old'}),false);
+  assert.equal(changedEpoch({room_history_epoch:'old'},{room_history_epoch:'new'}),true);
+  assert.equal(changedEpoch({room_history_epoch:'old'},null),true);
   assert.equal(timeout({native_shell:true},'/api/room',null),70000);
   assert.equal(timeout({native_shell:true},'/api/team',null),21000);
   assert.equal(focus(true,false,{}),false);
@@ -51,4 +62,19 @@ test('native startup hides unsupported Settings but keeps versions and connectio
     assert.equal(calls.filter(item=>item==='refresh').length,1);
     if (desktop) assert.equal(calls[0],'connecting');
   }
+});
+
+
+test('empty startup Workspace keeps preview and poll capabilities disabled',()=>{
+  const source=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/console.js'),'utf8');
+  assert.match(source,/workspace:\s*\{sessions:\s*\[\],\s*rooms:\s*\[\]\}/);
+  const warm=source.match(/const warmRooms = .*?;/)?.[0];
+  const poll=source.match(/const params = poll && .*?;/)?.[0];
+  assert.ok(warm && poll);
+  for(const workspace of [undefined,null,{}, {sessions:[],rooms:[]}]) {
+    assert.equal(vm.runInNewContext(warm+';warmRooms()', {desktop:true,state:{workspace}}),false);
+    assert.equal(vm.runInNewContext(poll+';params', {poll:true,state:{workspace}}),undefined);
+  }
+  assert.equal(vm.runInNewContext(warm+';warmRooms()', {desktop:true,state:{workspace:{room_previews_supported:true}}}),true);
+  assert.equal(vm.runInNewContext(poll+';params.poll', {poll:true,state:{workspace:{workspace_poll_supported:true}}}),'1');
 });
