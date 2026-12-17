@@ -458,3 +458,12 @@ def test_restart_after_interrupted_add_probe_finishes_unsubmitted_reservation(tm
         )
         assert notices.dispatch_slot("thread") is None
         assert actions == ["reserve", "finish"]
+
+
+def test_ordered_one_shot_batch_preserves_global_event_order():
+    builder = _wake_batch.BatchBuilder(ordered=True)
+    for item in (mention(1, 'A', 1), mention(2, 'B', 1), mention(3, 'A', 1)):
+        assert builder.append(item)
+    batch = builder.build()
+    assert batch.event_ids == (1, 2, 3)
+    assert batch.text.index('Event: 1,') < batch.text.index('Event: 2,') < batch.text.index('Event: 3,')

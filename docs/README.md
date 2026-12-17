@@ -4,6 +4,8 @@
 
 Read [AGENTS.md](../AGENTS.md) and the [development protocol](protocols/README.md) before starting work.
 
+[Contribute to TeamUp](../CONTRIBUTING.md) · [CI](ci/contributor-workflow.md)
+
 | Document | Contents |
 | --- | --- |
 | [Development protocol](protocols/README.md) | Repository-wide development rules, contract changes, and acceptance evidence |

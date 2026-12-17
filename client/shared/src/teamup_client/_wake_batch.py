@@ -75,7 +75,10 @@ class WakeBatch:
 
 
 class BatchBuilder:
-    def __init__(self) -> None:
+    def __init__(self, *, ordered: bool = False) -> None:
+        self.ordered = ordered
+        self._ordered_groups: list[_RoomGroup] = []
+        self._last_key: tuple[str, int] | None = None
         self.groups: dict[tuple[str, int], _RoomGroup] = {}
         self.event_ids: list[int] = []
         self.size = len(_HEADER.encode())
@@ -85,7 +88,7 @@ class BatchBuilder:
         if self.full:
             return False
         key = (mention.room_id, mention.board_version)
-        previous = self.groups.get(key)
+        previous = (self._ordered_groups[-1] if self._last_key == key else None) if self.ordered else self.groups.get(key)
         entry = mention.entry()
         if previous is None:
             group = _RoomGroup(
@@ -108,7 +111,12 @@ class BatchBuilder:
             return False
         if previous is not None:
             group.entries.append(entry)
-        self.groups[key] = group
+        if self.ordered:
+            if previous is None:
+                self._ordered_groups.append(group)
+            self._last_key = key
+        else:
+            self.groups[key] = group
         self.event_ids.append(mention.event_id)
         self.size = size
         self.full = len(self.event_ids) == MAX_MENTIONS or size >= MAX_BYTES
@@ -117,6 +125,6 @@ class BatchBuilder:
     def build(self) -> WakeBatch:
         return WakeBatch(
             tuple(self.event_ids),
-            _HEADER + "".join(group.render() for group in self.groups.values()),
+            _HEADER + "".join(group.render() for group in (self._ordered_groups if self.ordered else self.groups.values())),
             self.full,
         )

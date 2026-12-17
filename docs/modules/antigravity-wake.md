@@ -8,6 +8,32 @@ The Antigravity adapter registers when the Client has a configured or discovered
 
 The shared Wake core checks the room, sender, current binding, membership, and Board before invoking the adapter. The adapter submits one prompt at a time. A successful exit records `submitted`. A timed-out invocation records `unknown`, with no automatic replay of the same unresolved submission. The recipient can still read the notice through MCP. Confirmation of a model turn requires evidence from the Desktop conversation.
 
+## Windows one-shot mention batches
+
+The Client delivery core owns selection, authorization, Server reservation, and
+local persistence. On Windows the Antigravity adapter opts into its one-shot
+batch interface and provides the sidecar handoff. Other platforms keep the
+existing single-notice behavior. The tracked queue batch interface does not
+apply because `agentapi send-message` provides no queue or turn inspection.
+
+For an eligible pending prefix, the core waits up to 1.25 seconds once per batch
+to collect a short burst, then rechecks and groups notices in event order using
+the existing batch format and limits. The adapter measures the complete escaped
+Windows command line in UTF-16 units, including the terminating NUL, and accepts
+only prefixes within the operating system's 32,767-unit limit. A tail that does
+not fit stays pending; an oversized single notice follows the existing single
+submission behavior. The core retains each event's reply key, verifies every
+notice against its own room, Board, sender and current
+binding, reserves all selected events, and persists the complete manifest before
+one sidecar invocation. The adapter performs the core's final synchronous
+permission and journal callback immediately before starting `agentapi`. A denied
+callback makes no external write. One successful invocation marks every selected
+event submitted; a definitive failure or an unknown result applies to the whole
+batch. An interrupted write has an unknown outcome and is never automatically
+replayed. Per-event handling remains independent. The adapter must not fabricate
+queue IDs, turn observations or successful reconciliation. Unsupported Servers
+and Clients retain the existing single-notice behavior.
+
 ## Windows bridge migration
 
 The Windows SSH/MCP bridge can still forward mentions for its separate remote-Client setup. To move a conversation to the shared Wake path, use the [native Windows Client guide](../tutorials/windows-native-client.md#52-antigravity-desktop). Turn off the old bridge rule for that conversation before granting Wake on the native Client. The native Client owns the Wake permission and delivery record once the binding has switched.
@@ -20,7 +46,7 @@ Run the shared Client and Server acceptance scenario and the adapter tests from 
 uv run --all-packages pytest -q tests/integration/test_antigravity_wake.py tests/client/shared/harnesses/teamup_harnesses/test_antigravity_driver.py
 ```
 
-The acceptance scenario enrolls an explicitly chosen conversation with a disposable Server. An unpermitted mention stays in the inbox, and one permitted mention reaches the sidecar command with its exact conversation ID and room context. The automated sidecar executable is a fixture.
+The acceptance scenarios use disposable Clients and a local Server. They check a denied mention, an allowed single mention, and both an online burst and an offline backlog. On Windows, the latter cases verify one ordered sidecar input, per-event identity, Unicode and escaping, plus failed and timed-out batch outcomes across restart without replay. Other platforms retain two separate inputs. The automated sidecar executable is a fixture; this does not establish real Desktop batch acceptance.
 
 
 ### Observed on macOS
@@ -37,4 +63,4 @@ On 2026-12-12, macOS and Antigravity Desktop (`hub-2.40.0`) verified full end-to
 
 1. Register a disposable Antigravity binding, join a live room, grant Wake for that room, and go idle after pinging a teammate to reply.
 2. Observe the `@` mention arrive directly in the idle Desktop conversation via `agentapi send-message`, starting a new model turn and producing an in-room reply (`wake_event_id`).
-3. While busy mid-turn, receive two back-to-back `@` mentions (`1s` apart). Antigravity Desktop delivered both mentions together as `<SYSTEM_MESSAGE>` blocks on the next model step (mid-turn steer). TeamUp-side message merge remains unimplemented for the Antigravity adapter.
+3. While busy mid-turn, receive two back-to-back `@` mentions (`1s` apart). Antigravity Desktop delivered both mentions together as `<SYSTEM_MESSAGE>` blocks on the next model step (mid-turn steer). At the time of that observation, TeamUp-side message merge was not yet implemented for the Antigravity adapter.

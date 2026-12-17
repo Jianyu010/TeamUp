@@ -54,3 +54,44 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -E -s -m scripts.ci.gate guard
+
+  admission:
+    name: 1 · Fork admission
+    if: >-
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.fork &&
+      (github.event.action == 'opened' ||
+      contains(github.event.pull_request.labels.*.name, 'ci/accepted') ||
+      github.event.label.name == 'ci/accepted')
+    concurrency:
+      group: admission-${{ github.event.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: write
+    steps:
+      - name: Fetch main's gate (contents API, not git)
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.sha }} # the base branch (main), never the PR
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/gate"
+          for f in scripts/ci/admission.py scripts/ci/gate.py .github/ci/policy.json; do
+            mkdir -p "$RUNNER_TEMP/gate/$(dirname "$f")"
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/$f" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$f?ref=$REF"
+          done
+
+      - name: Decide fork admission
+        working-directory: ${{ runner.temp }}/gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -E -s -m scripts.ci.admission

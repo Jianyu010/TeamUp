@@ -1,4 +1,5 @@
 import asyncio
+import sys
 
 import pytest
 from teamup_client.ipc import ClientError
@@ -231,6 +232,7 @@ async def observe(previews, predicate):
     return batch
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
 def test_preview_route_is_private_authorized_and_checks_workspace(tmp_path):
     import httpx
     from teamup_client._console import serve_console

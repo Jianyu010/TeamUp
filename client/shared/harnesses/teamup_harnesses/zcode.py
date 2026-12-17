@@ -170,6 +170,29 @@ async def submit_zcode(state_path, address, token, text, *, permitted=None):
     return None
 
 
+class WindowsZcodeDriver:
+    """Submit one ordered prefix with an admission receipt, without turn tracking."""
+
+    one_shot_batch_available = True
+
+    def __init__(self, state_path: str):
+        self._state_path = state_path
+
+    def batch_fits(self, address: str, text: str) -> bool:
+        if not isinstance(address, str) or len(address) > 128 or not ZCODE_SESSION.fullmatch(address):
+            return False
+        if not isinstance(text, str) or not text.strip():
+            return False
+        try:
+            units = len(text.encode("utf-16-le")) // 2
+            payload = json.dumps({"sessionId": address, "text": text, "requestId": "0" * 64}).encode("utf-8")
+        except (UnicodeError, ValueError):
+            return False
+        return units <= 256 * 1024 and len(payload) <= 1024 * 1024
+
+    async def __call__(self, address, token, text, *, permitted=None):
+        return await submit_zcode(self._state_path, address, token, text, permitted=permitted)
+
 def zcode_driver(state_path: str) -> WakeDriver | None:
     if not state_path:
         return None
@@ -177,4 +200,6 @@ def zcode_driver(state_path: str) -> WakeDriver | None:
         _zcode_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, RecursionError):
         return None
+    if sys.platform == "win32":
+        return WindowsZcodeDriver(state_path)
     return partial(submit_zcode, state_path)

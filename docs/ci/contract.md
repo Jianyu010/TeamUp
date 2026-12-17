@@ -2,6 +2,51 @@
 
 This page defines the interface shared by the nightly scenarios, performance benchmarks, weekly agent end-to-end tests, dashboards, and release scripts. Update this contract before changing a field, path, or command used by any of them.
 
+## External CI admission
+
+The base repository owns admission. Applying `ci/accepted` as admin or
+maintainer to an open fork PR targeting main grants up to eight CI runs
+(including the initial run) over seven days for that PR, author, fork,
+branch and exact file set. The trusted label event records a digest in a
+bot commit status. A bot comment points to the original revision. Recheck
+the actor's live role, the latest label event and the digest before each
+approval. A hold pauses new approvals. Removing the label revokes future
+approvals. Reapply after a scope change, retarget, reopen or expiration.
+
+Only the current native pull_request run of pr.yml for the approved head
+and current base can be approved. Validate its workflow identity and
+unchanged workflow tree. Refuse ambiguous, oversized, sensitive or incomplete
+diffs. Never execute a fork checkout in the controller. GitHub runs admitted
+jobs on hosted runners under fork restrictions. A revocation cannot recall
+a run already approved. The merge worker still requires a fresh maintainer
+decision via ready. Existing manual workflow approvals remain available.
+
+## Final outside evidence
+
+The merge worker validates the final ready actor's live maintainer role
+and the GitHub Actions bot as status publisher for outside PRs. On the
+admitted route require all jobs from a single successful native pr.yml
+run belonging to the PR, fork, branch, head and live main revision. If
+main moves, push a new revision for fresh CI and request final review
+again. The controller also checks live main before granting a pending run.
+Manual workflow triage remains available for PRs outside admission.
+
+## Advisory fork review
+
+After native CI succeeds, the merge queue may send the admitted public patch
+as inert JSON to the private worker's existing text-only chat endpoint
+(wire kind `label`). Never send credentials, run PR code, invoke the agent
+review executable or grant tools to that model. Limit input to complete
+text patches fitting the dispatch budget. Each review is tied to one PR,
+base and head. Revalidate admission before publishing. Only bounded text
+findings at P0, P1 or P2 may be displayed. An invalid response or missing
+evidence requires manual review. No output grants merge authority.
+
+During rollout the merge worker requires final `ready` on every outside
+head. Record routine documentation candidates separately from code changes.
+Promotion to unattended merging requires real fork evidence of admission,
+revocation, findings, and final checks against current main.
+
 ## Directory layout
 
 ```text
@@ -226,3 +271,10 @@ Release CI owns [`releases/v1.json`](https://jianyu010.github.io/TeamUp/releases
 ## Hosted-runner rollout
 
 See [TeamUp Actions runner cutover](hosted-runner-cutover.md) for the trust boundary and rollout order. The eleven CI check names and the `merge-gate` status remain stable. The Weekly workflow publishes the existing schema 1 summary. Its report combines two separate artifacts, the real-agent `agents.json` and the model-free `perf.json`. A missing artifact or failed lane fails the weekly verdict. A successful lane's artifact can be reused when GitHub reruns only the failed lane. The private model worker owns weekly real-agent execution, review payloads, and model suggestions for issue labels. Public workflows remain responsible for publishing reviews, labels, and verdicts.
+
+## Local contributor checks
+
+From a frozen workspace, run `uv run --no-sync python -m scripts.ci.check`.
+The default runs Ruff, mypy and the boundary suite. `--full` adds the
+model-free PR pytest suites. Each command stops on failure and returns its
+exit code. Hosted workflow, secret scanning and dependency checks remain authoritative.

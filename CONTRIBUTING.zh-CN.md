@@ -1,0 +1,17 @@
+# 参与 TeamUp 开发
+
+[English](CONTRIBUTING.md)
+
+欢迎提交复现步骤、文档修正、测试或代码。先在 [议题列表](https://github.com/Jianyu010/TeamUp/issues) 搜索相似问题，可从 `good first issue` 或 `help wanted` 开始。认领前请留言，避免重复开发。大型功能请先讨论范围，接口变更需先与提供方和调用方达成一致。
+
+阅读 [开发约定](AGENTS.md) 和 [开发协议](docs/protocols/README.md)。派生仓库，从最新的 main 创建分支。在仓库根目录使用 Python 3.12 和 uv 运行以下命令。
+
+```sh
+uv sync --frozen --all-packages
+uv run --no-sync python -m scripts.ci.check
+uv run --no-sync python -m scripts.ci.check --full
+```
+
+第二条命令检查代码风格、类型和依赖边界。第三条增加耗时较长的测试。另请运行相关平台的测试。提交前请检查智能体生成的改动，同步更新双语指南。
+
+每个 PR 聚焦一个问题，正文用 `Refs #123` 关联真实议题，说明验证步骤和未测项。[了解 CI 流程](docs/ci/contributor-workflow.zh-CN.md)。请遵守[社区规范](CODE_OF_CONDUCT.md)，[私下报告漏洞](SECURITY.md)。

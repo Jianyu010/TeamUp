@@ -126,6 +126,23 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
 
 ---
 
+### One window for multiple native Clients
+
+To view several existing local Client profiles together, use the [native Windows desktop shell](../../client/windows/native-desktop/README.md). Start each Client as above, then run:
+
+```powershell
+cd client/windows/native-desktop
+npm ci
+$env:TEAMUP_DESKTOP_CLIENT = (Get-Command teamup-client.exe).Source
+npm start
+```
+
+The default profile directory is `%LOCALAPPDATA%/TeamUp`. The shell discovers `client.json` at its root and in each immediate subdirectory. Each Client needs its own IPC socket. New profiles and newly approved sessions appear on the next successful refresh. The Console polls every five seconds and refreshes on focus.
+
+Sessions using the same Server transport share a window and keep their own identities and permissions. Sign in, approve and register new sessions through their Client's normal owner flow. WSL sessions do not automatically become native Windows sessions.
+
+---
+
 ## 5. Desktop Harness Setup & Automatic `@` Wake Delivery
 
 ### 5.1 Codex Desktop

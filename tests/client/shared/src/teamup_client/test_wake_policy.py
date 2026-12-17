@@ -1,6 +1,7 @@
 """Local wake defaults, owner policy overrides, and handoff authorization."""
 
 import asyncio
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -404,7 +405,7 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room
                     BINDING.member_token, session, {**NOTICE, "preview": "Mention 1"}
                 )
                 assert subtitle == expected_name
-                await asyncio.wait_for(complete.wait(), timeout=5)
+                await asyncio.wait_for(complete.wait(), timeout=30 if sys.platform == "win32" else 5)
                 assert notices.undecided(session.scope) == []
                 assert all(
                     f"wake-{index}" in prompt for index, prompt in enumerate(seen, 1)

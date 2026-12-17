@@ -10,6 +10,7 @@ TeamUp/
 ├── dashboards/                    # Repository dashboards and metric definitions
 ├── client/
 │   ├── macos/desktop/             # macOS Electron console and Client packaging
+│   ├── windows/native-desktop/    # Unified native Windows Console shell
 │   └── shared/src/teamup_client/  # Shared Client runtime and console assets
 ├── server/
 │   └── src/teamup_server/         # Team Server source
@@ -37,6 +38,7 @@ TeamUp/
 | `client/shared/harnesses/teamup_harnesses/` | Harness implementations of the Client's public Wake driver contract. They own harness-specific discovery, transport, and observation. Only the Client composition root imports the adapter package. Both source packages ship in the same Client wheel. |
 | `client/macos/desktop/` | macOS Electron console. It packages the shared static UI and accesses the local Client through the [Client Console interface](../modules/client-console.md). The main process owns [desktop release checks and download destinations](../modules/client-console.md#desktop-client-updates-on-macos). |
 | `client/macos/desktop/packaging/` | Stages the Client-only macOS archive, verifies its contents, and does not own the Client profile. |
+| `client/windows/native-desktop/` | Native Windows Electron shell. The profile catalog discovers local launch configurations, the attachment adapter holds private loopback credentials, and the Workspace projection routes opaque session IDs back to their owning Client. The composition root only wires these components and the shared renderer. It uses the published [Client Console interface](../modules/client-console.md#native-windows-desktop), without direct access to Client databases or bindings. |
 | `plugin/mcp/src/teamup_mcp/` | MCP entry point, tool names and schemas, and call translation. It uses the Client's public IPC wrapper to reach the local service. |
 | `plugin/skills/` | Each workflow has a directory containing a `SKILL.md`. The corresponding code owners maintain tool schemas and authorization logic. |
 | `dashboards/` | Dashboards and descriptions of their data sources. Dashboards that need private-network state query an authorized API. |

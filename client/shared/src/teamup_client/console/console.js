@@ -42,10 +42,27 @@ const state = {
   connected: false,
 };
 const refreshInterval = 5000;
+const slowDesktopReads = new Set([
+  "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
+  "/api/task-events", "/api/room-archive", "/api/retired",
+]);
+function consoleReadTimeout(workspace, path, action) {
+  return workspace?.native_shell === true && !action && slowDesktopReads.has(path) ? 70000 : 21000;
+}
+function shouldRefreshOnFocus(startupHidden, stageHidden, workspace) {
+  return !startupHidden || (!stageHidden && (workspace?.native_shell === true || Boolean(workspace?.workspace_poll_supported)));
+}
+function sameWorkspaceHistory(previous, incoming) {
+  return previous != null && incoming != null && previous.room_history_epoch === incoming.room_history_epoch;
+}
+function workspaceHistoryChanged(previous, incoming) {
+  return previous != null && !sameWorkspaceHistory(previous, incoming) &&
+    (previous.room_history_epoch != null || incoming?.room_history_epoch != null);
+}
 const transcriptCatchUpDelay = 250;
 const noGrantMaxViewAgeMs = 15 * 60 * 1000;
 const desktop = location.protocol === "teamup:";
-const warmRooms = () => desktop && state.workspace.room_previews_supported === true;
+const warmRooms = () => desktop && state.workspace?.room_previews_supported === true;
 const roomViews = new RoomViewCache();
 const deniedPreviews = new Map();
 const olderTranscript = new OlderTranscriptRead((cursor) => readScopedHistory(cursor));
@@ -112,7 +129,8 @@ async function read(path, params, action) {
       },
       body: action?.body ? JSON.stringify(action.body) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(action?.timeout ?? 21000),
+      signal: AbortSignal.timeout(action?.timeout ??
+        consoleReadTimeout(state.workspace, path, action)),
     });
     result = await response.json();
   } catch {
@@ -175,6 +193,21 @@ const maintenanceNotice = maintenanceNoticePanel({
   dialog: get("maintenance-notice-dialog"),
   dismiss: get("dismiss-maintenance-notice"),
 });
+
+function supports(capability) {
+  return !state.workspace.capabilities || state.workspace.capabilities.includes(capability);
+}
+
+function renderCapabilities() {
+  for (const [id, capability] of [
+    ["tasks-tab", "tasks"], ["focus-tab", "focused_rooms"], ["room-settings-btn", "room_settings"],
+    ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
+  ]) get(id).hidden = !supports(capability);
+  get("server-version").parentElement.hidden = !supports("server_version");
+  const note = get("workspace-capabilities");
+  note.textContent = state.workspace.capability_notice ?? "";
+  note.hidden = !note.textContent;
+}
 
 function activeRoom() {
   return state.workspace.rooms.find((room) => room.id === state.room);
@@ -837,6 +870,7 @@ function closeMovedSessionMenu() {
 }
 
 function openSessionMenu(event) {
+  if (!supports("retirement")) return;
   const trigger = event.target.closest("button[data-session]");
   if (!trigger || state.page !== "workspace" || stage.hidden) return;
   const session = sessionFor(trigger.dataset.session);
@@ -921,7 +955,7 @@ function renderWorkspace() {
     const name = namesBySession.get(session.id);
     name.view.title = name.label;
     const button = card(name.view, label);
-    if (session.state === "ready") {
+    if (session.state === "ready" && supports("retirement")) {
       button.classList.add("session-ready");
       button.dataset.label = name.label;
       button.setAttribute("aria-controls", sessionMenu.id);
@@ -1092,7 +1126,7 @@ function renderRoomHeader() {
   renderSessionChoices(focusChooser, joined, state.focusActor, "No available session");
   const membership = room.memberships.find((item) => item.session === state.reader);
   get("room-heading").textContent = displayName;
-  get("room-heading").hidden = Boolean(membership);
+  get("room-heading").hidden = Boolean(membership) && supports("board");
   // Keyed to current authority: the leader, or an acting deputy while the leader is away.
   get("archive-room").hidden = !roomAuthority(room);
   renderLeadershipHeader(get("room-leadership"), room, (id) =>
@@ -1104,11 +1138,11 @@ function renderRoomHeader() {
     membership_id: entry.membership_id,
   }));
   const preferredBoardSession = roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
-  boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
+  if (supports("board")) boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
     : "Room history starts when you join.";
-  get("room-preview").textContent = membership ? "" : (
+  get("room-preview").textContent = membership ? "" : !supports("board") ? "Register a session through TeamUp MCP to read this room." : (
     isPrivate
       ? "Invitation required. " + history
       : "Copy the room ID to join through your agent. " + history
@@ -1678,6 +1712,8 @@ async function refreshVersions() {
 }
 
 function applyWorkspace(snapshot, {revalidate = false, background = false} = {}) {
+  const previousWorkspace = state.workspace;
+  state.workspace ??= {sessions: [], rooms: []};
   let taskRead;
   if (snapshotAuthority(snapshot) !== "authorized") {
     clearCachedViews();
@@ -1686,7 +1722,8 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     else renderWorkspace();
     return;
   }
-  if (state.page === "room" && isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
+  if (state.page === "room" && sameWorkspaceHistory(previousWorkspace, snapshot) &&
+      isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
     const previousJoin = activeRoom()?.memberships.find((item) => item.session === state.reader);
     if (previousJoin) {
       snapshot = {
@@ -1709,10 +1746,11 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   const oldBoard = previousRoom?.memberships.find((item) => item.session === oldReader);
   const previousTaskScope = taskReadScope(previousRoom);
   const usedWarmRooms = warmRooms();
-  if (state.workspace.room_history_epoch && state.workspace.room_history_epoch !== snapshot.room_history_epoch) {
+  if (workspaceHistoryChanged(previousWorkspace, snapshot)) {
     clearCachedViews();
   }
   state.workspace = snapshot;
+  renderCapabilities();
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();
   leadership.observe(snapshot);
@@ -2076,7 +2114,6 @@ get("connection-disconnect").addEventListener("click", () => changeConnection("d
 get("connection-reconnect").addEventListener("click", () => changeConnection("connected"));
 
 async function refresh({poll = false} = {}) {
-  if (!get("external-room").hidden) return;
   clearTimeout(workspaceTimer);
   if (changingConnection || (!clientStartup.hidden && document.hidden)) return;
   const request = ++workspaceRequest;
@@ -2089,7 +2126,7 @@ async function refresh({poll = false} = {}) {
       if (managedConnection?.state === "setup_required") return;
     }
     if (signOutReason) return;
-    const params = poll && state.workspace.workspace_poll_supported ? {poll: "1"} : undefined;
+    const params = poll && state.workspace?.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
       clientStartup.hidden = true;
@@ -2320,7 +2357,7 @@ get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDra
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (!clientStartup.hidden || (!stage.hidden && state.workspace.workspace_poll_supported)) refresh();
+  if (shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;
@@ -2425,7 +2462,9 @@ if (desktop) startDesktopUpdates();
 if (desktop || key) {
   if (desktop) {
     showConnection({connection: "connecting"});
-    startSettings().then(external => { if (!external) refresh(); });
+    if (location.hash === "#no-host-settings") get("versions").hidden = false;
+    else startSettings();
+    refresh();
   } else refresh();
 } else {
   setConnection("Open the URL printed by TeamUp Client", false);

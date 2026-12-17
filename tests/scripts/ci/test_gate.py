@@ -258,6 +258,7 @@ def _event(
         "sender": {"login": "someone"},
         "pull_request": {
             "number": 7,
+            "author_association": "OWNER",
             "head": {"sha": SHA},
             "labels": [{"name": n} for n in labels],
         },
