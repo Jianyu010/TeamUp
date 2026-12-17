@@ -27,6 +27,14 @@ receive advisory review under the same scope and evidence checks. Admission
 and advisory review need pull request write access to publish PR comments.
 The comment points to evidence and grants no permission on its own.
 
+GitHub may use the PR title instead of the workflow run name until a fork
+run starts. For a pending approval require an exact workflow, event, source
+repository, branch and head match. Check that the branch identifies exactly
+one PR across open and closed PRs, that it has never changed target, that the
+run was created during the PR, and that the fork and merge workflow trees
+match main. A title alone never identifies a run. After startup require the
+canonical PR number and base SHA in the run name for review and merge.
+
 ## Final outside evidence
 
 The merge worker validates the final ready actor's live maintainer role
