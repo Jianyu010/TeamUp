@@ -107,6 +107,11 @@ class SessionLifecycle:
                 raise self.bindings.member_changed_error()
             return self.retirement_receipt(retired)
         if pending := self.bindings.pending_retirements.get(session.identity):
+            if expected_actor.get() is not None and (
+                pending[0] is not session or not isinstance(pending[1].get("member_id"), str)
+                or pending[1]["member_id"].lower() != session.member_id
+            ):
+                raise ClientError("member_identity_changed", "Local actor changed")
             return self.bindings.archive_session(session, pending[1])
         if session.retirement_generation is not None:
             try:

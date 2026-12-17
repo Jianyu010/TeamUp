@@ -44,6 +44,7 @@ from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
 from .ipc import ClientError
 
+REJECT_DRAIN_SECONDS = 1
 CONSOLE_REQUEST_SECONDS = 18
 ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
 ROOM_READ_PATHS = {
@@ -115,6 +116,7 @@ class ConsoleSession:
         self._history_epoch = secrets.token_hex(16)
         self._native_generation = None
         self._native_generation_seen = False
+        self._native_candidate = None
         self._native_workspace_lock = asyncio.Lock()
         self._needs_reauthentication = False
         self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
@@ -788,11 +790,16 @@ class ConsoleSession:
 
     async def native_workspace(self, reader, deadline):
         async with self._native_workspace_lock:
-            snapshot = await reader.live_workspace(directory_deadline=deadline)
-            candidate = next(((m["session"], room["id"]) for room in snapshot.get("rooms", [])
-                              for m in room.get("memberships", []) if m.get("session")), None)
-            if candidate is not None:
+            deadline = asyncio.get_running_loop().time() + CONSOLE_REQUEST_SECONDS - WORKSPACE_RESPONSE_RESERVE_SECONDS
+            candidate = self._native_candidate
+            for attempt in range(2):
                 try:
+                    if candidate is None:
+                        discovery = await reader.live_workspace(directory_deadline=deadline)
+                        candidate = next(((m["session"], room["id"]) for room in discovery.get("rooms", [])
+                                          for m in room.get("memberships", []) if m.get("session")), None)
+                        if candidate is None:
+                            return {**discovery, "room_history_epoch": self._history_epoch}
                     generation = await reader.room_preview_generation(*candidate)
                     if generation is None:
                         return {"state": "unavailable"}
@@ -800,12 +807,20 @@ class ConsoleSession:
                     if await reader.room_preview_generation(*candidate) != generation:
                         return {"state": "unavailable"}
                 except (ClientError, OSError):
+                    self._native_candidate = None
+                    if attempt == 0:
+                        candidate = None
+                        continue
                     return {"state": "unavailable"}
                 if self._native_generation_seen and generation != self._native_generation:
                     self._history_epoch = secrets.token_hex(16)
                 self._native_generation = generation
                 self._native_generation_seen = True
-            return {**snapshot, "room_history_epoch": self._history_epoch}
+                scopes = {(m["session"], room["id"]) for room in snapshot.get("rooms", [])
+                          for m in room.get("memberships", []) if m.get("session")}
+                self._native_candidate = candidate if candidate in scopes else None
+                return {**snapshot, "room_history_epoch": self._history_epoch}
+            return {"state": "unavailable"}
 
     async def maintenance_notice(self, reader):
         if reader is None or reader is not self.reader:
@@ -941,6 +956,7 @@ class Handler(BaseHTTPRequestHandler):
         self._reader = session.reader
         self._secret = secret
         self._body_consumed = False
+        self._rejected_body_incomplete = False
         super().__init__(*args, **kwargs)
 
     def log_message(self, *_args):
@@ -954,6 +970,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if self._rejected_body_incomplete:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("Referrer-Policy", "no-referrer")
@@ -969,13 +987,32 @@ class Handler(BaseHTTPRequestHandler):
         # Closing a Windows socket with unread request bytes can reset the
         # connection before the client receives the rejection response.
         if self.command == "POST" and not self._body_consumed:
+            original_timeout = self.connection.gettimeout()
+            incomplete = False
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not self.headers.get("Transfer-Encoding") and 0 <= length <= REQUEST_LIMIT:
-                    self.rfile.read(length)
+                if self.headers.get("Transfer-Encoding") or not 0 <= length <= REQUEST_LIMIT:
+                    self.close_connection = incomplete = True
+                else:
+                    deadline = monotonic() + REJECT_DRAIN_SECONDS
+                    while length:
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            self.close_connection = incomplete = True
+                            break
+                        self.connection.settimeout(remaining)
+                        chunk = self.rfile.read1(min(length, 8192))
+                        if not chunk:
+                            self.close_connection = incomplete = True
+                            break
+                        length -= len(chunk)
             except (ValueError, OSError):
-                pass
-            self._body_consumed = True
+                self.close_connection = incomplete = True
+            finally:
+                if incomplete:
+                    self._rejected_body_incomplete = True
+                self.connection.settimeout(original_timeout)
+                self._body_consumed = True
         self._respond(
             status, "application/json; charset=utf-8", json.dumps(document).encode()
         )
@@ -1532,13 +1569,23 @@ class Handler(BaseHTTPRequestHandler):
             async def guarded():
                 try:
                     session = self._reader._current(identity)
-                    retired = urlsplit(self.path).path == "/api/retired"
-                    if retired:
+                    path = urlsplit(self.path).path
+                    retired = path == "/api/retired"
+                    retired_action = path == "/api/sessions/retire" and session is None
+                    if retired or retired_action:
                         entries = self._reader._lifecycle.console_retired_sessions() if self._reader._lifecycle else []
-                        if not any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
+                        if any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
+                            scope = (identity, member, None, None)
+                        elif retired_action:
+                            lookup = getattr(self._reader._lifecycle, "console_pending_retirement_binding", None)
+                            pending_binding = lookup(identity) if lookup is not None else None
+                            if pending_binding is None or pending_binding[0] != member:
+                                operation.close()
+                                return {"state": "member_identity_changed"}
+                            scope = (identity, *pending_binding)
+                        else:
                             operation.close()
                             return {"state": "member_identity_changed"}
-                        scope = (identity, member, None, None)
                     else:
                         if session is None or session.member_id != member:
                             operation.close()

@@ -439,6 +439,18 @@ class Coordinator:
     def console_retired_sessions(self) -> list[dict]:
         return self.lifecycle.console_retired_sessions()
 
+    def console_pending_retirement_binding(self, session_id):
+        for identity, (session, receipt) in self.bindings.pending_retirements.items():
+            if self._console_id(identity) != session_id:
+                continue
+            active = self._sessions.get(identity)
+            if ((active is not None and active is not session) or
+                    not isinstance(receipt.get("member_id"), str) or
+                    receipt["member_id"].lower() != session.member_id):
+                return None
+            return session.member_id, session.revision, session.binding.member_token
+        return None
+
     async def console_session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None
     ) -> dict:
@@ -453,8 +465,14 @@ class Coordinator:
             if self._console_id(identity) == session_id:
                 expected = expected_actor.get()
                 if expected is not None:
-                    session = self._sessions.get(identity)
-                    if session is None or (session_id, session.member_id, session.revision, session.binding.member_token) != expected:
+                    pending = self.bindings.pending_retirements.get(identity)
+                    session = pending[0] if pending is not None else self._sessions.get(identity)
+                    active = self._sessions.get(identity)
+                    if (session is None or (pending is not None and (
+                            (active is not None and active is not session) or
+                            not isinstance(pending[1].get("member_id"), str) or
+                            pending[1]["member_id"].lower() != session.member_id)) or
+                            (session_id, session.member_id, session.revision, session.binding.member_token) != expected):
                         raise ClientError("member_identity_changed", "Local actor changed")
                 result = await self._session_action(identity, room_id, membership_id)
                 return {"state": "ready", **result}
