@@ -6,6 +6,8 @@ async function transport(config, profilePath) {
   const url = new URL(config.server_url);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Server");
   let caFile = null;
+  // Client _config.py checks "ca_file" in data: a present value must be a
+  // nonempty string; null must not fall back to the default trust store.
   // Match Client is_string's Python str.strip whitespace and UTF-8 validation.
   const blank = /^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/u;
   if (config.ca_file !== undefined) {

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 from teamup_client._config import (
+    ConfigError,
     locked_config,
     read_config,
     save_account_token,
@@ -152,6 +153,15 @@ def test_windows_ipc_lock_and_token_validation(tmp_path):
                     assert coordinator.calls == []
 
     asyncio.run(scenario())
+
+
+def test_client_config_accepts_omitted_ca_but_rejects_explicit_null(tmp_path):
+    config_path, data = _write_config(tmp_path, tmp_path / "client.sock", enrollment_key=_secret())
+    assert read_config(config_path).server_url == data["server_url"]
+
+    config_path.write_text(json.dumps({**data, "ca_file": None}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="^Invalid ca_file$"):
+        read_config(config_path)
 
 
 def test_config_read_and_save_account_token(tmp_path):
