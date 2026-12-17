@@ -72,10 +72,12 @@ class ClientConfig:
         transport = f"{self.server_url}\0{self.server_socket or ''}"
         if self.managed_ssh is not None:
             transport += f"\0{self.managed_ssh.host}\0{self.managed_ssh.remote_port}"
+            if self.managed_ssh.ssh_port or self.managed_ssh.identity_file:
+                transport += f"\0{self.managed_ssh.ssh_port}\0{self.managed_ssh.identity_file}"
         return hashlib.sha256(transport.encode()).hexdigest()
 
 
-def _server_origin(value):
+def server_origin(value):
     if not is_string(value) or any(char.isspace() or ord(char) < 32 for char in value):
         raise ConfigError("server_url must be a loopback HTTP or HTTPS origin")
     try:
@@ -154,7 +156,7 @@ def _socket_path(value, name="socket_path"):
 
 def _parse(path, data):
     socket_path = _socket_path(data["socket_path"])
-    server_url = _server_origin(data["server_url"])
+    server_url = server_origin(data["server_url"])
     server_socket = None
     if "server_socket" in data:
         server_socket = _socket_path(data["server_socket"], "server_socket")
@@ -340,6 +342,20 @@ def create_managed_profile(path, host, port):
         _write_config(path, data, create=True)
     except FileExistsError:
         raise ConfigError("The selected TeamUp profile already exists") from None
+
+
+def create_connection_profile(path: Path, origin: str, ssh: dict | None = None, ca_file=None):
+    """Publish a separate native profile. Never migrate credentials across destinations."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data: dict = {"server_url": server_origin(origin), "socket_path": str(path.parent / "client.sock"), "bindings": []}
+    if sys.platform != "win32" and len(os.fsencode(path.parent / "server.sock")) >= 104:
+        raise ConfigError("Use a shorter Client directory")
+    if ssh:
+        data.update(managed_ssh=ssh, server_socket=str(path.parent / "server.sock"))
+    if ca_file:
+        data["ca_file"] = ca_file
+    _parse(path, data)
+    _write_config(path, data, create=True)
 
 
 def _argv(data, name):

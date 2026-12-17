@@ -81,6 +81,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
   const localRequire = createRequire(main);
   const fakeRequire = (id) => ({
     electron,
+    "./settings.cjs": localRequire("../../shared/desktop/settings.cjs"),
     "./package.json": {teamupVersion: "0.3.0"},
     "node:child_process": {
       execFile(_command, _args, _options, callback) {
@@ -93,7 +94,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
     __dirname: dirname(main), require: fakeRequire,
     process: {platform: "darwin", arch: "arm64", resourcesPath: directory},
   }, {filename: main});
-  await new Promise(setImmediate);
+  for (let i = 0; i < 100 && !loaded; i++) await new Promise(resolve => setTimeout(resolve, 5));
 
   assert.equal(loaded, origin + "/");
   assert.equal(shown, true);

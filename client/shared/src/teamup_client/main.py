@@ -184,7 +184,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
-                    if not desktop or ssh_provider is None or not ssh_provider.is_absolute():
+                    if not console or ssh_provider is None or not ssh_provider.is_absolute():
                         raise ConfigError("Open TeamUp.app to start this managed SSH profile")
                     transport = SSHProvider(ssh_provider, config.server_socket, config.managed_ssh)
                     connection = await runtime.enter_async_context(Connection(

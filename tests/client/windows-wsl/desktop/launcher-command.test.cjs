@@ -84,3 +84,14 @@ test("native runtime overrides keep their existing meaning", async () => {
   assert.ok(command[1].includes("/private/profile.json"));
   assert.ok(command[1].includes("/private/launcher"));
 });
+
+test("the Windows Settings helper uses the same WSL runtime and passes no secrets in arguments", async () => {
+  const fake = windowsRun();
+  const command = await launchConsole({ platform: "win32", environment: {TEAMUP_DESKTOP_WSL_DISTRO:"Work"},
+    launcher:"launch.py", windowsLauncher:"launch-wsl.py", sshProvider:"ssh.py", settingsCommand:true, run:fake.run });
+  assert.deepEqual(command.slice(0,4),["wsl.exe","--distribution","Work","--exec"]);
+  assert.equal(command.at(-1),"--settings");
+  assert.equal(command.at(-3),"--ssh-provider");
+  assert.equal(fake.calls.length,3);
+  assert.equal(fake.calls.at(-1).args.at(-1),"ssh.py");
+});

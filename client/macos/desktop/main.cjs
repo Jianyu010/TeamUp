@@ -20,7 +20,7 @@ const runtime = app.isPackaged
   ? join(process.resourcesPath, "runtime", "bin")
   : resolve(development.TEAMUP_DESKTOP_RUNTIME ||
       join(home, ".local/share/teamup/clients/current/.venv/bin"));
-const profile = resolve(development.TEAMUP_DESKTOP_CONFIG ||
+const baseProfile = resolve(development.TEAMUP_DESKTOP_CONFIG ||
   join(home, ".config/teamup/client.json"));
 const stateDirectory = resolve(development.TEAMUP_DESKTOP_STATE_DIR ||
   join(home, "Library/Application Support/TeamUp Launcher"));
@@ -30,9 +30,12 @@ const assetDirectory = app.isPackaged
 const launcher = join(app.isPackaged ? process.resourcesPath : __dirname, "launch.py");
 const sshProvider = app.isPackaged
   ? join(process.resourcesPath, "ssh.py")
-  : join(__dirname, "connection/ssh.py");
+  : join(__dirname, "../../shared/desktop/ssh.py");
 const keychainHelper = join(app.isPackaged ? process.resourcesPath : join(__dirname, "dist"), "teamup-keychain");
-const desktopLogin = createDesktopLogin(createKeychain(keychainHelper, safeStorage), profile);
+const {createSettings, runHelper} = require(app.isPackaged ? "./settings.cjs" : "../../shared/desktop/settings.cjs");
+let profile = baseProfile;
+let desktopLogin;
+let settings;
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "teamup",
@@ -98,7 +101,7 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
-  if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
+  if (preparingUpdate || unconfirmedUpdate || settings.current.mode === "chat") return Promise.resolve(null);
   if (!endpointPromise) {
     const pending = prepareConsole();
     endpointPromise = pending;
@@ -187,8 +190,7 @@ async function openConsole() {
   consoleWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   consoleWindow.once("ready-to-show", () => consoleWindow.show());
   const loading = consoleWindow.loadURL(CONSOLE_URL);
-  if (app.isPackaged) await loading;
-  else await Promise.all([loading, preparing]);
+  await Promise.all([loading, preparing.catch(() => null)]);
 }
 
 function showConsole() {
@@ -260,7 +262,7 @@ async function changePassword(event, currentPassword, newPassword) {
       await dialog.showMessageBox({
         message: "Password changed. Sign in again with your new password.",
         detail: result === "forget_failed"
-          ? "The old password could not be removed from Keychain. Choose TeamUp → Forget Saved Credentials."
+          ? "The old password could not be removed from Keychain. Choose Settings → Forget Saved Credentials."
           : "Your registered agents are still connected.",
       });
     }
@@ -293,7 +295,7 @@ async function prepareForUpdate() {
     if (setupPending) await setupPending;
     cached = endpointPromise;
     endpoint = unconfirmedUpdate ?? await cached ?? lastEndpoint;
-    const ready = endpoint?.setupStatus ||
+    const ready = settings.current.mode === "chat" || endpoint?.setupStatus ||
       await requestUpdateStop(endpoint, {retry: Boolean(unconfirmedUpdate)});
     unconfirmedUpdate = null;
     if (ready) {
@@ -356,7 +358,23 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    const actions = {
+      password: openPasswordWindow,
+      forget: forgetSavedCredentials,
+      ...(app.isPackaged ? {update: prepareForUpdate} : {}),
+      browse: async () => {
+        const result = await dialog.showOpenDialog(window, {properties: ["openFile"]});
+        return {path: result.filePaths[0] || ""};
+      },
+    };
+    settings = await createSettings({
+      base: baseProfile, directory: stateDirectory, storage: safeStorage, actions,
+      invoke: input => runHelper([join(runtime, "python"), "-IB", "-m", "teamup_client.settings", sshProvider], input),
+      restart: () => { app.relaunch(); app.quit(); },
+    });
+    profile = settings.config ?? baseProfile;
+    desktopLogin = createDesktopLogin(createKeychain(keychainHelper, safeStorage), profile);
     consoleSession = session.fromPartition("teamup-console");
     adminWindow = createAdminWindow(
       BrowserWindow, session.fromPartition("teamup-admin", {cache: false}),
@@ -383,7 +401,7 @@ if (!app.requestSingleInstanceLock()) {
         status: readConnection,
         setIntent: setConnectionIntent,
         setup: setupConnection,
-      }, updates),
+      }, updates, settings),
     );
     if (process.platform === "darwin") {
       if (app.isPackaged) {
@@ -395,9 +413,6 @@ if (!app.requestSingleInstanceLock()) {
       Menu.setApplicationMenu(Menu.buildFromTemplate([
         {label: app.name, submenu: [
           {role: "about"},
-          {label: "Change Password…", click: openPasswordWindow},
-          {label: "Forget Saved Credentials", click: forgetSavedCredentials},
-          {label: "Prepare for Update", click: prepareForUpdate, visible: app.isPackaged},
           {type: "separator"},
           {role: "services"},
           {type: "separator"},

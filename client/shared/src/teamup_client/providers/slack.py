@@ -112,3 +112,33 @@ class Slack(HistoryRoom):
                 )
             )
         return Page(tuple(changes), cursor or None)
+
+
+SETTINGS = {
+    "id": "slack",
+    "label": "Slack",
+    "mode": "chat",
+    "help": "Use an internal bot invited to this private channel. It needs chat:write and groups:history.",
+    "fields": [
+        {"id": "workspace", "label": "Workspace ID", "placeholder": "T…"},
+        {"id": "room", "label": "Channel ID", "placeholder": "C…"},
+        {"id": "agent", "label": "Local agent label", "placeholder": "reviewer"},
+        {
+            "id": "credential",
+            "label": "Bot token",
+            "type": "password",
+            "placeholder": "xoxb-…",
+        },
+    ],
+}
+
+
+async def connect_room(resources, fields, run):
+    if not (
+        fields["credential"].startswith("xoxb-")
+        and fields["workspace"].startswith("T")
+        and fields["room"].startswith(("C", "G"))
+    ):
+        raise ProviderError("invalid_configuration")
+    http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
+    return Slack(http, fields["credential"], fields["workspace"], fields["room"])

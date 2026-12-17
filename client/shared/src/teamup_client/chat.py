@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -11,13 +12,42 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
-import httpx
-
 from ._external import Mailbox
 from ._provider_process import run_json_command
-from .communication import HistoryRoom, ProviderError
-from .providers.feishu import Feishu, FeishuProfile
-from .providers.slack import Slack
+from .communication import ProviderError
+from .providers import feishu, slack
+
+ADAPTERS = {module.SETTINGS["id"]: module for module in (slack, feishu)}
+
+
+@asynccontextmanager
+async def configured_chat(
+    name: str, fields: dict, *, probe=False
+) -> AsyncIterator[Mailbox | None]:
+    if name not in ADAPTERS:
+        raise ProviderError("invalid_provider")
+    workspace, room, agent = (
+        fields.get(key, "") for key in ("workspace", "room", "agent")
+    )
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", agent):
+        raise ProviderError("invalid_agent")
+    async with AsyncExitStack() as resources:
+        provider = await ADAPTERS[name].connect_room(
+            resources, fields, partial(run_json_command, "lark-cli")
+        )
+        if probe:
+            await provider.authorize()
+            await provider.read_changes(None)
+            yield None
+            return
+        root = Path.home() / ".teamup" / "external"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        scope = sha256(json.dumps([name, workspace, room, agent]).encode()).hexdigest()
+        mailbox = Mailbox(provider, root / f"{scope}.sqlite3", scope, room, agent)
+        try:
+            yield mailbox
+        finally:
+            mailbox.close()
 
 
 @asynccontextmanager
@@ -37,43 +67,16 @@ async def open_chat() -> AsyncIterator[Mailbox]:
         value.strip() for value in (name, workspace, room, agent, token or profile)
     ):
         raise ProviderError("missing_configuration")
-    root = Path.home() / ".teamup" / "external"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    scope = sha256(json.dumps([name, workspace, room, agent]).encode()).hexdigest()
-    async with AsyncExitStack() as resources:
-        provider: HistoryRoom
-        if name == "slack":
-            if (
-                not token.startswith("xoxb-")
-                or not workspace.startswith("T")
-                or not room.startswith(("C", "G"))
-            ):
-                raise ProviderError("invalid_configuration")
-            http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
-            provider = Slack(http, token, workspace, room)
-        elif name == "feishu":
-            if (
-                not workspace.startswith("cli_")
-                or not room.startswith("oc_")
-                or token.startswith("xox")
-            ):
-                raise ProviderError("invalid_configuration")
-            if profile and token:
-                raise ProviderError("ambiguous_configuration")
-            if profile:
-                provider = FeishuProfile(
-                    partial(run_json_command, "lark-cli"), profile, workspace, room
-                )
-            else:
-                http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
-                provider = Feishu(http, token, workspace, room)
-        else:
-            raise ProviderError("invalid_provider")
-        mailbox = Mailbox(provider, root / f"{scope}.sqlite3", scope, room, agent)
-        try:
-            yield mailbox
-        finally:
-            mailbox.close()
+    fields = {
+        "workspace": workspace,
+        "room": room,
+        "agent": agent,
+        "credential": token,
+        "profile": profile,
+    }
+    async with configured_chat(name, fields) as mailbox:
+        assert mailbox is not None
+        yield mailbox
 
 
 async def invoke(operation: str, **params) -> dict:

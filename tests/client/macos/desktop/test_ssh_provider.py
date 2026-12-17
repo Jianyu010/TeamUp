@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Unix socket forwarding")
-PROVIDER = Path(__file__).resolve().parents[4] / "client/macos/desktop/connection/ssh.py"
+PROVIDER = Path(__file__).resolve().parents[4] / "client/shared/desktop/ssh.py"
 
 
 def test_provider_refuses_existing_forward_without_disturbing_its_listener():

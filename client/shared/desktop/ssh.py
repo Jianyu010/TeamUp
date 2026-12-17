@@ -195,7 +195,7 @@ def wait_for_server(path, process, deadline):
     return False
 
 
-def serve(host, port, path, ssh_config):
+def serve(host, port, path, ssh_config, ssh_port=None, identity_file=None):
     remove_stale_owned_forward(path)
     if os.path.lexists(path):
         raise ForwardError("socket_conflict")
@@ -229,6 +229,10 @@ def serve(host, port, path, ssh_config):
             "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=2",
         ]
+        if ssh_port:
+            arguments.extend(["-p", str(ssh_port)])
+        if identity_file:
+            arguments.extend(["-i", identity_file, "-o", "IdentitiesOnly=yes"])
         if ssh_config is not None:
             arguments.extend(["-F", str(ssh_config)])
         process = subprocess.Popen(
@@ -282,9 +286,13 @@ def main():
     parser.add_argument("--host", required=True)
     parser.add_argument("--remote-port", required=True, type=int)
     parser.add_argument("--ssh-config", type=Path)
+    parser.add_argument("--ssh-port", type=int)
+    parser.add_argument("--identity-file")
     parser.add_argument("--verify-stopped", action="store_true")
     args = parser.parse_args()
     if (len(args.host) > 255 or not HOST.fullmatch(args.host)
+            or (args.ssh_port is not None and not 1 <= args.ssh_port <= 65535)
+            or (args.identity_file is not None and not Path(args.identity_file).is_absolute())
             or not 1 <= args.remote_port <= 65535):
         return 1
     os.umask(0o077)
@@ -295,7 +303,7 @@ def main():
             if args.verify_stopped:
                 remove_stale_owned_forward(path)
             else:
-                serve(args.host, args.remote_port, path, args.ssh_config)
+                serve(args.host, args.remote_port, path, args.ssh_config, args.ssh_port, args.identity_file)
     except ForwardError as error:
         print(str(error), flush=True)
         return 1

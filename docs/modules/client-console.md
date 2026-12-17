@@ -104,7 +104,7 @@ An active signed-in macOS Workspace with a verified Server transport uses its ex
 
 ### Remember me on macOS
 
-The TeamUp.app sign-in form offers an unchecked **Remember me on this Mac** checkbox. On a successful sign-in requested by this form, the Electron main process can save the username, password and authenticated transport scope as an encrypted generic-password item in the current macOS user's Keychain, scoped to the local profile. A successful sign-in with the checkbox clear removes the saved item. The app menu's **Forget Saved Credentials** action removes it immediately. A sign-in already active in the running Client can continue until that Client exits.
+The TeamUp.app sign-in form offers an unchecked **Remember me on this Mac** checkbox. On a successful sign-in requested by this form, the Electron main process can save the username, password and authenticated transport scope as an encrypted generic-password item in the current macOS user's Keychain, scoped to the local profile. A successful sign-in with the checkbox clear removes the saved item. The **Settings → Forget Saved Credentials** action removes it immediately. A sign-in already active in the running Client can continue until that Client exits.
 
 On launch, TeamUp.app checks the private login socket for a pending sign-in and the configured Server transport. If a matching Keychain item exists, it submits the saved credentials in the background. It retries a private login response of HTTP 503 with state `unavailable` every two seconds for up to 35 seconds per cycle, including time spent on requests. The Console can start another cycle while it is showing an unexpired offline grant. Each attempt is bound to the original transport scope. Other responses end the cycle immediately. A rejected password is removed from Keychain. An eligible offline grant can stay in the same Keychain record until its deadline. The Console offers an explicit sign-in action while reauthentication is pending. A locked Keychain or a changed Server origin or socket falls back to the form. A Server that stays unavailable falls back to the form when saved access is unavailable. **Forget Saved Credentials** cancels automatic retries. A Keychain write error leaves successful online login active and reports that the requested Keychain change could not be completed. Stored secrets never return to the renderer and never appear in profile JSON, arguments, logs or browser storage.
 
@@ -323,6 +323,33 @@ The **Focused rooms** child form also supports private creation. Private parents
 
 ### Change Password on macOS (#355)
 
-**TeamUp → Change Password…** opens a modal above the Workspace. Electron checks confirmation locally and sends only `current_password` and `new_password` to private `POST /api/password` using the login socket and existing launch authorization. The signed-in desktop Client forwards these fields to the [account endpoint](account-login-v1.md#self-service-password-change-355) with its own enrollment bearer. The browser listener does not offer this action.
+**Settings → Change Password…** opens a modal above the Workspace. Electron checks confirmation locally and sends only `current_password` and `new_password` to private `POST /api/password` using the login socket and existing launch authorization. The signed-in desktop Client forwards these fields to the [account endpoint](account-login-v1.md#self-service-password-change-355) with its own enrollment bearer. The browser listener does not offer this action.
 
 Return 200 `ready` after success and end local Workspace access. Electron clears remembered credentials and prompts for sign-in. Use existing Console states for wrong credentials, invalid input, rate limiting, sign-in required and unavailability. Older Clients and Servers may lack the route. Never retry automatically or fall back to an administrator reset.
+
+## Settings and connection profiles (#359)
+
+The shared Console exposes Settings at the right end of the footer during setup, sign-in, outages and active use. Its Connections pane lists the original configuration and named profiles. Each provider declares the input fields, constraints and connection test for its own profile. The macOS and Windows desktop hosts supply the same local management interface. Host actions appear only when supported. The macOS password sheet, Keychain forget operation and packaged update shutdown retain their existing authorization checks and move into Settings. The Connection menu shortcuts for pause and resume remain available.
+
+### Local contract
+
+Only the desktop Console origin may use the desktop settings bridge. Requests are bounded JSON objects sent by POST to `/api/settings`, without a query string. The bridge supplies its own base configuration and host capabilities. Only explicit operations are accepted. No operation accepts an executable, arbitrary configuration path, upstream route or shell command from the renderer.
+
+| Operation | Input and result |
+| --- | --- |
+| `list` | Returns provider field descriptions, sanitized profile summaries, current selection and available host actions. |
+| `test` | Checks a draft using the chosen adapter. It does not publish a profile, change active credentials or send messages. |
+| `save` | Verifies a named draft before persisting and selecting it. An edit carries its previous profile ID. Changed destinations get a separate account and binding scope. |
+| `select` | Selects a saved ID. A switch opens a fresh view and preserves the previous profile and its agent connections. A prior session cannot authorize the new destination. |
+| `read`, `send` | Available only to the selected external chat. Use the [external pilot](communication.md) operations with the saved room and agent. An explicit send supplies the target, text and stable request ID. |
+| `password`, `forget`, `update`, `browse` | Invoke an advertised local host action. The key picker returns a path only. |
+
+A private profile store owns connection metadata and selection. The Client configuration owner alone publishes native Client files, each with a separate socket. Existing configuration files are never rewritten by the manager. Editing a destination must not transfer a login, offline grant, active receipt or binding to another host. A stale edit fails. An unreachable profile can be replaced from Settings. Store external credentials outside public profile data. Never return credentials, private key contents or raw network errors to the renderer. The profile and account are independent of reported connectivity.
+
+SSH accepts a host or alias, optional user, SSH port and identity file path, and the TeamUp loopback port. Missing optional fields preserve the user's OpenSSH configuration. Require noninteractive authentication and strict host verification. HTTPS uses certificate verification. HTTP is limited to loopback. External profiles support manual addressed text through the existing pilot without implying native membership, automatic wake or admin access.
+
+### Host and adapter boundary
+
+The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
+
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `read` and `send`. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client. An external profile opens a dedicated manual inbox instead of starting a native Server session.

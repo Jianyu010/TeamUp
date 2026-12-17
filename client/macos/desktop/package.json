@@ -11,7 +11,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node --test \"../../../tests/client/macos/desktop/**/*.test.*\" \"../../../tests/client/shared/src/teamup_client/console/**/*.test.*\"",
+    "test": "node --test \"../../../tests/client/shared/desktop/*.test.cjs\" \"../../../tests/client/macos/desktop/**/*.test.*\" \"../../../tests/client/shared/src/teamup_client/console/**/*.test.*\"",
     "build:keychain": "node build-keychain.mjs",
     "package:mac": "node package-mac.mjs"
   },

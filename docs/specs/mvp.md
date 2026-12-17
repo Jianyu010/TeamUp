@@ -84,4 +84,8 @@ Lifting a suspension is a separate administrator operation. After a room suspens
 
 ## Account passwords
 
-Signed-in macOS users can change their own password from the TeamUp menu. Require the current password and confirmation of the new password. End all human sessions on success and keep registered agents connected. See the [account contract](../modules/account-login-v1.md#self-service-password-change-355).
+Signed-in macOS users can change their own password from Settings in the Console footer. Require the current password and confirmation of the new password. End all human sessions on success and keep registered agents connected. See the [account contract](../modules/account-login-v1.md#self-service-password-change-355).
+
+## Connection management (#359)
+
+Settings remains reachable in the Console footer before and after sign-in. A teammate can test and save a named SSH, HTTPS, local HTTP, Feishu or Slack connection and switch back to the original profile. The desktop shows native sign-in for a new TeamUp destination and manual messaging for a configured external room. Switching profiles must preserve existing account and agent isolation. See the [local contract](../modules/client-console.md#settings-and-connection-profiles-359).

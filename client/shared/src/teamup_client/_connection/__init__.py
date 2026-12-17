@@ -25,12 +25,14 @@ INTENTS = {"connected", "disconnected"}
 class SSHSettings:
     host: str
     remote_port: int
+    ssh_port: int | None = None
+    identity_file: str | None = None
 
     @classmethod
     def parse(cls, value):
         if not (
             isinstance(value, dict)
-            and set(value) == {"host", "remote_port"}
+            and {"host", "remote_port"} <= set(value) <= {"host", "remote_port", "ssh_port", "identity_file"}
             and isinstance(value["host"], str)
             and len(value["host"]) <= 255
             and SSH_HOST.fullmatch(value["host"])
@@ -38,7 +40,13 @@ class SSHSettings:
             and 1 <= value["remote_port"] <= 65535
         ):
             raise ValueError("Enter a valid SSH host or alias and Server port.")
-        return cls(value["host"], value["remote_port"])
+        port, key = value.get("ssh_port"), value.get("identity_file")
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError("Invalid SSH port.")
+        if key is not None and (not isinstance(key, str) or not Path(key).is_absolute()
+                                or any(ord(c) < 32 or c in "%$" for c in key)):
+            raise ValueError("Use an absolute SSH identity file path.")
+        return cls(value["host"], value["remote_port"], port, key)
 
 
 class TransportError(OSError):
@@ -181,6 +189,8 @@ class SSHProvider:
             sys.executable, "-I", str(self._program),
             "--socket", str(self._socket), "--host", self._settings.host,
             "--remote-port", str(self._settings.remote_port),
+            *(("--ssh-port", str(self._settings.ssh_port)) if self._settings.ssh_port else ()),
+            *(("--identity-file", self._settings.identity_file) if self._settings.identity_file else ()),
         )
 
     async def verify_stopped(self):

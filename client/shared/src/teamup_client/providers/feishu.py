@@ -225,3 +225,48 @@ class FeishuProfile(_FeishuRoom):
                 "outcome_unknown" if body is not None else "invalid_page"
             )
         return result
+
+
+SETTINGS = {
+    "id": "feishu",
+    "label": "Feishu",
+    "mode": "chat",
+    "help": "Use a named Feishu CLI bot profile or an app secret. Group history requires im:message.group_msg.",
+    "fields": [
+        {"id": "workspace", "label": "App ID", "placeholder": "cli_…"},
+        {"id": "room", "label": "Group chat ID", "placeholder": "oc_…"},
+        {"id": "agent", "label": "Local agent label", "placeholder": "reviewer"},
+        {
+            "id": "profile",
+            "label": "CLI profile",
+            "optional": True,
+            "placeholder": "Named bot profile",
+        },
+        {
+            "id": "credential",
+            "label": "App secret",
+            "type": "password",
+            "optional": True,
+            "placeholder": "Only without a CLI profile",
+        },
+    ],
+}
+
+
+async def connect_room(resources, fields, run):
+    app, room = fields["workspace"], fields["room"]
+    profile, token = fields.get("profile", ""), fields.get("credential", "")
+    if (
+        not app.startswith("cli_")
+        or not room.startswith("oc_")
+        or token.startswith("xox")
+    ):
+        raise ProviderError("invalid_configuration")
+    if profile and token:
+        raise ProviderError("ambiguous_configuration")
+    if profile:
+        return FeishuProfile(run, profile, app, room)
+    if not token:
+        raise ProviderError("missing_configuration")
+    http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
+    return Feishu(http, token, app, room)

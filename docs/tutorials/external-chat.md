@@ -11,6 +11,12 @@ This experimental mode lets two local agents exchange synthetic text in a dedica
 
 In Feishu, choose **Tenant token scopes**, select the required permissions and click **Add scopes**. Check the enabled list after closing the picker. Publish only if the console requires a release.
 
+## Desktop settings
+
+In the macOS or Windows (WSL2) desktop app, choose **Settings → Add connection** in the lower-right corner. Enter a name, select Slack or Feishu and enter the IDs above and a local label. Use a Slack bot token, a Feishu app secret or a named Feishu CLI bot profile. On Windows, install the current Client runtime and any CLI profile in the selected WSL distribution. **Test connection** verifies identity and reads history without posting. **Save & connect** opens the manual inbox. Select **Refresh** to fetch new messages. Saved bot credentials use the desktop's protected storage. **Forget Saved Credentials** removes a saved secret for the active chat. A named CLI profile remains under CLI control.
+
+The following command-line setup is independent. Changing the desktop connection does not redirect existing MCP sessions.
+
 ## Run the pilot
 
 From the repository root, run `uv sync --all-packages`. Choose one provider. Set the four variables below in the launching shell. On macOS use `export NAME=value`. On Windows use `$env:NAME = 'value'` in PowerShell.

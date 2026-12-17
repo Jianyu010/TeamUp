@@ -103,7 +103,7 @@ test("relays named reads and writes with the main process credential", async (t)
   assert.equal((await handle(consoleRequest(children))).status, 200);
   assert.equal((await handle(consoleRequest(children, { method: "POST" }))).status, 409);
   for (const write of ["/api/room-invitations" + scoped, "/api/room-lease" + scoped]) {
-    assert.equal((await handle(consoleRequest(write))).status, 404);
+    assert.equal((await handle(consoleRequest(write))).status, write.startsWith("/api/room-invitations?") ? 200 : 404);
     assert.equal((await handle(consoleRequest(write, { method: "POST" }, "https://example.com"))).status, 403);
     assert.equal((await handle(consoleRequest(write, { method: "DELETE" }))).status, 404);
     assert.equal((await handle(consoleRequest(write, { method: "POST" }))).status, 409);
@@ -170,6 +170,7 @@ test("relays named reads and writes with the main process credential", async (t)
     [leadership, "POST", ""],
     [children, "GET", ""],
     [children, "POST", ""],
+    ["/api/room-invitations" + scoped, "GET", ""],
     ["/api/room-invitations" + scoped, "POST", ""],
     ["/api/room-lease" + scoped, "POST", ""],
     ["/api/versions", "GET", ""],

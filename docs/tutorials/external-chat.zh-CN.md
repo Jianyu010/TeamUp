@@ -11,6 +11,12 @@
 
 在飞书的**应用身份权限**下勾选所需权限后，点击**开通权限**（Add scopes）。关闭选择窗口后，核对已开通的权限列表。只有在控制台提示需要发布时，才创建并发布新版本。
 
+## 桌面设置
+
+在 macOS 或 Windows（WSL2）桌面应用右下角选择 **Settings → Add connection**。填写名称，选择 Slack 或飞书，输入上述 ID 和本地标签。可以使用 Slack 机器人令牌、飞书应用密钥或飞书 CLI 的机器人配置名。在 Windows 上，请在所选 WSL 发行版中安装新版 Client 并配置所需的 CLI。**Test connection** 会验证身份并读取历史，不会发消息。**Save & connect** 会打开手动收件箱，点击 **Refresh** 读取新消息。桌面应用通过系统保护的存储保存机器人凭证。**Forget Saved Credentials** 可清除当前群聊保存的密钥。CLI 配置仍由 CLI 管理。
+
+以下命令行配置独立生效。切换桌面连接不会改变已有 MCP 会话的连接。
+
 ## 运行测试
 
 在仓库根目录运行 `uv sync --all-packages`。选一个平台，在启动进程的终端里设置下列四个变量。macOS 使用 `export NAME=value`，Windows PowerShell 使用 `$env:NAME = 'value'`。

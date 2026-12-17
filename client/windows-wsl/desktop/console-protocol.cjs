@@ -8,6 +8,7 @@ const CONSOLE_URL = CONSOLE_ORIGIN + "/";
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/console.css", ["console.css", "text/css; charset=utf-8"]],
+  ["/console-settings.mjs", ["console-settings.mjs", "text/javascript; charset=utf-8"]],
   ["/console.js", ["console.js", "text/javascript; charset=utf-8"]],
   ["/console-maintenance-notice.mjs", ["console-maintenance-notice.mjs", "text/javascript; charset=utf-8"]],
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
@@ -114,12 +115,13 @@ async function forward(request, target, { port, token }) {
   });
 }
 
-function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}) {
+function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, settings) {
   return async (request) => {
     const target = new URL(request.url);
     if (target.protocol !== "teamup:" || target.host !== "console" || target.username || target.password) {
       return failure(404, "not_found");
     }
+    if (settings && target.pathname === "/api/settings") return settings.handle(request);
     const asset = assets.get(target.pathname);
     if (request.method === "GET" && asset && !target.search) {
       const [filename, contentType] = asset;
@@ -147,7 +149,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}) 
       return response;
     } catch {
       if (refreshesEndpoint) resetEndpoint(pending);
-      return failure(503, "unavailable");
+      return failure(503, target.pathname === "/api/workspace" ? "client_startup_failed" : "unavailable");
     }
   };
 }

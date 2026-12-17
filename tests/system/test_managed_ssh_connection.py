@@ -47,7 +47,7 @@ def managed_stack(ws):
     provider = ws.path("ssh_provider.py")
     provider.write_text(
         "import os, sys\n"
-        f"os.execv(sys.executable, [sys.executable, '-I', {str(DESKTOP / 'connection/ssh.py')!r}, "
+        f"os.execv(sys.executable, [sys.executable, '-I', {str(DESKTOP / '../../shared/desktop/ssh.py')!r}, "
         f"'--ssh-config', {str(ssh.client_config)!r}, *sys.argv[1:]])\n"
     )
     return server, ssh, provider, password
@@ -296,3 +296,30 @@ def test_update_stops_the_app_client_without_stopping_an_external_forward(ws, ma
         if login_socket.exists():
             with suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
+
+
+def test_settings_probes_explicit_ssh_key_and_port_before_creating_profile(ws, managed_stack):
+    from teamup_client.settings import handle
+
+    server, ssh, provider, _ = managed_stack
+    # Only the alias and pinned host key come from the fixture's OpenSSH config.
+    ssh.client_config.write_text("\n".join(
+        line for line in ssh.client_config.read_text().splitlines()
+        if not line.strip().startswith(("IdentityFile ", "Port "))
+    ) + "\n")
+    target = ws.path("named/client.json")
+    draft = {
+        "provider": "ssh",
+        "values": {
+            "host": ssh.host, "ssh_port": str(ssh.port), "remote_port": str(server.port),
+            "identity_file": str(ssh.root / "user_key"),
+        },
+    }
+    assert asyncio.run(handle({**draft, "op": "test"}, provider)) == {"state": "ready"}
+    assert not target.exists()
+    assert asyncio.run(handle({**draft, "op": "create", "config": str(target)}, provider)) == {"state": "ready"}
+    saved = json.loads(target.read_text())
+    assert saved["managed_ssh"]["ssh_port"] == ssh.port
+    assert saved["managed_ssh"]["identity_file"] == str(ssh.root / "user_key")
+    assert "account_token" not in saved
+    assert not Path(saved["server_socket"]).exists()

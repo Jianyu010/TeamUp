@@ -17,6 +17,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("launcher", "runtime", "config", "state-dir"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--settings", action="store_true")
+    parser.add_argument("--ssh-provider")
     args = parser.parse_args()
     try:
         runtime = absolute_path(args.runtime)
@@ -30,6 +32,9 @@ def main():
             raise ValueError(
                 "Install the TeamUp Client runtime in WSL before opening TeamUp."
             )
+        extra = ["--ssh-provider", str(absolute_path(args.ssh_provider))] if args.ssh_provider else []
+        if args.settings and extra:
+            os.execv(python, [str(python), "-IB", "-m", "teamup_client.settings", extra[1]])
         os.execv(
             python,
             [
@@ -42,6 +47,7 @@ def main():
                 str(client),
                 "--state-dir",
                 str(state),
+                *extra,
             ],
         )
     except (OSError, ValueError) as error:

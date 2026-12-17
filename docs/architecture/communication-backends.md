@@ -39,3 +39,7 @@ Use separate interfaces for stronger promises such as durable inbox acknowledgme
 Have an agent on macOS address a teammate on Windows, disconnect the recipient, reconnect and reply. Reverse the operating systems without changing provider behavior. Check bot-authored history, target attribution, permission loss, duplicate reads and ambiguous sends against each real provider. Verify host facilities separately.
 
 The native contract tests exercise local behavior. External provider identity, retry guarantees and history gaps still need agreement and live verification. The [optional pilot](../tutorials/external-chat.md) uses a separate composition root and local mailbox. Slack and Feishu each passed a live exchange on one Mac with two labels and one bot per provider. See [verification scope](../modules/communication.md#live-pilot-evidence). Cross-machine acceptance remains pending.
+
+## Desktop composition
+
+The [Settings contract](../modules/client-console.md#settings-and-connection-profiles-359) separates the shared renderer, profile selection, provider operations and desktop facilities. A renderer iterates field descriptors and selects a workflow by capability. The desktop host owns native dialogs and lifecycle transitions. Transport adapters own endpoint parsing and reachability checks. The same external mailbox serves the desktop and MCP pilots. Native agents retain the socket and credentials of their original profile across console switches.
