@@ -142,8 +142,11 @@ def scenario(tmp_path, body, *, prepare=None):
             server = Server()
             output = SimpleNamespace(emit=None)
             drivers = {}
+            async def show_notice(*_args):
+                raise AssertionError("Unexpected task reminder in catch-up fixture")
+            notifier = SimpleNamespace(show=show_notice)
             console = build_coordinator(
-                config(), server, store, output, None, drivers, signed_in_console=True,
+                config(), server, store, output, notifier, drivers, signed_in_console=True,
                 clock=lambda: harness.clock(),
             )
             assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
@@ -560,8 +563,10 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
         h.attach()
         await h.reconnect([], at=OFFLINE + 10)
         lines = asyncio.Queue()
+        stream_ready = asyncio.Event()
 
         async def stream():
+            stream_ready.set()
             while True:
                 yield await lines.get()
 
@@ -570,6 +575,7 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
         ))
         try:
             async with asyncio.timeout(2):
+                await stream_ready.wait()
                 while not h.contact.connected:
                     await asyncio.sleep(0)
             h.now = OFFLINE + 100
@@ -578,8 +584,10 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
                 while h.store.last_contact(h.session.scope) != OFFLINE + 100:
                     await asyncio.sleep(0.01)
         finally:
+            assert not task.done(), "Keepalive drain stopped unexpectedly"
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            with pytest.raises(asyncio.CancelledError):
+                await task
         return h
 
     h = scenario(tmp_path, body)
