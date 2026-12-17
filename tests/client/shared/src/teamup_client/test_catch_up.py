@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from teamup_client import _catch_up
 from teamup_client._binding_types import Lease
 from teamup_client._catch_up import (
     ATTACH_GRACE,
@@ -39,11 +40,13 @@ def room(index):
 @pytest.fixture(autouse=True)
 def shanghai(monkeypatch):
     """Prompt times use the local zone; pin one so the text is deterministic."""
-    monkeypatch.setenv("TZ", "Asia/Shanghai")
-    time.tzset()
-    yield
-    monkeypatch.undo()
-    time.tzset()
+    monkeypatch.setattr(
+        _catch_up, "time",
+        SimpleNamespace(
+            localtime=lambda at: datetime.fromtimestamp(at, ZoneInfo("Asia/Shanghai")).timetuple(),
+            strftime=time.strftime,
+        ),
+    )
 
 
 def config():

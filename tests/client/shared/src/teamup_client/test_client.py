@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -358,6 +358,8 @@ async def until(condition):
 
 @asynccontextmanager
 async def daemon(config, socket, *, stderr=asyncio.subprocess.PIPE):
+    if sys.platform == "win32":
+        socket.unlink(missing_ok=True)  # Terminated processes cannot remove their endpoint record.
     process = await cli("serve", "--config", str(config), stderr=stderr)
     try:
         await until(lambda: socket.exists() or process.returncode is not None)
@@ -373,7 +375,9 @@ async def daemon(config, socket, *, stderr=asyncio.subprocess.PIPE):
 
 
 async def raw_request(socket, payload):
-    reader, writer = await asyncio.open_unix_connection(socket)
+    from teamup_client._local import open_endpoint
+
+    reader, writer = await open_endpoint(socket, limit=256 * 1024)
     try:
         writer.write(payload)
         await writer.drain()
@@ -397,12 +401,12 @@ def test_init_binding_and_reject_untrusted_config():
                 generated.append(binding[key])
         assert len(set(generated)) == 4
 
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             directory = Path(name)
-            for url, mode in (
-                ("http://192.0.2.1", 0o600),
-                ("https://localhost", 0o644),
-            ):
+            cases = [("http://192.0.2.1", 0o600)]
+            if sys.platform != "win32":
+                cases.append(("https://localhost", 0o644))
+            for url, mode in cases:
                 config, socket = write_config(directory, url)
                 config.chmod(mode)
                 process = await cli("serve", "--config", str(config))
@@ -437,34 +441,46 @@ def test_init_install_generates_one_install_secret():
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_login_atomically_saves_a_private_account_token(legacy, monkeypatch, capsys):
+def test_login_atomically_saves_a_private_account_token(
+    legacy, monkeypatch, capsys, private_test_dir, assert_inherited_private_acl
+):
     from teamup_client.main import main
 
     monkeypatch.setattr(getpass, "getpass", lambda prompt: ACCOUNT_PASSWORD)
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with nullcontext(str(private_test_dir)) as name:
             async with gateway() as (upstream, server_url):
                 config, _ = write_config(Path(name), server_url)
                 original = json.loads(config.read_bytes())
                 if not legacy:
                     del original["enrollment_key"]
                     config.write_text(json.dumps(original), encoding="utf-8")
-                config.chmod(0o400)
-                with config.open("rb") as previous:
+                if sys.platform == "win32":
+                    old_identity = config.stat().st_ino
                     result = await asyncio.to_thread(
                         main, ["login", "--config", str(config), "--username", "alice"]
                     )
                     assert result == 0
-                    assert json.load(previous) == original
-                    assert config.stat().st_ino != os.fstat(previous.fileno()).st_ino
+                    assert config.stat().st_ino != old_identity
+                    assert_inherited_private_acl(config)
+                else:
+                    config.chmod(0o400)
+                    with config.open("rb") as previous:
+                        result = await asyncio.to_thread(
+                            main, ["login", "--config", str(config), "--username", "alice"]
+                        )
+                        assert result == 0
+                        assert json.load(previous) == original
+                        assert config.stat().st_ino != os.fstat(previous.fileno()).st_ino
 
                 original.pop("enrollment_key", None)
                 assert json.loads(config.read_bytes()) == {
                     **original,
                     "account_token": ACCOUNT_TOKEN,
                 }
-                assert stat.S_IMODE(config.stat().st_mode) == 0o600
+                if sys.platform != "win32":
+                    assert stat.S_IMODE(config.stat().st_mode) == 0o600
                 assert upstream.calls == [
                     (
                         "POST",
@@ -488,7 +504,7 @@ def test_failed_login_preserves_the_configuration(monkeypatch, capsys):
     monkeypatch.setattr(getpass, "getpass", lambda prompt: password)
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, _ = write_config(Path(name), server_url)
                 original = config.read_bytes()
@@ -511,7 +527,7 @@ def test_login_preserves_edits_made_during_authentication(phase, monkeypatch, ca
     from teamup_client.main import main
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, _ = write_config(Path(name), server_url)
                 updated = {
@@ -558,7 +574,7 @@ def test_login_requires_the_client_to_stop(monkeypatch, capsys):
     monkeypatch.setattr(getpass, "getpass", unexpected_prompt)
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (_, server_url):
                 config, socket = write_config(Path(name), server_url)
                 original = config.read_bytes()
@@ -578,7 +594,7 @@ def test_account_registration_reuses_the_member_after_login_expires():
     from teamup_client.ipc import ClientError, call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 settings = json.loads(config.read_bytes())
@@ -629,11 +645,12 @@ def test_ipc_enforces_binding_and_maps_contract_operations():
     from teamup_client.ipc import ClientError, call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 async with daemon(config, socket):
-                    assert stat.S_IMODE(socket.stat().st_mode) == 0o600
+                    if sys.platform != "win32":
+                        assert stat.S_IMODE(socket.stat().st_mode) == 0o600
                     token_a, token_b = (binding["member_token"] for binding in BINDINGS)
                     key_a, key_b = (binding["binding_key"] for binding in BINDINGS)
                     with pytest.raises(ClientError) as error:
@@ -853,7 +870,12 @@ def test_ipc_enforces_binding_and_maps_contract_operations():
                             "mention_member_id": MEMBERS[1],
                         },
                     ) in upstream.calls
-                assert not socket.exists()
+                if sys.platform == "win32":
+                    with pytest.raises(ClientError) as error:
+                        await call(socket, key_a, "find_members", {})
+                    assert error.value.code == "unavailable"
+                else:
+                    assert not socket.exists()
 
     asyncio.run(scenario())
 
@@ -862,7 +884,7 @@ def test_sse_backfill_persists_and_deduplicates_mentions_across_restarts():
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 token_a, token_b = (binding["member_token"] for binding in BINDINGS)
@@ -959,7 +981,7 @@ def test_blocked_notice_output_does_not_block_ack_or_local_queries():
     from teamup_client.ipc import call
 
     async def scenario(write_fd, read_fd):
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 member_key = BINDINGS[0]["binding_key"]
@@ -1040,7 +1062,7 @@ def test_mention_raises_one_desktop_notice_and_tracks_delivery():
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             directory = Path(name)
             shown = directory / "shown.jsonl"
             async with gateway() as (upstream, server_url):
@@ -1117,7 +1139,7 @@ def test_offline_mentions_notify_once_in_order_and_failures_stay_unread(room_nam
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             directory = Path(name)
             shown = directory / "shown.jsonl"
             async with gateway() as (upstream, server_url):
@@ -1224,7 +1246,7 @@ def test_owner_methods_and_attach_reject_agent_credentials():
         assert failure.value.code == code
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             directory = Path(name)
             async with gateway() as (_upstream, server_url):
                 config, socket = write_config(
@@ -1587,8 +1609,27 @@ def test_cancelled_codex_submission_kills_the_cli():
 
         pid = asyncio.run(run())
         # Killed and reaped: the process no longer exists.
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            kernel.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if handle:
+                try:
+                    exit_code = wintypes.DWORD()
+                    assert kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                    assert exit_code.value != 259  # STILL_ACTIVE
+                finally:
+                    kernel.CloseHandle(handle)
+        else:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 def test_linux_codex_command_defaults_to_path_lookup(monkeypatch):
@@ -1679,7 +1720,7 @@ def test_dm_notices_stay_out_of_desktop_wake_and_mention_counts():
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             directory = Path(name)
             shown = directory / "shown.jsonl"
             async with gateway() as (upstream, server_url):
@@ -1769,7 +1810,7 @@ def test_full_first_page_of_dm_notices_still_surfaces_a_later_mention():
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 token = BINDINGS[0]["member_token"]
@@ -1855,7 +1896,7 @@ def test_dm_ipc_routing_credentials_and_error_passthrough():
     from teamup_client.ipc import ClientError, call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 token_a, token_b = (binding["member_token"] for binding in BINDINGS)
@@ -1980,7 +2021,7 @@ def test_old_server_leaves_normal_inbox_available(ignores_unknown_kinds):
     from teamup_client.ipc import ClientError, call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 token_a = BINDINGS[0]["member_token"]
@@ -2047,7 +2088,7 @@ def test_inbox_drains_ordinary_runs_before_processing_mentions(mode):
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 token = BINDINGS[0]["member_token"]
@@ -2130,7 +2171,7 @@ def test_dm_notices_are_typed_deduped_acked_and_survive_restart():
     from teamup_client.ipc import call
 
     async def scenario():
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
                 token_a = BINDINGS[0]["member_token"]
@@ -2254,7 +2295,7 @@ def test_notice_store_migrates_v1_rows_and_keeps_typed_dm_notices():
     from teamup_client._config import Binding
     from teamup_client._notices import binding_scope, open_store
 
-    with tempfile.TemporaryDirectory(dir="/tmp") as name:
+    with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
         socket = Path(name) / "teamup.sock"
         binding = Binding(
             binding_key="B" * 43,

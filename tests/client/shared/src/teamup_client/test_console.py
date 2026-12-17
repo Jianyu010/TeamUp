@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from importlib.metadata import version
 
 import httpx
@@ -1264,6 +1265,7 @@ def test_archive_reads_use_the_selected_binding_and_keep_the_roster_when_chat_is
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
 def test_desktop_admin_session_requires_private_socket_and_launcher_authorization():
     class Reader:
         async def admin_session(self):
@@ -1300,6 +1302,7 @@ def test_desktop_admin_session_requires_private_socket_and_launcher_authorizatio
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
 def test_room_page_limit_is_validated_on_the_private_listener():
     async def scenario():
         upstream = Upstream()
@@ -1740,6 +1743,7 @@ def test_versions_ignore_a_404_that_arrives_after_a_scope_change():
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
 def test_desktop_versions_bypasses_live_connection_gate_and_signed_out_state(tmp_path):
     from urllib.parse import urlsplit
 
