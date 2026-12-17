@@ -1620,7 +1620,9 @@ def test_cancelled_codex_submission_kills_the_cli():
             kernel.GetExitCodeProcess.restype = wintypes.BOOL
             kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
             handle = kernel.OpenProcess(0x1000, False, pid)
-            if handle:
+            if not handle:
+                assert ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such PID
+            else:
                 try:
                     exit_code = wintypes.DWORD()
                     assert kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code))
