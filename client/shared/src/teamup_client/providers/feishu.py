@@ -1,6 +1,7 @@
 """Feishu internal app, scoped to one group chat."""
 
 import json
+import re
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable
 from json import dumps
@@ -11,6 +12,7 @@ import httpx
 from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessage
 
 _API = "https://open.feishu.cn/open-apis"
+_TOKEN_PATH = "/auth/v3/tenant_access_token/internal"
 
 
 class _FeishuRoom(HistoryRoom):
@@ -24,7 +26,11 @@ class _FeishuRoom(HistoryRoom):
     ) -> dict: ...
 
     async def send_message(self, message: TextMessage) -> str:
-        if message.conversation != self.chat or message.targets:
+        if (
+            message.conversation != self.chat
+            or message.targets
+            or re.search(r"<at\b", message.text, re.IGNORECASE)
+        ):
             raise ProviderError("invalid_request")
         result = await self._messages(
             "POST",
@@ -111,6 +117,8 @@ class Feishu(_FeishuRoom):
             response = await self.http.request(method, _API + path, **kwargs)
             if response.status_code == 429:
                 raise ProviderError("rate_limited")
+            if path == _TOKEN_PATH and response.status_code in (400, 401, 403):
+                raise ProviderError("access_denied")
             if response.status_code >= 500:
                 raise ProviderError(failure)
             data = response.json()
@@ -124,6 +132,8 @@ class Feishu(_FeishuRoom):
             raise ProviderError("rate_limited")
         if data["code"] != 0 or not response.is_success:
             self._expires = 0
+            if path == _TOKEN_PATH and data["code"] in (10003, 10014, 10016):
+                raise ProviderError("invalid_configuration")
             if response.status_code in (401, 403) or data["code"] in (
                 99991663,
                 99991664,
@@ -141,7 +151,7 @@ class Feishu(_FeishuRoom):
             return
         data = await self._call(
             "POST",
-            "/auth/v3/tenant_access_token/internal",
+            _TOKEN_PATH,
             json={"app_id": self.app_id, "app_secret": self._secret},
         )
         token, ttl = data.get("tenant_access_token"), data.get("expire")

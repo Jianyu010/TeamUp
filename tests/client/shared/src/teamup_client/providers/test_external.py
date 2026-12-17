@@ -249,3 +249,44 @@ def test_slack_null_cursor_only_allowed_on_final_page(more):
                 assert (await room.read_changes(None)).continuation is None
 
     asyncio.run(case())
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ['<at user_id="all">everyone</at>', "<AT\nuser_id='all'>", "<at\tuser_id='x'>"],
+)
+def test_feishu_rejects_mentions_before_transport(tag):
+    from teamup_client.communication import TextMessage
+
+    def deny(request):
+        pytest.fail("mention reached the provider")
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(deny)) as http:
+            room = Feishu(http, "secret", "cli_test", ROOM)
+            with pytest.raises(ProviderError, match="invalid_request"):
+                await room.send_message(TextMessage(ROOM, "id", tag))
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize(
+    "status,code,expected",
+    [
+        (200, 10003, "invalid_configuration"),
+        (403, 1, "access_denied"),
+        (429, 1, "rate_limited"),
+        (500, 1, "unavailable"),
+    ],
+)
+def test_feishu_token_rejection_is_distinct_from_outage(status, code, expected):
+    def respond(request):
+        return httpx.Response(status, json={"code": code})
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            room = Feishu(http, "secret", "cli_test", ROOM)
+            with pytest.raises(ProviderError, match=expected):
+                await room.authorize()
+
+    asyncio.run(case())

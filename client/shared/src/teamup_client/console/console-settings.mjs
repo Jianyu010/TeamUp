@@ -220,7 +220,7 @@ export async function startSettings() {
     }, "Testing connection…");
   }
 
-  function populate() {
+  function populate(adding = false) {
     host.replaceChildren();
     profiles.replaceChildren();
     for (const profile of data.profiles) {
@@ -244,7 +244,7 @@ export async function startSettings() {
         } else panel.close();
       })));
     }
-    edit(data.profiles.find(p => p.id === data.active));
+    edit(adding && data.providers.length ? undefined : data.profiles.find(p => p.id === data.active));
   }
 
   form.onsubmit = event => { event.preventDefault(); submit("save"); };
@@ -254,23 +254,24 @@ export async function startSettings() {
   panel.onclose = () => controls.replaceChildren();
   trigger.hidden = get("versions").hidden = false;
   get("setup-options").hidden = false;
-  get("setup-options").onclick = () => {
-    trigger.click();
-    if (data?.providers.length) edit();
-  };
-  trigger.onclick = () => {
+  const initial = request("list");
+  function openSettings(adding) {
     panel.showModal();
-    if (data?.providers.length) populate();
-    else void run(async () => { data = await request("list"); populate(); }, "Loading connections…");
-  };
+    if (data?.providers.length) populate(adding);
+    else void run(async () => {
+      data = await (data ? request("list") : initial.catch(() => request("list")));
+      populate(adding);
+    }, "Loading connections…");
+  }
+  get("setup-options").onclick = () => openSettings(true);
+  trigger.onclick = () => openSettings(false);
   try {
-    data = await request("list");
+    data = await initial;
     const active = data.profiles.find(p => p.id === data.active);
     if (active?.mode === "chat") {
       renderRoom(active);
       return true;
     }
-    if (panel.open) populate();
   } catch { /* Older Clients still provide the native workspace. */ }
   return false;
 }
