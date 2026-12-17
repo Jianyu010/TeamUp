@@ -753,7 +753,10 @@ test('initial dispatch and recovery use fresh readiness and guard capability',as
     if(changed==='ready') snapshot.sessions[0].state='starting';
     else snapshot.expected_actor_supported=false;
     const path='/api/room?session='+worker.id+'&room='+ROOM;
-    assert.equal((await handler(request(path))).status,changed==='ready'?409:503);
+    const initial=await handler(request(path));
+    assert.equal(initial.status,changed==='ready'?409:503);
+    // Before any dispatch, missing guard support means the source is unavailable.
+    assert.equal((await initial.json()).state,changed==='ready'?'membership_changed':'unavailable');
     assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
     snapshot.sessions[0].state='ready'; snapshot.expected_actor_supported=true;
     await workspaces.workspace();
@@ -767,7 +770,10 @@ test('initial dispatch and recovery use fresh readiness and guard capability',as
       }
       return original(...args);
     };
-    assert.equal((await handler(request('/api/room?session='+worker.id+'&room='+ROOM))).status,409);
+    const recovery=await handler(request('/api/room?session='+worker.id+'&room='+ROOM));
+    assert.equal(recovery.status,409);
+    // Recovery had verified the guard; losing it changes the protected route and forbids replay.
+    assert.equal((await recovery.json()).state,'membership_changed');
     assert.equal(attempts,1);
   }
 });
