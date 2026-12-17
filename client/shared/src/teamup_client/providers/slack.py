@@ -1,5 +1,6 @@
 """Slack Web API for a single internal application conversation."""
 
+import json
 from html import unescape
 
 import httpx
@@ -15,6 +16,11 @@ class Slack(HistoryRoom):
         self._token = token
         self.workspace = workspace
         self.channel = channel
+        self._author = ""
+
+    @property
+    def author_id(self) -> str:
+        return self._author
 
     async def _call(self, method: str, **kwargs) -> dict:
         sending = method == "chat.postMessage"
@@ -36,6 +42,10 @@ class Slack(HistoryRoom):
             raise ProviderError("not_sent" if sending else "unavailable") from None
         except (httpx.HTTPError, ValueError):
             raise ProviderError(failure) from None
+        return self._checked(data, failure)
+
+    @staticmethod
+    def _checked(data, failure):
         if not data["ok"]:
             error = data.get("error")
             if error in ("ratelimited", "rate_limited"):
@@ -55,9 +65,19 @@ class Slack(HistoryRoom):
         return data
 
     async def authorize(self) -> None:
+        # The configured app is fixed for this Client. Each history read and post
+        # still checks the bot's current permissions at Slack.
+        if self._author:
+            return
         data = await self._call("auth.test")
-        if data.get("team_id") != self.workspace or not data.get("bot_id"):
+        if (
+            data.get("team_id") != self.workspace
+            or not isinstance(data.get("bot_id"), str)
+            or not data["bot_id"]
+        ):
             raise ProviderError("access_denied")
+
+        self._author = data["bot_id"]
 
     async def send_message(self, message: TextMessage) -> str:
         if message.conversation != self.channel or message.targets:
@@ -118,17 +138,58 @@ class Slack(HistoryRoom):
         return Page(tuple(changes), cursor or None)
 
 
+class SlackCLI(Slack):
+    def __init__(self, run, app, workspace, channel):
+        self.workspace = workspace
+        self.channel = channel
+        self._author = ""
+        self.app = app
+        self.run = run
+
+    async def _call(self, method: str, **kwargs) -> dict:
+        send = method == "chat.postMessage"
+        failure = "outcome_unknown" if send else "unavailable"
+        args = ["api", method, "--app=" + self.app, "--no-color", "--skip-update"]
+        if send:
+            args.extend(["--json", json.dumps(kwargs["json"])])
+        elif method == "conversations.history":
+            args.extend(
+                ["--method", "GET", *[f"{k}={v}" for k, v in kwargs["params"].items()]]
+            )
+        try:
+            status, raw = await self.run(self.app, self.workspace, self.channel, args)
+            data = json.loads(raw)
+        except FileNotFoundError:
+            raise ProviderError("invalid_configuration") from None
+        except (OSError, ValueError):
+            raise ProviderError(failure) from None
+        if (
+            not isinstance(data, dict)
+            or type(data.get("ok")) is not bool
+            or (status and data["ok"])
+        ):
+            raise ProviderError(failure)
+        return self._checked(data, failure)
+
+
 SETTINGS = {
     "id": "slack",
     "label": "Slack",
     "mode": "chat",
-    "help": "Use an internal bot invited to this private channel. It needs chat:write and groups:history.",
+    "help": "Use a bot token or a linked Slack CLI app. CLI mode is for synthetic test data only.",
     "fields": [
         {"id": "workspace", "label": "Workspace ID", "placeholder": "T…"},
         {"id": "room", "label": "Channel ID", "placeholder": "C…"},
         {"id": "agent", "label": "Local agent label", "placeholder": "reviewer"},
         {
+            "id": "profile",
+            "label": "Linked CLI app ID",
+            "optional": True,
+            "placeholder": "A…",
+        },
+        {
             "id": "credential",
+            "optional": True,
             "label": "Bot token",
             "type": "password",
             "placeholder": "xoxb-…",
@@ -138,11 +199,16 @@ SETTINGS = {
 
 
 async def connect_room(resources, fields, run):
+    token, profile = fields.get("credential", ""), fields.get("profile", "")
     if not (
-        fields["credential"].startswith("xoxb-")
-        and fields["workspace"].startswith("T")
-        and fields["room"].startswith(("C", "G"))
+        fields["workspace"].startswith("T") and fields["room"].startswith(("C", "G"))
     ):
+        raise ProviderError("invalid_configuration")
+    if profile and token:
+        raise ProviderError("ambiguous_configuration")
+    if profile:
+        return SlackCLI(run, profile, fields["workspace"], fields["room"])
+    if not token.startswith("xoxb-"):
         raise ProviderError("invalid_configuration")
     http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
     return Slack(http, fields["credential"], fields["workspace"], fields["room"])

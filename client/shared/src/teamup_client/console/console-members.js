@@ -370,7 +370,8 @@ export function roomMembers({read, subject, chat, policyChanged, namesChanged, a
     if (flagged) content.push(element("p", flagged.title, "member-liveness"));
     const checkIn = stale ? null : checkInLabel(member.liveness?.last_check_in);
     if (checkIn) content.push(element("p", checkIn, "member-check-in"));
-    content.push(element("p", receipt), element("h4", "Recent communication"));
+    if (Number.isInteger(page.current)) content.push(element("p", receipt));
+    content.push(element("h4", "Recent communication"));
     if (recent) {
       const stamp = Date.parse(recent.created_at);
       content.push(element("p", recent.sender + " · " +

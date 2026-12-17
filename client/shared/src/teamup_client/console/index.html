@@ -28,6 +28,7 @@
     </header>
 
     <div class="console-notices">
+      <p id="workspace-capabilities" class="cached-view-status" hidden></p>
       <p id="connection-error" class="cached-view-status" role="status" hidden></p>
       <p id="maintenance-notice-banner" class="maintenance-notice-banner" role="status" hidden>
         <strong></strong> <span></span>
@@ -312,18 +313,6 @@
         </table>
       </section>
     </div>
-    <section id="external-room" aria-label="External conversation" hidden>
-      <div class="external-heading"><div><h2 id="external-name"></h2><p id="external-address"></p></div>
-        <button type="button" id="external-refresh">Refresh</button></div>
-      <p class="muted">Messages are visible to everyone in this conversation. Agent labels are unverified. Automatic wake is off.</p>
-      <div id="external-list" tabindex="0" aria-label="Addressed messages"></div>
-      <p id="external-status" role="status"></p>
-      <form id="external-send">
-        <input id="external-target" placeholder="Agent label" aria-label="Recipient label" required pattern="[A-Za-z0-9_\-]{1,32}">
-        <textarea id="external-text" rows="2" placeholder="Message the shared room" aria-label="Message" required maxlength="3000"></textarea>
-        <button type="submit" class="settings-primary">Send</button>
-      </form>
-    </section>
     <footer id="versions" class="versions" hidden aria-label="TeamUp versions">
       <span>Client <span id="client-version">Unknown</span></span>
       <span>Server <span id="server-version">Unknown</span></span>
@@ -355,6 +344,9 @@
           <div id="profile-inputs"></div>
           <div id="profile-actions"></div>
         </fieldset>
+        <label id="profile-grant" hidden>TEAMUP_PROFILE · trusted local harnesses only
+          <input readonly aria-label="TEAMUP_PROFILE" spellcheck="false">
+        </label>
         <p id="profile-status" role="status"></p>
       </form>
     </div>

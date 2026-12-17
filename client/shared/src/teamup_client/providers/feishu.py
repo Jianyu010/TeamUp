@@ -20,6 +20,10 @@ class _FeishuRoom(HistoryRoom):
         self.app_id = app_id
         self.chat = chat
 
+    @property
+    def author_id(self) -> str:
+        return self.app_id
+
     @abstractmethod
     async def _messages(
         self, method: str, *, params: dict, json: dict | None = None

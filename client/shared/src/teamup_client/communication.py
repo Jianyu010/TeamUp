@@ -64,4 +64,7 @@ class ProviderError(Exception):
 class HistoryRoom(MessageSender[str], ChangeReader[str, str], Protocol):
     """Bound conversation with newest-first pages and opaque page tokens."""
 
+    @property
+    def author_id(self) -> str: ...
+
     async def authorize(self) -> None: ...

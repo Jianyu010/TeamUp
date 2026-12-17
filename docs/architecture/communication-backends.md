@@ -32,7 +32,7 @@ Use separate interfaces for stronger promises such as durable inbox acknowledgme
 - **Lost send response.** Preserve the request ID. Retry automatically only when the provider guarantees deduplication for that request within its valid scope and time window. Otherwise surface uncertainty.
 - **Reconnect or concurrent reads.** The adapter interprets the checkpoint. One Client reader per source commits the checkpoint and local inbox records together, deduplicating by source message and local recipient. A restart before commit replays the page. A native acknowledgment follows durable local handling under the existing contract.
 - **Expired history.** Report detectable gaps. If a provider cannot establish continuity, describe catch-up as best effort. Never claim complete delivery from an empty page alone.
-- **Changed access.** Stop fetching on denial. Cached content grants no authority. For native wake, retain Server authorization and local approval. For other providers, start with manual reads and replies until identity, revocation and concurrent dispatch have an agreed contract.
+- **Changed access.** Stop fetching on denial. Cached content grants no authority. For native wake, retain Server authorization and local approval. External providers allow polling. Automated wake requires verified identity, revocation and concurrent dispatch guarantees.
 
 ## Next verification scenario
 
@@ -42,4 +42,8 @@ The native contract tests exercise local behavior. External provider identity, r
 
 ## Desktop composition
 
-The [Settings contract](../modules/client-console.md#settings-and-connection-profiles-359) separates the shared renderer, profile selection, provider operations and desktop facilities. A renderer iterates field descriptors and selects a workflow by capability. The desktop host owns native dialogs and lifecycle transitions. Transport adapters own endpoint parsing and reachability checks. The same external mailbox serves the desktop and MCP pilots. Native agents retain the socket and credentials of their original profile across console switches.
+The [Settings contract](../modules/client-console.md#settings-and-connection-profiles-359) separates the shared renderer, profile selection, provider operations and desktop facilities. A renderer iterates field descriptors and selects a workflow by capability. The desktop host owns native dialogs and lifecycle transitions. Transport adapters own endpoint parsing and reachability checks. One local room service serves both Workspace and the shared MCP catalog. Native agents retain the socket and credentials of their original profile across console switches.
+
+## One Console and MCP entry point
+
+Desktop connection settings end at Client launch. Both the native service and configured room service supply the same authenticated Console and MCP IPC boundaries. The renderer consumes workspace capabilities, independent of the provider. The harness uses the same stdio command, tool names and session identifiers. Only the local Client uses provider credentials. A room service maps provider messages to the shared room, member, notification and transcript contracts. It cannot grant native wake or moderation authority.

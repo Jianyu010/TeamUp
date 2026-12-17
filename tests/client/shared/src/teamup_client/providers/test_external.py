@@ -319,3 +319,23 @@ def test_unexpected_response_decoding_error_keeps_reservation(workspace, tmp_pat
         assert attempts == 1
 
     run_case(workspace, tmp_path, case)
+
+
+def test_slack_cli_requires_the_paired_app_and_workspace():
+    from teamup_client.providers.slack import SlackCLI
+
+    calls = []
+
+    async def run(app, workspace, room, args):
+        assert (app, workspace, room) == ("A123456", "T1", "C1")
+        assert "--app=A123456" in args and "--token" not in args
+        calls.append(args[1])
+        return 0, b'{"ok":true,"team_id":"T2","bot_id":"B1"}'
+
+    async def case():
+        provider = SlackCLI(run, "A123456", "T1", "C1")
+        with pytest.raises(ProviderError, match="access_denied"):
+            await provider.authorize()
+
+    asyncio.run(case())
+    assert calls == ["auth.test"]
