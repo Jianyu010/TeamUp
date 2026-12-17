@@ -270,3 +270,45 @@ jobs:
             python3 -E -s -m scripts.ci.freeze set --source main --url "$URL" \
               --reason "CI on main at \`${SHA:0:7}\` concluded $CONCLUSION."
           fi
+
+  fork-review:
+    name: 3 · Advisory fork review
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'CI' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id != github.event.repository.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: fork-review-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: read
+    steps:
+      - name: Fetch main's gate (contents API, not git)
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/gate"
+          for f in scripts/ci/gate.py scripts/ci/admission.py scripts/ci/fork_review.py scripts/ci/model_worker.py .github/ci/policy.json; do
+            mkdir -p "$RUNNER_TEMP/gate/$(dirname "$f")"
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/$f" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$f?ref=$REF"
+          done
+      - name: Review the admitted patch as data
+        working-directory: ${{ runner.temp }}/gate
+        env:
+          TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
+          FORK_REVIEW_MODEL: ${{ vars.FORK_REVIEW_MODEL || vars.AUTOLABEL_MODEL || 'DeepSeek-V4.1-Flash-1214' }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -E -s -m scripts.ci.fork_review

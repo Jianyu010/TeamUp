@@ -187,6 +187,25 @@ def changed_files(gh, pr):
     return gh.call("GET", f"/compare/{base}...{head}?per_page=1")["files"]
 
 
+def anchor_of(previous):
+    if previous:
+        match = re.match(re.escape(MARK) + r"([0-9a-f]{40}) -->", previous["body"])
+        if match:
+            return match[1]
+    return "-"
+
+
+def confirmed(gh, number, anchor, digest):
+    context = f"CI admission #{number}"
+    return anchor != "-" and any(
+        s["creator"]["login"] == BOT
+        and s["context"] == context
+        and s["description"] == digest
+        and s["state"] == "success"
+        for s in gh.pages(f"/commits/{anchor}/statuses")
+    )
+
+
 def process(gh, event):
     original = event["pull_request"]
     number = original["number"]
@@ -208,11 +227,7 @@ def process(gh, event):
         ),
         None,
     )
-    anchor = "-"
-    if previous:
-        match = re.match(re.escape(MARK) + r"([0-9a-f]{40}) -->", previous["body"])
-        if match:
-            anchor = match[1]
+    anchor = anchor_of(previous)
     try:
         grant = grant_for(gh, pr)
         require(pr["mergeable"] is True, "Resolve conflicts and push again.")
@@ -231,14 +246,7 @@ def process(gh, event):
             )
         else:
             require(
-                anchor != "-"
-                and any(
-                    s["creator"]["login"] == BOT
-                    and s["context"] == context
-                    and s["description"] == digest
-                    and s["state"] == "success"
-                    for s in gh.pages(f"/commits/{anchor}/statuses")
-                ),
+                confirmed(gh, number, anchor, digest),
                 "Scope changed or acceptance missing. Please request a fresh decision.",
             )
         try:

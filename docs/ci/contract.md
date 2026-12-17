@@ -21,6 +21,22 @@ jobs on hosted runners under fork restrictions. A revocation cannot recall
 a run already approved. The merge worker still requires a fresh maintainer
 decision via ready. Existing manual workflow approvals remain available.
 
+## Advisory fork review
+
+After native CI succeeds, the merge queue may send the admitted public patch
+as inert JSON to the private worker's existing text-only chat endpoint
+(wire kind `label`). Never send credentials, run PR code, invoke the agent
+review executable or grant tools to that model. Limit input to complete
+text patches fitting the dispatch budget. Each review is tied to one PR,
+base and head. Revalidate admission before publishing. Only bounded text
+findings at P0, P1 or P2 may be displayed. An invalid response or missing
+evidence requires manual review. No output grants merge authority.
+
+During rollout the merge worker requires final `ready` on every outside
+head. Record routine documentation candidates separately from code changes.
+Promotion to unattended merging requires real fork evidence of admission,
+revocation, findings, and final checks against current main.
+
 ## Directory layout
 
 ```text

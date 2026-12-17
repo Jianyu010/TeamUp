@@ -76,7 +76,7 @@ jobs:
           AUTOLABEL_BASE_URL: ${{ vars.AUTOLABEL_BASE_URL }}
           TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
           AUTOLABEL_USE_WORKER: 'true'
-          AUTOLABEL_MODEL: ${{ vars.AUTOLABEL_MODEL || 'DeepSeek-V4.1-Flash-1017' }}
+          AUTOLABEL_MODEL: ${{ vars.AUTOLABEL_MODEL || 'DeepSeek-V4.1-Flash-1214' }}
         run: python3 -E -s -m scripts.ci.autolabel --issue "$ISSUE"
       - name: Lint the labels
         working-directory: ${{ runner.temp }}/issues

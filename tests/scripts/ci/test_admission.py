@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from scripts.ci import admission as ci
+from scripts.ci import fork_review
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -184,3 +185,58 @@ def test_no_approval(fork, case):
 def test_unrelated_run(fork, change):
     _, event, run, grant = fork
     assert ci.select_run(event["pull_request"], [dict(run, **change)], grant, 9) is None
+
+
+@pytest.mark.parametrize(
+    "case", ["green", "failed", "missing", "stale", "invalid", "hold"]
+)
+def test_review_after_admission(fork, monkeypatch, case):
+    gh, event, run, _grant = fork
+    pr = event["pull_request"]
+    pr["draft"] = False
+    gh.file_entries.return_value[0].update(changes=1, patch="+example()")
+    ci.process(gh, event)
+    run["conclusion"] = "failure" if case == "failed" else "success"
+    gh.history["/actions/runs/15/jobs"] = [
+        {"name": name, "conclusion": "success"}
+        for name in ci.load_policy()["required_checks"]
+    ]
+    gh.pages.side_effect = lambda path, **kwargs: gh.history[path]
+    if case == "missing":
+        gh.history["/actions/runs/15/jobs"].pop()
+    if case == "hold":
+        pr["labels"].append({"name": "pr/hold"})
+
+    def worker(*args):
+        if case == "stale":
+            pr["head"]["sha"] = "d" * 40
+        if case == "invalid":
+            return '{"findings": [], "merge":true}'
+        return '{"findings":[{"file":"client/example.py","severity":"P1","reason":"@owner check this"}]}'
+
+    ask = Mock(side_effect=worker)
+    monkeypatch.setattr(fork_review.model_worker, "ask_for_text", ask)
+    if case in ("stale", "hold", "missing"):
+        with pytest.raises(ci.Pause):
+            fork_review.review(gh, run)
+    else:
+        fork_review.review(gh, run)
+    comments = gh.history["/issues/7/comments"]
+    if case in ("green", "invalid"):
+        assert len(comments) == 2
+        body = comments[-1]["body"]
+        assert (
+            "P1 client/example.py" if case == "green" else "review manually"
+        ) in body
+        assert "@owner" not in body
+        with pytest.raises(ci.Pause):
+            fork_review.review(gh, run)
+        assert ask.call_count == 1
+    else:
+        assert len(comments) == 1
+        assert ask.call_count == (case == "stale")
+
+
+def test_partial_patch_cannot_receive_clean_review():
+    with pytest.raises(ci.Pause):
+        fork_review.messages([{"filename": "file", "patch": "+x", "changes": 2}])
