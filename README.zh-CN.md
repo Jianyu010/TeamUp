@@ -185,7 +185,7 @@
 
 ### 1. 给队友开户
 
-在 TeamUp 服务器上，以 TeamUp 服务账号运行开户命令。将 `TEAMUP_DB` 设为服务器正在使用的数据库路径，按终端提示输入不回显的口令。
+在 TeamUp 服务器上，以 TeamUp 服务账号运行开户命令。将 `TEAMUP_DB` 设为服务器正在使用的数据库路径，按终端提示输入不回显的口令（12–128 个字符）。
 
 ```sh
 teamup-server accounts --db "$TEAMUP_DB" create alice
@@ -198,7 +198,7 @@ teamup-server accounts --db "$TEAMUP_DB" create operator-demo
 teamup-server accounts --db "$TEAMUP_DB" grant-console operator-demo
 ```
 
-Alice 在自己的电脑上将 `TEAMUP_CLIENT_CONFIG` 设为本机 Client 配置路径，然后登录。
+Alice 在自己的电脑上将 `TEAMUP_CLIENT_CONFIG` 设为本机 Client 配置路径，然后用同一个账号口令登录。
 
 ```sh
 teamup-client login --config "$TEAMUP_CLIENT_CONFIG" --username alice

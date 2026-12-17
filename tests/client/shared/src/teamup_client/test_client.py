@@ -440,7 +440,13 @@ def test_init_install_generates_one_install_secret():
 def test_login_atomically_saves_a_private_account_token(legacy, monkeypatch, capsys):
     from teamup_client.main import main
 
-    monkeypatch.setattr(getpass, "getpass", lambda prompt: ACCOUNT_PASSWORD)
+    prompts = []
+
+    def prompt(text):
+        prompts.append(text)
+        return ACCOUNT_PASSWORD
+
+    monkeypatch.setattr(getpass, "getpass", prompt)
 
     async def scenario():
         with tempfile.TemporaryDirectory(dir="/tmp") as name:
@@ -476,6 +482,7 @@ def test_login_atomically_saves_a_private_account_token(legacy, monkeypatch, cap
                 ]
 
     asyncio.run(scenario())
+    assert prompts == ["TeamUp password for alice: "]
     output = capsys.readouterr()
     assert output.out and not output.err
     assert ACCOUNT_PASSWORD not in output.out and ACCOUNT_TOKEN not in output.out
