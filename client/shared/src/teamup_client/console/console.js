@@ -41,6 +41,10 @@ const state = {
   connected: false,
 };
 const refreshInterval = 5000;
+const slowDesktopReads = new Set([
+  "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
+  "/api/task-events", "/api/room-archive",
+]);
 const transcriptCatchUpDelay = 250;
 const noGrantMaxViewAgeMs = 15 * 60 * 1000;
 const desktop = location.protocol === "teamup:";
@@ -111,7 +115,8 @@ async function read(path, params, action) {
       },
       body: action?.body ? JSON.stringify(action.body) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(action?.timeout ?? 21000),
+      signal: AbortSignal.timeout(action?.timeout ??
+        (desktop && !action && slowDesktopReads.has(path) ? 70000 : 21000)),
     });
     result = await response.json();
   } catch {
@@ -1685,7 +1690,8 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     else renderWorkspace();
     return;
   }
-  if (state.page === "room" && isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
+  if (state.page === "room" && state.workspace.room_history_epoch === snapshot.room_history_epoch &&
+      isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
     const previousJoin = activeRoom()?.memberships.find((item) => item.session === state.reader);
     if (previousJoin) {
       snapshot = {
@@ -2318,7 +2324,7 @@ get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDra
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (!clientStartup.hidden || (!stage.hidden && state.workspace.workspace_poll_supported)) refresh();
+  if (!clientStartup.hidden || (!stage.hidden && (desktop || state.workspace.workspace_poll_supported))) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;

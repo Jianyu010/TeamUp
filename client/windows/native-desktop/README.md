@@ -1,0 +1,83 @@
+# Native Windows desktop console
+
+This Electron shell shows the approved sessions of running native Windows
+Clients in one window. It uses the shared Console and existing public owner
+attachment and loopback APIs. The WSL desktop and the Windows MCP bridge are
+separate launchers and are still available.
+
+Install the native Python Client and sign in using the
+[Windows guide](../../../docs/tutorials/windows-native-client.md). Start each
+Client with its own private `client.json` and IPC socket. Put the default profile
+at `%LOCALAPPDATA%/TeamUp/client.json`, and additional profiles one directory
+below it, for example `%LOCALAPPDATA%/TeamUp/worker/client.json`. The shell
+attaches to these existing Clients; it does not enroll sessions, start a WSL
+Client, change bindings, or combine account credentials.
+
+From this directory, with Node.js 22.12 or newer:
+
+```powershell
+npm ci
+$env:TEAMUP_DESKTOP_CLIENT = (Get-Command teamup-client.exe).Source
+npm start
+```
+
+`TEAMUP_DESKTOP_CLIENT` selects the native Client executable (default:
+`teamup-client.exe` on PATH). `TEAMUP_DESKTOP_PROFILES` selects the private profile
+directory (default: `%LOCALAPPDATA%/TeamUp`). These are local launch settings;
+credentials remain in each Client. Keep the profile directory private to your
+Windows account.
+
+The root profile selects the Server transport. If there is no root profile, the
+first valid profile in sorted order selects it. That selection stays pinned for
+the lifetime of the window. Profiles for other Servers, linked directories,
+and nested backup directories are not combined. Restart the shell to deliberately
+select a different Server. New matching profiles and new sessions in existing
+Clients appear on the next successful refresh; no app restart is needed.
+
+The Console polls every five seconds and refreshes on focus. An unavailable
+profile cannot supply a selected actor. Room reads and writes always return to
+the selected Client, which retains its own authorization checks. Wake settings
+are managed per Client through its existing owner interface.
+
+For an existing authorized SSH connection, `ssh -C -N ...` can reduce the time to
+transfer large room sync responses. Keep the same approved destination, host-key
+verification, and network route. The shell uses the configured Client transport
+and does not configure system proxies or SSH credentials.
+
+Run `npm test` for discovery, refresh, identity routing, authorization and private
+attachment checks. Run `npm run package:win` on Windows to create a portable
+`dist/TeamUp-win32-x64/TeamUp.exe`. The package includes the shared Console but
+expects an installed native Python Client. Launch settings use the same variables
+as development. Closing the window leaves the attached Clients running.
+
+## Verify on Windows
+
+From the repository root, use Python 3.12 or newer, `uv`, and Node.js 22.12 or
+newer. Install all workspace packages and the locked development dependencies:
+
+```powershell
+uv sync --all-packages --frozen
+uv run --no-sync pytest tests/client/shared tests/test_boundaries.py tests/plugin/mcp/src/teamup_mcp/test_zcode.py -k 'not kimi'
+uv run --no-sync pytest tests/integration/test_native_owner_smoke.py tests/integration/test_codex_registration.py tests/integration/test_codex_wake.py tests/integration/test_antigravity_wake.py
+node --test tests/client/shared/harnesses/zcode-wake-plugin/*.test.mjs tests/client/windows/desktop/*.test.mjs tests/client/windows/native-desktop/*.test.cjs tests/client/shared/src/teamup_client/console/*.test.mjs
+uv run --no-sync mypy -p teamup_client -p teamup_harnesses -p teamup_mcp
+```
+
+These commands do not run the Kimi integration suite. The native owner smoke test
+creates a temporary Server, Client profile, enrollment key, synthetic member,
+room, and message on loopback. It attaches through `console-endpoint`, checks the
+native Workspace capability and history epoch, reads chat, roster, and Board with
+the selected member guard, and checks that a different member is rejected. It
+does not use personal profiles or send to an external Server. The Client type
+check is separate from the Server type check; run `uv run mypy -p teamup_server`
+when validating Server changes.
+
+For an interactive check, start an authorized native Client for each private
+profile as described above and use a test account and room. All combined profiles
+must target the pinned Server. Refresh the window, select a ready session, and
+check that its room, Board, roster, and messages load; exercise writes only in a
+test room. The launcher requires each owner Client to advertise the actor guard
+and provide a native Workspace history epoch. A legacy Client without the guard,
+or a Server unable to provide the required generation, fails closed for scoped
+operations. Upgrade the affected Client and Server before using that source; the
+launcher does not send a scoped operation through an unguarded fallback.
