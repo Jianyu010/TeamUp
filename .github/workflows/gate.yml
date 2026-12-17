@@ -71,7 +71,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-      pull-requests: read
+      pull-requests: write # publish feedback on the pull request
       issues: write
       statuses: write
     steps:
