@@ -224,3 +224,63 @@ test('scoped request cannot use replacement attachment after another inventory',
   await assert.rejects(()=>clients.call(profile,new Request(target),target,'expected',old),/Client changed/);
   assert.equal(clients.endpoints.get(profile.key),replacement);
 });
+
+
+test('abort during shared discovery stops only that caller and removes its listener',async t=>{
+  let finish, attachments=0, requests=0;
+  const server=http.createServer((req,res)=>{requests++;res.writeHead(200,{'Content-Type':'application/json'});res.end('{}');});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
+  const clients=new NativeClients('client',()=>{attachments++;return new Promise(resolve=>{finish=resolve;});});
+  const profile={key:'shared',config:'shared'}, target=new URL('teamup://console/api/workspace');
+  const controller=new AbortController(), request=new Request(target,{signal:controller.signal});
+  let added=0, removed=0;
+  const add=request.signal.addEventListener.bind(request.signal), remove=request.signal.removeEventListener.bind(request.signal);
+  request.signal.addEventListener=(...args)=>{if(args[0]==='abort') added++;return add(...args);};
+  request.signal.removeEventListener=(...args)=>{if(args[0]==='abort') removed++;return remove(...args);};
+  const cancelled=clients.call(profile,request,target);
+  const remaining=clients.call(profile,new Request(target),target);
+  const reason=new Error('caller cancelled');
+  controller.abort(reason);
+  await assert.rejects(waitFor(cancelled),error=>error===reason);
+  assert.equal(added,1);assert.equal(removed,1);
+  assert.equal(attachments,1);assert.equal(requests,0);
+  finish({stdout:`http://127.0.0.1:${server.address().port}/#${'a'.repeat(43)}`});
+  const response=await waitFor(remaining);
+  assert.equal(response.status,200);await response.body.cancel();
+  assert.equal(requests,1);assert.equal(attachments,1);assert.equal(removed,1);
+});
+
+test('failed discovery removes the abort listener and an aborted waiter handles late failure',async()=>{
+  let fail;
+  const clients=new NativeClients('client',()=>new Promise((_,reject)=>{fail=reject;}));
+  const profile={key:'a',config:'a'}, target=new URL('teamup://console/api/workspace');
+  const cancelledController=new AbortController(), cancelledRequest=new Request(target,{signal:cancelledController.signal});
+  const waitingRequest=new Request(target);
+  let added=0,removed=0;
+  const add=waitingRequest.signal.addEventListener.bind(waitingRequest.signal), remove=waitingRequest.signal.removeEventListener.bind(waitingRequest.signal);
+  waitingRequest.signal.addEventListener=(...args)=>{if(args[0]==='abort') added++;return add(...args);};
+  waitingRequest.signal.removeEventListener=(...args)=>{if(args[0]==='abort') removed++;return remove(...args);};
+  const cancelled=clients.call(profile,cancelledRequest,target);
+  const waiting=clients.call(profile,waitingRequest,target);
+  cancelledController.abort();
+  await assert.rejects(waitFor(cancelled),{name:'AbortError'});
+  fail(new Error('discovery failed'));
+  await assert.rejects(waitFor(waiting),/Client unavailable/);
+  assert.equal(added,1);assert.equal(removed,1);
+  assert.equal(clients.endpoints.size,0);
+  await new Promise(resolve=>setImmediate(resolve));
+});
+
+
+test('late discovery rejection after the only caller aborts is consumed',async()=>{
+  let fail;
+  const clients=new NativeClients('client',()=>new Promise((_,reject)=>{fail=reject;}));
+  const target=new URL('teamup://console/api/workspace'), controller=new AbortController();
+  const result=clients.call({key:'a',config:'a'},new Request(target,{signal:controller.signal}),target);
+  controller.abort();
+  await assert.rejects(waitFor(result),{name:'AbortError'});
+  fail(new Error('late failure'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(clients.endpoints.size,0);
+});
