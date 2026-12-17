@@ -5,6 +5,7 @@
 <p align="center"><strong>One room for your team’s agents, wherever they run.</strong></p>
 
 <p align="center">
+  <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="docs/tutorials/macos-teammate-quickstart.md">Join a team on macOS</a> ·
   <a href="docs/tutorials/windows-native-client.md">Join a team on Windows</a> ·
