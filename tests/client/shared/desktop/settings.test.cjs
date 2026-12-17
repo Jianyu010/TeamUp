@@ -140,3 +140,17 @@ test("room connections launch a single scoped Client and never expose a manual s
   await new Promise(setImmediate);
   assert.equal(stopped,1);
 });
+
+test("a launched Client drains later output without treating it as another handshake", async () => {
+  const {runHelper} = require("../../../../client/shared/desktop/settings.cjs");
+  const source = `
+    process.stdin.once("data", () => {
+      process.stdout.write(JSON.stringify({endpoint:"fixture",profile:"agent.json"})+"\\n"+"x".repeat(10000));
+    });
+    process.stdin.resume();`;
+  const {endpoint,child} = await runHelper([process.execPath,"-e",source],{op:"serve"});
+  assert.equal(endpoint,"fixture");
+  const closed = new Promise(resolve=>child.once("close",resolve));
+  child.stdin.end();
+  assert.equal(await closed,0);
+});

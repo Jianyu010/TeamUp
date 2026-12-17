@@ -21,13 +21,16 @@ function runHelper(command, request) {
     if (persistent) {
       const timer = setTimeout(() => child.kill(), 30000);
       child.once("close", () => clearTimeout(timer));
-      child.stdout.setEncoding("utf8").on("data", chunk => {
-        result += chunk;
+      child.stdout.setEncoding("utf8").on("data", function handshake(chunk) {
+        const end = chunk.indexOf("\n");
+        result += end < 0 ? chunk : chunk.slice(0, end);
         if (result.length > 8192) return child.kill();
-        if (!result.includes("\n")) return;
+        if (end < 0) return;
+        child.stdout.off("data", handshake);
+        child.stdout.resume();
         clearTimeout(timer);
         try {
-          const {endpoint, profile} = JSON.parse(result.split("\n")[0]);
+          const {endpoint, profile} = JSON.parse(result);
           if (!endpoint || !profile) throw new Error();
           resolve({endpoint, profile, child});
         } catch {

@@ -131,6 +131,18 @@ def test_one_room_through_authenticated_ipc_and_workspace():
                         assert snapshot["rooms"][0]["id"] == room
                         assert "wake" not in snapshot["capabilities"]
                         query = {"room": room, "session": snapshot["sessions"][0]["id"]}
+                        for bad in (
+                            {"limit": "abc"},
+                            {"before": "0"},
+                            {"after": str(2**63)},
+                            {"after": "0", "before": "2"},
+                            {"limit": "101"},
+                        ):
+                            failed = await http.get(
+                                "/api/room", params={**query, **bad}
+                            )
+                            assert failed.status_code == 400
+                            assert failed.json() == {"state": "invalid_request"}
                         result = (await http.get("/api/room", params=query)).json()
                         assert [m["text"] for m in result["messages"]] == [
                             "check",

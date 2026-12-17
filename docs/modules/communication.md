@@ -47,6 +47,8 @@ The room transcript contains TeamUp text envelopes. Each retains the provider au
 
 Notification reads follow the [stateless cursor contract](mcp-client-v1.md#late-notices). Omitting `after` starts at zero on every backend. A read records only the individual notices returned for this routing label, independently of the requested cursor. A status check refreshes the source and validates the current bot identity before counting all unseen mentions. The same ordered limit of sixteen recipients applies across providers.
 
+The old diagnostic inbox retains its own rows and cursors. Its head covered addressed messages only and must never seed a room timeline. A new installation starts with a fresh provider scan. Content no longer available at the provider cannot be recovered as authorized room history.
+
 Only a successful authorized provider read may release cached history. Apply a complete scan and its high-water mark atomically. A missing boundary yields `history_gap`. Never return another conversation’s data. A request ID is scoped to the sender and conversation. Keep the original receipt after acceptance. Reject a changed intent and preserve ambiguous outcomes after a lost response. The bridge never automatically resends a potentially accepted message.
 
 ## Live pilot evidence

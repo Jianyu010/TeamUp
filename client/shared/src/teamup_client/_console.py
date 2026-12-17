@@ -1719,6 +1719,7 @@ class Handler(BaseHTTPRequestHandler):
                     "unavailable": 503,
                 }.get(data.get("state"), 503)
                 if write
+                else 400 if self._projection is not None and data.get("state") == "invalid_request"
                 else 403 if self._projection is not None and data.get("state") == "unauthorized"
                 else 409 if data.get("state") == "member_identity_changed" or (desktop and data.get("state") == "sign_in_required") else 200
             )

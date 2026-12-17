@@ -189,7 +189,12 @@ export function startSettings() {
         if (op === "forget" && !window.confirm("Forget the saved credentials for this connection?")) return;
         const result = await request(op);
         if (result.state === "forgotten") {
-          showStatus("Saved credentials removed.");
+          data = undefined;
+          profiles.replaceChildren();
+          host.replaceChildren();
+          get("profile-grant").hidden = true;
+          get("profile-grant").querySelector("input").value = "";
+          panel.close();
         } else panel.close();
       })));
     }

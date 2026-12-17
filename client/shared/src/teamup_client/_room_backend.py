@@ -313,6 +313,33 @@ class RoomBackend:
             "/api/room-members",
         ):
             return {"state": "unsupported"}
+        if path == "/api/room":
+            if (
+                not {"session", "room"}
+                <= params.keys()
+                <= {"session", "room", "limit", "before", "after"}
+                or {"after", "before"} <= params.keys()
+            ):
+                return {"state": "invalid_request"}
+            numbers = {
+                k: v for k, v in params.items() if k in {"limit", "before", "after"}
+            }
+            if any(
+                not v.isascii() or not v.isdecimal() or len(v) > 19
+                for v in numbers.values()
+            ):
+                return {"state": "invalid_request"}
+            limit = int(numbers.get("limit", "50"))
+            after = int(numbers["after"]) if "after" in numbers else None
+            before = (
+                None if after is not None else int(numbers.get("before", 2**63 - 1))
+            )
+            if (
+                not 1 <= limit <= 100
+                or (after is not None and after >= 2**63)
+                or (before is not None and not 1 <= before < 2**63)
+            ):
+                return {"state": "invalid_request"}
         try:
             await self._sync()
         except ClientError as exc:
@@ -374,17 +401,13 @@ class RoomBackend:
                     {**m, "id": mid, "role": m["name"]} for mid, m in members.items()
                 ],
             }
-        limit = max(1, min(100, int(params.get("limit", 50))))
-        before = None if "after" in params else int(params.get("before", 2**63 - 1))
-        rows = self.mail.timeline(
-            after=int(params.get("after", 0)), before=before, limit=limit + 1
-        )
+        rows = self.mail.timeline(after=after or 0, before=before, limit=limit + 1)
         more = len(rows) > limit
         rows = rows[-limit:] if before else rows[:limit]
         return transcript_page(
             [self._message(row, members) for row in rows],
             list(members.values()),
             limit=limit,
-            after=int(params["after"]) if "after" in params else None,
+            after=after,
             more=more,
         )
