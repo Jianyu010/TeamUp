@@ -7,6 +7,26 @@ function identifier(profile, local, member = '', retired = false) {
 }
 function reply(value, status = 200) { return Response.json(value, { status, headers }); }
 function number(value) { try { return BigInt(value ?? 0); } catch { return 0n; } }
+const slowScopedReads = new Set(['/api/room', '/api/room-members', '/api/room-board', '/api/tasks', '/api/task-events', '/api/room-archive']);
+function discard(response) {
+  try { void response?.body?.cancel().catch(() => {}); } catch { /* Already consumed or locked. */ }
+}
+function bounded(promise, signal, late = () => {}) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = () => signal.removeEventListener('abort', abort);
+    const abort = () => { if (!done) { done = true; finish(); reject(signal.reason); } };
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, {once:true});
+    Promise.resolve(promise).then(value => {
+      if (done) { late(value); return; }
+      done = true; finish(); resolve(value);
+    }, error => {
+      if (!done) { done = true; finish(); reject(error); }
+    });
+  });
+}
+
 function membershipKey(entry) {
   return entry ? JSON.stringify([entry.membership_id ?? null, entry.current ?? null, entry.acknowledged ?? null]) : null;
 }
@@ -18,13 +38,15 @@ function sameRoute(a, b, room) {
 }
 
 class Workspaces {
-  constructor(profiles, call, {readTimeout = 15000} = {}) {
+  constructor(profiles, call, {readTimeout = 15000, scopedTimeout = 20000, slowScopedTimeout = 69000} = {}) {
     this.profiles = typeof profiles === 'function' ? profiles : async () => profiles;
     this.call = call;
     this.routes = new Map();
     this.refreshing = null;
     this.inventories = new Map();
     this.readTimeout = readTimeout;
+    this.scopedTimeout = scopedTimeout;
+    this.slowScopedTimeout = slowScopedTimeout;
   }
 
   async read(profile, path, signal) {
@@ -43,8 +65,10 @@ class Workspaces {
     try {
       return await Promise.race([timeout, (async () => {
         const response = await this.call(profile, new Request(target, {signal:controller.signal}), target);
+        if (controller.signal.aborted) { discard(response); throw controller.signal.reason; }
         if (response.status !== 200) { await response.body?.cancel(); throw new Error('unavailable'); }
         const snapshot = await response.json();
+        if (controller.signal.aborted) { discard(response); throw controller.signal.reason; }
         if (snapshot && typeof snapshot === 'object' && response[inventoryAttachment] !== undefined) {
           Object.defineProperty(snapshot, inventoryAttachment, {value:response[inventoryAttachment]});
         }
@@ -168,16 +192,20 @@ class Workspaces {
     if (target.pathname === '/api/login') return request.method === 'GET' ? reply({state:'ready'}) : failure(409,'invalid_request');
     if (target.pathname === '/api/wake-settings') return request.method==='GET' ? reply({state:'unavailable'}) : failure(409,'invalid_request');
     if (target.pathname === '/api/maintenance-notice' && request.method === 'GET') return reply(await this.first('/api/maintenance-notice'));
+    const signal = request.method === 'GET'
+      ? AbortSignal.any([request.signal, AbortSignal.timeout(slowScopedReads.has(target.pathname) ? this.slowScopedTimeout : this.scopedTimeout)])
+      : request.signal;
+    const scopedRequest = request.method === 'GET' ? new Request(request, {signal}) : request;
     const session = target.searchParams.get('session');
     const route = this.routes.get(session);
     if (!route) return failure(404,'not_found');
-    const profiles = await this.profiles();
+    const profiles = await bounded(this.profiles(), signal);
     if (!profiles.some(profile=>attachmentKey(profile)===attachmentKey(route.profile))) {
       if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(404,'not_found');
     }
     if (route.retired && request.method==='POST') return failure(404,'not_found');
-    const latest = await this.inventory(route.profile);
+    const latest = await this.read(route.profile, '/api/workspace', signal);
     if (latest.expected_actor_supported !== true || typeof latest.room_history_epoch !== 'string' || !latest.room_history_epoch || typeof route.member !== 'string' || !route.member) {
       return failure(503,'unavailable');
     }
@@ -191,34 +219,30 @@ class Workspaces {
     const local = new URL(target);
     local.searchParams.set('session',route.local);
     const publish = async (response, expectedRoute) => {
-      const current = await this.profiles();
-      if (request.signal.aborted || !sameRoute(this.routes.get(session), expectedRoute, room) ||
+      let current;
+      try { current = await bounded(this.profiles(), signal); }
+      catch (error) { discard(response); throw error; }
+      if (signal.aborted || !sameRoute(this.routes.get(session), expectedRoute, room) ||
           (response[attachmentCurrent] && !response[attachmentCurrent]()) ||
           !current.some(profile => attachmentKey(profile) === attachmentKey(expectedRoute.profile))) {
-        await response.body?.cancel();
+        discard(response);
         return failure(409,'membership_changed');
       }
       return response;
     };
-    const beforeDispatch = await this.profiles();
-    if (request.signal.aborted || !sameRoute(this.routes.get(session), route, room) ||
+    const beforeDispatch = await bounded(this.profiles(), signal);
+    if (signal.aborted || !sameRoute(this.routes.get(session), route, room) ||
         !beforeDispatch.some(profile => attachmentKey(profile) === attachmentKey(route.profile))) {
       return failure(409,'membership_changed');
     }
     try {
-      const response = await this.call(route.profile,request,local,route.member,latest[inventoryAttachment]);
+      const response = await bounded(this.call(route.profile,scopedRequest,local,route.member,latest[inventoryAttachment]), signal, discard);
       return await publish(response, route);
     } catch (error) {
-      if (request.method !== 'GET' || request.signal.aborted || error.code !== 'CLIENT_TRANSPORT_CLOSED') throw error;
+      if (request.method !== 'GET' || signal.aborted || error.code !== 'CLIENT_TRANSPORT_CLOSED') throw error;
       // Do not reuse a pre-failure inventory or wait for unrelated Clients.
-      const retrySignal = AbortSignal.any([request.signal, AbortSignal.timeout(this.readTimeout)]);
-      const freshSnapshot = await this.read(route.profile, '/api/workspace', retrySignal);
-      const currentProfiles = await new Promise((resolve, reject) => {
-        const aborted = () => reject(retrySignal.reason);
-        if (retrySignal.aborted) return aborted();
-        retrySignal.addEventListener('abort', aborted, {once:true});
-        this.profiles().then(resolve, reject).finally(() => retrySignal.removeEventListener('abort', aborted));
-      });
+      const freshSnapshot = await this.read(route.profile, '/api/workspace', signal);
+      const currentProfiles = await bounded(this.profiles(), signal);
       const freshRoute = this.routes.get(session);
       const actor = (route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions)
         ?.find(item => item.id === route.local);
@@ -237,9 +261,9 @@ class Workspaces {
           membership(latest) !== membership(freshSnapshot)) {
         return failure(409,'membership_changed');
       }
-      if (retrySignal.aborted) throw retrySignal.reason;
+      if (signal.aborted) throw signal.reason;
       if (!sameRoute(this.routes.get(session), freshRoute, room)) return failure(409,'membership_changed');
-      const response = await this.call(route.profile,request,local,route.member,freshSnapshot[inventoryAttachment]);
+      const response = await bounded(this.call(route.profile,scopedRequest,local,route.member,freshSnapshot[inventoryAttachment]), signal, discard);
       return publish(response, freshRoute);
     }
   }

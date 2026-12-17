@@ -76,6 +76,7 @@ class NativeClients {
     }
     if (target.pathname === "/api/workspace" && response.status === 200) {
       const inventory = await response.clone().json().catch(() => null);
+      if (request.signal.aborted) { void response.body?.cancel().catch(() => {}); throw request.signal.reason; }
       if (this.endpoints.get(key) !== pending) { await response.body?.cancel(); throw new Error("Client changed"); }
       Object.defineProperty(response, inventoryAttachment, {value:pending});
       if (inventory?.expected_actor_supported === true) this.inventoriedEndpoints.set(key, pending);

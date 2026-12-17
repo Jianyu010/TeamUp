@@ -2,6 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {Workspaces} = require('../../../../client/windows/native-desktop/workspaces.cjs');
 const {createConsoleHandler} = require('../../../../client/windows/native-desktop/console-protocol.cjs');
+function waitFor(promise, ms=2000) {
+  let timer;
+  return Promise.race([promise, new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('barrier timed out')),ms);})])
+    .finally(()=>clearTimeout(timer));
+}
 const ROOM = '247629c4-8e54-4d0e-8b25-7a8c43bf85b2';
 const MEMBER_A = '93e57f02-b2d7-4145-a968-9f0b60319c71';
 const MEMBER_B = 'a4a4610b-42b2-45d3-9002-c4ee89fe3427';
@@ -104,7 +109,7 @@ test('a removed profile cannot publish a late inventory',async()=>{
   let release;
   const wait=new Promise(resolve=>{release=resolve;});
   const workspaces=new Workspaces(async()=>[...profiles],async()=>{
-    await wait;
+    await waitFor(wait);
     return Response.json({sessions:[{id:'late',state:'ready'}],rooms:[]});
   });
   const pending=workspaces.workspace();
@@ -182,17 +187,19 @@ test('a timed out old inventory cannot overwrite a newer source epoch',async()=>
   const settled = new Promise(resolve => { lateSettled=resolve; });
   const profile={key:'worker',name:'Worker'};
   const workspaces=new Workspaces([profile],async()=>{
-    if(++count===1) {await delayed;return {status:200, json:async()=>{try { return {sessions:[{id:'stale',state:'ready',member_id:MEMBER_A}],rooms:[],room_history_epoch:'old'}; } finally { lateSettled(); } }};}
+    if(++count===1) {await waitFor(delayed);return {status:200, json:async()=>{try { return {sessions:[{id:'stale',state:'ready',member_id:MEMBER_A}],rooms:[],room_history_epoch:'old'}; } finally { lateSettled(); } }};}
     return Response.json({sessions:[],rooms:[],room_history_epoch:'new'});
   },{readTimeout:20});
-  await assert.rejects(()=>workspaces.workspace());
-  const fresh=await workspaces.workspace();
-  release();
-  await Promise.race([settled, new Promise(resolve=>setTimeout(resolve,50))]);
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(workspaces.routes.size,0);
-  assert.equal(count,2);
-  assert.ok(fresh.room_history_epoch);
+  try {
+    await assert.rejects(()=>workspaces.workspace());
+    const fresh=await waitFor(workspaces.workspace());
+    release();
+    await Promise.race([settled, new Promise(resolve=>setTimeout(resolve,50))]);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(workspaces.routes.size,0);
+    assert.equal(count,2);
+    assert.ok(fresh.room_history_epoch);
+  } finally { release(); }
 });
 
 
@@ -317,7 +324,7 @@ test('targeted retry ignores unrelated stuck refresh and respects caller cancell
   workspaces.call=async(profile,req,target,expected)=>{
     if(target.pathname==='/api/workspace' && profile.key==='worker') {
       inventories++;
-      if(inventories===2) {entered(); await blocked;}
+      if(inventories===2) {entered(); await waitFor(blocked);}
     }
     if(target.pathname==='/api/room') {
       if(!failed) {failed=true;throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});}
@@ -329,10 +336,11 @@ test('targeted retry ignores unrelated stuck refresh and respects caller cancell
   const controller=new AbortController();
   const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
   const task=workspaces.handle(new Request(target,{signal:controller.signal}),target);
-  await started;
-  controller.abort();
-  await assert.rejects(Promise.race([task,new Promise((_,reject)=>setTimeout(()=>reject(new Error('waited too long')),500))]), error=>error.name==='AbortError');
-  release();
+  try {
+    await waitFor(started);
+    controller.abort();
+    await assert.rejects(waitFor(task), error=>error.name==='AbortError');
+  } finally { controller.abort(); release(); }
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(replayed,0);
   assert.equal(snapshots.get('worker').sessions[0].member_id,MEMBER_B);
@@ -371,15 +379,16 @@ test('a source removed while a scoped response is in flight cannot publish it',a
   const gate=new Promise(resolve=>{release=resolve;});
   const original=workspaces.call;
   workspaces.call=async(profile,req,target,expected)=>{
-    if(target.pathname==='/api/room') {entered();await gate;}
+    if(target.pathname==='/api/room') {entered();await waitFor(gate);}
     return original(profile,req,target,expected);
   };
   const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
   const pending=workspaces.handle(new Request(target),target);
-  await started;
-  workspaces.profiles=async()=>[{key:'lead',name:'Lead'}];
-  release();
-  assert.equal((await pending).status,409);
+  try {
+    await waitFor(started);
+    workspaces.profiles=async()=>[{key:'lead',name:'Lead'}];
+  } finally { release(); }
+  assert.equal((await waitFor(pending)).status,409);
 });
 
 test('an unchanged refresh does not discard in-flight scoped reads or writes',async()=>{
@@ -392,16 +401,17 @@ test('an unchanged refresh does not discard in-flight scoped reads or writes',as
     const gate=new Promise(resolve=>{release=resolve;});
     const original=workspaces.call;
     workspaces.call=async(profile,req,target,expected)=>{
-      if(target.pathname==='/api/room-board') {entered();await gate;}
+      if(target.pathname==='/api/room-board') {entered();await waitFor(gate);}
       return original(profile,req,target,expected);
     };
     const target=new URL('teamup://console/api/room-board?session='+worker.id+'&room='+ROOM);
     const req=request(target.pathname+target.search,method,method==='POST'?{rules:'r'}:undefined);
     const pending=workspaces.handle(req,target);
-    await started;
-    await workspaces.workspace();
-    release();
-    assert.equal((await pending).status,200);
+    try {
+      await waitFor(started);
+      await waitFor(workspaces.workspace());
+    } finally { release(); }
+    assert.equal((await waitFor(pending)).status,200);
   }
 });
 
@@ -414,14 +424,81 @@ test('changed room membership while a scoped response is in flight discards the 
   const gate=new Promise(resolve=>{release=resolve;});
   const original=workspaces.call;
   workspaces.call=async(profile,req,target,expected)=>{
-    if(target.pathname==='/api/room') {entered();await gate;}
+    if(target.pathname==='/api/room') {entered();await waitFor(gate);}
     return original(profile,req,target,expected);
   };
   const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
   const pending=workspaces.handle(new Request(target),target);
-  await started;
-  snapshots.get('worker').rooms[0].memberships[0].membership_id='replacement';
-  await workspaces.workspace();
-  release();
-  assert.equal((await pending).status,409);
+  try {
+    await waitFor(started);
+    snapshots.get('worker').rooms[0].memberships[0].membership_id='replacement';
+    await waitFor(workspaces.workspace());
+  } finally { release(); }
+  assert.equal((await waitFor(pending)).status,409);
+});
+
+
+test('one scoped deadline bounds every profile, inventory, transport, and publish phase',async()=>{
+  for(const stage of ['lookup','inventory','before','initial-call','publish','retry-inventory','retry-lookup','retry-call','retry-publish']) {
+    const {workspaces}=setup();
+    const initial=await waitFor(workspaces.workspace());
+    const worker=initial.sessions.find(s=>s.label==='Worker');
+    workspaces.scopedTimeout=80;workspaces.slowScopedTimeout=80;
+    const originalCall=workspaces.call, originalProfiles=workspaces.profiles;
+    let profileCalls=0, inventories=0, attempts=0, release, forwardedSignal;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const retry=stage.startsWith('retry-');
+    workspaces.profiles=async()=>{
+      profileCalls++;
+      const stop=stage==='lookup'?1:stage==='before'?2:stage==='publish'?3:stage==='retry-lookup'?3:stage==='retry-publish'?4:0;
+      if(profileCalls===stop) await waitFor(gate);
+      return originalProfiles();
+    };
+    workspaces.call=async(profile,req,target,expected)=>{
+      if(target.pathname==='/api/workspace') {
+        inventories++;
+        if((stage==='inventory' && inventories===1)||(stage==='retry-inventory' && inventories===2)) {
+          forwardedSignal=req.signal;
+          await waitFor(gate);
+        }
+      }
+      if(target.pathname==='/api/team') {
+        attempts++;
+        if(retry && attempts===1) throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+        if(stage==='initial-call'||(stage==='retry-call' && attempts===2)) {
+          forwardedSignal=req.signal;
+          await waitFor(gate);
+        }
+      }
+      return originalCall(profile,req,target,expected);
+    };
+    const target=new URL('teamup://console/api/team?session='+worker.id);
+    try {
+      await assert.rejects(waitFor(workspaces.handle(new Request(target),target)), error=>error.name==='TimeoutError',stage);
+      assert.ok(attempts <= (retry?2:1));
+      if (forwardedSignal) assert.equal(forwardedSignal.aborted,true,stage);
+    } finally { release(); }
+  }
+});
+
+
+test('response arriving after deadline is cancelled and never published',async()=>{
+  const {workspaces}=setup();
+  const initial=await waitFor(workspaces.workspace());
+  const worker=initial.sessions.find(s=>s.label==='Worker');
+  workspaces.scopedTimeout=60;
+  let release,cancelled=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const original=workspaces.call;
+  workspaces.call=async(profile,req,target,expected)=>{
+    if(target.pathname!=='/api/team') return original(profile,req,target,expected);
+    await waitFor(gate);
+    return new Response(new ReadableStream({cancel(){cancelled=true;}}),{status:200});
+  };
+  const target=new URL('teamup://console/api/team?session='+worker.id);
+  try {
+    await assert.rejects(waitFor(workspaces.handle(new Request(target),target)), error=>error.name==='TimeoutError');
+  } finally {release();}
+  await waitFor(new Promise(resolve=>setImmediate(resolve)));
+  assert.equal(cancelled,true);
 });

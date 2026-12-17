@@ -1,6 +1,11 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const http=require('node:http');
+function waitFor(promise, ms=2000) {
+  let timer;
+  return Promise.race([promise, new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('barrier timed out')),ms);})])
+    .finally(()=>clearTimeout(timer));
+}
 const {NativeClients}=require('../../../../client/windows/native-desktop/native-client.cjs');
 
 test('attachment stays in a private pipe and does not retry authorization denial or writes',async t=>{
@@ -13,7 +18,7 @@ test('attachment stays in a private pipe and does not retry authorization denial
     res.end(JSON.stringify({state:'unauthorized'}));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
   const clients=new NativeClients('teamup-client.exe',async(exe,args,options)=>{
     attachments++;
     assert.equal(exe,'teamup-client.exe');
@@ -42,7 +47,7 @@ test('trusted expected member is sent on scoped requests without retry or render
     res.end(JSON.stringify({state:'unauthorized'}));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
   const clients=new NativeClients('client',async()=>({stdout:`http://127.0.0.1:${server.address().port}/#${'a'.repeat(43)}`}));
   const inventory=new URL('teamup://console/api/workspace');
   const pending=clients.endpoint({key:'a',config:'a'});
@@ -73,7 +78,7 @@ test('only an inventory advertising the guard attests an attachment',async t=>{
     res.end(JSON.stringify({expected_actor_supported:supported}));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
   const clients=new NativeClients('client',async()=>({stdout:`http://127.0.0.1:${server.address().port}/#${'a'.repeat(43)}`}));
   const profile={key:'a',config:'a'};
   const inventory=new URL('teamup://console/api/workspace');
@@ -123,14 +128,14 @@ test('old failed request cannot evict an already replaced endpoint',async t=>{
   const reached=new Promise(resolve=>{started=resolve;});
   const server=http.createServer((req,res)=>{started(); closeOld=()=>req.socket.destroy();});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
   const clients=new NativeClients('client',async()=>({stdout:`http://127.0.0.1:${server.address().port}/#${'a'.repeat(43)}`}));
   const profile={key:'a',config:'a'};
   const old=clients.endpoint(profile);
   clients.inventoriedEndpoints.set('a',old);
   const target=new URL('teamup://console/api/room?session=original');
   const request=clients.call(profile,new Request(target),target,'expected');
-  await reached;
+  await waitFor(reached);
   const replacement=Promise.resolve({port:1,token:'new'});
   clients.endpoints.set('a',replacement);
   clients.inventoriedEndpoints.set('a',replacement);
@@ -145,13 +150,13 @@ test('caller abort does not evict its healthy endpoint',async t=>{
   const reached=new Promise(resolve=>{started=resolve;});
   const server=http.createServer((req,res)=>{started(); req.on('close',()=>res.end());});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
   const clients=new NativeClients('client',async()=>({stdout:`http://127.0.0.1:${server.address().port}/#${'a'.repeat(43)}`}));
   const profile={key:'a',config:'a'}, pending=clients.endpoint(profile);
   clients.inventoriedEndpoints.set('a',pending);
   const target=new URL('teamup://console/api/room?session=original'), controller=new AbortController();
   const result=clients.call(profile,new Request(target,{signal:controller.signal}),target,'expected');
-  await reached; controller.abort();
+  try { await waitFor(reached); } finally { controller.abort(); }
   await assert.rejects(result);
   assert.equal(clients.endpoints.get('a'),pending);
   assert.equal(clients.inventoriedEndpoints.get('a'),pending);
@@ -165,7 +170,7 @@ for (const denied of [401,502]) test(`inventory ${denied} clears only its endpoi
     res.end(JSON.stringify(count===1?{state:'unauthorized'}:{expected_actor_supported:true}));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
   const clients=new NativeClients('client',async()=>{
     attachments++;
     return {stdout:`http://127.0.0.1:${server.address().port}/#${'a'.repeat(43)}`};
