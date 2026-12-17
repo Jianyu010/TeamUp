@@ -386,6 +386,17 @@ class ConsoleReader:
         if self._room_sync is not None:
             self._room_sync.invalidate_reader(identity, room_id)
 
+    def native_generation_sessions(self) -> tuple[ConsoleSession, ...]:
+        return tuple(self._sessions())
+
+    async def native_server_generation(self, session: ConsoleSession) -> str | None:
+        async def read(path, query):
+            return await self._read(session, path, query)
+
+        generation = await room_sync_generation(read)
+        self._record_server_generation("", generation)
+        return generation
+
     async def room_preview_generation(self, identity: str, room_id: str) -> str | None:
         session = self._current(identity)
         if session is None:

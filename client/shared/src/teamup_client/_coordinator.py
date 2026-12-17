@@ -393,6 +393,8 @@ class Coordinator:
         if session.member_id is not None or durable or self.bindings.signed_in_console:
             await self._verify_member(session)
         require_expected_actor(self._console_id(identity), session)
+        if expected_actor.get() is not None and self._sessions.get(identity) is not session:
+            raise ClientError("member_identity_changed", "Local actor changed")
         self.bindings.require_binding(session)
         revision = session.revision
         result = None

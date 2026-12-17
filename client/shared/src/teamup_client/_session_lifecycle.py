@@ -36,6 +36,12 @@ class SessionLifecycle:
     def _require_expected_actor(self, session):
         if expected_actor.get() is not None:
             require_expected_actor(self.bindings.console_id(session.identity), session)
+            sessions = getattr(self.bindings, "sessions", None)
+            if sessions is not None:
+                current = sessions.get(session.identity)
+                pending = self.bindings.pending_retirements.get(session.identity)
+                if current is not session and not (current is None and pending and pending[0] is session):
+                    raise ClientError("member_identity_changed", "Local actor changed")
 
     async def _member_request(self, session, method, path, **kwargs):
         self._require_expected_actor(session)

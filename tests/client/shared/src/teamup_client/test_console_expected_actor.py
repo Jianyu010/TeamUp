@@ -99,7 +99,8 @@ def test_owner_workspace_reports_generation_changes_on_http_endpoint():
             assert (identity, room) == (ACTOR, ROOM)
             return generation[0]
         reader.live_workspace = workspace
-        reader.room_preview_generation = observe
+        reader.native_generation_sessions = lambda: (ConsoleSession(ACTOR, 'codex', 'actor', 'token'),)
+        reader.native_server_generation = lambda session: observe(session.id, ROOM)
         async with serve_console(reader) as url:
             origin, credential = url.split('#')
             headers = {'Authorization': f'Bearer {credential}', 'X-TeamUp-Native-Workspace': '1'}
@@ -234,7 +235,8 @@ def test_native_workspace_requires_generation_without_changing_legacy_workspace(
         async def unsupported(*args):
             return None
         reader.live_workspace = workspace
-        reader.room_preview_generation = unsupported
+        reader.native_generation_sessions = lambda: (ConsoleSession(ACTOR, 'codex', 'actor', 'token'),)
+        reader.native_server_generation = unsupported
         async with serve_console(reader) as url:
             origin, credential = url.split('#')
             auth = {'Authorization': f'Bearer {credential}'}
@@ -530,32 +532,28 @@ def test_guarded_retire_receipt_accepts_only_original_member(kind):
     asyncio.run(scenario())
 
 
-def test_native_workspace_reuses_candidate_and_recovers_stale_candidate():
+def test_native_workspace_uses_one_inventory_and_skips_unhealthy_binding():
     from teamup_client._console import ConsoleSession as Controller
     from teamup_client.ipc import ClientError
 
     async def scenario():
-        rooms = [[{'id': ROOM, 'memberships': [{'session': ACTOR}]}]]
         reads, probes = [], []
         class Reader:
+            def native_generation_sessions(self): return ('unhealthy', 'healthy')
             async def live_workspace(self, *, directory_deadline):
                 reads.append(directory_deadline)
-                return {'sessions': [], 'rooms': rooms[0]}
-            async def room_preview_generation(self, identity, room):
-                probes.append((identity, room))
-                if not rooms[0]: raise ClientError('not_found', 'stale')
+                return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': ACTOR}]}]}
+            async def native_server_generation(self, session):
+                probes.append(session)
+                if session == 'unhealthy': raise ClientError('unavailable', 'offline')
                 return 'generation'
         reader = Reader()
         controller = Controller(reader, None, None, None)
-        first = await controller.native_workspace(reader, 0)
+        first = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
+        second = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
         assert len(reads) == 2
-        second = await controller.native_workspace(reader, 0)
-        assert len(reads) == 3
+        assert probes == ['unhealthy', 'healthy', 'healthy', 'healthy', 'healthy']
         assert first['room_history_epoch'] == second['room_history_epoch']
-        rooms[0] = []
-        third = await controller.native_workspace(reader, 0)
-        assert third['rooms'] == []
-        assert len(reads) == 4
         await controller.close()
     asyncio.run(scenario())
 
@@ -604,20 +602,21 @@ def test_cached_workspace_discards_inventory_crossing_generation_change():
             async def live_workspace(self, *, directory_deadline):
                 nonlocal reads
                 reads += 1
-                if reads == 3:
+                if reads == 2:
                     started.set()
                     await release.wait()
                 return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': ACTOR}]}]}
-            async def room_preview_generation(self, *args): return generation[0]
+            def native_generation_sessions(self): return (ACTOR,)
+            async def native_server_generation(self, session): return generation[0]
         reader = Reader()
         controller = Controller(reader, None, None, None)
-        first = await controller.native_workspace(reader, 0)
-        request = asyncio.create_task(controller.native_workspace(reader, 0))
+        first = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
+        request = asyncio.create_task(controller.native_workspace(reader, asyncio.get_running_loop().time() + 18))
         await started.wait()
         generation[0] = 'new'
         release.set()
         assert (await request)['state'] == 'unavailable'
-        fresh = await controller.native_workspace(reader, 0)
+        fresh = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
         assert fresh['room_history_epoch'] != first['room_history_epoch']
         await controller.close()
     asyncio.run(scenario())
@@ -635,22 +634,164 @@ def test_cached_workspace_revalidates_replacement_during_inventory():
             async def live_workspace(self, *, directory_deadline):
                 nonlocal calls
                 calls += 1
-                if calls == 3:
+                if calls == 2:
                     started.set()
                     await release.wait()
                 return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': current[0]}]}]}
-            async def room_preview_generation(self, identity, room):
+            def native_generation_sessions(self): return (current[0],)
+            async def native_server_generation(self, identity):
                 if identity != current[0]: raise ClientError('not_found', 'binding replaced')
                 return 'generation'
         reader = Reader()
         controller = Controller(reader, None, None, None)
-        await controller.native_workspace(reader, 0)
-        task = asyncio.create_task(controller.native_workspace(reader, 0))
+        await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
+        task = asyncio.create_task(controller.native_workspace(reader, asyncio.get_running_loop().time() + 18))
         await started.wait()
         current[0] = 'b' * 64
         release.set()
         result = await task
-        assert result['rooms'][0]['memberships'][0]['session'] == current[0]
-        assert controller._native_candidate == (current[0], ROOM)
+        assert result['state'] == 'unavailable'
+        fresh = await controller.native_workspace(reader, asyncio.get_running_loop().time() + 18)
+        assert fresh['rooms'][0]['memberships'][0]['session'] == current[0]
         await controller.close()
+    asyncio.run(scenario())
+
+
+def test_new_profile_with_no_binding_is_visible_but_joined_rooms_fail_closed():
+    from teamup_client._console import ConsoleSession as Controller
+
+    async def scenario():
+        rooms = [[]]
+        class Reader:
+            def native_generation_sessions(self): return ()
+            async def live_workspace(self, *, directory_deadline):
+                return {'sessions': [{'id': ACTOR, 'state': 'ready'}], 'rooms': rooms[0]}
+        controller = Controller(Reader(), None, None, None)
+        empty = await controller.native_workspace(controller.reader, asyncio.get_running_loop().time() + 18)
+        assert empty['sessions'][0]['id'] == ACTOR
+        rooms[0] = [{'id': ROOM, 'memberships': [{'session': ACTOR}]}]
+        assert (await controller.native_workspace(controller.reader, asyncio.get_running_loop().time() + 18))['state'] == 'unavailable'
+        await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('action', ['leave', 'retire'])
+def test_action_rejects_replaced_session_object_after_wait(action):
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._coordinator import Coordinator
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        identity = ('codex', 'actor')
+        old = SimpleNamespace(identity=identity, member_id=OLD, revision=1,
+            binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock())
+        new = SimpleNamespace(identity=identity, member_id=NEW, revision=2,
+            binding=SimpleNamespace(member_token='new-token'))
+        sessions = {identity: old}
+        bindings = SimpleNamespace(sessions=sessions, pending_retirements={}, signed_in_console=True,
+            console_id=lambda value: ACTOR, require_binding=lambda *args: None)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = bindings
+        calls = []
+        async def retire_selected(value): calls.append(value)
+        lifecycle._retire_session = retire_selected
+        coordinator = Coordinator.__new__(Coordinator)
+        coordinator.bindings, coordinator._sessions, coordinator.lifecycle = bindings, sessions, lifecycle
+        coordinator._console_id = lambda value: ACTOR
+        coordinator._room_commands = SimpleNamespace(supports=lambda method: True)
+        async def verify(value):
+            entered.set()
+            await resume.wait()
+        async def dispatch(*args): calls.append(args)
+        coordinator._verify_member, coordinator._dispatch_room_command = verify, dispatch
+        if action == 'retire': await old.retirement.acquire()
+        scope = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            pending = asyncio.create_task(coordinator._session_action(identity, ROOM if action == 'leave' else None))
+            if action == 'leave': await entered.wait()
+            else: await asyncio.sleep(0)
+            sessions[identity] = new
+            if action == 'leave': resume.set()
+            else: old.retirement.release()
+            with pytest.raises(ClientError) as error: await pending
+            assert error.value.code == 'member_identity_changed'
+            assert calls == []
+        finally:
+            expected_actor.reset(scope)
+    asyncio.run(scenario())
+
+
+def test_reused_connection_resets_post_drain_state(monkeypatch):
+    from urllib.parse import urlsplit
+
+    from teamup_client import _console
+
+    monkeypatch.setattr(_console.Handler, 'protocol_version', 'HTTP/1.1')
+    async def scenario():
+        reader = ConsoleReader(lambda: (), lambda *args, **kwargs: None)
+        async with serve_console(reader) as url:
+            endpoint = urlsplit(url.split('#')[0])
+            incoming, outgoing = await asyncio.open_connection(endpoint.hostname, endpoint.port)
+            async def exchange(body):
+                outgoing.write(f'POST /api/room-board HTTP/1.1\r\nHost: {endpoint.netloc}\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+                await outgoing.drain()
+                head = await asyncio.wait_for(incoming.readuntil(b'\r\n\r\n'), 3)
+                length = int(next(line.split(b':',1)[1] for line in head.split(b'\r\n') if line.lower().startswith(b'content-length:')))
+                await incoming.readexactly(length)
+                return head
+            assert b'403 Forbidden' in await exchange(b'first')
+            assert b'403 Forbidden' in await exchange(b'second')
+            assert b'403 Forbidden' in await exchange(b'third')
+            outgoing.close()
+            await outgoing.wait_closed()
+    asyncio.run(scenario())
+
+
+def test_generation_selection_rotates_past_hung_bindings(monkeypatch):
+    from teamup_client import _console
+    from teamup_client._console import ConsoleSession as Controller
+
+    monkeypatch.setattr(_console, 'NATIVE_GENERATION_PROBE_SECONDS', 0.02)
+    monkeypatch.setattr(_console, 'NATIVE_GENERATION_TOTAL_SECONDS', 0.025)
+    async def scenario():
+        class Reader:
+            def native_generation_sessions(self): return ('slow1', 'slow2', 'healthy')
+            async def native_server_generation(self, session):
+                if session != 'healthy': await asyncio.Event().wait()
+                return 'generation'
+            async def live_workspace(self, *, directory_deadline):
+                return {'sessions': [], 'rooms': [{'id': ROOM, 'memberships': [{'session': ACTOR}]}]}
+        controller = Controller(Reader(), None, None, None)
+        results = []
+        for _ in range(3):
+            result = await controller.native_workspace(controller.reader, asyncio.get_running_loop().time() + 18)
+            results.append(result)
+            if result.get('rooms'): break
+        assert results[0]['state'] == 'unavailable'
+        assert result['rooms'][0]['id'] == ROOM
+        await controller.close()
+    asyncio.run(scenario())
+
+
+def test_generation_probe_rejects_session_replacement_during_upstream_read():
+    async def scenario():
+        old = ConsoleSession(ACTOR, 'codex', 'actor', 'old-token', 1, OLD)
+        new = ConsoleSession(ACTOR, 'codex', 'actor', 'new-token', 2, NEW)
+        current = [old]
+        started, release = asyncio.Event(), asyncio.Event()
+        async def upstream(method, path, token, *, query=None):
+            assert (method, path, token) == ('GET', '/sync/capabilities', 'old-token')
+            started.set()
+            await release.wait()
+            return {'version': 1, 'server_generation': 'generation'}
+        reader = ConsoleReader(lambda: tuple(current), upstream)
+        task = asyncio.create_task(reader.native_server_generation(old))
+        await started.wait()
+        current[0] = new
+        release.set()
+        assert await task is None
     asyncio.run(scenario())

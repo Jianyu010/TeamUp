@@ -44,6 +44,8 @@ from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
 from .ipc import ClientError
 
+NATIVE_GENERATION_PROBE_SECONDS = 3
+NATIVE_GENERATION_TOTAL_SECONDS = 6
 REJECT_DRAIN_SECONDS = 1
 CONSOLE_REQUEST_SECONDS = 18
 ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
@@ -116,7 +118,7 @@ class ConsoleSession:
         self._history_epoch = secrets.token_hex(16)
         self._native_generation = None
         self._native_generation_seen = False
-        self._native_candidate = None
+        self._native_generation_cursor = 0
         self._native_workspace_lock = asyncio.Lock()
         self._needs_reauthentication = False
         self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
@@ -790,37 +792,43 @@ class ConsoleSession:
 
     async def native_workspace(self, reader, deadline):
         async with self._native_workspace_lock:
-            deadline = asyncio.get_running_loop().time() + CONSOLE_REQUEST_SECONDS - WORKSPACE_RESPONSE_RESERVE_SECONDS
-            candidate = self._native_candidate
-            for attempt in range(2):
-                try:
-                    if candidate is None:
-                        discovery = await reader.live_workspace(directory_deadline=deadline)
-                        candidate = next(((m["session"], room["id"]) for room in discovery.get("rooms", [])
-                                          for m in room.get("memberships", []) if m.get("session")), None)
-                        if candidate is None:
-                            return {**discovery, "room_history_epoch": self._history_epoch}
-                    generation = await reader.room_preview_generation(*candidate)
-                    if generation is None:
-                        return {"state": "unavailable"}
-                    snapshot = await reader.live_workspace(directory_deadline=deadline)
-                    if await reader.room_preview_generation(*candidate) != generation:
-                        return {"state": "unavailable"}
-                except (ClientError, OSError):
-                    self._native_candidate = None
-                    if attempt == 0:
-                        candidate = None
+            selected = None
+            generation = None
+            sessions = reader.native_generation_sessions()
+            if sessions:
+                start = self._native_generation_cursor % len(sessions)
+                probe_deadline = min(deadline, asyncio.get_running_loop().time() + NATIVE_GENERATION_TOTAL_SECONDS)
+                for offset in range(len(sessions)):
+                    remaining = probe_deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    index = (start + offset) % len(sessions)
+                    session = sessions[index]
+                    self._native_generation_cursor = (index + 1) % len(sessions)
+                    try:
+                        async with asyncio.timeout(min(NATIVE_GENERATION_PROBE_SECONDS, remaining)):
+                            observed = await reader.native_server_generation(session)
+                    except (ClientError, OSError, TimeoutError):
                         continue
-                    return {"state": "unavailable"}
-                if self._native_generation_seen and generation != self._native_generation:
-                    self._history_epoch = secrets.token_hex(16)
-                self._native_generation = generation
-                self._native_generation_seen = True
-                scopes = {(m["session"], room["id"]) for room in snapshot.get("rooms", [])
-                          for m in room.get("memberships", []) if m.get("session")}
-                self._native_candidate = candidate if candidate in scopes else None
-                return {**snapshot, "room_history_epoch": self._history_epoch}
-            return {"state": "unavailable"}
+                    if observed is not None:
+                        selected, generation = session, observed
+                        self._native_generation_cursor = index
+                        break
+            snapshot = await reader.live_workspace(directory_deadline=deadline)
+            joined = any(room.get("memberships") for room in snapshot.get("rooms", []))
+            if selected is None:
+                return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
+            try:
+                async with asyncio.timeout_at(deadline):
+                    if await reader.native_server_generation(selected) != generation:
+                        return {"state": "unavailable"}
+            except (ClientError, OSError, TimeoutError):
+                return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
+            if self._native_generation_seen and generation != self._native_generation:
+                self._history_epoch = secrets.token_hex(16)
+            self._native_generation = generation
+            self._native_generation_seen = True
+            return {**snapshot, "room_history_epoch": self._history_epoch}
 
     async def maintenance_notice(self, reader):
         if reader is None or reader is not self.reader:
@@ -958,6 +966,11 @@ class Handler(BaseHTTPRequestHandler):
         self._body_consumed = False
         self._rejected_body_incomplete = False
         super().__init__(*args, **kwargs)
+
+    def handle_one_request(self):
+        self._body_consumed = False
+        self._rejected_body_incomplete = False
+        super().handle_one_request()
 
     def log_message(self, *_args):
         pass
