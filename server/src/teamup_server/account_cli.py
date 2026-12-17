@@ -44,14 +44,25 @@ def parser() -> argparse.ArgumentParser:
     return accounts
 
 
-def _read_password() -> str:
+_PASSWORD_LENGTH = range(12, 129)
+
+
+def _read_password(username: str) -> str:
+    """Read the account's new sign-in password, checking its length before confirming."""
     if not sys.stdin.isatty():
         raise ValueError("Enter the password in a terminal with echo disabled.")
     with catch_warnings():
         simplefilter("error", GetPassWarning)
         try:
-            password = getpass("Password: ")
-            confirmation = getpass("Confirm password: ")
+            password = getpass(
+                f"New TeamUp password for {username} (at least 12 characters): "
+            )
+            if len(password) not in _PASSWORD_LENGTH:
+                raise ValueError(
+                    f"The password has {len(password)} characters. "
+                    "Use 12–128 characters."
+                )
+            confirmation = getpass(f"Confirm the new password for {username}: ")
         except (EOFError, GetPassWarning, KeyboardInterrupt):
             raise ValueError("Password entry was cancelled or unavailable.") from None
     if password != confirmation:
@@ -68,9 +79,9 @@ def run(args: argparse.Namespace, collaboration: Collaboration) -> None:
             return
 
         if args.command == "create":
-            collaboration.create_account(args.username, _read_password())
+            collaboration.create_account(args.username, _read_password(args.username))
         elif args.command == "reset-password":
-            collaboration.reset_account_password(args.username, _read_password())
+            collaboration.reset_account_password(args.username, _read_password(args.username))
         elif args.command == "grant-console":
             collaboration.grant_console_read(args.username)
         elif args.command == "revoke-console":
