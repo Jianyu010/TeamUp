@@ -14,16 +14,20 @@ def _acl(path, operation):
         output = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
         sid = next(csv.reader(io.StringIO(output)))[1]
         subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"], check=True)
-        subprocess.run(["icacls", str(path), "/remove:g", "*S-1-5-18", "*S-1-5-32-544", "*S-1-3-4"], check=True)
+        remove = [f"*{entry}" for entry in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4") if entry != sid]
+        if remove:
+            subprocess.run(["icacls", str(path), "/remove:g", *remove], check=True)
         return
     script = r"""
 $ErrorActionPreference = "Stop"
 $path = $env:TEAMUP_TEST_ACL_PATH
 $op = $env:TEAMUP_TEST_ACL_OP
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $identity.User
+$owner = $identity.Owner
 $acl = Get-Acl -LiteralPath $path
 $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow' -or ($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { exit 1 }
+if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $owner.Value -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow' -or ($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { exit 1 }
 if ($op -eq 'inherited' -and -not $rules[0].IsInherited) { exit 2 }
 """
     env = {**os.environ, "TEAMUP_TEST_ACL_PATH": str(path), "TEAMUP_TEST_ACL_OP": operation}

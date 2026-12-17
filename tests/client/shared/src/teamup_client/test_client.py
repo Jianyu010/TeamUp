@@ -440,6 +440,21 @@ def test_init_install_generates_one_install_secret():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("sid", ["S-1-5-18", "S-1-5-32-544", "S-1-5-21-123"])
+def test_private_acl_setup_never_removes_current_principal(tmp_path, monkeypatch, sid):
+    from tests.client.shared.src.teamup_client import conftest as acl_helpers
+
+    calls = []
+    monkeypatch.setattr(acl_helpers.subprocess, "check_output", lambda *args, **kwargs: f'"user","{sid}"\n')
+    monkeypatch.setattr(acl_helpers.subprocess, "run", lambda command, **kwargs: calls.append(command))
+    acl_helpers._acl(tmp_path, "create")
+    assert f"*{sid}:(OI)(CI)F" in calls[0]
+    assert f"*{sid}" not in calls[1][3:]
+    assert set(calls[1][3:]) == {
+        f"*{entry}" for entry in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4") if entry != sid
+    }
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_login_atomically_saves_a_private_account_token(
     legacy, monkeypatch, capsys, private_test_dir, assert_inherited_private_acl
@@ -458,11 +473,27 @@ def test_login_atomically_saves_a_private_account_token(
                     config.write_text(json.dumps(original), encoding="utf-8")
                 if sys.platform == "win32":
                     old_identity = config.stat().st_ino
+                    replacements = []
+                    replace = Path.replace
+
+                    def record_replace(source, target):
+                        if Path(target) == config:
+                            assert source.parent == config.parent
+                            assert json.loads(config.read_bytes()) == original
+                            expected = {key: value for key, value in original.items() if key != "enrollment_key"}
+                            assert json.loads(source.read_bytes()) == {**expected, "account_token": ACCOUNT_TOKEN}
+                            replacements.append(source)
+                        return replace(source, target)
+
+                    monkeypatch.setattr(Path, "replace", record_replace)
                     result = await asyncio.to_thread(
                         main, ["login", "--config", str(config), "--username", "alice"]
                     )
                     assert result == 0
-                    assert config.stat().st_ino != old_identity
+                    assert len(replacements) == 1
+                    new_identity = config.stat().st_ino
+                    if old_identity and new_identity:
+                        assert new_identity != old_identity
                     assert_inherited_private_acl(config)
                 else:
                     config.chmod(0o400)
