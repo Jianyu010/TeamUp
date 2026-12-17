@@ -16,8 +16,14 @@ def fork():
     gh = Mock(repo="example/repo")
     pr = {
         "number": 7,
+        "title": "Fix the example",
+        "created_at": "2025-12-31",
         "user": {"id": 12},
-        "head": {"repo": {"id": 1, "fork": True}, "ref": "topic", "sha": HEAD},
+        "head": {
+            "repo": {"id": 1, "fork": True, "owner": {"login": "dev"}},
+            "ref": "topic",
+            "sha": HEAD,
+        },
         "base": {"ref": "main", "sha": BASE},
         "state": "open",
         "mergeable": True,
@@ -58,6 +64,7 @@ def fork():
     gh.role.return_value = "maintain"
     gh.history = {
         "/issues/7/events": [grant],
+        "/pulls?state=all&head=dev%3Atopic": [pr],
         "/issues/7/comments": [],
         f"/commits/{HEAD}/statuses": [],
     }
@@ -302,3 +309,67 @@ def test_fork_feedback_jobs_can_comment_on_pull_requests():
             .split("    steps:")[0]
         )
         assert "pull-requests: write" in section
+
+
+@pytest.mark.parametrize(
+    "case", ["pending", "other_pr", "retarget", "previous", "workflow", "review"]
+)
+def test_pending_native_run_before_github_resolves_run_name(fork, case, monkeypatch):
+    gh, event, run, grant = fork
+    pr = event["pull_request"]
+    run.update(display_title=pr["title"], pull_requests=[])
+    monkeypatch.setattr(ci.time, "sleep", lambda _: None)
+    if case == "other_pr":
+        gh.history["/pulls?state=all&head=dev%3Atopic"].append({"number": 8})
+    if case == "retarget":
+        gh.history["/issues/7/events"].append(
+            {"event": "base_ref_changed", "created_at": "2024"}
+        )
+    if case == "previous":
+        run["created_at"] = "2024"
+    if case == "workflow":
+        monkeypatch.setattr(
+            ci, "github_tree", lambda _, sha: "changed" if sha == HEAD else "same"
+        )
+    if case == "review":
+        run["conclusion"] = "success"
+        assert ci.select_run(pr, [run], grant, 9) is None
+        return
+    ci.process(gh, event)
+    assert gh.approved == (["/actions/runs/15/approve"] if case == "pending" else [])
+
+
+@pytest.mark.parametrize(
+    "first", ["action_required", "failure", "cancelled", "wrong-head"]
+)
+def test_first_execution_after_workflow_approval(fork, first):
+    gh, event, run, _ = fork
+    event["pull_request"]["draft"] = False
+    ci.process(gh, event)
+    previous = dict(run, conclusion=first)
+    if first == "wrong-head":
+        previous.update(head_sha="stale", conclusion="action_required")
+    original = gh.call.side_effect
+    gh.call.side_effect = lambda method, path, body=None: (
+        previous
+        if path == "/actions/runs/15/attempts/1"
+        else original(method, path, body)
+    )
+    run.update(run_attempt=2, conclusion="success")
+    if first == "action_required":
+        assert fork_review.eligible(gh, 7, run)[0].startswith(fork_review.MARK)
+    else:
+        with pytest.raises(ci.Pause):
+            fork_review.eligible(gh, 7, run)
+
+
+def test_approval_wait_does_not_double_charge_the_ci_budget(fork):
+    _, event, run, grant = fork
+    history = [
+        dict(run, id=i, created_at=grant["created_at"], run_attempt=2) for i in range(7)
+    ]
+    assert ci.select_run(event["pull_request"], history, grant, 9)["id"] == 6
+    with pytest.raises(ci.Pause, match="budget"):
+        ci.select_run(
+            event["pull_request"], history + [dict(history[-1], id=7)], grant, 9
+        )

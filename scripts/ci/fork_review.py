@@ -63,6 +63,21 @@ def render(answer, files):
     return "\n".join(rows) or "No actionable findings reported."
 
 
+def first_execution(gh, run):
+    if run["run_attempt"] == 1:
+        return True
+    if run["run_attempt"] != 2:
+        return False
+    initial = gh.call("GET", f"/actions/runs/{run['id']}/attempts/1")
+    return (
+        initial["conclusion"] == "action_required"
+        and initial["run_attempt"] == 1
+        and all(
+            initial[k] == run[k] for k in ("id", "workflow_id", "event", "head_sha")
+        )
+    )
+
+
 def eligible(gh, number, run):
     pr = gh.pull(number, wait=False)
     head = pr["head"]
@@ -79,7 +94,8 @@ def eligible(gh, number, run):
     grant = admission.grant_for(gh, pr)
     workflow_id = gh.call("GET", admission.WORKFLOW)["id"]
     admission.require(
-        admission.select_run(pr, [run], grant, workflow_id) and run["run_attempt"] == 1,
+        admission.select_run(pr, [run], grant, workflow_id)
+        and first_execution(gh, run),
         "Unrelated run.",
     )
     files = admission.changed_files(gh, pr)
@@ -142,9 +158,8 @@ def review(gh, run):
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     try:
-        review(
-            GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]),
-            event["workflow_run"],
-        )
+        gh = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
+        run_id = int(event["workflow_run"]["id"])
+        review(gh, gh.call("GET", f"/actions/runs/{run_id}"))
     except admission.Pause as exc:
         print(exc)

@@ -1436,7 +1436,6 @@ def native_fork_run(pull, run, workflow_id):
         and run["event"] == "pull_request"
         and (run["head_repository"] or {}).get("id") == head["repo"]["id"]
         and run["head_branch"] == head["ref"]
-        and run["display_title"].startswith(f"CI #{pull['number']} at ")
     )
 
 
