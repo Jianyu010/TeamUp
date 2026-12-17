@@ -15,8 +15,6 @@ from mcp.client.stdio import stdio_client
 
 from tests._source import CLIENT_PYTHONPATH, ROOT
 
-WINDOWS_ENDPOINT = sys.platform == "win32"
-
 # Stands in for osascript: records each desktop notice instead of showing it.
 RECORDER = (
     "import json, sys, time\n"
@@ -52,33 +50,8 @@ def tcp_is_ready(port):
         return False
 
 
-def endpoint_snapshot(path):
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
-
-
-def client_is_ready(path, child=None):
-    if not WINDOWS_ENDPOINT:
-        return path.is_socket()
-    try:
-        contents = endpoint_snapshot(path)
-        if contents is None or (child is not None and contents == child.previous_endpoint):
-            return False
-        endpoint = json.loads(contents)
-        return tcp_is_ready(endpoint["port"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-
-
 @contextmanager
 def process(module, source, args, log, env=None):
-    previous_endpoint = None
-    if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
-        config = Path(args[args.index("--config") + 1])
-        endpoint = Path(json.loads(config.read_text(encoding="utf-8"))["socket_path"])
-        previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
@@ -89,7 +62,6 @@ def process(module, source, args, log, env=None):
             stdout=output,
             stderr=output,
         )
-        child.previous_endpoint = previous_endpoint
         try:
             yield child
         except BaseException:
@@ -148,16 +120,19 @@ class Developer:
             ["serve", "--config", self.config_path],
             self.log,
         ) as child:
-            wait_for(lambda: client_is_ready(self.socket_path, child), child)
+            wait_for(self.socket_path.is_socket, child)
             yield child
 
     @asynccontextmanager
-    async def agent(self, env=None):
+    async def agent(self, env=None, identity_source="standalone"):
+        args = ["-m", "teamup_mcp.main"]
+        if identity_source:
+            args += ["--identity-source", identity_source]
         launch = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "teamup_mcp.main"],
+            args=args,
             env={
-                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), CLIENT_PYTHONPATH)),
+                "PYTHONPATH": f"{ROOT / 'plugin/mcp/src'}:{ROOT / 'client/shared/src'}",
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.binding_key,
                 **(env or {}),
@@ -655,7 +630,7 @@ async def run_focused_room_exchange(root, port):
         bob.daemon(),
     ):
         wait_for(lambda: tcp_is_ready(port), server)
-        async with harness.running(), alice.agent() as leader, bob.agent(harness.env()) as peer:
+        async with harness.running(), alice.agent() as leader, bob.agent(harness.env(), identity_source="claude-code") as peer:
             await tool(leader, "register", name="Build Lead",
                        description="Coordinates the build and team handoffs.")
             bob_member = await tool(peer, "register", name="Test Lead",

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -75,7 +75,7 @@ class InstallDeveloper(Developer):
         self.config_path.write_text(json.dumps(config))
 
     def session(self, env):
-        return self.agent({"TEAMUP_BINDING_KEY": self.install_key, **env})
+        return self.agent({"TEAMUP_BINDING_KEY": self.install_key, **env}, identity_source="claude-code")
 
     def owner(self, *args):
         result = subprocess.run(
@@ -113,7 +113,7 @@ async def complete_denied(notifications, message_id):
 
 def harness_states(developer):
     path = developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         return dict(db.execute("SELECT message_id, harness_state FROM notices"))
 
 
@@ -358,9 +358,9 @@ def test_static_binding_is_reserved_for_its_claude_session():
             async with (
                 first.running(),
                 second.running(),
-                developer.agent(first.env()) as approved,
-                developer.agent(second.env()) as unrelated,
-                developer.agent({"CLAUDECODE": "1"}) as unnamed,
+                developer.agent(first.env(), identity_source="claude-code") as approved,
+                developer.agent(second.env(), identity_source="claude-code") as unrelated,
+                developer.agent({"CLAUDECODE": "1"}, identity_source="claude-code") as unnamed,
             ):
                 member = await tool(
                     approved,

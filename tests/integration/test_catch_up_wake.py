@@ -51,7 +51,7 @@ async def run_catch_up(root, port):
                 await tool(sender, "ack_board", room_id=rooms[name], version=board["version"])
 
             with bob.daemon():
-                async with bob.agent(harness.env()) as agent:
+                async with bob.agent(harness.env(), identity_source="claude-code") as agent:
                     me = await tool(agent, "register", name="Reviewer",
                                     description="Reviews changes and answers questions.")
                     for room_id in rooms.values():
@@ -93,7 +93,7 @@ async def run_catch_up(root, port):
                 db.execute("UPDATE binding_contacts SET last_contact = last_contact - 120")
 
             with bob.daemon():
-                async with bob.agent(harness.env()) as agent:
+                async with bob.agent(harness.env(), identity_source="claude-code") as agent:
                     prompts = await until(
                         lambda: [text for text in contents(harness)
                                  if text.startswith("TeamUp catch-up")],

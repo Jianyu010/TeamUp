@@ -141,7 +141,7 @@ python -m teamup_client.main serve --config "$env:LOCALAPPDATA\TeamUp\client.jso
    ```toml
    [mcp_servers.teamup]
    command = "C:\\Users\\<你的用户名>\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\teamup-mcp.exe"
-   args = []
+   args = ["--identity-source", "codex"]
 
    [mcp_servers.teamup.env]
    TEAMUP_SOCKET = "C:\\Users\\<你的用户名>\\AppData\\Local\\TeamUp\\client.sock"

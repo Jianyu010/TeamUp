@@ -184,6 +184,7 @@ def test_zcode_serve_ignores_other_harness_environment_variables(monkeypatch):
         "dsh": None,
         "require_claude_session": False,
         "zcode": True,
+        "identity_source": None,
     }
 
 

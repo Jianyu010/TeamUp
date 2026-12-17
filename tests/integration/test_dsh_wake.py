@@ -299,7 +299,7 @@ async def run_dsh_wake_batch(root, port):
             wait_for(lambda: tcp_is_ready(port), server)
             async with (
                 alice.agent() as sender,
-                bob.agent({"TEAMUP_DSH_SESSION": session_id}) as recipient,
+                bob.agent({"TEAMUP_DSH_SESSION": session_id}, identity_source=None) as recipient,
             ):
                 room_name = "DSH tracked queue"
                 owner, room_id = await register_sender(sender, room_name)

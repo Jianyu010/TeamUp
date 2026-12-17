@@ -82,15 +82,6 @@ def server(root, port, developer):
     )
 
 
-def create_workspace_escape(outside, escape):
-    if sys.platform == "win32":
-        import _winapi
-
-        _winapi.CreateJunction(str(outside), str(escape))
-    else:
-        escape.symlink_to(outside, target_is_directory=True)
-
-
 @pytest.mark.parametrize("command", ["codex-hook", "claude-hook"])
 def test_hook_requires_workspace_opt_in(command):
     async def verify(root):
@@ -100,7 +91,7 @@ def test_hook_requires_workspace_opt_in(command):
         outside = root / "operator-other"
         outside.mkdir()
         escape = workspace / "escape"
-        create_workspace_escape(outside, escape)
+        escape.symlink_to(outside, target_is_directory=True)
         child = workspace / "child"
         child.mkdir()
         case_alias = workspace.with_name(workspace.name.upper())
@@ -116,7 +107,7 @@ def test_hook_requires_workspace_opt_in(command):
             await hook(developer, allowed, "UserPromptSubmit", command=command, cwd=child)
             assert set(developer.sessions()) == {allowed}
 
-    with tempfile.TemporaryDirectory(prefix="tu-scope-", dir=None if sys.platform == "win32" else "/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-scope-", dir="/tmp") as root:
         asyncio.run(verify(Path(root)))
 
 
@@ -142,7 +133,7 @@ async def check_auto_registration(root, port):
     with server(root, port, developer) as upstream:
         wait_for(lambda: tcp_is_ready(port), upstream)
         with developer.daemon():
-            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}) as legacy:
+            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}, identity_source=None) as legacy:
                 original = await call(
                     legacy,
                     legacy_thread,
@@ -167,7 +158,7 @@ async def check_auto_registration(root, port):
             assert legacy_session["harness_instance_id"] == "old-codex-binding"
             assert legacy_session["attached"] == "codex"
 
-            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}) as legacy:
+            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}, identity_source=None) as legacy:
                 # A different session sees the new member before the new thread calls MCP.
                 roster = await call(
                     legacy, legacy_thread, "find_members", q=f"Codex {new_thread[-8:]}"
@@ -179,7 +170,8 @@ async def check_auto_registration(root, port):
         with developer.daemon():
             await hook(developer, new_thread, "UserPromptSubmit")
             async with developer.agent(
-                {"TEAMUP_BINDING_KEY": developer.install_key}
+                {"TEAMUP_BINDING_KEY": developer.install_key},
+                identity_source=None,
             ) as mcp:
                 args = {"name": "Custom name", "description": "Different profile."}
                 assert (await call(mcp, new_thread, "register", **args)) == automatic
@@ -210,7 +202,8 @@ async def check_owner_approval(root, port):
             await hook(developer, thread, "UserPromptSubmit")
 
         async with developer.agent(
-            {"TEAMUP_BINDING_KEY": developer.install_key}
+            {"TEAMUP_BINDING_KEY": developer.install_key},
+            identity_source=None,
         ) as mcp:
             await call(mcp, declined, "list_rooms", "unauthorized")
             assert await call(mcp, approved, "list_rooms") == {"rooms": []}
@@ -221,10 +214,10 @@ async def check_owner_approval(root, port):
 
 
 def test_codex_hook_registers_persistently_and_preserves_existing_identity():
-    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir=None if sys.platform == "win32" else "/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir="/tmp") as root:
         asyncio.run(check_auto_registration(Path(root), available_port()))
 
 
 def test_codex_hook_respects_owner_approval_and_rejection():
-    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir=None if sys.platform == "win32" else "/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-reg-", dir="/tmp") as root:
         asyncio.run(check_owner_approval(Path(root), available_port()))
