@@ -104,7 +104,7 @@ function mergeLeadership(target, source) {
 function sameRoute(a, b, room) {
   return !!a && !!b && attachmentKey(a.profile) === attachmentKey(b.profile) &&
     a.local === b.local && a.member === b.member && a.epoch === b.epoch &&
-    a.retired === b.retired && a.ready === b.ready && a.supported === b.supported &&
+    a.retired === b.retired &&
     (!room || (a.memberships.get(room) ?? null) === (b.memberships.get(room) ?? null));
 }
 
@@ -282,8 +282,6 @@ class Workspaces {
       return failure(404,'not_found');
     }
     if (route.retired && (request.method !== 'GET' || target.pathname !== '/api/retired')) return failure(404,'not_found');
-    if (!route.supported) return failure(503,'unavailable');
-    if (!route.ready) return failure(409,'membership_changed');
     const latest = await this.read(route.profile, '/api/workspace', signal);
     if (latest.expected_actor_supported !== true || typeof latest.room_history_epoch !== 'string' || !latest.room_history_epoch || typeof route.member !== 'string' || !route.member) {
       return failure(503,'unavailable');
@@ -335,7 +333,7 @@ class Workspaces {
       const freshRoute = this.routes.get(session);
       const actor = uniqueById(route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions, route.local);
       const freshMembership = membership(freshSnapshot);
-      if (!sameRoute(freshRoute, route, room) || !freshRoute.ready || !freshRoute.supported ||
+      if (!sameRoute(freshRoute, route, room) ||
           !currentProfiles.some(profile => attachmentKey(profile) === attachmentKey(route.profile)) ||
           freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
           !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||

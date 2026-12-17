@@ -726,7 +726,7 @@ test('workspace indexes memberships once while preserving all projected routes',
   assert.ok(reads < count*8,`membership entries read ${reads} times`);
 });
 
-test('initial dispatch and recovery require the displayed route and fresh inventory to be ready and guarded',async()=>{
+test('initial dispatch and recovery use fresh readiness and guard capability',async()=>{
   for(const stale of ['ready','supported']) {
     const {workspaces,handler,snapshots,calls}=setup();
     const snapshot=snapshots.get('worker');
@@ -735,9 +735,8 @@ test('initial dispatch and recovery require the displayed route and fresh invent
     const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker');
     snapshot.sessions[0].state='ready'; snapshot.expected_actor_supported=true;
     const path='/api/room?session='+worker.id+'&room='+ROOM;
-    assert.equal((await handler(request(path))).status,stale==='ready'?409:503);
-    assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
-    await workspaces.workspace();
+    assert.equal((await handler(request(path))).status,200);
+    assert.equal(calls.filter(c=>c.path==='/api/room').length,1);
     let attempts=0; const original=workspaces.call;
     workspaces.call=async(...args)=>{
       if(args[2].pathname==='/api/room' && ++attempts===1)
@@ -748,8 +747,16 @@ test('initial dispatch and recovery require the displayed route and fresh invent
     assert.equal(attempts,2);
   }
   for(const changed of ['ready','supported']) {
-    const {workspaces,handler,snapshots}=setup();
+    const {workspaces,handler,snapshots,calls}=setup();
     const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker');
+    const snapshot=snapshots.get('worker');
+    if(changed==='ready') snapshot.sessions[0].state='starting';
+    else snapshot.expected_actor_supported=false;
+    const path='/api/room?session='+worker.id+'&room='+ROOM;
+    assert.equal((await handler(request(path))).status,changed==='ready'?409:503);
+    assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
+    snapshot.sessions[0].state='ready'; snapshot.expected_actor_supported=true;
+    await workspaces.workspace();
     let attempts=0; const original=workspaces.call;
     workspaces.call=async(...args)=>{
       if(args[2].pathname==='/api/room') {
@@ -762,5 +769,26 @@ test('initial dispatch and recovery require the displayed route and fresh invent
     };
     assert.equal((await handler(request('/api/room?session='+worker.id+'&room='+ROOM))).status,409);
     assert.equal(attempts,1);
+  }
+});
+
+test('recovery tolerates a concurrent stale readiness refresh when the fresh source permits it',async()=>{
+  for(const stale of ['ready','supported']) {
+    const {workspaces,handler,snapshots}=setup();
+    const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker');
+    const snapshot=snapshots.get('worker');
+    let attempts=0; const original=workspaces.call;
+    workspaces.call=async(...args)=>{
+      if(args[2].pathname==='/api/room' && ++attempts===1) {
+        if(stale==='ready') snapshot.sessions[0].state='starting';
+        else snapshot.expected_actor_supported=false;
+        await waitFor(workspaces.workspace());
+        snapshot.sessions[0].state='ready'; snapshot.expected_actor_supported=true;
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      }
+      return original(...args);
+    };
+    assert.equal((await waitFor(handler(request('/api/room?session='+worker.id+'&room='+ROOM)))).status,200);
+    assert.equal(attempts,2);
   }
 });
