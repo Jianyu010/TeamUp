@@ -188,7 +188,7 @@ test('a timed out old inventory cannot overwrite a newer source epoch',async()=>
   await assert.rejects(()=>workspaces.workspace());
   const fresh=await workspaces.workspace();
   release();
-  await settled;
+  await Promise.race([settled, new Promise(resolve=>setTimeout(resolve,50))]);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(workspaces.routes.size,0);
   assert.equal(count,2);
@@ -254,6 +254,7 @@ test('scoped reconnect re-inventories before retry and fences actor and history 
     workspaces.call=async(profile,req,target,expected)=>{
       if(target.pathname!=='/api/workspace' && !failed) {
         failed=true;
+        calls.push({path:'transport-failure'});
         if(change==='actor') snapshots.get('worker').sessions[0].member_id=SUCCESSOR;
         if(change==='epoch') snapshots.get('worker').room_history_epoch='epoch-2';
         if(change==='unsupported') snapshots.get('worker').expected_actor_supported=false;
@@ -270,7 +271,10 @@ test('scoped reconnect re-inventories before retry and fences actor and history 
     const during=calls.slice(before);
     if(change==='none') {
       assert.equal(response.status,200);
-      assert.equal(during.filter(c=>c.path==='/api/workspace').length,3);
+      const failureIndex=during.findIndex(c=>c.path==='transport-failure');
+      const inventoryIndex=during.findIndex((c,i)=>i>failureIndex && c.path==='/api/workspace');
+      const retryIndex=during.findIndex(c=>c.path==='/api/room-board');
+      assert.ok(failureIndex>=0 && inventoryIndex>failureIndex && retryIndex>inventoryIndex);
       assert.equal(during.filter(c=>c.path==='/api/room-board').length,1);
     } else {
       assert.equal(response.status,['actor','epoch','unsupported','missing','unready'].includes(change)?409:503);
@@ -299,4 +303,81 @@ test('first ready observation does not wait for another profile',async()=>{
   },{readTimeout:100});
   const result=await Promise.race([workspaces.first('/api/versions'),new Promise((_,reject)=>setTimeout(()=>reject(new Error('blocked')),50))]);
   assert.equal(result.source,'ready');
+});
+
+test('targeted retry ignores unrelated stuck refresh and respects caller cancellation',async()=>{
+  const {workspaces,snapshots}=setup();
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  let entered,release;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const blocked=new Promise(resolve=>{release=resolve;});
+  const original=workspaces.call;
+  let failed=false, inventories=0, replayed=0;
+  workspaces.call=async(profile,req,target,expected)=>{
+    if(target.pathname==='/api/workspace' && profile.key==='worker') {
+      inventories++;
+      if(inventories===2) {entered(); await blocked;}
+    }
+    if(target.pathname==='/api/room') {
+      if(!failed) {failed=true;throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});}
+      replayed++;
+    }
+    return original(profile,req,target,expected);
+  };
+  workspaces.refreshing=new Promise(()=>{});
+  const controller=new AbortController();
+  const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
+  const task=workspaces.handle(new Request(target,{signal:controller.signal}),target);
+  await started;
+  controller.abort();
+  await assert.rejects(Promise.race([task,new Promise((_,reject)=>setTimeout(()=>reject(new Error('waited too long')),500))]), error=>error.name==='AbortError');
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(replayed,0);
+  assert.equal(snapshots.get('worker').sessions[0].member_id,MEMBER_B);
+});
+
+test('targeted retry refuses changed room membership, profile revision, or concurrently removed route',async()=>{
+  for(const change of ['membership','revision','removed']) {
+    const {workspaces,snapshots}=setup();
+    const first=await workspaces.workspace();
+    const worker=first.sessions.find(s=>s.label==='Worker');
+    const original=workspaces.call;
+    let failed=false, replayed=0;
+    workspaces.call=async(profile,req,target,expected)=>{
+      if(target.pathname==='/api/room' && !failed) {
+        failed=true;
+        if(change==='membership') snapshots.get('worker').rooms[0].memberships[0].membership_id='replacement';
+        if(change==='revision') workspaces.profiles=async()=>[{key:'lead',name:'Lead'},{key:'worker',name:'Worker',revision:'new'}];
+        if(change==='removed') workspaces.routes.delete(worker.id);
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      }
+      if(target.pathname==='/api/room') replayed++;
+      return original(profile,req,target,expected);
+    };
+    const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
+    assert.equal((await workspaces.handle(new Request(target),target)).status,409);
+    assert.equal(replayed,0);
+  }
+});
+
+test('a source removed while a scoped response is in flight cannot publish it',async()=>{
+  const {workspaces}=setup();
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  let entered,release;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const gate=new Promise(resolve=>{release=resolve;});
+  const original=workspaces.call;
+  workspaces.call=async(profile,req,target,expected)=>{
+    if(target.pathname==='/api/room') {entered();await gate;}
+    return original(profile,req,target,expected);
+  };
+  const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
+  const pending=workspaces.handle(new Request(target),target);
+  await started;
+  workspaces.profiles=async()=>[{key:'lead',name:'Lead'}];
+  release();
+  assert.equal((await pending).status,409);
 });

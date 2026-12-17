@@ -197,7 +197,7 @@ test('closed scoped socket reconnects through fresh attested inventory',async t=
   let attempts=0;
   const clients=new NativeClients('client',async()=>({stdout:`http://127.0.0.1:${(++attempts===1?old:fresh).address().port}/#${'a'.repeat(43)}`}));
   const profile={key:'profile',config:'config',name:'Profile'};
-  const workspaces=new Workspaces([profile],(p,r,u,m)=>clients.call(p,r,u,m));
+  const workspaces=new Workspaces([profile],(p,r,u,m,attachment)=>clients.call(p,r,u,m,attachment));
   const initial=await workspaces.workspace();
   const target=new URL('teamup://console/api/room?session='+initial.sessions[0].id);
   const response=await workspaces.handle(new Request(target),target);
@@ -205,4 +205,17 @@ test('closed scoped socket reconnects through fresh attested inventory',async t=
   assert.equal((await response.json()).state,'ready');
   assert.equal(attempts,2);
   assert.ok(seen.indexOf('new:/api/workspace') < seen.findIndex(s=>s.startsWith('new:/api/room?')));
+});
+
+test('scoped request cannot use replacement attachment after another inventory',async()=>{
+  const clients=new NativeClients('client',async()=>({stdout:`http://127.0.0.1:12345/#${'a'.repeat(43)}`}));
+  const profile={key:'profile',config:'profile'};
+  const old=clients.endpoint(profile);
+  clients.inventoriedEndpoints.set(profile.key,old);
+  clients.endpoints.delete(profile.key);
+  const replacement=clients.endpoint(profile);
+  clients.inventoriedEndpoints.set(profile.key,replacement);
+  const target=new URL('teamup://console/api/room?session=original');
+  await assert.rejects(()=>clients.call(profile,new Request(target),target,'expected',old),/Client changed/);
+  assert.equal(clients.endpoints.get(profile.key),replacement);
 });

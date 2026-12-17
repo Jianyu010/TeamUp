@@ -2,6 +2,10 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { forward, parseConsoleEndpoint } = require("./console-protocol.cjs");
 
+const inventoryAttachment = Symbol("inventoryAttachment");
+
+function attachmentKey(profile) { return profile.revision ? JSON.stringify([profile.key, profile.revision]) : profile.key; }
+
 class ClientTransportError extends Error {
   constructor() { super("Client transport closed"); this.code = "CLIENT_TRANSPORT_CLOSED"; }
 }
@@ -16,63 +20,69 @@ class NativeClients {
   }
 
   retain(profiles) {
-    const active = new Set(profiles.map(profile => profile.key));
+    const active = new Set(profiles.map(attachmentKey));
     for (const key of this.endpoints.keys()) if (!active.has(key)) this.endpoints.delete(key);
     for (const key of this.inventoriedEndpoints.keys()) if (!active.has(key)) this.inventoriedEndpoints.delete(key);
   }
 
   endpoint(profile) {
-    if (!this.endpoints.has(profile.key)) {
+    const key = attachmentKey(profile);
+    if (!this.endpoints.has(key)) {
       const pending = this.run(this.executable, ["console-endpoint", "--config", profile.config], {
         windowsHide: true, timeout: 12000, maxBuffer: 65536,
       }).then(({ stdout }) => parseConsoleEndpoint(stdout)).catch(() => {
-        if (this.endpoints.get(profile.key) === pending) this.endpoints.delete(profile.key);
+        if (this.endpoints.get(key) === pending) this.endpoints.delete(key);
         throw new Error("Client unavailable");
       });
-      this.endpoints.set(profile.key, pending);
+      this.endpoints.set(key, pending);
     }
-    return this.endpoints.get(profile.key);
+    return this.endpoints.get(key);
   }
 
-  async call(profile, request, target, expectedMember = null) {
+  async call(profile, request, target, expectedMember = null, expectedAttachment) {
+    if (request.signal.aborted) throw request.signal.reason;
+    const key = attachmentKey(profile);
     const scoped = expectedMember !== null;
-    const pending = scoped ? this.endpoints.get(profile.key) : this.endpoint(profile);
-    if (scoped && (!pending || this.inventoriedEndpoints.get(profile.key) !== pending)) throw new Error("Client changed");
+    const pending = scoped ? this.endpoints.get(key) : this.endpoint(profile);
+    if (scoped && (!pending || this.inventoriedEndpoints.get(key) !== pending ||
+                   (expectedAttachment !== undefined && pending !== expectedAttachment))) throw new Error("Client changed");
     let endpoint;
     try { endpoint = await pending; } catch { throw new Error("Client unavailable"); }
-    if (this.endpoints.get(profile.key) !== pending) throw new Error("Client changed");
+    if (request.signal.aborted) throw request.signal.reason;
+    if (this.endpoints.get(key) !== pending) throw new Error("Client changed");
     let response;
     try {
       response = await forward(request, target, endpoint, expectedMember);
     } catch (error) {
       if (request.signal.aborted || error.name === "TimeoutError" || error.name === "AbortError") throw error;
       if (!["ECONNRESET", "ECONNREFUSED", "EPIPE", "ECONNABORTED"].includes(error.code)) throw error;
-      if (this.endpoints.get(profile.key) === pending) {
-        this.endpoints.delete(profile.key);
-        this.inventoriedEndpoints.delete(profile.key);
+      if (this.endpoints.get(key) === pending) {
+        this.endpoints.delete(key);
+        this.inventoriedEndpoints.delete(key);
       }
       throw new ClientTransportError();
     }
-    if (this.endpoints.get(profile.key) !== pending) {
+    if (this.endpoints.get(key) !== pending) {
       await response.body?.cancel();
       throw new Error("Client changed");
     }
     if (target.pathname === "/api/workspace" && [401, 502].includes(response.status)) {
-      if (this.endpoints.get(profile.key) === pending) {
-        this.endpoints.delete(profile.key);
-        this.inventoriedEndpoints.delete(profile.key);
+      if (this.endpoints.get(key) === pending) {
+        this.endpoints.delete(key);
+        this.inventoriedEndpoints.delete(key);
       }
       return response;
     }
     if (target.pathname === "/api/workspace" && response.status === 200) {
       const inventory = await response.clone().json().catch(() => null);
-      if (this.endpoints.get(profile.key) !== pending) { await response.body?.cancel(); throw new Error("Client changed"); }
-      if (inventory?.expected_actor_supported === true) this.inventoriedEndpoints.set(profile.key, pending);
-      else this.inventoriedEndpoints.delete(profile.key);
+      if (this.endpoints.get(key) !== pending) { await response.body?.cancel(); throw new Error("Client changed"); }
+      Object.defineProperty(response, inventoryAttachment, {value:pending});
+      if (inventory?.expected_actor_supported === true) this.inventoriedEndpoints.set(key, pending);
+      else this.inventoriedEndpoints.delete(key);
     }
     return response;
   }
 
 }
 
-module.exports = { NativeClients, ClientTransportError };
+module.exports = { NativeClients, ClientTransportError, attachmentKey, inventoryAttachment };

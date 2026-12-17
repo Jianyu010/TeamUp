@@ -33,7 +33,7 @@ class ProfileCatalog {
         const config = JSON.parse(contents);
         const server = transport(config);
         const path = await realpath(candidate);
-        profiles.push({ key: JSON.stringify([path, createHash("sha256").update(contents).digest("hex")]), config: path, transport: server,
+        profiles.push({ key: path, revision: createHash("sha256").update(contents).digest("hex"), config: path, transport: server,
           name: dirname(candidate) === this.root ? "Windows Client" : basename(dirname(candidate)) });
       } catch { /* An incomplete config publication must not hide healthy Clients. */ }
     }

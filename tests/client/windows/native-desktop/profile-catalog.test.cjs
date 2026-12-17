@@ -67,13 +67,28 @@ test('linked profile directories and nested histories are not discovered', async
   assert.equal((await catalog.discover()).length,1);
 });
 
-test('same-path replacement changes profile identity without exposing configuration',async t=>{
+test('same-path replacement preserves profile identity while changing its revision',async t=>{
   const {root,profile,catalog}=await setup(t);
   const path=await profile('worker');
   const old=(await catalog.discover())[0];
   await writeFile(path,JSON.stringify({server_url:'http://127.0.0.1:8765',account_token:'replacement-secret'}));
   const fresh=(await catalog.discover())[0];
-  assert.notEqual(old.key,fresh.key);
+  assert.equal(old.key,fresh.key);
+  assert.notEqual(old.revision,fresh.revision);
   assert.equal(fresh.config,path);
   assert.equal(JSON.stringify(fresh).includes('replacement-secret'),false);
+});
+
+test('rewriting a profile preserves session ID but rejects its previously issued route',async t=>{
+  const {profile,catalog}=await setup(t);
+  const path=await profile('worker');
+  const workspaces=new Workspaces(()=>catalog.discover(),async()=>Response.json({
+    sessions:[{id:'local',member_id:'member',state:'ready'}],rooms:[],
+    expected_actor_supported:true,room_history_epoch:'epoch'}));
+  const first=await workspaces.workspace();
+  await writeFile(path,JSON.stringify({server_url:'http://127.0.0.1:8765',account_token:'replacement'}));
+  const old=new URL('teamup://console/api/team?session='+first.sessions[0].id);
+  assert.equal((await workspaces.handle(new Request(old),old)).status,404);
+  const fresh=await workspaces.workspace();
+  assert.equal(fresh.sessions[0].id,first.sessions[0].id);
 });

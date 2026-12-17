@@ -41,7 +41,7 @@ an arbitrary actor. Other guarded room views remain available.
 
 The Console polls every five seconds and refreshes on focus. An unavailable
 profile cannot supply a selected actor. Room reads and writes always return to
-the selected Client, which retains its own authorization checks. A scoped GET interrupted by a transport failure may reconnect once after a fresh inventory confirms the same profile, member, and history epoch. Authorization denials, timeouts, cancellation, and all writes are never retried. Wake settings
+the selected Client, which retains its own authorization checks. A scoped GET interrupted by a transport failure may reconnect once after an abort-aware fresh inventory of that Client confirms the same profile revision, member, room membership, and history epoch. The regular Workspace refresh updates the combined view. Session identifiers remain stable across profile file rewrites while stale routes and attachments are rejected. Authorization denials, timeouts, cancellation, and all writes are never retried. Wake settings
 are managed per Client through its existing owner interface.
 
 For an existing authorized SSH connection, `ssh -C -N ...` can reduce the time to

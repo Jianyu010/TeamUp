@@ -16,7 +16,7 @@ const workspaces = new Workspaces(async () => {
   const profiles = await catalog.discover();
   clients.retain(profiles);
   return profiles;
-}, (profile, request, target, expectedMember) => clients.call(profile, request, target, expectedMember));
+}, (profile, request, target, expectedMember, attachment) => clients.call(profile, request, target, expectedMember, attachment));
 
 app.setName("TeamUp");
 const userData = join(app.getPath("appData"), "TeamUpNativeDesktop");

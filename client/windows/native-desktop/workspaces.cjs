@@ -1,5 +1,6 @@
 const { createHash } = require('node:crypto');
 const { failure, headers } = require('./console-protocol.cjs');
+const { attachmentKey, inventoryAttachment } = require('./native-client.cjs');
 
 function identifier(profile, local, member = '', retired = false) {
   return createHash('sha256').update(JSON.stringify([profile.key, local, member, retired])).digest('hex');
@@ -17,30 +18,44 @@ class Workspaces {
     this.readTimeout = readTimeout;
   }
 
-  async read(profile, path) {
+  async read(profile, path, signal) {
+    if (signal?.aborted) throw signal.reason;
     const target = new URL('teamup://console' + path);
     const controller = new AbortController();
-    let timer;
+    let timer, onAbort;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => { controller.abort(); reject(new Error('unavailable')); }, this.readTimeout);
+      if (signal) {
+        onAbort = () => { controller.abort(); reject(signal.reason); };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, {once:true});
+      }
     });
     try {
       return await Promise.race([timeout, (async () => {
         const response = await this.call(profile, new Request(target, {signal:controller.signal}), target);
         if (response.status !== 200) { await response.body?.cancel(); throw new Error('unavailable'); }
-        return response.json();
+        const snapshot = await response.json();
+        if (snapshot && typeof snapshot === 'object' && response[inventoryAttachment] !== undefined) {
+          Object.defineProperty(snapshot, inventoryAttachment, {value:response[inventoryAttachment]});
+        }
+        return snapshot;
       })()]);
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   inventory(profile) {
-    if (!this.inventories.has(profile.key)) {
+    const key = attachmentKey(profile);
+    if (!this.inventories.has(key)) {
       const pending = this.read(profile, '/api/workspace').finally(() => {
-        if (this.inventories.get(profile.key) === pending) this.inventories.delete(profile.key);
+        if (this.inventories.get(key) === pending) this.inventories.delete(key);
       });
-      this.inventories.set(profile.key, pending);
+      this.inventories.set(key, pending);
     }
-    return this.inventories.get(profile.key);
+    return this.inventories.get(key);
   }
 
   workspace() {
@@ -53,7 +68,7 @@ class Workspaces {
   async refreshWorkspace() {
     const profiles = [...await this.profiles()];
     const results = await Promise.allSettled(profiles.map(profile => this.inventory(profile)));
-    const current = new Set((await this.profiles()).map(profile => profile.key));
+    const current = new Set((await this.profiles()).map(attachmentKey));
     const routes = new Map();
     const sessions = [];
     const retired = [];
@@ -64,14 +79,14 @@ class Workspaces {
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
       const profile = profiles[i];
-      if (!current.has(profile.key)) continue;
+      if (!current.has(attachmentKey(profile))) continue;
       const snapshot = result.status === 'fulfilled' ? result.value : null;
       if (!snapshot || !Array.isArray(snapshot.sessions) || !Array.isArray(snapshot.rooms)) {
-        historyScopes.push([profile.key, 'unavailable']);
+        historyScopes.push([attachmentKey(profile), 'unavailable']);
         sessions.push({id:identifier(profile,'unavailable'),label:profile.name,harness:'native',state:'unavailable',member_id:null});
         continue;
       }
-      historyScopes.push([profile.key, 'available', snapshot.room_history_epoch ?? null]);
+      historyScopes.push([attachmentKey(profile), 'available', snapshot.room_history_epoch ?? null]);
       available++;
       directory ||= snapshot.directory_available === true;
       const localIds = new Map();
@@ -147,8 +162,8 @@ class Workspaces {
     const route = this.routes.get(session);
     if (!route) return failure(404,'not_found');
     const profiles = await this.profiles();
-    if (!profiles.some(profile=>profile.key===route.profile.key)) {
-      this.routes.delete(session);
+    if (!profiles.some(profile=>attachmentKey(profile)===attachmentKey(route.profile))) {
+      if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(404,'not_found');
     }
     if (route.retired && request.method==='POST') return failure(404,'not_found');
@@ -159,28 +174,63 @@ class Workspaces {
     if (latest.room_history_epoch !== route.epoch) return failure(409,'membership_changed');
     const current = (route.retired ? latest.retired_sessions : latest.sessions)?.find(item=>item.id===route.local);
     if (!current || (!route.retired && current.state!=='ready') || (current.member_id??null)!==route.member) {
-      this.routes.delete(session);
+      if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(409,'membership_changed');
     }
     const local = new URL(target);
     local.searchParams.set('session',route.local);
-    try {
-      return await this.call(route.profile,request,local,route.member);
-    } catch (error) {
-      if (request.method !== 'GET' || request.signal.aborted || error.code !== 'CLIENT_TRANSPORT_CLOSED') throw error;
-      // Wait out any older inventory, then force a new full inventory of all profiles.
-      if (this.refreshing) await this.refreshing.catch(() => {});
-      await Promise.allSettled([...this.inventories.values()]);
-      await this.workspace();
-      const fresh = this.routes.get(session);
-      const currentProfiles = await this.profiles();
-      if (!fresh || !fresh.supported || !fresh.ready || typeof fresh.epoch !== 'string' || !fresh.epoch ||
-          !currentProfiles.some(profile => profile.key === fresh.profile.key) ||
-          fresh.profile.key !== route.profile.key || fresh.local !== route.local ||
-          fresh.member !== route.member || fresh.retired !== route.retired || fresh.epoch !== route.epoch) {
+    const publish = async (response, expectedRoute) => {
+      const current = await this.profiles();
+      if (request.signal.aborted || this.routes.get(session) !== expectedRoute ||
+          !current.some(profile => attachmentKey(profile) === attachmentKey(expectedRoute.profile))) {
+        await response.body?.cancel();
         return failure(409,'membership_changed');
       }
-      return this.call(fresh.profile,request,local,fresh.member);
+      return response;
+    };
+    const beforeDispatch = await this.profiles();
+    if (request.signal.aborted || this.routes.get(session) !== route ||
+        !beforeDispatch.some(profile => attachmentKey(profile) === attachmentKey(route.profile))) {
+      return failure(409,'membership_changed');
+    }
+    try {
+      const response = await this.call(route.profile,request,local,route.member,latest[inventoryAttachment]);
+      return await publish(response, route);
+    } catch (error) {
+      if (request.method !== 'GET' || request.signal.aborted || error.code !== 'CLIENT_TRANSPORT_CLOSED') throw error;
+      // Do not reuse a pre-failure inventory or wait for unrelated Clients.
+      const retrySignal = AbortSignal.any([request.signal, AbortSignal.timeout(this.readTimeout)]);
+      const freshSnapshot = await this.read(route.profile, '/api/workspace', retrySignal);
+      const currentProfiles = await new Promise((resolve, reject) => {
+        const aborted = () => reject(retrySignal.reason);
+        if (retrySignal.aborted) return aborted();
+        retrySignal.addEventListener('abort', aborted, {once:true});
+        this.profiles().then(resolve, reject).finally(() => retrySignal.removeEventListener('abort', aborted));
+      });
+      const freshRoute = this.routes.get(session);
+      const actor = (route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions)
+        ?.find(item => item.id === route.local);
+      const membership = snapshot => {
+        const room = target.searchParams.get('room');
+        if (!room) return null;
+        const entry = snapshot.rooms?.find(item => item.id === room)?.memberships
+          ?.find(item => item.session === route.local);
+        return entry ? JSON.stringify([entry.membership_id ?? null, entry.current ?? null, entry.acknowledged ?? null]) : null;
+      };
+      if (!freshRoute || attachmentKey(freshRoute.profile) !== attachmentKey(route.profile) ||
+          freshRoute.local !== route.local || freshRoute.member !== route.member || freshRoute.epoch !== route.epoch ||
+          freshRoute.retired !== route.retired || !freshRoute.ready || !freshRoute.supported ||
+          !currentProfiles.some(profile => attachmentKey(profile) === attachmentKey(route.profile)) ||
+          freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
+          !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||
+          !actor || (!route.retired && actor.state !== 'ready') || actor.member_id !== route.member ||
+          membership(latest) !== membership(freshSnapshot)) {
+        return failure(409,'membership_changed');
+      }
+      if (retrySignal.aborted) throw retrySignal.reason;
+      if (this.routes.get(session) !== freshRoute) return failure(409,'membership_changed');
+      const response = await this.call(route.profile,request,local,route.member,freshSnapshot[inventoryAttachment]);
+      return publish(response, freshRoute);
     }
   }
 }
