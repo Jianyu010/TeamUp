@@ -206,9 +206,18 @@ class SessionLifecycle:
         )
         if record is None:
             raise ClientError("not_found", "Unknown retired session")
+        from ._console_data import expected_actor
+        expected = expected_actor.get()
+        if expected is not None and (session_id, record["member_id"], None, None) != expected:
+            raise ClientError("member_identity_changed", "Local actor changed")
         if self.bindings.signed_in_console and record.get("owner_id") is None:
             # The cached inventory entry does not establish its current account owner.
             await self.authorize_legacy_archive(record["scope"], record["member_id"])
+        if expected is not None and not any(
+            self.bindings.console_id(identity) == session_id and row is record
+            for identity, row in self.bindings.retired.items()
+        ):
+            raise ClientError("member_identity_changed", "Local actor changed")
         if not self.visible_retired(record):
             raise ClientError("not_found", "Unknown retired session")
         page_size = 30

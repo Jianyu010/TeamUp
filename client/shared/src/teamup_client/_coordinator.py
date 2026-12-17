@@ -8,7 +8,7 @@ from functools import partial
 from random import uniform
 
 from ._binding_types import ConfirmedBinding
-from ._console_data import ConsoleSession
+from ._console_data import ConsoleSession, expected_actor
 from ._ipc_operations import OPERATIONS, OWNER_OPERATIONS, valid_params
 from ._protocol import is_integer
 from .ipc import ClientError
@@ -146,7 +146,13 @@ class Coordinator:
         session = self.bindings.console_session(session_id)
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
+        expected = expected_actor.get()
+        if expected is not None and (session_id, session.member_id, session.revision, session.binding.member_token) != expected:
+            raise ClientError("member_identity_changed", "Local actor changed")
         await self._verify_member(session)
+        if expected is not None and (self.bindings.console_session(session_id) is not session or
+                                     (session_id, session.member_id, session.revision, session.binding.member_token) != expected):
+            raise ClientError("member_identity_changed", "Local actor changed")
         return await self._dispatch_room_command(session, method, params)
 
     def room_archived(self, session_id, room_id):
@@ -438,9 +444,17 @@ class Coordinator:
         if room_id is None:
             for identity, profile in self.bindings.retired.items():
                 if self._console_id(identity) == session_id and self.lifecycle.visible_retired(profile):
+                    expected = expected_actor.get()
+                    if expected is not None and profile.get("member_id") != expected[1]:
+                        raise ClientError("member_identity_changed", "Local actor changed")
                     return {"state": "ready", **self.lifecycle.retirement_receipt(profile)}
         for identity in self._sessions.keys() | self.bindings.pending_retirements.keys():
             if self._console_id(identity) == session_id:
+                expected = expected_actor.get()
+                if expected is not None:
+                    session = self._sessions.get(identity)
+                    if session is None or (session_id, session.member_id, session.revision, session.binding.member_token) != expected:
+                        raise ClientError("member_identity_changed", "Local actor changed")
                 result = await self._session_action(identity, room_id, membership_id)
                 return {"state": "ready", **result}
         raise ClientError("not_found", "Unknown or unapproved session")

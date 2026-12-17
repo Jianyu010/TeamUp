@@ -902,7 +902,7 @@ def test_console_versions_follow_the_configured_server_without_member_credential
             [
                 httpx.Response(200, json={"version": "0.0.1"}),
                 httpx.Response(404),
-                httpx.ConnectError("Server restarting"),
+                httpx.ReadTimeout("Server restarting"),
                 httpx.Response(200, json={"version": "0.0.2.dev3"}),
                 httpx.Response(200, json={"version": None}),
             ]
