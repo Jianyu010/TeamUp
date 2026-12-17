@@ -1,7 +1,7 @@
-const { app, BrowserWindow, dialog, protocol, session } = require("electron");
+const { app, BrowserWindow, dialog, protocol, safeStorage, session } = require("electron");
 const { join } = require("node:path");
 const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint } = require("./console-protocol.cjs");
-const { launchConsole } = require("./launcher-command.cjs");
+const { launchConsole, runtimePath } = require("./launcher-command.cjs");
 
 const assetDirectory = app.isPackaged
   ? join(__dirname, "console")
@@ -14,15 +14,19 @@ protocol.registerSchemesAsPrivileged([{
   privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
 }]);
 
+const {createSettings, runHelper} = require(app.isPackaged ? "./settings.cjs" : "../../shared/desktop/settings.cjs");
+const sshProvider = app.isPackaged ? join(process.resourcesPath, "ssh.py") : join(__dirname, "../../shared/desktop/ssh.py");
+const base = process.env.TEAMUP_DESKTOP_CONFIG || "~/.config/teamup/client.json";
+let settings;
 let endpointPromise;
-let window;
+let mainWindow;
 let opening;
 let consoleSession;
 
 async function prepareConsole() {
   let stdout;
   try {
-    ({ stdout } = await launchConsole({ launcher, windowsLauncher }));
+    ({ stdout } = await launchConsole({ launcher, windowsLauncher, sshProvider, environment: {...process.env, TEAMUP_DESKTOP_CONFIG: settings.config} }));
   } catch (error) {
     const detail = error.code === 1
       ? error.stderr?.trim()
@@ -39,6 +43,7 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
+  if (!settings.config) return Promise.resolve(null);
   if (!endpointPromise) {
     const pending = prepareConsole();
     endpointPromise = pending;
@@ -48,7 +53,7 @@ function getEndpoint() {
 }
 
 async function openConsole() {
-  await getEndpoint();
+  void getEndpoint().catch(() => null);
   const consoleWindow = new BrowserWindow({
     title: "TeamUp",
     icon: join(assetDirectory, "jet-pair.png"),
@@ -64,9 +69,9 @@ async function openConsole() {
       nodeIntegration: false,
     },
   });
-  window = consoleWindow;
+  mainWindow = consoleWindow;
   consoleWindow.once("closed", () => {
-    window = null;
+    mainWindow = null;
     endpointPromise = null;
   });
   consoleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
@@ -76,10 +81,10 @@ async function openConsole() {
 }
 
 function showConsole() {
-  if (window) {
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
   } else if (!opening) {
     opening = openConsole().catch((error) => {
       dialog.showErrorBox("Could not open TeamUp", error.message);
@@ -94,14 +99,35 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    const actions = {
+      browse: async () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return {path: ""};
+        const chosen = await dialog.showOpenDialog(mainWindow, {properties: ["openFile"]});
+        if (chosen.canceled || !chosen.filePaths[0]) return {path: ""};
+        return {path: await runtimePath(chosen.filePaths[0])};
+      },
+    };
+    settings = await createSettings({
+      base, directory: app.getPath("userData"), storage: safeStorage, actions,
+      namespace: process.env.TEAMUP_DESKTOP_WSL_DISTRO || "default",
+      invoke: async input => runHelper(await launchConsole({
+        launcher, windowsLauncher, sshProvider, settingsCommand: true,
+      }), input),
+      restart: () => { app.relaunch(); app.quit(); },
+    });
+
     if (process.platform === "win32") app.setAppUserModelId("org.teamup.desktop");
     consoleSession = session.fromPartition("teamup-console");
     consoleSession.setPermissionCheckHandler(() => false);
     consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-    consoleSession.protocol.handle("teamup", createConsoleHandler(assetDirectory, getEndpoint, resetEndpoint));
+    consoleSession.protocol.handle("teamup", createConsoleHandler(assetDirectory, getEndpoint, resetEndpoint, settings));
     app.on("activate", showConsole);
     app.on("second-instance", showConsole);
     showConsole();
+  }).catch(() => {
+    dialog.showErrorBox("Could not start TeamUp",
+      "Check access to the desktop settings directory and the saved connection catalog. Your profiles have not been replaced.");
+    app.quit();
   });
 }

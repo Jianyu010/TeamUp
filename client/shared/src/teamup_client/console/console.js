@@ -1,3 +1,4 @@
+import {startSettings} from "/console-settings.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {
   OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
@@ -1851,7 +1852,7 @@ function displaySignIn(reason) {
   signIn.hidden = false;
   stage.hidden = true;
   get("client-nav").hidden = true;
-  get("versions").hidden = true;
+  get("versions").hidden = !desktop;
   get("cached-view").hidden = true;
   get("back-to-workspace").hidden = !choosingSignIn;
   if (!choosingSignIn) forgetServerVersion();
@@ -2075,6 +2076,7 @@ get("connection-disconnect").addEventListener("click", () => changeConnection("d
 get("connection-reconnect").addEventListener("click", () => changeConnection("connected"));
 
 async function refresh({poll = false} = {}) {
+  if (!get("external-room").hidden) return;
   clearTimeout(workspaceTimer);
   if (changingConnection || (!clientStartup.hidden && document.hidden)) return;
   const request = ++workspaceRequest;
@@ -2401,7 +2403,7 @@ window.addEventListener("resize", () => {
 });
 window.addEventListener("keydown", (event) => {
   if (sessionMenuTarget && event.key === "Tab") closeSessionMenu(true);
-  if (event.key !== "Escape" || get("maintenance-notice-dialog").open) return;
+  if (event.key !== "Escape" || get("app-settings").open || get("maintenance-notice-dialog").open) return;
   if (sessionMenuTarget) {
     event.preventDefault();
     closeSessionMenu(true);
@@ -2421,8 +2423,10 @@ window.addEventListener("keydown", (event) => {
 if (desktop) startDesktopUpdates();
 
 if (desktop || key) {
-  if (desktop) showConnection({connection: "connecting"});
-  refresh();
+  if (desktop) {
+    showConnection({connection: "connecting"});
+    startSettings().then(external => { if (!external) refresh(); });
+  } else refresh();
 } else {
   setConnection("Open the URL printed by TeamUp Client", false);
   renderWorkspace();

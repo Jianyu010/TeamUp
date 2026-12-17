@@ -55,6 +55,7 @@ from ._session_hook import register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from .ipc import ClientError, call
+from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
 
 def build_coordinator(
@@ -70,7 +71,10 @@ def build_coordinator(
     )
     inbox = InboxWatcher(delivery, notices, notice_output, notifier, clock)
     lifecycle = SessionLifecycle(bindings, upstream, notices)
-    coordinator = Coordinator(bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console)
+    coordinator = Coordinator(
+        bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console,
+        sender=NativeSender, watcher=partial(NativeWatcher, upstream), inbox_reader=NativeInbox,
+    )
     bindings.set_lifecycle_callbacks(
         start_session=coordinator.start_session, stop_session=coordinator.stop_session,
         invalidate_binding=coordinator.invalidate_binding, invalidate_rooms=coordinator.invalidate_rooms,
@@ -180,7 +184,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
-                    if not desktop or ssh_provider is None or not ssh_provider.is_absolute():
+                    if not console or ssh_provider is None or not ssh_provider.is_absolute():
                         raise ConfigError("Open TeamUp.app to start this managed SSH profile")
                     transport = SSHProvider(ssh_provider, config.server_socket, config.managed_ssh)
                     connection = await runtime.enter_async_context(Connection(

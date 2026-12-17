@@ -18,7 +18,7 @@ const resources = [
   "runtime/bin/teamup-mcp",
   "runtime/skills/teamup-collaboration/SKILL.md",
 ];
-const app = ["/main.cjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
+const app = ["/main.cjs", "/settings.cjs", "/console/console-settings.mjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
 
 test("archives contain the app, launcher, local Client, MCP and collaboration skill", () => {
   assert.doesNotThrow(() => validatePayload(resources, app));

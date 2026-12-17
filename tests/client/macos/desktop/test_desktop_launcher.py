@@ -37,6 +37,8 @@ class LoginServer(BaseHTTPRequestHandler):
     def do_POST(self):
         credentials = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.path == "/v1/auth/login"
+        if "renewal_secret" in credentials:
+            assert len(credentials.pop("renewal_secret")) == 43
         assert credentials == {"username": "alice", "password": "desktop test password"}
         token = secrets.token_urlsafe(32)
         self.reply({"access_token": token, "expires_at": 1900000000})

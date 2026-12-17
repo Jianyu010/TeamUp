@@ -47,6 +47,7 @@ try {
       copyFile(join(desktop, name), join(source, name))),
     cp(join(desktop, "updates"), join(source, "updates"), {recursive: true}),
     writeFile(join(source, "package.json"), JSON.stringify({...manifest, teamupVersion})),
+    copyFile(join(desktop, "../../shared/desktop/settings.cjs"), join(source, "settings.cjs")),
     cp(join(desktop, "../../shared/src/teamup_client/console"), join(source, "console"), {
       recursive: true,
     }),
@@ -79,7 +80,7 @@ try {
       [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
       [FuseV1Options.OnlyLoadAppFromAsar]: true,
     })],
-    extraResource: [join(desktop, "launch.py"), join(desktop, "connection", "ssh.py"), keychain, runtime],
+    extraResource: [join(desktop, "launch.py"), join(desktop, "../../shared/desktop", "ssh.py"), keychain, runtime],
     icon,
     osxSign: {
       identity: process.env.TEAMUP_MACOS_SIGN_IDENTITY?.trim() || "-",

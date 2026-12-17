@@ -1,0 +1,114 @@
+const assert = require("node:assert/strict");
+const {mkdtemp, readFile, readdir, rm} = require("node:fs/promises");
+const {join, resolve} = require("node:path");
+const {tmpdir} = require("node:os");
+const test = require("node:test");
+const {createSettings} = require("../../../../client/shared/desktop/settings.cjs");
+const mac = require("../../../../client/macos/desktop/console-protocol.cjs");
+const win = require("../../../../client/windows-wsl/desktop/console-protocol.cjs");
+const origin = "teamup://console";
+const assets = resolve(__dirname, "../../../../client/shared/src/teamup_client/console");
+
+function request(body, source = origin, suffix = "") {
+  return Object.assign(new Request(origin + "/api/settings" + suffix, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  }), {initiatorOrigin: source});
+}
+
+async function fixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), "teamup-settings-"));
+  t.after(() => rm(directory, {recursive:true, force:true}));
+  const calls = [];
+  const providers = [
+    {id: "native-test", mode: "native", fields:[{id:"url"}]},
+    {id: "chat-test", mode: "chat", fields:[{id:"room"}, {id:"credential", type:"password"}]},
+  ];
+  const storage = {isEncryptionAvailable: () => true,
+    encryptString: value => Buffer.from(value), decryptString: bytes => bytes.toString()};
+  const options = {
+    base:"/home/test/client.json", directory, storage,
+    actions: {password: () => calls.push("password"), forget: () => calls.push("forget")},
+    invoke: async input => {
+      calls.push(input);
+      if (input.op === "describe") return {providers};
+      if (input.values.url === "offline") return {error:"unavailable"};
+      return {state:"ready"};
+    },
+    restart: () => calls.push("restart"),
+  };
+  const open = async () => {
+    const settings = await createSettings(options);
+    const send = async body => (await settings.handle(request(body))).json();
+    const list = await send({op:"list"});
+    return {settings, send, list};
+  };
+  return {directory, calls, options, open, ...await open()};
+}
+
+test("both desktop protocols expose settings without needing a connected Client", async t => {
+  const {settings, calls} = await fixture(t);
+  const fail = () => assert.fail("no upstream access");
+  for (const handle of [
+    mac.createConsoleHandler(assets, fail, undefined, undefined, undefined, undefined, undefined, settings),
+    win.createConsoleHandler(assets, fail, undefined, settings),
+  ]) {
+    assert.equal((await handle(new Request(origin+"/console-settings.mjs"))).status,200);
+    assert.equal((await handle(request({op:"password"}, "https://outside.invalid"))).status,403);
+    assert.equal((await handle(request({op:"password"}, origin,"?x"))).status,403);
+    assert.equal((await handle(request({op:"password"}))).status,200);
+    assert.equal((await handle(request({op:"unknown"}))).status,200);
+  }
+  assert.equal(calls.filter(x => x === "password").length,2);
+});
+
+test("only one concurrent activation commits and it cannot replace the original profile", async t => {
+  const {open, send, calls, directory} = await fixture(t);
+  const base = {name:"Test",provider:"native-test", fields:{url:"localhost"}};
+  assert.equal((await send({...base, op:"test"})).state,"ready");
+  assert.equal((await send({...base, op:"save", fields:{url:"offline"}})).error,"unavailable");
+  assert.deepEqual(await readdir(directory),[]);
+  const results = await Promise.all([1,2].map(()=>send({...base,op:"save", config:"/untrusted"})));
+  assert.deepEqual(results,[{state:"switching"},{error:"switching"}]);
+  const next = await open();
+  assert.match(next.settings.config,/^\/home\/test\/profiles\/[a-f0-9]{16}\/client.json$/);
+  assert.equal(next.settings.config,calls.filter(x=>x.op==="create").at(-1).config);
+  assert.equal((await next.send({...base,op:"save",id:"stale"})).error,"invalid_request");
+  assert.equal((await next.send({op:"select",id:"default"})).state,"switching");
+  assert.equal((await open()).settings.config,"/home/test/client.json");
+});
+
+test("credentials never appear in summaries or plaintext and cannot cross destinations", async t => {
+  const {open, send, calls, directory, options} = await fixture(t);
+  const input = {name:"Pilot", provider:"chat-test",fields:{room:"one",credential:"fixture-secret"}};
+  options.storage.isEncryptionAvailable = () => false;
+  assert.equal((await send({...input,op:"save"})).error,"secure_storage_unavailable");
+  options.storage.isEncryptionAvailable = () => true;
+  assert.equal((await send({...input,op:"save"})).state,"switching");
+  const next = await open();
+  assert.ok(!JSON.stringify(next.list).includes("fixture-secret"));
+  const raw = await readFile(join(directory,(await readdir(directory))[0]),"utf8");
+  assert.ok(!raw.includes("fixture-secret"));
+  assert.equal((await next.send({op:"send",id:"default"})).error,"invalid_request");
+  await next.send({op:"read",id:next.list.active,params:{}});
+  assert.equal(calls.at(-1).values.credential,"fixture-secret");
+  await next.send({...input,op:"test",id:next.list.active,fields:{room:"two"}});
+  assert.equal(calls.at(-1).values.credential,undefined);
+  assert.equal((await next.send({op:"forget"})).state,"forgotten");
+  assert.equal(next.settings.current.remembered,false);
+  assert.equal((await next.send({op:"select",id:next.list.active})).state,"current");
+  assert.equal((await open()).list.profiles[1].remembered,false);
+});
+
+test("generated backup names fit and avoid case-insensitive collisions", async t => {
+  const {open, send} = await fixture(t);
+  const save = (name, url, id) => ({op:"save", provider:"native-test", name, fields:{url}, id});
+  const name = "A".repeat(64);
+  await send(save("a".repeat(53) + " (previous)", "one"));
+  await (await open()).send(save(name, "two"));
+  const edit = await open();
+  assert.equal((await edit.send(save(name,"three",edit.list.active))).state, "switching");
+  const names = (await open()).list.profiles.map(p => p.name.toLowerCase());
+  assert.equal(names.length, 4);
+  assert.ok(names.every(value => value.length <= 64));
+  assert.equal(new Set(names).size, names.length);
+});

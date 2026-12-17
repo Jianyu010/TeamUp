@@ -18,10 +18,10 @@ The pilot app uses an ad hoc signature. The teammate checks the artifact against
 
 ### Prepare for Update
 
-**TeamUp → Prepare for Update** uses `POST /api/connection/stop-for-update`
+**Settings → Prepare for Update** uses `POST /api/connection/stop-for-update`
 over the selected Client's existing private owner socket. The Electron main
 process holds the launch credential and sends an empty request with the
-required loopback Origin. The renderer, agent MCP, and browser listener have no stop-for-update operation.
+required loopback Origin. The desktop Settings action requests the existing main-process shutdown flow. Agent MCP and browser listeners have no stop-for-update operation.
 Packaged Electron opts in when its launcher starts a new desktop Client. An
 attached Client keeps its original capabilities. The request authenticates to
 the same live Client endpoint and does not transfer ownership.

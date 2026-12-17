@@ -41,7 +41,8 @@ def test_production_imports_follow_published_package_boundaries():
                         (
                             package == "teamup_mcp"
                             and (
-                                imported == "teamup_client.ipc"
+                                (path == directory / "chat.py" and imported in {"teamup_client.chat", "teamup_client.chat.invoke"})
+                                or imported == "teamup_client.ipc"
                                 or imported.startswith("teamup_client.ipc.")
                             )
                         )
@@ -164,3 +165,34 @@ def test_client_binding_and_queue_tables_belong_to_the_notice_store():
         for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert all(table not in node.value for table in tables), (path, node.lineno)
+
+
+def test_communication_providers_are_isolated():
+    directory = PACKAGES["teamup_client"]
+    for path in directory.rglob("*.py"):
+        relative = path.relative_to(directory)
+        provider = relative.parts[0] == "providers"
+        for imported in imports(path, directory):
+            parts = imported.split(".")
+            if relative == Path("communication.py"):
+                assert parts[0] in {"collections", "contextlib", "dataclasses", "enum", "typing"}, imported
+            if parts[:2] == ["teamup_client", "providers"]:
+                assert relative in (Path("main.py"), Path("chat.py")) or (
+                    provider and len(parts) > 2 and parts[2] == Path(relative.parts[1]).stem
+                ), (relative, imported)
+            elif provider and parts[0] == "teamup_client":
+                allowed = {"communication", "ipc"}
+                if relative == Path("providers/native.py"):
+                    allowed.update({"_protocol", "_upstream"})
+                assert len(parts) > 1 and parts[1] in allowed, (relative, imported)
+            if provider:
+                assert parts[0] not in {
+                    "teamup_harnesses", "platform", "winreg", "AppKit", "win32api", "subprocess"
+                }, (relative, imported)
+
+
+def test_inbox_workflow_does_not_decode_server_frames_or_routes():
+    path = PACKAGES["teamup_client"] / "_inbox.py"
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert not node.value.startswith(("/inbox", "event:", "data:")), node.lineno

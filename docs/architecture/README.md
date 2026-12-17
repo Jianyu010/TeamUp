@@ -98,6 +98,8 @@ Within Collaboration, responsibilities are divided among members and credentials
 
 ## Implementation references
 
+- [Communication backends](communication-backends.md) shows how the shared Client separates communication providers, host services and harness drivers.
+
 - [Development view](development-view.md) covers the repository layout, process dependencies, and where checks run.
 - [Technology choices](technology.md) describes the MVP stack and the reasoning behind it.
 - [Module design and interaction sequences](../modules/README.md) covers public operations and end-to-end interactions.
@@ -105,4 +107,4 @@ Within Collaboration, responsibilities are divided among members and credentials
 
 ## Self-service password changes
 
-The macOS menu uses the [private Console listener](../modules/client-console.md#change-password-on-macos-355). The Client supplies the signed-in account bearer to Gateway. [Collaboration](../modules/account-login-v1.md#self-service-password-change-355) owns password verification, replacement and human session revocation.
+The macOS Settings panel uses the [private Console listener](../modules/client-console.md#change-password-on-macos-355). The Client supplies the signed-in account bearer to Gateway. [Collaboration](../modules/account-login-v1.md#self-service-password-change-355) owns password verification, replacement and human session revocation.

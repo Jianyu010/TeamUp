@@ -18,6 +18,7 @@ from teamup_client._catch_up import (
 )
 from teamup_client._config import Binding, owner_key
 from teamup_client._notices import open_store
+from teamup_client.communication import Signal
 from teamup_client.main import build_coordinator
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
@@ -570,7 +571,7 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
                 while not h.contact.connected:
                     await asyncio.sleep(0)
             h.now = OFFLINE + 100
-            lines.put_nowait(": keepalive")
+            lines.put_nowait(Signal.CONTACT)
             async with asyncio.timeout(2):
                 while h.store.last_contact(h.session.scope) != OFFLINE + 100:
                     await asyncio.sleep(0.01)

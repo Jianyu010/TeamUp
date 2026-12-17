@@ -165,7 +165,7 @@ def running_pid(pid):
         return False
 
 
-def ensure_console(config, client, state_dir):
+def ensure_console(config, client, state_dir, ssh_provider=None):
     socket_path = configured_socket(config)
     private_directory(state_dir)
     key = hashlib.sha256(os.fsencode(socket_path)).hexdigest()[:24]
@@ -234,7 +234,8 @@ def ensure_console(config, client, state_dir):
             output.truncate(0)
             log.truncate(0)
             process = subprocess.Popen(
-                [str(client), "serve", "--config", str(config), "--console"],
+                [str(client), "serve", "--config", str(config), "--console",
+                 *(["--ssh-provider", str(ssh_provider)] if ssh_provider else [])],
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=log,
@@ -273,6 +274,7 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--ssh-provider", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -286,6 +288,7 @@ def main():
             path,
             args.client.expanduser().absolute(),
             args.state_dir.expanduser().absolute(),
+            args.ssh_provider.expanduser().absolute() if args.ssh_provider else None,
         )
         print(value, flush=True)
     except LaunchError as error:

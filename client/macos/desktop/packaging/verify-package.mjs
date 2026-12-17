@@ -18,7 +18,7 @@ export function validatePayload(resources, app) {
     "runtime/bin/python", "runtime/bin/teamup-client", "runtime/bin/teamup-mcp",
     "runtime/skills/teamup-collaboration/SKILL.md",
   ];
-  const requiredApp = ["/main.cjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
+  const requiredApp = ["/main.cjs", "/settings.cjs", "/console/console-settings.mjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
   const missing = requiredResources.find((file) => !resources.includes(file)) ??
     requiredApp.find((file) => !app.includes(file));
   if (missing) throw new Error(`The macOS archive is missing ${missing}.`);

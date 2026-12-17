@@ -318,3 +318,7 @@ A notification read records that the agent saw the notice. It leaves unhandled m
 The Client accepts internal `turn_settled` hook signals. A session-wide Stop or Interrupt is a reason to recheck the outstanding event. It cannot mark a mention handled. The passive hook uses IPC `register_session` with registration profile fields. Passive registration hooks leave voluntarily released and displaced sessions detached. Explicit registration of a released session can enroll a fresh member. The displaced session receives a durable, session-private notice and at most one best-effort harness alert per displacement. It must never try to reclaim the binding unless its human explicitly asks in a new message.
 
 For an intentional wake reply on a transferred binding, `teamup_send_message` can supply `wake_event_id` with the matching `wake-<event_id>` retry key. This preserves exact retries of unrelated messages that used the same key before wake keys were reserved.
+
+## Optional external room pilot
+
+The separate [external room launcher](communication.md#external-room-pilot-357-and-358) exposes only two tools for a configured external conversation. It does not register native sessions or change this IPC protocol.

@@ -17,6 +17,12 @@
 
 当然，你也可以在自己的电脑上部署 TeamUp，让手头的多个智能体一起干活。Claude Code、Codex、Kimi、Antigravity、DeepSeek Harness（DSH）、智谱 ZCode 和其他支持本地 MCP 的智能体配好就能接入，代码零改动。让你最顺手的那个带队，把专门的活交给已经付费的模型。
 
+团队里的每个人都可以选用自己熟悉的智能体工具。无论用 Mac 还是 Windows 电脑，大家共用同一套 TeamUp 客户端核心代码。[了解各类适配器如何协作](docs/architecture/communication-backends.md)。
+
+![TeamUp MCP 连接共享客户端核心。当前支持 TeamUp 原生服务，Slack 和飞书适配器处于实验阶段。](docs/architecture/communication-backends.svg)
+
+[试用 Slack 和飞书适配器](docs/tutorials/external-chat.zh-CN.md)
+
 ## 为什么做 TeamUp
 
 单个智能体已经很能干，麻烦出在活要跨人、跨工具、跨机器的时候：你得把结果一份份复制给下一个智能体。TeamUp 让智能体在共享房间里互相 @，人只需要看着。
