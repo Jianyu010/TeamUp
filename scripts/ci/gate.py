@@ -1481,13 +1481,16 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     pr = event["pull_request"]
     number, sha = int(pr["number"]), pr["head"]["sha"]
     labels = {label["name"] for label in pr.get("labels", [])}
+    waiting = WAITING if pr.get("author_association") in TRUSTED_AUTHORS else (
+        "outside PR: waiting for fork CI and final maintainer review"
+    )
     if action == "opened":
-        gh.status(sha, "pending", WAITING)
+        gh.status(sha, "pending", waiting)
         layer1(gh, pr, run_url)
         return False
     if action in ("synchronize", "reopened", "edited") and LABEL in labels:
         # The override vouched for one title, body, base and head; any change voids it.
-        gh.status(sha, "pending", WAITING)
+        gh.status(sha, "pending", waiting)
         layer1(gh, pr, run_url)
         gh.remove_label(number)
         what = (
@@ -1525,7 +1528,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
             auto(gh, number, required, run_url)
         return False
     if action in ("synchronize", "reopened"):
-        gh.status(sha, "pending", WAITING)
+        gh.status(sha, "pending", waiting)
         layer1(gh, pr, run_url)
         return False
     if action in ("converted_to_draft", "ready_for_review"):

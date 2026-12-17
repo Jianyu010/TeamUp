@@ -1,6 +1,7 @@
 # CI checks used by the merge gate. Static jobs run on drafts, too.
 # PR code runs on disposable GitHub-hosted runners with read-only contents access.
 name: CI
+run-name: "${{ github.event_name == 'pull_request' && format('CI #{0} at {1}', github.event.number, github.event.pull_request.base.sha) || 'CI on main' }}"
 
 on:
   pull_request:
