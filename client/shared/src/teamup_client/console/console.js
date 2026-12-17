@@ -42,10 +42,27 @@ const state = {
   connected: false,
 };
 const refreshInterval = 5000;
+const slowDesktopReads = new Set([
+  "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
+  "/api/task-events", "/api/room-archive", "/api/retired",
+]);
+function consoleReadTimeout(workspace, path, action) {
+  return workspace?.native_shell === true && !action && slowDesktopReads.has(path) ? 70000 : 21000;
+}
+function shouldRefreshOnFocus(startupHidden, stageHidden, workspace) {
+  return !startupHidden || (!stageHidden && (workspace?.native_shell === true || Boolean(workspace?.workspace_poll_supported)));
+}
+function sameWorkspaceHistory(previous, incoming) {
+  return previous != null && incoming != null && previous.room_history_epoch === incoming.room_history_epoch;
+}
+function workspaceHistoryChanged(previous, incoming) {
+  return previous != null && !sameWorkspaceHistory(previous, incoming) &&
+    (previous.room_history_epoch != null || incoming?.room_history_epoch != null);
+}
 const transcriptCatchUpDelay = 250;
 const noGrantMaxViewAgeMs = 15 * 60 * 1000;
 const desktop = location.protocol === "teamup:";
-const warmRooms = () => desktop && state.workspace.room_previews_supported === true;
+const warmRooms = () => desktop && state.workspace?.room_previews_supported === true;
 const roomViews = new RoomViewCache();
 const deniedPreviews = new Map();
 const olderTranscript = new OlderTranscriptRead((cursor) => readScopedHistory(cursor));
@@ -112,7 +129,8 @@ async function read(path, params, action) {
       },
       body: action?.body ? JSON.stringify(action.body) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(action?.timeout ?? 21000),
+      signal: AbortSignal.timeout(action?.timeout ??
+        consoleReadTimeout(state.workspace, path, action)),
     });
     result = await response.json();
   } catch {
@@ -1694,6 +1712,8 @@ async function refreshVersions() {
 }
 
 function applyWorkspace(snapshot, {revalidate = false, background = false} = {}) {
+  const previousWorkspace = state.workspace;
+  state.workspace ??= {sessions: [], rooms: []};
   let taskRead;
   if (snapshotAuthority(snapshot) !== "authorized") {
     clearCachedViews();
@@ -1702,7 +1722,8 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     else renderWorkspace();
     return;
   }
-  if (state.page === "room" && isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
+  if (state.page === "room" && sameWorkspaceHistory(previousWorkspace, snapshot) &&
+      isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
     const previousJoin = activeRoom()?.memberships.find((item) => item.session === state.reader);
     if (previousJoin) {
       snapshot = {
@@ -1725,7 +1746,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   const oldBoard = previousRoom?.memberships.find((item) => item.session === oldReader);
   const previousTaskScope = taskReadScope(previousRoom);
   const usedWarmRooms = warmRooms();
-  if (state.workspace.room_history_epoch && state.workspace.room_history_epoch !== snapshot.room_history_epoch) {
+  if (workspaceHistoryChanged(previousWorkspace, snapshot)) {
     clearCachedViews();
   }
   state.workspace = snapshot;
@@ -2105,7 +2126,7 @@ async function refresh({poll = false} = {}) {
       if (managedConnection?.state === "setup_required") return;
     }
     if (signOutReason) return;
-    const params = poll && state.workspace.workspace_poll_supported ? {poll: "1"} : undefined;
+    const params = poll && state.workspace?.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
       clientStartup.hidden = true;
@@ -2336,7 +2357,7 @@ get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDra
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (!clientStartup.hidden || (!stage.hidden && state.workspace.workspace_poll_supported)) refresh();
+  if (shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;
@@ -2441,7 +2462,8 @@ if (desktop) startDesktopUpdates();
 if (desktop || key) {
   if (desktop) {
     showConnection({connection: "connecting"});
-    startSettings();
+    if (location.hash === "#no-host-settings") get("versions").hidden = false;
+    else startSettings();
     refresh();
   } else refresh();
 } else {

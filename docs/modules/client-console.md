@@ -8,6 +8,14 @@ Local workspace for [#17](https://github.com/Jianyu010/TeamUp/issues/17). Start 
 
 The current room leader can use **Mark goal reached** from an active room. **Archived rooms** opens a read-only list and lets the user select an approved session to view the closing roster and transcript. The local Console uses `GET /api/room-archive` with `session` and optional `after` for the list. Adding `room` and an optional `before` instead retrieves a roster and chat page. `POST /api/room-archive` uses the selected leader’s `session` and `room`. See the [room archive contract](room-archive.md).
 
+## Native Windows Workspace projection
+
+The native Windows shell supplies `native_shell: true` in its merged Workspace to enable the shared renderer's 70-second room and retired-history read budget and full refresh on focus. Missing capability retains the existing browser, macOS, and WSL behavior. This presentation capability grants no authorization.
+
+Before each scoped room request and any recovery retry, the native shell compares the displayed source membership, including its `membership_id` when present and Board state, against that source's freshly authorized Workspace. A change returns `membership_changed` rather than forwarding the stale selection. Older Servers may omit `membership_id`; the shell preserves their existing compatibility, so it cannot distinguish a leave and rejoin when both snapshots omit the identifier and otherwise match. The Client and Server remain responsible for authorization.
+
+The shell pins the selected Server transport. Until the Client owner publishes an opaque transport identity, it resolves each profile's relative CA path against that profile's directory and compares canonical CA file paths. This path comparison cannot establish whether different Client processes loaded the same CA file contents. The profile revision used to invalidate an attachment is separate from the stable session identifier.
+
 ## macOS desktop app
 
 TeamUp.app opens one Electron window for the local profile ([#41](https://github.com/Jianyu010/TeamUp/issues/41)). The default profile is `~/.config/teamup/client.json`. The launcher reuses a running Console or pending sign-in for that profile, asks a headless Client to open its Console, or starts the installed Client when none is active. The Client can continue receiving events and sending notifications after closing TeamUp.app.
@@ -82,12 +90,19 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
+This shell opens the shared renderer with the presentation-only
+`#no-host-settings` startup fragment. The desktop renderer hides Settings and
+additional connection options for this host because it does not implement the
+privileged Settings bridge; Client and Server versions remain visible. Other
+desktop hosts and browser credentials retain their existing startup behavior.
+The fragment grants no access and does not alter protocol authorization.
+
 The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
 read rediscovers `client.json` in that directory and its immediate, non-linked
 subdirectories. The selected Server transport is pinned for the window's lifetime;
 profiles for a different transport are not combined. A profile that is added or
 removed is reflected by the next successful five-second Console refresh, without
-restarting the app. Window focus requests a full refresh. Changes to approved
+restarting the app. Window focus requests a full refresh. A configured `ca_file` must be a nonempty path; the Client does not accept an explicit null. The native login proxy accepts and ignores the optional boolean `remember` field for compatibility. Changes to approved
 sessions within a running Client also use its full Workspace read, rather than
 the macOS offline inventory cache. Registration and approval remain Client-owned.
 
@@ -100,10 +115,14 @@ Workspace. The Client and Server remain the authorization authorities; the
 projection does not grant room access or borrow another session's permission.
 Launch credentials and config paths stay in the main process. Unknown operations
 and requests from another renderer origin are rejected before any forwarding.
+`/api/room` is a GET-only Console transcript read; the native shell rejects
+`POST /api/room`. Agents send chat through the published `teamup_send_message`
+MCP tool. Named Console writes, such as Board changes and child-room creation,
+continue through the selected Client's authenticated and actor-guarded route.
 
-The Client runtime provides the actor guard to the native Windows caller: Workspace advertises `expected_actor_supported: true`. For every session-scoped read and write, the shell sends `X-TeamUp-Expected-Member` with the member UUID captured in its actor route. The Client checks the expected member at the authoritative dispatch boundary and binds the operation to that identity, including coordinator commands. A mismatch returns HTTP 409 `member_identity_changed`; the operation is not dispatched under a replacement identity. A shell must fail closed when the capability is absent. Existing callers that omit the header retain their current behavior. Mutations are not blindly retried.
+The Client runtime provides the actor guard to the native Windows caller: Workspace advertises `expected_actor_supported: true`. For every session-scoped read and write, the shell sends `X-TeamUp-Expected-Member` with the member UUID captured in its actor route. The Client checks the expected member at the authoritative dispatch boundary and binds the operation to that identity, including coordinator commands. A mismatch returns HTTP 409 `member_identity_changed`; the operation is not dispatched under a replacement identity. A shell must fail closed when the capability is absent. Before the first dispatch, a source without the capability returns HTTP 503 `unavailable`. Recovery follows a dispatch whose source was already verified to support the guard; if a fresh recovery inventory lacks the capability, the original route protection has changed, so the shell returns HTTP 409 `membership_changed` and does not replay the request. Existing callers that omit the header retain their current behavior. Mutations are not blindly retried.
 
-The native shell requests each owner Workspace with `X-TeamUp-Native-Workspace: 1`. The Client observes the Server generation around the inventory and returns `room_history_epoch`; a missing generation or a generation change during the read makes the snapshot unavailable. The native projection combines each source profile identity and `room_history_epoch` into a stable opaque invalidation marker. A source epoch change, disappearance, or reconnection invalidates affected cached room views; delayed older snapshots cannot restore an earlier marker. The projection conveys invalidation and does not decide business authorization. The Client runtime is the provider and the native Windows shell is the affected caller.
+The native shell requests each owner Workspace with `X-TeamUp-Native-Workspace: 1`. The Client observes the Server generation around the inventory and returns `room_history_epoch`; a missing generation or a generation change during the read makes the snapshot unavailable. The native projection combines each source profile identity and `room_history_epoch` into a stable opaque invalidation marker. A source epoch change, including an epoch appearing or disappearing, invalidates affected cached room views; disappearance or reconnection also invalidates affected views; delayed older snapshots cannot restore an earlier marker. The projection conveys invalidation and does not decide business authorization. The Client runtime is the provider and the native Windows shell is the affected caller.
 
 Each source inventory has a bounded read deadline, so an unavailable Client does
 not indefinitely delay other profiles. Failed sources appear unavailable and do
