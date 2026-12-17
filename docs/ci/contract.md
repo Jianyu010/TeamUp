@@ -20,6 +20,12 @@ diffs. Never execute a fork checkout in the controller. GitHub runs admitted
 jobs on hosted runners under fork restrictions. A revocation cannot recall
 a run already approved. The merge worker still requires a fresh maintainer
 decision via ready. Existing manual workflow approvals remain available.
+For sensitive paths in an otherwise admissible scope, record the digest
+but never approve the native run automatically. A maintainer must inspect
+and approve each such revision in GitHub. Successful manual runs can then
+receive advisory review under the same scope and evidence checks. Admission
+and advisory review need pull request write access to publish PR comments.
+The comment points to evidence and grants no permission on its own.
 
 ## Final outside evidence
 

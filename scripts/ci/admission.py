@@ -53,8 +53,7 @@ def scope(pr, files, grant):
             p.startswith(("docs/", "tests/", "client/", "server/", "plugin/"))
             or p in ("README.md", "README.zh-CN.md")
             for p in paths
-        )
-        and not any(SENSITIVE.search(p) for p in paths),
+        ),
         "This area needs manual review.",
     )
     head = pr["head"]
@@ -225,7 +224,8 @@ def process(gh, event):
     try:
         grant = grant_for(gh, pr)
         require(pr["mergeable"] is True, "Resolve conflicts and push again.")
-        digest = scope(pr, changed_files(gh, pr), grant)
+        files = changed_files(gh, pr)
+        digest = scope(pr, files, grant)
         context = f"CI admission #{number}"
         if (
             event["action"] == "labeled"
@@ -243,6 +243,12 @@ def process(gh, event):
                 confirmed(gh, number, anchor, digest),
                 "Scope changed or acceptance missing. Please request a fresh decision.",
             )
+        require(
+            not any(SENSITIVE.search(f[key]) for f in files
+                    for key in ("filename", "previous_filename") if key in f),
+            "Sensitive files need manual workflow approval for each revision. "
+            "After approval, follow the results in **Checks**.",
+        )
         try:
             message = approve(gh, pr, grant)
         except OSError:
