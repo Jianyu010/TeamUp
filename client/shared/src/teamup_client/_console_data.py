@@ -26,6 +26,14 @@ from .ipc import ClientError
 
 expected_actor = ContextVar("console_expected_actor", default=None)
 
+
+def require_expected_actor(session_id, session):
+    expected = expected_actor.get()
+    if expected is not None and (
+        session_id, session.member_id, session.revision, session.binding.member_token
+    ) != expected:
+        raise ClientError("member_identity_changed", "Local actor changed")
+
 PAGE = 30
 ROOM_PAGE_LIMIT = 100
 HISTORY_DIRECTORIES = 8

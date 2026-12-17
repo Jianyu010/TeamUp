@@ -3,7 +3,7 @@
 import sqlite3
 
 from ._bindings import Session
-from ._console_data import MAX_BEFORE
+from ._console_data import MAX_BEFORE, expected_actor, require_expected_actor
 from ._protocol import is_integer, is_string, is_uuid
 from ._upstream import unavailable
 from .ipc import ClientError
@@ -33,7 +33,12 @@ class SessionLifecycle:
             "server_generation": session.retirement_generation,
         }
 
+    def _require_expected_actor(self, session):
+        if expected_actor.get() is not None:
+            require_expected_actor(self.bindings.console_id(session.identity), session)
+
     async def _member_request(self, session, method, path, **kwargs):
+        self._require_expected_actor(session)
         binding = session.binding
         generation = session.retirement_generation
         try:
@@ -78,6 +83,7 @@ class SessionLifecycle:
                 return False
         else:
             _, receipt = pending
+        self._require_expected_actor(session)
         try:
             self.bindings.archive_session(session, receipt)
         except ClientError:
@@ -90,6 +96,7 @@ class SessionLifecycle:
     async def retire(self, session):
         async with session.retirement:
             try:
+                self._require_expected_actor(session)
                 return await self._retire_session(session)
             except sqlite3.Error:
                 raise unavailable() from None
@@ -110,6 +117,7 @@ class SessionLifecycle:
                 if await self._read_retirement_generation(session) != session.retirement_generation:
                     raise ClientError("server_generation_changed", "The TeamUp Server has changed")
             else:
+                self._require_expected_actor(session)
                 return self.bindings.archive_session(session, receipt)
         else:
             await self._prepare_retirement(session)
@@ -121,6 +129,7 @@ class SessionLifecycle:
             **({"body": capture} if capture else {}),
         )
         await self._authorize_retirement_archive(session, receipt)
+        self._require_expected_actor(session)
         return self.bindings.archive_session(session, receipt)
 
     async def _prepare_retirement(self, session):
@@ -130,12 +139,18 @@ class SessionLifecycle:
             if exc.code == "member_retired" and session.identity in self.bindings.retired:
                 return
             raise
+        self._require_expected_actor(session)
         revision = session.revision
         generation = await self._read_retirement_generation(session)
         self.bindings.require_binding(session, revision)
         if generation is None:
             return
         self.bindings.begin_retirement(session, generation)
+        # The retirement transition deliberately suspends this same binding and
+        # advances its revision. Carry that owner-authorized revision forward.
+        if expected_actor.get() is not None:
+            expected_actor.set((self.bindings.console_id(session.identity), session.member_id,
+                                session.revision, session.binding.member_token))
 
     async def _read_retirement_generation(self, session):
         try:

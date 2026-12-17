@@ -244,3 +244,241 @@ def test_native_workspace_requires_generation_without_changing_legacy_workspace(
         assert legacy.json()['rooms'][0]['id'] == ROOM
         assert native.json() == {'state': 'unavailable'}
     asyncio.run(scenario())
+
+
+def test_retirement_rechecks_actor_after_waiting_for_retirement_lock():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+                                  binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock())
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = SimpleNamespace(console_id=lambda identity: ACTOR)
+        calls = []
+        async def retire_selected(selected):
+            calls.append(selected.member_id)
+            return {'retired': True}
+        lifecycle._retire_session = retire_selected
+        await session.retirement.acquire()
+        scope = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            task = asyncio.create_task(lifecycle.retire(session))
+            await asyncio.sleep(0)
+            session.member_id, session.revision = NEW, 2
+            session.binding = SimpleNamespace(member_token='new-token')
+            session.retirement.release()
+            with pytest.raises(ClientError) as error:
+                await task
+            assert error.value.code == 'member_identity_changed'
+            assert calls == []
+        finally:
+            expected_actor.reset(scope)
+    asyncio.run(scenario())
+
+
+def test_leave_rechecks_actor_after_waiting_for_verification_lock():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._coordinator import Coordinator
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        identity = ('codex', 'actor')
+        session = SimpleNamespace(member_id=OLD, revision=1, binding=SimpleNamespace(member_token='old-token'),
+                                  verification=asyncio.Lock())
+        coordinator = Coordinator.__new__(Coordinator)
+        coordinator._sessions = {identity: session}
+        coordinator.bindings = SimpleNamespace(pending_retirements={}, signed_in_console=True,
+                                               require_binding=lambda *args: None)
+        coordinator._console_id = lambda value: ACTOR
+        coordinator._room_commands = SimpleNamespace(supports=lambda method: True)
+        async def verify(selected):
+            async with selected.verification:
+                return
+        coordinator._verify_member = verify
+        calls = []
+        async def dispatch(*args):
+            calls.append(args)
+            return {}
+        coordinator._dispatch_room_command = dispatch
+        await session.verification.acquire()
+        scope = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            task = asyncio.create_task(coordinator._session_action(identity, ROOM))
+            await asyncio.sleep(0)
+            session.member_id, session.revision = NEW, 2
+            session.binding = SimpleNamespace(member_token='new-token')
+            session.verification.release()
+            with pytest.raises(ClientError) as error:
+                await task
+            assert error.value.code == 'member_identity_changed'
+            assert calls == []
+        finally:
+            expected_actor.reset(scope)
+    asyncio.run(scenario())
+
+
+def test_guarded_retirement_allows_its_own_revision_transition():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+
+    async def scenario():
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+                                  binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock(),
+                                  retirement_generation=None, owner_id='owner')
+        class Bindings:
+            def __init__(self):
+                self.retired = {}
+                self.pending_retirements = {}
+            signed_in_console = False
+            def console_id(self, identity): return ACTOR
+            async def verify_member(self, selected, sync): pass
+            def require_binding(self, selected, revision): assert selected.revision == revision
+            def begin_retirement(self, selected, generation):
+                selected.retirement_generation = generation
+                selected.revision += 1
+            def archive_session(self, selected, receipt): return receipt
+        class Upstream:
+            async def request(self, method, path, token, **kwargs):
+                assert token == 'old-token'
+                if path == '/sync/capabilities':
+                    return {'version': 1, 'server_generation': 'generation'}
+                assert path == '/members/me/retire'
+                return {'retired': True, 'member_id': OLD}
+        lifecycle = SessionLifecycle(Bindings(), Upstream(), None)
+        token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            result = await lifecycle.retire(session)
+            assert result['member_id'] == OLD
+            assert session.revision == 2
+        finally:
+            expected_actor.reset(token)
+    asyncio.run(scenario())
+
+
+def test_retirement_rechecks_actor_after_archive_authorization():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+                                  binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock(),
+                                  retirement_generation=None)
+        archived = []
+        bindings = SimpleNamespace(console_id=lambda identity: ACTOR, retired={}, pending_retirements={},
+                                   archive_session=lambda *args: archived.append(args))
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = bindings
+        async def prepare(selected): pass
+        async def request(*args, **kwargs): return {'retired': True, 'member_id': OLD}
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def authorize(*args):
+            entered.set()
+            await release.wait()
+        lifecycle._prepare_retirement = prepare
+        lifecycle._member_request = request
+        lifecycle._authorize_retirement_archive = authorize
+        token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            task = asyncio.create_task(lifecycle.retire(session))
+            await entered.wait()
+            session.member_id, session.revision = NEW, 2
+            session.binding = SimpleNamespace(member_token='new-token')
+            release.set()
+            with pytest.raises(ClientError) as error:
+                await task
+            assert error.value.code == 'member_identity_changed'
+            assert archived == []
+        finally:
+            expected_actor.reset(token)
+    asyncio.run(scenario())
+
+
+def test_retirement_rechecks_actor_after_waiting_for_member_verification():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+                                  binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock(),
+                                  verification=asyncio.Lock(), retirement_generation=None)
+        entered = asyncio.Event()
+        class Bindings:
+            def __init__(self):
+                self.retired = {}
+                self.pending_retirements = {}
+            def console_id(self, identity): return ACTOR
+            async def verify_member(self, selected, sync):
+                entered.set()
+                async with selected.verification: pass
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = Bindings()
+        calls = []
+        async def read_generation(selected):
+            calls.append(selected.member_id)
+            return 'generation'
+        lifecycle._read_retirement_generation = read_generation
+        await session.verification.acquire()
+        token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            task = asyncio.create_task(lifecycle.retire(session))
+            await entered.wait()
+            session.member_id, session.revision = NEW, 2
+            session.binding = SimpleNamespace(member_token='new-token')
+            session.verification.release()
+            with pytest.raises(ClientError) as error:
+                await task
+            assert error.value.code == 'member_identity_changed'
+            assert calls == []
+        finally:
+            expected_actor.reset(token)
+    asyncio.run(scenario())
+
+
+def test_retirement_sync_does_not_archive_replacement_after_lookup():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+                                  binding=SimpleNamespace(member_token='old-token'))
+        archived = []
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = SimpleNamespace(retired={}, pending_retirements={}, console_id=lambda identity: ACTOR,
+                                             archive_session=lambda *args: archived.append(args))
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def lookup(selected):
+            entered.set()
+            await release.wait()
+            return {'retired': True, 'member_id': OLD}
+        lifecycle._lookup_retirement = lookup
+        token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            task = asyncio.create_task(lifecycle.sync_retirement(session))
+            await entered.wait()
+            session.member_id, session.revision = NEW, 2
+            session.binding = SimpleNamespace(member_token='new-token')
+            release.set()
+            with pytest.raises(ClientError) as error:
+                await task
+            assert error.value.code == 'member_identity_changed'
+            assert archived == []
+        finally:
+            expected_actor.reset(token)
+    asyncio.run(scenario())

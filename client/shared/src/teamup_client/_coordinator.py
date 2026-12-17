@@ -8,7 +8,7 @@ from functools import partial
 from random import uniform
 
 from ._binding_types import ConfirmedBinding
-from ._console_data import ConsoleSession, expected_actor
+from ._console_data import ConsoleSession, expected_actor, require_expected_actor
 from ._ipc_operations import OPERATIONS, OWNER_OPERATIONS, valid_params
 from ._protocol import is_integer
 from .ipc import ClientError
@@ -392,6 +392,7 @@ class Coordinator:
         durable = self._room_commands is not None and self._room_commands.supports("leave_room")
         if session.member_id is not None or durable or self.bindings.signed_in_console:
             await self._verify_member(session)
+        require_expected_actor(self._console_id(identity), session)
         self.bindings.require_binding(session)
         revision = session.revision
         result = None
