@@ -337,3 +337,39 @@ def test_pending_native_run_before_github_resolves_run_name(fork, case, monkeypa
         return
     ci.process(gh, event)
     assert gh.approved == (["/actions/runs/15/approve"] if case == "pending" else [])
+
+
+@pytest.mark.parametrize(
+    "first", ["action_required", "failure", "cancelled", "wrong-head"]
+)
+def test_first_execution_after_workflow_approval(fork, first):
+    gh, event, run, _ = fork
+    event["pull_request"]["draft"] = False
+    ci.process(gh, event)
+    previous = dict(run, conclusion=first)
+    if first == "wrong-head":
+        previous.update(head_sha="stale", conclusion="action_required")
+    original = gh.call.side_effect
+    gh.call.side_effect = lambda method, path, body=None: (
+        previous
+        if path == "/actions/runs/15/attempts/1"
+        else original(method, path, body)
+    )
+    run.update(run_attempt=2, conclusion="success")
+    if first == "action_required":
+        assert fork_review.eligible(gh, 7, run)[0].startswith(fork_review.MARK)
+    else:
+        with pytest.raises(ci.Pause):
+            fork_review.eligible(gh, 7, run)
+
+
+def test_approval_wait_does_not_double_charge_the_ci_budget(fork):
+    _, event, run, grant = fork
+    history = [
+        dict(run, id=i, created_at=grant["created_at"], run_attempt=2) for i in range(7)
+    ]
+    assert ci.select_run(event["pull_request"], history, grant, 9)["id"] == 6
+    with pytest.raises(ci.Pause, match="budget"):
+        ci.select_run(
+            event["pull_request"], history + [dict(history[-1], id=7)], grant, 9
+        )

@@ -110,11 +110,7 @@ def select_run(pr, runs, grant, workflow_id):
     history = [r for r in runs if native_fork_run(pr, r, workflow_id)]
     require(
         len(runs) < 100
-        and sum(
-            max(1, r["run_attempt"])
-            for r in history
-            if r["created_at"] >= grant["created_at"]
-        )
+        and len({r["id"] for r in history if r["created_at"] >= grant["created_at"]})
         < 8,
         "CI budget reached. Please request a fresh acceptance.",
     )

@@ -35,6 +35,12 @@ run was created during the PR, and that the fork and merge workflow trees
 match main. A title alone never identifies a run. After startup require the
 canonical PR number and base SHA in the run name for review and merge.
 
+Count distinct native run IDs against admission. GitHub can record the
+approval wait as attempt 1 and the first execution as attempt 2. Accept
+that second attempt for advisory review only when GitHub confirms an
+`action_required` first attempt for the same run, workflow and head.
+Unrelated reruns do not trigger a new review.
+
 ## Final outside evidence
 
 The merge worker validates the final ready actor's live maintainer role
