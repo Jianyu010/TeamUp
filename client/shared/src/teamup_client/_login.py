@@ -34,7 +34,7 @@ def login(path, username):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
-                password = getpass.getpass("TeamUp password: ")
+                password = getpass.getpass(f"TeamUp password for {username}: ")
         except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
             raise ConfigError(
                 "A terminal with hidden input is required for login"

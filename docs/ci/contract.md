@@ -27,6 +27,25 @@ receive advisory review under the same scope and evidence checks. Admission
 and advisory review need pull request write access to publish PR comments.
 The comment points to evidence and grants no permission on its own.
 
+GitHub may use the PR title instead of the workflow run name until a fork
+run starts. For a pending approval require an exact workflow, event, source
+repository, branch and head match. Check that the branch identifies exactly
+one PR across open and closed PRs, that it has never changed target, that the
+run was created during the PR, and that the fork and merge workflow trees
+match main. A title alone never identifies a run. After startup require the
+canonical PR number and base SHA in the run name for review and merge.
+
+The queue routes fork review and main health by the workflow path
+`.github/workflows/pr.yml` and event. GitHub can report the custom run
+title as the run's name. The reviewer reads the native run by ID and
+verifies the workflow and revision separately.
+
+Count distinct native run IDs against admission. GitHub can record the
+approval wait as attempt 1 and the first execution as attempt 2. Accept
+that second attempt for advisory review only when GitHub confirms an
+`action_required` first attempt for the same run, workflow and head.
+Unrelated reruns do not trigger a new review.
+
 ## Final outside evidence
 
 The merge worker validates the final ready actor's live maintainer role
@@ -46,7 +65,11 @@ review executable or grant tools to that model. Limit input to complete
 text patches fitting the dispatch budget. Each review is tied to one PR,
 base and head. Revalidate admission before publishing. Only bounded text
 findings at P0, P1 or P2 may be displayed. An invalid response or missing
-evidence requires manual review. No output grants merge authority.
+evidence requires manual review. Keep a single bounded text request per
+revision, with up to 6,000 completion tokens for the model and its answer.
+Request up to two high-confidence findings. An empty response is distinct
+from a valid empty findings list. Report that condition explicitly without
+publishing raw model output. No output grants merge authority.
 
 During rollout the merge worker requires final `ready` on every outside
 head. Record routine documentation candidates separately from code changes.

@@ -60,7 +60,14 @@ def admin(db_path, *args):
 
 
 def enter_password(
-    db_path, action, username, password, confirmation=None, *, check=True
+    db_path,
+    action,
+    username,
+    password,
+    confirmation=None,
+    *,
+    check=True,
+    confirmed=True,
 ):
     if os.name != "posix":
         pytest.skip("Terminal password entry requires a POSIX PTY in this test")
@@ -80,13 +87,21 @@ def enter_password(
             output = bytearray()
             deadline = monotonic() + 5
             try:
-                for expected, value in (
-                    (b"Password: ", password),
+                prompts = [
                     (
-                        b"Confirm password: ",
-                        password if confirmation is None else confirmation,
-                    ),
-                ):
+                        f"New TeamUp password for {username} "
+                        "(at least 12 characters): ".encode(),
+                        password,
+                    )
+                ]
+                if confirmed:
+                    prompts.append(
+                        (
+                            f"Confirm the new password for {username}: ".encode(),
+                            password if confirmation is None else confirmation,
+                        )
+                    )
+                for expected, value in prompts:
                     prompt = bytearray()
                     while expected not in prompt:
                         assert select([master], [], [], max(0, deadline - monotonic()))[
@@ -185,8 +200,27 @@ def test_accounts_cli_refuses_passwords_from_a_pipe(tmp_path):
 def test_account_cli_confirmation_and_password_policy(tmp_path):
     db_path = tmp_path / "team.sqlite3"
     enter_password(db_path, "create", "alice", PASSWORD, NEW_PASSWORD, check=False)
-    enter_password(db_path, "create", "alice", "too short", check=False)
+    output = enter_password(
+        db_path, "create", "alice", "too short", check=False, confirmed=False
+    )
+    assert "Confirm" not in output
     assert not admin(db_path, "list").strip()
+
+
+def test_account_cli_checks_password_length_before_confirmation(monkeypatch):
+    from teamup_server import account_cli
+
+    prompts = []
+
+    def prompt(text):
+        prompts.append(text)
+        return "too short"
+
+    monkeypatch.setattr(account_cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(account_cli, "getpass", prompt)
+    with pytest.raises(ValueError, match="has 9 characters. Use 12–128 characters"):
+        account_cli._read_password("alice")
+    assert prompts == ["New TeamUp password for alice (at least 12 characters): "]
 
 
 def test_account_lifecycle_and_credential_isolation(tmp_path):

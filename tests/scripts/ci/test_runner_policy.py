@@ -13,3 +13,12 @@ def test_public_workflows_use_standard_hosted_runners():
     ]
     assert targets
     assert all(target == "runs-on: ubuntu-24.04" for _, target in targets)
+
+
+def test_queue_routes_custom_run_names_by_workflow_path():
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/gate-queue.yml"
+    text = workflow.read_text()
+    for name in ("fork-review", "main-health", "merge"):
+        job = text.split(f"\n  {name}:\n")[1].split("    runs-on:")[0]
+        assert "github.event.workflow_run.path == '.github/workflows/pr.yml'" in job
+        assert "github.event.workflow_run.name == 'CI'" not in job

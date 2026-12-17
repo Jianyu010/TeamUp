@@ -461,7 +461,13 @@ def test_login_atomically_saves_a_private_account_token(
 ):
     from teamup_client.main import main
 
-    monkeypatch.setattr(getpass, "getpass", lambda prompt: ACCOUNT_PASSWORD)
+    prompts = []
+
+    def prompt(text):
+        prompts.append(text)
+        return ACCOUNT_PASSWORD
+
+    monkeypatch.setattr(getpass, "getpass", prompt)
 
     async def scenario():
         with nullcontext(str(private_test_dir)) as name:
@@ -523,6 +529,7 @@ def test_login_atomically_saves_a_private_account_token(
                 ]
 
     asyncio.run(scenario())
+    assert prompts == ["TeamUp password for alice: "]
     output = capsys.readouterr()
     assert output.out and not output.err
     assert ACCOUNT_PASSWORD not in output.out and ACCOUNT_TOKEN not in output.out

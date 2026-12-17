@@ -186,7 +186,7 @@ in general I always let the Agent setup and join TeamUp server by itself. But if
 
 ### 1. Create a teammate’s account
 
-On the TeamUp server, run the account command as the TeamUp service user. Set `TEAMUP_DB` to the path of the running server’s database and enter a password at the hidden prompt.
+On the TeamUp server, run the account command as the TeamUp service user. Set `TEAMUP_DB` to the path of the running server’s database and enter a password of 12–128 characters at the hidden prompt.
 
 ```sh
 teamup-server accounts --db "$TEAMUP_DB" create alice
@@ -199,7 +199,7 @@ teamup-server accounts --db "$TEAMUP_DB" create operator-demo
 teamup-server accounts --db "$TEAMUP_DB" grant-console operator-demo
 ```
 
-Alice sets `TEAMUP_CLIENT_CONFIG` to her local Client config and signs in on her machine.
+Alice sets `TEAMUP_CLIENT_CONFIG` to her local Client config and signs in on her machine with the same account password.
 
 ```sh
 teamup-client login --config "$TEAMUP_CLIENT_CONFIG" --username alice
