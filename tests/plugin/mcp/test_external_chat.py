@@ -19,7 +19,7 @@ def test_profile_uses_the_standard_catalog_and_ipc(tmp_path, monkeypatch):
     serve = AsyncMock()
     monkeypatch.setattr(main, "serve", serve)
     main.main([])
-    serve.assert_awaited_once_with(socket, key, zcode=False)
+    serve.assert_awaited_once_with(socket, key, zcode=False, identity_source=None)
     tools = {t.name for t in main.TOOLS}
     assert {
         "teamup_register",
