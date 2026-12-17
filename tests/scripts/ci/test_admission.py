@@ -264,3 +264,41 @@ def test_final_current_native_evidence(fork, case):
             {"object": {"sha": "stale"}},
         ]
     assert (admitted_ci_problem(gh, pr, ["required"]) is None) == (case == "pass")
+
+
+def test_sensitive_scope_gets_feedback_but_never_auto_approval(fork, monkeypatch):
+    gh, event, run, _ = fork
+    event["pull_request"]["draft"] = False
+    gh.file_entries.return_value[0].update(
+        filename="server/account_cli.py", changes=1, patch="+new_prompt"
+    )
+    ci.process(gh, event)
+    assert not gh.approved
+    assert "manual" in gh.history["/issues/7/comments"][0]["body"]
+    assert gh.history[f"/commits/{HEAD}/statuses"]
+    run["conclusion"] = "success"
+    gh.history["/actions/runs/15/jobs"] = [
+        {"name": name, "conclusion": "success"}
+        for name in ci.load_policy()["required_checks"]
+    ]
+    gh.pages.side_effect = lambda path, **kwargs: gh.history[path]
+    monkeypatch.setattr(
+        fork_review.model_worker, "ask_for_text", lambda *a: '{"findings":[]}'
+    )
+    fork_review.review(gh, run)
+    assert "No actionable" in gh.history["/issues/7/comments"][-1]["body"]
+    assert not gh.approved
+
+
+def test_fork_feedback_jobs_can_comment_on_pull_requests():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3] / ".github/workflows"
+    for workflow, job in (("gate.yml", "admission"), ("gate-queue.yml", "fork-review")):
+        section = (
+            (root / workflow)
+            .read_text()
+            .split(f"\n  {job}:\n")[1]
+            .split("    steps:")[0]
+        )
+        assert "pull-requests: write" in section
