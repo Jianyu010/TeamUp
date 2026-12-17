@@ -94,5 +94,7 @@ test("credentials never appear in summaries or plaintext and cannot cross destin
   await next.send({...input,op:"test",id:next.list.active,fields:{room:"two"}});
   assert.equal(calls.at(-1).values.credential,undefined);
   assert.equal((await next.send({op:"forget"})).state,"forgotten");
+  assert.equal(next.settings.current.remembered,false);
+  assert.equal((await next.send({op:"select",id:next.list.active})).state,"current");
   assert.equal((await open()).list.profiles[1].remembered,false);
 });

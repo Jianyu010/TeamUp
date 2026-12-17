@@ -20,6 +20,8 @@ def main():
     parser.add_argument("--settings", action="store_true")
     parser.add_argument("--ssh-provider")
     args = parser.parse_args()
+    if args.settings and not args.ssh_provider:
+        parser.error("--settings requires --ssh-provider")
     try:
         runtime = absolute_path(args.runtime)
         launcher = absolute_path(args.launcher)
@@ -33,7 +35,7 @@ def main():
                 "Install the TeamUp Client runtime in WSL before opening TeamUp."
             )
         extra = ["--ssh-provider", str(absolute_path(args.ssh_provider))] if args.ssh_provider else []
-        if args.settings and extra:
+        if args.settings:
             os.execv(python, [str(python), "-IB", "-m", "teamup_client.settings", extra[1]])
         os.execv(
             python,

@@ -131,7 +131,9 @@ def test_chat_probe_checks_history_without_sending(provider, fields):
             )
         if url.endswith("internal"):
             return httpx.Response(
-                200, json={"code": 0, "tenant_access_token": "test", "expire": 300}
+                200,
+                json={"code": 0, "tenant_access_token": "test", "expire": 300},
+                request=httpx.Request(method, url),
             )
         assert method == "GET"
         return httpx.Response(

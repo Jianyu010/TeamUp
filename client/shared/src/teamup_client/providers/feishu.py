@@ -114,6 +114,8 @@ class Feishu(_FeishuRoom):
             if response.status_code >= 500:
                 raise ProviderError(failure)
             data = response.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ProviderError("not_sent" if sending else "unavailable") from None
         except (ValueError, httpx.HTTPError):
             raise ProviderError(failure) from None
         if not isinstance(data, dict) or type(data.get("code")) is not int:

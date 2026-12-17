@@ -288,7 +288,7 @@ def main():
             path,
             args.client.expanduser().absolute(),
             args.state_dir.expanduser().absolute(),
-            args.ssh_provider,
+            args.ssh_provider.expanduser().absolute() if args.ssh_provider else None,
         )
         print(value, flush=True)
     except LaunchError as error:

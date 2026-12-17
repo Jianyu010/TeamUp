@@ -46,7 +46,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     catalog = {profiles: [], active: original.id};
   }
   const find = id => id === original.id ? original : catalog.profiles.find(p => p.id === id);
-  const current = find(catalog.active);
+  let current = find(catalog.active);
   if (!current) throw new Error("Missing selected profile");
   let switching = false;
   let providers;
@@ -94,7 +94,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     if (op === "forget" && current.mode === "chat" && current.secret) {
       const profiles = catalog.profiles.map(p => p === current ? {...p, secret: undefined} : p);
       await persist({...catalog, profiles});
-      current.secret = undefined;
+      current = find(catalog.active);
       return {state: "forgotten"};
     }
     if (current.mode === "chat" && (op === "password" || op === "forget")) return {error:"invalid_request"};
@@ -170,7 +170,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     catch { return respond({error:input.op === "send" ? "outcome_unknown" : "unavailable"},503); }
   }
 
-  return {current:publicProfile(current), config: current.config, handle};
+  return {get current() { return publicProfile(current); }, config: current.config, handle};
 }
 
 module.exports = {createSettings, runHelper};

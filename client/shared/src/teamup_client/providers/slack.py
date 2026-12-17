@@ -32,6 +32,8 @@ class Slack(HistoryRoom):
             data = response.json()
             if not isinstance(data, dict) or type(data.get("ok")) is not bool:
                 raise ProviderError(failure)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ProviderError("not_sent" if sending else "unavailable") from None
         except (httpx.HTTPError, ValueError):
             raise ProviderError(failure) from None
         if not data["ok"]:
@@ -86,6 +88,8 @@ class Slack(HistoryRoom):
         if not isinstance(rows, list) or not isinstance(meta, dict):
             raise ProviderError("invalid_page")
         cursor = meta.get("next_cursor", "")
+        if cursor is None and not data.get("has_more"):
+            cursor = ""
         if not isinstance(cursor, str) or (data.get("has_more") and not cursor):
             raise ProviderError("history_gap")
         changes = []

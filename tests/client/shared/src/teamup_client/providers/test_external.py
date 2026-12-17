@@ -19,6 +19,7 @@ class Workspace:
         self.rows = []
         self.denied = self.timeout = self.limited = self.loop = False
         self.posts = 0
+        self.offline = False
 
     def handle(self, request):
         slack = self.provider is Slack
@@ -50,6 +51,8 @@ class Workspace:
         if self.limited:
             return httpx.Response(429)
         if request.method == "POST":
+            if self.offline:
+                raise httpx.ConnectError("not connected")
             self.posts += 1
             body = json.loads(request.content)
             ref = str(self.posts)
@@ -208,3 +211,41 @@ def test_quota_and_incomplete_history(workspace, tmp_path):
             await b.read()
 
     run_case(workspace, tmp_path, case)
+
+
+def test_known_connect_failure_allows_retry(workspace, tmp_path):
+    async def case(open_box):
+        a = open_box("alice")
+        workspace.offline = True
+        with pytest.raises(ProviderError, match="not_sent"):
+            await a.send("bob", "hello", "r")
+        workspace.offline = False
+        assert await a.send("bob", "hello", "r") == {"message_id": "1"}
+        assert workspace.posts == 1
+
+    run_case(workspace, tmp_path, case)
+
+
+@pytest.mark.parametrize("more", [False, True])
+def test_slack_null_cursor_only_allowed_on_final_page(more):
+    def respond(_):
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": [],
+                "has_more": more,
+                "response_metadata": {"next_cursor": None},
+            },
+        )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            if more:
+                with pytest.raises(ProviderError, match="history_gap"):
+                    await room.read_changes(None)
+            else:
+                assert (await room.read_changes(None)).continuation is None
+
+    asyncio.run(case())

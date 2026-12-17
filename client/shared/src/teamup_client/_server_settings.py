@@ -122,6 +122,7 @@ async def prepare(kind: str, fields: dict, ssh_program: Path, path: Path | None)
         settings = SSHSettings.parse(ssh)
         origin = f"http://127.0.0.1:{settings.remote_port}"
         with TemporaryDirectory(prefix="tu-probe-", dir="/tmp") as tmp:
+            # The helper emits ready only after wait_for_server probes the forwarded TeamUp API.
             async with SSHProvider(
                 ssh_program, Path(tmp) / "server.sock", settings
             ).open():

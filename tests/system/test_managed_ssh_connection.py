@@ -323,3 +323,19 @@ def test_settings_probes_explicit_ssh_key_and_port_before_creating_profile(ws, m
     assert saved["managed_ssh"]["identity_file"] == str(ssh.root / "user_key")
     assert "account_token" not in saved
     assert not Path(saved["server_socket"]).exists()
+
+
+def test_settings_refuses_to_publish_a_forward_with_no_teamup_listener(ws, managed_stack):
+    from teamup_client._connection import TransportError
+    from teamup_client.settings import handle
+
+    server, ssh, provider, _ = managed_stack
+    target = ws.path("wrong/client.json")
+    # The SSH fixture accepts the host and key but only forwards to the actual Server.
+    draft = {
+        "provider": "ssh", "op": "create", "config": str(target),
+        "values": {"host": ssh.host, "remote_port": str(1 if server.port != 1 else 2)},
+    }
+    with pytest.raises(TransportError, match="server_unavailable"):
+        asyncio.run(handle(draft, provider))
+    assert not target.exists()

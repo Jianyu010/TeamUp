@@ -57,6 +57,7 @@ async function launchConsole({
   return run(join(runtime, "python"), [
     "-I", launcher, "--config", profile, "--client", join(runtime, "teamup-client"),
     "--state-dir", state,
+    ...(sshProvider ? ["--ssh-provider", sshProvider] : []),
   ], options);
 }
 

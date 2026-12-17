@@ -34,6 +34,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
   let launchFails = true;
   let handle;
   let shown = false;
+  let liveWindow;
   let quit = false;
   let errorBox;
   let loaded;
@@ -55,14 +56,15 @@ test("packaged Console opens with a failed launcher and can retry without losing
     app,
     BrowserWindow: class extends EventEmitter {
       webContents = {on() {}, setWindowOpenHandler() {}};
-      show() { shown = true; }
+      show() { shown = true; liveWindow = this; }
+      isDestroyed() { return false; }
       async loadURL(url) {
         loaded = url;
         this.emit("ready-to-show");
       }
     },
     Menu: {buildFromTemplate() {}, setApplicationMenu() {}, getApplicationMenu: () => null},
-    dialog: {showErrorBox(_title, detail) { errorBox = detail; }},
+    dialog: {async showOpenDialog(parent) { assert.equal(parent, liveWindow); return {filePaths:["/fixture/key"]}; }, showErrorBox(_title, detail) { errorBox = detail; }},
     ipcMain: {handle() {}},
     protocol: {registerSchemesAsPrivileged() {}},
     safeStorage: {},
@@ -101,6 +103,10 @@ test("packaged Console opens with a failed launcher and can retry without losing
   assert.equal(quit, false);
   assert.equal(errorBox, undefined);
   const send = (path, init) => handle(Object.assign(new Request(origin + path, init), {initiatorOrigin: origin}));
+  const browse = await send("/api/settings", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({op:"browse"}),
+  });
+  assert.deepEqual(await browse.json(), {path:"/fixture/key"});
   const connection = await send("/api/connection");
   assert.equal(connection.status, 503);
   assert.deepEqual(await connection.json(), {state: "unavailable"});

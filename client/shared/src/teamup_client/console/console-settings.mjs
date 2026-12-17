@@ -1,5 +1,6 @@
 const get = id => document.getElementById(id);
 const messages = {
+  not_sent: "Could not connect. Your message was not sent. Retry when the connection returns.",
   invalid_configuration: "Check the address, port and required fields.",
   invalid_name: "Enter a unique connection name.",
   host_verification_failed: "Verify the host key with your operator and add it to OpenSSH known hosts.",
@@ -70,8 +71,10 @@ function renderRoom(profile) {
       status.textContent = !list.childElementCount ? "No messages addressed to you yet." :
         result.messages.length === 50 ? "Refresh to load more." : "Up to date";
     } catch (error) {
-      list.replaceChildren();
-      after = 0;
+      if (!["rate_limited", "unavailable", "concurrent_read"].includes(error.message)) {
+        list.replaceChildren();
+        after = 0;
+      }
       status.textContent = report(error);
     } finally { refresh.disabled = false; }
   }
@@ -120,7 +123,7 @@ export async function startSettings() {
       panel.removeAttribute("aria-busy");
     }
   }
-  function input(field, value) {
+  function input(field, value, remembered = false) {
     const label = element("label", field.label);
     const box = element("input");
     box.name = field.id;
@@ -130,7 +133,7 @@ export async function startSettings() {
     box.placeholder = field.placeholder || "";
     box.value = value ?? field.value ?? "";
     if (box.type === "number") { box.min = 1; box.max = 65535; }
-    if (field.type === "password" && selected?.remembered) {
+    if (field.type === "password" && remembered) {
       box.required = false;
       box.placeholder = "Saved · re-enter if changing details";
     }
@@ -181,7 +184,8 @@ export async function startSettings() {
         get("profile-help").textContent += " Changing the destination keeps the previous profile separately.";
       }
       fields.replaceChildren(...entry.fields.map(field =>
-        input(field, entry.id === profile?.provider ? profile.fields[field.id] : undefined)));
+        input(field, entry.id === profile?.provider ? profile.fields[field.id] : undefined,
+          entry.id === profile?.provider && profile.remembered)));
       showStatus("");
     }
     provider.onchange = render;

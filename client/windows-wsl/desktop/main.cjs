@@ -19,7 +19,7 @@ const sshProvider = app.isPackaged ? join(process.resourcesPath, "ssh.py") : joi
 const base = process.env.TEAMUP_DESKTOP_CONFIG || "~/.config/teamup/client.json";
 let settings;
 let endpointPromise;
-let window;
+let mainWindow;
 let opening;
 let consoleSession;
 
@@ -69,9 +69,9 @@ async function openConsole() {
       nodeIntegration: false,
     },
   });
-  window = consoleWindow;
+  mainWindow = consoleWindow;
   consoleWindow.once("closed", () => {
-    window = null;
+    mainWindow = null;
     endpointPromise = null;
   });
   consoleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
@@ -81,10 +81,10 @@ async function openConsole() {
 }
 
 function showConsole() {
-  if (window) {
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
   } else if (!opening) {
     opening = openConsole().catch((error) => {
       dialog.showErrorBox("Could not open TeamUp", error.message);
@@ -102,7 +102,8 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     const actions = {
       browse: async () => {
-        const chosen = await dialog.showOpenDialog(window, {properties: ["openFile"]});
+        if (!mainWindow || mainWindow.isDestroyed()) return {path: ""};
+        const chosen = await dialog.showOpenDialog(mainWindow, {properties: ["openFile"]});
         if (chosen.canceled || !chosen.filePaths[0]) return {path: ""};
         return {path: await runtimePath(chosen.filePaths[0])};
       },
@@ -124,5 +125,9 @@ if (!app.requestSingleInstanceLock()) {
     app.on("activate", showConsole);
     app.on("second-instance", showConsole);
     showConsole();
+  }).catch(() => {
+    dialog.showErrorBox("Could not start TeamUp",
+      "Check access to the desktop settings directory and the saved connection catalog. Your profiles have not been replaced.");
+    app.quit();
   });
 }

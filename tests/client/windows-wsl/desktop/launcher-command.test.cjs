@@ -95,3 +95,11 @@ test("the Windows Settings helper uses the same WSL runtime and passes no secret
   assert.equal(fake.calls.length,3);
   assert.equal(fake.calls.at(-1).args.at(-1),"ssh.py");
 });
+
+test("the POSIX development launcher passes the selected SSH provider", async () => {
+  let command;
+  await launchConsole({platform:"darwin", environment:{}, home:"/Users/test",
+    launcher:"/test/launch.py", sshProvider:"/test/ssh.py",
+    run: async (_, args) => { command = args; }});
+  assert.deepEqual(command.slice(-2), ["--ssh-provider", "/test/ssh.py"]);
+});

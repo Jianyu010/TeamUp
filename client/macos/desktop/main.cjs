@@ -45,7 +45,7 @@ protocol.registerSchemesAsPrivileged([{
 let endpointPromise;
 let lastEndpoint;
 let unconfirmedUpdate;
-let window;
+let mainWindow;
 let opening;
 let consoleSession;
 let adminWindow;
@@ -180,9 +180,9 @@ async function openConsole() {
       nodeIntegration: false,
     },
   });
-  window = consoleWindow;
+  mainWindow = consoleWindow;
   consoleWindow.once("closed", () => {
-    window = null;
+    mainWindow = null;
     endpointPromise = null;
     showAdminMenu(false);
   });
@@ -195,10 +195,10 @@ async function openConsole() {
 
 function showConsole() {
   if (preparingUpdate) return;
-  if (window) {
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
   } else if (!opening) {
     opening = openConsole().catch((error) => {
       dialog.showErrorBox("Could not open TeamUp", error.message);
@@ -214,10 +214,10 @@ async function openPasswordWindow() {
   if (preparingUpdate) return;
   showConsole();
   await opening;
-  if (!window) return;
+  if (!mainWindow) return;
   if (passwordWindow) return passwordWindow.focus();
   const sheet = new BrowserWindow({
-    parent: window, modal: true, show: false, title: "Change Password",
+    parent: mainWindow, modal: true, show: false, title: "Change Password",
     width: 440, height: 410, resizable: false, minimizable: false, fullscreenable: false,
     webPreferences: {
       sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -258,7 +258,7 @@ async function changePassword(event, currentPassword, newPassword) {
     if (result === "ready" || result === "forget_failed") {
       adminWindow.close();
       sheet.destroy();
-      window?.webContents.reload();
+      mainWindow?.webContents.reload();
       await dialog.showMessageBox({
         message: "Password changed. Sign in again with your new password.",
         detail: result === "forget_failed"
@@ -364,7 +364,8 @@ if (!app.requestSingleInstanceLock()) {
       forget: forgetSavedCredentials,
       ...(app.isPackaged ? {update: prepareForUpdate} : {}),
       browse: async () => {
-        const result = await dialog.showOpenDialog(window, {properties: ["openFile"]});
+        if (!mainWindow || mainWindow.isDestroyed()) return {path: ""};
+        const result = await dialog.showOpenDialog(mainWindow, {properties: ["openFile"]});
         return {path: result.filePaths[0] || ""};
       },
     };
@@ -447,5 +448,9 @@ if (!app.requestSingleInstanceLock()) {
     app.on("activate", showConsole);
     app.on("second-instance", showConsole);
     showConsole();
+  }).catch(() => {
+    dialog.showErrorBox("Could not start TeamUp",
+      "Check access to the desktop settings directory and the saved connection catalog. Your profiles have not been replaced.");
+    app.quit();
   });
 }

@@ -28,7 +28,7 @@ async def exchange():
         payload = {
             "target": target,
             "text": f"TeamUp test {text} {nonce}",
-            "request_id": nonce,
+            "request_id": f"{nonce}-{text}",
         }
         receipt = await call(sender, "send", **payload)
         if await call(sender, "send", **payload) != receipt:

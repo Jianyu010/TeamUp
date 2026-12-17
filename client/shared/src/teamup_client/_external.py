@@ -72,7 +72,7 @@ class Mailbox:
                 TextMessage(self.room, key, wire)
             )
         except ProviderError as exc:
-            if exc.code in ("access_denied", "rate_limited", "invalid_request"):
+            if exc.code in ("access_denied", "rate_limited", "invalid_request", "not_sent"):
                 with self.db:
                     self.db.execute("DELETE FROM outgoing WHERE request=?", (key,))
             raise
