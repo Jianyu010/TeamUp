@@ -1,6 +1,7 @@
 """Run the fast contributor checks or add the model-free PR test suites."""
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,9 +26,14 @@ def commands(full: bool) -> list[list[str]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="also run the PR test suites")
-    for args in commands(parser.parse_args().full):
+    full = parser.parse_args().full
+    env = os.environ.copy()
+    # macOS user temp paths can exceed AF_UNIX limits in nested pytest fixtures.
+    if full and sys.platform == "darwin":
+        env["TMPDIR"] = "/tmp"
+    for args in commands(full):
         print("+", *args, flush=True)
-        result = subprocess.run([sys.executable, "-m", *args], check=False, cwd=ROOT)
+        result = subprocess.run([sys.executable, "-m", *args], check=False, cwd=ROOT, env=env)
         if result.returncode:
             return result.returncode
     return 0
