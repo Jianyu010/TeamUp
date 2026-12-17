@@ -165,7 +165,7 @@ class Workspaces {
     if (!available) throw new Error('unavailable');
     historyScopes.sort((a,b)=>a[0].localeCompare(b[0]));
     const room_history_epoch = createHash('sha256').update(JSON.stringify(historyScopes)).digest('hex');
-    return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch};
+    return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch,native_shell:true};
   }
 
   async first(path) {
@@ -216,6 +216,15 @@ class Workspaces {
       return failure(409,'membership_changed');
     }
     const room = target.searchParams.get('room');
+    const membership = snapshot => {
+      if (!room) return null;
+      const entry = snapshot.rooms?.find(item => item.id === room)?.memberships
+        ?.find(item => item.session === route.local);
+      return membershipKey(entry);
+    };
+    if (room && membership(latest) !== (route.memberships.get(room) ?? null)) {
+      return failure(409,'membership_changed');
+    }
     const local = new URL(target);
     local.searchParams.set('session',route.local);
     const publish = async (response, expectedRoute) => {
@@ -246,19 +255,12 @@ class Workspaces {
       const freshRoute = this.routes.get(session);
       const actor = (route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions)
         ?.find(item => item.id === route.local);
-      const membership = snapshot => {
-        const room = target.searchParams.get('room');
-        if (!room) return null;
-        const entry = snapshot.rooms?.find(item => item.id === room)?.memberships
-          ?.find(item => item.session === route.local);
-        return entry ? JSON.stringify([entry.membership_id ?? null, entry.current ?? null, entry.acknowledged ?? null]) : null;
-      };
       if (!sameRoute(freshRoute, route, room) || !freshRoute.ready || !freshRoute.supported ||
           !currentProfiles.some(profile => attachmentKey(profile) === attachmentKey(route.profile)) ||
           freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
           !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||
           !actor || (!route.retired && actor.state !== 'ready') || actor.member_id !== route.member ||
-          membership(latest) !== membership(freshSnapshot)) {
+          (room && membership(freshSnapshot) !== (route.memberships.get(room) ?? null))) {
         return failure(409,'membership_changed');
       }
       if (signal.aborted) throw signal.reason;

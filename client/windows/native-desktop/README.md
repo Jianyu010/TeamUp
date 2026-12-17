@@ -44,6 +44,17 @@ profile cannot supply a selected actor. Room reads and writes always return to
 the selected Client, which retains its own authorization checks. A scoped GET interrupted by a transport failure may reconnect once after an abort-aware fresh inventory of that Client confirms the same profile revision, member, room membership, and history epoch. The regular Workspace refresh updates the combined view. Session identifiers remain stable across profile file rewrites while stale routes and attachments are rejected. Each scoped GET has a single deadline covering profile checks, inventory, forwarding, and any recovery; cancellation stops waiting at every stage. Authorization denials, timeouts, cancellation, and all writes are never retried. Wake settings
 are managed per Client through its existing owner interface.
 
+The native shell's merged Workspace advertises `native_shell: true` to the shared
+Console renderer. Only this capability enables its 70-second room-read deadline
+and native focus refresh; its absence preserves the existing macOS, WSL, and
+browser behavior. This capability is supplied by the shell, not by a Server, and
+does not grant access. Before an initial scoped call and before a recovery retry,
+the shell requires the selected room membership and Board scope to match the
+membership it displayed. A changed scope returns `membership_changed` without
+forwarding the stale request. Profile transport grouping resolves relative CA
+paths against each profile's directory and compares their canonical file paths;
+profile file revisions remain separate from the pinned transport identity.
+
 For an existing authorized SSH connection, `ssh -C -N ...` can reduce the time to
 transfer large room sync responses. Keep the same approved destination, host-key
 verification, and network route. The shell uses the configured Client transport

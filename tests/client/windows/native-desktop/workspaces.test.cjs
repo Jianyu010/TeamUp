@@ -38,6 +38,7 @@ function setup() {
 }
 test('one inventory merges rooms and namespaces colliding local session IDs',async()=>{
   const {workspaces}=setup();const data=await workspaces.workspace();
+  assert.equal(data.native_shell,true);
   assert.equal(data.sessions.length,2);assert.equal(new Set(data.sessions.map(s=>s.id)).size,2);
   assert.equal(data.rooms.length,1);assert.equal(data.rooms[0].memberships.length,2);
   assert.deepEqual(new Set(data.rooms[0].memberships.map(m=>m.session)),new Set(data.sessions.map(s=>s.id)));
@@ -501,4 +502,46 @@ test('response arriving after deadline is cancelled and never published',async()
   } finally {release();}
   await waitFor(new Promise(resolve=>setImmediate(resolve)));
   assert.equal(cancelled,true);
+});
+
+test('displayed membership is revalidated before the first scoped read or write',async()=>{
+  for (const method of ['GET','POST']) {
+    const {workspaces,handler,snapshots,calls}=setup();
+    snapshots.get('worker').rooms[0].memberships[0].membership_id='first';
+    const first=await workspaces.workspace();
+    const worker=first.sessions.find(s=>s.label==='Worker');
+    snapshots.get('worker').rooms[0].memberships[0].membership_id='second';
+    const response=await handler(request('/api/room-board?session='+worker.id+'&room='+ROOM,method,method==='POST'?{rules:'r'}:undefined));
+    assert.equal(response.status,409);
+    assert.equal((await response.json()).state,'membership_changed');
+    assert.equal(calls.filter(c=>c.path==='/api/room-board').length,0);
+  }
+});
+
+test('recovery compares fresh membership with displayed route, not only the first inventory',async()=>{
+  const {workspaces,handler,snapshots,calls}=setup();
+  snapshots.get('worker').rooms[0].memberships[0].membership_id='first';
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  const original=workspaces.call;
+  workspaces.call=async(profile,req,target,expected)=>{
+    if(target.pathname==='/api/room') {
+      snapshots.get('worker').rooms[0].memberships[0].membership_id='second';
+      throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+    }
+    return original(profile,req,target,expected);
+  };
+  const response=await handler(request('/api/room?session='+worker.id+'&room='+ROOM));
+  assert.equal(response.status,409);
+  assert.equal((await response.json()).state,'membership_changed');
+  assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
+});
+
+test('legacy membership without an ID remains routable when the displayed scope matches',async()=>{
+  const {workspaces,handler,calls}=setup();
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  const response=await handler(request('/api/room?session='+worker.id+'&room='+ROOM));
+  assert.equal(response.status,200);
+  assert.equal(calls.filter(c=>c.path==='/api/room').length,1);
 });

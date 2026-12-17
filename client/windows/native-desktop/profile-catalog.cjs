@@ -2,11 +2,16 @@ const { createHash } = require("node:crypto");
 const { lstat, readFile, readdir, realpath } = require("node:fs/promises");
 const { basename, dirname, join, resolve } = require("node:path");
 
-function transport(config) {
+async function transport(config, profilePath) {
   const url = new URL(config.server_url);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Server");
+  let caFile = null;
+  if (config.ca_file !== undefined) {
+    if (typeof config.ca_file !== "string" || !config.ca_file || config.ca_file.includes("\0")) throw new Error("Invalid CA path");
+    caFile = await realpath(resolve(dirname(profilePath), config.ca_file));
+  }
   return JSON.stringify([
-    url.href, config.server_socket ?? null, config.ca_file ?? null,
+    url.href, config.server_socket ?? null, caFile,
     config.managed_ssh ? [config.managed_ssh.host, config.managed_ssh.remote_port] : null,
   ]);
 }
@@ -31,8 +36,8 @@ class ProfileCatalog {
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) continue;
         const contents = await readFile(candidate, "utf8");
         const config = JSON.parse(contents);
-        const server = transport(config);
         const path = await realpath(candidate);
+        const server = await transport(config, path);
         profiles.push({ key: path, revision: createHash("sha256").update(contents).digest("hex"), config: path, transport: server,
           name: dirname(candidate) === this.root ? "Windows Client" : basename(dirname(candidate)) });
       } catch { /* An incomplete config publication must not hide healthy Clients. */ }

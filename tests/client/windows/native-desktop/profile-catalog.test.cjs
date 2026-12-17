@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdtemp, mkdir, writeFile, rm, symlink } = require('node:fs/promises');
+const { mkdtemp, mkdir, writeFile, rm, symlink, realpath } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { ProfileCatalog } = require('../../../../client/windows/native-desktop/profile-catalog.cjs');
@@ -75,7 +75,7 @@ test('same-path replacement preserves profile identity while changing its revisi
   const fresh=(await catalog.discover())[0];
   assert.equal(old.key,fresh.key);
   assert.notEqual(old.revision,fresh.revision);
-  assert.equal(fresh.config,path);
+  assert.equal(fresh.config,await realpath(path));
   assert.equal(JSON.stringify(fresh).includes('replacement-secret'),false);
 });
 
@@ -91,4 +91,25 @@ test('rewriting a profile preserves session ID but rejects its previously issued
   assert.equal((await workspaces.handle(new Request(old),old)).status,404);
   const fresh=await workspaces.workspace();
   assert.equal(fresh.sessions[0].id,first.sessions[0].id);
+});
+
+test('CA transport resolves relative paths per profile and canonicalizes the same file',async t=>{
+  const {root,profile}=await setup(t);
+  const rootConfig=await profile('');
+  const workerConfig=await profile('worker');
+  const rootCA=join(root,'ca.pem');
+  const workerCA=join(root,'worker','ca.pem');
+  await writeFile(rootCA,'root CA');
+  await writeFile(workerCA,'worker CA');
+  const config=ca=>JSON.stringify({server_url:'https://example.test',ca_file:ca});
+  await writeFile(rootConfig,config('ca.pem'));
+  await writeFile(workerConfig,config('ca.pem'));
+  const isolated=new ProfileCatalog(root);
+  assert.deepEqual((await isolated.discover()).map(p=>p.name),['Windows Client']);
+  await writeFile(workerConfig,config(rootCA));
+  assert.deepEqual((await isolated.discover()).map(p=>p.name),['Windows Client','worker']);
+  await writeFile(workerConfig,config('../ca.pem'));
+  assert.deepEqual((await isolated.discover()).map(p=>p.name),['Windows Client','worker']);
+  await writeFile(workerConfig,config('missing-ca.pem'));
+  assert.deepEqual((await isolated.discover()).map(p=>p.name),['Windows Client']);
 });

@@ -45,6 +45,12 @@ const slowDesktopReads = new Set([
   "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
   "/api/task-events", "/api/room-archive",
 ]);
+function consoleReadTimeout(workspace, path, action) {
+  return workspace.native_shell === true && !action && slowDesktopReads.has(path) ? 70000 : 21000;
+}
+function shouldRefreshOnFocus(startupHidden, stageHidden, workspace) {
+  return !startupHidden || (!stageHidden && (workspace.native_shell === true || Boolean(workspace.workspace_poll_supported)));
+}
 const transcriptCatchUpDelay = 250;
 const noGrantMaxViewAgeMs = 15 * 60 * 1000;
 const desktop = location.protocol === "teamup:";
@@ -116,7 +122,7 @@ async function read(path, params, action) {
       body: action?.body ? JSON.stringify(action.body) : undefined,
       cache: "no-store",
       signal: AbortSignal.timeout(action?.timeout ??
-        (desktop && !action && slowDesktopReads.has(path) ? 70000 : 21000)),
+        consoleReadTimeout(state.workspace, path, action)),
     });
     result = await response.json();
   } catch {
@@ -2324,7 +2330,7 @@ get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDra
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (!clientStartup.hidden || (!stage.hidden && (desktop || state.workspace.workspace_poll_supported))) refresh();
+  if (shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;
