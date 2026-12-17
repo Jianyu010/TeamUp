@@ -519,22 +519,26 @@ test('displayed membership is revalidated before the first scoped read or write'
 });
 
 test('recovery compares fresh membership with displayed route, not only the first inventory',async()=>{
-  const {workspaces,handler,snapshots,calls}=setup();
+  const {workspaces,handler,snapshots}=setup();
   snapshots.get('worker').rooms[0].memberships[0].membership_id='first';
   const first=await workspaces.workspace();
   const worker=first.sessions.find(s=>s.label==='Worker');
   const original=workspaces.call;
+  let forwards=0;
   workspaces.call=async(profile,req,target,expected)=>{
     if(target.pathname==='/api/room') {
-      snapshots.get('worker').rooms[0].memberships[0].membership_id='second';
-      throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      forwards++;
+      if (forwards===1) {
+        snapshots.get('worker').rooms[0].memberships[0].membership_id='second';
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      }
     }
     return original(profile,req,target,expected);
   };
   const response=await handler(request('/api/room?session='+worker.id+'&room='+ROOM));
   assert.equal(response.status,409);
   assert.equal((await response.json()).state,'membership_changed');
-  assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
+  assert.equal(forwards,1);
 });
 
 test('legacy membership without an ID remains routable when the displayed scope matches',async()=>{
