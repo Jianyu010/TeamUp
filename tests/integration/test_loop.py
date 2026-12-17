@@ -50,11 +50,21 @@ def tcp_is_ready(port):
         return False
 
 
-def client_is_ready(path):
+def endpoint_snapshot(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def client_is_ready(path, child=None):
     if sys.platform != "win32":
         return path.is_socket()
     try:
-        endpoint = json.loads(path.read_text())
+        contents = endpoint_snapshot(path)
+        if contents is None or (child is not None and contents == child.previous_endpoint):
+            return False
+        endpoint = json.loads(contents)
         return tcp_is_ready(endpoint["port"])
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -62,6 +72,11 @@ def client_is_ready(path):
 
 @contextmanager
 def process(module, source, args, log, env=None):
+    previous_endpoint = None
+    if sys.platform == "win32" and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
+        config = Path(args[args.index("--config") + 1])
+        endpoint = Path(json.loads(config.read_text(encoding="utf-8"))["socket_path"])
+        previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
@@ -72,6 +87,7 @@ def process(module, source, args, log, env=None):
             stdout=output,
             stderr=output,
         )
+        child.previous_endpoint = previous_endpoint
         try:
             yield child
         except BaseException:
@@ -130,7 +146,7 @@ class Developer:
             ["serve", "--config", self.config_path],
             self.log,
         ) as child:
-            wait_for(lambda: client_is_ready(self.socket_path), child)
+            wait_for(lambda: client_is_ready(self.socket_path, child), child)
             yield child
 
     @asynccontextmanager

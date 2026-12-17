@@ -50,7 +50,7 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
         ) as client,
     ):
         wait_for(lambda: tcp_is_ready(port), server)
-        wait_for(lambda: client_is_ready(recipient.socket_path), client)
+        wait_for(lambda: client_is_ready(recipient.socket_path, client), client)
         async with (
             sender.agent() as alice,
             recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}) as bob,

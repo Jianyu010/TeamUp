@@ -17,7 +17,15 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import call as ipc_call
 from teamup_server.collaboration import Collaboration
-from test_loop import ROOT, Developer, available_port, process, tcp_is_ready, wait_for
+from test_loop import (
+    ROOT,
+    Developer,
+    available_port,
+    endpoint_snapshot,
+    process,
+    tcp_is_ready,
+    wait_for,
+)
 from test_wake import InstallDeveloper, complete_denied, until
 
 FAKE_CODEX = """\
@@ -109,7 +117,10 @@ class CodexDeveloper(InstallDeveloper):
                 headers={"Authorization": f"Bearer {token}", "Origin": url},
                 trust_env=False,
             ) as console:
-                assert not self.socket_path.exists()
+                if sys.platform == "win32":
+                    assert endpoint_snapshot(self.socket_path) == child.previous_endpoint
+                else:
+                    assert not self.socket_path.exists()
                 response = await console.post(
                     "/api/login", json={"username": "bob", "password": password}
                 )
@@ -128,7 +139,7 @@ class CodexDeveloper(InstallDeveloper):
 
     def harness_states(self):
         path = self.socket_path.with_name(f"{self.socket_path.name}.notices.sqlite3")
-        with closing(sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             rows = db.execute("SELECT message_id, harness_state FROM notices")
             states = {}
             for message_id, state in rows:

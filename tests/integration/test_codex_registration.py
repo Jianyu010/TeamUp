@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import secrets
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -83,6 +82,15 @@ def server(root, port, developer):
     )
 
 
+def create_workspace_escape(outside, escape):
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(escape))
+    else:
+        escape.symlink_to(outside, target_is_directory=True)
+
+
 @pytest.mark.parametrize("command", ["codex-hook", "claude-hook"])
 def test_hook_requires_workspace_opt_in(command):
     async def verify(root):
@@ -92,10 +100,7 @@ def test_hook_requires_workspace_opt_in(command):
         outside = root / "operator-other"
         outside.mkdir()
         escape = workspace / "escape"
-        if sys.platform == "win32":
-            await asyncio.to_thread(subprocess.run, ["cmd", "/c", "mklink", "/J", str(escape), str(outside)], check=True, capture_output=True)
-        else:
-            escape.symlink_to(outside, target_is_directory=True)
+        create_workspace_escape(outside, escape)
         child = workspace / "child"
         child.mkdir()
         case_alias = workspace.with_name(workspace.name.upper())
