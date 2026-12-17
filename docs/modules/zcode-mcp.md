@@ -87,6 +87,24 @@ HTTP request completed. ZCode owns target-session validation, queuing, model
 selection and execution. Never launch a second runtime to resume a desktop-owned
 session or write its backing database.
 
+### Pending mention merging
+
+On Windows, the Client may combine an already eligible, consecutive prefix of
+mentions for one approved ZCode session into one input using the existing wake
+bridge. The Client checks each event's current binding, room, Board, and sender
+permissions and reserves the exact prefix before sending. It keeps the events in
+order and preserves each event's individual reply and completion identity. A
+single admission receipt covers the combined input; it is not evidence that a
+turn started or completed. The adapter does not advertise tracked queue
+observation or in-place edits. A definite rejection is distinct from an unknown
+outcome. An uncertain send is fenced and never automatically sent again.
+Other platforms retain single-mention submission.
+
+The extension accepts text up to 256 Ki UTF-16 code units and a JSON request
+body up to 1 MiB. The Client selects a prefix whose combined request fits both
+limits. A single mention that cannot fit the batch budget uses the existing
+single-mention path; the extension rejects any request exceeding its limits.
+
 Existing `teamup-mcp` launches, approval defaults, owner commands, tools, and
 Server contracts remain compatible. Upgrade the Client and MCP together before
 using the new entry point. All previously retired identities stay retired.

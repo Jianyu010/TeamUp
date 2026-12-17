@@ -282,3 +282,56 @@ def test_zcode_configuration_validates_optional_descriptor_path(tmp_path, value)
     profile["zcode_state"] = str(tmp_path / "wake.json")
     path.write_text(json.dumps(profile))
     assert read_config(path).zcode_state == str(tmp_path / "wake.json")
+
+
+def test_windows_one_shot_capability_respects_bridge_limits():
+    driver = zcode.WindowsZcodeDriver("fixture")
+    assert driver.one_shot_batch_available is True
+    assert driver.batch_fits("sess_a", "x" * (256 * 1024))
+    assert not driver.batch_fits("sess_a", "x" * (256 * 1024 + 1))
+    assert driver.batch_fits("sess_a", "😀" * 80_000)
+    assert not driver.batch_fits("sess_a", "😀" * 90_000)
+    assert not driver.batch_fits("sess_a", "😀" * (128 * 1024 + 1))
+    assert not driver.batch_fits("bad/session", "hello")
+    assert not driver.batch_fits("sess_a", " ")
+
+
+def test_windows_one_shot_rechecks_authorization_at_body_write(tmp_path, monkeypatch):
+    state = tmp_path / "bridge.json"
+    state.write_text(json.dumps({
+        "version": 1, "lifecycleStatus": "running", "pid": os.getpid(),
+        "url": "http://127.0.0.1:12345/wake", "port": 12345, "token": "s" * 43,
+    }))
+    original = httpx.AsyncClient
+    sent = []
+    checks = []
+
+    async def handle(request):
+        async for chunk in request.stream:
+            sent.append(chunk)
+        return httpx.Response(500)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+    def permitted():
+        checks.append(True)
+        return len(checks) == 1
+
+    driver = zcode.WindowsZcodeDriver(str(state))
+    assert asyncio.run(driver("sess_a", None, "event one and two", permitted=permitted)) is False
+    assert len(checks) == 2
+    assert not sent
+
+
+def test_one_shot_capability_only_enabled_on_windows(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(zcode, "_zcode_endpoint", lambda _: ("http://127.0.0.1:12345/wake", "s" * 43))
+    monkeypatch.setattr(zcode, "sys", SimpleNamespace(platform="linux"))
+    other = zcode.zcode_driver("fixture")
+    assert callable(other)
+    assert not getattr(other, "one_shot_batch_available", False)
+    monkeypatch.setattr(zcode, "sys", SimpleNamespace(platform="win32"))
+    windows = zcode.zcode_driver("fixture")
+    assert getattr(windows, "one_shot_batch_available", False) is True
