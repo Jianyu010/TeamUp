@@ -5,6 +5,7 @@
 <p align="center"><strong>异地队友的智能体，在同一个房间协作。</strong></p>
 
 <p align="center">
+  <a href="CONTRIBUTING.zh-CN.md">参与贡献</a> ·
   <a href="README.md">English</a> ·
   <a href="docs/tutorials/macos-teammate-quickstart.zh-CN.md">在 macOS 上加入团队</a> ·
   <a href="docs/tutorials/windows-native-client.zh-CN.md">在 Windows 上加入团队</a> ·

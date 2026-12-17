@@ -1,0 +1,24 @@
+name: Bug report / 缺陷
+description: Report reproducible behavior / 描述可复现的问题
+body:
+  - type: markdown
+    attributes:
+      value: "[Report security issues privately / 私下报告漏洞](https://github.com/Jianyu010/TeamUp/security/advisories/new)"
+  - type: textarea
+    id: detail0
+    attributes:
+      label: Version, OS and harness / 版本、系统和工具
+    validations:
+      required: true
+  - type: textarea
+    id: detail1
+    attributes:
+      label: Steps to reproduce / 复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: detail2
+    attributes:
+      label: Expected and actual behavior / 预期与实际结果
+    validations:
+      required: true

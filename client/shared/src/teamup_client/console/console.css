@@ -726,9 +726,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .console:has(#stage[hidden]) .versions > span { display: none; }
 #open-settings { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; color: var(--accent); padding: 3px 7px; }
 #app-settings { padding: 0; width: min(720px, 94vw); background: var(--shell); }
-#app-settings > header, .external-heading { display: flex; align-items: center; justify-content: space-between; }
-#app-settings > header { padding: 12px 18px; border-bottom: 1px solid var(--edge); }
-#app-settings-title, #external-name { font-size: 19px; }
+#app-settings > header { display: flex; align-items: center; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid var(--edge); }
+#app-settings-title { font-size: 19px; }
 #settings-close { font-size: 22px; line-height: 1; color: var(--muted); }
 .settings-layout { display: grid; grid-template-columns: 216px minmax(0, 1fr); min-height: 360px; }
 .settings-layout aside { padding: 16px 10px; background: var(--panel); border-right: 1px solid var(--edge); }
@@ -739,32 +738,33 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #host-actions:not(:empty) { border-top: 1px solid var(--edge); padding-top: 10px; margin-top: 14px; }
 #profile-form { padding: 20px; min-width: 0; }
 #profile-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+#profile-grant { display:grid; margin-top:14px; gap:5px; color:var(--muted); font-size:12px; }
 #profile-title { font-size: 17px; font-weight: 620; overflow-wrap: anywhere; }
-#profile-help, #external-room .muted, #external-address { color: var(--muted); font-size: 13px; }
+#profile-help { color: var(--muted); font-size: 13px; }
 #profile-inputs, .adapter-fields { display: grid; gap: 12px; }
 #profile-inputs { margin-top: 16px; }
 .adapter-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
 #profile-inputs label { display: grid; min-width: 0; gap: 4px; font-size: 13px; }
 .adapter-fields label:only-child, .adapter-fields label:has(input:is([type="password"],[name="url"])), .adapter-fields label:has(.file-field), .adapter-fields label:last-child:nth-child(odd) { grid-column: 1 / -1; }
-#profile-inputs :is(input,select), #external-send :is(input,textarea) {
+#profile-grant input, #profile-inputs :is(input,select) {
   font: inherit; color: inherit; padding: 8px 10px; min-width: 0; width: 100%; border-radius: 6px;
   border: 1px solid var(--edge); background: var(--panel);
 }
-.file-field, #profile-actions, #external-send { display: flex; gap: 8px; }
+.file-field, #profile-actions { display: flex; gap: 8px; }
 #profile-actions { margin-top: 18px; justify-content: flex-end; flex-wrap: wrap; }
-#profile-actions button, .file-field button, #external-refresh { border-color: var(--edge); font-size: 13px; }
-#profile-status, #external-status { min-height: 1.5em; color: var(--accent); font-size: 13px; }
+#profile-actions button, .file-field button { border-color: var(--edge); font-size: 13px; }
+#profile-status { min-height: 1.5em; color: var(--accent); font-size: 13px; }
 #profile-status[data-error=true] { color: #ffb4a5; }
 .settings-primary { color: #10231c; font-weight: 620; background: var(--accent); }
 .settings-primary:hover { background: #c1e7d8; }
 #app-settings[aria-busy=true] button { opacity: .6; pointer-events: none; }
-#external-room { grid-row: 3; padding: 22px; display: grid; gap: 12px; grid-template-rows: auto auto minmax(0,1fr) auto auto; }
-#external-list { overflow: auto; }
-#external-list article { padding: 12px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-#external-list p { white-space: pre-wrap; }
-#external-list small { color: var(--muted); margin-left: 8px; }
-#external-send input { flex: 0 0 23%; }
-#external-send textarea { resize: vertical; }
+
+
+
+
+
+
+
 @media (max-width: 620px) {
   .settings-layout { grid-template-columns: 1fr; }
   .settings-layout aside { border-right: 0; border-bottom: 1px solid var(--edge); }

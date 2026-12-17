@@ -1,6 +1,7 @@
 import asyncio
 import json
 import secrets
+import sys
 
 import pytest
 from teamup_client._config import locked_config
@@ -75,6 +76,7 @@ def test_account_change_and_cutover_remove_previous_pages(tmp_path):
         assert cache.view(new_grant, "server-a", "/api/workspace", "") is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
 def test_desktop_serves_saved_views_then_revalidates(tmp_path):
     import httpx
     from teamup_client._console import serve_console

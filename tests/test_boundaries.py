@@ -41,8 +41,7 @@ def test_production_imports_follow_published_package_boundaries():
                         (
                             package == "teamup_mcp"
                             and (
-                                (path == directory / "chat.py" and imported in {"teamup_client.chat", "teamup_client.chat.invoke"})
-                                or imported == "teamup_client.ipc"
+                                imported == "teamup_client.ipc"
                                 or imported.startswith("teamup_client.ipc.")
                             )
                         )

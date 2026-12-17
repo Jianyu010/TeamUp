@@ -9,7 +9,7 @@ from typing import Any
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
-from teamup_client.ipc import ClientError, attach, call
+from teamup_client.ipc import ClientError, attach, call, profile_binding
 
 UUID = {"type": "string", "format": "uuid"}
 MEMBERSHIP_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
@@ -750,6 +750,13 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
         zcode = args.zcode
     socket_path = os.environ.get("TEAMUP_SOCKET")
     binding_key = os.environ.get("TEAMUP_BINDING_KEY")
+    if profile := os.environ.get("TEAMUP_PROFILE"):
+        if socket_path or binding_key:
+            raise SystemExit("Choose one TeamUp connection configuration.")
+        try:
+            socket_path, binding_key = profile_binding(profile)
+        except ClientError as exc:
+            raise SystemExit(exc.message) from None
     if not socket_path or not binding_key:
         raise SystemExit(
             "Set TEAMUP_SOCKET and TEAMUP_BINDING_KEY for this approved session."

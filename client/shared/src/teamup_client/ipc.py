@@ -8,6 +8,24 @@ from pathlib import Path
 from ._local import LocalError, open_endpoint
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
+_HISTORY_OPERATIONS = frozenset(
+    {
+        "register",
+        "register_session",
+        "binding_status",
+        "find_members",
+        "list_rooms",
+        "list_joinable_rooms",
+        "list_room_members",
+        "send_message",
+        "read_messages",
+        "notifications",
+        "mention_status",
+        "turn_settled",
+        "search_room",
+    }
+)
+
 
 class ClientError(Exception):
     """A failed TeamUp Client call."""
@@ -41,8 +59,8 @@ def _encode(socket_path, binding_key, method, params, session):
     return path, request
 
 
-async def _exchange(path, request):
-    async with asyncio.timeout(15):
+async def _exchange(path, request, *, timeout=15):
+    async with asyncio.timeout(timeout):
         reader, writer = await open_endpoint(path, limit=RESPONSE_LIMIT)
         try:
             writer.write(request)
@@ -68,7 +86,9 @@ async def call(
     """
     path, request = _encode(socket_path, binding_key, method, params, session)
     try:
-        response, _, writer = await _exchange(path, request)
+        response, _, writer = await _exchange(
+            path, request, timeout=60 if method in _HISTORY_OPERATIONS else 15
+        )
         writer.close()
         with suppress(OSError):
             await writer.wait_closed()
@@ -136,3 +156,30 @@ def _decode(response):
             if isinstance(code, str) and isinstance(message, str):
                 raise ClientError(code, message)
     raise ValueError
+
+
+def profile_binding(filename: str) -> tuple[str, str]:
+    """Resolve a user-owned local connection grant without exposing it to MCP tools."""
+    import os
+
+    from ._local import private_file
+    from ._protocol import is_secret
+
+    path = Path(filename).expanduser()
+    try:
+        if not path.is_absolute():
+            raise ValueError
+        with os.fdopen(private_file(path), "rb") as stream:
+            data = decode_json(stream.read(8192))
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"socket_path", "binding_key"}
+            or not is_secret(data["binding_key"])
+            or data["socket_path"] != str(path.parent / "client.sock")
+        ):
+            raise ValueError
+        return data["socket_path"], data["binding_key"]
+    except (ValueError, TypeError, OSError, LocalError):
+        raise ClientError(
+            "unauthorized", "Cannot open the private TeamUp connection profile."
+        ) from None

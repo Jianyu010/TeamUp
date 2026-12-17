@@ -1,5 +1,6 @@
 import sqlite3
 import stat
+import sys
 from contextlib import closing
 from dataclasses import replace
 
@@ -9,10 +10,8 @@ from teamup_client._room_store import RoomChange, RoomScope, open_room_store
 
 
 @pytest.fixture
-def socket_path(tmp_path):
-    directory = tmp_path / "profile"
-    directory.mkdir(mode=0o700)
-    return directory / "client.sock"
+def socket_path(private_test_dir):
+    return private_test_dir / "client.sock"
 
 
 @pytest.fixture
@@ -144,10 +143,16 @@ def test_failed_batch_rolls_back_records_and_cursor(socket_path, scope):
         assert state.records == (row,)
 
 
-def test_database_is_private(socket_path):
+def test_database_is_private(socket_path, assert_inherited_private_acl):
     with open_room_store(socket_path):
         path = socket_path.with_name("client.sock.rooms.sqlite3")
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        if sys.platform == "win32":
+            # Windows relies on the parent ACL; private_file does not validate ACLs.
+            assert_inherited_private_acl(path)
+        else:
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        return
     path.chmod(0o644)
     with pytest.raises(LocalError, match="private"), open_room_store(socket_path):
         pytest.fail("opened a non-private room database")
@@ -171,3 +176,23 @@ def test_change_iterator_cannot_commit_a_partial_replacement(socket_path, scope)
         assert state.revision == saved
         assert state.cursor == "c1"
         assert state.records == (row,)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file boundary")
+def test_windows_database_rejects_nonregular_file(socket_path):
+    socket_path.with_name("client.sock.rooms.sqlite3").mkdir()
+    with pytest.raises((LocalError, OSError)), open_room_store(socket_path):
+        pytest.fail("opened a directory as a room database")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file boundary")
+def test_windows_database_rejects_symlink(socket_path):
+    target = socket_path.parent / "target"
+    target.write_bytes(b"")
+    link = socket_path.with_name("client.sock.rooms.sqlite3")
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Windows cannot create symlinks: {error}")
+    with pytest.raises(LocalError, match="private"), open_room_store(socket_path):
+        pytest.fail("opened a symlink as a room database")

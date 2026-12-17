@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import pytest
 from teamup_client._config import ConfigError, create_managed_profile, read_config
 from teamup_client._connection import Connection, TransportError
+from teamup_client._local import LocalError, private_forward_socket
 
 
 class Transport:
@@ -92,6 +93,11 @@ def test_setup_failure_is_reported_as_a_fixed_code(tmp_path):
 def test_setup_writes_only_an_absent_private_profile():
     with TemporaryDirectory(prefix="tu-profile-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         profile = Path(directory) / "nested" / "client.json"
+        if sys.platform == "win32":
+            with pytest.raises(ConfigError):
+                create_managed_profile(profile, "alice@work", 8765)
+            assert not profile.exists()
+            return
         create_managed_profile(profile, "alice@work", 8765)
         data = json.loads(profile.read_text())
         config = read_config(profile)
@@ -139,10 +145,11 @@ def test_failed_transport_stop_cannot_acknowledge_disconnect(tmp_path):
     asyncio.run(exercise())
 
 
-def test_shutdown_blocks_reconnect_without_changing_saved_intent(tmp_path):
+def test_shutdown_blocks_reconnect_without_changing_saved_intent(private_test_dir, assert_inherited_private_acl):
     async def exercise():
-        intent_file = tmp_path / "connection.intent"
-        intent_file.write_text("connected\n")
+        intent_file = private_test_dir / "connection.intent"
+        intent_file.write_bytes(b"connected\n")
+        assert_inherited_private_acl(intent_file)
         intent_file.chmod(0o600)
         transport = Transport()
         async with Connection(intent_file, transport, retry_delay=0.01) as connection:
@@ -157,3 +164,9 @@ def test_shutdown_blocks_reconnect_without_changing_saved_intent(tmp_path):
             assert intent_file.read_text() == "connected\n"
 
     asyncio.run(exercise())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows forwarding boundary")
+def test_windows_rejects_unix_forwarding(tmp_path):
+    with pytest.raises(LocalError, match="not supported on Windows"):
+        private_forward_socket(tmp_path / "server.sock")
