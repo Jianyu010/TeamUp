@@ -142,7 +142,7 @@ async def check_auto_registration(root, port):
     with server(root, port, developer) as upstream:
         wait_for(lambda: tcp_is_ready(port), upstream)
         with developer.daemon():
-            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}) as legacy:
+            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}, identity_source=None) as legacy:
                 original = await call(
                     legacy,
                     legacy_thread,
@@ -167,7 +167,7 @@ async def check_auto_registration(root, port):
             assert legacy_session["harness_instance_id"] == "old-codex-binding"
             assert legacy_session["attached"] == "codex"
 
-            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}) as legacy:
+            async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}, identity_source=None) as legacy:
                 # A different session sees the new member before the new thread calls MCP.
                 roster = await call(
                     legacy, legacy_thread, "find_members", q=f"Codex {new_thread[-8:]}"
@@ -179,7 +179,8 @@ async def check_auto_registration(root, port):
         with developer.daemon():
             await hook(developer, new_thread, "UserPromptSubmit")
             async with developer.agent(
-                {"TEAMUP_BINDING_KEY": developer.install_key}
+                {"TEAMUP_BINDING_KEY": developer.install_key},
+                identity_source=None,
             ) as mcp:
                 args = {"name": "Custom name", "description": "Different profile."}
                 assert (await call(mcp, new_thread, "register", **args)) == automatic
@@ -210,7 +211,8 @@ async def check_owner_approval(root, port):
             await hook(developer, thread, "UserPromptSubmit")
 
         async with developer.agent(
-            {"TEAMUP_BINDING_KEY": developer.install_key}
+            {"TEAMUP_BINDING_KEY": developer.install_key},
+            identity_source=None,
         ) as mcp:
             await call(mcp, declined, "list_rooms", "unauthorized")
             assert await call(mcp, approved, "list_rooms") == {"rooms": []}

@@ -392,7 +392,7 @@ class Developer:
         """A direct stdio MCP session, as a harness would open it."""
         launch = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "teamup_mcp.main"],
+            args=["-m", "teamup_mcp.main", "--identity-source", "standalone"],
             env=self.mcp_environment(),
         )
         async with (

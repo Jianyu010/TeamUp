@@ -75,7 +75,7 @@ class InstallDeveloper(Developer):
         self.config_path.write_text(json.dumps(config))
 
     def session(self, env):
-        return self.agent({"TEAMUP_BINDING_KEY": self.install_key, **env})
+        return self.agent({"TEAMUP_BINDING_KEY": self.install_key, **env}, identity_source="claude-code")
 
     def owner(self, *args):
         result = subprocess.run(
@@ -358,9 +358,9 @@ def test_static_binding_is_reserved_for_its_claude_session():
             async with (
                 first.running(),
                 second.running(),
-                developer.agent(first.env()) as approved,
-                developer.agent(second.env()) as unrelated,
-                developer.agent({"CLAUDECODE": "1"}) as unnamed,
+                developer.agent(first.env(), identity_source="claude-code") as approved,
+                developer.agent(second.env(), identity_source="claude-code") as unrelated,
+                developer.agent({"CLAUDECODE": "1"}, identity_source="claude-code") as unnamed,
             ):
                 member = await tool(
                     approved,

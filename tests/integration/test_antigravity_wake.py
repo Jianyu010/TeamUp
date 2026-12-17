@@ -56,7 +56,7 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
         wait_for(lambda: client_is_ready(recipient.socket_path, client), client)
         async with (
             sender.agent() as alice,
-            recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}) as bob,
+            recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}, identity_source=None) as bob,
         ):
             owner, room_id = await register_sender(alice, "Antigravity Wake verification")
             member = await tool(

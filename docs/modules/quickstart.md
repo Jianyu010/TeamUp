@@ -46,7 +46,7 @@ On macOS, allowed direct messages use the system notifier by default. Set `notif
 
 ## Set up local MCP
 
-Configure a local **stdio MCP server** in Claude Code. Set the command to the absolute path of `teamup-mcp` in your TeamUp workspace, such as `/path/to/TeamUp/.venv/bin/teamup-mcp`. Set `TEAMUP_SOCKET` to the Client's socket path and `TEAMUP_BINDING_KEY` to the installation secret generated for the `installs` entry. All sessions in that Claude Code installation can share this MCP configuration. Keep the actual values in private configuration and put only a template in shared project settings.
+Configure a local **stdio MCP server** in Claude Code. Set the command to the absolute path of `teamup-mcp` in your TeamUp workspace, such as `/path/to/TeamUp/.venv/bin/teamup-mcp`. Set the arguments to `["--identity-source", "claude-code"]`. Set `TEAMUP_SOCKET` to the Client's socket path and `TEAMUP_BINDING_KEY` to the installation secret generated for the `installs` entry. All sessions in that Claude Code installation can share this MCP configuration. Keep the actual values in private configuration and put only a template in shared project settings.
 
 The first `teamup_register` call from a new session returns `session_pending`. The owner runs `teamup-client sessions --config /private/path/client.json` to find the session ID, then runs `teamup-client sessions --config /private/path/client.json approve claude-code-local <session-id>` to approve it. Retry registration to get the session's own `member_id`. Resuming a Claude Code session reuses its member identity. If you start a new session with `/clear` in the same Claude process, reconnect TeamUp through `/mcp` so it picks up the new session ID.
 

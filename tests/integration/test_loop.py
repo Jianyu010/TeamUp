@@ -152,10 +152,16 @@ class Developer:
             yield child
 
     @asynccontextmanager
-    async def agent(self, env=None):
+    async def agent(self, env=None, identity_source=None):
+        # Plain peers are scripted. Harness fixtures supply their own environment.
+        if env is None and identity_source is None:
+            identity_source = "standalone"
+        args = ["-m", "teamup_mcp.main"]
+        if identity_source:
+            args += ["--identity-source", identity_source]
         launch = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "teamup_mcp.main"],
+            args=args,
             env={
                 "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), CLIENT_PYTHONPATH)),
                 "TEAMUP_SOCKET": str(self.socket_path),
@@ -655,7 +661,7 @@ async def run_focused_room_exchange(root, port):
         bob.daemon(),
     ):
         wait_for(lambda: tcp_is_ready(port), server)
-        async with harness.running(), alice.agent() as leader, bob.agent(harness.env()) as peer:
+        async with harness.running(), alice.agent() as leader, bob.agent(harness.env(), identity_source="claude-code") as peer:
             await tool(leader, "register", name="Build Lead",
                        description="Coordinates the build and team handoffs.")
             bob_member = await tool(peer, "register", name="Test Lead",

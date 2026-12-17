@@ -98,7 +98,7 @@ async def run_kimi_wake(root, port):
             wait_for(lambda: tcp_is_ready(port), server)
             async with (
                 alice.agent() as sender,
-                bob.agent({"TEAMUP_KIMI_CONVERSATION": first}) as reviewer,
+                bob.agent({"TEAMUP_KIMI_CONVERSATION": first}, identity_source=None) as reviewer,
                 bob.agent({
                     "TEAMUP_BINDING_KEY": second_key, "TEAMUP_KIMI_CONVERSATION": second,
                 }) as other,
@@ -153,7 +153,7 @@ async def run_kimi_wake(root, port):
                 )
 
             # A declared static binding rejects another conversation's reference.
-            async with bob.agent({"TEAMUP_KIMI_CONVERSATION": second}) as wrong:
+            async with bob.agent({"TEAMUP_KIMI_CONVERSATION": second}, identity_source=None) as wrong:
                 await tool(wrong, "notifications", error="unauthorized")
 
 
@@ -183,7 +183,7 @@ def test_kimi_lease_survives_client_restart_without_an_mcp_call():
                 async with alice.agent() as sender:
                     _, room_id = await register_sender(sender, "Kimi restart")
                     with bob.daemon():
-                        async with bob.agent({"TEAMUP_KIMI_CONVERSATION": first}) as agent:
+                        async with bob.agent({"TEAMUP_KIMI_CONVERSATION": first}, identity_source=None) as agent:
                             member = await tool(
                                 agent, "register", name="Kimi reviewer",
                                 description="Reviews changes after a Client restart.",

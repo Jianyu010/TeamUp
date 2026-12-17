@@ -59,8 +59,8 @@ async def run_deferred_handoff(root, port):
         async with (
             harness.running(),
             successor_harness.running(),
-            leader.agent(harness.env()) as incumbent,
-            peer.agent(successor_harness.env()) as successor,
+            leader.agent(harness.env(), identity_source="claude-code") as incumbent,
+            peer.agent(successor_harness.env(), identity_source="claude-code") as successor,
         ):
             await tool(
                 incumbent, "register", name="Coordinator",

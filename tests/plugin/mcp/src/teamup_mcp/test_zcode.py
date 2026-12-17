@@ -13,6 +13,14 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from teamup_mcp import main
 
 
+@pytest.mark.parametrize("source", ["standalone", "codex", "claude-code"])
+def test_zcode_rejects_conflicting_identity_source(source, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--zcode", "--identity-source", source])
+    assert exc.value.code == 2
+    assert "cannot be combined" in capsys.readouterr().err
+
+
 def test_zcode_real_stdio_catalog_matches_published_contract(tmp_path):
     root = Path(__file__).resolve().parents[5]
 
@@ -184,6 +192,7 @@ def test_zcode_serve_ignores_other_harness_environment_variables(monkeypatch):
         "dsh": None,
         "require_claude_session": False,
         "zcode": True,
+        "identity_source": None,
     }
 
 

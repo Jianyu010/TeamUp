@@ -926,7 +926,9 @@ class BindingManager:
                 raise ClientError(
                     "unauthorized",
                     "This static binding belongs to a different harness session. "
-                    "Configure a per-session install with teamup-client init-install.",
+                    "Configure a per-session install with teamup-client init-install. "
+                    "If this process was launched from inside a Claude Code session, "
+                    "relaunch teamup-mcp with --identity-source standalone.",
                 )
             return identity, None
         install = self._installs.get(key)

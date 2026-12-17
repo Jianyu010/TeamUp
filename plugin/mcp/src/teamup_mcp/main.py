@@ -579,6 +579,7 @@ def create_mcp(
     dsh: dict[str, str] | None = None,
     require_claude_session: bool = False,
     zcode: bool = False,
+    identity_source: str | None = None,
 ) -> Server:
     server = Server(
         "TeamUp",
@@ -677,15 +678,30 @@ def create_mcp(
                 raise ClientError(
                     "invalid_request",
                     "Claude Code did not provide a session ID. Reconnect TeamUp from a "
-                    "local Claude Code version that provides CLAUDE_CODE_SESSION_ID.",
+                    "local Claude Code version that provides CLAUDE_CODE_SESSION_ID, or "
+                    "launch teamup-mcp with --identity-source standalone for a scripted peer.",
                 )
-            session = zcode_session(server.request_context.meta) if zcode else (
-                claude
-                or kimi
-                or antigravity
-                or dsh
-                or codex_session(server.request_context.meta)
-            )
+            if identity_source == "standalone":
+                session = None
+            elif identity_source == "codex":
+                session = codex_session(server.request_context.meta)
+                if session is None:
+                    raise ClientError(
+                        "invalid_request",
+                        "Codex did not provide a thread ID with this tool call. "
+                        "Launch teamup-mcp with --identity-source codex only from a "
+                        "Codex session.",
+                    )
+            elif zcode:
+                session = zcode_session(server.request_context.meta)
+            else:
+                session = (
+                    claude
+                    or kimi
+                    or antigravity
+                    or dsh
+                    or codex_session(server.request_context.meta)
+                )
             result = await call(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
@@ -706,19 +722,56 @@ def create_mcp(
     return server
 
 
-async def serve(socket_path: str, binding_key: str, *, zcode: bool = False) -> None:
-    claude = None if zcode else claude_code_session()
-    address = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
-    token = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
+async def serve(
+    socket_path: str,
+    binding_key: str,
+    *,
+    zcode: bool = False,
+    identity_source: str | None = None,
+) -> None:
+    if identity_source == "standalone":
+        # Scripted peers: ignore inherited harness environment entirely and
+        # skip native wake attachment. The Client still resolves the configured
+        # static binding, so registration works without a session reference.
+        claude = address = token = None
+        kimi = antigravity = dsh = None
+        require_claude_session = False
+    elif identity_source == "claude-code":
+        # Native Claude Code: identity comes only from CLAUDE_CODE_SESSION_ID
+        # supplied at launch. A missing ID fails in invoke instead of falling
+        # back to another source; the wake endpoint can attach.
+        claude = claude_code_session()
+        address = os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
+        token = os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
+        kimi = antigravity = dsh = None
+        require_claude_session = True
+    elif identity_source == "codex":
+        # Native Codex: identity comes only from the thread ID supplied with
+        # each tool call. Calls without one fail in invoke.
+        claude = address = token = None
+        kimi = antigravity = dsh = None
+        require_claude_session = False
+    else:
+        # Omitted: preserve the existing autodetection behavior.
+        claude = None if zcode else claude_code_session()
+        address = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
+        token = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
+        kimi = None if zcode else kimi_session()
+        antigravity = None if zcode else antigravity_session()
+        dsh = None if zcode else dsh_session()
+        require_claude_session = not zcode and bool(
+            os.getenv("CLAUDECODE") or address or token
+        )
     server = create_mcp(
         socket_path,
         binding_key,
         claude,
-        kimi=None if zcode else kimi_session(),
-        antigravity=None if zcode else antigravity_session(),
-        dsh=None if zcode else dsh_session(),
-        require_claude_session=not zcode and bool(os.getenv("CLAUDECODE") or address or token),
+        kimi=kimi,
+        antigravity=antigravity,
+        dsh=dsh,
+        require_claude_session=require_claude_session,
         zcode=zcode,
+        identity_source=identity_source,
     )
     holder = (
         asyncio.create_task(
@@ -737,7 +790,11 @@ async def serve(socket_path: str, binding_key: str, *, zcode: bool = False) -> N
                 await holder
 
 
+IDENTITY_SOURCES = ("standalone", "claude-code", "codex")
+
+
 def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
+    identity_source = None
     if argv is not None or not zcode:
         parser = argparse.ArgumentParser(prog="teamup-mcp")
         parser.add_argument(
@@ -746,8 +803,24 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
             default=zcode,
             help="Resolve per-call native ZCode session metadata instead of other harness variables.",
         )
+        parser.add_argument(
+            "--identity-source",
+            choices=IDENTITY_SOURCES,
+            default=None,
+            help=(
+                "Declare where this process's harness identity comes from: "
+                "'standalone' for scripted peers, which ignores inherited harness "
+                "environment and skips native wake attachment; 'claude-code' or "
+                "'codex' for native harness sessions, which fail clearly when the "
+                "identity is missing instead of falling back to another source. "
+                "Omit to keep the existing autodetection behavior."
+            ),
+        )
         args = parser.parse_args(argv)
+        if args.zcode and args.identity_source:
+            parser.error("--zcode and --identity-source cannot be combined")
         zcode = args.zcode
+        identity_source = args.identity_source
     socket_path = os.environ.get("TEAMUP_SOCKET")
     binding_key = os.environ.get("TEAMUP_BINDING_KEY")
     if profile := os.environ.get("TEAMUP_PROFILE"):
@@ -761,7 +834,7 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
         raise SystemExit(
             "Set TEAMUP_SOCKET and TEAMUP_BINDING_KEY for this approved session."
         )
-    asyncio.run(serve(socket_path, binding_key, zcode=zcode))
+    asyncio.run(serve(socket_path, binding_key, zcode=zcode, identity_source=identity_source))
 
 
 def zcode_main() -> None:
