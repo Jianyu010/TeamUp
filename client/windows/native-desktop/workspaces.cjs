@@ -79,13 +79,13 @@ class Workspaces {
         if (typeof session.id !== 'string') continue;
         const id = identifier(profile, session.id, session.member_id ?? '');
         localIds.set(session.id, id);
-        routes.set(id, {profile, local:session.id, member:session.member_id ?? null, retired:false});
+        routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, supported:snapshot.expected_actor_supported === true, ready:session.state === 'ready', retired:false});
         sessions.push({...session,id});
       }
       for (const entry of snapshot.retired_sessions ?? []) {
         if (typeof entry.id !== 'string') continue;
         const id = identifier(profile, entry.id, entry.member_id ?? '', true);
-        routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,retired:true});
+        routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,supported:snapshot.expected_actor_supported === true,ready:true,retired:true});
         retired.push({...entry,id});
       }
       for (const room of snapshot.rooms) {
@@ -120,9 +120,17 @@ class Workspaces {
   }
 
   async first(path) {
-    const results = await Promise.allSettled((await this.profiles()).map(profile=>this.read(profile,path)));
-    const values = results.filter(result=>result.status==='fulfilled').map(result=>result.value);
-    return values.find(value=>value.server_state==='ready'||value.state==='ready') ?? values[0] ?? {state:'unavailable'};
+    const profiles = await this.profiles();
+    if (!profiles.length) return {state:'unavailable'};
+    return new Promise(resolve => {
+      let remaining = profiles.length, fallback;
+      for (const profile of profiles) this.read(profile,path).then(value => {
+        fallback ??= value;
+        if (value.server_state === 'ready' || value.state === 'ready') resolve(value);
+      }).catch(() => {}).finally(() => {
+        if (--remaining === 0) resolve(fallback ?? {state:'unavailable'});
+      });
+    });
   }
 
   async handle(request, target) {
@@ -145,9 +153,10 @@ class Workspaces {
     }
     if (route.retired && request.method==='POST') return failure(404,'not_found');
     const latest = await this.inventory(route.profile);
-    if (latest.expected_actor_supported !== true || typeof route.member !== 'string' || !route.member) {
+    if (latest.expected_actor_supported !== true || typeof latest.room_history_epoch !== 'string' || !latest.room_history_epoch || typeof route.member !== 'string' || !route.member) {
       return failure(503,'unavailable');
     }
+    if (latest.room_history_epoch !== route.epoch) return failure(409,'membership_changed');
     const current = (route.retired ? latest.retired_sessions : latest.sessions)?.find(item=>item.id===route.local);
     if (!current || (!route.retired && current.state!=='ready') || (current.member_id??null)!==route.member) {
       this.routes.delete(session);
@@ -155,7 +164,24 @@ class Workspaces {
     }
     const local = new URL(target);
     local.searchParams.set('session',route.local);
-    return this.call(route.profile,request,local,route.member);
+    try {
+      return await this.call(route.profile,request,local,route.member);
+    } catch (error) {
+      if (request.method !== 'GET' || request.signal.aborted || error.code !== 'CLIENT_TRANSPORT_CLOSED') throw error;
+      // Wait out any older inventory, then force a new full inventory of all profiles.
+      if (this.refreshing) await this.refreshing.catch(() => {});
+      await Promise.allSettled([...this.inventories.values()]);
+      await this.workspace();
+      const fresh = this.routes.get(session);
+      const currentProfiles = await this.profiles();
+      if (!fresh || !fresh.supported || !fresh.ready || typeof fresh.epoch !== 'string' || !fresh.epoch ||
+          !currentProfiles.some(profile => profile.key === fresh.profile.key) ||
+          fresh.profile.key !== route.profile.key || fresh.local !== route.local ||
+          fresh.member !== route.member || fresh.retired !== route.retired || fresh.epoch !== route.epoch) {
+        return failure(409,'membership_changed');
+      }
+      return this.call(fresh.profile,request,local,fresh.member);
+    }
   }
 }
 module.exports = {Workspaces,identifier};

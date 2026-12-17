@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -38,7 +39,13 @@ def test_native_owner_workspace_and_guarded_room_reads(tmp_path):
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                         env={**os.environ, "PYTHONPATH": CLIENT_PYTHONPATH},
                     )
-                    stdout, stderr = await asyncio.wait_for(cli.communicate(), 30)
+                    try:
+                        stdout, stderr = await asyncio.wait_for(cli.communicate(), 30)
+                    finally:
+                        if cli.returncode is None:
+                            with suppress(ProcessLookupError):
+                                cli.kill()
+                            await cli.wait()
                     assert cli.returncode == 0, stderr.decode(errors="replace")
                     origin, credential = stdout.decode().strip().split("/#")
                     auth = {"Authorization": "Bearer " + credential}

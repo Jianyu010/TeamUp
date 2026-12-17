@@ -66,3 +66,14 @@ test('linked profile directories and nested histories are not discovered', async
   await symlink(outside,join(root,'linked'),process.platform==='win32'?'junction':'dir');
   assert.equal((await catalog.discover()).length,1);
 });
+
+test('same-path replacement changes profile identity without exposing configuration',async t=>{
+  const {root,profile,catalog}=await setup(t);
+  const path=await profile('worker');
+  const old=(await catalog.discover())[0];
+  await writeFile(path,JSON.stringify({server_url:'http://127.0.0.1:8765',account_token:'replacement-secret'}));
+  const fresh=(await catalog.discover())[0];
+  assert.notEqual(old.key,fresh.key);
+  assert.equal(fresh.config,path);
+  assert.equal(JSON.stringify(fresh).includes('replacement-secret'),false);
+});

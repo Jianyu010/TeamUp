@@ -178,16 +178,21 @@ test('a timed out old inventory cannot overwrite a newer source epoch',async()=>
   let release;
   const delayed=new Promise(resolve=>{release=resolve;});
   let count=0;
+  let lateSettled;
+  const settled = new Promise(resolve => { lateSettled=resolve; });
   const profile={key:'worker',name:'Worker'};
   const workspaces=new Workspaces([profile],async()=>{
-    if(++count===1) {await delayed;return Response.json({sessions:[],rooms:[],room_history_epoch:'old'});}
+    if(++count===1) {await delayed;return {status:200, json:async()=>{try { return {sessions:[{id:'stale',state:'ready',member_id:MEMBER_A}],rooms:[],room_history_epoch:'old'}; } finally { lateSettled(); } }};}
     return Response.json({sessions:[],rooms:[],room_history_epoch:'new'});
   },{readTimeout:20});
   await assert.rejects(()=>workspaces.workspace());
   const fresh=await workspaces.workspace();
   release();
+  await settled;
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal((await workspaces.workspace()).room_history_epoch,fresh.room_history_epoch);
+  assert.equal(workspaces.routes.size,0);
+  assert.equal(count,2);
+  assert.ok(fresh.room_history_epoch);
 });
 
 
@@ -200,6 +205,7 @@ test('sessionless task union and counts fail closed for every source state',asyn
     ()=>{failures.add('worker');},
   ]) {
     change();
+    await workspaces.workspace();
     for (const path of ['/api/tasks?room='+ROOM+'&status=finished&order=desc&before=20&limit=10',
       '/api/task-count?room='+ROOM+'&status=finished']) {
       const before=calls.length;
@@ -236,4 +242,61 @@ test('task pane reports unavailable instead of showing an empty task list',async
     assert.match(elements.get('task-status').textContent,/tasks are unavailable/i);
     assert.deepEqual(elements.get('task-lanes').children,[]);
   } finally {globalThis.document=previous;}
+});
+
+test('scoped reconnect re-inventories before retry and fences actor and history changes',async()=>{
+  for (const change of ['none','actor','epoch','unsupported','missing','unready','post','abort']) {
+    const {workspaces,handler,snapshots,calls}=setup();
+    const first=await workspaces.workspace();
+    const worker=first.sessions.find(s=>s.label==='Worker');
+    const original=workspaces.call;
+    let failed=false;
+    workspaces.call=async(profile,req,target,expected)=>{
+      if(target.pathname!=='/api/workspace' && !failed) {
+        failed=true;
+        if(change==='actor') snapshots.get('worker').sessions[0].member_id=SUCCESSOR;
+        if(change==='epoch') snapshots.get('worker').room_history_epoch='epoch-2';
+        if(change==='unsupported') snapshots.get('worker').expected_actor_supported=false;
+        if(change==='missing') delete snapshots.get('worker').room_history_epoch;
+        if(change==='unready') snapshots.get('worker').sessions[0].state='unavailable';
+        if(change==='abort') throw Object.assign(new Error('timeout'),{name:'TimeoutError'});
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      }
+      return original(profile,req,target,expected);
+    };
+    const method=change==='post'?'POST':'GET';
+    const before=calls.length;
+    const response=await handler(request('/api/room-board?session='+worker.id+'&room='+ROOM,method,method==='POST'?{rules:'r'}:undefined));
+    const during=calls.slice(before);
+    if(change==='none') {
+      assert.equal(response.status,200);
+      assert.equal(during.filter(c=>c.path==='/api/workspace').length,3);
+      assert.equal(during.filter(c=>c.path==='/api/room-board').length,1);
+    } else {
+      assert.equal(response.status,['actor','epoch','unsupported','missing','unready'].includes(change)?409:503);
+      assert.equal(during.filter(c=>c.path==='/api/room-board').length,0);
+      if(['post','abort'].includes(change)) assert.equal(during.filter(c=>c.path==='/api/workspace').length,1);
+    }
+  }
+});
+
+test('missing history epoch blocks scoped reads and writes',async()=>{
+  const {workspaces,handler,snapshots,calls}=setup();
+  const data=await workspaces.workspace();
+  const worker=data.sessions.find(s=>s.label==='Worker');
+  delete snapshots.get('worker').room_history_epoch;
+  for (const method of ['GET','POST']) {
+    const response=await handler(request('/api/room-board?session='+worker.id+'&room='+ROOM,method,method==='POST'?{rules:'r'}:undefined));
+    assert.equal(response.status,503);
+  }
+  assert.equal(calls.filter(c=>c.path==='/api/room-board').length,0);
+});
+
+test('first ready observation does not wait for another profile',async()=>{
+  const workspaces=new Workspaces([{key:'slow'},{key:'ready'}],async profile=>{
+    if(profile.key==='slow') return new Promise(()=>{});
+    return Response.json({state:'ready',source:'ready'});
+  },{readTimeout:100});
+  const result=await Promise.race([workspaces.first('/api/versions'),new Promise((_,reject)=>setTimeout(()=>reject(new Error('blocked')),50))]);
+  assert.equal(result.source,'ready');
 });

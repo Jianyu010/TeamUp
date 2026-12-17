@@ -2,6 +2,10 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { forward, parseConsoleEndpoint } = require("./console-protocol.cjs");
 
+class ClientTransportError extends Error {
+  constructor() { super("Client transport closed"); this.code = "CLIENT_TRANSPORT_CLOSED"; }
+}
+
 // All credentials travel over the owner command's private pipe, never a log file.
 class NativeClients {
   constructor(executable, run = promisify(execFile)) {
@@ -31,33 +35,44 @@ class NativeClients {
   }
 
   async call(profile, request, target, expectedMember = null) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const pending = expectedMember === null ? this.endpoint(profile) : this.endpoints.get(profile.key);
-        if (expectedMember !== null && (!pending || this.inventoriedEndpoints.get(profile.key) !== pending)) throw new Error("Client changed");
-        const endpoint = await pending;
-        if (expectedMember !== null && this.endpoints.get(profile.key) !== pending) throw new Error("Client changed");
-        const response = await forward(request, target, endpoint, expectedMember);
-        if (target.pathname === "/api/workspace" && response.status === 200) {
-          const inventory = await response.clone().json().catch(() => null);
-          if (this.endpoints.get(profile.key) === pending) {
-            if (inventory?.expected_actor_supported === true) this.inventoriedEndpoints.set(profile.key, pending);
-            else this.inventoriedEndpoints.delete(profile.key);
-          }
-        }
-        if (expectedMember === null && request.method === "GET" && !attempt && [401, 502].includes(response.status)) {
-          this.endpoints.delete(profile.key);
-          await response.body?.cancel();
-          continue;
-        }
-        return response;
-      } catch {
+    const scoped = expectedMember !== null;
+    const pending = scoped ? this.endpoints.get(profile.key) : this.endpoint(profile);
+    if (scoped && (!pending || this.inventoriedEndpoints.get(profile.key) !== pending)) throw new Error("Client changed");
+    let endpoint;
+    try { endpoint = await pending; } catch { throw new Error("Client unavailable"); }
+    if (this.endpoints.get(profile.key) !== pending) throw new Error("Client changed");
+    let response;
+    try {
+      response = await forward(request, target, endpoint, expectedMember);
+    } catch (error) {
+      if (request.signal.aborted || error.name === "TimeoutError" || error.name === "AbortError") throw error;
+      if (!["ECONNRESET", "ECONNREFUSED", "EPIPE", "ECONNABORTED"].includes(error.code)) throw error;
+      if (this.endpoints.get(profile.key) === pending) {
         this.endpoints.delete(profile.key);
-        if (expectedMember !== null || attempt || request.method !== "GET" || request.signal.aborted) throw new Error("Client unavailable");
+        this.inventoriedEndpoints.delete(profile.key);
       }
+      throw new ClientTransportError();
     }
-    throw new Error("Client unavailable");
+    if (this.endpoints.get(profile.key) !== pending) {
+      await response.body?.cancel();
+      throw new Error("Client changed");
+    }
+    if (target.pathname === "/api/workspace" && [401, 502].includes(response.status)) {
+      if (this.endpoints.get(profile.key) === pending) {
+        this.endpoints.delete(profile.key);
+        this.inventoriedEndpoints.delete(profile.key);
+      }
+      return response;
+    }
+    if (target.pathname === "/api/workspace" && response.status === 200) {
+      const inventory = await response.clone().json().catch(() => null);
+      if (this.endpoints.get(profile.key) !== pending) { await response.body?.cancel(); throw new Error("Client changed"); }
+      if (inventory?.expected_actor_supported === true) this.inventoriedEndpoints.set(profile.key, pending);
+      else this.inventoriedEndpoints.delete(profile.key);
+    }
+    return response;
   }
+
 }
 
-module.exports = { NativeClients };
+module.exports = { NativeClients, ClientTransportError };

@@ -65,8 +65,24 @@ async function forward(request, target, { port, token }, expectedMember = null) 
   if (expectedMember !== null) clientHeaders["X-TeamUp-Expected-Member"] = expectedMember;
   let body;
   if (request.method === "POST") {
-    body = Buffer.from(await request.arrayBuffer());
-    if (body.length > requestLimit) return failure(413, "invalid_request");
+    const declared = request.headers.get("Content-Length");
+    if (declared && /^\d+$/.test(declared) && Number(declared) > requestLimit) return failure(413, "invalid_request");
+    const reader = request.body?.getReader();
+    const chunks = [];
+    let size = 0;
+    if (reader) {
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > requestLimit) {
+          void reader.cancel().catch(() => {});
+          return failure(413, "invalid_request");
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+    body = Buffer.concat(chunks, size);
     if (body.length) {
       if (request.headers.get("Content-Type") !== "application/json") {
         return failure(400, "invalid_request");

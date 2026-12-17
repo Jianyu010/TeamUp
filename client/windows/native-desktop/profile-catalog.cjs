@@ -1,3 +1,4 @@
+const { createHash } = require("node:crypto");
 const { lstat, readFile, readdir, realpath } = require("node:fs/promises");
 const { basename, dirname, join, resolve } = require("node:path");
 
@@ -28,10 +29,11 @@ class ProfileCatalog {
       try {
         const stat = await lstat(candidate);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) continue;
-        const config = JSON.parse(await readFile(candidate, "utf8"));
+        const contents = await readFile(candidate, "utf8");
+        const config = JSON.parse(contents);
         const server = transport(config);
         const path = await realpath(candidate);
-        profiles.push({ key: path, config: path, transport: server,
+        profiles.push({ key: JSON.stringify([path, createHash("sha256").update(contents).digest("hex")]), config: path, transport: server,
           name: dirname(candidate) === this.root ? "Windows Client" : basename(dirname(candidate)) });
       } catch { /* An incomplete config publication must not hide healthy Clients. */ }
     }

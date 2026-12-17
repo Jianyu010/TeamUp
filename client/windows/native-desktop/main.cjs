@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, Menu, protocol, session } = require("electron");
 const { join } = require("node:path");
+const { mkdirSync } = require("node:fs");
 const { CONSOLE_URL, createConsoleHandler } = require("./console-protocol.cjs");
 const { ProfileCatalog } = require("./profile-catalog.cjs");
 const { NativeClients } = require("./native-client.cjs");
@@ -18,7 +19,9 @@ const workspaces = new Workspaces(async () => {
 }, (profile, request, target, expectedMember) => clients.call(profile, request, target, expectedMember));
 
 app.setName("TeamUp");
-app.setPath("userData", join(app.getPath("appData"), "TeamUpNativeDesktop"));
+const userData = join(app.getPath("appData"), "TeamUpNativeDesktop");
+mkdirSync(userData, { recursive: true });
+app.setPath("userData", userData);
 protocol.registerSchemesAsPrivileged([{
   scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
 }]);
