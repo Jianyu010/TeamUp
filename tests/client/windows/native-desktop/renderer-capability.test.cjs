@@ -19,3 +19,36 @@ test('only advertised native shell changes read deadlines and focus refresh',()=
   assert.equal(focus(true,false,{workspace_poll_supported:true}),true);
   assert.equal(focus(false,true,{}),true);
 });
+
+
+test('native startup hides unsupported Settings but keeps versions and connection flow',()=>{
+  const renderer=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/console.js'),'utf8');
+  const main=readFileSync(join(__dirname,'../../../../client/windows/native-desktop/main.cjs'),'utf8');
+  const html=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/index.html'),'utf8');
+  assert.match(main, /loadURL\(CONSOLE_URL \+ "#no-host-settings"\)/);
+  assert.match(html, /<button\b[^>]*id="open-settings"[^>]*\bhidden\b/);
+  assert.match(html, /<button\b[^>]*id="setup-options"[^>]*\bhidden\b/);
+  const start=renderer.lastIndexOf('if (desktop || key) {');
+  assert.ok(start >= 0);
+  const startup=renderer.slice(start);
+  for (const [desktop,key,hash,expectedSettings,expectedVersions] of [
+    [true,undefined,'#no-host-settings',0,false],
+    [true,undefined,'',1,false],
+    [true,undefined,'#other',1,false],
+    [false,'credential','#no-host-settings',0,true],
+  ]) {
+    const versions={hidden:true};
+    const calls=[];
+    vm.runInNewContext(startup,{desktop,key,location:{hash},
+      get:id=>{assert.equal(id,'versions');return versions;},
+      showConnection:value=>calls.push(value.connection),
+      startSettings:()=>{calls.push('settings');versions.hidden=false;},
+      refresh:()=>calls.push('refresh'),
+      setConnection:()=>calls.push('missing-credential'),renderWorkspace:()=>{},
+    });
+    assert.equal(calls.filter(item=>item==='settings').length,expectedSettings);
+    assert.equal(versions.hidden,expectedVersions);
+    assert.equal(calls.filter(item=>item==='refresh').length,1);
+    if (desktop) assert.equal(calls[0],'connecting');
+  }
+});

@@ -43,7 +43,7 @@ async function openConsole() {
   win.webContents.on("will-navigate", event => event.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.once("ready-to-show", () => win.show());
-  await win.loadURL(CONSOLE_URL);
+  await win.loadURL(CONSOLE_URL + "#no-host-settings");
 }
 
 function showConsole() {

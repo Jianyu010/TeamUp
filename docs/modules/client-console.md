@@ -90,6 +90,13 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
+This shell opens the shared renderer with the presentation-only
+`#no-host-settings` startup fragment. The desktop renderer hides Settings and
+additional connection options for this host because it does not implement the
+privileged Settings bridge; Client and Server versions remain visible. Other
+desktop hosts and browser credentials retain their existing startup behavior.
+The fragment grants no access and does not alter protocol authorization.
+
 The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
 read rediscovers `client.json` in that directory and its immediate, non-linked
 subdirectories. The selected Server transport is pinned for the window's lifetime;

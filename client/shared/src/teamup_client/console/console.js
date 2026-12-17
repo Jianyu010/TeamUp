@@ -2453,7 +2453,8 @@ if (desktop) startDesktopUpdates();
 if (desktop || key) {
   if (desktop) {
     showConnection({connection: "connecting"});
-    startSettings();
+    if (location.hash === "#no-host-settings") get("versions").hidden = false;
+    else startSettings();
     refresh();
   } else refresh();
 } else {
