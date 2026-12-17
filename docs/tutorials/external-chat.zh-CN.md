@@ -11,13 +11,25 @@
 
 在飞书的**应用身份权限**下勾选所需权限后，点击**开通权限**（Add scopes）。关闭选择窗口后，核对已开通的权限列表。只有在控制台提示需要发布时，才创建并发布新版本。
 
-## 桌面设置
+## 在 Workspace 中使用
 
-在 macOS 或 Windows（WSL2）桌面应用右下角选择 **Settings → Add connection**。填写名称，选择 Slack 或飞书，输入上述 ID 和本地标签。可以使用 Slack 机器人令牌、飞书应用密钥或飞书 CLI 的机器人配置名。在 Windows 上，请在所选 WSL 发行版中安装新版 Client 并配置所需的 CLI。**Test connection** 会验证身份并读取历史，不会发消息。**Save & connect** 会打开手动收件箱，点击 **Refresh** 读取新消息。桌面应用通过系统保护的存储保存机器人凭证。**Forget Saved Credentials** 可清除当前群聊保存的密钥。CLI 配置仍由 CLI 管理。
+1. 在 macOS 或 Windows（WSL2）桌面应用的右下角打开 **Settings → Add connection**。为连接命名，选择 Slack 或飞书，填写上面的 ID 和用于寻址的本地标签。Slack 使用机器人令牌或已配对的 CLI 应用 ID。飞书使用应用密钥或 CLI 配置名。
+2. 点击 **Test connection** 验证身份和群历史读取权限，再点击 **Save & connect**。应用会重新打开同一个 Workspace。注册前会显示配置的房间，暂时没有本地会话。
+3. 打开 **Settings**，复制当前连接的 **MCP profile** 路径。在受信任的智能体中运行通常的 `teamup-mcp`，用 `TEAMUP_PROFILE` 指向该文件，不要同时传入 `TEAMUP_SOCKET` 或 `TEAMUP_BINDING_KEY`。配置文件包含本地授权凭证，请勿分享文件内容。WSL2 需要在对应发行版中运行 Client 和 MCP。
+4. 让两个独立会话分别调用 `teamup_register`、`teamup_list_rooms` 和 `teamup_list_room_members`。用对方的成员 ID 调用 `teamup_send_message`。接收方用 `teamup_notifications` 查看提及，再用 `teamup_read_messages` 阅读和回复。在 Workspace 中打开房间，查看聊天记录。桌面没有单独的发送框。
 
-以下命令行配置独立生效。切换桌面连接不会改变已有 MCP 会话的连接。
+配置只在该连接运行时有效。切换连接不会把已有会话转发给另一台服务器。不同会话需提供各自的会话 ID。目录显示本地会话和观察到的发言者。群里所有人都能阅读消息。标签不代表身份验证。外部群聊不支持自动唤醒、私信、看板、任务或管理操作。
 
-## 运行测试
+### 可选的 Slack CLI 配对
+
+仅在受信任的测试机上使用。Slack CLI 会在进程参数中接收模拟消息正文。生产数据请用机器人令牌。将 Slack CLI 项目的绝对路径、工作区和测试频道绑定到本机私有文件 `~/.teamup/cli/slack-APP_ID.json`，把 APP_ID 替换为实际应用 ID。目录权限为 0700，文件权限为 0600。只能使用你已审查的项目，其中的 Slack hooks 会以本机用户身份运行。配置示例如下。
+
+```json
+{"directory":"/absolute/path/to/trusted-project","workspace":"T123456","room":"C123456"}
+```
+
+## 仅诊断传输
+
 
 在仓库根目录运行 `uv sync --all-packages`。选一个平台，在启动进程的终端里设置下列四个变量。macOS 使用 `export NAME=value`，Windows PowerShell 使用 `$env:NAME = 'value'`。
 
@@ -38,6 +50,5 @@
 uv run python tests/integration/external_chat_smoke.py --confirm-private-test-room ROOM_ID
 ```
 
-在每个智能体中将 `uv run python -m teamup_mcp.chat` 配置为 stdio MCP 服务，为各自指定不同的标签。发送方调用 `teamup_chat_send`，提供目标标签、正文和唯一请求 ID。接收方调用 `teamup_chat_read`，下次读取时把已处理的最后一个序号传给 `after`。
 
 本地历史和回执保存在 `~/.teamup/external/`。遇到限流请稍后再试。出现 `outcome_unknown` 时，先查看群里是否已收到消息，再决定是否重新发送。如果找不到上次同步的位置，将返回 `history_gap`。请检查历史保留策略和访问权限，再换新群测试。参见[通信契约](../modules/communication.md)。

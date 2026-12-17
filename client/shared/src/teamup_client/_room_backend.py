@@ -1,0 +1,396 @@
+"""One provider-backed room shared by the Console and ordinary Client IPC."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import sqlite3
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
+
+from ._console_data import installed_client_version, transcript_page
+from ._external import Mailbox
+from ._ipc_operations import OPERATIONS, valid_params
+from .communication import ProviderError
+from .ipc import ClientError
+
+
+def _unsupported():
+    return ClientError(
+        "unsupported_capability", "This connection does not provide that operation."
+    )
+
+
+class RoomBackend:
+    def __init__(
+        self, mailbox: Mailbox, key: str, directory: Path, name: str, namespace: str
+    ):
+        self.mail = mailbox
+        self.key = key
+        self.name = name
+        self.room_id = str(uuid5(NAMESPACE_URL, namespace))
+        self.pending: asyncio.Task | None = None
+        self.db = sqlite3.connect(directory / "sessions.sqlite3")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS agents(
+          session TEXT PRIMARY KEY, harness TEXT, author TEXT, label TEXT UNIQUE,
+          name TEXT, description TEXT, seen INTEGER DEFAULT 0);
+        """)
+        self.author = ""
+
+    async def shutdown(self):
+        if self.pending is not None:
+            task = self.pending
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.db.close()
+
+    def _member_id(self, author, label):
+        return str(uuid5(NAMESPACE_URL, json.dumps([self.room_id, author, label])))
+
+    def _members(self):
+        members = {}
+        for row in self.db.execute(
+            "SELECT * FROM agents WHERE author=? ORDER BY rowid", (self.author,)
+        ):
+            identifier = self._member_id(self.author, row["label"])
+            members[identifier] = {
+                "member_id": identifier,
+                "name": row["name"],
+                "description": row["description"],
+                "role_description": row["name"],
+                "label": row["label"],
+                "provider_author": self.author,
+            }
+        for author, label in self.mail.speakers():
+            identifier = self._member_id(author, label)
+            members.setdefault(
+                identifier,
+                {
+                    "member_id": identifier,
+                    "name": label,
+                    "description": "Observed sender",
+                    "role_description": "Observed sender",
+                    "label": label,
+                    "provider_author": author,
+                },
+            )
+        return members
+
+    async def _sync(self, *, fresh=False):
+        # Share only overlapping provider reads. No access decision survives the request.
+        if fresh and self.pending:
+            await asyncio.shield(self.pending)
+        if not self.pending or self.pending.done():
+            self.pending = asyncio.create_task(self._load())
+            # A disconnected HTTP caller may leave the shared read without a waiter.
+            self.pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        await asyncio.shield(self.pending)
+
+    async def _load(self):
+        try:
+            self.author = await self.mail.synchronize()
+        except ProviderError as error:
+            self.author = ""
+            raise ClientError(
+                error.code, "Could not read the configured conversation."
+            ) from None
+        finally:
+            self.pending = None
+
+    def _check(self, key):
+        if not hmac.compare_digest(key.encode(), self.key.encode()):
+            raise ClientError("unauthorized", "Invalid Client binding")
+
+    def attach(self, key, session, params):
+        self._check(key)
+        raise _unsupported()
+
+    def _summary(self):
+        last = self.mail.timeline(before=2**63 - 1, limit=1)
+        return {
+            "room_id": self.room_id,
+            "name": self.name,
+            "latest_message_id": last[0][0] if last else None,
+            "capabilities": ["history", "mentions", "members", "search"],
+        }
+
+    def _message(self, row, members):
+        seq, ref, author, label, targets, text = row
+        ids = [
+            mid
+            for mid, member in members.items()
+            if member["label"] in targets.split(",")
+        ]
+        return {
+            "room_id": self.room_id,
+            "message_id": seq,
+            "sender_member_id": self._member_id(author, label),
+            "mention_member_ids": ids,
+            "mention_member_id": ids[0] if len(ids) == 1 else None,
+            "text": text,
+            "provider_author": author,
+            "provider_message_id": ref,
+        }
+
+    async def execute(self, key, method, params, session=None):
+        self._check(key)
+        if method not in OPERATIONS or not valid_params(OPERATIONS[method], params):
+            raise ClientError("invalid_request", "Invalid operation or parameters")
+        if params.get("room_id", self.room_id) != self.room_id:
+            raise ClientError("not_found", "No such room in this profile")
+        if (
+            method
+            not in {
+                "register",
+                "register_session",
+                "binding_status",
+                "list_rooms",
+                "list_room_members",
+                "list_joinable_rooms",
+                "find_members",
+                "send_message",
+                "read_messages",
+                "search_room",
+                "notifications",
+                "mention_status",
+                "turn_settled",
+            }
+            or "wake_event_id" in params
+            or params.get("complete_event_ids")
+        ):
+            raise _unsupported()
+        sid = hashlib.sha256(json.dumps(session, sort_keys=True).encode()).hexdigest()
+        if method == "mention_status":
+            actor = self.db.execute(
+                "SELECT label,seen FROM agents WHERE session=? AND author=?",
+                (sid, self.author),
+            ).fetchone()
+            unread = (
+                self.mail.timeline(
+                    target=actor["label"], after=actor["seen"], limit=100
+                )
+                if actor
+                else []
+            )
+            return {"unread_mentions": len(unread)}
+        await self._sync()
+        actor = self.db.execute(
+            "SELECT * FROM agents WHERE session=?", (sid,)
+        ).fetchone()
+        if actor and actor["author"] != self.author:
+            raise ClientError(
+                "binding_changed", "The configured bot identity has changed."
+            )
+        if not actor and method in ("register", "register_session"):
+            name = params.get("name")
+            description = params.get("description") or params.get("role_description")
+            if not name or not description:
+                raise ClientError("invalid_request", "Provide a name and description.")
+            label = self.mail.agent
+            if self.db.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
+                label = f"{label[:19]}-{sid[:12]}"
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO agents(session,harness,author,label,name,description) VALUES (?,?,?,?,?,?)",
+                    (
+                        sid,
+                        session["kind"] if session else "MCP",
+                        self.author,
+                        label,
+                        name,
+                        description,
+                    ),
+                )
+            actor = self.db.execute(
+                "SELECT * FROM agents WHERE session=?", (sid,)
+            ).fetchone()
+        if not actor:
+            raise ClientError("not_registered", "Register this session first.")
+        members = self._members()
+        member = members[self._member_id(self.author, actor["label"])]
+        if method in ("register", "register_session"):
+            return member
+        if method == "turn_settled":
+            return {"accepted": True}
+        if method == "binding_status":
+            return {
+                "session": session,
+                "state": "bound",
+                "bound_member": member,
+                "wake_connected": False,
+                "wake_capable": False,
+                "wake_readiness": {
+                    "poll": "Use teamup_notifications to check for mentions."
+                },
+                "displaced_by": None,
+                "account_members": [member],
+                "account_members_status": "ready",
+            }
+        if method == "list_rooms":
+            return {"rooms": [self._summary()]}
+        if method == "list_joinable_rooms":
+            return {"rooms": [], "next_after": None}
+        if method in ("find_members", "list_room_members"):
+            q = params.get("q", "").casefold()
+            return {
+                "members": [
+                    m
+                    for m in members.values()
+                    if q in (m["name"] + " " + m["description"]).casefold()
+                ]
+            }
+        if method == "send_message":
+            ids = params.get("mention_member_ids") or (
+                [params["mention_member_id"]] if params.get("mention_member_id") else []
+            )
+            labels = [members[mid]["label"] for mid in ids if mid in members]
+            if len(labels) != len(ids) or any(
+                sum(x["label"] == label for x in members.values()) != 1
+                for label in labels
+            ):
+                raise ClientError("invalid_mention", "Recipient missing or ambiguous.")
+            key_hash = hashlib.sha256(params["client_message_id"].encode()).hexdigest()
+            try:
+                receipt = await self.mail.post(
+                    actor["label"],
+                    ",".join(labels) or "*",
+                    params["text"],
+                    key_hash,
+                )
+                if not self.mail.timeline(ref=receipt["message_id"]):
+                    await self._sync(fresh=True)
+            except ProviderError as error:
+                raise ClientError(
+                    error.code, "Could not confirm the room message."
+                ) from None
+            rows = self.mail.timeline(ref=receipt["message_id"])
+            if not rows:
+                raise ClientError(
+                    "command_result_unavailable",
+                    "Accepted. Retry with the same client_message_id for history.",
+                )
+            return {
+                **self._message(rows[0], members),
+                "client_message_id": params["client_message_id"],
+            }
+        if method == "notifications":
+            rows = self.mail.timeline(target=actor["label"], **params)
+            if rows:
+                with self.db:
+                    self.db.execute(
+                        "UPDATE agents SET seen=max(seen,?) WHERE session=?",
+                        (rows[-1][0], sid),
+                    )
+            return {
+                "notifications": [
+                    {
+                        "kind": "mention",
+                        "event_id": r[0],
+                        "room_id": self.room_id,
+                        "message_id": r[0],
+                        "sender_member_id": self._member_id(r[2], r[3]),
+                    }
+                    for r in rows
+                ]
+            }
+        query = {k: v for k, v in params.items() if k in ("after", "before", "limit")}
+        messages = [
+            self._message(row, members)
+            for row in self.mail.timeline(query=params.get("q", ""), **query)
+        ]
+        return {"matches" if method == "search_room" else "messages": messages}
+
+    async def view(self, path, params):
+        if path == "/api/versions":
+            return {
+                "client_version": installed_client_version(),
+                "server_version": None,
+                "server_state": "unknown",
+            }
+        if path == "/api/login":
+            return {"state": "ready"}
+        if path == "/api/access":
+            return {}
+        if path not in (
+            "/api/workspace",
+            "/api/team",
+            "/api/room",
+            "/api/room-members",
+        ):
+            return {"state": "unsupported"}
+        try:
+            await self._sync()
+        except ClientError as exc:
+            if exc.code in {
+                "access_denied",
+                "unauthorized",
+                "invalid_configuration",
+            }:
+                return {"state": "unauthorized"}
+            raise
+        actors = self.db.execute(
+            "SELECT * FROM agents WHERE author=? ORDER BY rowid", (self.author,)
+        ).fetchall()
+        if path == "/api/workspace":
+            sessions = [
+                {
+                    "id": a["session"],
+                    "label": a["name"],
+                    "member_id": self._member_id(self.author, a["label"]),
+                    "harness": a["harness"],
+                    "state": "ready",
+                }
+                for a in actors
+            ]
+            summary = self._summary()
+            rooms = [
+                {
+                    "id": self.room_id,
+                    "name": self.name,
+                    "memberships": [{"session": a["session"]} for a in actors],
+                    "latest_message_id": str(summary["latest_message_id"])
+                    if summary["latest_message_id"]
+                    else None,
+                }
+            ]
+            return {
+                "sessions": sessions,
+                "rooms": rooms,
+                "directory_available": True,
+                "connection": "live",
+                "capabilities": summary["capabilities"],
+                "capability_notice": (
+                    "Room messages are visible to participants. Sender labels are unverified. Agents poll for mentions."
+                    if sessions else "Connect a trusted agent using TEAMUP_PROFILE from Settings, then call teamup_register."
+                ),
+                "retired_sessions": [],
+            }
+        if not any(a["session"] == params.get("session") for a in actors) or (
+            path != "/api/team" and params.get("room") != self.room_id
+        ):
+            return {"state": "not_found"}
+        members = self._members()
+        if path != "/api/room":
+            return {
+                "state": "directory_only" if path == "/api/room-members" else "ready",
+                "presence_as_of": None,
+                "members": [
+                    {**m, "id": mid, "role": m["name"]} for mid, m in members.items()
+                ],
+            }
+        limit = max(1, min(100, int(params.get("limit", 50))))
+        before = None if "after" in params else int(params.get("before", 2**63 - 1))
+        rows = self.mail.timeline(
+            after=int(params.get("after", 0)), before=before, limit=limit + 1
+        )
+        more = len(rows) > limit
+        rows = rows[-limit:] if before else rows[:limit]
+        return transcript_page(
+            [self._message(row, members) for row in rows],
+            list(members.values()),
+            limit=limit,
+            after=int(params["after"]) if "after" in params else None,
+            more=more,
+        )

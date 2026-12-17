@@ -319,6 +319,8 @@ The Client accepts internal `turn_settled` hook signals. A session-wide Stop or 
 
 For an intentional wake reply on a transferred binding, `teamup_send_message` can supply `wake_event_id` with the matching `wake-<event_id>` retry key. This preserves exact retries of unrelated messages that used the same key before wake keys were reserved.
 
-## Optional external room pilot
+## Configured room profiles
 
-The separate [external room launcher](communication.md#external-room-pilot-357-and-358) exposes only two tools for a configured external conversation. It does not register native sessions or change this IPC protocol.
+Use the same `teamup-mcp` process and tool catalog with every provider. A local owner can give the harness `TEAMUP_PROFILE` pointing to a private JSON file containing `socket_path` and `binding_key`, instead of setting those two values as environment variables. Reject mixed configuration. Only share this room-scoped installation grant with trusted local harnesses. Session metadata distinguishes agents under that grant. Existing native socket bindings never follow a desktop selection silently.
+
+The experimental `teamup_mcp.chat` entry point is retired. Move its callers to the standard launcher. Local send calls allow up to 60 seconds for authorization, delivery and receipt reconciliation. Retrying an ambiguous send requires the original request ID. See [room provider operations](communication.md#room-provider-operations).

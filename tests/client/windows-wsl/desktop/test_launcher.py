@@ -93,6 +93,7 @@ def test_desktop_launcher_reuses_client_through_private_socketpair():
                     "rooms": [],
                     "retired_sessions": [],
                     "directory_available": False,
+                    "expected_actor_supported": True,
                 }
             finally:
                 connection.close()

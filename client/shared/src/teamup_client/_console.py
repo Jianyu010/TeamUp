@@ -969,7 +969,8 @@ class ConsoleSession:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, loop, session, secret, loopback_host=None, **kwargs):
+    def __init__(self, *args, loop, session, secret, loopback_host=None, projection=None, **kwargs):
+        self._projection = projection
         self._loop = loop
         self._loopback_host = loopback_host
         self._session = session
@@ -1100,6 +1101,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"state": "unauthorized"})
             return
+        if self._projection is not None:
+            try:
+                params = self._params(target.query)
+            except ValueError:
+                self._json(400, {"state":"invalid_request"})
+                return
+            self._run(self._projection(target.path, params))
+            return
         if target.path == "/api/connection" and not target.query:
             if self._loopback_host is None or self._session.managed_connection is None:
                 self._json(404, {"state": "not_found"})
@@ -1177,6 +1186,9 @@ class Handler(BaseHTTPRequestHandler):
         self._run(operation)
 
     def do_POST(self):
+        if self._projection is not None:
+            self._json(403, {"state":"forbidden"})
+            return
         if not self._origin_allowed(write=True):
             self._json(403, {"state": "forbidden"})
             return
@@ -1707,6 +1719,7 @@ class Handler(BaseHTTPRequestHandler):
                     "unavailable": 503,
                 }.get(data.get("state"), 503)
                 if write
+                else 403 if self._projection is not None and data.get("state") == "unauthorized"
                 else 409 if data.get("state") == "member_identity_changed" or (desktop and data.get("state") == "sign_in_required") else 200
             )
             self._json(status, data)
@@ -1991,7 +2004,7 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None,
+    finish_update=None, projection=None,
 ):
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
@@ -2000,7 +2013,7 @@ async def serve_console(
         managed_connection=managed_connection, finish_update=finish_update,
     )
     handler = partial(
-        Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
+        Handler, loop=loop, session=session, projection=projection, secret=f"Bearer {token}".encode()
     )
     async with AsyncExitStack() as listeners:
         server = ThreadingHTTPServer(("127.0.0.1", port), handler)

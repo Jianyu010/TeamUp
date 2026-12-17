@@ -12,6 +12,7 @@ import httpx
 from . import _server_settings, chat
 from ._config import ConfigError
 from ._connection import TransportError
+from ._room_runtime import serve_room
 from .communication import ProviderError
 
 FORMS = [
@@ -53,20 +54,20 @@ async def handle(request: dict, ssh_program: Path) -> dict:
             async with chat.configured_chat(kind, values, probe=True):
                 pass
         return {"state": "ready"}
-    if form["mode"] == "chat" and op in ("read", "send"):
-        async with chat.configured_chat(kind, values) as mailbox:
+    if form["mode"] == "chat" and op == "serve":
+        async with chat.configured_chat(
+            kind, values, installation=request["installation"]
+        ) as mailbox:
             assert mailbox is not None
-            params = request["params"]
-            if op == "read":
-                return await mailbox.read(**params)
-            return await mailbox.send(**params)
+            await serve_room(mailbox, request)
+        return {"state": "closed"}
     raise ProviderError("invalid_request")
 
 
 def main():
     os.umask(0o077)
     try:
-        raw = sys.stdin.buffer.read(65537)
+        raw = sys.stdin.buffer.readline(65537)
         if len(raw) > 65536:
             raise ValueError
         result = asyncio.run(handle(json.loads(raw), Path(sys.argv[1])))

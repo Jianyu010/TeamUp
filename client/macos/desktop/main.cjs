@@ -101,9 +101,9 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
-  if (preparingUpdate || unconfirmedUpdate || settings.current.mode === "chat") return Promise.resolve(null);
+  if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
   if (!endpointPromise) {
-    const pending = prepareConsole();
+    const pending = settings.config ? prepareConsole() : settings.launch().then(parseConsoleEndpoint);
     endpointPromise = pending;
     pending.catch(() => resetEndpoint(pending));
   }
@@ -445,6 +445,7 @@ if (!app.requestSingleInstanceLock()) {
         {role: "windowMenu"},
       ]));
     }
+    app.on("before-quit", () => settings.stop());
     app.on("activate", showConsole);
     app.on("second-instance", showConsole);
     showConsole();

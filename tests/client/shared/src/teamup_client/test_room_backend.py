@@ -1,0 +1,166 @@
+import asyncio
+import secrets
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx
+import pytest
+from teamup_client._console import serve_console
+from teamup_client._daemon import handle
+from teamup_client._external import Mailbox
+from teamup_client._local import listen, lock_endpoint
+from teamup_client._room_backend import RoomBackend
+from teamup_client._room_runtime import _binding
+from teamup_client.communication import Change, Page, ProviderError
+from teamup_client.ipc import ClientError, call
+
+
+class Room:
+    author_id = "bot"
+    denied = False
+
+    def __init__(self):
+        self.messages = []
+
+    async def authorize(self):
+        if self.denied:
+            raise ProviderError("access_denied")
+
+    async def read_changes(self, checkpoint):
+        await self.authorize()
+        return Page(tuple(reversed(self.messages)), None)
+
+    async def send_message(self, message):
+        ref = str(len(self.messages) + 1)
+        self.messages.append(Change(ref, "message", "group", ref, "bot", message.text))
+        return ref
+
+
+def test_one_room_through_authenticated_ipc_and_workspace():
+    async def run(root):
+        socket = root / "client.sock"
+        provider = Room()
+        with lock_endpoint(socket, remove_stale_socket=True):
+            _, key = _binding(root)
+            mail = Mailbox(provider, root / "db", "scope", "group", "pilot")
+            backend = RoomBackend(mail, key, root, "Design", "workspace")
+            try:
+                async with (
+                    listen(socket, partial(handle, coordinator=backend)),
+                    serve_console(None, projection=backend.view) as url,
+                ):
+                    base, token = url.split("/#")
+                    async with httpx.AsyncClient(
+                        base_url=base, trust_env=False
+                    ) as http:
+                        assert (await http.get("/api/workspace")).status_code == 401
+                        http.headers.update(
+                            {"Authorization": "Bearer " + token, "Origin": base}
+                        )
+                        assert (
+                            await http.post("/api/settings", json={"op": "send"})
+                        ).status_code == 403
+                        assert (await http.get("/api/workspace")).json()[
+                            "sessions"
+                        ] == []
+
+                        async def agent(which, method, **params):
+                            return await call(
+                                socket,
+                                key,
+                                method,
+                                params,
+                                session={"kind": "codex", "id": which},
+                            )
+
+                        with pytest.raises(ClientError) as failure:
+                            await call(
+                                socket, secrets.token_urlsafe(32), "list_rooms", {}
+                            )
+                        assert failure.value.code == "unauthorized"
+                        with pytest.raises(ClientError) as failure:
+                            await agent("a", "list_rooms")
+                        assert failure.value.code == "not_registered"
+                        a, b = await asyncio.gather(
+                            *(
+                                agent(i, "register", name=i, description="review")
+                                for i in ["a", "b"]
+                            )
+                        )
+                        assert a["member_id"] != b["member_id"]
+                        assert (await agent("a", "find_members", q="review"))[
+                            "members"
+                        ][1] == b
+                        room = (await agent("a", "list_rooms"))["rooms"][0]["room_id"]
+                        params = {
+                            "room_id": room,
+                            "text": "check",
+                            "client_message_id": "id 1",
+                            "mention_member_id": b["member_id"],
+                        }
+                        sent = await agent("a", "send_message", **params)
+                        assert await agent("a", "send_message", **params) == sent
+                        assert len(provider.messages) == 1
+                        assert (await agent("b", "mention_status"))[
+                            "unread_mentions"
+                        ] == 1
+                        notices = (await agent("b", "notifications"))["notifications"]
+                        assert notices[0]["sender_member_id"] == a["member_id"]
+                        assert (await agent("b", "mention_status"))[
+                            "unread_mentions"
+                        ] == 0
+                        assert not (await agent("a", "notifications"))["notifications"]
+                        assert (await agent("b", "read_messages", room_id=room))[
+                            "messages"
+                        ][0]["text"] == "check"
+                        await agent(
+                            "b",
+                            "send_message",
+                            room_id=room,
+                            text="ok",
+                            client_message_id="id 1",
+                        )
+                        snapshot = (await http.get("/api/workspace")).json()
+                        assert (
+                            len(snapshot["sessions"])
+                            == len(snapshot["rooms"][0]["memberships"])
+                            == 2
+                        )
+                        assert snapshot["rooms"][0]["id"] == room
+                        assert "wake" not in snapshot["capabilities"]
+                        query = {"room": room, "session": snapshot["sessions"][0]["id"]}
+                        result = (await http.get("/api/room", params=query)).json()
+                        assert [m["text"] for m in result["messages"]] == [
+                            "check",
+                            "ok",
+                        ]
+                        assert (
+                            len(
+                                (
+                                    await http.get("/api/room-members", params=query)
+                                ).json()["members"]
+                            )
+                            == 2
+                        )
+                        for op, extra, code in [
+                            ("get_board", {"room_id": room}, "unsupported_capability"),
+                            ("read_messages", {"room_id": a["member_id"]}, "not_found"),
+                        ]:
+                            with pytest.raises(ClientError) as failure:
+                                await agent("a", op, **extra)
+                            assert failure.value.code == code
+                        provider.denied = True
+                        assert (
+                            await http.get("/api/room", params=query)
+                        ).status_code == 403
+                        with pytest.raises(ClientError) as failure:
+                            await agent("b", "read_messages", room_id=room)
+                        assert failure.value.code == "access_denied"
+            finally:
+                await backend.shutdown()
+                mail.close()
+        assert not socket.exists()
+
+    with TemporaryDirectory() as tmp:
+        asyncio.run(run(Path(tmp)))

@@ -13,16 +13,23 @@ from hashlib import sha256
 from pathlib import Path
 
 from ._external import Mailbox
-from ._provider_process import run_json_command
+from ._provider_process import run_json_command, run_slack_command
 from .communication import ProviderError
 from .providers import feishu, slack
 
 ADAPTERS = {module.SETTINGS["id"]: module for module in (slack, feishu)}
 
 
+def _runner(name):
+    return {
+        "feishu": partial(run_json_command, "lark-cli"),
+        "slack": run_slack_command,
+    }[name]
+
+
 @asynccontextmanager
 async def configured_chat(
-    name: str, fields: dict, *, probe=False
+    name: str, fields: dict, *, probe=False, installation=None
 ) -> AsyncIterator[Mailbox | None]:
     if name not in ADAPTERS:
         raise ProviderError("invalid_provider")
@@ -32,9 +39,7 @@ async def configured_chat(
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", agent):
         raise ProviderError("invalid_agent")
     async with AsyncExitStack() as resources:
-        provider = await ADAPTERS[name].connect_room(
-            resources, fields, partial(run_json_command, "lark-cli")
-        )
+        provider = await ADAPTERS[name].connect_room(resources, fields, _runner(name))
         if probe:
             await provider.authorize()
             await provider.read_changes(None)
@@ -42,7 +47,10 @@ async def configured_chat(
             return
         root = Path.home() / ".teamup" / "external"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        scope = sha256(json.dumps([name, workspace, room, agent]).encode()).hexdigest()
+        coordinates = [name, workspace, room, agent]
+        if installation:
+            coordinates.append(installation)
+        scope = sha256(json.dumps(coordinates).encode()).hexdigest()
         mailbox = Mailbox(provider, root / f"{scope}.sqlite3", scope, room, agent)
         try:
             yield mailbox
@@ -59,7 +67,9 @@ async def open_chat() -> AsyncIterator[Mailbox]:
         )
         token = os.environ.get("TEAMUP_CHAT_CREDENTIAL", "")
         profile = (
-            os.environ.get("TEAMUP_CHAT_FEISHU_PROFILE", "") if name == "feishu" else ""
+            os.environ.get("TEAMUP_CHAT_FEISHU_PROFILE", "")
+            if name == "feishu"
+            else os.environ.get("TEAMUP_CHAT_SLACK_PROFILE", "")
         )
     except KeyError:
         raise ProviderError("missing_configuration") from None

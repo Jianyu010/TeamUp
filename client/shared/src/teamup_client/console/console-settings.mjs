@@ -54,58 +54,7 @@ function report(error) {
   return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
 }
 
-function renderRoom(profile) {
-  const list = get("external-list"), status = get("external-status"), form = get("external-send");
-  const refresh = get("external-refresh"), target = get("external-target"), text = get("external-text");
-  let after = 0, retry;
-  get("external-room").hidden = false;
-  get("connection").textContent = "Manual inbox";
-  get("external-name").textContent = profile.name;
-  get("external-address").textContent = profile.fields.agent + " · " + profile.fields.room;
-  async function sync() {
-    refresh.disabled = true;
-    status.textContent = "Checking messages…";
-    try {
-      const result = await request("read", {id: profile.id, params: {after, limit: 50}});
-      for (const message of result.messages) {
-        const row = element("article");
-        row.append(element("strong", message.claimed_sender), element("small", message.provider_author),
-          element("p", message.text));
-        list.append(row);
-      }
-      after = result.after;
-      status.textContent = !list.childElementCount ? "No messages addressed to you yet." :
-        result.messages.length === 50 ? "Refresh to load more." : "Up to date";
-    } catch (error) {
-      if (!["rate_limited", "unavailable", "concurrent_read"].includes(error.message)) {
-        list.replaceChildren();
-        after = 0;
-      }
-      status.textContent = report(error);
-    } finally { refresh.disabled = false; }
-  }
-  refresh.onclick = sync;
-  form.onsubmit = async event => {
-    event.preventDefault();
-    const draft = JSON.stringify([target.value, text.value]);
-    if (retry?.draft !== draft) retry = {draft, id: crypto.randomUUID()};
-    const send = form.querySelector("button");
-    send.disabled = target.disabled = text.disabled = true;
-    status.textContent = "Sending…";
-    try {
-      await request("send", {id: profile.id, params: {
-        target: target.value, text: text.value, request_id: retry.id,
-      }});
-      status.textContent = "Sent to " + target.value + " in this conversation.";
-      text.value = "";
-      retry = undefined;
-    } catch (error) { status.textContent = report(error); }
-    finally { send.disabled = target.disabled = text.disabled = false; }
-  };
-  void sync();
-}
-
-export async function startSettings() {
+export function startSettings() {
   const trigger = get("open-settings"), panel = get("app-settings"), status = get("profile-status");
   const controls = get("profile-inputs"), actions = get("profile-actions"), form = get("profile-form");
   const host = get("host-actions"), profiles = get("profile-list"), add = get("add-profile");
@@ -163,6 +112,9 @@ export async function startSettings() {
     add.setAttribute("aria-pressed", String(!profile));
     get("profile-title").textContent = profile?.name ?? "Add connection";
     const active = profile && profile.id === data.active;
+    const grant = get("profile-grant");
+    grant.hidden = !(active && data.mcpProfile);
+    grant.querySelector("input").value = grant.hidden ? "" : data.mcpProfile;
     if (!data.providers.length) {
       get("profile-help").textContent = "Install or update the shared TeamUp Client runtime to manage connections.";
       if (profile && !active) actions.append(switchButton(profile));
@@ -237,9 +189,6 @@ export async function startSettings() {
         if (op === "forget" && !window.confirm("Forget the saved credentials for this connection?")) return;
         const result = await request(op);
         if (result.state === "forgotten") {
-          get("external-list").replaceChildren();
-          data = await request("list");
-          populate();
           showStatus("Saved credentials removed.");
         } else panel.close();
       })));
@@ -254,24 +203,13 @@ export async function startSettings() {
   panel.onclose = () => controls.replaceChildren();
   trigger.hidden = get("versions").hidden = false;
   get("setup-options").hidden = false;
-  const initial = request("list");
   function openSettings(adding) {
     panel.showModal();
-    if (data?.providers.length) populate(adding);
-    else void run(async () => {
-      data = await (data ? request("list") : initial.catch(() => request("list")));
+    void run(async () => {
+      data = await request("list");
       populate(adding);
     }, "Loading connections…");
   }
   get("setup-options").onclick = () => openSettings(true);
   trigger.onclick = () => openSettings(false);
-  try {
-    data = await initial;
-    const active = data.profiles.find(p => p.id === data.active);
-    if (active?.mode === "chat") {
-      renderRoom(active);
-      return true;
-    }
-  } catch { /* Older Clients still provide the native workspace. */ }
-  return false;
 }

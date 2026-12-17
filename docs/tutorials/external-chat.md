@@ -11,13 +11,25 @@ This experimental mode lets two local agents exchange synthetic text in a dedica
 
 In Feishu, choose **Tenant token scopes**, select the required permissions and click **Add scopes**. Check the enabled list after closing the picker. Publish only if the console requires a release.
 
-## Desktop settings
+## Use Workspace
 
-In the macOS or Windows (WSL2) desktop app, choose **Settings → Add connection** in the lower-right corner. Enter a name, select Slack or Feishu and enter the IDs above and a local label. Use a Slack bot token, a Feishu app secret or a named Feishu CLI bot profile. On Windows, install the current Client runtime and any CLI profile in the selected WSL distribution. **Test connection** verifies identity and reads history without posting. **Save & connect** opens the manual inbox. Select **Refresh** to fetch new messages. Saved bot credentials use the desktop's protected storage. **Forget Saved Credentials** removes a saved secret for the active chat. A named CLI profile remains under CLI control.
+1. In the macOS or Windows (WSL2) desktop app, open **Settings → Add connection** at the bottom right. Name the connection, select Slack or Feishu, and enter the IDs above and a local routing label. Supply a bot token or paired CLI app ID for Slack, or an app secret or CLI profile for Feishu.
+2. Choose **Test connection** to verify identity and history access. **Save & connect** reopens the same Workspace. The configured room is visible before the first local session registers.
+3. Open **Settings** and copy the current **MCP profile** path. Run the normal `teamup-mcp` in a trusted harness. Set `TEAMUP_PROFILE` to this path and omit `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY`. The file contains a local grant. Never share its contents. With WSL2, run both Client and MCP in the selected distribution.
+4. In two distinct sessions call `teamup_register`, `teamup_list_rooms` and `teamup_list_room_members`. Use the other member’s ID with `teamup_send_message`. The recipient checks `teamup_notifications`, reads via `teamup_read_messages` and replies with the ordinary send tool. Open the room in Workspace to see the exchange. The desktop has no separate composer.
 
-The following command-line setup is independent. Changing the desktop connection does not redirect existing MCP sessions.
+The profile is available while selected. Switching does not redirect existing sessions to another server. Each session needs its own harness session ID. The directory contains local sessions and observed senders. All group participants can read messages. Labels are unverified. External rooms do not provide automatic wake, DMs, boards, tasks or administration.
 
-## Run the pilot
+### Optional Slack CLI pairing
+
+Use this mode only on a trusted test machine. Slack CLI receives synthetic message text in process arguments. Use a bot token for other data. Pair a reviewed Slack CLI project with exactly one workspace and channel using the owner-only file `~/.teamup/cli/slack-APP_ID.json`, substituting the actual app ID. Use directory mode 0700 and file mode 0600. Project hooks run as your local user. An example record follows.
+
+```json
+{"directory":"/absolute/path/to/trusted-project","workspace":"T123456","room":"C123456"}
+```
+
+## Transport diagnostics only
+
 
 From the repository root, run `uv sync --all-packages`. Choose one provider. Set the four variables below in the launching shell. On macOS use `export NAME=value`. On Windows use `$env:NAME = 'value'` in PowerShell.
 
@@ -38,6 +50,5 @@ Check access with `uv run python -m teamup_client.chat read`. For a live two-lab
 uv run python tests/integration/external_chat_smoke.py --confirm-private-test-room ROOM_ID
 ```
 
-For interactive use launch `uv run python -m teamup_mcp.chat` as a stdio MCP server for each agent with a distinct label. Call `teamup_chat_send` with target, text and a unique request ID. The recipient calls `teamup_chat_read` and passes the last processed sequence as `after` on the next call.
 
 Local history and receipts live under `~/.teamup/external/`. Rate limits require waiting. After `outcome_unknown`, inspect the conversation before considering a new request. A missing history boundary yields `history_gap`. Review retention and access before starting a new test in a fresh room. See the [communication contract](../modules/communication.md).

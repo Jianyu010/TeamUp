@@ -89,7 +89,9 @@ test("credentials never appear in summaries or plaintext and cannot cross destin
   const raw = await readFile(join(directory,(await readdir(directory))[0]),"utf8");
   assert.ok(!raw.includes("fixture-secret"));
   assert.equal((await next.send({op:"send",id:"default"})).error,"invalid_request");
-  await next.send({op:"read",id:next.list.active,params:{}});
+  assert.equal((await next.send({op:"read",id:next.list.active,params:{}})).error,"invalid_request");
+  assert.equal((await next.send({op:"send",id:next.list.active,params:{}})).error,"invalid_request");
+  await next.send({...input,op:"test",id:next.list.active,fields:{room:"one"}});
   assert.equal(calls.at(-1).values.credential,"fixture-secret");
   await next.send({...input,op:"test",id:next.list.active,fields:{room:"two"}});
   assert.equal(calls.at(-1).values.credential,undefined);
@@ -111,4 +113,30 @@ test("generated backup names fit and avoid case-insensitive collisions", async t
   assert.equal(names.length, 4);
   assert.ok(names.every(value => value.length <= 64));
   assert.equal(new Set(names).size, names.length);
+});
+
+test("room connections launch a single scoped Client and never expose a manual send API", async t => {
+  const {EventEmitter} = require("node:events");
+  const {send, options, open} = await fixture(t);
+  await send({op:"save", name:"Room", provider:"chat-test", fields:{room:"one",credential:"fixture-secret"}});
+  const original = options.invoke;
+  let launches = 0, stopped = 0;
+  const child = new EventEmitter();
+  child.stdin = {end: () => stopped++};
+  options.invoke = async input => {
+    if (input.op !== "serve") return original(input);
+    assert.equal(input.values.credential, "fixture-secret");
+    launches++;
+    return {child, endpoint:"private-endpoint",profile:"/private/agent.json"};
+  };
+  const next = await open();
+  assert.deepEqual(await Promise.all([next.settings.launch(),next.settings.launch()]),["private-endpoint","private-endpoint"]);
+  const summary = await next.send({op:"list"});
+  assert.equal(summary.mcpProfile,"/private/agent.json");
+  assert.equal(launches,1);
+  assert.doesNotMatch(JSON.stringify(summary),/private-endpoint|fixture-secret/);
+  assert.equal((await next.send({op:"serve",id:summary.active})).error,"invalid_request");
+  await next.send({op:"select",id:"default"});
+  await new Promise(setImmediate);
+  assert.equal(stopped,1);
 });

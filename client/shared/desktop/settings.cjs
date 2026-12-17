@@ -12,11 +12,35 @@ const limit = 65536;
 
 function runHelper(command, request) {
   return new Promise((resolve, reject) => {
+    const persistent = request.op === "serve";
     const child = spawn(command[0], command.slice(1), {
-      windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: 115000,
+      windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: persistent ? 0 : 115000,
       env: {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
     });
     let result = "";
+    if (persistent) {
+      const timer = setTimeout(() => child.kill(), 30000);
+      child.once("close", () => clearTimeout(timer));
+      child.stdout.setEncoding("utf8").on("data", chunk => {
+        result += chunk;
+        if (result.length > 8192) return child.kill();
+        if (!result.includes("\n")) return;
+        clearTimeout(timer);
+        try {
+          const {endpoint, profile} = JSON.parse(result.split("\n")[0]);
+          if (!endpoint || !profile) throw new Error();
+          resolve({endpoint, profile, child});
+        } catch {
+          child.stdin.end();
+          reject(new Error("The Client could not open this connection."));
+        }
+      });
+      child.on("error", reject);
+      child.stdin.on("error", reject);
+      child.on("close", () => reject(new Error("Client stopped.")));
+      child.stdin.write(JSON.stringify(request) + "\n");
+      return;
+    }
     child.on("error", reject);
     child.stdin.on("error", reject);
     child.stdout.setEncoding("utf8").on("data", chunk => {
@@ -75,6 +99,32 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     return record.credential;
   }
 
+  let runtime;
+  let generation = 0;
+  function stop() {
+    generation++;
+    runtime?.then(({child}) => child.stdin.end(), () => {});
+    runtime = undefined;
+  }
+  async function launch() {
+    if (current.mode !== "chat" || switching) throw new Error("Invalid connection");
+    if (!runtime) {
+      const epoch = generation;
+      const pending = invoke({op:"serve", name:current.name, installation:current.installation ?? current.id,
+        provider:current.provider, values:{...current.fields, credential:unseal(current)}});
+      runtime = pending;
+      try {
+        const {child} = await pending;
+        if (epoch !== generation) throw new Error("Connection closed");
+        child.once("close", () => { if (runtime === pending) runtime = undefined; });
+      } catch (error) {
+        if (runtime === pending) runtime = undefined;
+        throw error;
+      }
+    }
+    return (await runtime).endpoint;
+  }
+
   async function apply(input) {
     if (switching) return {error: "switching"};
     const {op, id} = input;
@@ -89,20 +139,18 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
         (op !== "password" && op !== "forget"));
       if (current.mode === "chat" && current.secret) available.push("forget");
       return {providers: providers ?? [], profiles: [original, ...catalog.profiles].map(publicProfile),
-        active: current.id, actions: available};
+        active: current.id, actions: available, mcpProfile: await runtime?.then(r => r.profile, () => null)};
     }
     if (op === "forget" && current.mode === "chat" && current.secret) {
       const profiles = catalog.profiles.map(p => p === current ? {...p, secret: undefined} : p);
       await persist({...catalog, profiles});
       current = find(catalog.active);
+      stop();
+      setImmediate(restart);
       return {state: "forgotten"};
     }
     if (current.mode === "chat" && (op === "password" || op === "forget")) return {error:"invalid_request"};
     if (Object.hasOwn(actions, op)) return (await actions[op]()) ?? {state: "done"};
-    if ((op === "read" || op === "send") && current.mode === "chat" && id === current.id) {
-      return invoke({op, provider: current.provider, params: input.params,
-        values: {...current.fields, credential: unseal(current)}});
-    }
     let selected = find(id);
     let profiles = catalog.profiles;
     if (op === "test" || op === "save") {
@@ -122,6 +170,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       if (!name || name.length > 64 || [original,...profiles].some(p => p.id !== id &&
           p.name.toLowerCase() === name.toLowerCase())) return {error: "invalid_name"};
       const entry = {id: randomUUID(), name, provider: form.id, mode: form.mode, fields};
+      if (same) entry.installation = selected.installation ?? selected.id;
       if (secret) {
         if (!storage.isEncryptionAvailable() || (process.platform === "linux" && storage.getSelectedStorageBackend?.() === "basic_text"))
           return {error: "secure_storage_unavailable"};
@@ -153,6 +202,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     if (selected === current) return {state: "current"};
     await persist({profiles, active: selected.id});
     switching = true;
+    stop();
     setImmediate(restart);
     return {state: "switching"};
   }
@@ -176,7 +226,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     catch { return respond({error:input.op === "send" ? "outcome_unknown" : "unavailable"},503); }
   }
 
-  return {get current() { return publicProfile(current); }, config: current.config, handle};
+  return {launch, stop, get current() { return publicProfile(current); }, config: current.config, handle};
 }
 
 module.exports = {createSettings, runHelper};

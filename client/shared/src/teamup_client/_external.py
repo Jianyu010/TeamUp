@@ -1,4 +1,4 @@
-"""Durable manual delivery for one preconfigured external conversation."""
+"""Durable room history and delivery for one preconfigured external conversation."""
 
 import re
 import sqlite3
@@ -9,7 +9,8 @@ from uuid import NAMESPACE_URL, uuid5
 from .communication import HistoryRoom, ProviderError, TextMessage
 
 _LABEL = r"[A-Za-z0-9_-]{1,32}"
-_HEADER = re.compile(rf"\[TeamUp ({_LABEL}) -> ({_LABEL})\]\n(.+)", re.DOTALL)
+_TARGETS = rf"(?:\*|{_LABEL}(?:,{_LABEL}){{0,15}})"
+_HEADER = re.compile(rf"\[TeamUp ({_LABEL}) -> ({_TARGETS})\]\n(.+)", re.DOTALL)
 
 
 class Mailbox:
@@ -30,7 +31,10 @@ class Mailbox:
             CREATE TABLE IF NOT EXISTS incoming (
                 seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, body TEXT
             );
-            CREATE TABLE IF NOT EXISTS progress (
+            CREATE TABLE IF NOT EXISTS timeline (
+                seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, targets TEXT, body TEXT
+            );
+            CREATE TABLE IF NOT EXISTS timeline_progress (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1), ref TEXT NOT NULL
             );
         """)
@@ -39,9 +43,15 @@ class Mailbox:
         self.db.close()
 
     async def send(self, target: str, text: str, request_id: str) -> dict:
+        if not isinstance(target, str) or not re.fullmatch(_LABEL, target):
+            raise ProviderError("invalid_request")
+        return await self.post(self.agent, target, text, request_id)
+
+    async def post(self, sender: str, target: str, text: str, request_id: str) -> dict:
         if (
             not all(isinstance(v, str) for v in (target, text, request_id))
-            or not re.fullmatch(_LABEL, target)
+            or not re.fullmatch(_TARGETS, target)
+            or not re.fullmatch(_LABEL, sender)
             or not text.strip()
             or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", request_id)
             or len(text.encode()) > 3000
@@ -49,9 +59,10 @@ class Mailbox:
             or "<@" in text
         ):
             raise ProviderError("invalid_request")
-        wire = f"[TeamUp {self.agent} -> {target}]\n{text}"
+        wire = f"[TeamUp {sender} -> {target}]\n{text}"
         digest = sha256(wire.encode()).hexdigest()
-        key = str(uuid5(NAMESPACE_URL, f"{self.scope}/{request_id}"))
+        scope = self.scope if sender == self.agent else f"{self.scope}/{sender}"
+        key = str(uuid5(NAMESPACE_URL, f"{scope}/{request_id}"))
         await self.provider.authorize()
         with self.db:
             inserted = self.db.execute(
@@ -73,7 +84,12 @@ class Mailbox:
         except (ValueError, TypeError):
             raise ProviderError("outcome_unknown") from None
         except ProviderError as exc:
-            if exc.code in ("access_denied", "rate_limited", "invalid_request", "not_sent"):
+            if exc.code in (
+                "access_denied",
+                "rate_limited",
+                "invalid_request",
+                "not_sent",
+            ):
                 with self.db:
                     self.db.execute("DELETE FROM outgoing WHERE request=?", (key,))
             raise
@@ -84,7 +100,7 @@ class Mailbox:
         return {"message_id": receipt}
 
     def _head(self) -> str | None:
-        row = self.db.execute("SELECT ref FROM progress").fetchone()
+        row = self.db.execute("SELECT ref FROM timeline_progress").fetchone()
         return row[0] if row else None
 
     async def _sync(self) -> None:
@@ -103,9 +119,15 @@ class Mailbox:
                 if change.event_id == boundary:
                     break
                 parsed = _HEADER.fullmatch(change.text)
-                if parsed and parsed[2] == self.agent and change.author:
+                if parsed and change.author:
                     pending.append(
-                        (change.event_id, change.author, parsed[1], parsed[3])
+                        (
+                            change.event_id,
+                            change.author,
+                            parsed[1],
+                            parsed[2],
+                            parsed[3],
+                        )
                     )
             else:
                 cursor = page.continuation
@@ -124,10 +146,55 @@ class Mailbox:
             if self._head() != boundary:
                 raise ProviderError("concurrent_read")
             self.db.executemany(
-                "INSERT OR IGNORE INTO incoming(ref,author,label,body) VALUES(?,?,?,?)",
+                "INSERT OR IGNORE INTO timeline(ref,author,label,targets,body) VALUES(?,?,?,?,?)",
                 reversed(pending),
             )
-            self.db.execute("INSERT OR REPLACE INTO progress VALUES(1,?)", (newest,))
+            self.db.executemany(
+                "INSERT OR IGNORE INTO incoming(ref,author,label,body) VALUES(?,?,?,?)",
+                (
+                    (ref, author, label, body)
+                    for ref, author, label, targets, body in reversed(pending)
+                    if self.agent in targets.split(",")
+                ),
+            )
+            self.db.execute(
+                "INSERT OR REPLACE INTO timeline_progress VALUES(1,?)", (newest,)
+            )
+
+    async def synchronize(self) -> str:
+        await self.provider.authorize()
+        await self._sync()
+        return self.provider.author_id
+
+    def timeline(
+        self, *, after=0, before=None, limit=50, target=None, query="", ref=None
+    ):
+        where = ["seq>?", "instr(lower(body),lower(?))>0"]
+        args = [after, query]
+        if before is not None:
+            where.append("seq<?")
+            args.append(before)
+        if target is not None:
+            where.append("instr(','||targets||',', ','||?||',')>0")
+            args.append(target)
+        if ref is not None:
+            where.append("ref=?")
+            args.append(ref)
+        order = "DESC" if before is not None else "ASC"
+        sql = (
+            "SELECT seq, ref, author, label, targets, body FROM timeline WHERE "
+            + " AND ".join(where)
+            + " ORDER BY seq "
+            + order
+            + " LIMIT ?"
+        )
+        rows = self.db.execute(sql, [*args, limit]).fetchall()
+        return rows[::-1] if before is not None else rows
+
+    def speakers(self):
+        return self.db.execute(
+            "SELECT DISTINCT author,label FROM timeline ORDER BY author,label"
+        ).fetchall()
 
     async def read(self, after: int = 0, limit: int = 25) -> dict:
         if (
