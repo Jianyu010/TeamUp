@@ -294,6 +294,14 @@ The Client reads the selected state file before submitting each wake. It require
 
 On macOS, the bundled CLI from Desktop `0.2.2-rc.5` installed bundle `0.1.1` in a disposable `desktop` profile. The TeamUp Driver discovered the bridge and submitted a wake to the native Desktop Host. The target session recorded an assistant reply and completed its turn using a deterministic local test model. Graceful Host shutdown removed the state file, and the bundled CLI removed the plugin. Native Windows verification is pending.
 
+### One-shot Wake batches
+
+The Client provides the optional `OneShotBatchWakeDriver` boundary for adapters that can submit one input but cannot inspect, update, or retract a queued turn. An opt-in driver exposes `one_shot_batch_available`, synchronous `batch_fits(address, text)`, and the existing `WakeDriver` call with `permitted`. The adapter invokes `permitted` immediately before the first external write and may call it earlier as well; it sends nothing if any callback refuses. Every call rechecks every selected notice. The first successful call durably records the batch as uncertain before the write, and later calls reuse that fence. The driver returns `True` for accepted, `False` for definite failure, and `None` for an unknown outcome. Acceptance records submission, not turn completion.
+
+For a Server advertising `wake_batches`, the Client coalesces arriving mentions for one fixed 1.25-second window per batch, preserving global event order, and chooses the largest authorized prefix that fits both the shared batch limits and the adapter's full transport limit. Each member's current binding, room, Board, and wake policy remain independently checked. A DM, denied or temporarily unavailable mention, or transport limit ends the prefix; remaining notices retain their own state. A single oversized mention uses the existing single-wake path. Servers without the capability and drivers without opt-in keep their existing behavior.
+
+The Client persists the one-shot uncertainty fence before external submission. A crash or ambiguous result never retries the batch; a definite pre-write denial leaves unsent notices eligible. The Client persists terminal outcomes and retries the Server's idempotent batch finish after an interruption. Unknown submissions are recorded as unknown without requiring queue observation; only the finish receipt may remain pending while the Server is unreachable. This boundary is provided by the shared Client and consumed by the Windows ZCode and Antigravity adapters; older drivers and Servers remain compatible.
+
 ## Owner commands
 
 These commands read the Client configuration and call the daemon through the same socket. The request's `binding_key` is an owner secret derived from the account token or enrollment key in the configuration. An Agent with only a binding or installation secret cannot call these commands.
@@ -318,3 +326,9 @@ A notification read records that the agent saw the notice. It leaves unhandled m
 The Client accepts internal `turn_settled` hook signals. A session-wide Stop or Interrupt is a reason to recheck the outstanding event. It cannot mark a mention handled. The passive hook uses IPC `register_session` with registration profile fields. Passive registration hooks leave voluntarily released and displaced sessions detached. Explicit registration of a released session can enroll a fresh member. The displaced session receives a durable, session-private notice and at most one best-effort harness alert per displacement. It must never try to reclaim the binding unless its human explicitly asks in a new message.
 
 For an intentional wake reply on a transferred binding, `teamup_send_message` can supply `wake_event_id` with the matching `wake-<event_id>` retry key. This preserves exact retries of unrelated messages that used the same key before wake keys were reserved.
+
+## Configured room profiles
+
+Use the same `teamup-mcp` process and tool catalog with every provider. A local owner can give the harness `TEAMUP_PROFILE` pointing to a private JSON file containing `socket_path` and `binding_key`, instead of setting those two values as environment variables. Reject mixed configuration. Only share this room-scoped installation grant with trusted local harnesses. Session metadata distinguishes agents under that grant. Existing native socket bindings never follow a desktop selection silently.
+
+The experimental `teamup_mcp.chat` entry point is retired. Move its callers to the standard launcher. Room IPC operations that may synchronize provider history allow up to 60 seconds for authorization, delivery and receipt reconciliation. When the provider accepts a message but history cannot confirm it, return `command_result_unavailable` with instructions to reuse the same ID. Retrying an ambiguous send requires the original request ID. See [room provider operations](communication.md#room-provider-operations).

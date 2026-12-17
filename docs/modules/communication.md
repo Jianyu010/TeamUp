@@ -1,0 +1,80 @@
+# Client communication interfaces
+
+The shared Client consumes [communication.py](../../client/shared/src/teamup_client/communication.py) in process. The composition root supplies the native implementation from [providers/native.py](../../client/shared/src/teamup_client/providers/native.py). See the [architecture](../architecture/communication-backends.md) for the extension model. This extraction preserves the [MCP and IPC](mcp-client-v1.md) and [Server](client-server-v1.md) contracts.
+
+## Bound operations
+
+Each operation runs for one authorized reader or sender within one configured workspace. A provider binds credentials outside the message. Identifiers have meaning only in that scope. Never infer authorization from a display name, text, checkpoint or signal.
+
+| Interface | Caller and promise |
+| --- | --- |
+| `MessageSender` | The coordinator supplies a conversation, caller request ID, text and ordered target IDs. Preserve explicit addressing or reject before submission. The receipt type belongs to the consuming workflow. Acceptance alone proves neither delivery nor action. |
+| `ChangeReader` | The inbox consumer starts with no checkpoint, processes a page and passes its opaque continuation back to the same reader. An absent continuation ends this drain. Reading never acknowledges events. |
+| `ChangeWatcher` | An optional stream yields contact or change signals. Drain on connect and on change. On disconnect the supervisor rechecks the binding and drains again. A signal never carries message content or grants access. |
+| `Acknowledgments` | Only consumers with an explicit acknowledgment capability may advance remote delivery state. Submit ordered IDs after the applicable local handling succeeds. |
+
+## Native specialization
+
+- The coordinator validates the IPC request and captures the binding. The adapter submits through the existing durable room command service where configured. Only an explicit unsupported result before dispatch permits a direct send. Preserve the wake reply ID, request ID and native IPC response. Errors propagate unchanged. An unavailable direct response can mean an unknown outcome. Never switch paths on an error. The durable service owns retries and receipt reconciliation.
+- The adapter pages the authorized inbox by increasing event ID, starting at zero on each drain. A continuation is temporary. The Server retains unacknowledged events. Older servers may reject the room departure filter, in which case the reader retries without it. Every read and acknowledgment uses the revision-checked request supplied by the coordinator.
+- Changes distinguish ordinary messages, mentions, DMs and departures. The native reader validates directed message identity and departure room IDs. Ordinary events may provide partial metadata. System messages do not count toward catch-up. The Client stores directed notices and departures before acknowledgment. Ordinary messages can be acknowledged in batches. A missing event is already gone. A missing batch endpoint or changed board access falls back to individual authorization checks.
+- Every SSE line refreshes contact. Only a completed `inbox_changed` frame with data signals work. Closing the stream releases waiting consumers. Task reminders and room notices keep their own APIs.
+
+Native numeric identifiers, acknowledgment semantics and wake permissions apply only to the native workflow. Future history readers must document checkpoint lifetime, retention gaps and retry guarantees before use. The external pilot has a separate scope below.
+
+## Verification
+
+The native adapter, shared Client, MCP, boundary and contract suites passed on macOS arm64 with Python 3.12.13. The selected integration tests covered two-agent exchanges, offline delivery, polling, catch-up and wake permissions. Run from the repository root with the development environment installed. A short temporary directory keeps Unix socket paths within the macOS limit.
+
+```bash
+export PYTHONPATH="$PWD/client/shared/harnesses:$PWD/client/shared/src:$PWD/server/src:$PWD/plugin/mcp/src"
+.venv/bin/pytest -q --basetemp="$(mktemp -d /tmp/tuc.XXXXXX)/p" \
+  tests/client/shared tests/contract tests/test_boundaries.py tests/plugin/mcp \
+  tests/integration/{test_loop,test_catch_up_wake,test_poll_fallback,test_room_notice_wake,test_wake,test_wake_readiness}.py
+```
+
+This run does not establish native Windows behavior or live external provider compatibility.
+
+## External room pilot (#357 and #358)
+
+### Room provider operations
+
+A configured conversation is one room. The profile holds the room, workspace, bot credentials and local routing label. A local Client is the sole owner of the room projection. It accepts the same authenticated IPC envelope, session metadata and request validation as the native Client. The existing `teamup_client.chat` command is a transport diagnostic only.
+
+The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Other operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
+
+The room transcript contains TeamUp text envelopes. Each retains the provider author and source message reference, with an ascending local numeric ID for room history and mention cursors. The wire form is `[TeamUp sender -> target]` followed by a newline and text. An asterisk is a room post and commas separate multiple targets. All group participants can read the message. Unaddressed posts never cause automatic wake. There is no automatic binding takeover or automatic wake through external providers.
+
+Notification reads follow the [stateless cursor contract](mcp-client-v1.md#late-notices). Omitting `after` starts at zero on every backend. A read records only the individual notices returned for this routing label, independently of the requested cursor. A status check refreshes the source and validates the current bot identity before counting all unseen mentions. The same ordered limit of sixteen recipients applies across providers.
+
+The old diagnostic inbox retains its own rows and cursors. Its head covered addressed messages only and must never seed a room timeline. A new installation starts with a fresh provider scan. Content no longer available at the provider cannot be recovered as authorized room history.
+
+Only a successful authorized provider read may release cached history. Apply a complete scan and its high-water mark atomically. A missing boundary yields `history_gap`. Never return another conversation’s data. A request ID is scoped to the sender and conversation. Keep the original receipt after acceptance. Reject a changed intent and preserve ambiguous outcomes after a lost response. The bridge never automatically resends a potentially accepted message.
+
+## Live pilot evidence
+
+On 2026-12-16, the [external chat smoke test](../../tests/integration/external_chat_smoke.py) passed against Slack on macOS arm64 with Python 3.12.13. Slack CLI 4.16.0 supplied the test app's bot credentials at runtime. Two labels used separate local SQLite mailboxes in one private channel. The test observed the expected ping and reply through provider history, checked identical request retries against the saved receipts, then reopened each mailbox and read past the last delivered sequence. No duplicate was returned.
+
+On 2026-12-16, the same smoke test passed in a private Feishu group using a named bot profile with Lark CLI 1.0.101 on macOS arm64 and Python 3.12.13. Before adding the tenant scopes, posting and fetching a known message by ID worked while group history returned 230027. After the operator confirmed **Add scopes**, the published app listed both `im:message.group_msg` and `im:message.group_msg.include_bot:read` under the same version ID. History returned the earlier bot message. The two-label ping, reply, receipt replay and mailbox restart checks passed. This run did not isolate the second scope or exercise real-time event subscriptions.
+
+To reproduce, follow the [private room setup](../tutorials/external-chat.md) and run the opt-in smoke script with the dedicated room ID. This checks one bot installation on one machine. It does not test separate bot identities, Windows, automatic wake, model responses or the native TeamUp Server.
+
+### Feishu CLI profile
+
+As an alternative to a Feishu app secret, the operator can set `TEAMUP_CHAT_FEISHU_PROFILE` to an existing named Feishu CLI profile with a ready bot. Set exactly one credential source. The [external chat launcher](../../client/shared/src/teamup_client/chat.py) supplies a host process runner for the installed `lark-cli`. The Feishu adapter verifies profile, brand, app ID and bot readiness before use. It explicitly selects the bot identity for history and send. The profile, app and group are fixed outside the tools. No interactive login, user identity fallback or credential export is permitted.
+
+Both credential modes use the same wire format, scoped receipts and group history decoder. A send body goes to the CLI on standard input. A process timeout or malformed send result leaves an unknown outcome. An authorization error such as 230027 blocks reads, including local replay. The app needs the tenant permission `im:message.group_msg` for group history even if it can create a group and send to it.
+
+## Desktop provider settings (#359)
+
+The [Settings host](client-console.md#settings-and-connection-profiles-359) requests provider field descriptions and supplies one bounded configuration over a private pipe. Slack checks the workspace identity and channel history. Feishu checks a named bot profile or app secret and group history. Both tests read one page without creating a local cursor or posting. Neither check promises write permission. External rooms reuse the manual mailbox and its request IDs. No desktop selection changes an existing MCP binding.
+
+### Slack CLI installation
+
+An owner may pair a local Slack CLI project with one workspace, bot app and room using a private authorization file in `~/.teamup/cli/`. The renderer can reference the app ID only. The host resolves the trusted directory, verifies the pairing and directly invokes the installed Slack CLI for identity, history and posting. Never accept an executable or project directory from room content, IPC callers or Settings. Use exactly one credential source. The CLI owns authorization. Its API command accepts the message as a JSON argument, so use this mode only with synthetic test text on a trusted local machine. Prefer a bot token for other data.
+
+### Unified Client verification
+
+On 2026-12-17 on an Apple silicon Mac, two separate stdio MCP processes with distinct session metadata used the same trusted installation per provider. Both saw all 49 standard tools. Each registered, listed its configured room, sent an addressed synthetic ping or reply, repeated the send with the same ID, polled the other session’s notifications and read history. The authenticated Workspace showed two sessions and one room in each run. The macOS shell displayed the Feishu exchange and the Windows Electron shell running on macOS displayed the Slack exchange. This used one bot per provider and does not establish Windows OS, cross-machine or automatic wake behavior.
+
+To reproduce, follow the [Workspace setup](../tutorials/external-chat.md#use-workspace) with two sessions in a dedicated test room. Compare the message IDs after retries and reopen the room in Workspace. Run `pytest -q tests/client/shared/src/teamup_client/test_room_backend.py tests/plugin/mcp/test_external_chat.py` for isolated IPC, credential and Console checks.

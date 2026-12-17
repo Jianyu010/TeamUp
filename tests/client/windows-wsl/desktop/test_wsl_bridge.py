@@ -95,3 +95,13 @@ def test_bridge_rejects_relative_wsl_configuration_paths(tmp_path):
     assert completed.returncode == 1
     assert "absolute WSL paths" in completed.stderr
     assert completed.stdout == ""
+
+
+def test_settings_requires_provider_before_entering_runtime():
+    result = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE), "--settings", "--runtime", "/missing",
+         "--config", "/fixture", "--launcher", "/launcher", "--state-dir", "/state"],
+        check=False, text=True, capture_output=True, timeout=5,
+    )
+    assert result.returncode == 2
+    assert "--settings requires --ssh-provider" in result.stderr

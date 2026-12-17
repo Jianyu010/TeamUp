@@ -12,7 +12,13 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 4. 按 TeamUp 的 SSH 设置提示，填写运维人员提供的主机名或别名和 Server 端口。OpenSSH 会使用你现有的配置和凭证。如果 TeamUp 提示主机验证失败，请先向运维人员核对主机密钥，将其加入 OpenSSH 的信任配置，再重试。
 5. 使用 TeamUp 用户名和密码登录。勾选 **Remember me on this Mac** 可将登录凭证保存在 macOS 钥匙串中。关闭窗口后，Client 仍在运行。选择 **Connection → Disconnect** 可暂停 TeamUp 的连接，选择 **Connection → Reconnect** 可恢复。
 
-如需修改密码，请在 macOS 菜单栏选择 **TeamUp → Change Password…**。输入当前密码，再输入两次新密码（12–128 个字符，须与当前密码不同），然后选择 **Change Password**。所有设备上的账号都会退出登录，本机保存的登录凭证也会被清除。请用新密码重新登录。已注册的 Agent 会继续运行。
+如需修改密码，请在控制台右下角选择 **Settings → Change Password…**。输入当前密码，再输入两次新密码（12–128 个字符，须与当前密码不同），然后选择 **Change Password**。所有设备上的账号都会退出登录，本机保存的登录凭证也会被清除。请用新密码重新登录。已注册的 Agent 会继续运行。
+
+## 管理连接
+
+登录前后都可以点击控制台右下角的 **Settings**。选择 **Add connection**，填写名称，再选择 **SSH tunnel**、**HTTPS**、**Local HTTP**、**Feishu** 或 **Slack**。SSH 端口用于连接 OpenSSH，TeamUp 服务端口是远程主机上的监听端口。可以浏览选择私钥文件，留空则使用 OpenSSH 的默认配置。远程地址请用 HTTPS，Local HTTP 只接受本机回环地址。使用[外部群聊](external-chat.zh-CN.md)前，请先配置机器人和群组。
+
+**Test connection** 不会切换连接。**Save & connect** 会先验证连接，再用保存的配置重新打开桌面应用。选择 **Original TeamUp profile → Connect** 可返回原配置。已有智能体仍连接原来的 Client。下文命令使用原配置。
 
 ## 接入智能体
 
@@ -25,7 +31,7 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 如果使用 Codex，请运行同样的命令，并将安装 ID 换成 `codex-local`。请妥善保管生成的 `binding_key`。
 
-1. 选择 **TeamUp → Prepare for Update**，停止由应用管理的 Client。用纯文本编辑器打开 `~/.config/teamup/client.json`，将生成的条目追加到 `installs` 数组。如果配置中还没有 `installs` 字段，请创建数组，并把生成的条目放在第一项。保留原有字段和文件权限，仅允许当前用户访问。
+1. 选择 **Settings → Prepare for Update**，停止由应用管理的 Client。用纯文本编辑器打开 `~/.config/teamup/client.json`，将生成的条目追加到 `installs` 数组。如果配置中还没有 `installs` 字段，请创建数组，并把生成的条目放在第一项。保留原有字段和文件权限，仅允许当前用户访问。
 2. 打开 TeamUp，按提示登录。
 3. 在智能体工具中添加 stdio MCP 服务，命令设为 `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`。将 `TEAMUP_SOCKET` 设为 Client 配置中 `socket_path` 的绝对路径，将 `TEAMUP_BINDING_KEY` 设为生成的密钥。只在智能体工具的私有设置中保存这些值。 [Claude Code MCP 配置](https://code.claude.com/docs/en/mcp) · [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp)
 4. 请智能体调用 `teamup_register`，然后列出待批准的会话并批准对应会话。下面使用 Claude Code 的安装 ID。请将命令中的 `SESSION_ID` 替换为列出的会话 ID。
@@ -44,6 +50,6 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 ## 更新 TeamUp
 
-1. 如果控制台显示 **NEW**，打开它并选择 **Download update**，然后按前面的步骤校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **TeamUp → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。
+1. 如果控制台显示 **NEW**，打开它并选择 **Download update**，然后按前面的步骤校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **Settings → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它。
 2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。这样可以保留 SSH 设置、钥匙串中的登录条目和已批准的会话。
 3. 打开 TeamUp，重新连接智能体工具。检查 **TeamUp → About TeamUp** 和控制台底部的 Client 版本，并在 **Workspace** 中确认之前批准的会话仍在。临时签名更新后，应用可能失去读取原有钥匙串条目的权限。如果 TeamUp 要求登录，请重新登录。

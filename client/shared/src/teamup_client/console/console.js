@@ -1,3 +1,4 @@
+import {startSettings} from "/console-settings.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {
   OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
@@ -185,6 +186,21 @@ const maintenanceNotice = maintenanceNoticePanel({
   dialog: get("maintenance-notice-dialog"),
   dismiss: get("dismiss-maintenance-notice"),
 });
+
+function supports(capability) {
+  return !state.workspace.capabilities || state.workspace.capabilities.includes(capability);
+}
+
+function renderCapabilities() {
+  for (const [id, capability] of [
+    ["tasks-tab", "tasks"], ["focus-tab", "focused_rooms"], ["room-settings-btn", "room_settings"],
+    ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
+  ]) get(id).hidden = !supports(capability);
+  get("server-version").parentElement.hidden = !supports("server_version");
+  const note = get("workspace-capabilities");
+  note.textContent = state.workspace.capability_notice ?? "";
+  note.hidden = !note.textContent;
+}
 
 function activeRoom() {
   return state.workspace.rooms.find((room) => room.id === state.room);
@@ -847,6 +863,7 @@ function closeMovedSessionMenu() {
 }
 
 function openSessionMenu(event) {
+  if (!supports("retirement")) return;
   const trigger = event.target.closest("button[data-session]");
   if (!trigger || state.page !== "workspace" || stage.hidden) return;
   const session = sessionFor(trigger.dataset.session);
@@ -931,7 +948,7 @@ function renderWorkspace() {
     const name = namesBySession.get(session.id);
     name.view.title = name.label;
     const button = card(name.view, label);
-    if (session.state === "ready") {
+    if (session.state === "ready" && supports("retirement")) {
       button.classList.add("session-ready");
       button.dataset.label = name.label;
       button.setAttribute("aria-controls", sessionMenu.id);
@@ -1102,7 +1119,7 @@ function renderRoomHeader() {
   renderSessionChoices(focusChooser, joined, state.focusActor, "No available session");
   const membership = room.memberships.find((item) => item.session === state.reader);
   get("room-heading").textContent = displayName;
-  get("room-heading").hidden = Boolean(membership);
+  get("room-heading").hidden = Boolean(membership) && supports("board");
   // Keyed to current authority: the leader, or an acting deputy while the leader is away.
   get("archive-room").hidden = !roomAuthority(room);
   renderLeadershipHeader(get("room-leadership"), room, (id) =>
@@ -1114,11 +1131,11 @@ function renderRoomHeader() {
     membership_id: entry.membership_id,
   }));
   const preferredBoardSession = roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
-  boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
+  if (supports("board")) boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
     : "Room history starts when you join.";
-  get("room-preview").textContent = membership ? "" : (
+  get("room-preview").textContent = membership ? "" : !supports("board") ? "Register a session through TeamUp MCP to read this room." : (
     isPrivate
       ? "Invitation required. " + history
       : "Copy the room ID to join through your agent. " + history
@@ -1724,6 +1741,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     clearCachedViews();
   }
   state.workspace = snapshot;
+  renderCapabilities();
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();
   leadership.observe(snapshot);
@@ -1863,7 +1881,7 @@ function displaySignIn(reason) {
   signIn.hidden = false;
   stage.hidden = true;
   get("client-nav").hidden = true;
-  get("versions").hidden = true;
+  get("versions").hidden = !desktop;
   get("cached-view").hidden = true;
   get("back-to-workspace").hidden = !choosingSignIn;
   if (!choosingSignIn) forgetServerVersion();
@@ -2413,7 +2431,7 @@ window.addEventListener("resize", () => {
 });
 window.addEventListener("keydown", (event) => {
   if (sessionMenuTarget && event.key === "Tab") closeSessionMenu(true);
-  if (event.key !== "Escape" || get("maintenance-notice-dialog").open) return;
+  if (event.key !== "Escape" || get("app-settings").open || get("maintenance-notice-dialog").open) return;
   if (sessionMenuTarget) {
     event.preventDefault();
     closeSessionMenu(true);
@@ -2433,8 +2451,11 @@ window.addEventListener("keydown", (event) => {
 if (desktop) startDesktopUpdates();
 
 if (desktop || key) {
-  if (desktop) showConnection({connection: "connecting"});
-  refresh();
+  if (desktop) {
+    showConnection({connection: "connecting"});
+    startSettings();
+    refresh();
+  } else refresh();
 } else {
   setConnection("Open the URL printed by TeamUp Client", false);
   renderWorkspace();

@@ -3,7 +3,7 @@
 import sqlite3
 
 from ._bindings import Session
-from ._console_data import MAX_BEFORE
+from ._console_data import MAX_BEFORE, expected_actor, require_expected_actor
 from ._protocol import is_integer, is_string, is_uuid
 from ._upstream import unavailable
 from .ipc import ClientError
@@ -33,7 +33,18 @@ class SessionLifecycle:
             "server_generation": session.retirement_generation,
         }
 
+    def _require_expected_actor(self, session):
+        if expected_actor.get() is not None:
+            require_expected_actor(self.bindings.console_id(session.identity), session)
+            sessions = getattr(self.bindings, "sessions", None)
+            if sessions is not None:
+                current = sessions.get(session.identity)
+                pending = self.bindings.pending_retirements.get(session.identity)
+                if current is not session and not (current is None and pending and pending[0] is session):
+                    raise ClientError("member_identity_changed", "Local actor changed")
+
     async def _member_request(self, session, method, path, **kwargs):
+        self._require_expected_actor(session)
         binding = session.binding
         generation = session.retirement_generation
         try:
@@ -68,16 +79,29 @@ class SessionLifecycle:
             await self.authorize_legacy_archive(session.scope, member_id)
 
     async def sync_retirement(self, session):
-        if session.identity in self.bindings.retired:
+        if retired := self.bindings.retired.get(session.identity):
+            if expected_actor.get() is not None and (
+                not isinstance(retired.get("member_id"), str)
+                or retired["member_id"].lower() != session.member_id
+            ):
+                raise ClientError("member_identity_changed", "Local actor changed")
             return True
         pending = self.bindings.pending_retirements.get(session.identity)
         if pending is None:
             try:
                 receipt = await self._lookup_retirement(session)
-            except ClientError:
+            except ClientError as error:
+                if expected_actor.get() is not None and error.code == "member_identity_changed":
+                    raise
                 return False
         else:
-            _, receipt = pending
+            pending_session, receipt = pending
+            if expected_actor.get() is not None and (
+                pending_session is not session or not isinstance(receipt.get("member_id"), str)
+                or receipt["member_id"].lower() != session.member_id
+            ):
+                raise ClientError("member_identity_changed", "Local actor changed")
+        self._require_expected_actor(session)
         try:
             self.bindings.archive_session(session, receipt)
         except ClientError:
@@ -90,6 +114,7 @@ class SessionLifecycle:
     async def retire(self, session):
         async with session.retirement:
             try:
+                self._require_expected_actor(session)
                 return await self._retire_session(session)
             except sqlite3.Error:
                 raise unavailable() from None
@@ -100,6 +125,11 @@ class SessionLifecycle:
                 raise self.bindings.member_changed_error()
             return self.retirement_receipt(retired)
         if pending := self.bindings.pending_retirements.get(session.identity):
+            if expected_actor.get() is not None and (
+                pending[0] is not session or not isinstance(pending[1].get("member_id"), str)
+                or pending[1]["member_id"].lower() != session.member_id
+            ):
+                raise ClientError("member_identity_changed", "Local actor changed")
             return self.bindings.archive_session(session, pending[1])
         if session.retirement_generation is not None:
             try:
@@ -110,6 +140,7 @@ class SessionLifecycle:
                 if await self._read_retirement_generation(session) != session.retirement_generation:
                     raise ClientError("server_generation_changed", "The TeamUp Server has changed")
             else:
+                self._require_expected_actor(session)
                 return self.bindings.archive_session(session, receipt)
         else:
             await self._prepare_retirement(session)
@@ -121,6 +152,7 @@ class SessionLifecycle:
             **({"body": capture} if capture else {}),
         )
         await self._authorize_retirement_archive(session, receipt)
+        self._require_expected_actor(session)
         return self.bindings.archive_session(session, receipt)
 
     async def _prepare_retirement(self, session):
@@ -130,12 +162,19 @@ class SessionLifecycle:
             if exc.code == "member_retired" and session.identity in self.bindings.retired:
                 return
             raise
+        self._require_expected_actor(session)
         revision = session.revision
         generation = await self._read_retirement_generation(session)
+        self._require_expected_actor(session)
         self.bindings.require_binding(session, revision)
         if generation is None:
             return
         self.bindings.begin_retirement(session, generation)
+        # The retirement transition deliberately suspends this same binding and
+        # advances its revision. Carry that owner-authorized revision forward.
+        if expected_actor.get() is not None:
+            expected_actor.set((self.bindings.console_id(session.identity), session.member_id,
+                                session.revision, session.binding.member_token))
 
     async def _read_retirement_generation(self, session):
         try:
@@ -206,9 +245,20 @@ class SessionLifecycle:
         )
         if record is None:
             raise ClientError("not_found", "Unknown retired session")
+        from ._console_data import expected_actor
+        expected = expected_actor.get()
+        if expected is not None and (session_id, record["member_id"], None, None) != expected:
+            if not self.visible_retired(record):
+                raise ClientError("not_found", "Unknown retired session")
+            raise ClientError("member_identity_changed", "Local actor changed")
         if self.bindings.signed_in_console and record.get("owner_id") is None:
             # The cached inventory entry does not establish its current account owner.
             await self.authorize_legacy_archive(record["scope"], record["member_id"])
+        if expected is not None and not any(
+            self.bindings.console_id(identity) == session_id and row is record
+            for identity, row in self.bindings.retired.items()
+        ):
+            raise ClientError("member_identity_changed", "Local actor changed")
         if not self.visible_retired(record):
             raise ClientError("not_found", "Unknown retired session")
         page_size = 30

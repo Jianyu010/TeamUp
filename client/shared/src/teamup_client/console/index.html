@@ -28,12 +28,13 @@
     </header>
 
     <div class="console-notices">
+      <p id="workspace-capabilities" class="cached-view-status" hidden></p>
       <p id="connection-error" class="cached-view-status" role="status" hidden></p>
       <p id="maintenance-notice-banner" class="maintenance-notice-banner" role="status" hidden>
         <strong></strong> <span></span>
       </p>
       <div id="client-startup" class="cached-view-status" hidden>
-        <span role="status">TeamUp could not start the local Client. Check the Client installation and Server connection.</span>
+        <span role="status">TeamUp could not start the local Client. Open Settings to add a connection or check your Client installation.</span>
         <button id="client-startup-retry" type="button">Try again</button>
       </div>
       <p id="cached-view" class="cached-view-status" hidden>
@@ -48,6 +49,7 @@
         <label>SSH host or alias <input id="ssh-host" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="255" required></label>
         <label>Server port <input id="ssh-port" type="number" min="1" max="65535" value="8765" required></label>
         <button id="ssh-connect" type="submit">Connect</button>
+        <button type="button" id="setup-options" hidden>More connection options…</button>
         <p id="ssh-setup-status" role="status"></p>
       </form>
     </section>
@@ -316,8 +318,39 @@
       <span>Server <span id="server-version">Unknown</span></span>
       <p id="session-action-status" role="status"></p>
       <p id="login-preference-status" role="status" hidden></p>
+      <button type="button" id="open-settings" aria-haspopup="dialog" hidden>
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 2h4l.6 2.7 2 .9 2.4-1.4 2.8 3-1.5 2.3.8 2.1 2.1.5v3.3l-2.6.6-1.1 1.8 1.1 2.3-2.9 2.4-2.1-1.5-2 .6-.7 2.4H9.4l-.6-2.8-1.8-.9-2.3 1.1-2.5-2.9 1.4-2.2-.7-2-2.4-.7V10l2.8-.6.9-1.8-1.1-2.3L6 3l2.1 1.5 1.5-.5Z" transform="translate(1.4 .1) scale(.89)"/>
+          <circle cx="12" cy="12" r="3.5"/>
+        </svg>
+        Settings
+      </button>
     </footer>
   </main>
+  <dialog id="app-settings" class="session-dialog" aria-labelledby="app-settings-title">
+    <header><h2 id="app-settings-title">Settings</h2>
+      <button id="settings-close" type="button" aria-label="Close settings">×</button></header>
+    <div class="settings-layout">
+      <aside>
+        <h3>Connections</h3>
+        <div id="profile-list"></div>
+        <button type="button" id="add-profile">＋ Add connection</button>
+        <div id="host-actions"></div>
+      </aside>
+      <form id="profile-form" autocomplete="off">
+        <fieldset id="profile-fields">
+          <legend id="profile-title">Connection</legend>
+          <p class="muted" id="profile-help"></p>
+          <div id="profile-inputs"></div>
+          <div id="profile-actions"></div>
+        </fieldset>
+        <label id="profile-grant" hidden>TEAMUP_PROFILE · trusted local harnesses only
+          <input readonly aria-label="TEAMUP_PROFILE" spellcheck="false">
+        </label>
+        <p id="profile-status" role="status"></p>
+      </form>
+    </div>
+  </dialog>
   <div id="room-settings-backdrop" class="settings-backdrop" hidden></div>
   <aside id="room-settings-drawer" class="settings-drawer" role="dialog" aria-modal="true" aria-labelledby="room-settings-drawer-title" hidden>
     <header class="settings-drawer-header">

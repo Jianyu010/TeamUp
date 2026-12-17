@@ -83,12 +83,57 @@ for the installation command and runtime selection.
 
 Windows forwards the shared renderer's sign-in through the existing authenticated loopback `GET /api/login` and `POST /api/login` routes. It sends only the published username and password fields. The macOS Keychain preference is unavailable on Windows. Wake settings and room archive reads and actions use the same named console routes and authorization as the browser.
 
+## Native Windows desktop
+
+The native shell in `client/windows/native-desktop/` attaches to already running,
+authorized Windows Clients through `teamup-client console-endpoint --config PATH`
+and the published authenticated loopback Console API. It does not require WSL.
+The existing MCP-based Windows launcher remains available separately.
+
+The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
+read rediscovers `client.json` in that directory and its immediate, non-linked
+subdirectories. The selected Server transport is pinned for the window's lifetime;
+profiles for a different transport are not combined. A profile that is added or
+removed is reflected by the next successful five-second Console refresh, without
+restarting the app. Window focus requests a full refresh. Changes to approved
+sessions within a running Client also use its full Workspace read, rather than
+the macOS offline inventory cache. Registration and approval remain Client-owned.
+
+The main process merges room summaries by room ID and assigns opaque session IDs
+scoped to the source profile and member identity. It routes each read or mutation
+back to that exact Client and original session. A removed profile, changed
+transport, unavailable source, or replaced member identity cannot supply an old
+actor route. Before forwarding a mutation it rechecks the selected source's live
+Workspace. The Client and Server remain the authorization authorities; the
+projection does not grant room access or borrow another session's permission.
+Launch credentials and config paths stay in the main process. Unknown operations
+and requests from another renderer origin are rejected before any forwarding.
+
+The Client runtime provides the actor guard to the native Windows caller: Workspace advertises `expected_actor_supported: true`. For every session-scoped read and write, the shell sends `X-TeamUp-Expected-Member` with the member UUID captured in its actor route. The Client checks the expected member at the authoritative dispatch boundary and binds the operation to that identity, including coordinator commands. A mismatch returns HTTP 409 `member_identity_changed`; the operation is not dispatched under a replacement identity. A shell must fail closed when the capability is absent. Existing callers that omit the header retain their current behavior. Mutations are not blindly retried.
+
+The native shell requests each owner Workspace with `X-TeamUp-Native-Workspace: 1`. The Client observes the Server generation around the inventory and returns `room_history_epoch`; a missing generation or a generation change during the read makes the snapshot unavailable. The native projection combines each source profile identity and `room_history_epoch` into a stable opaque invalidation marker. A source epoch change, disappearance, or reconnection invalidates affected cached room views; delayed older snapshots cannot restore an earlier marker. The projection conveys invalidation and does not decide business authorization. The Client runtime is the provider and the native Windows shell is the affected caller.
+
+Each source inventory has a bounded read deadline, so an unavailable Client does
+not indefinitely delay other profiles. Failed sources appear unavailable and do
+not retain actor routes. An all-source failure clears those routes and reports
+unavailable; the visible Console retries. The native shell does not expose a
+combined login or wake-policy mutation. Sign in and approve sessions through each
+Client's existing owner interfaces before attaching.
+
+On Windows, room-pane reads can wait up to 60 seconds for authorized history,
+roster, Board, task, or archive data; the bridge and renderer allow 65 and 70
+seconds respectively. Other Console operations retain their deadlines. Upstream
+Windows GETs allow 30 seconds of read inactivity. A GET interrupted by a closed
+transport may retry once with the same credential and query after rechecking the
+transport gate. Mutations, timeouts, and Server authorization denials are not
+retried. A failed sync remains fail-closed under the [room sync contract](room-sync.md).
+
 ### Attachment to an active Client
 
-The provider is the Client runtime and the caller is the macOS launcher. The launcher can request a desktop Console from an active Client for the selected private profile, including a Client started with plain `teamup-client serve`. The running Client owns the Console and continues serving agent IPC, inboxes, and notifications throughout the attachment.
+The provider is the Client runtime and the callers are the macOS launcher and native Windows shell. The launcher can request a desktop Console from an active Client for the selected private profile, including a Client started with plain `teamup-client serve`. The running Client owns the Console and continues serving agent IPC, inboxes, and notifications throughout the attachment.
 
 - The owner-only `console_open` request uses the existing v1 envelope with `params: {"profile": "<canonical absolute config path>"}` and omits `session`. The Client verifies the same-user peer and existing owner credential, then compares the requested path with the canonical profile path it captured at startup. An invalid owner credential returns `unauthorized`. Invalid parameters or a profile mismatch return `invalid_request`. [Client Unix socket protocol](mcp-client-v1.md#unix-socket-protocol)
-- The successful result is `{"endpoint": "<desktop Console endpoint>"}` using the existing two-line desktop format. Concurrent and repeated requests to the same live Client reuse one desktop Console and credential. The Client closes the Console when it shuts down. Listener startup failure returns `unavailable` and can be retried. An already active Client supplies its current session to the Console. Existing workspace permissions, wake policy, and Server checks for Admin access continue to apply.
+- The successful result is `{"endpoint": "<desktop Console endpoint>"}` using the existing two-line desktop format on Unix. Windows returns the existing one-line authenticated loopback endpoint, without a Unix login socket or macOS offline grant. Concurrent and repeated requests to the same live Client reuse one Console and credential. The Client closes the Console when it shuts down. Listener startup failure returns `unavailable` and can be retried. An already active Client supplies its current session to the Console. Existing workspace permissions, wake policy, and Server checks for Admin access continue to apply.
 - The launcher calls `teamup-client console-endpoint --config PATH` through the installed runtime. This helper reads the private profile, derives the existing owner credential, calls `console_open`, and writes the endpoint only to a private pipe. The launcher validates the endpoint and checks that its Console is ready before passing it to Electron. When there is no active Client, the launcher keeps the existing startup and sign-in flow.
 - Current agent tools, the Server protocol, and older Clients keep their existing interfaces. If the owner command is unavailable in the installed runtime or the live Client lacks attachment support, the launcher reports that an upgrade is required. If a live Client rejects the profile or its Console is unavailable, the launcher reports the failure. In each case the launcher leaves that Client running.
 
@@ -112,7 +157,7 @@ An active signed-in macOS Workspace with a verified Server transport uses its ex
 
 ### Remember me on macOS
 
-The TeamUp.app sign-in form offers an unchecked **Remember me on this Mac** checkbox. On a successful sign-in requested by this form, the Electron main process can save the username, password and authenticated transport scope as an encrypted generic-password item in the current macOS user's Keychain, scoped to the local profile. A successful sign-in with the checkbox clear removes the saved item. The app menu's **Forget Saved Credentials** action removes it immediately. A sign-in already active in the running Client can continue until that Client exits.
+The TeamUp.app sign-in form offers an unchecked **Remember me on this Mac** checkbox. On a successful sign-in requested by this form, the Electron main process can save the username, password and authenticated transport scope as an encrypted generic-password item in the current macOS user's Keychain, scoped to the local profile. A successful sign-in with the checkbox clear removes the saved item. The **Settings → Forget Saved Credentials** action removes it immediately. A sign-in already active in the running Client can continue until that Client exits.
 
 On launch, TeamUp.app checks the private login socket for a pending sign-in and the configured Server transport. If a matching Keychain item exists, it submits the saved credentials in the background. It retries a private login response of HTTP 503 with state `unavailable` every two seconds for up to 35 seconds per cycle, including time spent on requests. The Console can start another cycle while it is showing an unexpired offline grant. Each attempt is bound to the original transport scope. Other responses end the cycle immediately. A rejected password is removed from Keychain. An eligible offline grant can stay in the same Keychain record until its deadline. The Console offers an explicit sign-in action while reauthentication is pending. A locked Keychain or a changed Server origin or socket falls back to the form. A Server that stays unavailable falls back to the form when saved access is unavailable. **Forget Saved Credentials** cancels automatic retries. A Keychain write error leaves successful online login active and reports that the requested Keychain change could not be completed. Stored secrets never return to the renderer and never appear in profile JSON, arguments, logs or browser storage.
 
@@ -331,6 +376,39 @@ The **Focused rooms** child form also supports private creation. Private parents
 
 ### Change Password on macOS (#355)
 
-**TeamUp → Change Password…** opens a modal above the Workspace. Electron checks confirmation locally and sends only `current_password` and `new_password` to private `POST /api/password` using the login socket and existing launch authorization. The signed-in desktop Client forwards these fields to the [account endpoint](account-login-v1.md#self-service-password-change-355) with its own enrollment bearer. The browser listener does not offer this action.
+**Settings → Change Password…** opens a modal above the Workspace. Electron checks confirmation locally and sends only `current_password` and `new_password` to private `POST /api/password` using the login socket and existing launch authorization. The signed-in desktop Client forwards these fields to the [account endpoint](account-login-v1.md#self-service-password-change-355) with its own enrollment bearer. The browser listener does not offer this action.
 
 Return 200 `ready` after success and end local Workspace access. Electron clears remembered credentials and prompts for sign-in. Use existing Console states for wrong credentials, invalid input, rate limiting, sign-in required and unavailability. Older Clients and Servers may lack the route. Never retry automatically or fall back to an administrator reset.
+
+## Settings and connection profiles (#359)
+
+The shared Console exposes Settings at the right end of the footer during setup, sign-in, outages and active use. Its Connections pane lists the original configuration and named profiles. Each provider declares the input fields, constraints and connection test for its own profile. The macOS and Windows desktop hosts supply the same local management interface. Host actions appear only when supported. The macOS password sheet, Keychain forget operation and packaged update shutdown retain their existing authorization checks and move into Settings. The Connection menu shortcuts for pause and resume remain available.
+
+### Local contract
+
+Only the desktop Console origin may use the desktop settings bridge. Requests are bounded JSON objects sent by POST to `/api/settings`, without a query string. The bridge supplies its own base configuration and host capabilities. Only explicit operations are accepted. No operation accepts an executable, arbitrary configuration path, upstream route or shell command from the renderer.
+
+| Operation | Input and result |
+| --- | --- |
+| `list` | Returns provider field descriptions, sanitized profile summaries, current selection and available host actions. |
+| `test` | Checks a draft using the chosen adapter. It does not publish a profile, change active credentials or send messages. |
+| `save` | Verifies a named draft before persisting and selecting it. An edit carries its previous profile ID. Changed destinations get a separate account and binding scope. |
+| `select` | Selects a saved ID. A switch opens a fresh view and preserves the previous profile. Native Clients keep serving their bindings. A room profile closes its scoped endpoint on deselection. A prior session cannot authorize the new destination. |
+| Provider messaging | The desktop settings endpoint rejects read and send. Messages belong to the authenticated Client IPC session. |
+| `password`, `forget`, `update`, `browse` | Invoke an advertised local host action. The key picker returns a path only. |
+
+A private profile store owns connection metadata and selection. The Client configuration owner alone publishes native Client files, each with a separate socket. Existing configuration files are never rewritten by the manager. Editing a destination must not transfer a login, offline grant, active receipt or binding to another host. A stale edit fails. A catalog that cannot be loaded stops startup with an error and remains untouched. A transient read failure, including an interrupted fetch or undecodable response, preserves the last confirmed transcript and cursor. Access denial clears them. An unreachable profile can be replaced from Settings. Store external credentials outside public profile data. Never return credentials, private key contents or raw network errors to the renderer. The profile and account are independent of reported connectivity.
+
+SSH accepts a host or alias, optional user, SSH port and identity file path, and the TeamUp loopback port. Missing optional fields preserve the user's OpenSSH configuration. Require noninteractive authentication and strict host verification. HTTPS uses certificate verification. HTTP is limited to loopback. External profiles support agent messaging through the shared tools without implying native membership, automatic wake or admin access.
+
+### Host and adapter boundary
+
+The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
+
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create` and a host-only `serve` operation. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client. An external profile starts a local Client with a profile-specific IPC listener and the same Console as a Server profile.
+
+### Shared workspace for room providers
+
+The desktop always opens Workspace. Provider selection is a composition decision. A host-owned child receives a single selected configuration over a private pipe. The pipe lifetime bounds access. Closing it stops that profile’s listeners. Forgetting an external secret ends the active connection. Only the host can supply provider credentials. The renderer receives profile metadata and the path of the local MCP connection file, never its contents.
+
+A room page accepts at most one of `before` or `after`, a bounded decimal cursor and a limit from 1 to 100. Invalid paging returns HTTP 400. The Client provides authenticated read-only Console views at the existing workspace, versions, team, room and room-members paths. The workspace may include `capabilities` listing supported operations. Omission retains the existing full native behavior. Controls for unsupported operations are unavailable. The renderer uses the existing session cards, room graph, transcript, roster and Team view. There is no separate provider inbox or manual send operation. Unverified sender labels have no authority over a local session. No native account, board, presence, tasks, archive or wake receipt is synthesized.

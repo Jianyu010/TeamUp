@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from teamup_client import _catch_up
 from teamup_client._binding_types import Lease
 from teamup_client._catch_up import (
     ATTACH_GRACE,
@@ -18,6 +19,7 @@ from teamup_client._catch_up import (
 )
 from teamup_client._config import Binding, owner_key
 from teamup_client._notices import open_store
+from teamup_client.communication import Signal
 from teamup_client.main import build_coordinator
 
 BINDING = Binding("binding", "member-token", "codex@mac", "session", harness="codex")
@@ -39,11 +41,13 @@ def room(index):
 @pytest.fixture(autouse=True)
 def shanghai(monkeypatch):
     """Prompt times use the local zone; pin one so the text is deterministic."""
-    monkeypatch.setenv("TZ", "Asia/Shanghai")
-    time.tzset()
-    yield
-    monkeypatch.undo()
-    time.tzset()
+    monkeypatch.setattr(
+        _catch_up, "time",
+        SimpleNamespace(
+            localtime=lambda at: datetime.fromtimestamp(at, ZoneInfo("Asia/Shanghai")).timetuple(),
+            strftime=time.strftime,
+        ),
+    )
 
 
 def config():
@@ -139,8 +143,11 @@ def scenario(tmp_path, body, *, prepare=None):
             server = Server()
             output = SimpleNamespace(emit=None)
             drivers = {}
+            async def show_notice(*_args):
+                raise AssertionError("Unexpected task reminder in catch-up fixture")
+            notifier = SimpleNamespace(show=show_notice)
             console = build_coordinator(
-                config(), server, store, output, None, drivers, signed_in_console=True,
+                config(), server, store, output, notifier, drivers, signed_in_console=True,
                 clock=lambda: harness.clock(),
             )
             assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
@@ -557,8 +564,10 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
         h.attach()
         await h.reconnect([], at=OFFLINE + 10)
         lines = asyncio.Queue()
+        stream_ready = asyncio.Event()
 
         async def stream():
+            stream_ready.set()
             while True:
                 yield await lines.get()
 
@@ -567,16 +576,18 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
         ))
         try:
             async with asyncio.timeout(2):
+                await stream_ready.wait()
                 while not h.contact.connected:
                     await asyncio.sleep(0)
             h.now = OFFLINE + 100
-            lines.put_nowait(": keepalive")
+            lines.put_nowait(Signal.CONTACT)
             async with asyncio.timeout(2):
                 while h.store.last_contact(h.session.scope) != OFFLINE + 100:
                     await asyncio.sleep(0.01)
         finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            cancelled = task.cancel()
+            result, = await asyncio.gather(task, return_exceptions=True)
+        assert cancelled and isinstance(result, asyncio.CancelledError), repr(result)
         return h
 
     h = scenario(tmp_path, body)

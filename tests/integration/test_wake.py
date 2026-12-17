@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import pytest
@@ -113,7 +113,7 @@ async def complete_denied(notifications, message_id):
 
 def harness_states(developer):
     path = developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         return dict(db.execute("SELECT message_id, harness_state FROM notices"))
 
 

@@ -11,6 +11,7 @@ and `BindingTransition` in `_binding_types`.
 from __future__ import annotations
 
 import asyncio
+import copy
 import sqlite3
 import time
 from collections.abc import Callable
@@ -48,6 +49,7 @@ from .ipc import ClientError
 from .wake_driver import (
     BatchWakeDriver,
     EditableBatchWakeDriver,
+    OneShotBatchWakeDriver,
     TrackedWakeDriver,
     WakeDriver,
     WakeObservation,
@@ -57,6 +59,7 @@ from .wake_driver import (
 if TYPE_CHECKING:
     from ._binding_types import DeliverySession
 
+ONE_SHOT_COALESCE_SECONDS = 1.25
 LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
@@ -810,7 +813,7 @@ class DeliveryManager:
     ) -> bool:
         assert target.lease is not None
         lease = target.lease
-        if slot.phase in ("submitted", "failed", "waiting", "reserving"):
+        if slot.phase in ("submitted", "failed", "waiting", "reserving", "unknown"):
             state = "waiting" if slot.phase == "reserving" else slot.phase
             await self._finish_batch(target, slot, state)
             return False
@@ -1143,6 +1146,52 @@ class DeliveryManager:
                     self._notices.seal_batch(dispatch_key, confirmed)
             return "in_flight"
 
+    async def _submit_one_shot_batch(
+        self, target: WakeTarget, driver: OneShotBatchWakeDriver, batch: WakeBatch, notices: list[dict]
+    ) -> str:
+        assert target.lease is not None
+        lease = target.lease
+        async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
+            if not self._batch_permitted(target, notices):
+                return "waiting"
+            slot = self._notices.begin_dispatch_slot(
+                lease.dispatch_key, target.scope, target.binding_epoch, "mention-batch",
+                batch.event_ids[0], True, (batch.event_ids, batch.digest),
+            )
+            if slot is None:
+                return "busy"
+            try:
+                await self._wake_batch_attempt(target, slot, "reserve")
+            except ClientError as exc:
+                if exc.code in ("not_found", "board_ack_required", "forbidden"):
+                    self._notices.clear_dispatch_slot(lease.dispatch_key, slot, "waiting")
+                    return "fallback"
+                if exc.code in ("wake_in_flight", "binding_changed"):
+                    self._notices.clear_dispatch_slot(lease.dispatch_key, slot, "waiting")
+                    return "busy"
+                raise
+            fenced = None
+            refused = False
+            def permitted() -> bool:
+                nonlocal fenced, refused
+                if not self._batch_permitted(target, notices):
+                    refused = True
+                    return False
+                if fenced is None:
+                    fenced = self._notices.mark_one_shot_unknown(lease.dispatch_key, slot)
+                return fenced is not None
+
+            if not permitted():
+                await self._finish_batch(target, slot, "waiting")
+                return "waiting"
+            accepted = await driver(lease.address, lease.token, batch.text, permitted=permitted)
+            assert fenced is not None
+            state = "unknown" if accepted is None else ("submitted" if accepted else "failed")
+            if refused:
+                state = "waiting" if accepted is False else "unknown"
+            await self._finish_batch(target, fenced, state)
+            return state
+
     def _batch_permitted(self, target: WakeTarget, notices: list[dict]) -> bool:
         if self._transport_ready is not None and not self._transport_ready():
             return False
@@ -1290,10 +1339,13 @@ class DeliveryManager:
                             state = "waiting"
                         else:
                             driver = self._drivers.get(target.lease.kind)
-                            if getattr(driver, "batch_tracking_available", False):
-                                state, _ = await self._hand_off(
+                            if (getattr(driver, "batch_tracking_available", False) or
+                                    getattr(driver, "one_shot_batch_available", False)):
+                                state, selected_ids = await self._hand_off(
                                     token, session, notice, following=pending[index + 1:]
                                 )
+                                if selected_ids:
+                                    dispatched = selected_ids
                             else:
                                 state, _ = await self._hand_off(token, session, notice)
                             if state == "in_flight":
@@ -1348,7 +1400,7 @@ class DeliveryManager:
     async def _hand_off(
         self, token: str, session: DeliverySession, notice: dict,
         *, following: list[dict] | None = None,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, tuple[int, ...] | None]:
         target = self._bindings.wake_target(session.identity)
         if target is None or not target.wake_connected or target.lease is None:
             return "waiting", None
@@ -1372,10 +1424,32 @@ class DeliveryManager:
             return "waiting", None
         if notice.get("kind") == "dm":
             return await self._hand_off_dm(target, session, driver, notice), None
+        one_shot = (following is not None and profile.get("wake_batches") is True
+                    and is_integer(profile.get("binding_epoch"), 1)
+                    and getattr(driver, "one_shot_batch_available", False))
+        if one_shot:
+            await asyncio.sleep(ONE_SHOT_COALESCE_SECONDS)
+            current = self._notices.undecided(target.scope, epoch=target.binding_epoch)
+            if not current or current[0]["event_id"] != notice["event_id"]:
+                session.harness_changed.set()
+                return "waiting", None
+            following = current[1:]
         state, mention = await self._prepare_mention(target, session, notice)
         if mention is None:
             return state, None
         handling_supported = is_integer(profile.get("binding_epoch"), 1)
+        if one_shot:
+            assert following is not None
+            batch, selected = await self._build_batch(
+                target, session, [notice, *following], first=mention,
+                one_shot=cast(OneShotBatchWakeDriver, driver),
+            )
+            if len(selected) > 1:
+                result = await self._submit_one_shot_batch(
+                    target, cast(OneShotBatchWakeDriver, driver), batch, selected,
+                )
+                if result != "fallback":
+                    return result, batch.event_ids if result in ("submitted", "unknown", "failed") else None
         if (
             following is not None and handling_supported and profile.get("wake_batches") is True
             and getattr(driver, "batch_tracking_available", False)
@@ -1452,12 +1526,23 @@ class DeliveryManager:
 
     async def _build_batch(
         self, target: WakeTarget, session: DeliverySession, notices: list[dict],
-        *, first: WakeMention | None = None,
+        *, first: WakeMention | None = None, one_shot: OneShotBatchWakeDriver | None = None,
     ) -> tuple[WakeBatch, list[dict]]:
         # Read small windows concurrently, then select in original event order.
-        builder = BatchBuilder()
-        if first is not None:
-            builder.append(first)
+        builder = BatchBuilder(ordered=one_shot is not None)
+        def append(mention: WakeMention) -> bool:
+            nonlocal builder
+            trial = copy.deepcopy(builder) if one_shot is not None else builder
+            if not trial.append(mention):
+                return False
+            if one_shot is not None:
+                assert target.lease is not None
+                if not one_shot.batch_fits(target.lease.address, trial.build().text):
+                    return False
+                builder = trial
+            return True
+        if first is not None and not append(first):
+            return builder.build(), []
         selected = notices[:1] if first is not None else []
         start = len(selected)
         while start < len(notices) and not builder.full:
@@ -1475,13 +1560,17 @@ class DeliveryManager:
                 if state == "waiting":
                     return builder.build(), selected
                 if mention is not None:
-                    if not builder.append(mention):
-                        break
+                    if not append(mention):
+                        return builder.build(), selected
                     selected.append(notice)
                 elif state == "not_allowed":
                     self._notices.set_harness_state(
                         target.scope, notice["event_id"], state, epoch=target.binding_epoch
                     )
+                    if one_shot is not None:
+                        return builder.build(), selected
+                elif one_shot is not None:
+                    return builder.build(), selected
             start += len(window)
         return builder.build(), selected
 
