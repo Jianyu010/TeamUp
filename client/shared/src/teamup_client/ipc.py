@@ -8,6 +8,24 @@ from pathlib import Path
 from ._local import LocalError, open_endpoint
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
+_HISTORY_OPERATIONS = frozenset(
+    {
+        "register",
+        "register_session",
+        "binding_status",
+        "find_members",
+        "list_rooms",
+        "list_joinable_rooms",
+        "list_room_members",
+        "send_message",
+        "read_messages",
+        "notifications",
+        "mention_status",
+        "turn_settled",
+        "search_room",
+    }
+)
+
 
 class ClientError(Exception):
     """A failed TeamUp Client call."""
@@ -69,7 +87,7 @@ async def call(
     path, request = _encode(socket_path, binding_key, method, params, session)
     try:
         response, _, writer = await _exchange(
-            path, request, timeout=60 if method == "send_message" else 15
+            path, request, timeout=60 if method in _HISTORY_OPERATIONS else 15
         )
         writer.close()
         with suppress(OSError):

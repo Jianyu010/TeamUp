@@ -258,3 +258,77 @@ def test_stateless_pages_and_exact_unread_counts_survive_restart(tmp_path):
             mail.close()
 
     asyncio.run(run())
+
+
+def test_post_receipt_survives_failed_history_and_retry(tmp_path):
+    class Delayed(Room):
+        async def send_message(self, message):
+            receipt = await super().send_message(message)
+            self.denied = True
+            return receipt
+
+    async def run():
+        room = Delayed()
+        key = secrets.token_urlsafe(32)
+        mail = Mailbox(room, tmp_path / "timeline", "scope", "group", "pilot")
+        backend = RoomBackend(mail, key, tmp_path, "Pilot", "workspace")
+        try:
+            await backend.execute(
+                key, "register", {"name": "Pilot", "description": "Check"}
+            )
+            params = {
+                "room_id": backend.room_id,
+                "client_message_id": "test",
+                "text": "once",
+            }
+            with pytest.raises(ClientError) as error:
+                await backend.execute(key, "send_message", params)
+            assert error.value.code == "command_result_unavailable"
+            room.denied = False
+            message = await backend.execute(key, "send_message", params)
+            assert message["provider_message_id"] == "1"
+            assert len(room.messages) == 1
+        finally:
+            await backend.shutdown()
+            mail.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("overlap_fails", [False, True])
+def test_confirmation_coalesces_success_and_recovers_transient_overlap(
+    tmp_path, overlap_fails
+):
+    class Overlap(Room):
+        calls = 0
+
+        async def read_changes(self, checkpoint):
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                if overlap_fails:
+                    raise ProviderError("unavailable")
+            return await super().read_changes(checkpoint)
+
+    async def run():
+        room = Overlap()
+        room.messages.append(
+            Change(
+                "ref", "message", "group", "ref", "bot", "[TeamUp pilot -> *]\nhello"
+            )
+        )
+        mail = Mailbox(room, tmp_path / "timeline", "scope", "group", "pilot")
+        backend = RoomBackend(mail, "key", tmp_path, "Pilot", "workspace")
+        try:
+            first = asyncio.create_task(backend._sync())
+            await asyncio.sleep(0)
+            results = await asyncio.gather(
+                first, backend._confirm("ref"), return_exceptions=True
+            )
+            assert results[1][1] == "ref"
+            assert room.calls == (2 if overlap_fails else 1)
+        finally:
+            await backend.shutdown()
+            mail.close()
+
+    asyncio.run(run())

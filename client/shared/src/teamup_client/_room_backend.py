@@ -78,10 +78,8 @@ class RoomBackend:
             )
         return members
 
-    async def _sync(self, *, fresh=False):
+    async def _sync(self):
         # Share only overlapping provider reads. No access decision survives the request.
-        if fresh and self.pending:
-            await asyncio.shield(self.pending)
         if not self.pending or self.pending.done():
             self.pending = asyncio.create_task(self._load())
             # A disconnected HTTP caller may leave the shared read without a waiter.
@@ -100,6 +98,30 @@ class RoomBackend:
             ) from None
         finally:
             self.pending = None
+
+    async def _confirm(self, ref):
+        """The post was accepted. Only retry a read, never the post."""
+        try:
+            rows = self.mail.timeline(ref=ref)
+            if not rows and self.pending:
+                try:
+                    await self._sync()
+                except ClientError as error:
+                    if error.code != "unavailable":
+                        raise
+                else:
+                    rows = self.mail.timeline(ref=ref)
+            if not rows:
+                await self._sync()
+                rows = self.mail.timeline(ref=ref)
+            if rows:
+                return rows[0]
+        except (ClientError, sqlite3.Error, OSError, ValueError, TypeError):
+            pass
+        raise ClientError(
+            "command_result_unavailable",
+            "Accepted. Retry with the same client_message_id for history.",
+        )
 
     def _check(self, key):
         if not hmac.compare_digest(key.encode(), self.key.encode()):
@@ -254,20 +276,13 @@ class RoomBackend:
                     params["text"],
                     key_hash,
                 )
-                if not self.mail.timeline(ref=receipt["message_id"]):
-                    await self._sync(fresh=True)
             except ProviderError as error:
                 raise ClientError(
                     error.code, "Could not confirm the room message."
                 ) from None
-            rows = self.mail.timeline(ref=receipt["message_id"])
-            if not rows:
-                raise ClientError(
-                    "command_result_unavailable",
-                    "Accepted. Retry with the same client_message_id for history.",
-                )
+            row = await self._confirm(receipt["message_id"])
             return {
-                **self._message(rows[0], members),
+                **self._message(row, members),
                 "client_message_id": params["client_message_id"],
             }
         if method == "notifications":
