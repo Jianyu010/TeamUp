@@ -15,6 +15,8 @@ from mcp.client.stdio import stdio_client
 
 from tests._source import CLIENT_PYTHONPATH, ROOT
 
+WINDOWS_ENDPOINT = sys.platform == "win32"
+
 # Stands in for osascript: records each desktop notice instead of showing it.
 RECORDER = (
     "import json, sys, time\n"
@@ -58,7 +60,7 @@ def endpoint_snapshot(path):
 
 
 def client_is_ready(path, child=None):
-    if sys.platform != "win32":
+    if not WINDOWS_ENDPOINT:
         return path.is_socket()
     try:
         contents = endpoint_snapshot(path)
@@ -73,7 +75,7 @@ def client_is_ready(path, child=None):
 @contextmanager
 def process(module, source, args, log, env=None):
     previous_endpoint = None
-    if sys.platform == "win32" and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
+    if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
         config = Path(args[args.index("--config") + 1])
         endpoint = Path(json.loads(config.read_text(encoding="utf-8"))["socket_path"])
         previous_endpoint = endpoint_snapshot(endpoint)

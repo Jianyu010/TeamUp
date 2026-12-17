@@ -1,11 +1,9 @@
 import json
 import socket
 import sqlite3
-import sys
 from contextlib import closing
 from types import SimpleNamespace
 
-import pytest
 from test_codex_registration import create_workspace_escape
 from test_codex_wake import CodexDeveloper
 from test_loop import client_is_ready, process
@@ -36,8 +34,8 @@ def test_workspace_escape_handles_special_characters(tmp_path):
     assert escape.resolve() == outside.resolve()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows endpoint record")
 def test_launch_ignores_stale_endpoint_before_start(tmp_path, monkeypatch):
+    monkeypatch.setattr("test_loop.WINDOWS_ENDPOINT", True)
     endpoint = tmp_path / "client.sock"
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
