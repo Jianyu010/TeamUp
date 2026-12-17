@@ -201,7 +201,7 @@ class Workspaces {
         if (typeof session.id !== 'string' || activeCounts.get(session.id) !== 1) continue;
         const id = identifier(profile, session.id, session.member_id ?? '');
         localIds.set(session.id, id);
-        routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, supported:snapshot.expected_actor_supported === true, ready:session.state === 'ready', memberships:new Map(), retired:false});
+        routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, memberships:new Map(), retired:false});
         sessions.push({...session,id});
       }
       const retiredCounts = new Map();
@@ -209,7 +209,7 @@ class Workspaces {
       for (const entry of snapshot.retired_sessions ?? []) {
         if (typeof entry.id !== 'string' || retiredCounts.get(entry.id) !== 1) continue;
         const id = identifier(profile, entry.id, entry.member_id ?? '', true);
-        routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,supported:snapshot.expected_actor_supported === true,ready:true,memberships:new Map(),retired:true});
+        routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,memberships:new Map(),retired:true});
         retired.push({...entry,id});
       }
       const membershipIndex = indexMemberships(snapshot);
