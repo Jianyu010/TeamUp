@@ -2,6 +2,25 @@
 
 This page defines the interface shared by the nightly scenarios, performance benchmarks, weekly agent end-to-end tests, dashboards, and release scripts. Update this contract before changing a field, path, or command used by any of them.
 
+## External CI admission
+
+The base repository owns admission. Applying `ci/accepted` as admin or
+maintainer to an open fork PR targeting main grants up to eight CI runs
+(including the initial run) over seven days for that PR, author, fork,
+branch and exact file set. The trusted label event records a digest in a
+bot commit status. A bot comment points to the original revision. Recheck
+the actor's live role, the latest label event and the digest before each
+approval. A hold pauses new approvals. Removing the label revokes future
+approvals. Reapply after a scope change, retarget, reopen or expiration.
+
+Only the current native pull_request run of pr.yml for the approved head
+and current base can be approved. Validate its workflow identity and
+unchanged workflow tree. Refuse ambiguous, oversized, sensitive or incomplete
+diffs. Never execute a fork checkout in the controller. GitHub runs admitted
+jobs on hosted runners under fork restrictions. A revocation cannot recall
+a run already approved. The merge worker still requires a fresh maintainer
+decision via ready. Existing manual workflow approvals remain available.
+
 ## Directory layout
 
 ```text
