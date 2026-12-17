@@ -1,5 +1,6 @@
 import asyncio
 import re
+import sys
 from collections.abc import Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
 from secrets import token_urlsafe
@@ -121,6 +122,7 @@ class WorkspaceRenewal:
 
 REQUEST_POOL_COUNT = 8
 REQUEST_KEEPALIVE_CONNECTIONS = 256
+SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
 
 
 @asynccontextmanager
@@ -227,20 +229,27 @@ class Upstream:
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         client = self._request_clients[hash(token) % len(self._request_clients)]
-        try:
-            response = await client.request(
-                method,
-                f"/v1{path}",
-                headers=headers,
-                params=query,
-                json=body,
-            )
-        except httpx.HTTPError:
-            raise unavailable() from None
-        except RuntimeError:
-            if not client.is_closed:
-                raise
-            raise unavailable() from None
+        options = (
+            {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS)}
+            if method == "GET" and SERVER_READ_SECONDS != 10 else {}
+        )
+        for attempt in range(2):
+            self._require_transport()
+            try:
+                response = await client.request(
+                    method, f"/v1{path}", headers=headers, params=query, json=body,
+                    **options,
+                )
+                break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError):
+                if method != "GET" or attempt:
+                    raise unavailable() from None
+            except httpx.HTTPError:
+                raise unavailable() from None
+            except RuntimeError:
+                if not client.is_closed:
+                    raise
+                raise unavailable() from None
         if response.status_code == 404:
             if method == "GET" and path == "/version":
                 return {}  # Older Servers have no build metadata endpoint.

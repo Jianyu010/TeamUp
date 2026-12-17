@@ -2,9 +2,11 @@
 
 import asyncio
 import re
+import sys
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
@@ -22,6 +24,16 @@ from ._room_sync import (
 from ._upstream import Request, unavailable
 from .ipc import ClientError
 
+expected_actor = ContextVar("console_expected_actor", default=None)
+
+
+def require_expected_actor(session_id, session):
+    expected = expected_actor.get()
+    if expected is not None and (
+        session_id, session.member_id, session.revision, session.binding.member_token
+    ) != expected:
+        raise ClientError("member_identity_changed", "Local actor changed")
+
 PAGE = 30
 ROOM_PAGE_LIMIT = 100
 HISTORY_DIRECTORIES = 8
@@ -29,7 +41,7 @@ TASK_OBSERVATION_SECONDS = 2
 TASK_OBSERVATION_PAGES = 2
 DIRECTORY_OBSERVATION_SECONDS = 3
 PRESENCE_OBSERVATION_SECONDS = 2
-VERSION_OBSERVATION_SECONDS = 2
+VERSION_OBSERVATION_SECONDS = 10 if sys.platform == "win32" else 2
 # Task-read failures that legitimately exclude a reader from the room task union: it
 # must acknowledge the Board first, or it is not (or no longer) a member of the room.
 _TASK_UNION_EXCLUDED = frozenset(
@@ -265,6 +277,7 @@ class ConsoleSession:
     label: str
     token: str = field(repr=False)
     revision: int = 0
+    member_id: str | None = None
 
 
 class SessionLifecycle(Protocol):
@@ -372,6 +385,17 @@ class ConsoleReader:
     def invalidate_room_preview(self, identity: str, room_id: str) -> None:
         if self._room_sync is not None:
             self._room_sync.invalidate_reader(identity, room_id)
+
+    def native_generation_sessions(self) -> tuple[ConsoleSession, ...]:
+        return tuple(self._sessions())
+
+    async def native_server_generation(self, session: ConsoleSession) -> str | None:
+        async def read(path, query):
+            return await self._read(session, path, query)
+
+        generation = await room_sync_generation(read)
+        self._record_server_generation("", generation)
+        return generation
 
     async def room_preview_generation(self, identity: str, room_id: str) -> str | None:
         session = self._current(identity)
@@ -491,7 +515,13 @@ class ConsoleReader:
         }
 
     def _current(self, identity: str) -> ConsoleSession | None:
-        return next((item for item in self._sessions() if item.id == identity), None)
+        session = next((item for item in self._sessions() if item.id == identity), None)
+        expected = expected_actor.get()
+        if expected is not None and identity == expected[0] and (
+            session is None or (session.member_id, session.revision, session.token) != expected[1:]
+        ):
+            raise ClientError("member_identity_changed", "Local actor changed")
+        return session
 
     def _read_interrupted(self, identity: str, revision: int | None) -> bool:
         interrupted = getattr(self._lifecycle, "console_read_interrupted", None)
@@ -788,7 +818,7 @@ class ConsoleReader:
         return {**workspace, "sessions": sessions}
 
     async def live_workspace(self, *, directory_deadline: float | None = None) -> dict:
-        return self.workspace_with_wake_status(await self.workspace(directory_deadline=directory_deadline))
+        return {**self.workspace_with_wake_status(await self.workspace(directory_deadline=directory_deadline)), "expected_actor_supported": True}
 
     async def session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None

@@ -1957,6 +1957,7 @@ class BindingManager:
                 identity[1],
                 session.binding.member_token,
                 session.revision,
+                session.member_id,
             )
             for identity, session in sorted(self.sessions.items())
             if session.identity_ready.is_set()

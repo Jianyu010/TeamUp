@@ -6,7 +6,10 @@ import hmac
 import json
 import re
 import secrets
+import socket
+import socketserver
 import sqlite3
+import sys
 import threading
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
@@ -15,12 +18,13 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-try:
-    from socketserver import ThreadingUnixStreamServer
-except ImportError:  # pragma: no cover - Windows lacks AF_UNIX stream server in socketserver
-    ThreadingUnixStreamServer = None  # type: ignore[assignment,misc]
+if TYPE_CHECKING:
+    from socketserver import BaseServer as ThreadingUnixStreamServer
+else:
+    ThreadingUnixStreamServer = getattr(socketserver, "ThreadingUnixStreamServer", None)
 
 from ._config import ConfigError
 from ._console_cache import OFFLINE_VIEWS, ChatScope
@@ -28,6 +32,7 @@ from ._console_data import (
     MAX_BEFORE,
     ROOM_PAGE_LIMIT,
     ConsoleReader,
+    expected_actor,
     installed_client_version,
 )
 from ._console_previews import (
@@ -40,7 +45,15 @@ from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
 from .ipc import ClientError
 
+NATIVE_GENERATION_PROBE_SECONDS = 3
+NATIVE_GENERATION_TOTAL_SECONDS = 6
+REJECT_DRAIN_SECONDS = 1
 CONSOLE_REQUEST_SECONDS = 18
+ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
+ROOM_READ_PATHS = {
+    "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
+    "/api/task-events", "/api/room-archive",
+}
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
 WORKSPACE_INVENTORY_SECONDS = 30
@@ -105,6 +118,10 @@ class ConsoleSession:
         self._authority_epoch = 0
         self._scope_revision = 0
         self._history_epoch = secrets.token_hex(16)
+        self._native_generation = None
+        self._native_generation_seen = False
+        self._native_generation_cursor = 0
+        self._native_workspace_lock = asyncio.Lock()
         self._needs_reauthentication = False
         self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
         self._sync = None
@@ -282,6 +299,7 @@ class ConsoleSession:
             "authority": resolved_authority,
             "workspace_poll_supported": True,
             "room_previews_supported": True,
+            "expected_actor_supported": True,
             "room_history_epoch": self._history_epoch,
         }
         if admission is not None:
@@ -774,6 +792,56 @@ class ConsoleSession:
             after, inventory_current=self.reader.workspace_revision() == self._preview_workspace_revision,
         )
 
+    def _invalidate_native_generation(self):
+        if self._native_generation_seen:
+            self._history_epoch = secrets.token_hex(16)
+            self._native_generation_seen = False
+            self._native_generation = None
+
+    async def native_workspace(self, reader, deadline):
+        async with self._native_workspace_lock:
+            selected = None
+            generation = None
+            sessions = reader.native_generation_sessions()
+            if sessions:
+                start = self._native_generation_cursor % len(sessions)
+                probe_deadline = min(deadline, asyncio.get_running_loop().time() + NATIVE_GENERATION_TOTAL_SECONDS)
+                for offset in range(len(sessions)):
+                    remaining = probe_deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    index = (start + offset) % len(sessions)
+                    session = sessions[index]
+                    self._native_generation_cursor = (index + 1) % len(sessions)
+                    try:
+                        async with asyncio.timeout(min(NATIVE_GENERATION_PROBE_SECONDS, remaining)):
+                            observed = await reader.native_server_generation(session)
+                    except (ClientError, OSError, TimeoutError):
+                        continue
+                    if observed is not None:
+                        selected, generation = session, observed
+                        self._native_generation_cursor = index
+                        break
+            if selected is None or (self._native_generation_seen and generation != self._native_generation):
+                self._invalidate_native_generation()
+            snapshot = await reader.live_workspace(directory_deadline=deadline)
+            joined = any(room.get("memberships") for room in snapshot.get("rooms", []))
+            if selected is None:
+                return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
+            try:
+                async with asyncio.timeout_at(deadline):
+                    if await reader.native_server_generation(selected) != generation:
+                        self._invalidate_native_generation()
+                        return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
+            except (ClientError, OSError, TimeoutError):
+                self._invalidate_native_generation()
+                return {"state": "unavailable"} if joined else {**snapshot, "room_history_epoch": self._history_epoch}
+            if self._native_generation_seen and generation != self._native_generation:
+                self._history_epoch = secrets.token_hex(16)
+            self._native_generation = generation
+            self._native_generation_seen = True
+            return {**snapshot, "room_history_epoch": self._history_epoch}
+
     async def maintenance_notice(self, reader):
         if reader is None or reader is not self.reader:
             return self._signed_out()
@@ -907,7 +975,16 @@ class Handler(BaseHTTPRequestHandler):
         self._session = session
         self._reader = session.reader
         self._secret = secret
+        self._body_consumed = False
+        self._body_bytes_read = 0
+        self._rejected_body_incomplete = False
         super().__init__(*args, **kwargs)
+
+    def handle_one_request(self):
+        self._body_consumed = False
+        self._body_bytes_read = 0
+        self._rejected_body_incomplete = False
+        super().handle_one_request()
 
     def log_message(self, *_args):
         pass
@@ -920,6 +997,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if self._rejected_body_incomplete:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("Referrer-Policy", "no-referrer")
@@ -931,10 +1010,63 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _read_body(self, length, *, partial=False):
+        data = self.rfile.read1(length) if partial else self.rfile.read(length)
+        self._body_bytes_read += len(data)
+        try:
+            declared = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            declared = -1
+        self._body_consumed = not self.headers.get("Transfer-Encoding") and 0 <= declared <= self._body_bytes_read
+        return data
+
+    def _discard_body(self, length):
+        original_timeout = self.connection.gettimeout()
+        deadline = monotonic() + REJECT_DRAIN_SECONDS
+        try:
+            while length:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return False
+                self.connection.settimeout(remaining)
+                chunk = self._read_body(min(length, 8192), partial=True)
+                if not chunk:
+                    return False
+                length -= len(chunk)
+            return True
+        except OSError:
+            return False
+        finally:
+            self.connection.settimeout(original_timeout)
+
     def _json(self, status, document):
+        # Drain complete bounded bodies before replying to avoid Windows resets.
+        # For invalid framing or oversized bodies, reply first and half-close;
+        # then discard only a bounded raw prefix without interpreting chunks.
+        after_response = False
+        if self.command == "POST" and not self._body_consumed:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if self.headers.get("Transfer-Encoding") or not 0 <= length <= REQUEST_LIMIT:
+                self.close_connection = self._rejected_body_incomplete = True
+                after_response = True
+            else:
+                remaining = max(0, length - self._body_bytes_read)
+                if not self._discard_body(remaining):
+                    self.close_connection = self._rejected_body_incomplete = True
+            self._body_consumed = True
         self._respond(
             status, "application/json; charset=utf-8", json.dumps(document).encode()
         )
+        if after_response:
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            self._discard_body(REQUEST_LIMIT)
 
     def _origin_allowed(self, *, write=False):
         host = self._loopback_host or f"127.0.0.1:{self.server.server_address[1]}"
@@ -1465,15 +1597,78 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if not length or self.headers.get_content_type() != "application/json":
             raise ValueError
-        data = decode_json(self.rfile.read(length))
+        raw = self._read_body(length)
+        data = decode_json(raw)
         if not isinstance(data, dict):
             raise TypeError
         return data
 
     def _run(self, operation, *, write=False, desktop=False, after_response=None):
-        future = asyncio.run_coroutine_threadsafe(operation, self._loop)
+        member = self.headers.get("X-TeamUp-Expected-Member")
+        if member is not None:
+            try:
+                params = self._params(urlsplit(self.path).query)
+                identity = params["session"]
+                if not is_uuid(member) or self._reader is None:
+                    raise ValueError
+            except (KeyError, ValueError):
+                operation.close()
+                self._json(400, {"state": "invalid_request"})
+                return
+
+            async def guarded():
+                try:
+                    session = self._reader._current(identity)
+                    path = urlsplit(self.path).path
+                    retired = path == "/api/retired"
+                    retired_action = path == "/api/sessions/retire" and session is None
+                    if retired:
+                        # The lifecycle authorizes legacy archives before making them visible.
+                        scope = (identity, member, None, None)
+                    elif retired_action:
+                        entries = self._reader._lifecycle.console_retired_sessions() if self._reader._lifecycle else []
+                        if any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
+                            scope = (identity, member, None, None)
+                        else:
+                            lookup = getattr(self._reader._lifecycle, "console_pending_retirement_binding", None)
+                            pending_binding = lookup(identity) if lookup is not None else None
+                            if pending_binding is None or pending_binding[0] != member:
+                                operation.close()
+                                return {"state": "member_identity_changed"}
+                            scope = (identity, *pending_binding)
+                    else:
+                        if session is None or session.member_id != member:
+                            operation.close()
+                            return {"state": "member_identity_changed"}
+                        scope = (identity, member, session.revision, session.token)
+                    token = expected_actor.set(scope)
+                    try:
+                        result = await operation
+                        if retired:
+                            if result.get("state") == "ready":
+                                entries = self._reader._lifecycle.console_retired_sessions()
+                                if not any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
+                                    return {"state": "member_identity_changed"}
+                        elif urlsplit(self.path).path != "/api/sessions/retire":
+                            self._reader._current(identity)
+                        return result
+                    finally:
+                        expected_actor.reset(token)
+                except ClientError as exc:
+                    if exc.code == "member_identity_changed":
+                        return {"state": exc.code}
+                    raise
+            pending = guarded()
+        else:
+            pending = operation
+        future = asyncio.run_coroutine_threadsafe(pending, self._loop)
         try:
-            data = future.result(timeout=CONSOLE_REQUEST_SECONDS)
+            timeout = (
+                ROOM_REQUEST_SECONDS
+                if not write and urlsplit(self.path).path in ROOM_READ_PATHS
+                else CONSOLE_REQUEST_SECONDS
+            )
+            data = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
             self._json(503, {"state": "unavailable"})
@@ -1504,6 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
                     "conflict": 409,
                     "member_retired": 409,
                     "membership_changed": 409,
+                    "member_identity_changed": 409,
                     "room_archived": 409,
                     "room_has_live_children": 409,
                     "invalid_peer": 422,
@@ -1511,7 +1707,7 @@ class Handler(BaseHTTPRequestHandler):
                     "unavailable": 503,
                 }.get(data.get("state"), 503)
                 if write
-                else 409 if desktop and data.get("state") == "sign_in_required" else 200
+                else 409 if data.get("state") == "member_identity_changed" or (desktop and data.get("state") == "sign_in_required") else 200
             )
             self._json(status, data)
             if status == 200 and after_response is not None:
@@ -1536,6 +1732,8 @@ class Handler(BaseHTTPRequestHandler):
                 + CONSOLE_REQUEST_SECONDS
                 - WORKSPACE_RESPONSE_RESERVE_SECONDS
             )
+            if self.headers.get("X-TeamUp-Native-Workspace") == "1":
+                return self._session.native_workspace(self._reader, directory_deadline)
             return self._reader.live_workspace(directory_deadline=directory_deadline)
         if path == "/api/retired":
             return self._retired_operation(params)
@@ -1774,7 +1972,7 @@ async def desktop_console(profile):
                 if endpoint is None:
                     try:
                         endpoint = await listeners.enter_async_context(serve_console(
-                            reader, sign_in=sign_in, desktop=True, remember_scope=remember_scope,
+                            reader, sign_in=sign_in, desktop=sys.platform != "win32", remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
                         ))
