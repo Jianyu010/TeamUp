@@ -584,10 +584,9 @@ def test_keepalive_lines_refresh_contact_and_save_it(tmp_path):
                 while h.store.last_contact(h.session.scope) != OFFLINE + 100:
                     await asyncio.sleep(0.01)
         finally:
-            assert not task.done(), "Keepalive drain stopped unexpectedly"
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            cancelled = task.cancel()
+            result, = await asyncio.gather(task, return_exceptions=True)
+        assert cancelled and isinstance(result, asyncio.CancelledError), repr(result)
         return h
 
     h = scenario(tmp_path, body)
