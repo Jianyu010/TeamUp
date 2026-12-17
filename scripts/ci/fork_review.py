@@ -158,9 +158,8 @@ def review(gh, run):
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     try:
-        review(
-            GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]),
-            event["workflow_run"],
-        )
+        gh = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
+        run_id = int(event["workflow_run"]["id"])
+        review(gh, gh.call("GET", f"/actions/runs/{run_id}"))
     except admission.Pause as exc:
         print(exc)
