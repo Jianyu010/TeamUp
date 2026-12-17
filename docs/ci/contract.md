@@ -65,7 +65,11 @@ review executable or grant tools to that model. Limit input to complete
 text patches fitting the dispatch budget. Each review is tied to one PR,
 base and head. Revalidate admission before publishing. Only bounded text
 findings at P0, P1 or P2 may be displayed. An invalid response or missing
-evidence requires manual review. No output grants merge authority.
+evidence requires manual review. Keep a single bounded text request per
+revision, with up to 6,000 completion tokens for the model and its answer.
+Request up to two high-confidence findings. An empty response is distinct
+from a valid empty findings list. Report that condition explicitly without
+publishing raw model output. No output grants merge authority.
 
 During rollout the merge worker requires final `ready` on every outside
 head. Record routine documentation candidates separately from code changes.
