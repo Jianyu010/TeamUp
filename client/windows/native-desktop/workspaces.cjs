@@ -33,17 +33,29 @@ function membershipKey(entry, member) {
   return entry ? JSON.stringify([typeof effectiveMember === 'string' ? effectiveMember.toLowerCase() : effectiveMember, entry.membership_id ?? null,
     entry.current ?? null, entry.acknowledged ?? null]) : null;
 }
-function roomMembership(snapshot, local, member, roomId) {
-  const rooms = snapshot.rooms?.filter(room => room.id === roomId) ?? [];
-  if (rooms.length > 1) return ambiguousMembership;
-  const entries = rooms[0]?.memberships?.filter(entry => entry.session === local) ?? [];
-  if (!entries.length) return null;
-  const explicit = entries[0].member_id;
-  if (entries.length !== 1 || (explicit != null &&
-      (typeof explicit !== 'string' || typeof member !== 'string' || explicit.toLowerCase() !== member.toLowerCase()))) {
-    return ambiguousMembership;
+function indexMemberships(snapshot) {
+  const rooms = new Map();
+  for (const room of snapshot.rooms ?? []) {
+    if (rooms.has(room.id)) { rooms.get(room.id).duplicate = true; continue; }
+    const entries = new Map();
+    for (const entry of room.memberships ?? []) {
+      entries.set(entry.session, entries.has(entry.session) ? ambiguousMembership : entry);
+    }
+    rooms.set(room.id, {duplicate:false, entries});
   }
-  return membershipKey(entries[0], member);
+  return rooms;
+}
+function roomMembership(index, local, member, roomId) {
+  const room = index.get(roomId);
+  if (!room) return null;
+  if (room.duplicate) return ambiguousMembership;
+  const entry = room.entries.get(local);
+  if (!entry) return null;
+  if (entry === ambiguousMembership) return ambiguousMembership;
+  const explicit = entry.member_id;
+  if (explicit != null && (typeof explicit !== 'string' || typeof member !== 'string' ||
+      explicit.toLowerCase() !== member.toLowerCase())) return ambiguousMembership;
+  return membershipKey(entry, member);
 }
 function uniqueById(entries, id) {
   const matches = (entries ?? []).filter(entry => entry.id === id);
@@ -63,15 +75,31 @@ function mergeLeadership(target, source) {
   const top = leadershipEpoch(source.leadership_epoch);
   const nested = leadershipEpoch(source.leadership?.leadership_epoch);
   const incoming = top > nested ? top : nested;
-  if (incoming <= leadershipVersion(target)) return;
-  delete target.leadership;
-  delete target.leadership_epoch;
-  delete target.leader_member_id;
-  if (nested === incoming && nested > 0n) target.leadership = source.leadership;
-  if (top === incoming && top > 0n) {
-    target.leadership_epoch = source.leadership_epoch;
-    if ('leader_member_id' in source) target.leader_member_id = source.leader_member_id;
+  const current = leadershipVersion(target);
+  if (incoming < current) return;
+  const fields = {};
+  if (nested === incoming && source.leadership != null) fields.leadership = source.leadership;
+  if (top === incoming) {
+    if ('leadership_epoch' in source) fields.leadership_epoch = source.leadership_epoch;
+    if ('leader_member_id' in source) fields.leader_member_id = source.leader_member_id;
   }
+  const identities = value => {
+    const result = [];
+    if ('leader_member_id' in value) result.push(value.leader_member_id);
+    if (value.leadership?.leader && 'member_id' in value.leadership.leader) result.push(value.leadership.leader.member_id);
+    return result.map(id => typeof id === 'string' ? id.toLowerCase() : id);
+  };
+  if (incoming > current) {
+    delete target.leadership;
+    delete target.leadership_epoch;
+    delete target.leader_member_id;
+  }
+  const ids = [...identities(target), ...identities(fields)];
+  if (new Set(ids).size > 1) {
+    if (incoming > current) target.leadership_epoch = incoming.toString();
+    return;
+  }
+  for (const [key, value] of Object.entries(fields)) if (!(key in target)) target[key] = value;
 }
 function sameRoute(a, b, room) {
   return !!a && !!b && attachmentKey(a.profile) === attachmentKey(b.profile) &&
@@ -149,6 +177,7 @@ class Workspaces {
     const sessions = [];
     const retired = [];
     const rooms = new Map();
+    const seenMemberships = new Map();
     let available = 0;
     let directory = false;
     const historyScopes = [];
@@ -183,6 +212,7 @@ class Workspaces {
         routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,supported:snapshot.expected_actor_supported === true,ready:true,memberships:new Map(),retired:true});
         retired.push({...entry,id});
       }
+      const membershipIndex = indexMemberships(snapshot);
       for (const room of snapshot.rooms) {
         if (typeof room.id !== 'string') continue;
         let merged = rooms.get(room.id);
@@ -190,6 +220,7 @@ class Workspaces {
           const {leadership, leadership_epoch, leader_member_id, ...base} = room;
           merged = {...base,memberships:[]};
           rooms.set(room.id, merged);
+          seenMemberships.set(room.id, new Set());
         } else if (number(room.latest_message_id) > number(merged.latest_message_id)) {
           merged.latest_message_id = room.latest_message_id;
         }
@@ -198,10 +229,11 @@ class Workspaces {
           const id = localIds.get(membership.session);
           if (!id) continue;
           const route = routes.get(id);
-          const scope = roomMembership(snapshot, route.local, route.member, room.id);
+          const scope = roomMembership(membershipIndex, route.local, route.member, room.id);
           route.memberships.set(room.id, scope);
-          if (scope !== ambiguousMembership && !merged.memberships.some(item => item.session === id)) {
+          if (scope !== ambiguousMembership && !seenMemberships.get(room.id).has(id)) {
             merged.memberships.push({...membership,session:id});
+            seenMemberships.get(room.id).add(id);
           }
         }
       }
@@ -260,14 +292,15 @@ class Workspaces {
       if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(409,'membership_changed');
     }
-    const room = target.searchParams.get('room');
+    const room = route.retired ? null : target.searchParams.get('room');
     const membership = snapshot => {
       if (!room) return null;
-      return roomMembership(snapshot, route.local, route.member, room);
+      return roomMembership(indexMemberships(snapshot), route.local, route.member, room);
     };
-    if (room && (membership(latest) === ambiguousMembership ||
+    const latestMembership = membership(latest);
+    if (room && (latestMembership === ambiguousMembership ||
                  route.memberships.get(room) === ambiguousMembership ||
-                 membership(latest) !== (route.memberships.get(room) ?? null))) {
+                 latestMembership !== (route.memberships.get(room) ?? null))) {
       return failure(409,'membership_changed');
     }
     const local = new URL(target);
@@ -299,14 +332,15 @@ class Workspaces {
       const currentProfiles = await bounded(this.profiles(), signal);
       const freshRoute = this.routes.get(session);
       const actor = uniqueById(route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions, route.local);
+      const freshMembership = membership(freshSnapshot);
       if (!sameRoute(freshRoute, route, room) || !freshRoute.ready || !freshRoute.supported ||
           !currentProfiles.some(profile => attachmentKey(profile) === attachmentKey(route.profile)) ||
           freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
           !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||
           !actor || (!route.retired && actor.state !== 'ready') || actor.member_id !== route.member ||
-          (room && (membership(freshSnapshot) === ambiguousMembership ||
+          (room && (freshMembership === ambiguousMembership ||
                     route.memberships.get(room) === ambiguousMembership ||
-                    membership(freshSnapshot) !== (route.memberships.get(room) ?? null)))) {
+                    freshMembership !== (route.memberships.get(room) ?? null)))) {
         return failure(409,'membership_changed');
       }
       if (signal.aborted) throw signal.reason;

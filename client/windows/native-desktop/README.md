@@ -53,9 +53,7 @@ the shell requires the selected room membership and Board scope to match the
 membership it displayed. A changed or ambiguous scope returns `membership_changed` without
 forwarding the stale request. A legacy membership with no member ID is associated only with a
 unique active local session; conflicting or duplicate entries are not projected as membership.
-Retired sessions use only `/api/retired` history and cannot act as live room members. Room leadership
-uses the highest valid numeric epoch observed across both published shapes; newer observations
-replace leadership fields as a unit and omit fields they do not supply. Profile transport grouping resolves relative CA
+Retired sessions use only `/api/retired` history and cannot act as live room members. Their history queries are authorized by the owning Client independently of live room memberships, including on recovery. Room leadership uses the highest valid numeric epoch observed across both published shapes; newer observations replace leadership fields as a unit and omit fields they do not supply. Legacy leader IDs without an epoch remain visible until a newer epoch is observed. Equal-epoch complementary shapes may be combined only when their leader identities do not conflict. Profile transport grouping resolves relative CA
 paths against each profile's directory and compares their canonical file paths;
 profile file revisions remain separate from the pinned transport identity.
 

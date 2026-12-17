@@ -661,3 +661,67 @@ test('a unique explicit UUID with different letter case remains the same members
   const worker=first.sessions.find(s=>s.label==='Worker');
   assert.equal((await handler(request('/api/room?session='+worker.id+'&room='+ROOM))).status,200);
 });
+
+test('retired history is independent of active membership on dispatch and recovery',async()=>{
+  const {workspaces,handler,snapshots}=setup();
+  snapshots.get('worker').retired_sessions=[{id:'same-local-id',member_id:SUCCESSOR}];
+  const retired=(await workspaces.workspace()).retired_sessions[0];
+  let calls=0; const original=workspaces.call;
+  workspaces.call=async(profile,req,target,expected)=>{
+    if(target.pathname==='/api/retired') {
+      calls++; assert.equal(expected,SUCCESSOR);
+      if(calls===1) {
+        snapshots.get('worker').rooms[0].memberships=[];
+        throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+      }
+      if(target.searchParams.has('room')) return Response.json({state:'invalid_request'},{status:400});
+    }
+    return original(profile,req,target,expected);
+  };
+  const path='/api/retired?session='+retired.id+'&kind=room&conversation='+ROOM;
+  assert.equal((await handler(request(path))).status,200);
+  assert.equal(calls,2);
+  assert.equal((await handler(request(path+'&room='+ROOM))).status,400);
+  assert.equal(calls,3);
+  snapshots.get('worker').retired_sessions[0].member_id=MEMBER_B;
+  assert.equal((await handler(request(path))).status,409);
+  assert.equal(calls,3);
+});
+
+test('legacy and complementary leadership preserve identities without downgrade or conflicts',async()=>{
+  const sources=[{key:'a',room:{}},{key:'b',room:{}}];
+  const workspaces=new Workspaces(sources,async p=>Response.json({sessions:[],rooms:[{id:ROOM,memberships:[],...p.room}]}));
+  sources[0].room={leader_member_id:'old'};
+  assert.equal((await workspaces.workspace()).rooms[0].leader_member_id,'old');
+  for(const reverse of [false,true]) {
+    const top={leadership_epoch:4,leader_member_id:'same'};
+    const nested={leadership:{leadership_epoch:4,leader:{member_id:'same'}}};
+    [sources[0].room,sources[1].room]=reverse?[nested,top]:[top,nested];
+    const room=(await workspaces.workspace()).rooms[0];
+    assert.equal(room.leader_member_id,'same'); assert.equal(room.leadership.leader.member_id,'same');
+  }
+  sources[0].room={leadership_epoch:4,leader_member_id:'same'};
+  sources[1].room={leadership:{leadership_epoch:4,leader:{member_id:'other'}}};
+  let room=(await workspaces.workspace()).rooms[0];
+  assert.equal(room.leader_member_id,'same'); assert.equal('leadership' in room,false);
+  sources[1].room={leader_member_id:'stale'};
+  room=(await workspaces.workspace()).rooms[0]; assert.equal(room.leader_member_id,'same');
+  sources[0].room={leadership_epoch:4,leader_member_id:'one',leadership:{leadership_epoch:4,leader:{member_id:'two'}}};
+  sources[1].room={}; room=(await workspaces.workspace()).rooms[0];
+  assert.equal('leader_member_id' in room,false); assert.equal('leadership' in room,false);
+  sources[1].room={leadership_epoch:3,leader_member_id:'stale'};
+  room=(await workspaces.workspace()).rooms[0];
+  assert.equal(room.leadership_epoch,'4'); assert.equal('leader_member_id' in room,false);
+});
+
+test('workspace indexes memberships once while preserving all projected routes',async()=>{
+  let reads=0; const count=300;
+  const sessions=Array.from({length:count},(_,i)=>({id:'s'+i,member_id:'m'+i,state:'ready'}));
+  const memberships=sessions.map(session=>({get session(){reads++;return session.id;}}));
+  const snapshot={sessions,rooms:[{id:ROOM,memberships}],expected_actor_supported:true,room_history_epoch:'epoch'};
+  const workspaces=new Workspaces([{key:'a'}],async()=>{throw new Error('unexpected');});
+  workspaces.read=async()=>snapshot;
+  const data=await workspaces.workspace();
+  assert.equal(data.rooms[0].memberships.length,count);
+  assert.ok(reads < count*8,`membership entries read ${reads} times`);
+});
