@@ -128,8 +128,8 @@ def test_antigravity_sidecar_only_targets_the_permitted_conversation():
 @pytest.mark.parametrize(("offline", "outcome"), [
     pytest.param(False, "submitted", id="online-burst"),
     pytest.param(True, "submitted", id="offline-backlog"),
-    pytest.param(True, "failed", id="offline-failure", marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows batch outcome")),
-    pytest.param(True, "unknown", id="offline-unknown", marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows batch outcome")),
+    pytest.param(True, "failed", id="offline-failure"),
+    pytest.param(True, "unknown", id="offline-unknown"),
 ])
 def test_antigravity_mention_delivery_through_client(offline, outcome):
     async def scenario(root):
@@ -173,7 +173,7 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
 
                     async def wait_for_handoffs():
                         await until(lambda: all(harness_states(recipient).get(item["message_id"]) == outcome
-                            for item in sent), timeout=50)
+                            for item in sent), timeout=80 if sys.platform != "win32" and outcome == "unknown" else 50)
                         database = recipient.socket_path.with_name(f"{recipient.socket_path.name}.notices.sqlite3")
                         with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as db:
                             event_ids = [db.execute("SELECT event_id FROM notices WHERE message_id = ?",
