@@ -197,7 +197,7 @@ def test_unrelated_run(fork, change):
 
 
 @pytest.mark.parametrize(
-    "case", ["green", "failed", "missing", "stale", "invalid", "hold"]
+    "case", ["green", "failed", "missing", "stale", "invalid", "hold", "empty"]
 )
 def test_review_after_admission(fork, monkeypatch, case):
     gh, event, run, _grant = fork
@@ -219,6 +219,8 @@ def test_review_after_admission(fork, monkeypatch, case):
     def worker(*args):
         if case == "stale":
             pr["head"]["sha"] = "d" * 40
+        if case == "empty":
+            return "  "
         if case == "invalid":
             return '{"findings": [], "merge":true}'
         return '{"findings":[{"file":"client/example.py","severity":"P1","reason":"@owner check this"}]}'
@@ -231,13 +233,16 @@ def test_review_after_admission(fork, monkeypatch, case):
     else:
         fork_review.review(gh, run)
     comments = gh.history["/issues/7/comments"]
-    if case in ("green", "invalid"):
+    if case in ("green", "invalid", "empty"):
         assert len(comments) == 2
         body = comments[-1]["body"]
         assert (
             "P1 client/example.py" if case == "green" else "review manually"
         ) in body
         assert "@owner" not in body
+        if case == "empty":
+            assert "returned no text" in body
+            assert "No actionable" not in body
         with pytest.raises(ci.Pause):
             fork_review.review(gh, run)
         assert ask.call_count == 1
