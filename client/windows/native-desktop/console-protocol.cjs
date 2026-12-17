@@ -36,7 +36,7 @@ const actions = new Set([
 const requestLimit = 128 * 1024;
 const slowReads = new Set([
   "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
-  "/api/task-events", "/api/room-archive",
+  "/api/task-events", "/api/room-archive", "/api/retired",
 ]);
 const headers = {
   "Cache-Control": "no-store",
@@ -99,7 +99,7 @@ async function forward(request, target, { port, token }, expectedMember = null) 
         }
         if (!credentials || Object.keys(credentials).some(key => !["username", "password", "remember"].includes(key)) ||
             typeof credentials.username !== "string" || typeof credentials.password !== "string" ||
-            ("remember" in credentials && credentials.remember !== false)) {
+            ("remember" in credentials && typeof credentials.remember !== "boolean")) {
           return failure(400, "invalid_request");
         }
         // The shared desktop renderer sends a macOS-only Keychain preference.

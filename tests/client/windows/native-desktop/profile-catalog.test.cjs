@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { mkdtemp, mkdir, writeFile, rm, symlink, realpath } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { ProfileCatalog } = require('../../../../client/windows/native-desktop/profile-catalog.cjs');
+const { ProfileCatalog, transport } = require('../../../../client/windows/native-desktop/profile-catalog.cjs');
 const { Workspaces } = require('../../../../client/windows/native-desktop/workspaces.cjs');
 
 async function setup(t) {
@@ -112,4 +112,22 @@ test('CA transport resolves relative paths per profile and canonicalizes the sam
   assert.deepEqual((await isolated.discover()).map(p=>p.name),['Windows Client','worker']);
   await writeFile(workerConfig,config('missing-ca.pem'));
   assert.deepEqual((await isolated.discover()).map(p=>p.name),['Windows Client']);
+});
+
+
+test('CA field follows Client validation and invalid profiles fail closed', async t => {
+  const {root,profile,catalog}=await setup(t);
+  await profile('');
+  const path=await profile('worker');
+  const base={server_url:'http://127.0.0.1:8765'};
+  assert.equal(typeof await transport(base,path),'string');
+  for (const value of [null, '', '   ', '\u0085', '\u001c', '\0', '\ud800', false, 0, []]) {
+    await writeFile(path,JSON.stringify({...base,ca_file:value}));
+    await assert.rejects(()=>transport({...base,ca_file:value},path));
+    assert.deepEqual((await catalog.discover()).map(p=>p.name),['Windows Client']);
+  }
+  await writeFile(join(root,'worker','ca.pem'),'test CA');
+  assert.equal(typeof await transport({...base,ca_file:'ca.pem'},path),'string');
+  await writeFile(join(root,'worker','\ufeff'),'test CA');
+  assert.equal(typeof await transport({...base,ca_file:'\ufeff'},path),'string');
 });

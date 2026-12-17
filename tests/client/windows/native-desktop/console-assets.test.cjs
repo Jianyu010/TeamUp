@@ -144,3 +144,54 @@ test('scoped Board write carries the selected member guard and rejects a replace
   assert.equal((await handler(post())).status,409);
   assert.equal(writes.length,1);
 });
+
+
+test('login compatibility strips only a boolean remember without enabling native login', async t => {
+  const bodies=[];
+  const server=http.createServer(async (req,res)=>{
+    const chunks=[];for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({state:'ready'}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
+  const target=new URL('teamup://console/api/login');
+  const endpoint={port:server.address().port,token:'secret'};
+  const make=body=>new Request(target,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  for (const remember of [undefined,false,true]) {
+    const body={username:'u',password:'p'};
+    if (remember !== undefined) body.remember=remember;
+    assert.equal((await forward(make(body),target,endpoint)).status,200);
+  }
+  assert.deepEqual(bodies,[{username:'u',password:'p'},{username:'u',password:'p'},{username:'u',password:'p'}]);
+  for (const remember of [null,0,1,'true',{},[]]) {
+    assert.equal((await forward(make({username:'u',password:'p',remember}),target,endpoint)).status,400);
+  }
+  assert.equal((await forward(make({username:'u',password:'p',remember:true,remember_scope:'secret'}),target,endpoint)).status,400);
+  assert.equal(bodies.length,3);
+  const workspace=new Workspaces([],()=>{throw new Error('must not forward login');});
+  const handler=createConsoleHandler(consoleDir,()=>null,()=>{},(req,url)=>workspace.handle(req,url));
+  const login=make({username:'u',password:'p',remember:true});
+  Object.defineProperty(login,'initiatorOrigin',{value:'teamup://console'});
+  assert.equal((await handler(login)).status,409);
+  assert.equal(bodies.length,3);
+});
+
+test('retired history gets the long read deadline without extending writes', async t => {
+  const server=http.createServer((req,res)=>{
+    req.resume();res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({state:'ready'}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
+  const original=AbortSignal.timeout;
+  const durations=[];
+  AbortSignal.timeout=ms=>{durations.push(ms);return new AbortController().signal;};
+  try {
+    for (const [path,method] of [['/api/retired?session=actor','GET'],['/api/team?session=actor','GET'],['/api/retired?session=actor','POST']]) {
+      const target=new URL('teamup://console'+path);
+      const response=await forward(new Request(target,{method}),target,{port:server.address().port,token:'secret'});
+      assert.equal(response.status,200);
+    }
+    assert.deepEqual(durations,[65000,20000,20000]);
+  } finally {AbortSignal.timeout=original;}
+});

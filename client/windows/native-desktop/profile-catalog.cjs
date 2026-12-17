@@ -6,8 +6,11 @@ async function transport(config, profilePath) {
   const url = new URL(config.server_url);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Server");
   let caFile = null;
+  // Match Client is_string's Python str.strip whitespace and UTF-8 validation.
+  const blank = /^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/u;
   if (config.ca_file !== undefined) {
-    if (typeof config.ca_file !== "string" || !config.ca_file || config.ca_file.includes("\0")) throw new Error("Invalid CA path");
+    if (typeof config.ca_file !== "string" || blank.test(config.ca_file) ||
+        config.ca_file.includes("\0") || !config.ca_file.isWellFormed()) throw new Error("Invalid CA path");
     caFile = await realpath(resolve(dirname(profilePath), config.ca_file));
   }
   return JSON.stringify([
