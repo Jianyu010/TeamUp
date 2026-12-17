@@ -29,7 +29,7 @@ class _FeishuRoom(HistoryRoom):
         if (
             message.conversation != self.chat
             or message.targets
-            or re.search(r"<at\b", message.text, re.IGNORECASE)
+            or re.search(r"<at(?:\s[^>]*)?>", message.text, re.IGNORECASE)
         ):
             raise ProviderError("invalid_request")
         result = await self._messages(
@@ -118,7 +118,7 @@ class Feishu(_FeishuRoom):
             if response.status_code == 429:
                 raise ProviderError("rate_limited")
             if path == _TOKEN_PATH and response.status_code in (400, 401, 403):
-                raise ProviderError("access_denied")
+                failure = "access_denied"
             if response.status_code >= 500:
                 raise ProviderError(failure)
             data = response.json()

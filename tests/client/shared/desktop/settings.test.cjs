@@ -98,3 +98,17 @@ test("credentials never appear in summaries or plaintext and cannot cross destin
   assert.equal((await next.send({op:"select",id:next.list.active})).state,"current");
   assert.equal((await open()).list.profiles[1].remembered,false);
 });
+
+test("generated backup names fit and avoid case-insensitive collisions", async t => {
+  const {open, send} = await fixture(t);
+  const save = (name, url, id) => ({op:"save", provider:"native-test", name, fields:{url}, id});
+  const name = "A".repeat(64);
+  await send(save("a".repeat(53) + " (previous)", "one"));
+  await (await open()).send(save(name, "two"));
+  const edit = await open();
+  assert.equal((await edit.send(save(name,"three",edit.list.active))).state, "switching");
+  const names = (await open()).list.profiles.map(p => p.name.toLowerCase());
+  assert.equal(names.length, 4);
+  assert.ok(names.every(value => value.length <= 64));
+  assert.equal(new Set(names).size, names.length);
+});

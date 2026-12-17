@@ -274,6 +274,8 @@ def test_feishu_rejects_mentions_before_transport(tag):
     "status,code,expected",
     [
         (200, 10003, "invalid_configuration"),
+        (400, 10003, "invalid_configuration"),
+        (400, 99991400, "rate_limited"),
         (403, 1, "access_denied"),
         (429, 1, "rate_limited"),
         (500, 1, "unavailable"),
@@ -290,3 +292,30 @@ def test_feishu_token_rejection_is_distinct_from_outage(status, code, expected):
                 await room.authorize()
 
     asyncio.run(case())
+
+
+def test_ordinary_comparison_is_not_a_mention(workspace, tmp_path):
+    async def case(open_box):
+        await open_box("alice").send("bob", "value <at least 2", "compare")
+        assert workspace.posts == 1
+
+    run_case(workspace, tmp_path, case)
+
+
+def test_unexpected_response_decoding_error_keeps_reservation(workspace, tmp_path):
+    async def case(open_box):
+        box = open_box("alice")
+        attempts = 0
+
+        async def malformed(message):
+            nonlocal attempts
+            attempts += 1
+            raise ValueError("unrecognized provider response")
+
+        box.provider.send_message = malformed
+        for _ in range(2):
+            with pytest.raises(ProviderError, match="outcome_unknown"):
+                await box.send("bob", "hello", "r")
+        assert attempts == 1
+
+    run_case(workspace, tmp_path, case)

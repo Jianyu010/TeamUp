@@ -45,7 +45,6 @@ class Mailbox:
             or not text.strip()
             or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", request_id)
             or len(text.encode()) > 3000
-            or "<at " in text
             or "<!" in text
             or "<@" in text
         ):
@@ -71,6 +70,8 @@ class Mailbox:
             receipt = await self.provider.send_message(
                 TextMessage(self.room, key, wire)
             )
+        except (ValueError, TypeError):
+            raise ProviderError("outcome_unknown") from None
         except ProviderError as exc:
             if exc.code in ("access_denied", "rate_limited", "invalid_request", "not_sent"):
                 with self.db:

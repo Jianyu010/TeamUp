@@ -137,8 +137,14 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       if (result.state !== "ready") return result;
       // Preserve the old login, socket and bindings if an edit changes a native destination.
       if (selected?.mode === "native" && !same) {
-        const backup = {...selected, name: selected.name + " (previous)"};
-        while (profiles.some(p => p.name === backup.name) || backup.name === name) backup.name += " ·";
+        const taken = new Set([...profiles.map(p => p.name), name].map(value => value.toLowerCase()));
+        const backup = {...selected};
+        for (let i = 1; ; i++) {
+          const suffix = i === 1 ? " (previous)" : " (previous " + i + ")";
+          const prefix = selected.name.slice(0, 64 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+          backup.name = prefix + suffix;
+          if (!taken.has(backup.name.toLowerCase())) break;
+        }
         profiles = profiles.map(p => p === selected ? backup : p);
       } else profiles = profiles.filter(p => p.id !== id);
       profiles = [...profiles, entry];
