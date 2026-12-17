@@ -1224,3 +1224,266 @@ def test_reply_during_uncached_recovery_still_requires_room_and_chronology(
         assert bool(rig.store.undecided("scope", epoch=3)) is available
 
     asyncio.run(run())
+
+
+class OneShotView(BindingView):
+    def wake_policy_key(self, identity): return 'test-policy'
+
+    async def verify_session_member(self, identity):
+        return {**await super().verify_session_member(identity), 'wake_batches': True}
+
+
+class OneShotDriver:
+    one_shot_batch_available = True
+
+    def __init__(self, outcome=True):
+        self.outcome = outcome
+        self.sent = []
+        self.received = asyncio.Event()
+
+    def batch_fits(self, address, text): return True
+
+    async def __call__(self, address, token, text, *, permitted=None):
+        if permitted is not None:
+            assert permitted() and permitted()
+        self.sent.append(text)
+        self.received.set()
+        if self.outcome == 'crash': raise asyncio.CancelledError
+        return self.outcome
+
+
+def test_one_shot_batches_mentions_arriving_during_window(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0.2)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'one-shot')) as db:
+            store, driver = NoticeStore(db), OneShotDriver()
+            rig = Rig(store, view=OneShotView(), queue=driver)
+            rig.manager.enqueue_mention(rig.session, notice(1), '')
+            task = asyncio.create_task(rig.manager.deliver_loop(None, rig.session))
+            try:
+                await asyncio.sleep(0.05)
+                rig.manager.enqueue_mention(rig.session, notice(2), '')
+                signal = asyncio.create_task(driver.received.wait())
+                done, _ = await asyncio.wait((task, signal), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                if task in done: task.result()
+                assert signal in done
+                for _ in range(100):
+                    if store.state('scope', 2)['harness_state'] == 'submitted': break
+                    await asyncio.sleep(0.01)
+                assert len(driver.sent) == 1
+                assert driver.sent[0].index('Event: 1,') < driver.sent[0].index('Event: 2,')
+                assert store.state('scope', 1)['harness_state'] == 'submitted'
+                assert store.state('scope', 2)['harness_state'] == 'submitted'
+                assert store.dispatch_slot(rig.view.target.lease.dispatch_key) is None
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('outcome', [None, 'crash'])
+def test_one_shot_unknown_does_not_resend_and_recovers_slot(monkeypatch, tmp_path, outcome):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'one-shot')) as db:
+            store, driver = NoticeStore(db), OneShotDriver(outcome)
+            rig = Rig(store, view=OneShotView(), queue=driver)
+            for event in (1, 2): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            if outcome == 'crash':
+                with pytest.raises(asyncio.CancelledError):
+                    await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)])
+                assert store.dispatch_slot(rig.view.target.lease.dispatch_key).phase == 'unknown'
+                assert not await rig.manager._settle_in_flight(rig.session)
+            else:
+                state, selected = await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)])
+                assert state == 'unknown' and selected == (1, 2)
+            assert len(driver.sent) == 1
+            assert store.dispatch_slot(rig.view.target.lease.dispatch_key) is None
+            assert [store.state('scope', event)['harness_state'] for event in (1, 2)] == ['unknown', 'unknown']
+            assert store.undecided('scope') == []
+    asyncio.run(run())
+
+
+def test_one_shot_stops_at_adapter_prefix_limit_without_reserving_tail(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    class Limited(OneShotDriver):
+        def batch_fits(self, address, text): return 'Event: 3,' not in text
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'limit')) as db:
+            store, driver = NoticeStore(db), Limited()
+            rig = Rig(store, view=OneShotView(), queue=driver)
+            for event in (1, 2, 3): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            state, selected = await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2),notice(3)])
+            assert state == 'submitted' and selected == (1, 2)
+            assert 'Event: 3,' not in driver.sent[0]
+            assert store.state('scope', 3)['harness_state'] is None
+    asyncio.run(run())
+
+
+def test_one_shot_remembers_callback_refusal_even_if_permission_returns(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'refusal')) as db:
+            store, view = NoticeStore(db), OneShotView()
+            class Refused(OneShotDriver):
+                async def __call__(self, address, token, text, *, permitted=None):
+                    assert permitted()
+                    prior = view.target
+                    view.target = replace(prior, wake_connected=False)
+                    assert not permitted()
+                    view.target = prior
+                    return False
+            rig = Rig(store, view=view, queue=Refused())
+            for event in (1, 2): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            state, selected = await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)])
+            assert state == 'waiting' and selected is None
+            assert [store.state('scope', n)['harness_state'] for n in (1, 2)] == ['waiting', 'waiting']
+            assert store.dispatch_slot(view.target.lease.dispatch_key) is None
+    asyncio.run(run())
+
+
+def test_one_shot_finish_failure_preserves_result_for_idempotent_recovery(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    class FlakyServer(Server):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+        async def request(self, method, path, token, *, query=None, body=None):
+            if path == '/inbox/wake-batch' and body['action'] == 'finish' and self.fail:
+                self.fail = False
+                raise ClientError('unavailable', 'temporarily offline')
+            return await super().request(method, path, token, query=query, body=body)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'finish')) as db:
+            store, driver = NoticeStore(db), OneShotDriver(True)
+            rig = Rig(store, view=OneShotView(), server=FlakyServer(), queue=driver)
+            for event in (1, 2): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            with pytest.raises(ClientError):
+                await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)])
+            assert store.dispatch_slot(rig.view.target.lease.dispatch_key).phase == 'submitted'
+            assert not await rig.manager._settle_in_flight(rig.session)
+            assert len(driver.sent) == 1
+            assert [store.state('scope', n)['harness_state'] for n in (1, 2)] == ['submitted', 'submitted']
+            assert store.dispatch_slot(rig.view.target.lease.dispatch_key) is None
+    asyncio.run(run())
+
+
+def test_one_shot_handled_first_during_window_wakes_next_iteration(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0.1)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'handled')) as db:
+            store, driver = NoticeStore(db), OneShotDriver()
+            rig = Rig(store, view=OneShotView(), queue=driver)
+            for event in (1, 2): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            rig.session.harness_changed.clear()
+            task = asyncio.create_task(rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)]))
+            await asyncio.sleep(0.02)
+            store.mark_handled('scope', 1)
+            state, selected = await asyncio.wait_for(task, 3)
+            assert (state, selected) == ('waiting', None)
+            assert rig.session.harness_changed.is_set()
+            assert store.state('scope', 2)['harness_state'] is None
+            assert driver.sent == []
+    asyncio.run(run())
+
+
+def test_one_shot_rechecks_every_notice_after_server_reserve(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'revoked')) as db:
+            store, view, driver = NoticeStore(db), OneShotView(), OneShotDriver()
+            allowed = {1, 2}
+            view.wake_allowed = lambda identity, item: item['event_id'] in allowed
+            class ServerRevokes(Server):
+                async def request(self, method, path, token, *, query=None, body=None):
+                    if path == '/inbox/wake-batch' and body['action'] == 'reserve': allowed.remove(2)
+                    return await super().request(method, path, token, query=query, body=body)
+            rig = Rig(store, view=view, server=ServerRevokes(), queue=driver)
+            for event in (1, 2): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            state, selected = await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)])
+            assert (state, selected) == ('waiting', None)
+            assert driver.sent == []
+            assert [store.state('scope', n)['harness_state'] for n in (1, 2)] == ['waiting', 'waiting']
+            assert store.dispatch_slot(view.target.lease.dispatch_key) is None
+    asyncio.run(run())
+
+
+def test_one_shot_legacy_server_uses_existing_single_wake(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    async def no_batch_wait(*args): raise AssertionError('legacy server must not coalesce')
+    monkeypatch.setattr(_delivery.asyncio, 'sleep', no_batch_wait)
+    class Single(OneShotDriver):
+        async def __call__(self, address, token, text, *, permitted=None):
+            self.sent.append(text)
+            return True
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'legacy')) as db:
+            store, driver = NoticeStore(db), Single()
+            rig = Rig(store, view=BindingView(), queue=driver)
+            for event in (1, 2): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            state, selected = await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2)])
+            assert (state, selected) == ('submitted', None)
+            assert len(driver.sent) == 1 and 'wake-1' in driver.sent[0]
+            assert store.state('scope', 2)['harness_state'] is None
+    asyncio.run(run())
+
+
+def test_one_shot_stops_at_denied_event_without_borrowing_permission(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'policy')) as db:
+            store, view, driver = NoticeStore(db), OneShotView(), OneShotDriver()
+            view.wake_allowed = lambda identity, item: item['event_id'] != 2
+            rig = Rig(store, view=view, queue=driver)
+            for event in (1, 2, 3): rig.manager.enqueue_mention(rig.session, notice(event), '')
+            state, selected = await rig.manager._hand_off('token', rig.session, notice(1), following=[notice(2), notice(3)])
+            assert (state, selected) == ('submitted', None)
+            assert len(driver.sent) == 1 and 'wake-1' in driver.sent[0]
+            assert 'wake-2' not in driver.sent[0] and 'wake-3' not in driver.sent[0]
+            assert store.state('scope', 2)['harness_state'] == 'not_allowed'
+            assert store.state('scope', 3)['harness_state'] is None
+    asyncio.run(run())
+
+
+def test_one_shot_keeps_each_room_board_and_global_order(monkeypatch, tmp_path):
+    from teamup_client import _delivery
+
+    monkeypatch.setattr(_delivery, 'ONE_SHOT_COALESCE_SECONDS', 0)
+    other_room = str(UUID(int=99))
+    class MultiRoom(Server):
+        async def request(self, method, path, token, *, query=None, body=None):
+            result = await super().request(method, path, token, query=query, body=body)
+            if path == f'/rooms/{other_room}/messages':
+                result['delivery_board'] = {'version': 9, 'rules':'other-rules', 'protocol':'other-protocol'}
+            return result
+    async def run():
+        with closing(sqlite3.connect(tmp_path / 'rooms')) as db:
+            store, driver = NoticeStore(db), OneShotDriver()
+            rig = Rig(store, view=OneShotView(), server=MultiRoom(), queue=driver)
+            store.remember_room('scope', other_room, 'Other room')
+            events = [notice(1), {**notice(2), 'room_id':other_room}, notice(3)]
+            for event in events: rig.manager.enqueue_mention(rig.session, event, '')
+            state, selected = await rig.manager._hand_off('token', rig.session, events[0], following=events[1:])
+            assert state == 'submitted' and selected == (1, 2, 3)
+            text = driver.sent[0]
+            assert text.index('Event: 1,') < text.index('Event: 2,') < text.index('Event: 3,')
+            assert 'Room board v9:' in text and 'other-rules' in text and 'other-protocol' in text
+            assert text.count('Room board v1:') == 2
+    asyncio.run(run())

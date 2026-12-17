@@ -14,6 +14,7 @@ __all__ = [
     "HARNESS_KINDS",
     "BatchWakeDriver",
     "EditableBatchWakeDriver",
+    "OneShotBatchWakeDriver",
     "TrackedWakeDriver",
     "WakeDriver",
     "WakeObservation",
@@ -32,6 +33,15 @@ class WakeDriver(Protocol):
     ) -> bool | None:
         """Return accepted, definitively failed, or unknown after submission."""
         ...
+
+
+class OneShotBatchWakeDriver(WakeDriver, Protocol):
+    """An opt-in, unobservable one-shot submission with an exact transport limit."""
+
+    @property
+    def one_shot_batch_available(self) -> bool: ...
+
+    def batch_fits(self, address: str, text: str) -> bool: ...
 
 
 class TrackedWakeDriver(WakeDriver, Protocol):

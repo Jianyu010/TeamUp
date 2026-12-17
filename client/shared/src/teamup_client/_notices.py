@@ -1135,6 +1135,23 @@ class NoticeStore:
             self._set_batch_states(slot, slot.candidate[0], "in_flight")
             return self.dispatch_slot(thread_id)
 
+    def mark_one_shot_unknown(self, thread_id, slot):
+        """Fence every candidate atomically before an unobservable external write."""
+        if slot.candidate is None:
+            return None
+        with self._db:
+            changed = self._db.execute(
+                """UPDATE codex_dispatch_slots
+                   SET confirmed = candidate, candidate = NULL, candidate_writing = 0, phase = 'unknown'
+                   WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
+                       AND attempt = ? AND batch_revision = ? AND candidate IS NOT NULL""",
+                (thread_id, slot.scope, slot.epoch, slot.attempt, slot.batch_revision),
+            )
+            if not changed.rowcount:
+                return None
+            self._set_batch_states(slot, slot.candidate[0], "unknown")
+            return self.dispatch_slot(thread_id)
+
     def discard_batch_candidate(self, thread_id, slot):
         with self._db:
             self._db.execute(
