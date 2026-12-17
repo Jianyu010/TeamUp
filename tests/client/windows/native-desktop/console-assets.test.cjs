@@ -1,9 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {mkdtemp, rm, writeFile} = require('node:fs/promises');
+const http = require('node:http');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
-const {createConsoleHandler} = require('../../../../client/windows/native-desktop/console-protocol.cjs');
+const {createConsoleHandler, forward} = require('../../../../client/windows/native-desktop/console-protocol.cjs');
+const {Workspaces} = require('../../../../client/windows/native-desktop/workspaces.cjs');
 
 const consoleDir = process.env.TEAMUP_TEST_CONSOLE_ASSETS ||
   join(__dirname, '../../../../client/shared/src/teamup_client/console');
@@ -65,4 +67,80 @@ test('settings module is served without exposing the privileged Settings API', a
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
+});
+
+
+test('transcripts are GET-only and named scoped writes keep protocol authorization', async t => {
+  const seen = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    seen.push({method:req.method, path:req.url, body, authorization:req.headers.authorization, origin:req.headers.origin});
+    const denied = req.url.startsWith('/api/child-rooms');
+    res.writeHead(denied ? 403 : 200, {'Content-Type':'application/json'});
+    res.end(JSON.stringify({state:denied ? 'forbidden' : 'ready'}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => {server.closeAllConnections();server.close(resolve);}));
+  const port = server.address().port;
+  const handler = createConsoleHandler(consoleDir, () => ({port, token:'local-secret'}));
+  const local = (path, method, origin = 'teamup://console', body) => {
+    const req = new Request('teamup://console' + path, {method,
+      headers:body ? {'Content-Type':'application/json'} : undefined,
+      body:body ? JSON.stringify(body) : undefined});
+    Object.defineProperty(req, 'initiatorOrigin', {value:origin});
+    return req;
+  };
+  const query = '?session=actor&room=room';
+  assert.equal((await handler(local('/api/room'+query, 'GET'))).status, 200);
+  assert.equal((await handler(local('/api/room'+query, 'POST', undefined, {text:'not a Console route'}))).status, 404);
+  assert.equal((await handler(local('/api/room-board'+query, 'POST', 'https://untrusted.example', {version:1}))).status, 403);
+  assert.equal(seen.length, 1);
+  const board = await handler(local('/api/room-board'+query, 'POST', undefined, {version:1, rules:'r', protocol:'p'}));
+  assert.equal(board.status, 200);
+  const child = await handler(local('/api/child-rooms'+query, 'POST', undefined, {name:'child', client_request_id:'id'}));
+  assert.equal(child.status, 403);
+  assert.equal((await child.json()).state, 'forbidden');
+  assert.deepEqual(seen.map(item=>[item.method,item.path]), [
+    ['GET','/api/room'+query], ['POST','/api/room-board'+query], ['POST','/api/child-rooms'+query],
+  ]);
+  assert.deepEqual(JSON.parse(seen[1].body), {version:1, rules:'r', protocol:'p'});
+  assert.deepEqual(JSON.parse(seen[2].body), {name:'child', client_request_id:'id'});
+  assert.ok(seen.every(item=>item.authorization==='Bearer local-secret' && item.origin===`http://127.0.0.1:${port}`));
+});
+
+
+test('scoped Board write carries the selected member guard and rejects a replaced actor', async t => {
+  const member = '93e57f02-b2d7-4145-a968-9f0b60319c71';
+  const room = '247629c4-8e54-4d0e-8b25-7a8c43bf85b2';
+  const snapshot = {sessions:[{id:'local',label:'Agent',state:'ready',harness:'codex',member_id:member}],
+    rooms:[{id:room,memberships:[{session:'local',member_id:member,membership_id:'one',current:1,acknowledged:1}]}],
+    retired_sessions:[],expected_actor_supported:true,room_history_epoch:'epoch'};
+  const writes = [];
+  const server = http.createServer(async (req,res) => {
+    const chunks=[];for await (const chunk of req) chunks.push(chunk);
+    res.writeHead(200, {'Content-Type':'application/json'});
+    if (req.url === '/api/workspace') return res.end(JSON.stringify(snapshot));
+    writes.push({path:req.url, member:req.headers['x-teamup-expected-member'], body:Buffer.concat(chunks).toString()});
+    res.end(JSON.stringify({state:'ready'}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
+  const endpoint={port:server.address().port,token:'secret'};
+  const workspace=new Workspaces([{key:'profile',name:'Profile'}], (_profile,req,url,expected)=>forward(req,url,endpoint,expected));
+  const handler=createConsoleHandler(consoleDir,()=>null,()=>{},(req,url)=>workspace.handle(req,url));
+  const data=await workspace.workspace();
+  const path='/api/room-board?session='+data.sessions[0].id+'&room='+room;
+  const post=()=>{
+    const req=new Request('teamup://console'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:1,rules:'r',protocol:'p'})});
+    Object.defineProperty(req,'initiatorOrigin',{value:'teamup://console'});
+    return req;
+  };
+  assert.equal((await handler(post())).status,200);
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].member,member);
+  assert.equal(new URL(writes[0].path,'http://127.0.0.1').searchParams.get('session'),'local');
+  snapshot.sessions[0].member_id='a4a4610b-42b2-45d3-9002-c4ee89fe3427';
+  assert.equal((await handler(post())).status,409);
+  assert.equal(writes.length,1);
 });

@@ -21,6 +21,8 @@ const assets = new Map([
   ["/console-sessions.js", ["console-sessions.js", "text/javascript; charset=utf-8"]],
   ["/jet-pair.png", ["jet-pair.png", "image/png"]],
 ]);
+// /api/room is the GET-only transcript route. Chat sends use the MCP tool;
+// only the separately named, authorized Console mutations belong in actions.
 const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-count", "/api/task-events",

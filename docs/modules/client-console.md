@@ -115,6 +115,10 @@ Workspace. The Client and Server remain the authorization authorities; the
 projection does not grant room access or borrow another session's permission.
 Launch credentials and config paths stay in the main process. Unknown operations
 and requests from another renderer origin are rejected before any forwarding.
+`/api/room` is a GET-only Console transcript read; the native shell rejects
+`POST /api/room`. Agents send chat through the published `teamup_send_message`
+MCP tool. Named Console writes, such as Board changes and child-room creation,
+continue through the selected Client's authenticated and actor-guarded route.
 
 The Client runtime provides the actor guard to the native Windows caller: Workspace advertises `expected_actor_supported: true`. For every session-scoped read and write, the shell sends `X-TeamUp-Expected-Member` with the member UUID captured in its actor route. The Client checks the expected member at the authoritative dispatch boundary and binds the operation to that identity, including coordinator commands. A mismatch returns HTTP 409 `member_identity_changed`; the operation is not dispatched under a replacement identity. A shell must fail closed when the capability is absent. Existing callers that omit the header retain their current behavior. Mutations are not blindly retried.
 
