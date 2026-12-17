@@ -6,12 +6,12 @@ import shutil
 import subprocess
 import sys
 from contextlib import suppress
-from functools import partial
 from pathlib import Path
 
 from teamup_client.wake_driver import WakeDriver, is_uuid
 
 ANTIGRAVITY_TIMEOUT = 15
+WINDOWS_COMMAND_LINE_LIMIT = 32767
 
 
 def _is_windows_shell_wrapper(path, platform):
@@ -83,9 +83,29 @@ async def submit_antigravity(command, address, token, text, *, permitted=None):
             await process.wait()
 
 
+
+class AntigravityDriver:
+    """One-shot sidecar transport; it cannot observe or edit a submitted turn."""
+
+    def __init__(self, command):
+        self.command = tuple(command)
+
+    @property
+    def one_shot_batch_available(self):
+        return sys.platform == "win32"
+
+    def batch_fits(self, address, text):
+        argv = [*self.command, "send-message", "--title=TeamUp mention", address, text]
+        command_line = subprocess.list2cmdline(argv)
+        return len(command_line.encode("utf-16-le", errors="surrogatepass")) // 2 + 1 <= WINDOWS_COMMAND_LINE_LIMIT
+
+    async def __call__(self, address, token, text, *, permitted=None):
+        return await submit_antigravity(self.command, address, token, text, permitted=permitted)
+
+
 def sidecar_driver(command) -> WakeDriver | None:
     if not command or _is_windows_shell_wrapper(command[0], sys.platform):
         return None
     if not (os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")):
         return None
-    return partial(submit_antigravity, tuple(command))
+    return AntigravityDriver(command)

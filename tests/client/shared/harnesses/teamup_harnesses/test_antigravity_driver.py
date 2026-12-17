@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import sys
 
 from teamup_harnesses import antigravity, drivers
@@ -104,3 +105,33 @@ def test_antigravity_sidecar_does_not_advertise_windows_shell_wrappers(monkeypat
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "test-sidecar-token")
     monkeypatch.setattr(antigravity.sys, "platform", "win32")
     assert "antigravity" not in drivers((), antigravity_command=("agentapi.cmd",))
+
+
+def test_one_shot_batch_capability_is_windows_only(monkeypatch):
+    driver = antigravity.AntigravityDriver(("agentapi",))
+    monkeypatch.setattr(antigravity.sys, "platform", "win32")
+    assert driver.one_shot_batch_available is True
+    monkeypatch.setattr(antigravity.sys, "platform", "linux")
+    assert driver.one_shot_batch_available is False
+
+
+def test_batch_fits_counts_complete_escaped_windows_argv_in_utf16(monkeypatch):
+    driver = antigravity.AntigravityDriver(("C:/路径/agentapi.exe", "quoted argument"))
+    text = '你好😀 "quoted" \\\\ tail'
+    argv = [*driver.command, "send-message", "--title=TeamUp mention", CONV_ID, text]
+    units = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1
+    monkeypatch.setattr(antigravity, "WINDOWS_COMMAND_LINE_LIMIT", units)
+    assert driver.batch_fits(CONV_ID, text)
+    monkeypatch.setattr(antigravity, "WINDOWS_COMMAND_LINE_LIMIT", units - 1)
+    assert not driver.batch_fits(CONV_ID, text)
+    assert not antigravity.AntigravityDriver(("x" * 32767,)).batch_fits(CONV_ID, "text")
+
+
+def test_driver_propagates_permission_and_outcomes(tmp_path):
+    capture = tmp_path / "submitted"
+    command = (sys.executable, "-c", f"open({str(capture)!r}, 'w').write('called')")
+    driver = antigravity.AntigravityDriver(command)
+    assert asyncio.run(driver(CONV_ID, None, "消息", permitted=lambda: False)) is False
+    assert not capture.exists()
+    assert asyncio.run(driver(CONV_ID, None, "消息", permitted=lambda: True)) is True
+    assert capture.read_text() == "called"
