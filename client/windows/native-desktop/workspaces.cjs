@@ -27,8 +27,51 @@ function bounded(promise, signal, late = () => {}) {
   });
 }
 
-function membershipKey(entry) {
-  return entry ? JSON.stringify([entry.membership_id ?? null, entry.current ?? null, entry.acknowledged ?? null]) : null;
+const ambiguousMembership = Symbol('ambiguous membership');
+function membershipKey(entry, member) {
+  const effectiveMember = entry?.member_id ?? member ?? null;
+  return entry ? JSON.stringify([typeof effectiveMember === 'string' ? effectiveMember.toLowerCase() : effectiveMember, entry.membership_id ?? null,
+    entry.current ?? null, entry.acknowledged ?? null]) : null;
+}
+function roomMembership(snapshot, local, member, roomId) {
+  const rooms = snapshot.rooms?.filter(room => room.id === roomId) ?? [];
+  if (rooms.length > 1) return ambiguousMembership;
+  const entries = rooms[0]?.memberships?.filter(entry => entry.session === local) ?? [];
+  if (!entries.length) return null;
+  const explicit = entries[0].member_id;
+  if (entries.length !== 1 || (explicit != null &&
+      (typeof explicit !== 'string' || typeof member !== 'string' || explicit.toLowerCase() !== member.toLowerCase()))) {
+    return ambiguousMembership;
+  }
+  return membershipKey(entries[0], member);
+}
+function uniqueById(entries, id) {
+  const matches = (entries ?? []).filter(entry => entry.id === id);
+  return matches.length === 1 ? matches[0] : null;
+}
+function leadershipEpoch(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? BigInt(value) : 0n;
+  if (typeof value === 'string' && /^[0-9]+$/.test(value)) return BigInt(value);
+  return 0n;
+}
+function leadershipVersion(room) {
+  const top = leadershipEpoch(room.leadership_epoch);
+  const nested = leadershipEpoch(room.leadership?.leadership_epoch);
+  return top > nested ? top : nested;
+}
+function mergeLeadership(target, source) {
+  const top = leadershipEpoch(source.leadership_epoch);
+  const nested = leadershipEpoch(source.leadership?.leadership_epoch);
+  const incoming = top > nested ? top : nested;
+  if (incoming <= leadershipVersion(target)) return;
+  delete target.leadership;
+  delete target.leadership_epoch;
+  delete target.leader_member_id;
+  if (nested === incoming && nested > 0n) target.leadership = source.leadership;
+  if (top === incoming && top > 0n) {
+    target.leadership_epoch = source.leadership_epoch;
+    if ('leader_member_id' in source) target.leader_member_id = source.leader_member_id;
+  }
 }
 function sameRoute(a, b, room) {
   return !!a && !!b && attachmentKey(a.profile) === attachmentKey(b.profile) &&
@@ -123,15 +166,19 @@ class Workspaces {
       available++;
       directory ||= snapshot.directory_available === true;
       const localIds = new Map();
+      const activeCounts = new Map();
+      for (const session of snapshot.sessions) activeCounts.set(session.id, (activeCounts.get(session.id) ?? 0) + 1);
       for (const session of snapshot.sessions) {
-        if (typeof session.id !== 'string') continue;
+        if (typeof session.id !== 'string' || activeCounts.get(session.id) !== 1) continue;
         const id = identifier(profile, session.id, session.member_id ?? '');
         localIds.set(session.id, id);
         routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, supported:snapshot.expected_actor_supported === true, ready:session.state === 'ready', memberships:new Map(), retired:false});
         sessions.push({...session,id});
       }
+      const retiredCounts = new Map();
+      for (const entry of snapshot.retired_sessions ?? []) retiredCounts.set(entry.id, (retiredCounts.get(entry.id) ?? 0) + 1);
       for (const entry of snapshot.retired_sessions ?? []) {
-        if (typeof entry.id !== 'string') continue;
+        if (typeof entry.id !== 'string' || retiredCounts.get(entry.id) !== 1) continue;
         const id = identifier(profile, entry.id, entry.member_id ?? '', true);
         routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,supported:snapshot.expected_actor_supported === true,ready:true,memberships:new Map(),retired:true});
         retired.push({...entry,id});
@@ -140,22 +187,20 @@ class Workspaces {
         if (typeof room.id !== 'string') continue;
         let merged = rooms.get(room.id);
         if (!merged) {
-          merged = {...room,memberships:[]};
+          const {leadership, leadership_epoch, leader_member_id, ...base} = room;
+          merged = {...base,memberships:[]};
           rooms.set(room.id, merged);
-        } else {
-          if (number(room.latest_message_id) > number(merged.latest_message_id)) merged.latest_message_id = room.latest_message_id;
-          const epoch = room.leadership?.leadership_epoch ?? room.leadership_epoch ?? 0;
-          const prior = merged.leadership?.leadership_epoch ?? merged.leadership_epoch ?? 0;
-          if (epoch > prior) {
-            for (const field of ['leadership','leadership_epoch','leader_member_id']) {
-              if (field in room) merged[field] = room[field];
-            }
-          }
+        } else if (number(room.latest_message_id) > number(merged.latest_message_id)) {
+          merged.latest_message_id = room.latest_message_id;
         }
+        mergeLeadership(merged, room);
         for (const membership of room.memberships ?? []) {
           const id = localIds.get(membership.session);
-          if (id) routes.get(id).memberships.set(room.id, membershipKey(membership));
-          if (id && !merged.memberships.some(item => item.session === id)) {
+          if (!id) continue;
+          const route = routes.get(id);
+          const scope = roomMembership(snapshot, route.local, route.member, room.id);
+          route.memberships.set(room.id, scope);
+          if (scope !== ambiguousMembership && !merged.memberships.some(item => item.session === id)) {
             merged.memberships.push({...membership,session:id});
           }
         }
@@ -204,13 +249,13 @@ class Workspaces {
       if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(404,'not_found');
     }
-    if (route.retired && request.method==='POST') return failure(404,'not_found');
+    if (route.retired && (request.method !== 'GET' || target.pathname !== '/api/retired')) return failure(404,'not_found');
     const latest = await this.read(route.profile, '/api/workspace', signal);
     if (latest.expected_actor_supported !== true || typeof latest.room_history_epoch !== 'string' || !latest.room_history_epoch || typeof route.member !== 'string' || !route.member) {
       return failure(503,'unavailable');
     }
     if (latest.room_history_epoch !== route.epoch) return failure(409,'membership_changed');
-    const current = (route.retired ? latest.retired_sessions : latest.sessions)?.find(item=>item.id===route.local);
+    const current = uniqueById(route.retired ? latest.retired_sessions : latest.sessions, route.local);
     if (!current || (!route.retired && current.state!=='ready') || (current.member_id??null)!==route.member) {
       if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(409,'membership_changed');
@@ -218,11 +263,11 @@ class Workspaces {
     const room = target.searchParams.get('room');
     const membership = snapshot => {
       if (!room) return null;
-      const entry = snapshot.rooms?.find(item => item.id === room)?.memberships
-        ?.find(item => item.session === route.local);
-      return membershipKey(entry);
+      return roomMembership(snapshot, route.local, route.member, room);
     };
-    if (room && membership(latest) !== (route.memberships.get(room) ?? null)) {
+    if (room && (membership(latest) === ambiguousMembership ||
+                 route.memberships.get(room) === ambiguousMembership ||
+                 membership(latest) !== (route.memberships.get(room) ?? null))) {
       return failure(409,'membership_changed');
     }
     const local = new URL(target);
@@ -253,14 +298,15 @@ class Workspaces {
       const freshSnapshot = await this.read(route.profile, '/api/workspace', signal);
       const currentProfiles = await bounded(this.profiles(), signal);
       const freshRoute = this.routes.get(session);
-      const actor = (route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions)
-        ?.find(item => item.id === route.local);
+      const actor = uniqueById(route.retired ? freshSnapshot.retired_sessions : freshSnapshot.sessions, route.local);
       if (!sameRoute(freshRoute, route, room) || !freshRoute.ready || !freshRoute.supported ||
           !currentProfiles.some(profile => attachmentKey(profile) === attachmentKey(route.profile)) ||
           freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
           !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||
           !actor || (!route.retired && actor.state !== 'ready') || actor.member_id !== route.member ||
-          (room && membership(freshSnapshot) !== (route.memberships.get(room) ?? null))) {
+          (room && (membership(freshSnapshot) === ambiguousMembership ||
+                    route.memberships.get(room) === ambiguousMembership ||
+                    membership(freshSnapshot) !== (route.memberships.get(room) ?? null)))) {
         return failure(409,'membership_changed');
       }
       if (signal.aborted) throw signal.reason;

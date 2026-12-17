@@ -549,3 +549,115 @@ test('legacy membership without an ID remains routable when the displayed scope 
   assert.equal(response.status,200);
   assert.equal(calls.filter(c=>c.path==='/api/room').length,1);
 });
+
+test('membership projection binds the unique source actor and rejects ambiguous entries',async()=>{
+  for (const variant of ['legacy','matching','conflict','duplicate']) {
+    const {workspaces,handler,snapshots,calls}=setup();
+    const membership=snapshots.get('worker').rooms[0].memberships[0];
+    if(variant==='matching') membership.member_id=MEMBER_B;
+    if(variant==='conflict') membership.member_id=SUCCESSOR;
+    if(variant==='duplicate') snapshots.get('worker').rooms[0].memberships.push({...membership,member_id:SUCCESSOR});
+    const first=await workspaces.workspace();
+    const worker=first.sessions.find(s=>s.label==='Worker');
+    const shown=first.rooms[0].memberships.filter(m=>m.session===worker.id);
+    const response=await handler(request('/api/room?session='+worker.id+'&room='+ROOM));
+    assert.equal(response.status,['legacy','matching'].includes(variant)?200:409,variant);
+    assert.equal(shown.length,['legacy','matching'].includes(variant)?1:0,variant);
+    assert.equal(calls.filter(c=>c.path==='/api/room').length,['legacy','matching'].includes(variant)?1:0,variant);
+  }
+});
+
+test('duplicate session descriptors are omitted without affecting another Client with the same local ID',async()=>{
+  const {workspaces,handler,snapshots}=setup();
+  snapshots.get('worker').sessions.push({...snapshots.get('worker').sessions[0],member_id:SUCCESSOR});
+  const first=await workspaces.workspace();
+  assert.deepEqual(first.sessions.map(s=>s.label),['Lead']);
+  assert.equal(first.rooms[0].memberships.length,1);
+  assert.equal((await handler(request('/api/room?session='+first.sessions[0].id+'&room='+ROOM))).status,200);
+});
+
+test('new ambiguity blocks both initial dispatch and recovery',async()=>{
+  for(const recovery of [false,true]) {
+    const {workspaces,handler,snapshots}=setup();
+    const first=await workspaces.workspace();
+    const worker=first.sessions.find(s=>s.label==='Worker');
+    const entries=snapshots.get('worker').rooms[0].memberships;
+    const original=workspaces.call;
+    let forwards=0;
+    if(!recovery) entries.push({...entries[0],member_id:SUCCESSOR});
+    workspaces.call=async(profile,req,target,expected)=>{
+      if(target.pathname==='/api/room') {
+        forwards++;
+        if(recovery && forwards===1) {
+          entries.push({...entries[0],member_id:SUCCESSOR});
+          throw Object.assign(new Error('closed'),{code:'CLIENT_TRANSPORT_CLOSED'});
+        }
+      }
+      return original(profile,req,target,expected);
+    };
+    const response=await handler(request('/api/room?session='+worker.id+'&room='+ROOM));
+    assert.equal(response.status,409);
+    assert.equal(forwards,recovery?1:0);
+  }
+});
+
+test('retired identity is confined to history and never borrows a live room membership',async()=>{
+  const {workspaces,handler,snapshots}=setup();
+  snapshots.get('worker').retired_sessions=[{id:'same-local-id',member_id:SUCCESSOR,label:'Retired'}];
+  const first=await workspaces.workspace();
+  const retired=first.retired_sessions[0];
+  const active=first.sessions.find(s=>s.label==='Worker');
+  assert.notEqual(retired.id,active.id);
+  assert.equal(first.rooms[0].memberships.some(m=>m.session===retired.id),false);
+  assert.equal((await handler(request('/api/room?session='+retired.id+'&room='+ROOM))).status,404);
+  assert.equal((await handler(request('/api/retired?session='+retired.id))).status,200);
+});
+
+test('leadership merge uses the greatest numeric epoch and replaces incompatible fields',async()=>{
+  const sources=[
+    {key:'a',name:'A', room:{leadership:{leadership_epoch:2,leader:{member_id:'old'}},leadership_epoch:2,leader_member_id:'old'}},
+    {key:'b',name:'B', room:{leadership_epoch:'10',leader_member_id:'new'}},
+    {key:'c',name:'C', room:{leadership_epoch:'9',leader_member_id:'middle'}},
+  ];
+  const workspaces=new Workspaces(sources,async profile=>Response.json({sessions:[],
+    rooms:[{id:ROOM,name:'Shared',memberships:[],...profile.room}]}));
+  let room=(await workspaces.workspace()).rooms[0];
+  assert.equal(room.leadership_epoch,'10');
+  assert.equal(room.leader_member_id,'new');
+  assert.equal('leadership' in room,false);
+  sources[2].room={leadership:{leadership_epoch:11,leader:{member_id:'latest'}}};
+  room=(await workspaces.workspace()).rooms[0];
+  assert.equal(room.leadership.leadership_epoch,11);
+  assert.equal(room.leadership.leader.member_id,'latest');
+  assert.equal('leadership_epoch' in room,false);
+  assert.equal('leader_member_id' in room,false);
+});
+
+test('a single source with inconsistent leadership shapes keeps only its greatest valid epoch',async()=>{
+  const workspaces=new Workspaces([{key:'a'}],async()=>Response.json({sessions:[],rooms:[{
+    id:ROOM,memberships:[],leadership:{leadership_epoch:2,leader:{member_id:'old'}},
+    leadership_epoch:10,leader_member_id:'new',
+  }]}));
+  const room=(await workspaces.workspace()).rooms[0];
+  assert.equal(room.leadership_epoch,10);
+  assert.equal(room.leader_member_id,'new');
+  assert.equal('leadership' in room,false);
+});
+
+test('duplicate source room descriptors cannot ambiguously authorize a scoped request',async()=>{
+  const {workspaces,handler,snapshots}=setup();
+  const room=snapshots.get('worker').rooms[0];
+  snapshots.get('worker').rooms.push({...room,memberships:[...room.memberships]});
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  assert.equal(first.rooms[0].memberships.some(item=>item.session===worker.id),false);
+  assert.equal((await handler(request('/api/room?session='+worker.id+'&room='+ROOM))).status,409);
+});
+
+test('a unique explicit UUID with different letter case remains the same membership',async()=>{
+  const {workspaces,handler,snapshots}=setup();
+  snapshots.get('worker').rooms[0].memberships[0].member_id=MEMBER_B.toUpperCase();
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  assert.equal((await handler(request('/api/room?session='+worker.id+'&room='+ROOM))).status,200);
+});

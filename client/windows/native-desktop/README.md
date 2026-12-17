@@ -50,8 +50,12 @@ and native focus refresh; its absence preserves the existing macOS, WSL, and
 browser behavior. This capability is supplied by the shell, not by a Server, and
 does not grant access. Before an initial scoped call and before a recovery retry,
 the shell requires the selected room membership and Board scope to match the
-membership it displayed. A changed scope returns `membership_changed` without
-forwarding the stale request. Profile transport grouping resolves relative CA
+membership it displayed. A changed or ambiguous scope returns `membership_changed` without
+forwarding the stale request. A legacy membership with no member ID is associated only with a
+unique active local session; conflicting or duplicate entries are not projected as membership.
+Retired sessions use only `/api/retired` history and cannot act as live room members. Room leadership
+uses the highest valid numeric epoch observed across both published shapes; newer observations
+replace leadership fields as a unit and omit fields they do not supply. Profile transport grouping resolves relative CA
 paths against each profile's directory and compares their canonical file paths;
 profile file revisions remain separate from the pinned transport identity.
 
