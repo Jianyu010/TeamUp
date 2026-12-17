@@ -21,6 +21,16 @@ jobs on hosted runners under fork restrictions. A revocation cannot recall
 a run already approved. The merge worker still requires a fresh maintainer
 decision via ready. Existing manual workflow approvals remain available.
 
+## Final outside evidence
+
+The merge worker validates the final ready actor's live maintainer role
+and the GitHub Actions bot as status publisher for outside PRs. On the
+admitted route require all jobs from a single successful native pr.yml
+run belonging to the PR, fork, branch, head and live main revision. If
+main moves, push a new revision for fresh CI and request final review
+again. The controller also checks live main before granting a pending run.
+Manual workflow triage remains available for PRs outside admission.
+
 ## Advisory fork review
 
 After native CI succeeds, the merge queue may send the admitted public patch

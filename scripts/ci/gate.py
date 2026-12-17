@@ -1427,6 +1427,49 @@ def auto_for_sha(gh: GitHub, sha: str, required: list[str], run_url: str) -> Non
     auto(gh, numbers[0], required, run_url)
 
 
+def native_fork_run(pull, run, workflow_id):
+    """Match the PR identity independently of the display title and head SHA."""
+    head = pull["head"]
+    return (
+        run["workflow_id"] == workflow_id
+        and run["path"] == ".github/workflows/pr.yml"
+        and run["event"] == "pull_request"
+        and (run["head_repository"] or {}).get("id") == head["repo"]["id"]
+        and run["head_branch"] == head["ref"]
+        and run["display_title"].startswith(f"CI #{pull['number']} at ")
+    )
+
+
+def admitted_ci_problem(gh, pull, required):
+    """Verify one complete, current native run before accepting a fork override."""
+    if "ci/accepted" not in {label["name"] for label in pull.get("labels", [])}:
+        return None
+    head = pull["head"]
+    base = pull["base"]["sha"]
+    if not head.get("repo") or not head["repo"].get("fork"):
+        return "ci/accepted is for fork PRs only"
+    workflow = "/actions/workflows/pr.yml"
+    workflow_id = gh.call("GET", workflow)["id"]
+    runs = gh.call("GET", f"{workflow}/runs?event=pull_request&head_sha={head['sha']}&per_page=100")
+    candidates = [
+        r for r in runs["workflow_runs"]
+        if native_fork_run(pull, r, workflow_id)
+        and r["head_sha"] == head["sha"]
+        and r["display_title"] == f"CI #{pull['number']} at {base}"
+    ]
+    if not candidates:
+        return "missing native fork CI for this PR and base"
+    run = max(candidates, key=lambda r: r["id"])
+    if run["conclusion"] != "success":
+        return "latest native fork CI did not pass"
+    jobs = gh.pages(f"/actions/runs/{run['id']}/jobs", key="jobs")
+    if not set(required) <= {j["name"] for j in jobs if j["conclusion"] == "success"}:
+        return "missing passing jobs in the native fork run"
+    if gh.call("GET", "/git/ref/heads/main")["object"]["sha"] != base:
+        return "main advanced, sync main and push a new revision"
+    return None
+
+
 def override(
     gh: GitHub,
     pull: dict[str, Any],
@@ -1444,6 +1487,8 @@ def override(
     problems = ready_problems(
         gh.role(who) if who else "none", pull, gh.check_runs(sha), required
     )
+    if not problems and (reason := admitted_ci_problem(gh, pull, required)):
+        problems.append(reason)
     others = [n for n in gh.open_pulls_with_head(sha) if n != number]
     if others:
         problems.append(f"head is also the head of open PR #{others[0]}")

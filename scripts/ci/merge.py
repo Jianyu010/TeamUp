@@ -51,9 +51,11 @@ from scripts.ci.gate import (
     HOLD,
     HOLD_NAMES,
     LABEL,
+    MAINTAINER_ROLES,
     OVERRIDE_SUCCESS,
     TRUSTED_AUTHORS,
     GitHub,
+    admitted_ci_problem,
     load_policy,
     required_checks,
     tier1_problems,
@@ -250,6 +252,17 @@ def still_mergeable(
         LABEL not in labels or gate_description(checks, sha) != OVERRIDE_SUCCESS
     ):
         return f"an outside PR needs a maintainer's `{LABEL}` for this head"
+    if pull.get("author_association") not in TRUSTED_AUTHORS:
+        actor = checks.labeled_by(number)
+        if not actor or checks.role(actor) not in MAINTAINER_ROLES:
+            return "final approval needs a current maintainer"
+        statuses = checks.pages(f"/commits/{sha}/statuses")
+        latest = next((s for s in statuses if s["context"] == CONTEXT), {})
+        if ((latest.get("creator") or {}).get("login") != "github-actions[bot]"
+            or latest.get("state") != "success" or latest.get("description") != OVERRIDE_SUCCESS):
+            return "missing trusted final gate status"
+        if reason := admitted_ci_problem(checks, pull, required or []):
+            return reason
     problems = tier1_problems(checks.check_runs(sha), required) if required else []
     if problems:
         return problems[0]

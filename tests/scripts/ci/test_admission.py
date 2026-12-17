@@ -69,6 +69,8 @@ def fork():
         if method == "GET":
             if path.startswith("/compare/"):
                 return {"files": gh.file_entries.return_value}
+            if path == "/git/ref/heads/main":
+                return {"object": {"sha": BASE}}
             if path == ci.WORKFLOW:
                 return {"id": 9}
             if path.startswith(ci.WORKFLOW + "/runs?"):
@@ -240,3 +242,25 @@ def test_review_after_admission(fork, monkeypatch, case):
 def test_partial_patch_cannot_receive_clean_review():
     with pytest.raises(ci.Pause):
         fork_review.messages([{"filename": "file", "patch": "+x", "changes": 2}])
+
+
+@pytest.mark.parametrize("case", ["pass", "old", "wrong", "partial", "failed"])
+def test_final_current_native_evidence(fork, case):
+    from scripts.ci.gate import admitted_ci_problem
+
+    gh, event, run, _ = fork
+    pr = event["pull_request"]
+    run["conclusion"] = "failure" if case == "failed" else "success"
+    if case == "wrong":
+        run["display_title"] = "CI #8 at " + BASE
+    gh.pages.side_effect = None
+    gh.pages.return_value = (
+        [] if case == "partial" else [{"name": "required", "conclusion": "success"}]
+    )
+    if case == "old":
+        gh.call.side_effect = [
+            {"id": 9},
+            {"workflow_runs": [run]},
+            {"object": {"sha": "stale"}},
+        ]
+    assert (admitted_ci_problem(gh, pr, ["required"]) is None) == (case == "pass")
