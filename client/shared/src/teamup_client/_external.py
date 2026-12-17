@@ -34,6 +34,9 @@ class Mailbox:
             CREATE TABLE IF NOT EXISTS timeline (
                 seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, targets TEXT, body TEXT
             );
+            CREATE TABLE IF NOT EXISTS delivered_mentions (
+                target TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(target,seq)
+            );
             CREATE TABLE IF NOT EXISTS timeline_progress (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1), ref TEXT NOT NULL
             );
@@ -165,6 +168,25 @@ class Mailbox:
         await self.provider.authorize()
         await self._sync()
         return self.provider.author_id
+
+    def unread_count(self, label):
+        return self.db.execute(
+            """
+            SELECT count(*) FROM timeline t
+            WHERE instr(','||t.targets||',', ','||?||',')>0
+            AND NOT EXISTS (SELECT 1 FROM delivered_mentions d WHERE d.target=? AND d.seq=t.seq)
+        """,
+            (label, label),
+        ).fetchone()[0]
+
+    def mentions(self, label, *, after, limit):
+        rows = self.timeline(target=label, after=after, limit=limit)
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO delivered_mentions(target,seq) VALUES(?,?)",
+                ((label, row[0]) for row in rows),
+            )
+        return rows
 
     def timeline(
         self, *, after=0, before=None, limit=50, target=None, query="", ref=None

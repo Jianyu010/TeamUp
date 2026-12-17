@@ -170,7 +170,7 @@ def _room_result(
 def transcript_page(messages: list[dict], members: list[dict], *, limit: int, after: int | None, more: bool) -> dict:
     """Format an authorized room page without claiming board or retention capabilities."""
     result = _room_result({}, {"messages": messages}, _message_members(members),
-                          after=after, limit=limit, has_older=more)
+                          after=after, limit=limit, has_older=after is None and more)
     result["more_recent"] = after is not None and more
     return result
 

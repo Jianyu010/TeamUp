@@ -3,6 +3,7 @@ import secrets
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -164,3 +165,84 @@ def test_one_room_through_authenticated_ipc_and_workspace():
 
     with TemporaryDirectory() as tmp:
         asyncio.run(run(Path(tmp)))
+
+
+def test_stateless_pages_and_exact_unread_counts_survive_restart(tmp_path):
+    async def run():
+        room = Room()
+        key = secrets.token_urlsafe(32)
+        mail = Mailbox(room, tmp_path / "history", "scope", "group", "reader")
+
+        def start():
+            return RoomBackend(mail, key, tmp_path, "Pilot", "test")
+
+        backend = start()
+        try:
+            await backend.execute(
+                key, "register", {"name": "Tester", "description": "Reads notices"}
+            )
+            await backend.shutdown()
+            backend = start()
+            for i in range(102):
+                room.messages.append(
+                    Change(
+                        str(i),
+                        "message",
+                        "group",
+                        str(i),
+                        "peer",
+                        f"[TeamUp other -> reader]\nnotice {i}",
+                    )
+                )
+            status = await backend.execute(key, "mention_status", {})
+            assert status["unread_mentions"] == 102
+            first = (await backend.execute(key, "notifications", {}))["notifications"]
+            assert len(first) == 50
+            assert (await backend.execute(key, "notifications", {}))[
+                "notifications"
+            ] == first
+            assert (await backend.execute(key, "mention_status", {}))[
+                "unread_mentions"
+            ] == 52
+            page = await backend.execute(key, "notifications", {"after": 100})
+            assert [n["event_id"] for n in page["notifications"]] == [101, 102]
+            assert (await backend.execute(key, "mention_status", {}))[
+                "unread_mentions"
+            ] == 50
+            page = await backend.execute(
+                key, "notifications", {"after": first[-1]["event_id"]}
+            )
+            assert len(page["notifications"]) == 50
+            assert (await backend.execute(key, "mention_status", {}))[
+                "unread_mentions"
+            ] == 0
+            session = (await backend.view("/api/workspace", {}))["sessions"][0]["id"]
+            result = await backend.view(
+                "/api/room",
+                {
+                    "session": session,
+                    "room": backend.room_id,
+                    "after": "1",
+                    "limit": "5",
+                },
+            )
+            assert result["more_recent"] and result["older"] is None
+            with pytest.raises(ClientError, match="Invalid operation"):
+                await backend.execute(
+                    key,
+                    "send_message",
+                    {
+                        "room_id": backend.room_id,
+                        "client_message_id": "many",
+                        "text": "test",
+                        "mention_member_ids": [str(uuid4()) for _ in range(17)],
+                    },
+                )
+            room.author_id = "newbot"
+            with pytest.raises(ClientError, match="identity has changed"):
+                await backend.execute(key, "mention_status", {})
+        finally:
+            await backend.shutdown()
+            mail.close()
+
+    asyncio.run(run())

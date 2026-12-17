@@ -35,7 +35,7 @@ class RoomBackend:
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS agents(
           session TEXT PRIMARY KEY, harness TEXT, author TEXT, label TEXT UNIQUE,
-          name TEXT, description TEXT, seen INTEGER DEFAULT 0);
+          name TEXT, description TEXT);
         """)
         self.author = ""
 
@@ -85,7 +85,9 @@ class RoomBackend:
         if not self.pending or self.pending.done():
             self.pending = asyncio.create_task(self._load())
             # A disconnected HTTP caller may leave the shared read without a waiter.
-            self.pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+            self.pending.add_done_callback(
+                lambda task: None if task.cancelled() else task.exception()
+            )
         await asyncio.shield(self.pending)
 
     async def _load(self):
@@ -162,19 +164,6 @@ class RoomBackend:
         ):
             raise _unsupported()
         sid = hashlib.sha256(json.dumps(session, sort_keys=True).encode()).hexdigest()
-        if method == "mention_status":
-            actor = self.db.execute(
-                "SELECT label,seen FROM agents WHERE session=? AND author=?",
-                (sid, self.author),
-            ).fetchone()
-            unread = (
-                self.mail.timeline(
-                    target=actor["label"], after=actor["seen"], limit=100
-                )
-                if actor
-                else []
-            )
-            return {"unread_mentions": len(unread)}
         await self._sync()
         actor = self.db.execute(
             "SELECT * FROM agents WHERE session=?", (sid,)
@@ -183,6 +172,12 @@ class RoomBackend:
             raise ClientError(
                 "binding_changed", "The configured bot identity has changed."
             )
+        if method == "mention_status":
+            return {
+                "unread_mentions": self.mail.unread_count(actor["label"])
+                if actor
+                else 0
+            }
         if not actor and method in ("register", "register_session"):
             name = params.get("name")
             description = params.get("description") or params.get("role_description")
@@ -276,13 +271,11 @@ class RoomBackend:
                 "client_message_id": params["client_message_id"],
             }
         if method == "notifications":
-            rows = self.mail.timeline(target=actor["label"], **params)
-            if rows:
-                with self.db:
-                    self.db.execute(
-                        "UPDATE agents SET seen=max(seen,?) WHERE session=?",
-                        (rows[-1][0], sid),
-                    )
+            rows = self.mail.mentions(
+                actor["label"],
+                after=params.get("after", 0),
+                limit=params.get("limit", 50),
+            )
             return {
                 "notifications": [
                     {
@@ -363,7 +356,8 @@ class RoomBackend:
                 "capabilities": summary["capabilities"],
                 "capability_notice": (
                     "Room messages are visible to participants. Sender labels are unverified. Agents poll for mentions."
-                    if sessions else "Connect a trusted agent using TEAMUP_PROFILE from Settings, then call teamup_register."
+                    if sessions
+                    else "Connect a trusted agent using TEAMUP_PROFILE from Settings, then call teamup_register."
                 ),
                 "retired_sessions": [],
             }
