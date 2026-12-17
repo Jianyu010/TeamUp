@@ -53,7 +53,7 @@ function shouldRefreshOnFocus(startupHidden, stageHidden, workspace) {
   return !startupHidden || (!stageHidden && (workspace?.native_shell === true || Boolean(workspace?.workspace_poll_supported)));
 }
 function sameWorkspaceHistory(previous, incoming) {
-  return previous?.room_history_epoch === incoming?.room_history_epoch;
+  return previous != null && incoming != null && previous.room_history_epoch === incoming.room_history_epoch;
 }
 function workspaceHistoryChanged(previous, incoming) {
   return Boolean(previous?.room_history_epoch) && !sameWorkspaceHistory(previous, incoming);
@@ -1711,6 +1711,8 @@ async function refreshVersions() {
 }
 
 function applyWorkspace(snapshot, {revalidate = false, background = false} = {}) {
+  const previousWorkspace = state.workspace;
+  state.workspace ??= {sessions: [], rooms: []};
   let taskRead;
   if (snapshotAuthority(snapshot) !== "authorized") {
     clearCachedViews();
@@ -1719,7 +1721,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     else renderWorkspace();
     return;
   }
-  if (state.page === "room" && sameWorkspaceHistory(state.workspace, snapshot) &&
+  if (state.page === "room" && sameWorkspaceHistory(previousWorkspace, snapshot) &&
       isStaleFallbackBoard(state.workspace, snapshot, state.room, state.reader)) {
     const previousJoin = activeRoom()?.memberships.find((item) => item.session === state.reader);
     if (previousJoin) {
@@ -1743,7 +1745,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   const oldBoard = previousRoom?.memberships.find((item) => item.session === oldReader);
   const previousTaskScope = taskReadScope(previousRoom);
   const usedWarmRooms = warmRooms();
-  if (workspaceHistoryChanged(state.workspace, snapshot)) {
+  if (workspaceHistoryChanged(previousWorkspace, snapshot)) {
     clearCachedViews();
   }
   state.workspace = snapshot;

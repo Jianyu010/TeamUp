@@ -18,7 +18,9 @@ test('only advertised native shell changes read deadlines and focus refresh',()=
     assert.equal(focus(true,false,workspace),false);
     assert.equal(changedEpoch(workspace,{room_history_epoch:'new'}),false);
   }
-  assert.equal(sameEpoch(null,{}),true);
+  assert.equal(sameEpoch(null,{}),false);
+  assert.equal(sameEpoch(undefined,{}),false);
+  assert.equal(sameEpoch({},{}),true);
   assert.equal(sameEpoch(null,{room_history_epoch:'new'}),false);
   assert.equal(changedEpoch({room_history_epoch:'old'},{room_history_epoch:'old'}),false);
   assert.equal(changedEpoch({room_history_epoch:'old'},{room_history_epoch:'new'}),true);
@@ -68,6 +70,14 @@ test('native startup hides unsupported Settings but keeps versions and connectio
 test('empty startup Workspace keeps preview and poll capabilities disabled',()=>{
   const source=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/console.js'),'utf8');
   assert.match(source,/workspace:\s*\{sessions:\s*\[\],\s*rooms:\s*\[\]\}/);
+  const normalize=source.match(/const previousWorkspace = state\.workspace;\s*state\.workspace \?\?= \{sessions: \[\], rooms: \[\]\};/)?.[0];
+  assert.ok(normalize);
+  for (const missing of [null, undefined]) {
+    const state={workspace:missing};
+    const previous=vm.runInNewContext(normalize+';previousWorkspace', {state});
+    assert.equal(previous,missing);
+    assert.equal(JSON.stringify(state.workspace),'{"sessions":[],"rooms":[]}');
+  }
   const warm=source.match(/const warmRooms = .*?;/)?.[0];
   const poll=source.match(/const params = poll && .*?;/)?.[0];
   assert.ok(warm && poll);
