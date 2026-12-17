@@ -571,8 +571,24 @@ def test_outside_pr_cannot_merge_with_missing_or_previous_approval(labels, descr
     assert gh.writes == []
 
 
-def test_outside_pr_merges_with_current_maintainer_approval():
-    gh = FakeGitHub(
+@pytest.mark.parametrize(("role","publisher","allowed"), [
+    ("admin", "github-actions[bot]", True),
+    ("write", "github-actions[bot]", False),
+    ("admin", "other", False),
+])
+def test_outside_pr_merges_with_current_maintainer_approval(role, publisher, allowed):
+    class FinalChecks(FakeGitHub):
+        def call(self, method, path, body=None):
+            if path.startswith("/issues/5/events"):
+                return [{"event":"labeled","actor":{"login":"owner"},"label":{"name":"ready"}}]
+            if path.startswith("/collaborators/"):
+                return {"role_name":role}
+            if "/statuses?" in path:
+                return [{"context":"merge-gate","creator":{"login":publisher},
+                         "description":ci_merge.OVERRIDE_SUCCESS,"state":"success"}]
+            return super().call(method,path,body)
+
+    gh = FinalChecks(
         [
             _api_pull(
                 5,
@@ -583,4 +599,4 @@ def test_outside_pr_merges_with_current_maintainer_approval():
         ]
     )
     apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED)
-    assert [write[1] for write in gh.writes] == ["/pulls/5/merge"]
+    assert [write[1] for write in gh.writes] == (["/pulls/5/merge"] if allowed else [])

@@ -14,6 +14,7 @@ from scripts.ci.gate import (
     MAINTAINER_ROLES,
     GitHub,
     load_policy,
+    native_fork_run,
     routing_problems,
 )
 
@@ -22,7 +23,7 @@ BOT = "github-actions[bot]"
 MARK = "<!-- teamup-admission "
 WORKFLOW = "/actions/workflows/pr.yml"
 SENSITIVE = re.compile(
-    r"auth|credential|token|password|security|permission|session|secret|migration|"
+    r"login|account|binding|auth|credential|token|password|security|permission|session|secret|migration|"
     r"install|release|backup|restore|exec|remote|wake|deploy|\.lock$|package\.json$",
     re.IGNORECASE,
 )
@@ -107,16 +108,7 @@ def grant_for(gh, pr):
 def select_run(pr, runs, grant, workflow_id):
     head = pr["head"]
     prefix = f"CI #{pr['number']} at "
-    history = [
-        r
-        for r in runs
-        if r["event"] == "pull_request"
-        and r["workflow_id"] == workflow_id
-        and r["path"] == ".github/workflows/pr.yml"
-        and (r["head_repository"] or {}).get("id") == head["repo"]["id"]
-        and r["head_branch"] == head["ref"]
-        and r["display_title"].startswith(prefix)
-    ]
+    history = [r for r in runs if native_fork_run(pr, r, workflow_id)]
     require(
         len(runs) < 100
         and sum(
@@ -177,6 +169,8 @@ def approve(gh, pr, grant):
         and grant_for(gh, latest)["id"] == grant["id"],
         "The PR changed. Waiting for reassessment.",
     )
+    require(gh.call("GET", "/git/ref/heads/main")["object"]["sha"] == pr["base"]["sha"],
+            "Main advanced. Sync main and push a new revision.")
     gh.call("POST", f"/actions/runs/{run['id']}/approve")
     return "CI approved. Check **Checks** and push fixes to this branch."
 
