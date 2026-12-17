@@ -4,6 +4,8 @@
 
 开工前读 [AGENTS.md](../AGENTS.md) 和 [开发协议](protocols/README.md)。
 
+[参与 TeamUp 开发](../CONTRIBUTING.zh-CN.md) · [CI](ci/contributor-workflow.zh-CN.md)
+
 | 文档 | 用途 |
 | --- | --- |
 | [protocols](protocols/README.md) | 适用于全仓的开发准则、契约变更与验收取证 |
