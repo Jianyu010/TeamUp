@@ -86,16 +86,26 @@ def _file(value):
 
 
 async def _probe(origin, ca):
-    tls = ssl.create_default_context(cafile=ca)
+    try:
+        tls = ssl.create_default_context(cafile=ca)
+    except (OSError, ValueError):
+        raise ProviderError("invalid_configuration") from None
+    try:
+        await _check_server(origin, tls)
+    except (httpx.HTTPError, OSError, ValueError):
+        raise ProviderError("server_unavailable") from None
+
+
+async def _check_server(origin, tls):
     async with httpx.AsyncClient(verify=tls, trust_env=False, timeout=8) as http:
         response = await http.get(origin + "/v1/version")
         if response.status_code == 404:
             legacy = await http.get(origin + "/v1/auth/capabilities")
-            if (
-                legacy.status_code == 401
-                and legacy.json().get("error", {}).get("code") == "unauthorized"
-            ):
-                return
+            if legacy.status_code == 401:
+                data = legacy.json()
+                error = data.get("error") if isinstance(data, dict) else None
+                if isinstance(error, dict) and error.get("code") == "unauthorized":
+                    return
         if response.status_code == 200:
             data = response.json()
             if (

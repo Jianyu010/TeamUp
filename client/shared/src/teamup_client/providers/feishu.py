@@ -179,6 +179,8 @@ class FeishuProfile(_FeishuRoom):
         try:
             status, raw = await self._run([*args, "--profile", self._profile], body)
             result = json.loads(raw)
+        except FileNotFoundError:
+            raise ProviderError("not_sent" if body is not None else "unavailable") from None
         except (ValueError, OSError, TimeoutError):
             raise ProviderError(failure) from None
         if not isinstance(result, dict):

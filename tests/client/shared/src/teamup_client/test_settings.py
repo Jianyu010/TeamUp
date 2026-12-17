@@ -151,3 +151,17 @@ def test_chat_probe_checks_history_without_sending(provider, fields):
     with patch.object(httpx.AsyncClient, "request", request):
         assert call("test", provider, values=fields) == {"state": "ready"}
         assert len(seen) == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_invalid_probe_response_fails_closed(legacy):
+    responses = (
+        [httpx.Response(404), httpx.Response(401, json=["unexpected"])]
+        if legacy
+        else [httpx.Response(200, text="<html>Login</html>")]
+    )
+    with (
+        patch.object(httpx.AsyncClient, "get", side_effect=responses),
+        pytest.raises(ProviderError, match="server_unavailable"),
+    ):
+        call("test", "https", values={"url": "https://test.example"})

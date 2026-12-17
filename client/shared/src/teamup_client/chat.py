@@ -80,19 +80,19 @@ async def open_chat() -> AsyncIterator[Mailbox]:
 
 
 async def invoke(operation: str, **params) -> dict:
+    sending = False
     try:
         async with open_chat() as mailbox:
             if operation == "read":
                 return await mailbox.read(**params)
             if operation == "send":
+                sending = True
                 return await mailbox.send(**params)
             raise ProviderError("invalid_request")
     except ProviderError as exc:
         return {"error": exc.code}
     except (sqlite3.Error, OSError):
-        return {
-            "error": "outcome_unknown" if operation == "send" else "local_storage_error"
-        }
+        return {"error": "outcome_unknown" if sending else "local_storage_error"}
     except (TypeError, ValueError):
         return {"error": "invalid_request"}
 

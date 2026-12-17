@@ -95,3 +95,29 @@ def test_timeout_after_dispatch_is_unknown():
     room = FeishuProfile(run, "pilot", "cli_test", "oc_test")
     with pytest.raises(ProviderError, match="outcome_unknown"):
         asyncio.run(room.send_message(TextMessage("oc_test", "r", "hello")))
+
+
+def test_missing_executable_is_definitely_not_sent():
+    async def run(args, body):
+        raise FileNotFoundError
+
+    room = FeishuProfile(run, "pilot", "cli_test", "oc_test")
+    with pytest.raises(ProviderError, match="not_sent"):
+        asyncio.run(room.send_message(TextMessage("oc_test", "r", "hello")))
+
+
+def test_mailbox_setup_failure_is_local(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / ".teamup").write_text("not a directory")
+    for key, value in {
+        "PROVIDER": "feishu",
+        "WORKSPACE": "cli_test",
+        "ROOM": "oc_test",
+        "AGENT": "alice",
+        "FEISHU_PROFILE": "pilot",
+    }.items():
+        monkeypatch.setenv("TEAMUP_CHAT_" + key, value)
+    monkeypatch.delenv("TEAMUP_CHAT_CREDENTIAL", raising=False)
+    assert asyncio.run(
+        chat.invoke("send", target="bob", text="hello", request_id="r")
+    ) == {"error": "local_storage_error"}

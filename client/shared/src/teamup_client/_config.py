@@ -348,7 +348,7 @@ def create_connection_profile(path: Path, origin: str, ssh: dict | None = None, 
     """Publish a separate native profile. Never migrate credentials across destinations."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data: dict = {"server_url": server_origin(origin), "socket_path": str(path.parent / "client.sock"), "bindings": []}
-    if sys.platform != "win32" and len(os.fsencode(path.parent / "server.sock")) >= 104:
+    if sys.platform != "win32" and len(os.fsencode(data["socket_path"])) >= 104:
         raise ConfigError("Use a shorter Client directory")
     if ssh:
         data.update(managed_ssh=ssh, server_socket=str(path.parent / "server.sock"))

@@ -35,11 +35,17 @@ function button(label, click, primary = false) {
 }
 
 async function request(op, body = {}) {
-  const response = await fetch("/api/settings", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({...body, op}), cache: "no-store",
-  });
-  const result = await response.json();
+  let response, result;
+  try {
+    response = await fetch("/api/settings", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({...body, op}), cache: "no-store",
+    });
+    result = await response.json();
+  } catch {
+    if (response?.status === 401 || response?.status === 403) throw new Error("access_denied");
+    throw new Error(op === "send" ? "outcome_unknown" : "unavailable");
+  }
   if (!response.ok || result.error) throw new Error(result.error || "unavailable");
   return result;
 }
