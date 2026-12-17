@@ -87,11 +87,22 @@ test('untrusted origins and unknown API paths cannot invoke the owner-side route
   assert.equal(calls.length,0);
 });
 
-test('an all-source outage invalidates every previously projected actor',async()=>{
-  const {workspaces,handler,failures}=setup();
+test('an all-source outage retains the unpublished route but cannot dispatch it',async()=>{
+  const {workspaces,handler,failures,snapshots,calls}=setup();
   const first=await workspaces.workspace();
   failures.add('lead');failures.add('worker');
   await assert.rejects(()=>workspaces.workspace());
+  assert.equal((await handler(request('/api/room?session='+first.sessions[0].id))).status,503);
+  failures.clear();
+  snapshots.get('lead').sessions[0].member_id=SUCCESSOR;
+  assert.equal((await handler(request('/api/room?session='+first.sessions[0].id))).status,409);
+  assert.equal(calls.filter(c=>c.path==='/api/room').length,0);
+  snapshots.get('lead').sessions[0].member_id=MEMBER_A;
+  await workspaces.workspace();
+  assert.equal((await handler(request('/api/room?session='+first.sessions[0].id))).status,200);
+  workspaces.profiles=async()=>[];
+  const empty=await workspaces.workspace();
+  assert.deepEqual(empty.sessions,[]); assert.deepEqual(empty.rooms,[]);
   assert.equal((await handler(request('/api/room?session='+first.sessions[0].id))).status,404);
 });
 
@@ -116,7 +127,8 @@ test('a removed profile cannot publish a late inventory',async()=>{
   const pending=workspaces.workspace();
   profiles.length=0;
   release();
-  await assert.rejects(()=>pending);
+  const empty=await pending;
+  assert.deepEqual(empty.sessions,[]);
   assert.equal(workspaces.routes.size,0);
 });
 
@@ -797,4 +809,17 @@ test('recovery tolerates a concurrent stale readiness refresh when the fresh sou
     assert.equal((await waitFor(handler(request('/api/room?session='+worker.id+'&room='+ROOM)))).status,200);
     assert.equal(attempts,2);
   }
+});
+
+test('retired history uses the slow scoped deadline',async()=>{
+  const {workspaces,handler,snapshots}=setup();
+  workspaces.scopedTimeout=20; workspaces.slowScopedTimeout=500;
+  snapshots.get('worker').retired_sessions=[{id:'retired',member_id:SUCCESSOR}];
+  const retired=(await workspaces.workspace()).retired_sessions[0];
+  const original=workspaces.call;
+  workspaces.call=async(...args)=>{
+    if(args[2].pathname==='/api/retired') await new Promise(resolve=>setTimeout(resolve,60));
+    return original(...args);
+  };
+  assert.equal((await waitFor(handler(request('/api/retired?session='+retired.id)),1000)).status,200);
 });

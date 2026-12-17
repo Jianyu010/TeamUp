@@ -44,7 +44,7 @@ const state = {
 const refreshInterval = 5000;
 const slowDesktopReads = new Set([
   "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
-  "/api/task-events", "/api/room-archive",
+  "/api/task-events", "/api/room-archive", "/api/retired",
 ]);
 function consoleReadTimeout(workspace, path, action) {
   return workspace?.native_shell === true && !action && slowDesktopReads.has(path) ? 70000 : 21000;
@@ -56,7 +56,8 @@ function sameWorkspaceHistory(previous, incoming) {
   return previous != null && incoming != null && previous.room_history_epoch === incoming.room_history_epoch;
 }
 function workspaceHistoryChanged(previous, incoming) {
-  return Boolean(previous?.room_history_epoch) && !sameWorkspaceHistory(previous, incoming);
+  return previous != null && !sameWorkspaceHistory(previous, incoming) &&
+    (previous.room_history_epoch != null || incoming?.room_history_epoch != null);
 }
 const transcriptCatchUpDelay = 250;
 const noGrantMaxViewAgeMs = 15 * 60 * 1000;

@@ -16,7 +16,7 @@ test('only advertised native shell changes read deadlines and focus refresh',()=
   for (const workspace of [undefined, null, {}, {sessions:[],rooms:[]}]) {
     assert.equal(focus(false,true,workspace),true);
     assert.equal(focus(true,false,workspace),false);
-    assert.equal(changedEpoch(workspace,{room_history_epoch:'new'}),false);
+    assert.equal(changedEpoch(workspace,{room_history_epoch:'new'}),workspace != null);
   }
   assert.equal(sameEpoch(null,{}),false);
   assert.equal(sameEpoch(undefined,{}),false);
@@ -25,7 +25,14 @@ test('only advertised native shell changes read deadlines and focus refresh',()=
   assert.equal(changedEpoch({room_history_epoch:'old'},{room_history_epoch:'old'}),false);
   assert.equal(changedEpoch({room_history_epoch:'old'},{room_history_epoch:'new'}),true);
   assert.equal(changedEpoch({room_history_epoch:'old'},null),true);
+  assert.equal(changedEpoch({room_history_epoch:0},{room_history_epoch:1}),true);
+  assert.equal(changedEpoch({room_history_epoch:0},{room_history_epoch:0}),false);
+  assert.equal(changedEpoch({room_history_epoch:0},{}),true);
+  assert.equal(changedEpoch({},{}),false);
   assert.equal(timeout({native_shell:true},'/api/room',null),70000);
+  assert.equal(timeout({native_shell:true},'/api/retired',null),70000);
+  assert.equal(timeout({},'/api/retired',null),21000);
+  assert.equal(timeout({native_shell:true},'/api/retired',{body:{}}),21000);
   assert.equal(timeout({native_shell:true},'/api/team',null),21000);
   assert.equal(focus(true,false,{}),false);
   assert.equal(focus(true,false,{native_shell:true}),true);

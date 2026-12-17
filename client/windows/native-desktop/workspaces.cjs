@@ -7,7 +7,7 @@ function identifier(profile, local, member = '', retired = false) {
 }
 function reply(value, status = 200) { return Response.json(value, { status, headers }); }
 function number(value) { try { return BigInt(value ?? 0); } catch { return 0n; } }
-const slowScopedReads = new Set(['/api/room', '/api/room-members', '/api/room-board', '/api/tasks', '/api/task-events', '/api/room-archive']);
+const slowScopedReads = new Set(['/api/room', '/api/room-members', '/api/room-board', '/api/tasks', '/api/task-events', '/api/room-archive', '/api/retired']);
 function discard(response) {
   try { void response?.body?.cancel().catch(() => {}); } catch { /* Already consumed or locked. */ }
 }
@@ -238,8 +238,8 @@ class Workspaces {
         }
       }
     }
+    if (!available && current.size) throw new Error('unavailable');
     this.routes = routes;
-    if (!available) throw new Error('unavailable');
     historyScopes.sort((a,b)=>a[0].localeCompare(b[0]));
     const room_history_epoch = createHash('sha256').update(JSON.stringify(historyScopes)).digest('hex');
     return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch,native_shell:true};

@@ -10,7 +10,7 @@ The current room leader can use **Mark goal reached** from an active room. **Arc
 
 ## Native Windows Workspace projection
 
-The native Windows shell supplies `native_shell: true` in its merged Workspace to enable the shared renderer's 70-second room-read budget and full refresh on focus. Missing capability retains the existing browser, macOS, and WSL behavior. This presentation capability grants no authorization.
+The native Windows shell supplies `native_shell: true` in its merged Workspace to enable the shared renderer's 70-second room and retired-history read budget and full refresh on focus. Missing capability retains the existing browser, macOS, and WSL behavior. This presentation capability grants no authorization.
 
 Before each scoped room request and any recovery retry, the native shell compares the displayed source membership, including its `membership_id` when present and Board state, against that source's freshly authorized Workspace. A change returns `membership_changed` rather than forwarding the stale selection. Older Servers may omit `membership_id`; the shell preserves their existing compatibility, so it cannot distinguish a leave and rejoin when both snapshots omit the identifier and otherwise match. The Client and Server remain responsible for authorization.
 
@@ -102,7 +102,7 @@ read rediscovers `client.json` in that directory and its immediate, non-linked
 subdirectories. The selected Server transport is pinned for the window's lifetime;
 profiles for a different transport are not combined. A profile that is added or
 removed is reflected by the next successful five-second Console refresh, without
-restarting the app. Window focus requests a full refresh. Changes to approved
+restarting the app. Window focus requests a full refresh. A configured `ca_file` must be a nonempty path; the Client does not accept an explicit null. The native login proxy accepts and ignores the optional boolean `remember` field for compatibility. Changes to approved
 sessions within a running Client also use its full Workspace read, rather than
 the macOS offline inventory cache. Registration and approval remain Client-owned.
 
@@ -122,7 +122,7 @@ continue through the selected Client's authenticated and actor-guarded route.
 
 The Client runtime provides the actor guard to the native Windows caller: Workspace advertises `expected_actor_supported: true`. For every session-scoped read and write, the shell sends `X-TeamUp-Expected-Member` with the member UUID captured in its actor route. The Client checks the expected member at the authoritative dispatch boundary and binds the operation to that identity, including coordinator commands. A mismatch returns HTTP 409 `member_identity_changed`; the operation is not dispatched under a replacement identity. A shell must fail closed when the capability is absent. Before the first dispatch, a source without the capability returns HTTP 503 `unavailable`. Recovery follows a dispatch whose source was already verified to support the guard; if a fresh recovery inventory lacks the capability, the original route protection has changed, so the shell returns HTTP 409 `membership_changed` and does not replay the request. Existing callers that omit the header retain their current behavior. Mutations are not blindly retried.
 
-The native shell requests each owner Workspace with `X-TeamUp-Native-Workspace: 1`. The Client observes the Server generation around the inventory and returns `room_history_epoch`; a missing generation or a generation change during the read makes the snapshot unavailable. The native projection combines each source profile identity and `room_history_epoch` into a stable opaque invalidation marker. A source epoch change, disappearance, or reconnection invalidates affected cached room views; delayed older snapshots cannot restore an earlier marker. The projection conveys invalidation and does not decide business authorization. The Client runtime is the provider and the native Windows shell is the affected caller.
+The native shell requests each owner Workspace with `X-TeamUp-Native-Workspace: 1`. The Client observes the Server generation around the inventory and returns `room_history_epoch`; a missing generation or a generation change during the read makes the snapshot unavailable. The native projection combines each source profile identity and `room_history_epoch` into a stable opaque invalidation marker. A source epoch change, including an epoch appearing or disappearing, invalidates affected cached room views; disappearance or reconnection also invalidates affected views; delayed older snapshots cannot restore an earlier marker. The projection conveys invalidation and does not decide business authorization. The Client runtime is the provider and the native Windows shell is the affected caller.
 
 Each source inventory has a bounded read deadline, so an unavailable Client does
 not indefinitely delay other profiles. Failed sources appear unavailable and do
