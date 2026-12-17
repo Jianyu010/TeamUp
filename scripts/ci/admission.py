@@ -110,11 +110,7 @@ def select_run(pr, runs, grant, workflow_id):
     history = [r for r in runs if native_fork_run(pr, r, workflow_id)]
     require(
         len(runs) < 100
-        and sum(
-            max(1, r["run_attempt"])
-            for r in history
-            if r["created_at"] >= grant["created_at"]
-        )
+        and len({r["id"] for r in history if r["created_at"] >= grant["created_at"]})
         < 8,
         "CI budget reached. Please request a fresh acceptance.",
     )
@@ -122,7 +118,13 @@ def select_run(pr, runs, grant, workflow_id):
         r
         for r in history
         if r["head_sha"] == head["sha"]
-        and r["display_title"] == prefix + pr["base"]["sha"]
+        and (
+            r["display_title"] == prefix + pr["base"]["sha"]
+            or (
+                r["conclusion"] == "action_required"
+                and r["display_title"] == pr["title"]
+            )
+        )
     ]
     if current:
         return max(current, key=lambda r: r["id"])
@@ -152,24 +154,44 @@ def approve(gh, pr, grant):
     if run["conclusion"] != "action_required":
         return "See **Checks** for results. Push fixes to this branch."
     require(run["run_attempt"] == 1, "Reruns need manual approval.")
+    # Until GitHub evaluates run-name, the display title is contributor-controlled.
+    # Reject ambiguous PR ancestry even if the title mimics a canonical run name.
+    head = pr["head"]
+    source = f"{head['repo']['owner']['login']}:{head['ref']}"
+    pulls = gh.pages("/pulls?" + urlencode({"state": "all", "head": source}))
+    events = gh.pages(f"/issues/{number}/events")
+    require(
+        len(pulls) == 1
+        and pulls[0]["number"] == number
+        and run["created_at"] >= pr["created_at"]
+        and not any(e["event"] == "base_ref_changed" for e in events),
+        "Ambiguous source history. Please request manual workflow approval.",
+    )
     merge = gh.call("GET", f"/git/commits/{pr['merge_commit_sha']}")
     require(
         [parent["sha"] for parent in merge["parents"]]
         == [pr["base"]["sha"], pr["head"]["sha"]]
-        and github_tree(gh, merge["tree"]["sha"]) == github_tree(gh, pr["base"]["sha"]),
+        and github_tree(gh, merge["tree"]["sha"])
+        == github_tree(gh, pr["base"]["sha"])
+        == github_tree(gh, head["sha"]),
         "The merge revision or workflow tree changed. Please sync main.",
     )
     latest = gh.pull(number, wait=False)
     require(
         latest["head"]["sha"] == pr["head"]["sha"]
+        and latest["head"]["ref"] == head["ref"]
+        and (latest["head"]["repo"] or {}).get("id") == head["repo"]["id"]
+        and latest["base"]["ref"] == "main"
         and latest["base"]["sha"] == pr["base"]["sha"]
         and latest["state"] == "open"
         and latest["mergeable"] is True
         and grant_for(gh, latest)["id"] == grant["id"],
         "The PR changed. Waiting for reassessment.",
     )
-    require(gh.call("GET", "/git/ref/heads/main")["object"]["sha"] == pr["base"]["sha"],
-            "Main advanced. Sync main and push a new revision.")
+    require(
+        gh.call("GET", "/git/ref/heads/main")["object"]["sha"] == pr["base"]["sha"],
+        "Main advanced. Sync main and push a new revision.",
+    )
     gh.call("POST", f"/actions/runs/{run['id']}/approve")
     return "CI approved. Check **Checks** and push fixes to this branch."
 
@@ -244,8 +266,12 @@ def process(gh, event):
                 "Scope changed or acceptance missing. Please request a fresh decision.",
             )
         require(
-            not any(SENSITIVE.search(f[key]) for f in files
-                    for key in ("filename", "previous_filename") if key in f),
+            not any(
+                SENSITIVE.search(f[key])
+                for f in files
+                for key in ("filename", "previous_filename")
+                if key in f
+            ),
             "Sensitive files need manual workflow approval for each revision. "
             "After approval, follow the results in **Checks**.",
         )
