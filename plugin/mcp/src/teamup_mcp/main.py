@@ -817,6 +817,8 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
             ),
         )
         args = parser.parse_args(argv)
+        if args.zcode and args.identity_source:
+            parser.error("--zcode and --identity-source cannot be combined")
         zcode = args.zcode
         identity_source = args.identity_source
     socket_path = os.environ.get("TEAMUP_SOCKET")

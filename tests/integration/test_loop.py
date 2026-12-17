@@ -152,7 +152,10 @@ class Developer:
             yield child
 
     @asynccontextmanager
-    async def agent(self, env=None, identity_source="standalone"):
+    async def agent(self, env=None, identity_source=None):
+        # Plain peers are scripted. Harness fixtures supply their own environment.
+        if env is None and identity_source is None:
+            identity_source = "standalone"
         args = ["-m", "teamup_mcp.main"]
         if identity_source:
             args += ["--identity-source", identity_source]

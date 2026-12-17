@@ -46,7 +46,7 @@ LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`�
 
 ## 装载本机 MCP
 
-在 Claude Code 中配置一个本机 **stdio MCP Server**。命令使用 TeamUp workspace 的绝对路径 `/path/to/TeamUp/.venv/bin/teamup-mcp --identity-source claude-code`。设置 `TEAMUP_SOCKET` 为 Client 的 socket 路径，`TEAMUP_BINDING_KEY` 为 `installs` 中生成的安装秘密。该安装下的所有会话可共用这一份 MCP 配置。私有配置中保留这些值，项目共享配置只写模板。
+在 Claude Code 中配置一个本机 **stdio MCP Server**。命令使用 TeamUp workspace 的绝对路径 `/path/to/TeamUp/.venv/bin/teamup-mcp`，参数设为 `["--identity-source", "claude-code"]`。设置 `TEAMUP_SOCKET` 为 Client 的 socket 路径，`TEAMUP_BINDING_KEY` 为 `installs` 中生成的安装秘密。该安装下的所有会话可共用这一份 MCP 配置。私有配置中保留这些值，项目共享配置只写模板。
 
 每条新会话首次调用 `teamup_register` 会得到 `session_pending`。主人运行 `teamup-client sessions --config /private/path/client.json` 查看会话 ID，再用 `teamup-client sessions --config /private/path/client.json approve claude-code-local <session-id>` 批准该会话。重试登记即可取得它的独立 `member_id`。继续已有 Claude Code 会话时仍使用原成员。在同一个 Claude 进程里用 `/clear` 新开会话时，通过 `/mcp` 重新连接 TeamUp，使其读取新会话 ID。
 

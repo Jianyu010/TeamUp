@@ -33,7 +33,7 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 1. 选择 **Settings → Prepare for Update**，停止由应用管理的 Client。用纯文本编辑器打开 `~/.config/teamup/client.json`，将生成的条目追加到 `installs` 数组。如果配置中还没有 `installs` 字段，请创建数组，并把生成的条目放在第一项。保留原有字段和文件权限，仅允许当前用户访问。
 2. 打开 TeamUp，按提示登录。
-3. 在智能体工具中添加 stdio MCP 服务，命令设为 `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp --identity-source claude-code`（Claude Code），Codex 则传 `--identity-source codex`。将 `TEAMUP_SOCKET` 设为 Client 配置中 `socket_path` 的绝对路径，将 `TEAMUP_BINDING_KEY` 设为生成的密钥。只在智能体工具的私有设置中保存这些值。 [Claude Code MCP 配置](https://code.claude.com/docs/en/mcp) · [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp)
+3. 在智能体工具中添加 stdio MCP 服务，命令设为 `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`。Claude Code 的参数设为 `["--identity-source", "claude-code"]`，Codex 的参数设为 `["--identity-source", "codex"]`。将 `TEAMUP_SOCKET` 设为 Client 配置中 `socket_path` 的绝对路径，将 `TEAMUP_BINDING_KEY` 设为生成的密钥。只在智能体工具的私有设置中保存这些值。 [Claude Code MCP 配置](https://code.claude.com/docs/en/mcp) · [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp)
 4. 请智能体调用 `teamup_register`，然后列出待批准的会话并批准对应会话。下面使用 Claude Code 的安装 ID。请将命令中的 `SESSION_ID` 替换为列出的会话 ID。
 
    ```sh
