@@ -1,0 +1,24 @@
+name: Feature proposal / 功能建议
+description: Discuss scope before implementation / 讨论功能范围
+body:
+  - type: markdown
+    attributes:
+      value: "[Report security issues privately / 私下报告漏洞](https://github.com/Jianyu010/TeamUp/security/advisories/new)"
+  - type: textarea
+    id: detail0
+    attributes:
+      label: Problem and users / 问题与用户
+    validations:
+      required: true
+  - type: textarea
+    id: detail1
+    attributes:
+      label: Proposed behavior and scope / 建议行为与范围
+    validations:
+      required: true
+  - type: textarea
+    id: detail2
+    attributes:
+      label: Acceptance criteria / 验收条件
+    validations:
+      required: true
