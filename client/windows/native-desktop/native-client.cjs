@@ -3,6 +3,7 @@ const { promisify } = require("node:util");
 const { forward, parseConsoleEndpoint } = require("./console-protocol.cjs");
 
 const inventoryAttachment = Symbol("inventoryAttachment");
+const attachmentCurrent = Symbol("attachmentCurrent");
 
 function attachmentKey(profile) { return profile.revision ? JSON.stringify([profile.key, profile.revision]) : profile.key; }
 
@@ -80,9 +81,12 @@ class NativeClients {
       if (inventory?.expected_actor_supported === true) this.inventoriedEndpoints.set(key, pending);
       else this.inventoriedEndpoints.delete(key);
     }
+    Object.defineProperty(response, attachmentCurrent, {
+      value: () => this.endpoints.get(key) === pending && (!scoped || this.inventoriedEndpoints.get(key) === pending),
+    });
     return response;
   }
 
 }
 
-module.exports = { NativeClients, ClientTransportError, attachmentKey, inventoryAttachment };
+module.exports = { NativeClients, ClientTransportError, attachmentKey, inventoryAttachment, attachmentCurrent };

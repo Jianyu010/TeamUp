@@ -381,3 +381,47 @@ test('a source removed while a scoped response is in flight cannot publish it',a
   release();
   assert.equal((await pending).status,409);
 });
+
+test('an unchanged refresh does not discard in-flight scoped reads or writes',async()=>{
+  for (const method of ['GET','POST']) {
+    const {workspaces}=setup();
+    const first=await workspaces.workspace();
+    const worker=first.sessions.find(s=>s.label==='Worker');
+    let entered,release;
+    const started=new Promise(resolve=>{entered=resolve;});
+    const gate=new Promise(resolve=>{release=resolve;});
+    const original=workspaces.call;
+    workspaces.call=async(profile,req,target,expected)=>{
+      if(target.pathname==='/api/room-board') {entered();await gate;}
+      return original(profile,req,target,expected);
+    };
+    const target=new URL('teamup://console/api/room-board?session='+worker.id+'&room='+ROOM);
+    const req=request(target.pathname+target.search,method,method==='POST'?{rules:'r'}:undefined);
+    const pending=workspaces.handle(req,target);
+    await started;
+    await workspaces.workspace();
+    release();
+    assert.equal((await pending).status,200);
+  }
+});
+
+test('changed room membership while a scoped response is in flight discards the response',async()=>{
+  const {workspaces,snapshots}=setup();
+  const first=await workspaces.workspace();
+  const worker=first.sessions.find(s=>s.label==='Worker');
+  let entered,release;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const gate=new Promise(resolve=>{release=resolve;});
+  const original=workspaces.call;
+  workspaces.call=async(profile,req,target,expected)=>{
+    if(target.pathname==='/api/room') {entered();await gate;}
+    return original(profile,req,target,expected);
+  };
+  const target=new URL('teamup://console/api/room?session='+worker.id+'&room='+ROOM);
+  const pending=workspaces.handle(new Request(target),target);
+  await started;
+  snapshots.get('worker').rooms[0].memberships[0].membership_id='replacement';
+  await workspaces.workspace();
+  release();
+  assert.equal((await pending).status,409);
+});

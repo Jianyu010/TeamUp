@@ -1,12 +1,21 @@
 const { createHash } = require('node:crypto');
 const { failure, headers } = require('./console-protocol.cjs');
-const { attachmentKey, inventoryAttachment } = require('./native-client.cjs');
+const { attachmentKey, inventoryAttachment, attachmentCurrent } = require('./native-client.cjs');
 
 function identifier(profile, local, member = '', retired = false) {
   return createHash('sha256').update(JSON.stringify([profile.key, local, member, retired])).digest('hex');
 }
 function reply(value, status = 200) { return Response.json(value, { status, headers }); }
 function number(value) { try { return BigInt(value ?? 0); } catch { return 0n; } }
+function membershipKey(entry) {
+  return entry ? JSON.stringify([entry.membership_id ?? null, entry.current ?? null, entry.acknowledged ?? null]) : null;
+}
+function sameRoute(a, b, room) {
+  return !!a && !!b && attachmentKey(a.profile) === attachmentKey(b.profile) &&
+    a.local === b.local && a.member === b.member && a.epoch === b.epoch &&
+    a.retired === b.retired && a.ready === b.ready && a.supported === b.supported &&
+    (!room || (a.memberships.get(room) ?? null) === (b.memberships.get(room) ?? null));
+}
 
 class Workspaces {
   constructor(profiles, call, {readTimeout = 15000} = {}) {
@@ -94,13 +103,13 @@ class Workspaces {
         if (typeof session.id !== 'string') continue;
         const id = identifier(profile, session.id, session.member_id ?? '');
         localIds.set(session.id, id);
-        routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, supported:snapshot.expected_actor_supported === true, ready:session.state === 'ready', retired:false});
+        routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, supported:snapshot.expected_actor_supported === true, ready:session.state === 'ready', memberships:new Map(), retired:false});
         sessions.push({...session,id});
       }
       for (const entry of snapshot.retired_sessions ?? []) {
         if (typeof entry.id !== 'string') continue;
         const id = identifier(profile, entry.id, entry.member_id ?? '', true);
-        routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,supported:snapshot.expected_actor_supported === true,ready:true,retired:true});
+        routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,supported:snapshot.expected_actor_supported === true,ready:true,memberships:new Map(),retired:true});
         retired.push({...entry,id});
       }
       for (const room of snapshot.rooms) {
@@ -121,6 +130,7 @@ class Workspaces {
         }
         for (const membership of room.memberships ?? []) {
           const id = localIds.get(membership.session);
+          if (id) routes.get(id).memberships.set(room.id, membershipKey(membership));
           if (id && !merged.memberships.some(item => item.session === id)) {
             merged.memberships.push({...membership,session:id});
           }
@@ -177,11 +187,13 @@ class Workspaces {
       if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(409,'membership_changed');
     }
+    const room = target.searchParams.get('room');
     const local = new URL(target);
     local.searchParams.set('session',route.local);
     const publish = async (response, expectedRoute) => {
       const current = await this.profiles();
-      if (request.signal.aborted || this.routes.get(session) !== expectedRoute ||
+      if (request.signal.aborted || !sameRoute(this.routes.get(session), expectedRoute, room) ||
+          (response[attachmentCurrent] && !response[attachmentCurrent]()) ||
           !current.some(profile => attachmentKey(profile) === attachmentKey(expectedRoute.profile))) {
         await response.body?.cancel();
         return failure(409,'membership_changed');
@@ -189,7 +201,7 @@ class Workspaces {
       return response;
     };
     const beforeDispatch = await this.profiles();
-    if (request.signal.aborted || this.routes.get(session) !== route ||
+    if (request.signal.aborted || !sameRoute(this.routes.get(session), route, room) ||
         !beforeDispatch.some(profile => attachmentKey(profile) === attachmentKey(route.profile))) {
       return failure(409,'membership_changed');
     }
@@ -217,9 +229,7 @@ class Workspaces {
           ?.find(item => item.session === route.local);
         return entry ? JSON.stringify([entry.membership_id ?? null, entry.current ?? null, entry.acknowledged ?? null]) : null;
       };
-      if (!freshRoute || attachmentKey(freshRoute.profile) !== attachmentKey(route.profile) ||
-          freshRoute.local !== route.local || freshRoute.member !== route.member || freshRoute.epoch !== route.epoch ||
-          freshRoute.retired !== route.retired || !freshRoute.ready || !freshRoute.supported ||
+      if (!sameRoute(freshRoute, route, room) || !freshRoute.ready || !freshRoute.supported ||
           !currentProfiles.some(profile => attachmentKey(profile) === attachmentKey(route.profile)) ||
           freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
           !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||
@@ -228,7 +238,7 @@ class Workspaces {
         return failure(409,'membership_changed');
       }
       if (retrySignal.aborted) throw retrySignal.reason;
-      if (this.routes.get(session) !== freshRoute) return failure(409,'membership_changed');
+      if (!sameRoute(this.routes.get(session), freshRoute, room)) return failure(409,'membership_changed');
       const response = await this.call(route.profile,request,local,route.member,freshSnapshot[inventoryAttachment]);
       return publish(response, freshRoute);
     }
