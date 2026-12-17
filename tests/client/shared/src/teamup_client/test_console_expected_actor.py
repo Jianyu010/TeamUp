@@ -870,9 +870,14 @@ def test_no_room_workspace_survives_generation_change():
             async def live_workspace(self, *, directory_deadline):
                 return {'sessions': [{'id': ACTOR, 'state': 'ready'}], 'rooms': []}
         controller = Controller(Reader(), None, None, None)
+        controller._native_generation_seen = True
+        controller._native_generation = 'old'
+        prior_epoch = controller._history_epoch
         result = await controller.native_workspace(controller.reader, asyncio.get_running_loop().time() + 18)
+        assert calls == [ACTOR, ACTOR]
         assert result['sessions'][0]['id'] == ACTOR
         assert result['rooms'] == []
+        assert result['room_history_epoch'] != prior_epoch
         await controller.close()
     asyncio.run(scenario())
 
@@ -1053,4 +1058,105 @@ def test_empty_workspace_rotates_epoch_when_post_probe_detects_restore():
         assert changed['room_history_epoch'] != first['room_history_epoch']
         assert stable['room_history_epoch'] == changed['room_history_epoch']
         await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['allowed', 'wrong-member', 'wrong-visible', 'denied', 'hidden-owner'])
+def test_guarded_legacy_retired_history_authorizes_without_leaking_or_wrong_member_requests(case):
+    from types import SimpleNamespace
+
+    from teamup_client._coordinator import Coordinator
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        identity = ('codex', 'actor')
+        record = {'scope':'legacy', 'member_id':OLD, 'owner_id':('another-owner' if case == 'hidden-owner' else 'this-owner' if case == 'wrong-visible' else None),
+                  'role_description':'Actor', 'harness':'codex'}
+        calls = []
+        bindings = SimpleNamespace(retired={identity:record}, signed_in_console=True,
+            account_token='account-token', account_owner='this-owner', console_id=lambda value:ACTOR)
+        class Upstream:
+            async def request(self, method, path, token, **kwargs):
+                calls.append((method, path, token))
+                if case == 'denied': raise ClientError('forbidden', 'denied')
+                return {'conversations': []}
+        lifecycle = SessionLifecycle(bindings, Upstream(), None)
+        coordinator = Coordinator.__new__(Coordinator)
+        coordinator.bindings, coordinator.lifecycle = bindings, lifecycle
+        reader = ConsoleReader(lambda: (), lambda *args, **kwargs: None, coordinator)
+        async with serve_console(reader) as url:
+            origin, credential = url.split('#')
+            member = NEW if case in ('wrong-member', 'wrong-visible') else OLD
+            headers = {'Authorization':f'Bearer {credential}', 'X-TeamUp-Expected-Member':member}
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.get(origin + f'api/retired?session={ACTOR}', headers=headers)
+        result = response.json()
+        if case == 'allowed':
+            assert result == {'state':'ready', 'conversations':[]}
+            assert calls == [('GET', f'/members/{OLD}/archive', 'account-token')] * 2
+        elif case == 'denied':
+            assert result['state'] == 'forbidden'
+            assert len(calls) == 1
+        else:
+            assert result['state'] == ('member_identity_changed' if case == 'wrong-visible' else 'not_found')
+            assert calls == []
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['different-session', 'different-receipt'])
+def test_guarded_sync_retirement_rejects_stale_pending_before_archive(case):
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        identity = ('codex', 'actor')
+        current = SimpleNamespace(identity=identity, member_id=NEW, revision=2,
+                                  binding=SimpleNamespace(member_token='new-token'))
+        old = SimpleNamespace(identity=identity, member_id=OLD, revision=1,
+                              binding=SimpleNamespace(member_token='old-token'))
+        pending_session = old if case == 'different-session' else current
+        receipt = {'member_id': NEW if case == 'different-session' else OLD}
+        archived = []
+        bindings = SimpleNamespace(retired={}, sessions={identity:current},
+            pending_retirements={identity:(pending_session, receipt)}, console_id=lambda value:ACTOR,
+            archive_session=lambda *args:archived.append(args))
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = bindings
+        token = expected_actor.set((ACTOR, NEW, 2, 'new-token'))
+        try:
+            with pytest.raises(ClientError) as error:
+                await lifecycle.sync_retirement(current)
+            assert error.value.code == 'member_identity_changed'
+            assert archived == []
+        finally:
+            expected_actor.reset(token)
+    asyncio.run(scenario())
+
+
+def test_guarded_retirement_sync_propagates_actor_change_from_lookup():
+    from types import SimpleNamespace
+
+    from teamup_client._console_data import expected_actor
+    from teamup_client._session_lifecycle import SessionLifecycle
+    from teamup_client.ipc import ClientError
+
+    async def scenario():
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+                                  binding=SimpleNamespace(member_token='old-token'))
+        lifecycle = SessionLifecycle.__new__(SessionLifecycle)
+        lifecycle.bindings = SimpleNamespace(retired={}, pending_retirements={})
+        async def lookup(selected):
+            raise ClientError('member_identity_changed', 'Local actor changed')
+        lifecycle._lookup_retirement = lookup
+        token = expected_actor.set((ACTOR, OLD, 1, 'old-token'))
+        try:
+            with pytest.raises(ClientError) as error:
+                await lifecycle.sync_retirement(session)
+            assert error.value.code == 'member_identity_changed'
+        finally:
+            expected_actor.reset(token)
     asyncio.run(scenario())

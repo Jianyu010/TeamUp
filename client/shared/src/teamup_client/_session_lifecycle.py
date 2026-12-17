@@ -79,16 +79,28 @@ class SessionLifecycle:
             await self.authorize_legacy_archive(session.scope, member_id)
 
     async def sync_retirement(self, session):
-        if session.identity in self.bindings.retired:
+        if retired := self.bindings.retired.get(session.identity):
+            if expected_actor.get() is not None and (
+                not isinstance(retired.get("member_id"), str)
+                or retired["member_id"].lower() != session.member_id
+            ):
+                raise ClientError("member_identity_changed", "Local actor changed")
             return True
         pending = self.bindings.pending_retirements.get(session.identity)
         if pending is None:
             try:
                 receipt = await self._lookup_retirement(session)
-            except ClientError:
+            except ClientError as error:
+                if expected_actor.get() is not None and error.code == "member_identity_changed":
+                    raise
                 return False
         else:
-            _, receipt = pending
+            pending_session, receipt = pending
+            if expected_actor.get() is not None and (
+                pending_session is not session or not isinstance(receipt.get("member_id"), str)
+                or receipt["member_id"].lower() != session.member_id
+            ):
+                raise ClientError("member_identity_changed", "Local actor changed")
         self._require_expected_actor(session)
         try:
             self.bindings.archive_session(session, receipt)
@@ -236,6 +248,8 @@ class SessionLifecycle:
         from ._console_data import expected_actor
         expected = expected_actor.get()
         if expected is not None and (session_id, record["member_id"], None, None) != expected:
+            if not self.visible_retired(record):
+                raise ClientError("not_found", "Unknown retired session")
             raise ClientError("member_identity_changed", "Local actor changed")
         if self.bindings.signed_in_console and record.get("owner_id") is None:
             # The cached inventory entry does not establish its current account owner.

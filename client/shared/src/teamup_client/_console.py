@@ -1621,20 +1621,20 @@ class Handler(BaseHTTPRequestHandler):
                     path = urlsplit(self.path).path
                     retired = path == "/api/retired"
                     retired_action = path == "/api/sessions/retire" and session is None
-                    if retired or retired_action:
+                    if retired:
+                        # The lifecycle authorizes legacy archives before making them visible.
+                        scope = (identity, member, None, None)
+                    elif retired_action:
                         entries = self._reader._lifecycle.console_retired_sessions() if self._reader._lifecycle else []
                         if any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
                             scope = (identity, member, None, None)
-                        elif retired_action:
+                        else:
                             lookup = getattr(self._reader._lifecycle, "console_pending_retirement_binding", None)
                             pending_binding = lookup(identity) if lookup is not None else None
                             if pending_binding is None or pending_binding[0] != member:
                                 operation.close()
                                 return {"state": "member_identity_changed"}
                             scope = (identity, *pending_binding)
-                        else:
-                            operation.close()
-                            return {"state": "member_identity_changed"}
                     else:
                         if session is None or session.member_id != member:
                             operation.close()
@@ -1644,9 +1644,10 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         result = await operation
                         if retired:
-                            entries = self._reader._lifecycle.console_retired_sessions()
-                            if not any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
-                                return {"state": "member_identity_changed"}
+                            if result.get("state") == "ready":
+                                entries = self._reader._lifecycle.console_retired_sessions()
+                                if not any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
+                                    return {"state": "member_identity_changed"}
                         elif urlsplit(self.path).path != "/api/sessions/retire":
                             self._reader._current(identity)
                         return result
