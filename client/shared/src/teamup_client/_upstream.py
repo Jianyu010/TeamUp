@@ -91,6 +91,25 @@ async def console_account_owner(request, token, *, include_session_status=False)
 _WORKSPACE_RENEWAL_PATH = "/auth/session/renew"
 
 
+def _required_renewal_error(response: httpx.Response) -> ClientError:
+    """Classify proxy responses by status, never by arbitrary upstream text."""
+    status = response.status_code
+    if status in (408, 425) or status >= 500:
+        return unavailable()
+    if status == 429:
+        return ClientError("rate_limited", ERROR_MESSAGES["rate_limited"])
+    if status == 404:
+        return ClientError("not_found", ERROR_MESSAGES["not_found"])
+    if status == 401:
+        error = _status_error(response, member_auth=False)
+        if error.code in ("unauthorized", "session_expired", "session_revoked"):
+            return error
+    if status == 403:
+        return ClientError("forbidden", "Server rejected renewal")
+    # Redirects, rejected requests and unexpected endpoints are terminal.
+    return ClientError("invalid_request", "Server rejected renewal")
+
+
 class WorkspaceRenewal:
     """Renew a single active Workspace login over its existing upstream transport."""
 
@@ -110,6 +129,7 @@ class WorkspaceRenewal:
                 result = await self._upstream.request(
                     "POST", _WORKSPACE_RENEWAL_PATH, self._token,
                     body={"renewal_secret": self._secret}, member_auth=False,
+                    **({"required_renewal": True} if self._required else {}),
                 )
             except ClientError as exc:
                 if self._required or exc.code != "not_found":
@@ -223,17 +243,20 @@ class Upstream:
         return result["access_token"]
 
     async def request(
-        self, method, path, token=None, *, query=None, body=None, member_auth=True
+        self, method, path, token=None, *, query=None, body=None, member_auth=True,
+        required_renewal: bool = False,
     ):
         self._require_transport()
         headers = {"Accept": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         client = self._request_clients[hash(token) % len(self._request_clients)]
-        options = (
+        options: dict[str, httpx.Timeout | bool] = (
             {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS)}
             if method == "GET" and SERVER_READ_SECONDS != 10 else {}
         )
+        if required_renewal:
+            options["follow_redirects"] = False
         for attempt in range(2):
             self._require_transport()
             try:
@@ -251,6 +274,8 @@ class Upstream:
                 if not client.is_closed:
                     raise
                 raise unavailable() from None
+        if required_renewal and response.status_code >= 300:
+            raise _required_renewal_error(response)
         if response.status_code == 404:
             if method == "GET" and path == "/version":
                 return {}  # Older Servers have no build metadata endpoint.

@@ -17,7 +17,7 @@ from teamup_client import _headless_renewal, _login
 from teamup_client import main as cli
 from teamup_client._config import read_config
 from teamup_client._local import LocalError
-from teamup_client._upstream import Upstream
+from teamup_client._upstream import Upstream, WorkspaceRenewal
 from teamup_client.ipc import ClientError
 from teamup_core import Collaboration
 from teamup_server.main import create_app
@@ -334,3 +334,91 @@ def test_directory_is_checked_before_opening_a_matching_secret(profile, monkeypa
     monkeypatch.setattr(_headless_renewal, "private_file", lambda _: pytest.fail("opened file"))
     with pytest.raises(LocalError):
         _headless_renewal.load_secret(profile, config)
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308, 400, 401, 403, 404, 405, 422, 451])
+def test_permanent_proxy_error_stops_required_renewal(status, monkeypatch, caplog):
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(
+            status, text="<html>sensitive-body</html>",
+            headers={"Location": "https://other.test/sensitive-target"},
+        )
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="https://teamup.test", transport=httpx.MockTransport(respond),
+            follow_redirects=True,
+        ) as http:
+            renewal = WorkspaceRenewal(Upstream([http], http), "token", "secret", required=True)
+            await _headless_renewal._run(renewal)
+
+    async def unexpected_retry(_):
+        pytest.fail("Permanent renewal error retried")
+
+    monkeypatch.setattr(_headless_renewal, "sleep", unexpected_retry)
+    asyncio.run(run())
+    assert calls == ["/v1/auth/session/renew"]
+    assert "Headless renewal stopped" in caplog.text
+    assert "sensitive" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [408, 425, 429, 500, 503, 504])
+def test_transient_proxy_error_retries_required_renewal(status, monkeypatch):
+    responses = iter([httpx.Response(status, text="proxy"), httpx.Response(404)])
+    wait = AsyncMock()
+    monkeypatch.setattr(_headless_renewal, "sleep", wait)
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="https://teamup.test", transport=httpx.MockTransport(lambda _: next(responses))
+        ) as http:
+            renewal = WorkspaceRenewal(Upstream([http], http), "token", "secret", required=True)
+            await _headless_renewal._run(renewal)
+
+    asyncio.run(run())
+    wait.assert_awaited_once_with(5)
+
+
+@pytest.mark.parametrize("status", [307, 401, 403, 404, 405])
+def test_ordinary_login_and_desktop_keep_legacy_proxy_handling(status):
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="https://teamup.test", transport=httpx.MockTransport(
+                lambda _: httpx.Response(status, text="proxy")
+            )
+        ) as http:
+            upstream = Upstream([http], http)
+            with pytest.raises(ClientError) as login:
+                await upstream.login("alice", "password")
+            assert login.value.code == "unavailable"
+            desktop = WorkspaceRenewal(upstream, "token", "secret")
+            if status == 404:
+                await desktop.check()
+            else:
+                with pytest.raises(ClientError) as renewal:
+                    await desktop.check()
+                assert renewal.value.code == "unavailable"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("status", "code"), [
+    (401, "session_expired"), (401, "session_revoked"),
+    (401, "unauthorized"), (422, "invalid_request"), (429, "rate_limited"),
+])
+def test_required_renewal_preserves_server_errors(status, code):
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="https://teamup.test", transport=httpx.MockTransport(
+                lambda _: httpx.Response(status, json={"error": {"code": code, "message": "sensitive"}})
+            )
+        ) as http:
+            with pytest.raises(ClientError) as result:
+                await WorkspaceRenewal(Upstream([http], http), "token", "secret", required=True).check()
+            assert result.value.code == code
+            assert "sensitive" not in result.value.message
+
+    asyncio.run(run())
