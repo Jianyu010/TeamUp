@@ -475,3 +475,21 @@ def _exercise_routine_fork(fork, monkeypatch, worker):
     assert gate.override(gh, pr, required, "run") == []
     assert merge.still_mergeable(gh, 7, sha, required=required) is None
     assert merge.still_mergeable(gh, 7, HEAD, required=required) == "pushed since"
+
+
+@pytest.mark.parametrize("path", ["CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md"])
+def test_root_contributor_guides_can_iterate_in_fork_ci(fork, path):
+    gh, event, _, _ = fork
+    gh.file_entries.return_value[0]["filename"] = path
+    ci.process(gh, event)
+    assert gh.approved == ["/actions/runs/15/approve"]
+
+
+@pytest.mark.parametrize(
+    "path", ["CONTRIBUTING.py", "SECURITY.md", "other.md", "AGENTS.md"]
+)
+def test_other_root_changes_still_require_manual_review(fork, path):
+    gh, event, _, _ = fork
+    gh.file_entries.return_value[0]["filename"] = path
+    ci.process(gh, event)
+    assert not gh.approved
