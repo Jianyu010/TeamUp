@@ -18,5 +18,15 @@ uv run --no-sync python -m scripts.ci.check --full
 The fast command checks style, types and import boundaries. The full command adds longer test suites. Run relevant platform checks separately.
 Review agent-generated changes yourself and update both editions of bilingual guides.
 
+**Rerun one failed test**
+
+In the PR’s **Checks** tab, open the failed job and expand the test step. In pytest’s short summary, copy the node ID after `FAILED`, stopping before ` - ` and the error message. For example, run this from the repository root after syncing dependencies:
+
+```sh
+uv run --no-sync python -m pytest -q tests/scripts/ci/release_feed/test_catalog.py::test_version_comparison_follows_teamup_pep_440_subset
+```
+
+For a parametrized test, keep the case ID in brackets (such as `[v1.2.3]`) and quote the entire node ID to rerun only that case.
+
 Keep each PR focused. Use `Refs #123` with a real issue number in the description and include test results and gaps.
 Read [what happens after submission](docs/ci/contributor-workflow.md), follow our [conduct guidelines](CODE_OF_CONDUCT.md) and [report vulnerabilities privately](SECURITY.md).

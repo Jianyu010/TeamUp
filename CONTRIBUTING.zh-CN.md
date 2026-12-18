@@ -14,4 +14,14 @@ uv run --no-sync python -m scripts.ci.check --full
 
 第二条命令检查代码风格、类型和依赖边界。第三条增加耗时较长的测试。另请运行相关平台的测试。提交前请检查智能体生成的改动，同步更新双语指南。
 
+**单独重跑一个失败的测试**
+
+在 PR 的 **Checks** 选项卡中打开失败的任务，展开测试步骤。在 pytest 的简短摘要中，复制 `FAILED` 后的节点 ID，去掉末尾的 ` - ` 和错误信息。例如，同步依赖后，在仓库根目录运行以下命令：
+
+```sh
+uv run --no-sync python -m pytest -q tests/scripts/ci/release_feed/test_catalog.py::test_version_comparison_follows_teamup_pep_440_subset
+```
+
+对于参数化测试，请保留方括号及其中的用例 ID（如 `[v1.2.3]`），并用引号括住整个节点 ID，这样就只会重跑该用例。
+
 每个 PR 聚焦一个问题，正文用 `Refs #123` 关联真实议题，说明验证步骤和未测项。[了解 CI 流程](docs/ci/contributor-workflow.zh-CN.md)。请遵守[社区规范](CODE_OF_CONDUCT.md)，[私下报告漏洞](SECURITY.md)。
