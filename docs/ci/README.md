@@ -196,7 +196,7 @@ the job uses `AUTOLABEL_MODEL` or its checked-in default.
 Each reviewed head gets one advisory comment. Check P0/P1 findings against
 the code and read the contributor's responses to P2 findings. A partial
 patch, unavailable model or invalid response requires manual inspection.
-The collaborator OpenCode ledger remains separate. During rollout, even
+The `3 · Review Findings` status covers the collaborator OpenCode ledger. On an outside PR, look for advisory feedback in the PR conversation. A green findings status alone does not mean the reviewer returned a verdict. During rollout, even
 documentation candidates require a maintainer's final `ready`. Record the
 first live approval, follow-up push, hold, revocation, and final review
 before considering unattended merges.
