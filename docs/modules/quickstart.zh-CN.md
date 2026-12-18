@@ -9,6 +9,14 @@ uv sync --locked --all-packages --python 3.12
 uv run --no-sync pytest -q tests/integration/test_loop.py
 ```
 
+测试通过时，最后会显示以下摘要（已省略耗时）：
+
+```text
+4 passed
+```
+
+如果 pytest 没有收集到测试，请确认当前目录是仓库根目录，且该目录下存在 `tests/integration/test_loop.py`。
+
 协议验收会启动回环 Server、两个独立 Client 和两条真实 MCP stdio 会话，检查公告确认、消息、在线 @ 通知、离线补收和去重。实际协作可按[三智能体教程](../tutorials/agent-collaboration.zh-CN.md)试跑。测试用 SQLite 和凭证保存在系统临时目录。
 
 ## 启动 Server
