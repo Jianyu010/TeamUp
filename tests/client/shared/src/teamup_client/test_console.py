@@ -1920,6 +1920,23 @@ DM_MESSAGE = {
     "text": "Private hello",
     "created_at": "2026-12-01T10:00:00Z",
 }
+LEGACY_CAPABILITIES = {
+    "archive",
+    "board",
+    "focused_rooms",
+    "retention",
+    "retirement",
+    "room_settings",
+    "server_version",
+    "tasks",
+}
+
+
+def dm_sessions():
+    return (
+        ConsoleSession("primary", "codex", "api", "backend-secret", 1, BACKEND),
+        ConsoleSession("review", "claude-code", "review", "reviewer-secret", 1, REVIEWER),
+    )
 
 
 class DmUpstream:
@@ -1945,7 +1962,7 @@ def test_dm_routes_relay_the_selected_session_and_omit_absent_parameters():
     async def scenario():
         upstream = DmUpstream()
         async with (
-            serve_console(ConsoleReader(sessions, upstream)) as url,
+            serve_console(ConsoleReader(dm_sessions, upstream)) as url,
             httpx.AsyncClient(trust_env=False) as client,
         ):
             origin, token = url.split("#")
@@ -1959,36 +1976,52 @@ def test_dm_routes_relay_the_selected_session_and_omit_absent_parameters():
             assert (await client.post(listing, headers=posted, json={})).status_code == 404
             assert (await client.post(transcript, headers=posted, json={})).status_code == 404
             assert upstream.calls == []
+            # Every read names the member the view rendered for; a missing or
+            # malformed value is rejected before any upstream call.
             for params in (
                 {},
-                {"session": "primary", "after": "not-a-uuid"},
-                {"session": "primary", "limit": "0"},
-                {"session": "primary", "limit": "101"},
-                {"session": "primary", "limit": "1.5"},
-                {"session": "primary", "dm": DM},
-                {"session": "primary", "unknown": "1"},
+                {"session": "primary"},
+                {"session": "primary", "expected_member": "not-a-uuid"},
+                {"session": "primary", "expected_member": BACKEND.replace("-", "")},
+                {"session": "primary", "expected_member": BACKEND, "after": "not-a-uuid"},
+                {"session": "primary", "expected_member": BACKEND, "limit": "0"},
+                {"session": "primary", "expected_member": BACKEND, "limit": "101"},
+                {"session": "primary", "expected_member": BACKEND, "limit": "1.5"},
+                {"session": "primary", "expected_member": BACKEND, "dm": DM},
+                {"session": "primary", "expected_member": BACKEND, "unknown": "1"},
             ):
                 response = await client.get(listing, headers=headers, params=params)
                 assert response.status_code == 400, params
+                assert response.json() == {"state": "invalid_request"}, params
             for params in (
                 {"session": "primary"},
-                {"session": "primary", "dm": "nope"},
-                {"session": "primary", "dm": DM, "after": "-1"},
-                {"session": "primary", "dm": DM, "after": "1_0"},
-                {"session": "primary", "dm": DM, "limit": "0"},
-                {"session": "primary", "dm": DM, "limit": "101"},
+                {"session": "primary", "dm": DM},
+                {"session": "primary", "expected_member": "not-a-uuid", "dm": DM},
+                {"session": "primary", "expected_member": BACKEND, "dm": "nope"},
+                {"session": "primary", "expected_member": BACKEND, "dm": DM, "after": "-1"},
+                {"session": "primary", "expected_member": BACKEND, "dm": DM, "after": "1_0"},
+                {"session": "primary", "expected_member": BACKEND, "dm": DM, "limit": "0"},
+                {"session": "primary", "expected_member": BACKEND, "dm": DM, "limit": "101"},
             ):
                 response = await client.get(transcript, headers=headers, params=params)
                 assert response.status_code == 400, params
+                assert response.json() == {"state": "invalid_request"}, params
             assert upstream.calls == []
-            first = await client.get(listing, headers=headers, params={"session": "primary"})
+            first = await client.get(
+                listing, headers=headers, params={"session": "primary", "expected_member": BACKEND}
+            )
             paged = await client.get(
-                listing, headers=headers, params={"session": "primary", "after": DM, "limit": "1"}
+                listing,
+                headers=headers,
+                params={"session": "primary", "expected_member": BACKEND, "after": DM, "limit": "1"},
             )
             messages = await client.get(
                 transcript,
                 headers=headers,
-                params={"session": "primary", "dm": DM, "after": "40", "limit": "50"},
+                params={
+                    "session": "primary", "expected_member": BACKEND,
+                    "dm": DM, "after": "40", "limit": "50",
+                },
             )
 
         assert first.status_code == 200
@@ -2016,11 +2049,11 @@ def test_dm_routes_relay_the_selected_session_and_omit_absent_parameters():
 def test_dm_reads_check_local_approval_before_and_after_the_upstream_call():
     async def scenario():
         upstream = DmUpstream()
-        active = list(sessions())
+        active = list(dm_sessions())
         reader = ConsoleReader(lambda: tuple(active), upstream)
         # Not approved: the relay answers locally and never calls upstream.
-        assert await reader.list_direct_messages("missing") == {"state": "not_found"}
-        assert await reader.direct_message_transcript("missing", DM) == {"state": "not_found"}
+        assert await reader.list_direct_messages("missing", BACKEND) == {"state": "not_found"}
+        assert await reader.direct_message_transcript("missing", DM, BACKEND) == {"state": "not_found"}
         assert upstream.calls == []
 
         async def revoked(method, path, token, *, query=None):
@@ -2030,10 +2063,58 @@ def test_dm_reads_check_local_approval_before_and_after_the_upstream_call():
             return result
 
         revoked_reader = ConsoleReader(lambda: tuple(active), revoked)
-        assert await revoked_reader.list_direct_messages("primary") == {"state": "not_found"}
-        active.extend(sessions())
-        assert await revoked_reader.direct_message_transcript("primary", DM) == {"state": "not_found"}
+        assert await revoked_reader.list_direct_messages("primary", BACKEND) == {"state": "not_found"}
+        active.extend(dm_sessions())
+        assert await revoked_reader.direct_message_transcript("primary", DM, BACKEND) == {"state": "not_found"}
         assert [call[1] for call in upstream.calls] == ["/dms", f"/dms/{DM}/messages"]
+
+    asyncio.run(scenario())
+
+
+def test_dm_reads_fail_closed_when_the_session_rebinds_before_the_request():
+    async def scenario():
+        upstream = DmUpstream()
+        active = [ConsoleSession("primary", "codex", "api", "backend-secret", 1, BACKEND)]
+        reader = ConsoleReader(lambda: tuple(active), upstream)
+        # The view rendered for member A; the session rebinds to member B before the read.
+        active[0] = ConsoleSession("primary", "codex", "api", "rotated", 2, REVIEWER)
+        assert await reader.list_direct_messages("primary", BACKEND) == {
+            "state": "member_identity_changed"
+        }
+        assert await reader.direct_message_transcript("primary", DM, BACKEND) == {
+            "state": "member_identity_changed"
+        }
+        assert upstream.calls == []
+        # Only the member the view actually rendered for can be read.
+        assert await reader.list_direct_messages("primary", REVIEWER) == {
+            "state": "ready", "dms": [DM_ENTRY], "next_after": None,
+        }
+        assert [call[2] for call in upstream.calls] == ["rotated"]
+
+    asyncio.run(scenario())
+
+
+def test_dm_reads_fail_closed_when_the_session_rebinds_during_the_request():
+    async def scenario():
+        upstream = DmUpstream()
+        active = [ConsoleSession("primary", "codex", "api", "backend-secret", 1, BACKEND)]
+
+        async def rebound(method, path, token, *, query=None):
+            result = await upstream(method, path, token, query=query)
+            # The session answers for another member while the read is in flight.
+            active[0] = ConsoleSession("primary", "codex", "api", "rotated", 2, REVIEWER)
+            return result
+
+        reader = ConsoleReader(lambda: tuple(active), rebound)
+        assert await reader.list_direct_messages("primary", BACKEND) == {
+            "state": "member_identity_changed"
+        }
+        # The rebound session no longer answers for the member the view rendered
+        # for, so the transcript read never reaches the Server.
+        assert await reader.direct_message_transcript("primary", DM, BACKEND) == {
+            "state": "member_identity_changed"
+        }
+        assert [call[1] for call in upstream.calls] == ["/dms"]
 
     asyncio.run(scenario())
 
@@ -2041,7 +2122,7 @@ def test_dm_reads_check_local_approval_before_and_after_the_upstream_call():
 def test_dm_reads_discard_a_late_response_after_a_session_switch():
     async def scenario():
         upstream = DmUpstream()
-        active = list(sessions())
+        active = list(dm_sessions())
         rotations = 0
 
         async def switched(method, path, token, *, query=None):
@@ -2055,8 +2136,8 @@ def test_dm_reads_discard_a_late_response_after_a_session_switch():
             return result
 
         reader = ConsoleReader(lambda: tuple(active), switched)
-        assert await reader.list_direct_messages("primary") == {"state": "not_found"}
-        assert await reader.direct_message_transcript("primary", DM) == {"state": "not_found"}
+        assert await reader.list_direct_messages("primary", BACKEND) == {"state": "not_found"}
+        assert await reader.direct_message_transcript("primary", DM, BACKEND) == {"state": "not_found"}
         assert [call[2] for call in upstream.calls] == ["backend-secret", "rotated-1"]
 
     asyncio.run(scenario())
@@ -2079,11 +2160,13 @@ def test_dm_reads_report_definitive_404_and_401_answers():
         async with httpx.AsyncClient(
             base_url="https://teamup.example.test", transport=httpx.MockTransport(upstream)
         ) as server:
-            reader = ConsoleReader(sessions, ServerTransport([server], server).request)
-            assert await reader.list_direct_messages("primary") == {"state": "not_found"}
+            reader = ConsoleReader(dm_sessions, ServerTransport([server], server).request)
+            assert await reader.list_direct_messages("primary", BACKEND) == {"state": "not_found"}
             # A member-auth 401 is the Client's definitive not_registered answer.
-            assert await reader.direct_message_transcript("primary", DM) == {"state": "not_registered"}
-            assert await reader.direct_message_transcript("primary", DM, after=1) == {
+            assert await reader.direct_message_transcript("primary", DM, BACKEND) == {
+                "state": "not_registered"
+            }
+            assert await reader.direct_message_transcript("primary", DM, BACKEND, after=1) == {
                 "state": "invalid_request"
             }
 
@@ -2110,15 +2193,134 @@ def test_dm_reads_are_never_stored_in_the_offline_console_cache(tmp_path):
         assert cache.view(grant, "scope", "/api/workspace", "") == {"sessions": [], "rooms": []}
 
 
-def test_workspace_advertises_dm_index_only_for_a_private_capable_transport():
+class NegotiatingUpstream:
+    """A Server that confirms the DM index only for the sessions it supports."""
+
+    def __init__(self, *, supported=frozenset({"backend-secret"}), deny=()):
+        self.calls = []
+        self.supported = supported
+        self.deny = deny
+
+    async def __call__(self, method, path, token, *, query=None):
+        self.calls.append((method, path, token, query))
+        if path == "/members/me":
+            profile = {
+                "member_id": BACKEND if token == "backend-secret" else REVIEWER,
+                "role_description": "Member",
+            }
+            if query == {"include_dm_index": "true"} and token in self.supported:
+                profile["dm_index"] = True
+            return profile
+        if path == "/rooms":
+            return {"rooms": []}
+        if path == "/room-directory":
+            raise ClientError("not_found", "Directory is unavailable on this Server")
+        if path in self.deny:
+            raise ClientError("not_found", "Unknown route")
+        raise AssertionError(path)
+
+    def probes(self):
+        return [call for call in self.calls if call[1] == "/members/me" and call[3] is not None]
+
+
+def test_workspace_negotiates_the_dm_index_per_session_and_keeps_legacy_capabilities():
     async def scenario():
-        reader = ConsoleReader(sessions, Upstream())
+        upstream = NegotiatingUpstream()
+        reader = ConsoleReader(dm_sessions, upstream)
         live = await reader.live_workspace()
-        assert "dm_index" in live["capabilities"]
+        # The workspace-level array keeps its legacy values and never advertises
+        # the DM index on its own.
+        assert set(live["capabilities"]) == LEGACY_CAPABILITIES
         assert set(live["capabilities"]) == set(_console_data.CONSOLE_CAPABILITIES)
+        by_id = {session["id"]: session for session in live["sessions"]}
+        assert by_id["primary"]["dm_index"] is True
+        # A Server that does not confirm the index leaves the session without an entry.
+        assert "dm_index" not in by_id["review"]
         # The raw inventory projection is unchanged.
         assert "capabilities" not in await reader.workspace()
+        # The opt-in discovery is the only extra read.
+        assert all(call[3] == {"include_dm_index": "true"} for call in upstream.probes())
+        assert len(upstream.probes()) == 2
 
+    asyncio.run(scenario())
+
+
+def test_dm_index_negotiation_is_cached_and_revalidated_on_scope_changes():
+    async def scenario():
+        scope = [("profile", "generation-a")]
+        upstream = NegotiatingUpstream()
+        active = list(dm_sessions())
+        reader = ConsoleReader(
+            lambda: tuple(active), upstream, version_scope=lambda: scope[0],
+        )
+        assert (await reader.live_workspace())["sessions"][0]["dm_index"] is True
+        assert len(upstream.probes()) == 2
+        # A refresh reuses the confirmed answer.
+        await reader.live_workspace()
+        assert len(upstream.probes()) == 2
+
+        # A new binding revision or token revalidates that session.
+        active[0] = ConsoleSession("primary", "codex", "api", "rotated", 2, BACKEND)
+        await reader.live_workspace()
+        assert len(upstream.probes()) == 3
+
+        # A Server generation change revalidates every session.
+        scope[0] = ("profile", "generation-b")
+        await reader.live_workspace()
+        assert len(upstream.probes()) == 5
+
+        # A reconnect (connection-phase change) revalidates every session.
+        reader.note_connection_change()
+        await reader.live_workspace()
+        assert len(upstream.probes()) == 7
+
+    asyncio.run(scenario())
+
+
+def test_dm_index_needs_a_secure_private_path_and_a_confirming_server():
+    async def scenario():
+        # A transport without a secure private path never probes the Server.
+        upstream = NegotiatingUpstream()
+        reader = ConsoleReader(dm_sessions, upstream, secure_private=lambda identity: identity == "primary")
+        live = await reader.live_workspace()
+        by_id = {session["id"]: session for session in live["sessions"]}
+        assert by_id["primary"]["dm_index"] is True
+        assert "dm_index" not in by_id["review"]
+        assert [call[2] for call in upstream.probes()] == ["backend-secret"]
+
+        # An older Server that does not know the opt-in leaves no entry.
+        older = NegotiatingUpstream(supported=frozenset(), deny=("/dms",))
+        older_reader = ConsoleReader(dm_sessions, older)
+        older_live = await older_reader.live_workspace()
+        assert all("dm_index" not in session for session in older_live["sessions"])
+        # A definitive older-Server answer is remembered; a second refresh does not re-probe.
+        probes = len(older.probes())
+        await older_reader.live_workspace()
+        assert len(older.probes()) == probes
+
+        # A transport failure hides the entry and revalidates on the next refresh.
+        class Flaky(NegotiatingUpstream):
+            def __init__(self):
+                super().__init__()
+                self.fail = True
+
+            async def __call__(self, method, path, token, *, query=None):
+                if path == "/members/me" and query is not None and self.fail:
+                    self.calls.append((method, path, token, query))
+                    raise ClientError("unavailable", "The Server is unreachable")
+                return await super().__call__(method, path, token, query=query)
+
+        flaky = Flaky()
+        flaky_reader = ConsoleReader(dm_sessions, flaky)
+        assert all("dm_index" not in session for session in (await flaky_reader.live_workspace())["sessions"])
+        flaky.fail = False
+        assert (await flaky_reader.live_workspace())["sessions"][0]["dm_index"] is True
+
+    asyncio.run(scenario())
+
+
+def test_group_only_transport_denies_the_private_read_before_any_group_io():
+    async def scenario():
         class Group:
             """A group-only provider: any access is group I/O."""
 
@@ -2147,8 +2349,8 @@ def test_workspace_advertises_dm_index_only_for_a_private_capable_transport():
                 )
                 try:
                     for path, params in (
-                        ("/api/dms", {"session": "primary"}),
-                        ("/api/dm-messages", {"session": "primary", "dm": DM}),
+                        ("/api/dms", {"session": "primary", "expected_member": BACKEND}),
+                        ("/api/dm-messages", {"session": "primary", "expected_member": BACKEND, "dm": DM}),
                     ):
                         assert await denied_backend.view(path, params) == {
                             "state": "private_transport_unavailable"
@@ -2160,8 +2362,36 @@ def test_workspace_advertises_dm_index_only_for_a_private_capable_transport():
 
                 workspace = await backend.view("/api/workspace", {})
                 assert "dm_index" not in workspace["capabilities"]
+                assert all("dm_index" not in session for session in workspace["sessions"])
                 assert provider.accesses > 0
             finally:
                 await backend.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_desktop_read_never_saves_or_serves_a_dm_page(tmp_path):
+    async def scenario():
+        upstream = DmUpstream()
+        reader = ConsoleReader(dm_sessions, upstream)
+        query = f"session=primary&expected_member={BACKEND}"
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console = _console.ConsoleSession(reader, None, "scope", cache)
+            console.connection = "live"
+            grant = cache.issue("scope", "owner")
+            # A live read relays and is never written to the durable cache.
+            assert await console.desktop_read(
+                reader, "/api/dms", query, grant,
+                reader.list_direct_messages("primary", BACKEND),
+            ) == {"state": "ready", "dms": [DM_ENTRY], "next_after": None}
+            assert cache.view(grant, "scope", "/api/dms", query) is None
+            # A read-only or offline fallback view serves no private data.
+            console.connection = "connecting"
+            assert await console.desktop_read(reader, "/api/dms", query, grant, None) == {
+                "state": "unavailable"
+            }
+            assert await console.desktop_read(
+                reader, "/api/dm-messages", f"dm={DM}&{query}", grant, None,
+            ) == {"state": "unavailable"}
 
     asyncio.run(scenario())

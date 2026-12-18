@@ -3,19 +3,22 @@
 // no credential, offers no composer, creates no conversation and keeps DM data
 // only inside the current read scope.
 
+// A session offers the DM entry only when its own transport has a secure
+// private path and its Server confirmed the participant-scoped index.
+export function dmSupported(session) {
+  return Boolean(session) && session.dm_index === true && session.state === "ready";
+}
+
+export function dmAvailable(workspace) {
+  return Array.isArray(workspace?.sessions) && workspace.sessions.some(dmSupported);
+}
+
 const get = (id) => document.getElementById(id);
 const PAGE = 100;
-
-// Definitive answers end this private read scope and clear the view.
-const definitive = new Set([
-  "not_found", "not_registered", "unauthorized", "forbidden", "invalid_request",
-  "invalid_peer", "member_identity_changed", "member_retired", "binding_changed",
-  "binding_displaced", "private_transport_unavailable",
-]);
-
-export function dmSupported(workspace) {
-  return Array.isArray(workspace?.capabilities) && workspace.capabilities.includes("dm_index");
-}
+const SELECT = "Select an approved session to read its direct messages.";
+const DENIED = "Direct messages are no longer available for this session.";
+const UNAVAILABLE = "Direct messages are unavailable. The private view was cleared.";
+const CHANGED = "The selected session changed. Direct messages were cleared.";
 
 function element(tag, text, className) {
   const item = document.createElement(tag);
@@ -24,13 +27,17 @@ function element(tag, text, className) {
   return item;
 }
 
-function shortMember(identifier) {
-  return typeof identifier === "string" && identifier ? identifier.slice(0, 8) : "Unknown member";
+// An authorized display name the Console already holds, or the stable member
+// ID. A name is never synthesized for a member the Console cannot name.
+function memberLabel(identifier, nameFor) {
+  if (typeof identifier !== "string" || !identifier) return "Unknown member";
+  const authorized = typeof nameFor === "function" ? nameFor(identifier) : null;
+  return typeof authorized === "string" && authorized.trim() ? authorized : identifier;
 }
 
 // The peer, the retained message count, the latest retained activity and the
 // legacy-expiry marker of one index entry (client-server-v1.md#participant-scoped-dm-index-34).
-export function dmEntryLabels(entry) {
+export function dmEntryLabels(entry, nameFor) {
   const count = Number.isSafeInteger(entry?.retained_message_count) ? entry.retained_message_count : 0;
   const latest = entry?.latest_message_id == null ? null : "#" + entry.latest_message_id;
   const stamp = Date.parse(entry?.latest_message_at ?? "");
@@ -39,7 +46,7 @@ export function dmEntryLabels(entry) {
     : when === null ? "Latest " + latest + " · time unknown"
     : "Latest " + latest + " · " + when;
   return {
-    peer: shortMember(entry?.peer_member_id),
+    peer: memberLabel(entry?.peer_member_id, nameFor),
     title: String(entry?.peer_member_id ?? ""),
     summary: count + (count === 1 ? " retained message · " : " retained messages · ") + activity,
     expired: entry?.expired_through_message_id == null ? null
@@ -48,17 +55,17 @@ export function dmEntryLabels(entry) {
 }
 
 // A DM Message projected for the shared transcript row. It carries no recipient.
-export function dmMessage(message, self) {
+export function dmMessage(message, self, nameFor) {
   const sender = message?.sender_member_id;
   return {
     id: String(message?.message_id ?? ""),
-    sender: typeof sender === "string" && sender === self ? "You" : shortMember(sender),
+    sender: typeof sender === "string" && sender === self ? "You" : memberLabel(sender, nameFor),
     text: typeof message?.text === "string" ? message.text : "",
     created_at: message?.created_at ?? null,
   };
 }
 
-export function directMessages({read, card, messageRow, reader}) {
+export function directMessages({read, card, messageRow, reader, nameFor}) {
   const panel = get("dm-panel");
   const list = get("dm-list");
   const transcript = get("dm-transcript");
@@ -98,11 +105,16 @@ export function directMessages({read, card, messageRow, reader}) {
     status.textContent = text;
   }
 
-  function subject() {
-    const session = reader();
-    return session && session.state === "ready" ? session : null;
+  function loaded() {
+    return scope !== null || entries.length > 0 || messages.length > 0 || selected !== null;
   }
 
+  function subject() {
+    const session = reader();
+    return dmSupported(session) ? session : null;
+  }
+
+  // The member of the session card this request was rendered for.
   function ticket() {
     const session = subject();
     return {
@@ -112,29 +124,18 @@ export function directMessages({read, card, messageRow, reader}) {
     };
   }
 
-  // A late answer, a changed selection or a cleared view discards the response.
-  function current(stamp) {
+  // A late answer, a changed selection, a rebound member or a cleared view
+  // discards the response.
+  function current(stamp, params) {
     const session = subject();
     return stamp.request === sequence && stamp.session === (session?.id ?? null) &&
-      stamp.member === (session?.member_id ?? null);
-  }
-
-  function lost() {
-    clear("Direct messages are no longer available for this session.");
-  }
-
-  function unavailable() {
-    status.textContent = "Direct messages are temporarily unavailable.";
-  }
-
-  function failed(error) {
-    if (error?.message === "connection") unavailable();
-    else lost();
+      stamp.member === (session?.member_id ?? null) &&
+      params.expected_member === (session?.member_id ?? null);
   }
 
   function renderList() {
     const rows = entries.map((entry) => {
-      const labels = dmEntryLabels(entry);
+      const labels = dmEntryLabels(entry, nameFor);
       const button = card(labels.peer, labels.summary);
       button.dataset.dm = entry.dm_id;
       button.title = labels.title;
@@ -151,15 +152,26 @@ export function directMessages({read, card, messageRow, reader}) {
       notes.push(element("p", "Messages through #" + boundary + " have expired.", "dm-expiry"));
     }
     if (truncated) notes.push(element("p", "Earlier history is no longer available.", "dm-expiry"));
-    const rows = messages.map((message) => messageRow(element, dmMessage(message, scope?.member ?? null)));
+    const rows = messages.map((message) => messageRow(element, dmMessage(message, scope?.member ?? null, nameFor)));
     transcript.replaceChildren(...notes, ...rows);
     transcript.hidden = false;
+  }
+
+  // Every answer that is not an authorized read ends this private scope and
+  // clears the visible data: a definitive denial, a failed revalidation, an
+  // authority loss and a transport error alike.
+  function refused(state) {
+    clear(state === "unavailable" ? UNAVAILABLE : DENIED);
+  }
+
+  function failed(error) {
+    clear(error?.message === "connection" ? UNAVAILABLE : DENIED);
   }
 
   async function loadList({append = false} = {}) {
     const session = subject();
     if (!session) {
-      clear("Select an approved session to read its direct messages.");
+      clear(SELECT);
       return;
     }
     const stamp = ticket();
@@ -179,21 +191,20 @@ export function directMessages({read, card, messageRow, reader}) {
       delete panel.dataset.transcript;
       renderList();
     }
-    scope = {session: session.id, member: session.member_id ?? null};
+    scope = {session: stamp.session, member: stamp.member};
     status.textContent = "Reading conversations…";
-    const params = {session: session.id};
+    const params = {session: stamp.session, expected_member: stamp.member};
     if (append && nextAfter) params.after = nextAfter;
     let result;
     try {
       result = await read("/api/dms", params);
     } catch (error) {
-      if (current(stamp)) failed(error);
+      if (current(stamp, params)) failed(error);
       return;
     }
-    if (!current(stamp)) return;
-    if (result.state !== "ready") {
-      if (definitive.has(result.state)) lost();
-      else unavailable();
+    if (!current(stamp, params)) return;
+    if (result?.state !== "ready") {
+      refused(result?.state);
       return;
     }
     const page = Array.isArray(result.dms)
@@ -209,20 +220,19 @@ export function directMessages({read, card, messageRow, reader}) {
     const session = subject();
     if (!session || !selected) return;
     const stamp = ticket();
-    const params = {session: session.id, dm: selected, limit: PAGE};
+    const params = {session: stamp.session, expected_member: stamp.member, dm: selected, limit: PAGE};
     if (append && messageCursor !== null) params.after = messageCursor;
     status.textContent = "Reading conversation…";
     let result;
     try {
       result = await read("/api/dm-messages", params);
     } catch (error) {
-      if (current(stamp)) failed(error);
+      if (current(stamp, params)) failed(error);
       return;
     }
-    if (!current(stamp)) return;
-    if (result.state !== "ready") {
-      if (definitive.has(result.state)) lost();
-      else unavailable();
+    if (!current(stamp, params)) return;
+    if (result?.state !== "ready") {
+      refused(result?.state);
       return;
     }
     const page = Array.isArray(result.messages) ? result.messages : [];
@@ -273,25 +283,23 @@ export function directMessages({read, card, messageRow, reader}) {
   function enter() {
     clear("");
     if (!subject()) {
-      status.textContent = "Select an approved session to read its direct messages.";
+      status.textContent = SELECT;
       return;
     }
     void loadList();
   }
 
-  // A session change, a release or a displacement clears the private view.
+  // A session change, a release, a displacement, a lost capability or a
+  // cleared focus clears the private view.
   function revalidate() {
     const session = subject();
     if (!session) {
-      if (scope !== null || entries.length || messages.length || selected) {
-        clear("Select an approved session to read its direct messages.");
-      } else {
-        status.textContent = "Select an approved session to read its direct messages.";
-      }
+      if (loaded()) clear(SELECT);
+      else status.textContent = SELECT;
       return;
     }
     if (scope !== null && (scope.session !== session.id || scope.member !== (session.member_id ?? null))) {
-      clear("The selected session changed. Direct messages were cleared.");
+      clear(CHANGED);
     }
   }
 

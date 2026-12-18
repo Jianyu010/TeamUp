@@ -1160,3 +1160,46 @@ def test_guarded_retirement_sync_propagates_actor_change_from_lookup():
         finally:
             expected_actor.reset(token)
     asyncio.run(scenario())
+
+
+def test_dm_reads_keep_the_expected_member_header_guard():
+    async def scenario():
+        active = [ConsoleSession(ACTOR, 'codex', 'actor', 'old-token', 1, OLD)]
+        calls = []
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class Barrier:
+            async def __aenter__(self):
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+            async def __aexit__(self, *args):
+                return False
+
+        async def upstream(method, path, token, **kwargs):
+            calls.append((method, path, token))
+            return {'dms': [], 'next_after': None}
+
+        reader = ConsoleReader(lambda: tuple(active), upstream)
+        reader._reads = Barrier()
+        async with serve_console(reader) as url:
+            origin, credential = url.split('#')
+            headers = {'Authorization': f'Bearer {credential}'}
+            async with httpx.AsyncClient(trust_env=False) as client:
+                target = origin + f'api/dms?session={ACTOR}&expected_member={OLD}'
+                # The existing header guard still applies to the DM routes.
+                wrong = await client.get(target, headers={**headers, 'X-TeamUp-Expected-Member': NEW})
+                assert wrong.status_code == 409
+                assert wrong.json()['state'] == 'member_identity_changed'
+                assert calls == []
+                request = asyncio.create_task(
+                    client.get(target, headers={**headers, 'X-TeamUp-Expected-Member': OLD})
+                )
+                await asyncio.wait_for(entered.wait(), 5)
+                active[0] = ConsoleSession(ACTOR, 'codex', 'actor', 'new-token', 2, NEW)
+                release.set()
+                result = await request
+        assert result.status_code == 409
+        assert result.json()['state'] == 'member_identity_changed'
+        assert calls == []
+
+    asyncio.run(scenario())

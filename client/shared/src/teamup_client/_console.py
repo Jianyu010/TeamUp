@@ -111,6 +111,7 @@ class ConsoleSession:
         self.cache = offline_cache
         self._clock = clock
         self._no_grant_max_view_age = no_grant_max_view_age
+        self._connection = None
         self.connection = "live" if reader is not None else "connecting"
         self._account = None
         self._account_verified_at = None
@@ -147,6 +148,21 @@ class ConsoleSession:
             await self.managed_connection.shutdown()
         await self.close()
         return {"state": "stopping"}
+
+    @property
+    def connection(self):
+        return getattr(self, "_connection", None)
+
+    @connection.setter
+    def connection(self, phase):
+        previous = getattr(self, "_connection", None)
+        self._connection = phase
+        if phase != previous:
+            # A connection-phase change is a reconnect: negotiated per-session
+            # capabilities must be confirmed again before they are advertised.
+            note = getattr(self.reader, "note_connection_change", None)
+            if note is not None:
+                note()
 
     async def connection_status(self):
         return self.managed_connection.status()
@@ -1775,21 +1791,28 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             return self._reader.room_members(params["session"], params["room"])
         if path == "/api/dms":
-            if not {"session"} <= params.keys() <= {"session", "after", "limit"}:
+            if not {"session", "expected_member"} <= params.keys() <= {
+                "session", "expected_member", "after", "limit",
+            }:
                 raise ValueError
             after = params.get("after")
             if after is not None and not is_uuid(after):
                 raise ValueError
+            if not is_uuid(params["expected_member"]):
+                raise ValueError
             return self._reader.list_direct_messages(
-                params["session"], after=after, limit=self._dm_limit(params)
+                params["session"], params["expected_member"],
+                after=after, limit=self._dm_limit(params),
             )
         if path == "/api/dm-messages":
-            if not {"session", "dm"} <= params.keys() <= {"session", "dm", "after", "limit"}:
+            if not {"session", "dm", "expected_member"} <= params.keys() <= {
+                "session", "dm", "expected_member", "after", "limit",
+            }:
                 raise ValueError
-            if not is_uuid(params["dm"]):
+            if not is_uuid(params["dm"]) or not is_uuid(params["expected_member"]):
                 raise ValueError
             return self._reader.direct_message_transcript(
-                params["session"], params["dm"],
+                params["session"], params["dm"], params["expected_member"],
                 after=self._dm_after(params), limit=self._dm_limit(params),
             )
         if path == "/api/my-invitations":

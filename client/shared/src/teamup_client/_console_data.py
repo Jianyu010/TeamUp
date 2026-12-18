@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
 
@@ -38,11 +39,12 @@ PAGE = 30
 ROOM_PAGE_LIMIT = 100
 # Operations the local Console can serve for an authorized native session. The
 # renderer hides a control whose capability this Client does not advertise
-# (client-console.md#direct-messages-read-only).
+# (client-console.md#direct-messages-read-only). The participant-scoped DM index
+# is negotiated per session instead, because it needs a secure private path and
+# a Server that confirms the index.
 CONSOLE_CAPABILITIES = (
     "archive",
     "board",
-    "dm_index",
     "focused_rooms",
     "retention",
     "retirement",
@@ -55,6 +57,8 @@ TASK_OBSERVATION_SECONDS = 2
 TASK_OBSERVATION_PAGES = 2
 DIRECTORY_OBSERVATION_SECONDS = 3
 PRESENCE_OBSERVATION_SECONDS = 2
+# The opt-in DM index discovery must never hold a Workspace inventory open.
+DM_NEGOTIATION_SECONDS = 2
 VERSION_OBSERVATION_SECONDS = 10 if sys.platform == "win32" else 2
 # Task-read failures that legitimately exclude a reader from the room task union: it
 # must acknowledge the Board first, or it is not (or no longer) a member of the room.
@@ -359,6 +363,7 @@ class ConsoleReader:
         wake_unconfirmed: Callable[[str], bool] | None = None,
         renew_account: Callable[[], Awaitable[None]] | None = None,
         version_scope: Callable[[], tuple[str | None, str | None]] | None = None,
+        secure_private: Callable[[str], bool] | None = None,
     ):
         self._sessions = sessions
         self._request = request
@@ -367,6 +372,7 @@ class ConsoleReader:
         self._wake_unconfirmed = wake_unconfirmed
         self._renew_account = renew_account
         self._version_scope = version_scope
+        self._secure_private = secure_private
         self._cached_server_version: tuple[str | None, str | None, str] | None = None
         self._reads = asyncio.Semaphore(8)
         self._history_directories: OrderedDict[
@@ -379,6 +385,10 @@ class ConsoleReader:
         self._workspace_observed = False
         self._task_paging_downgraded: set[tuple[str, str | None]] = set()
         self._task_paging_generations: dict[str, str | None] = {}
+        # Negotiated DM index support per session, keyed by the binding identity
+        # and the Server scope it was confirmed under.
+        self._dm_capabilities: dict[tuple[str, int, str, tuple, int], bool] = {}
+        self._connection_epoch = 0
 
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
@@ -591,6 +601,85 @@ class ConsoleReader:
                 raise ClientError("not_found", "Local session is unavailable")
             return result
 
+    def note_connection_change(self) -> None:
+        """Forget negotiated capabilities after a reconnect (a connection-phase change)."""
+        self._connection_epoch += 1
+        self._dm_capabilities.clear()
+
+    def _session_secure_private(self, session: ConsoleSession) -> bool:
+        """Whether this session's transport has a secure private path.
+
+        The Coordinator answers `binding_status.secure_private` from the same
+        native private path for the sessions it serves (_coordinator.py), and a
+        group-only provider never reaches this reader: it answers the Console
+        through its own projection and denies the private read before any group
+        I/O. An explicit resolver or lifecycle hook overrides that default.
+        """
+        if self._secure_private is not None:
+            return self._secure_private(session.id) is True
+        reported = getattr(self._lifecycle, "console_secure_private", None)
+        if reported is not None:
+            return reported(session.id) is True
+        return True
+
+    def _dm_capability_key(self, session: ConsoleSession) -> tuple:
+        return (
+            session.id,
+            session.revision,
+            sha256(session.token.encode()).hexdigest(),
+            self._current_version_scope(),
+            self._connection_epoch,
+        )
+
+    async def _dm_index_supported(self, session: ConsoleSession) -> bool:
+        """Confirm the participant-scoped DM index for one session.
+
+        Support needs a secure private path and a Server that confirms
+        `dm_index: true` through the opt-in discovery on `GET /v1/members/me`
+        (client-server-v1.md#participant-scoped-dm-index-34). A response without
+        that key, an older Server, or any failure leaves the session without a
+        DM entry.
+        """
+        if not self._session_secure_private(session):
+            return False
+        key = self._dm_capability_key(session)
+        cached = self._dm_capabilities.get(key)
+        if cached is not None:
+            return cached
+        try:
+            async with asyncio.timeout(DM_NEGOTIATION_SECONDS):
+                profile = await self._read(session, "/members/me", {"include_dm_index": "true"})
+        except TimeoutError:
+            # A slow discovery is not an answer; the next refresh revalidates.
+            return False
+        except ClientError as exc:
+            # Only a definitive Server answer is remembered; a transport failure
+            # leaves the entry hidden and revalidates on the next refresh.
+            if exc.code not in {"unavailable"}:
+                self._dm_capabilities[key] = False
+            return False
+        supported = isinstance(profile, dict) and profile.get("dm_index") is True
+        self._dm_capabilities[key] = supported
+        return supported
+
+    async def _dm_index_flags(
+        self, references: list[ConsoleSession]
+    ) -> dict[str, bool]:
+        """Negotiate the DM index for the approved sessions of one inventory."""
+        current = {session.id for session in self._sessions()}
+        for key in tuple(self._dm_capabilities):
+            if key[0] not in current:
+                del self._dm_capabilities[key]
+        if not references:
+            return {}
+        supported = await asyncio.gather(
+            *(self._dm_index_supported(reference) for reference in references)
+        )
+        return {
+            reference.id: flag
+            for reference, flag in zip(references, supported, strict=True)
+        }
+
     async def _describe(
         self, session: ConsoleSession
     ) -> tuple[ConsoleSession, dict, list]:
@@ -769,6 +858,18 @@ class ConsoleReader:
             for identifier, room in rooms.items()
             if room["memberships"]
         }
+        # Per-session negotiation: only a session whose transport has a secure
+        # private path and whose Server confirms the index advertises dm_index.
+        negotiated = await self._dm_index_flags([
+            reference
+            for reference, session, _ in reports
+            if reference.id in approved and session["state"] == "ready"
+            and reference.member_id is not None
+            and self._current(reference.id) == reference
+        ])
+        for session in sessions:
+            if negotiated.get(session["id"]) is True:
+                session["dm_index"] = True
         member_ids = {
             session["id"]: session.get("member_id")
             for session in sessions
@@ -1045,17 +1146,57 @@ class ConsoleReader:
             return {"state": exc.code}
         return {"state": "ready", **result}
 
+    def _dm_scope(self, identity: str, expected_member: str):
+        """Resolve the selected session for the member the view rendered for.
+
+        Returns the session, or the answer that ends the read without any
+        upstream call. The expected member is compared with the session's
+        current member, so a session that rebinds between render and read can
+        never answer for a member other than the one on screen.
+        """
+        try:
+            session = self._current(identity)
+        except ClientError as exc:
+            return {"state": exc.code}
+        if session is None:
+            return {"state": "not_found"}
+        if session.member_id != expected_member:
+            return {"state": "member_identity_changed"}
+        return session
+
+    def _dm_failure(self, identity: str, expected_member: str, error: ClientError) -> dict:
+        """Classify a failed DM read against the member the view rendered for."""
+        try:
+            current = self._current(identity)
+        except ClientError as guard:
+            return {"state": guard.code}
+        if current is not None and current.member_id != expected_member:
+            return {"state": "member_identity_changed"}
+        return {"state": error.code}
+
+    def _dm_after_read(self, identity: str, expected_member: str) -> dict | None:
+        """Re-check the expected member after the upstream read."""
+        try:
+            current = self._current(identity)
+        except ClientError as guard:
+            return {"state": guard.code}
+        if current is None or current.member_id != expected_member:
+            return {"state": "member_identity_changed"}
+        return None
+
     async def list_direct_messages(
-        self, identity: str, *, after: str | None = None, limit: int | None = None
+        self, identity: str, expected_member: str, *,
+        after: str | None = None, limit: int | None = None,
     ) -> dict:
         """List the selected session's own conversations (client-server-v1.md#participant-scoped-dm-index-34).
 
-        The read is scoped to one locally approved session, keeps no durable
-        cache and passes no credential to the renderer.
+        The read is scoped to one locally approved session, requires the member
+        the view rendered for, keeps no durable cache and passes no credential
+        to the renderer.
         """
-        session = self._current(identity)
-        if session is None:
-            return {"state": "not_found"}
+        session = self._dm_scope(identity, expected_member)
+        if isinstance(session, dict):
+            return session
         query: dict = {}
         if after is not None:
             query["after"] = after
@@ -1064,16 +1205,20 @@ class ConsoleReader:
         try:
             result = await self._read(session, "/dms", query or None)
         except ClientError as exc:
-            return {"state": exc.code}
+            return self._dm_failure(identity, expected_member, exc)
+        denied = self._dm_after_read(identity, expected_member)
+        if denied is not None:
+            return denied
         return {"state": "ready", **result}
 
     async def direct_message_transcript(
-        self, identity: str, dm_id: str, *, after: int | None = None, limit: int | None = None
+        self, identity: str, dm_id: str, expected_member: str, *,
+        after: int | None = None, limit: int | None = None,
     ) -> dict:
         """Relay the authorized transcript read of one conversation (direct-messages.md)."""
-        session = self._current(identity)
-        if session is None:
-            return {"state": "not_found"}
+        session = self._dm_scope(identity, expected_member)
+        if isinstance(session, dict):
+            return session
         query: dict = {}
         if after is not None:
             query["after"] = after
@@ -1082,7 +1227,10 @@ class ConsoleReader:
         try:
             result = await self._read(session, f"/dms/{dm_id}/messages", query or None)
         except ClientError as exc:
-            return {"state": exc.code}
+            return self._dm_failure(identity, expected_member, exc)
+        denied = self._dm_after_read(identity, expected_member)
+        if denied is not None:
+            return denied
         return {"state": "ready", **result}
 
     async def confirm_trusted_pool(
