@@ -24,10 +24,15 @@ const assets = new Map([
 ]);
 // /api/room is the GET-only transcript route. Chat sends use the MCP tool;
 // only the separately named, authorized Console mutations belong in actions.
+// /api/dms and /api/dm-messages are the read-only DM index and transcript
+// reads (client-console.md#direct-messages-read-only). Their full query,
+// including the required expected_member, travels unchanged to the selected
+// source Client.
 const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-count", "/api/task-events",
   "/api/child-rooms", "/api/room-leadership",
+  "/api/dms", "/api/dm-messages",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
