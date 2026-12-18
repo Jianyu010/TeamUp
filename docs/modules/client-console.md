@@ -8,6 +8,10 @@ Local workspace for [#17](https://github.com/Jianyu010/TeamUp/issues/17). Start 
 
 The current room leader can use **Mark goal reached** from an active room. **Archived rooms** opens a read-only list and lets the user select an approved session to view the closing roster and transcript. The local Console uses `GET /api/room-archive` with `session` and optional `after` for the list. Adding `room` and an optional `before` instead retrieves a roster and chat page. `POST /api/room-archive` uses the selected leader’s `session` and `room`. See the [room archive contract](room-archive.md).
 
+## Profile launcher warning (#347)
+
+The live local Workspace exposes the [unmatched binding warning](mcp-client-v1.md#adding-an-installation-and-diagnosing-a-stale-launcher-347) through the existing optional `capability_notice` text. It names the launcher settings to check without reporting a credential or attributing the failure to a session. The Client adds it at response time, outside the persisted workspace snapshot. The notice clears on refresh after the five-minute window or Client restart. Owners can also use `teamup-client sessions --config PATH`.
+
 ## Native Windows Workspace projection
 
 The native Windows shell supplies `native_shell: true` in its merged Workspace to enable the shared renderer's 70-second room and retired-history read budget and full refresh on focus. Missing capability retains the existing browser, macOS, and WSL behavior. This presentation capability grants no authorization.

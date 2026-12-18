@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
+from time import monotonic
 
 from ._binding_types import (
     BindingTransition,
@@ -175,6 +176,7 @@ class BindingManager:
             for binding in config.bindings
             if binding.codex_install is not None
         }
+        self._launcher_warning_until: float | None = None
         self._installs = {install.binding_key: install for install in config.installs}
         self._install_harnesses = {
             install.harness_instance_id for install in config.installs
@@ -913,6 +915,15 @@ class BindingManager:
 
     # Caller Resolution & Leases --------------------------------------------
 
+    def launcher_warning(self) -> str | None:
+        """A profile-local diagnostic. Unmatched keys cannot identify a session."""
+        if self._launcher_warning_until is None or monotonic() >= self._launcher_warning_until:
+            return None
+        return (
+            "This Client recently rejected an unknown binding key. An MCP launcher may be stale. "
+            "Check that TEAMUP_SOCKET and TEAMUP_BINDING_KEY match this profile."
+        )
+
     def identity(self, key: str, session_ref: dict | None):
         if identity := self._static.get(key):
             binding = self._static_bindings[key]
@@ -955,6 +966,9 @@ class BindingManager:
             return identity, None
         install = self._installs.get(key)
         if install is None:
+            now = monotonic()
+            if self._launcher_warning_until is None or now >= self._launcher_warning_until:
+                self._launcher_warning_until = now + 300
             raise ClientError(
                 "unauthorized",
                 "Unknown local binding. Check that TEAMUP_SOCKET and TEAMUP_BINDING_KEY "

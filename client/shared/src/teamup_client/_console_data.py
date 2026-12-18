@@ -361,6 +361,7 @@ class ConsoleReader:
         lifecycle: SessionLifecycle | None = None,
         *,
         room_sync: RoomSync | None = None,
+        launcher_warning: Callable[[], str | None] | None = None,
         wake_unconfirmed: Callable[[str], bool] | None = None,
         renew_account: Callable[[], Awaitable[None]] | None = None,
         version_scope: Callable[[], tuple[str | None, str | None]] | None = None,
@@ -370,6 +371,7 @@ class ConsoleReader:
         self._request = request
         self._lifecycle = lifecycle
         self._room_sync = room_sync
+        self._launcher_warning = launcher_warning
         self._wake_unconfirmed = wake_unconfirmed
         self._renew_account = renew_account
         self._version_scope = version_scope
@@ -1002,6 +1004,8 @@ class ConsoleReader:
     def workspace_with_wake_status(self, workspace: dict) -> dict:
         """Add current local delivery evidence to an authorized live response."""
         workspace = {**workspace, "capabilities": list(CONSOLE_CAPABILITIES)}
+        if self._launcher_warning is not None and (warning := self._launcher_warning()):
+            workspace["capability_notice"] = warning
         if self._wake_unconfirmed is None:
             return workspace
         sessions = [
