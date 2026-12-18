@@ -2662,6 +2662,8 @@ def test_workspace_drops_a_session_revoked_while_another_discovery_is_in_flight(
         assert by_id["review"]["dm_index"] is True
         # No membership, room row or member mapping of the revoked session.
         assert {room["id"] for room in snapshot["rooms"]} == {SHARED_ROOM}
+        # A room whose only membership came from the revoked session is dropped.
+        assert ROOM not in {room["id"] for room in snapshot["rooms"]}
         shared = snapshot["rooms"][0]
         assert [membership["session"] for membership in shared["memberships"]] == ["review"]
         # The room metadata the revoked session sourced is gone as well.
