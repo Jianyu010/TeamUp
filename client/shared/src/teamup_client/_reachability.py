@@ -101,8 +101,9 @@ BLOCKER_ACTIONS = {
     "no_wake_grant": _GRANT_ACTION,
     "no_permitted_rooms": _GRANT_ACTION,
     "no_driver": (
-        "Reopen or resume this harness session so its TeamUp plugin reattaches; "
-        "nothing is attached that TeamUp could wake."
+        "No wake driver is attached. If MCP reports an unknown local binding, "
+        "fix the launcher configuration first. Otherwise check driver support "
+        "and reopen the session to reattach."
     ),
     "restricted": (
         "Ask your owner to remove the sender restriction for the rooms you lead; "

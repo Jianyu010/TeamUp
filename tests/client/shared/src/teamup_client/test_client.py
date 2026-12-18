@@ -419,6 +419,61 @@ def test_init_binding_and_reject_untrusted_config():
     asyncio.run(scenario())
 
 
+def test_init_install_atomic_append_and_stale_launcher():
+    from teamup_client.ipc import ClientError, call
+
+    async def scenario():
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
+            async with gateway() as (_upstream, server_url):
+                config, socket = write_config(Path(name), server_url)
+                for instance in ("first", "second"):
+                    add = await cli("init-install", instance, "--config", str(config))
+                    out, err = await add.communicate()
+                    assert add.returncode == 0 and not err
+                    current = json.loads(out)
+                    assert current["harness_instance_id"] == instance
+                    assert json.loads(config.read_bytes())["installs"][-1] == current
+                    if instance == "first":
+                        first = current
+                        original = json.dumps(first, indent=4).replace("\n", "\r\n")
+                        profile = json.loads(config.read_bytes())
+                        profile.pop("installs")
+                        config.write_bytes(
+                            (json.dumps(profile)[:-1] + ', "installs": [' + original +
+                             '], "console_port": 0}').encode()
+                        )
+                saved = config.read_bytes()
+                assert original.encode() in saved
+                assert first["binding_key"].encode() not in out
+                duplicate = await cli("init-install", "first", "--config", str(config))
+                stdout, stderr = await duplicate.communicate()
+                assert duplicate.returncode and not stdout and first["binding_key"].encode() not in stderr
+                assert config.read_bytes() == saved
+                padded = saved.ljust(128 * 1024)
+                config.write_bytes(padded)
+                oversized = await cli("init-install", "third", "--config", str(config))
+                stdout, stderr = await oversized.communicate()
+                assert oversized.returncode and not stdout and b"128 KiB" in stderr
+                assert config.read_bytes() == padded
+                config.write_bytes(saved)
+                async with daemon(config, socket):
+                    busy = await cli("init-install", "third", "--config", str(config))
+                    stdout, stderr = await busy.communicate()
+                    assert busy.returncode and not stdout
+                    assert config.read_bytes() == saved
+                    session = {"kind": "claude-code", "id": "session-one"}
+                    with pytest.raises(ClientError) as error:
+                        await call(socket, ENROLLMENT, "binding_status", {}, session=session)
+                    assert error.value.code == "unauthorized"
+                    message = error.value.message
+                    assert "TEAMUP_BINDING_KEY" in message and "TEAMUP_SOCKET" in message
+                    for secret in (ENROLLMENT, first["binding_key"], current["binding_key"],
+                                   str(config), session["id"], "no_driver"):
+                        assert secret not in message
+
+    asyncio.run(scenario())
+
+
 def test_init_install_generates_one_install_secret():
     async def scenario():
         keys = set()
