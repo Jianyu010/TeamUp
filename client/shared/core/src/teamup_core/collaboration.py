@@ -9698,6 +9698,11 @@ class Collaboration:
                 f"SELECT 1 {_INBOX} AND m.room_id = ? LIMIT 1",
                 (member_id, 0, room_id),
             ).fetchone()
+            if revealed is None:
+                revealed = connection.execute(
+                    f"SELECT 1 {_READABLE_ARRIVAL} AND e.room_id = ? AND e.acknowledged = 0 LIMIT 1",
+                    (member_id, room_id),
+                ).fetchone()
         if revealed:
             self._notify((member_id,))
 

@@ -187,3 +187,30 @@ def test_legacy_memberships_are_not_backfilled_and_existing_event_ids_survive(tm
         join(client, "reader", path)
         (event,) = arrivals(client)
         assert event["event_id"] > original[0]["event_id"]
+
+
+def test_board_ack_signals_newly_readable_arrival_once_after_commit(tmp_path):
+    from teamup_core import Collaboration
+    from test_private_room_races import _setup_account_and_member
+
+    core = Collaboration(tmp_path / "room.sqlite3", {})
+    _, _, _, lead = _setup_account_and_member(core, "leader", "Leader")
+    _, _, peer_id, peer = _setup_account_and_member(core, "peer", "Peer")
+    room_id = core.create_room(lead, "Test", "Rules", "Protocol")["room_id"]
+    core.join_room(peer, room_id)
+    kinds = ["member_joined", "mention", "message"]
+    assert core.inbox(lead, 0, 100, kinds) == []
+    observed = []
+
+    def observe():
+        observed.append(core.inbox(lead, 0, 100, kinds))
+
+    with core.inbox_changes(lead)(observe):
+        core.read_board(lead, room_id)
+        assert observed == []
+        core.confirm_board(lead, room_id, 1)
+        core.confirm_board(lead, room_id, 1)
+    [(event,)] = observed
+    assert event["kind"] == "member_joined"
+    assert event["member_id"] == peer_id
+    assert event["room_id"] == room_id

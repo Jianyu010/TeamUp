@@ -209,7 +209,7 @@ Native keeps its current database path, migrations, account authentication, life
 
 ## Room arrivals (#279)
 
-Collaboration writes one durable arrival per other active member in the transaction creating a membership, including trusted recovery. Joining twice under the same membership has no additional effect. Leaving and rejoining creates a new generation. New rooms with only their creator produce no arrivals. A post-commit inbox signal carries no content.
+Collaboration writes one durable arrival per other active member in the transaction creating a membership, including trusted recovery. Joining twice under the same membership has no additional effect. Leaving and rejoining creates a new generation. New rooms with only their creator produce no arrivals. A post-commit inbox signal carries no content. A board acknowledgment that makes pending arrivals readable signals that recipient once after commit, even if there are no pending messages. Repeating the acknowledgment sends no additional signal.
 
 Clients opt into `member_joined` in the existing inbox kinds list. Defaults, message-only bulk acknowledgments and mention processing stay unchanged. Arrivals participate in the same ordered event cursor and limit. Each includes `event_id`, `kind`, `room_id`, the joiner's `member_id` and `role_description` snapshot, and the recipient's `recipient_membership_id` (32 lowercase hex digits, for Client authorization checks only). The role is untrusted display data. No message, task, DM or grant is created by the notice.
 
