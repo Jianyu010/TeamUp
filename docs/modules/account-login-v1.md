@@ -28,6 +28,18 @@ The macOS Workspace Client can opt in during password sign-in by adding `renewal
 
 The Server returns 401 `unauthorized` for unknown or wrong-purpose tokens, sessions without renewal enabled, or a nonmatching secret. After authenticating both credentials it returns 401 `session_expired` or `session_revoked` for a session in that state. Invalid request bodies return 422 `invalid_request`. Renewal responses use `Cache-Control: no-store`.
 
+### Renewable headless login (#338)
+
+The owner runs `teamup-client login --renewable --config PATH --username USERNAME` with the Client stopped, then starts `teamup-client serve --config PATH`. This explicitly lets an unattended Client keep its enrollment session active beyond eight hours without Console traffic. Ordinary terminal login still requests a fixed lifetime. Desktop sign-in keeps its existing in-memory behavior. No MCP or Server API changes are required.
+
+The opt-in requires macOS or Linux, an owner-only profile directory, and HTTPS or a private Unix socket forward validated by the Client. Native Windows lacks this POSIX storage guarantee. The command rejects unsupported storage, ordinary loopback HTTP and older Servers that reject the opt-in or lack renewal. It never falls back to ordinary sign-in. The Client checks renewal support before publishing the new account token.
+
+Only the token goes in the profile. A private mode-0600 file named `.teamup-renew-<digest>` beside it holds the independent renewal secret. The digest binds the canonical profile path, transport scope and account token. Under the profile lock, login durably creates that file before replacing the profile. Failed profile updates leave the old credential usable. After a successful replacement, the Client removes the previous matching secret on a best-effort basis. An interrupted update can leave an unused file. Replacing the token, moving the profile or changing transport cannot reuse the old renewal grant. A missing matching file means fixed-lifetime behavior. Unsafe or invalid matching files fail closed. Keep these files out of shared copies and backups. To stop renewal, stop the Client and perform ordinary login. An administrator can revoke outstanding sessions through the existing account lifecycle.
+
+On headless activation the Client checks immediately and then every minute while running. Network errors and rate limits retry with exponential delay bounded at five minutes. Expiration, revocation, unsupported renewal and authentication failure stop automatic renewal and require a new login. Existing member sessions keep their normal authorization rules. Shutdown cancels the renewal worker before closing its transport. Restart resumes only a still-valid session with matching credentials. No password is retained and no secret goes to the renderer, MCP or logs.
+
+Verification on macOS arm64 with Python 3.13 used `python -m pytest -q tests/system/test_headless_renewal.py`. Ten tests passed. The system test uses a disposable Server, an in-process ASGI transport and a controlled clock. It verifies 16 simulated hours across a Client restart, then password revocation, without Console traffic. It does not exercise a live TLS or SSH deployment.
+
 ### Session status for the macOS Workspace
 
 Gateway exposes `GET /v1/auth/capabilities?include_session_status=true` to the macOS Workspace Client through its configured verified transport. Collaboration classifies the presented enrollment-purpose bearer in the same transaction that reads account capabilities. A current credential returns the usual capabilities and honors `include_owner=true`.

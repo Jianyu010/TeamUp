@@ -94,7 +94,8 @@ _WORKSPACE_RENEWAL_PATH = "/auth/session/renew"
 class WorkspaceRenewal:
     """Renew a single active Workspace login over its existing upstream transport."""
 
-    def __init__(self, upstream: "Upstream", token: str, secret: str):
+    def __init__(self, upstream: "Upstream", token: str, secret: str, *, required: bool = False):
+        self._required = required
         self._upstream = upstream
         self._token = token
         self._secret = secret
@@ -111,7 +112,7 @@ class WorkspaceRenewal:
                     body={"renewal_secret": self._secret}, member_auth=False,
                 )
             except ClientError as exc:
-                if exc.code != "not_found":
+                if self._required or exc.code != "not_found":
                     raise
                 # A Server rollback can remove renewal while the account token is live.
             else:
@@ -182,12 +183,12 @@ class Upstream:
         if self._transport_ready is not None and not self._transport_ready():
             raise unavailable()
 
-    async def login_workspace(self, username: str, password: str) -> tuple[str, str | None]:
+    async def login_workspace(self, username: str, password: str, *, required: bool = False) -> tuple[str, str | None]:
         secret = token_urlsafe(32)
         try:
             token = await self.login(username, password, renewal_secret=secret)
         except ClientError as exc:
-            if exc.code != "invalid_request":
+            if required or exc.code != "invalid_request":
                 raise
             # Older Servers reject unknown fields before checking the password.
             return await self.login(username, password), None

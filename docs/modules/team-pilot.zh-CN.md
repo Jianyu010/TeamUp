@@ -56,3 +56,5 @@ uv run --no-sync teamup-client serve --config /private/path/client.json
 ```
 
 按 [本机 MCP 装载步骤](quickstart.zh-CN.md#装载本机-mcp) 给 Claude Code 安装配置一次 stdio MCP。各会话单独登记和批准，恢复同一会话会沿用原成员。人类登录的 token 到期后，需要登记新会话时再登录一次。
+
+在 macOS 或 Linux 上无人值守运行时，先停止 Client，再给上面的登录命令加上 `--renewable`。请使用 HTTPS 或私有 Unix socket 转发，并确保只有当前用户可以访问配置目录。Client 会在配置文件旁单独保存续期凭据。这样即使不打开控制台，后台运行的 Client 也能维持登录状态。如果会话在重启前已经过期或被撤销，则需要重新登录。详见[后台登录自动续期](account-login-v1.md#renewable-headless-login-338)。

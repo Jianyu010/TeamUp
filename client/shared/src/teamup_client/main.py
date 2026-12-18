@@ -23,6 +23,7 @@ from teamup_harnesses.dsh import default_dsh_state
 from teamup_harnesses.kimi import default_kimi_state
 from teamup_harnesses.zcode import default_zcode_state
 
+from . import _headless_renewal
 from ._bindings import BindingManager
 from ._config import (
     ConfigError,
@@ -87,10 +88,14 @@ def build_coordinator(
 
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
-    renewal_secret: str | None = None,
+    renewal_secret: str | None = None, headless_secret: str | None = None,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
+        if headless_secret is not None and config.account_token is not None:
+            await startup.enter_async_context(_headless_renewal.renewing(
+                WorkspaceRenewal(upstream, config.account_token, headless_secret, required=True)
+            ))
         notices = startup.enter_context(open_store(config.socket_path))
         room_store = startup.enter_context(open_room_store(config.socket_path))
         command = config.notify_command
@@ -254,6 +259,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 needs_login = console and config.enrollment_key is None
                 reader = None if needs_login else await _activate_client(
                     activation, config, open_desktop, transport_ready=transport_ready,
+                    headless_secret=None if console else _headless_renewal.load_secret(path, config),
                 )
                 if desktop:
                     endpoint = await open_desktop(
@@ -440,6 +446,10 @@ def main(argv=None):
     sign_in = commands.add_parser("login")
     sign_in.add_argument("--config", required=True, type=Path)
     sign_in.add_argument("--username", required=True)
+    sign_in.add_argument(
+        "--renewable", action="store_true",
+        help="Keep the account session active while serving headlessly on a verified transport",
+    )
     members = commands.add_parser(
         "members", help="Manage members owned by your account"
     )
@@ -581,7 +591,7 @@ def main(argv=None):
         elif args.command == "console-endpoint":
             return asyncio.run(_console_endpoint(args.config))
         elif args.command == "login":
-            login(args.config, args.username)
+            login(args.config, args.username, renewable=args.renewable)
             print("TeamUp login saved.")
         else:
             socket_path = os.getenv("TEAMUP_SOCKET")
