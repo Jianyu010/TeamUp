@@ -84,7 +84,7 @@ Explicit disconnects and supported Driver reports of `harness_state` and `harnes
 | --- | --- | --- |
 | 2 | `dm_id` allocation; DMEntry fields; the `origin` recording point and privacy rules; DM retention boundary exposure | DM (#3) owner + Collaboration | **Agreed 2026-12-18.** `dm_id` is the existing pair key; DMEntry as above; no `origin` in this release; peer identity and watermark remain visible to the authorized pair after expiry. |
 | 3 | Explicit disconnect and harness observation reporting beyond the heartbeat lease | Presence (#31) owner | Still open. |
-| 4 | Client consumption and any IPC surface extension for the remaining proposed reads | Client owner | **Agreed 2026-12-18 for the DM index.** A member-scoped Console relay only; no new IPC operation and no MCP contract change. |
+| 4 | Client consumption and any IPC surface extension for the remaining proposed reads | Client owner | **Agreed 2026-12-18 for the DM index.** A member-scoped Console relay only; no new IPC operation and no MCP contract change. Review on 2026-12-18 added the per-session negotiated capability and the required expected member ID on every DM read. |
 
 Every field marked **proposed** above requires its row's approval before implementation.
 

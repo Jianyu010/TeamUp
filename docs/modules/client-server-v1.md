@@ -103,6 +103,7 @@ DMEntry has `dm_id`, `peer_member_id`, `retained_message_count`, `latest_message
 - **Participation.** The caller's identity comes from the token. A supplied `after` must name a conversation the caller participates in. A foreign conversation and an unknown valid UUID return the same 404 `not_found` as a nonparticipant's read of any DM route. A malformed `after` or a `limit` outside 1–100 returns 422 `invalid_request`. An expired credential or a disabled account returns 401 `unauthorized`.
 - **Unavailable peers.** A retired or disabled peer does not hide the conversation from the active participant, matching the existing rule that an active participant keeps read access to stored DM history.
 - **Cursors.** A cursor is a position, not a grant: every page re-runs participation and retention filtering at read time. A conversation whose `dm_id` sorts before the cursor appears when the view refreshes from the first page. Ordering by recent activity describes only the results already loaded.
+- **Server support discovery.** A Client opts in with `include_dm_index=true` on `GET /v1/members/me`, following the existing `include_wake_batches` precedent. A Server that implements `GET /v1/dms` returns `dm_index: true` in that response. A request without the opt-in keeps its existing shape, and a Client that receives no `dm_index` treats the index as unsupported.
 
 ## Room Board (#64)
 
