@@ -4349,6 +4349,7 @@ class Collaboration:
         include_owner: bool = False,
         include_binding: bool = False,
         include_wake_batches: bool = False,
+        include_dm_index: bool = False,
     ) -> dict:
         with self._transaction() as connection:
             member = _member(connection, token)
@@ -4360,6 +4361,8 @@ class Collaboration:
                 profile.update(_binding_details(binding, _utc_micros(self._now_datetime())))
                 if include_wake_batches:
                     profile["wake_batches"] = True
+            if include_dm_index:
+                profile["dm_index"] = True
             return profile
 
     def list_account_members(self, token: str) -> dict:

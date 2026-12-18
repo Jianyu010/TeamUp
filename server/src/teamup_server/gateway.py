@@ -1007,10 +1007,12 @@ class Gateway:
             include_owner: bool = False,
             include_binding: bool = False,
             include_wake_batches: bool = False,
+            include_dm_index: bool = False,
         ) -> dict:
             return collaboration.get_member(
                 token, include_owner=include_owner, include_binding=include_binding,
                 include_wake_batches=include_wake_batches,
+                include_dm_index=include_dm_index,
             )
 
         @app.post("/v1/members/me/release", dependencies=[Depends(_require_utf8)])

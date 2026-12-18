@@ -2582,6 +2582,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "include_dm_index",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Dm Index",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
