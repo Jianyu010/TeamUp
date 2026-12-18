@@ -227,6 +227,45 @@ def test_communication_providers_are_isolated():
                 }, (relative, imported)
 
 
+def test_group_only_providers_never_reach_the_coordinator():
+    """Only the native composition root serves Console sessions.
+
+    `console_secure_private` is an explicit source only while the group-only
+    provider path never constructs or serves a Coordinator or ConsoleReader
+    (client-console.md#direct-messages-read-only).
+    """
+    directory = PACKAGES["teamup_client"]
+    provider_side = {
+        Path("_room_backend.py"), Path("_external.py"), Path("chat.py"),
+        Path("communication.py"),
+        # Every provider module is covered by default, including a new one.
+        *(item.relative_to(directory) for item in sorted((directory / "providers").glob("*.py"))),
+    }
+    pure_console_helpers = {"installed_client_version", "transcript_page"}
+    constructed = set()
+    for path in directory.rglob("*.py"):
+        relative = path.relative_to(directory)
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.id if isinstance(node.func, ast.Name) else (
+                node.func.attr if isinstance(node.func, ast.Attribute) else None
+            )
+            if name in {"Coordinator", "ConsoleReader"}:
+                constructed.add((relative, name))
+        if relative not in provider_side:
+            continue
+        for imported in imports(path, directory):
+            module, _, member = imported.rpartition(".")
+            assert module.rsplit(".", 1)[-1] != "_coordinator", (relative, imported)
+            if module.rsplit(".", 1)[-1] == "_console_data" and member:
+                assert member in pure_console_helpers, (relative, imported)
+    assert constructed == {
+        (Path("main.py"), "Coordinator"),
+        (Path("main.py"), "ConsoleReader"),
+    }, constructed
+
+
 def test_inbox_workflow_does_not_decode_server_frames_or_routes():
     path = PACKAGES["teamup_client"] / "_inbox.py"
     for node in ast.walk(ast.parse(path.read_text())):

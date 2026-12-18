@@ -148,6 +148,8 @@ async def _activate_client(
             wake_unconfirmed=coordinator.console_wake_unconfirmed,
             renew_account=renewal.check if renewal is not None else None,
             version_scope=version_scope,
+            # The explicit private-path source behind binding_status.secure_private.
+            secure_private=coordinator.console_secure_private,
         )
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))

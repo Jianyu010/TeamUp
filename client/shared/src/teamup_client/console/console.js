@@ -1,4 +1,5 @@
 import {startSettings} from "/console-settings.mjs";
+import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {
   OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
@@ -204,6 +205,8 @@ function renderCapabilities() {
     ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
   ]) get(id).hidden = !supports(capability);
   get("server-version").parentElement.hidden = !supports("server_version");
+  // The read-only DM controls require a session that negotiated the index.
+  get("dm-nav").hidden = readOnly() || !dmAvailable(state.workspace);
   const note = get("workspace-capabilities");
   note.textContent = state.workspace.capability_notice ?? "";
   note.hidden = !note.textContent;
@@ -518,6 +521,27 @@ const members = roomMembers({
   namesChanged: tasks.updateMemberNames,
   actionFor: rosterAction,
   detailActionFor: deputyAction,
+});
+
+// An authorized display name the Console already holds for a member, or null.
+// A DM view never synthesizes a name for a peer it cannot name.
+function authorizedMemberName(memberId) {
+  if (typeof memberId !== "string" || !memberId) return null;
+  const session = state.workspace.sessions.find(
+    (item) => item.member_id === memberId && item.state === "ready",
+  );
+  const label = session?.label;
+  return typeof label === "string" && label.trim() ? label : null;
+}
+
+// The DM view reads through the session selected with the existing session cards.
+// A read-only or offline view offers no private read and clears the panel.
+const dms = directMessages({
+  read,
+  card,
+  messageRow,
+  reader: () => state.page === "dms" && !readOnly() ? sessionFor(state.focused) ?? null : null,
+  nameFor: authorizedMemberName,
 });
 
 // The leader's local session can appoint another member as deputy (leadership.md#deputy).
@@ -934,6 +958,8 @@ function renderWorkspace() {
   const sessions = state.workspace.sessions;
   const view = sessionPage(state.workspace, state.sessionView);
   if (!view.sessions.some((session) => session.id === state.focused)) state.focused = null;
+  // A session search or filter that drops the focus clears the private view at once.
+  if (state.page === "dms") dms.revalidate();
   const rooms = [...state.workspace.rooms];
   if (!rooms.some(({id}) => id === state.selectedRoom)) state.selectedRoom = null;
   if (state.focused && state.page === "workspace") {
@@ -1087,16 +1113,19 @@ function show(page) {
     state.teamPending = false;
     clearTeam();
   }
+  if (page !== "dms") dms.reset();
   state.page = page;
   stage.dataset.page = page;
-  get("workspace-nav").setAttribute("aria-pressed", String(page !== "team"));
+  get("workspace-nav").setAttribute("aria-pressed", String(page !== "team" && page !== "dms"));
   get("team-nav").setAttribute("aria-pressed", String(page === "team"));
+  get("dm-nav").setAttribute("aria-pressed", String(page === "dms"));
   get("detail").inert = page !== "room";
-  get("sessions-title").closest("section").inert = page !== "workspace";
+  get("sessions-title").closest("section").inert = page !== "workspace" && page !== "dms";
   get("room-scroll").inert = page === "team";
   get("rooms-title").hidden = page === "room";
   get("back").hidden = page !== "room";
   get("team-panel").hidden = page !== "team";
+  get("dm-panel").hidden = page !== "dms";
   renderWorkspace();
   if (page !== "room") {
     closeRoomSettingsMenu();
@@ -1105,6 +1134,7 @@ function show(page) {
     focused.reset();
   }
   if (page === "team") refreshTeam();
+  if (page === "dms") dms.enter();
   if (page === "workspace") setTimeout(drawWires, 450);
 }
 
@@ -1562,6 +1592,7 @@ function changeAuthority() {
   creationRetention.close();
   roomDenials.clear();
   authorityEpoch++;
+  dms.reset();
 }
 
 function clearCachedViews() {
@@ -1648,8 +1679,11 @@ function showConnection(snapshot, {clear = true} = {}) {
       state.teamNumber++;
       state.teamPending = false;
       clearTeam();
+      // A read-only or offline transition ends the private read scope.
+      if (state.page === "dms") show("workspace");
     }
   }
+  renderCapabilities();
 }
 
 let versionsTimer;
@@ -1756,6 +1790,10 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   leadership.observe(snapshot);
   creationRetention.observe();
   if (!sessionFor(state.focused)) state.focused = null;
+  if (state.page === "dms") {
+    if (readOnly() || !dmAvailable(state.workspace)) show("workspace");
+    else dms.revalidate();
+  }
   const active = activeRoom();
   if (!snapshot.connection) {
     browserWorkspaceAvailable = true;
@@ -2245,6 +2283,9 @@ async function copyId() {
 
 get("workspace-nav").addEventListener("click", () => show("workspace"));
 get("team-nav").addEventListener("click", () => show("team"));
+get("dm-nav").addEventListener("click", () => {
+  if (!readOnly() && dmAvailable(state.workspace)) show("dms");
+});
 get("team-inactive-toggle").addEventListener("click", toggleInactiveTeam);
 get("archive-room").addEventListener("click", markGoalReached);
 get("open-room-archive").addEventListener("click", openRoomArchive);
@@ -2311,6 +2352,8 @@ function changeSessionView(update) {
   Object.assign(state.sessionView, update);
   state.focused = null;
   get("session-scroll").scrollTop = 0;
+  // Clearing the session focus clears the private view immediately.
+  if (state.page === "dms") dms.revalidate();
   renderWorkspace();
 }
 
@@ -2328,6 +2371,7 @@ get("sessions").addEventListener("click", (event) => {
   state.focused = state.focused === clicked.dataset.session ? null : clicked.dataset.session;
   state.selectedRoom = null;
   renderWorkspace();
+  if (state.page === "dms") dms.refresh();
 });
 retireIdentity.addEventListener("click", () => {
   if (!sessionMenuTarget) return;

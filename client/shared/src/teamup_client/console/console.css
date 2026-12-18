@@ -88,7 +88,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #links path { fill: none; stroke: #81938e; stroke-width: 1; opacity: .36; }
 #links path[data-focused="true"] { opacity: .58; }
 #links path[data-active="true"] { stroke: var(--active); stroke-width: 2.3; opacity: .9; }
-.session-panel, .room-panel, .detail, .team-panel { position: absolute; top: 0; bottom: 0; }
+.session-panel, .room-panel, .detail, .team-panel, .dm-panel { position: absolute; top: 0; bottom: 0; }
 .session-panel, .room-panel {
   display: grid; grid-template-rows: 30px minmax(0,1fr); gap: 8px; padding: 13px;
 }
@@ -147,6 +147,20 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .stage[data-page="room"] .detail { transform: translateX(0); opacity: 1; pointer-events: auto; }
 .stage[data-page="room"] .detail[data-preview] { grid-template-columns: minmax(0,1fr); }
 .stage[data-page="team"] :is(.session-panel,.room-panel,.detail) { visibility: hidden; }
+.stage[data-page="dms"] .room-panel { visibility: hidden; }
+.dm-panel {
+  left: 66%; width: 34%; padding: 13px;
+  display: grid; grid-template-rows: 30px auto minmax(0,1fr) auto; gap: 8px;
+}
+.dm-panel h2 { text-align: center; align-self: center; }
+.dm-panel .scroll-frame {
+  scrollbar-gutter: stable both-edges; border-block: 1px solid #334441a0;
+  border-radius: 5px; background: #1e282639;
+}
+.dm-panel[data-transcript] { left: 43%; width: 57%; }
+.dm-status { min-height: 1.45em; color: var(--muted); font-size: 12px; }
+.dm-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+.dm-expiry { color: #ebc487; }
 #compact-room { display: none; }
 .room-main, .roster { min-width: 0; min-height: 0; display: grid; }
 .room-main { grid-template: auto auto minmax(0,1fr) / minmax(0,1fr); }
@@ -342,6 +356,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .session-panel { width: 48%; }
   .session-tools { grid-template-columns: minmax(0,1fr); }
   .room-panel { left: 53%; width: 47%; }
+  .dm-panel { left: 53%; width: 47%; }
+  .dm-panel[data-transcript] { left: 0; width: 100%; }
   .stage[data-page="room"] .room-panel { left: 0; width: 100%; height: 43px; padding-block: 5px; }
   .stage[data-page="room"] .room-panel .scroll-frame { display: none; }
   .stage[data-page="room"] .detail { top: 43px; grid-template-columns: minmax(0,1fr) minmax(75px, 23%); gap: 5px; }
@@ -357,7 +373,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .chrome h1 { font-size: 17px; }
   .chrome nav { gap: 0; }
   .chrome nav button { padding-inline: 5px; font-size: 12px; }
-  .session-panel, .room-panel, .detail { padding-inline: 7px; }
+  .session-panel, .room-panel, .detail, .dm-panel { padding-inline: 7px; }
   .message { grid-template-columns: 45px minmax(0,1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
