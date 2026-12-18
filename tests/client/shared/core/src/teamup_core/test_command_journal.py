@@ -339,11 +339,12 @@ def test_off_receipts_are_unchanged_and_never_backfilled(setup):
     "corrupt",
     [
         "DELETE FROM room_command_journal WHERE sequence=1",
+        "UPDATE room_command_journal SET signature=x'00' WHERE sequence=1",
         "UPDATE room_command_journal SET signature=x'00' WHERE sequence=2",
         "UPDATE room_command_journal SET signed_bytes=x'00' WHERE sequence=0",
     ],
 )
-def test_corrupt_journal_stops_publication_and_reopen(setup, corrupt):
+def test_corrupt_journal_stops_live_commands_publication_and_reopen(setup, corrupt):
     db, options, args = setup
     core = Collaboration(db, KEYS, command_journal=options)
     core.submit_room_command(**args)
@@ -357,6 +358,29 @@ def test_corrupt_journal_stops_publication_and_reopen(setup, corrupt):
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(corrupt)
         conn.commit()
+        sequences = conn.execute(
+            "SELECT sequence FROM room_command_journal ORDER BY sequence"
+        ).fetchall()
+        third = {
+            **args,
+            "operation_id": str(uuid4()),
+            "parameters": {**args["parameters"], "client_task_id": "third"},
+        }
+        with pytest.raises(JournalError):
+            core.submit_room_command(**third)
+        with pytest.raises(JournalError):
+            core.submit_room_command(**args)
+        assert numbers(core, args) == [1, 2]
+        assert (
+            conn.execute("SELECT count(*) FROM room_command_receipts").fetchone()[0]
+            == 2
+        )
+        assert (
+            conn.execute(
+                "SELECT sequence FROM room_command_journal ORDER BY sequence"
+            ).fetchall()
+            == sequences
+        )
     with pytest.raises(JournalError):
         core.journal_page()
     with pytest.raises(JournalError):
@@ -371,3 +395,15 @@ def test_private_material_cannot_be_used_as_the_operation_id(setup):
     assert exc.value.code == "invalid_request"
     assert host.journal_page() == []
     assert numbers(host, args) == []
+
+
+def test_external_backup_ledger_is_incompatible_with_journal(setup, tmp_path):
+    db, options, _ = setup
+    ledger = tmp_path / "backup.jsonl"
+    before = schema(db)
+    with pytest.raises(JournalError, match="out-of-band ledger"):
+        Collaboration(
+            db, KEYS, command_journal=options, reconciliation_ledger_path=ledger
+        )
+    assert schema(db) == before
+    assert not ledger.exists()

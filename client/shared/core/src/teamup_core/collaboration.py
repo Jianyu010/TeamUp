@@ -5335,6 +5335,18 @@ class Collaboration:
                 )
             """)
             self._store_entry(connection, journal._issue(None, None, None))
+        self._verified_journal_head(connection, journal)
+
+    @staticmethod
+    def _verified_journal_head(
+        connection: sqlite3.Connection, journal: CommandJournal
+    ) -> JournalEntry:
+        """Verify the entire prefix under the writer lock before extending it."""
+        deployment = connection.execute(
+            "SELECT deployment_id FROM deployment_identity WHERE singleton = 1"
+        ).fetchone()
+        if deployment is None or deployment[0] != journal.deployment_id:
+            raise JournalError("Journal deployment mismatch")
         previous = None
         for row in connection.execute(
             "SELECT sequence, signed_bytes, signature FROM room_command_journal ORDER BY sequence"
@@ -5347,8 +5359,9 @@ class Collaboration:
             previous = entry
         if previous is None:
             raise JournalError("Missing journal pin")
+        return previous
 
-    def _journal_head(self, connection: sqlite3.Connection, journal: CommandJournal) -> JournalEntry:
+    def _journal_page_head(self, connection: sqlite3.Connection, journal: CommandJournal) -> JournalEntry:
         row = connection.execute(
             "SELECT sequence, signed_bytes, signature FROM room_command_journal "
             "ORDER BY sequence DESC LIMIT 1"
@@ -5365,7 +5378,7 @@ class Collaboration:
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Invalid journal page")
         with self._transaction() as connection:
-            head = self._journal_head(connection, journal)
+            head = self._journal_page_head(connection, journal)
             if after > head.sequence:
                 raise JournalError("Cursor ahead of journal")
             rows = connection.execute(
@@ -5420,7 +5433,7 @@ class Collaboration:
                     raise CollaborationError("invalid_request") from None
                 if canonical_id != operation_id:
                     raise CollaborationError("invalid_request")
-                head = self._journal_head(connection, journal)
+                head = self._verified_journal_head(connection, journal)
             receipt_key = (server_generation, member_id, operation_id)
             existing = connection.execute(
                 """
