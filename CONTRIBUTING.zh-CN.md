@@ -22,4 +22,6 @@ uv run --no-sync python -m scripts.ci.check --full
 uv run --no-sync python -m pytest -q tests/scripts/ci/release_feed/test_catalog.py::test_version_comparison_follows_teamup_pep_440_subset
 ```
 
+对于参数化测试，请保留方括号及其中的用例 ID（如 `[v1.2.3]`），并用引号括住整个节点 ID，这样就只会重跑该用例。
+
 每个 PR 聚焦一个问题，正文用 `Refs #123` 关联真实议题，说明验证步骤和未测项。[了解 CI 流程](docs/ci/contributor-workflow.zh-CN.md)。请遵守[社区规范](CODE_OF_CONDUCT.md)，[私下报告漏洞](SECURITY.md)。
