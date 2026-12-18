@@ -358,3 +358,32 @@ def test_private_child_rollup_masks_content_and_public_room_continues_without_le
     collab.maintain_rooms()
     # Still active (> 24h since Alice went offline, < 24h since Bob's chat).
     assert client.get(f"/v1/rooms/{parent_id}", headers=_auth(bob_tok)).status_code == 200
+
+
+def test_inactivity_crossing_private_grace_deadline_preserves_revival(tmp_path: Path) -> None:
+    clock = _Clock()
+    client, collab, db_path = _setup(tmp_path, clock)
+    token, member_id, _, account = _register(collab, db_path, "alice", "Alice")
+    collab.record_leadership_heartbeat(token)
+    room = client.post(
+        "/v1/rooms",
+        headers=_auth(token),
+        json={"name": "Grace boundary", "visibility": "private", "rules": "Private"},
+    ).json()["room_id"]
+    clock.advance(minutes=2)
+    collab.sweep_private_rooms()  # Arm the grace deadline after the heartbeat expires.
+
+    # One maintenance pass, with the deadline between its two transactions.
+    clock.advance(hours=23, minutes=59)
+    collab.sweep_private_rooms()
+    clock.advance(minutes=1)
+    collab.archive_inactive_rooms()
+    clock.advance(hours=12)
+    collab.record_leadership_heartbeat(token)
+    response = client.post(
+        f"/v1/account/rooms/{room}/revive",
+        headers=_auth(account),
+        json={"member_id": member_id},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["successor_room_id"] != room
