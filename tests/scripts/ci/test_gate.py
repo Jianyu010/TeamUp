@@ -1814,7 +1814,7 @@ def test_outside_approval_is_reported_without_failing_ci_diagnostics(path) -> No
         "Fork feedback appears in PR comments when available. The OpenCode ledger does not apply.",
     )
     assert UNTRUSTED == (
-        "Fork feedback is advisory. A maintainer must review this revision and add `ready`."
+        "Outside changes need `ready` unless admitted for automatic guide review."
     )
     assert statuses[ROUTE] == (
         "success",

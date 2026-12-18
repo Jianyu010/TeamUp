@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/tick"
-          for f in scripts/ci/gate.py scripts/ci/cadence.py .github/ci/policy.json; do
+          for f in scripts/ci/gate.py scripts/ci/fork_policy.py scripts/ci/cadence.py .github/ci/policy.json; do
             mkdir -p "$RUNNER_TEMP/tick/$(dirname "$f")"
             curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \

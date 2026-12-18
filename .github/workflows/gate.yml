@@ -1,6 +1,6 @@
 # Layer 5 · the `merge-gate` commit status, PR side (docs/ci/README.md; ported from tweakie).
 #
-# pull_request_target runs this file and scripts/ci/gate.py from main, never from the PR, so a PR
+# pull_request_target runs this file and its policy scripts from main, never from the PR, so a PR
 # cannot change the rules that judge it. No PR code runs here: the PR is read through the API.
 #
 # This is the only gate run GitHub lists on a PR. Everything that follows a PR-checks run, the
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/gate"
-          for f in scripts/ci/gate.py .github/ci/policy.json; do
+          for f in scripts/ci/gate.py scripts/ci/fork_policy.py .github/ci/policy.json; do
             mkdir -p "$RUNNER_TEMP/gate/$(dirname "$f")"
             curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/gate"
-          for f in scripts/ci/admission.py scripts/ci/gate.py .github/ci/policy.json; do
+          for f in scripts/ci/admission.py scripts/ci/gate.py scripts/ci/fork_policy.py .github/ci/policy.json; do
             mkdir -p "$RUNNER_TEMP/gate/$(dirname "$f")"
             curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \

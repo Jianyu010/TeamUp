@@ -39,8 +39,8 @@ Anything missing keeps the gate pending (fail closed). A PR that changes only fi
 
 The review is started by the gate, not by the PR (ADR-0005): once tier 1 passed on a head that
 has no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it, so drafts and red
-PRs spend none of the gateway's shared slots. Only a member's PR is dispatched; anyone else's
-needs a maintainer's ``ready``. A review counts only when ``github-actions[bot]`` posted it with the
+PRs spend none of the gateway's shared slots. Only members use this reviewer. Accepted guides use the fork verdict.
+Other outside PRs require a maintainer's ``ready``. A review counts only when ``github-actions[bot]`` posted it with the
 head's marker while the successful ``review`` job of a dispatch of that workflow on ``main`` for
 that head was running.
 When that run ended with no review (the reviewer could not run), the sweep re-runs it, at most
@@ -79,6 +79,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from scripts.ci import fork_policy
+
 POLICY_PATH = Path(
     os.environ.get("CI_POLICY")
     or Path(__file__).resolve().parents[2] / ".github/ci/policy.json"
@@ -91,10 +93,10 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
 
 
 LABEL = "ready"
-MAINTAINER_ROLES = frozenset({"admin", "maintain"})
+MAINTAINER_ROLES = fork_policy.MAINTAINER_ROLES
 HOLD = "pr/hold"
 # The pre-rename name still holds for a transition, so a PR held before the rename stays held.
-HOLD_NAMES = frozenset({HOLD, "hold"})
+HOLD_NAMES = fork_policy.HOLD_NAMES
 # Conclusions that carry no verdict: a job skipped on a draft, or a run superseded by concurrency.
 NO_VERDICT = frozenset({"skipped", "cancelled"})
 CONTEXT = "merge-gate"
@@ -586,7 +588,7 @@ NO_REVIEW = "no OpenCode review of this commit yet"
 # before run-names named their PR head (#94), or a hand-posted one. It is reviewed again, forced.
 UNATTRIBUTED = "no review run of this commit vouches for its OpenCode review"
 UNTRUSTED = (
-    "Fork feedback is advisory. A maintainer must review this revision and add `ready`."
+    "Outside changes need `ready` unless admitted for automatic guide review."
 )
 # The sweep re-runs a review run that ended without a review (the reviewer could not run, e.g. the
 # gateway's parallel-request limit was used up), up to this attempt, and only once the run has
@@ -813,6 +815,8 @@ def layer1_verdicts(
         route = "draft: layer 2 only"
     elif HOLD_NAMES & labels:
         route = f"held: the PR is on `{HOLD}`"
+    elif outside and fork_policy.LABEL in labels and fork_policy.low_risk(entries):
+        route = "Accepted guide: automatic merge requires current CI and a clean fork review"
     elif outside:
         route = f"outside contribution waits for a maintainer's `{LABEL}`"
     elif issue is None:
@@ -1179,7 +1183,10 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)
     if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
-        return problems + [UNTRUSTED]
+        if problems:
+            return problems
+        reason = fork_merge_problem(gh, pull, required)
+        return [reason] if reason else []
     policy = load_policy()
     entries = _file_entries(gh, number)
     problems += routing_problems(entries, policy)
@@ -1261,9 +1268,14 @@ def _judge(
                 f"auto: #{number}: the PR changed while it was judged; nothing posted"
             )
             return _recomputing(now, pull)
-        if gh.gate_description(pull["head"]["sha"]) == AUTO_SUCCESS:
+        verdict = (
+            AUTO_SUCCESS
+            if pull.get("author_association") in TRUSTED_AUTHORS
+            else FORK_SUCCESS
+        )
+        if gh.gate_description(pull["head"]["sha"]) == verdict:
             return False  # identical periodic evaluations are a no-op
-        return _post(gh, pull, "success", AUTO_SUCCESS, run_url, required)
+        return _post(gh, pull, "success", verdict, run_url, required)
     # Only tier 1's own wording, never a model-written reason that happens to say "concluded".
     if any(TIER1_CONCLUDED.match(p) for p in problems):
         print(f"auto: #{number}: {problems[0]} (revoke has failed the gate)")
@@ -1286,6 +1298,15 @@ def _changed(now: dict[str, Any], judged: dict[str, Any]) -> bool:
     return bool(
         now["head"]["sha"] != judged["head"]["sha"]
         or now["base"].get("ref") != judged["base"].get("ref")
+        or (
+            judged.get("author_association") not in TRUSTED_AUTHORS
+            and (
+                now["base"].get("sha") != judged["base"].get("sha")
+                or fork_policy.LABEL not in labels
+                or now.get("title") != judged.get("title")
+                or now.get("body") != judged.get("body")
+            )
+        )
         or now.get("state", "open") != "open"
         or now.get("draft")
         or now.get("mergeable")
@@ -1358,6 +1379,7 @@ def _post(
 # A base move makes GitHub recompute `mergeable` for a while, and no event ends that: judge again.
 REJUDGES = 2
 REJUDGE_DELAY_S = 30.0
+FORK_SUCCESS = "Accepted guide passed native CI and fork review (automatic)"
 AUTO_SUCCESS = "tier 1 passed and the AI review is clean (automatic)"
 AUTO_PENDING = "automatic route: "
 OVERRIDE_SUCCESS = f"tier 1 passed; AI review overridden by a maintainer (`{LABEL}`)"
@@ -1409,7 +1431,7 @@ def sweep(
                 if tier1_workflow_failed(gh, sha):
                     continue
             elif ready or not (
-                description == AUTO_SUCCESS or description.startswith(AUTO_PENDING)
+                description in (AUTO_SUCCESS, FORK_SUCCESS) or description.startswith(AUTO_PENDING)
             ):
                 continue
             auto(gh, int(pull["number"]), required, run_url, wait=False)
@@ -1442,33 +1464,71 @@ def native_fork_run(pull, run, workflow_id):
     )
 
 
-def admitted_ci_problem(gh, pull, required):
+def _native_ci(gh, pull, required):
     """Verify one complete, current native run before accepting a fork override."""
-    if "ci/accepted" not in {label["name"] for label in pull.get("labels", [])}:
-        return None
     head = pull["head"]
     base = pull["base"]["sha"]
     if not head.get("repo") or not head["repo"].get("fork"):
-        return "ci/accepted is for fork PRs only"
+        return None, "ci/accepted is for fork PRs only"
     workflow = "/actions/workflows/pr.yml"
     workflow_id = gh.call("GET", workflow)["id"]
-    runs = gh.call("GET", f"{workflow}/runs?event=pull_request&head_sha={head['sha']}&per_page=100")
+    runs = gh.call(
+        "GET", f"{workflow}/runs?event=pull_request&head_sha={head['sha']}&per_page=100"
+    )
     candidates = [
-        r for r in runs["workflow_runs"]
+        r
+        for r in runs["workflow_runs"]
         if native_fork_run(pull, r, workflow_id)
         and r["head_sha"] == head["sha"]
         and r["display_title"] == f"CI #{pull['number']} at {base}"
     ]
     if not candidates:
-        return "missing native fork CI for this PR and base"
+        return None, "missing native fork CI for this PR and base"
     run = max(candidates, key=lambda r: r["id"])
     if run["conclusion"] != "success":
-        return "latest native fork CI did not pass"
+        return None, "latest native fork CI did not pass"
     jobs = gh.pages(f"/actions/runs/{run['id']}/jobs", key="jobs")
     if not set(required) <= {j["name"] for j in jobs if j["conclusion"] == "success"}:
-        return "missing passing jobs in the native fork run"
+        return None, "missing passing jobs in the native fork run"
     if gh.call("GET", "/git/ref/heads/main")["object"]["sha"] != base:
-        return "main advanced, sync main and push a new revision"
+        return None, "main advanced, sync main and push a new revision"
+    return run, None
+
+
+def admitted_ci_problem(gh, pull, required):
+    if fork_policy.LABEL not in {item["name"] for item in pull.get("labels", [])}:
+        return None
+    return _native_ci(gh, pull, required)[1]
+
+
+def fork_merge_problem(gh, pull, required):
+    """The gate and merge worker both require the same live fork evidence."""
+    if fork_policy.LABEL not in {item["name"] for item in pull.get("labels", [])}:
+        return UNTRUSTED
+    if pull["base"]["ref"] != DEFAULT_BRANCH or not (
+        pull["head"].get("repo") or {}
+    ).get("fork"):
+        return UNTRUSTED
+    try:
+        grant = fork_policy.grant_for(gh, pull)
+        files = fork_policy.changed_files(gh, pull)
+        if (
+            len(files) != pull["changed_files"]
+            or not fork_policy.low_risk(files)
+            or routing_problems(files, load_policy())
+        ):
+            return "Changes outside the automatic guide policy require a maintainer’s `ready`."
+        if linked_issue(gh, pull) is None:
+            return NO_ISSUE
+        run, problem = _native_ci(gh, pull, required)
+        if problem:
+            return problem
+        fork_policy.verify_review(gh, pull, files, grant, run)
+        fork_policy.verify_tree(gh, pull, files)
+        if fork_policy.grant_for(gh, pull)["id"] != grant["id"]:
+            return "The admission changed during verification."
+    except fork_policy.Pause as exc:
+        return str(exc)
     return None
 
 
@@ -1529,7 +1589,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     number, sha = int(pr["number"]), pr["head"]["sha"]
     labels = {label["name"] for label in pr.get("labels", [])}
     waiting = WAITING if pr.get("author_association") in TRUSTED_AUTHORS else (
-        "outside PR: waiting for fork CI and final maintainer review"
+        "outside PR: waiting for admission, CI and review"
     )
     if action == "opened":
         gh.status(sha, "pending", waiting)
@@ -1557,7 +1617,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
         # blocks the merge and stays.
         if (
             "base" in (event.get("changes") or {})
-            and gh.gate_description(sha) == AUTO_SUCCESS
+            and gh.gate_description(sha) in (AUTO_SUCCESS, FORK_SUCCESS)
         ):
             gh.status(sha, "pending", f"{AUTO_PENDING}{BASE_CHANGED}", run_url)
             # revoke may have failed the gate between the read and this write; a failed tier-1
@@ -1582,7 +1642,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
         auto(gh, number, required, run_url)
         return False
     label = (event.get("label") or {}).get("name")
-    if label in HOLD_NAMES and action in ("labeled", "unlabeled"):
+    if label in {*HOLD_NAMES, fork_policy.LABEL} and action in ("labeled", "unlabeled"):
         auto(gh, number, required, run_url)
         return False
     if label != LABEL:

@@ -49,11 +49,11 @@ Protected paths and required checks are listed in [`.github/ci/policy.json`](../
   - The PR is ready for review.
   - The PR has no `pr/hold` label.
   - All required checks pass.
-  - The current head passes `3 · AI Review` and its findings have been addressed as described below, or a maintainer has applied `ready`.
+  - The current head passes its applicable review route (collaborator review or the fork policy below), or a maintainer has applied `ready`.
   - The PR links at least one issue. Editing the title or body triggers another evaluation. Removing the reference puts the gate back in pending.
   - No layer 1 routing check blocks the PR.
 - The hosted merge worker uses the `TEAMUP_MERGE_TOKEN` repository secret when configured and merges one PR at a time.
-- A PR from an outside contributor always requires `ready`, including a PR eligible for the documentation-assets AI review exemption. Only users with the admin or maintain role can add `ready`. Pushing new commits automatically removes the label.
+- Outside PRs require `ready` except for [eligible public guides](contract.md#automatic-fork-merges). The collaborator asset exemption never authorizes a fork merge. Only users with the admin or maintain role can add `ready`. Pushing new commits automatically removes the label.
 - `pr/hold` blocks the PR until the label is removed.
 
 ### AI review findings
@@ -171,8 +171,14 @@ bounded retries on the same file set. The first run and up to seven follow-up
 runs share that budget. Keep GitHub approval enabled for all external
 contributors. Runs created before the new CI run names need manual approval.
 Use `pr/hold` to pause further approvals and remove `ci/accepted` to revoke.
-Cancel any active jobs separately. Review the final diff and check results
-before applying `ready`. Admission never grants merge permission.
+Cancel any active jobs separately.
+
+**Applying `ci/accepted` can lead to an automatic merge.** The author must
+link an issue and stay within the accepted file set. Only additions and
+edits to eligible Markdown guides qualify (six files and 200 changed lines
+at most). A trusted review with zero findings and all required checks must
+cover this exact head and current main. Any other change needs a maintainer
+to review the final revision and apply `ready`.
 
 ## Maintainer operations
 
@@ -185,7 +191,7 @@ before applying `ready`. Admission never grants merge permission.
   - Optional read-only access to Administration for traffic statistics.
 - **Add a runner.** Follow the comments in the registration script and pass the registration token through stdin to keep it out of command-line arguments.
 
-### Advisory review for accepted forks
+### AI review for accepted forks
 
 After all required jobs succeed on the same native run, the hosted queue
 checks the admission again. It sends complete public text patches to the
@@ -193,10 +199,9 @@ private worker's chat-only interface. The worker receives no checkout or
 tools. Set `FORK_REVIEW_MODEL` to select a supported relay model. Otherwise
 the job uses `AUTOLABEL_MODEL` or its checked-in default.
 
-Each reviewed head gets one advisory comment. Check P0/P1 findings against
-the code and read the contributor's responses to P2 findings. A partial
-patch, unavailable model or invalid response requires manual inspection.
-The `3 · Review Findings` status covers the collaborator OpenCode ledger. On an outside PR, look for advisory feedback in the PR conversation. A green findings status alone does not mean the reviewer returned a verdict. During rollout, even
-documentation candidates require a maintainer's final `ready`. Record the
-first live approval, follow-up push, hold, revocation, and final review
-before considering unattended merges.
+The queue verifies a separate `Fork review #N` status from the trusted
+review job. PR comments explain the result. Editing a comment or resolving
+a thread cannot grant approval. Any finding, including P2, keeps automatic
+merging blocked. Push a fix to request another review. Incomplete or
+unavailable feedback requires manual inspection. The `3 · Review Findings`
+status only covers the collaborator OpenCode ledger.

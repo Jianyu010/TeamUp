@@ -48,6 +48,7 @@ from typing import Any
 
 from scripts.ci.gate import (
     CONTEXT,
+    FORK_SUCCESS,
     HOLD,
     HOLD_NAMES,
     LABEL,
@@ -56,6 +57,7 @@ from scripts.ci.gate import (
     TRUSTED_AUTHORS,
     GitHub,
     admitted_ci_problem,
+    auto_problems,
     load_policy,
     required_checks,
     tier1_problems,
@@ -206,6 +208,10 @@ def gate_state(gh: GitHub, sha: str) -> str:
     return str(newest.get("state") or "missing")
 
 
+def fork_frozen(checks: GitHub) -> bool:
+    return bool(freezes(checks, load_policy()["freeze_label"]))
+
+
 def still_mergeable(
     gh: GitHub,
     number: int,
@@ -248,21 +254,55 @@ def still_mergeable(
     gate = gate_state(checks, sha)
     if gate != "success":
         return f"`{CONTEXT}` is {gate} now"
-    if pull.get("author_association") not in TRUSTED_AUTHORS and (
-        LABEL not in labels or gate_description(checks, sha) != OVERRIDE_SUCCESS
-    ):
-        return f"an outside PR needs a maintainer's `{LABEL}` for this head"
     if pull.get("author_association") not in TRUSTED_AUTHORS:
-        actor = checks.labeled_by(number)
-        if not actor or checks.role(actor) not in MAINTAINER_ROLES:
-            return "final approval needs a current maintainer"
+        manual = LABEL in labels
+        expected = OVERRIDE_SUCCESS if manual else FORK_SUCCESS
+        if gate_description(checks, sha) != expected:
+            return "outside PR needs matching manual or automatic approval"
         statuses = checks.pages(f"/commits/{sha}/statuses")
         latest = next((s for s in statuses if s["context"] == CONTEXT), {})
-        if ((latest.get("creator") or {}).get("login") != "github-actions[bot]"
-            or latest.get("state") != "success" or latest.get("description") != OVERRIDE_SUCCESS):
+        if (
+            (latest.get("creator") or {}).get("login") != "github-actions[bot]"
+            or latest.get("state") != "success"
+            or latest.get("description") != expected
+        ):
             return "missing trusted final gate status"
-        if reason := admitted_ci_problem(checks, pull, required or []):
-            return reason
+        if manual:
+            actor = checks.labeled_by(number)
+            if not actor or checks.role(actor) not in MAINTAINER_ROLES:
+                return "final approval needs a current maintainer"
+            if reason := admitted_ci_problem(checks, pull, required or []):
+                return reason
+        else:
+            if not required or repairs:
+                return "automatic fork merges need required checks and an unfrozen main"
+            problems = auto_problems(checks, pull, required)
+            if problems:
+                return problems[0]
+            if fork_frozen(checks):
+                return "automatic fork merges are frozen"
+            # Evidence reads can take several seconds. Re-read mutable PR fields
+            # and main immediately before handing the pinned head to GitHub.
+            fresh = checks.pull(number, wait=False)
+            if any(
+                fresh.get(k) != pull.get(k)
+                for k in (
+                    "state",
+                    "draft",
+                    "mergeable",
+                    "title",
+                    "body",
+                    "author_association",
+                )
+            ) or (
+                {item["name"] for item in fresh["labels"]} != labels
+                or fresh["head"]["sha"] != sha
+                or fresh["base"]["ref"] != BASE
+                or checks.call("GET", "/git/ref/heads/main")["object"]["sha"]
+                != pull["base"]["sha"]
+            ):
+                return "fork authorization changed during merge verification"
+            return None
     problems = tier1_problems(checks.check_runs(sha), required) if required else []
     if problems:
         return problems[0]

@@ -52,15 +52,16 @@ Unrelated reruns do not trigger a new review.
 
 ## Final outside evidence
 
-The merge worker validates the final ready actor's live maintainer role
-and the GitHub Actions bot as status publisher for outside PRs. On the
-admitted route require all jobs from a single successful native pr.yml
+For outside PRs the merge worker validates the GitHub Actions bot as
+status publisher. The manual route also verifies the final ready actor's
+live maintainer role. On the admitted route require all jobs from a
+single successful native pr.yml
 run belonging to the PR, fork, branch, head and live main revision. If
 main moves, push a new revision for fresh CI and request final review
 again. The controller also checks live main before granting a pending run.
 Manual workflow triage remains available for PRs outside admission.
 
-## Advisory fork review
+## Fork review
 
 After native CI succeeds, the merge queue may send the admitted public patch
 as inert JSON to the private worker's existing text-only chat endpoint
@@ -73,7 +74,7 @@ evidence requires manual review. Keep a single bounded text request per
 revision, with up to 6,000 completion tokens for the model and its answer.
 Request up to two high-confidence findings. An empty response is distinct
 from a valid empty findings list. Report that condition explicitly without
-publishing raw model output. No output grants merge authority.
+publishing raw model output. Model output alone grants no merge authority.
 
 Fork review sets `purpose: "fork_review"` in the text request. The private
 worker requests JSON with `chat_template_kwargs.enable_thinking=false` so
@@ -84,10 +85,29 @@ and token counts for diagnostics. Never export intermediate reasoning.
 Other text requests omit the purpose and retain their existing behavior.
 Deploy the worker before the caller. The old caller remains compatible.
 
-During rollout the merge worker requires final `ready` on every outside
-head. Record routine documentation candidates separately from code changes.
-Promotion to unattended merging requires real fork evidence of admission,
-revocation, findings, and final checks against current main.
+## Automatic fork merges
+
+A live maintainer `ci/accepted` grant may authorize the automatic route for
+up to six added or modified Markdown guides with at most 200 changed lines
+in total. The allowlist covers the root README and CONTRIBUTING, docs/README,
+docs/modules/quickstart and direct children of docs/tutorials, including
+translations. Require complete text patches, regular non-executable files,
+an exact match to the changes in GitHub's merge tree, and no sensitive or
+protected paths. Every other outside change needs a final `ready`.
+
+The trusted fork reviewer records a PR-specific commit status only after
+checking admission and CI and receiving a complete, valid zero-finding
+result. Bind the evidence to the grant and scope, head, base, native run
+and attempt. The merge gate and worker require the latest bot status and
+verify the successful review job on the main-branch merge queue workflow.
+Comments, prior advisory reviews and skipped jobs cannot authorize merging.
+Any finding, malformed or missing answer or incomplete diff keeps the
+automatic route closed. A maintainer can still use the existing ready route.
+
+Recheck active admission, linked issue, hold and draft state, exclusive head,
+live main, native checks and review evidence before merging the pinned head.
+The automatic fork route cannot bypass a freeze. Revocation or a new label
+event invalidates earlier evidence even if the head does not change.
 
 ## Directory layout
 

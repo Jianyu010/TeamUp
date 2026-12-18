@@ -28,7 +28,7 @@ on:
 permissions: {}
 
 env:
-  FETCH: scripts/ci/gate.py scripts/ci/labels.py scripts/ci/autolabel.py scripts/ci/model_worker.py .github/ci/policy.json docs/ci/labeling.md
+  FETCH: scripts/ci/gate.py scripts/ci/fork_policy.py scripts/ci/labels.py scripts/ci/autolabel.py scripts/ci/model_worker.py .github/ci/policy.json docs/ci/labeling.md
 
 jobs:
   issue:
