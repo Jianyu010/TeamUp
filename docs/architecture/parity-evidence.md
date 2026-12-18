@@ -1,6 +1,6 @@
 # Backend parity evidence v1
 
-The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md) and the distinction between room text and authoritative arrival events. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates.
+The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md), the distinction between room text and authoritative arrival events, and the private denial of the read-only DM Console routes. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates. The transport cases in this gate, 21 at this revision across three backends and seven cases, are fixture evidence only: they are neither live provider evidence nor full collaboration parity.
 
 Run from the repository root in a synced workspace.
 
@@ -18,6 +18,7 @@ The gate requires every combination of backend and transport case to pass once. 
 | throttle_retry | A rate limit triggers no automatic retry. One caller retry after rejection gets one acceptance |
 | lost_ack | An accepted post with no reply produces an uncertain result and no automatic resend |
 | addressed | Preserve ordered recipients on the wire or reject before any public post. Never broadcast text by dropping the recipients |
+| private_denial | Both DM Console routes. Native list and transcript reads use the selected member's private authority path; group-only Slack and Feishu deny both with `private_transport_unavailable` before any group read or post |
 
 The test oracle maps native credential rejection and uncertain delivery to the corresponding external outcome categories. It asserts the original codes first. This does not change production errors. Recipient preservation tests guard against accidental broadening of a room post. A mention does not confer confidentiality.
 
