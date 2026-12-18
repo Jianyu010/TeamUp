@@ -231,3 +231,35 @@ def test_inbox_workflow_does_not_decode_server_frames_or_routes():
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             assert not node.value.startswith(("/inbox", "event:", "data:")), node.lineno
+
+
+def test_native_liveness_preserves_named_and_wildcard_exports():
+    from teamup_core import liveness
+    from teamup_server import liveness as native
+
+    assert native.__all__ == liveness.__all__
+    for name in [
+        *native.__all__, "CHECK_IN_RETRY_MICROS", "SCHEMA", "SWEEP_BATCH", "Connection", "Presence",
+    ]:
+        assert getattr(native, name) is getattr(liveness, name)
+
+
+@pytest.mark.parametrize("module", ["collaboration", "ops_metrics", "reconciliation_ledger"])
+def test_native_authority_facades_preserve_module_definitions(module):
+    from importlib import import_module
+
+    original = import_module(f"teamup_core.{module}")
+    facade = import_module(f"teamup_server.{module}")
+    source = PACKAGES["teamup_core"] / f"{module}.py"
+    for node in ast.parse(source.read_text()).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = node.name
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        elif isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
+            name = node.name.id
+        else:
+            continue
+        if not name.startswith("_"):
+            assert name in facade.__all__
+            assert getattr(facade, name) is getattr(original, name)

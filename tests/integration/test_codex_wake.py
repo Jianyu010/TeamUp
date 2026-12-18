@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import secrets
 import sqlite3
@@ -27,6 +26,8 @@ from test_loop import (
     wait_for,
 )
 from test_wake import InstallDeveloper, complete_denied, until
+
+from tests._source import MCP_PYTHONPATH
 
 FAKE_CODEX = """\
 import json, sys
@@ -81,7 +82,7 @@ class CodexDeveloper(InstallDeveloper):
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
             env={
-                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), str(ROOT / "client/shared/src"), str(ROOT / "client/shared/harnesses"))),
+                "PYTHONPATH": MCP_PYTHONPATH,
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.install_key,
             },

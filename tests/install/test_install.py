@@ -168,3 +168,25 @@ def test_mcp_script(venvs, extra_args):
 
     names = asyncio.run(asyncio.wait_for(tools(), 60))
     assert {"teamup_register", "teamup_send_message", "teamup_get_board"} <= names
+
+
+def test_mcp_source_command_finds_core_without_editable_install(tmp_path):
+    import sys
+
+    from _stack import command
+
+    _, env = command("mcp")
+    # With site-packages disabled an editable install cannot mask a missing path.
+    result = subprocess.run(
+        [
+            sys.executable, "-S", "-c",
+            "from importlib.util import find_spec; print(find_spec('teamup_core').origin)",
+        ],
+        env=clean_env() | env,
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=20,
+    )
+    assert Path(result.stdout.strip()) == ROOT / CORE_PACKAGE / "src/teamup_core/__init__.py"

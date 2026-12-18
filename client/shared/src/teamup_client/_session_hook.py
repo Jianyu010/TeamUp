@@ -69,8 +69,8 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
     session_id = event.get("session_id")
     if kind == "antigravity":
         keys = ("session_id", "conversation_id", "conversationId")
-        ids = [event[key] for key in keys if key in event]
-        if (native and "conversationId" not in event) or not all(map(is_uuid, ids)):
+        ids = [event[key] for key in keys if event.get(key) is not None]
+        if (native and not is_uuid(event.get("conversationId"))) or not all(map(is_uuid, ids)):
             return
         if len({value.lower() for value in ids}) != 1:
             return

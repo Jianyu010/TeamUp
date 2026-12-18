@@ -245,3 +245,30 @@ def _interrupt_replication(path, receipt):
         os._exit(42)
 
     replica(path).apply(receipt, cut_power)
+
+
+def test_malformed_replica_commands_rejected_before_verification(tmp_path):
+    receipt = writer(tmp_path / "writer").commit(COMMAND, execute)
+
+    def forbidden(*args):
+        pytest.fail("malformed commands must not reach verification or projection")
+
+    target = ReplicaLedger(
+        tmp_path / "replica", PIN, authorize=forbidden, verify=forbidden
+    )
+    commands = [None, {}]
+    for field, value in (
+        ("payload", "text"),
+        ("private", 1),
+        ("actor", []),
+        ("operation", ""),
+        ("request_id", None),
+    ):
+        # Simulate a decoder bypassing the dataclass constructor.
+        command = replace(COMMAND)
+        object.__setattr__(command, field, value)
+        commands.append(command)
+    for malformed in commands:
+        with pytest.raises(AuthorityError, match="invalid_signature"):
+            target.apply(replace(receipt, command=malformed), forbidden)
+    assert target.cursor() == 0

@@ -26,14 +26,14 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tests._source import CLIENT_SOURCES, ROOT, SERVER_SOURCES
+from tests._source import CLIENT_SOURCES, MCP_SOURCES, ROOT, SERVER_SOURCES
 
 CLIENT_PACKAGE = "client/shared"
 CORE_PACKAGE = "client/shared/core"
 SOURCES = {
     "server": ("teamup_server.main", SERVER_SOURCES),
     "client": ("teamup_client.main", CLIENT_SOURCES),
-    "mcp": ("teamup_mcp.main", ("plugin/mcp/src", f"{CLIENT_PACKAGE}/src")),
+    "mcp": ("teamup_mcp.main", MCP_SOURCES),
 }
 SCRIPTS = {"server": "teamup-server", "client": "teamup-client", "mcp": "teamup-mcp"}
 # Stands in for osascript: records each desktop notice instead of showing it.

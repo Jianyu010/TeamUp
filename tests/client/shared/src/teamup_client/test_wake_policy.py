@@ -854,3 +854,36 @@ def test_all_dm_senders_follows_member_without_replaying_old_wakes(tmp_path):
             assert not successor.bindings.wake_allowed(identity, fresh)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["bind", "pending", "displace", "revision"])
+@pytest.mark.parametrize("account_error", [True, False])
+def test_unbound_status_rechecks_binding_after_account_lookup(tmp_path, change, account_error):
+    async def scenario():
+        async def request(method, path, token, **kwargs):
+            assert path == "/account/members"
+            if change == "bind":
+                session.unbound = False
+                session.member_id = SENDER
+            elif change == "pending":
+                session.pending_bind = (SENDER, "pending-token")
+            elif change == "displace":
+                session.displaced_info = {"member_id": SENDER, "binding_epoch": 2}
+            else:
+                session.revision += 1
+            if account_error:
+                raise ClientError("unauthorized", "expired")
+            return {"members": [PROFILE]}
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            session = console._sessions[IDENTITY]
+            session.unbound = True
+            with pytest.raises(ClientError) as caught:
+                await console.execute(BINDING.binding_key, "binding_status", {})
+            assert caught.value.code == "unavailable"
+
+    asyncio.run(scenario())

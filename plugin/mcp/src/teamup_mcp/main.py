@@ -504,7 +504,7 @@ def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str]
     """Resolve a dedicated process only. Never infer the last active chat."""
     native = environ.get("ANTIGRAVITY_CONVERSATION_ID")
     pinned = environ.get("TEAMUP_ANTIGRAVITY_CONVERSATION")
-    values = [v for v in (pinned, native) if v is not None]
+    values = [v for v in (pinned, native) if v is not None and (explicit or v)]
     if not values and not explicit:
         return None
     if (

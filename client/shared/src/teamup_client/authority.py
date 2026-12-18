@@ -38,6 +38,9 @@ class Command:
     private: bool = True
 
     def __post_init__(self) -> None:
+        self._validate_fields()
+
+    def _validate_fields(self) -> None:
         if not all(isinstance(v, str) and v for v in self.key):
             raise ValueError("Missing command identity")
         if type(self.private) is not bool or not isinstance(self.payload, bytes):
@@ -147,6 +150,13 @@ class _Ledger:
     def _validate(self, receipt: Receipt) -> None:
         if receipt.pin != self._pin:
             raise AuthorityError("pin_mismatch")
+        if not isinstance(receipt.command, Command):
+            raise AuthorityError("invalid_signature")
+        # Replica decoders may bypass Command.__post_init__.
+        try:
+            receipt.command._validate_fields()
+        except (AttributeError, ValueError):
+            raise AuthorityError("invalid_signature") from None
         if (
             type(receipt.sequence) is not int
             or not 1 <= receipt.sequence < 2**63

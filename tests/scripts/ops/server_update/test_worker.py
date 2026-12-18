@@ -856,3 +856,23 @@ def test_worker_rechecks_core_even_with_a_verified_digest(configuration):
                 artifact.verify_and_unpack(entry, root, staging, PYTHON)
         else:
             assert artifact.verify_and_unpack(entry, root, staging, PYTHON).name == WHEEL
+
+
+def test_supported_package_module_entry_point(tmp_path):
+    import subprocess
+    import sys
+
+    server = _fixture_wheel(tmp_path, "teamup-server", VERSION, requires="Requires-Dist: teamup-core\n")
+    _fixture_wheel(tmp_path, "teamup-core", VERSION)
+    subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-m", "scripts.ops.server_update", "package",
+            "--version", VERSION, "--commit", COMMIT, "--architecture", ARCH, "--python", PYTHON,
+            "--server-wheel", str(server), "--wheelhouse", str(tmp_path),
+            "--output-dir", str(tmp_path),
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        check=True,
+        timeout=20,
+    )
+    assert (tmp_path / artifact.asset_name(VERSION, ARCH)).is_file()

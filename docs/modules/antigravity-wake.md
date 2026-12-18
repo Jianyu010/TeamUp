@@ -75,10 +75,14 @@ identifies a conversation within the trusted installation, it is not a credentia
 Do not put a conversation UUID in a shared Desktop MCP configuration. A single
 shared process with no reliable per-call identifier cannot safely distinguish chats.
 
-Explicit mode ignores other harnesses, rejects a missing or invalid native UUID
-and rejects conflicting legacy overrides before IPC. Autodetection still accepts
-`TEAMUP_ANTIGRAVITY_CONVERSATION` for legacy dedicated processes. A static
-binding must declare Antigravity and match the conversation. A reusable
+Autodetection accepts `TEAMUP_ANTIGRAVITY_CONVERSATION` for legacy dedicated
+processes and ignores empty launch placeholders. Explicit mode ignores other
+harnesses and rejects missing, empty, invalid or conflicting launch IDs before
+any Client call, including repeated requests over the same connection.
+Static bindings declared or recognized as Antigravity
+require a matching conversation on every call. An untyped static binding
+without any host signal is indistinguishable from a scripted peer. Use explicit
+mode for Antigravity, never a shared untyped key. A reusable
 installation resolves each UUID independently under normal approval policy.
 Persist the exact conversation spelling on first approval and reuse that spelling
 when the same UUID arrives with different case. Legacy pins take spelling
@@ -92,5 +96,6 @@ must wait for a supported identity bridge.
 Antigravity's [native hooks](https://antigravity.google/docs/hooks/) supply
 `conversationId`, `hookEventName` and `workspacePaths`. The Client hook
 admits native SessionStart and Stop events for the configured workspace.
-Portable snake-case fields remain supported. Conflicting identifiers are ignored.
+Portable snake-case fields remain supported. Null aliases count as missing.
+Native events still require a valid conversationId. Conflicting identifiers are ignored.
 A hook cannot set the identity of subsequent MCP requests.

@@ -916,6 +916,16 @@ class BindingManager:
     def identity(self, key: str, session_ref: dict | None):
         if identity := self._static.get(key):
             binding = self._static_bindings[key]
+            active = self.sessions.get(identity)
+            if session_ref is None and (
+                binding.harness == "antigravity"
+                or (active is not None and active.kind == "antigravity")
+            ):
+                raise ClientError(
+                    "unauthorized",
+                    "Antigravity requires a conversation UUID on every request. "
+                    "Reconnect using --identity-source antigravity.",
+                )
             if session_ref is not None and session_ref["kind"] == "antigravity" and binding.harness is None:
                 raise ClientError(
                     "unauthorized",
@@ -1351,9 +1361,23 @@ class BindingManager:
                     raise
         # Verification may have confirmed a new association or recovered a binding.
         # Fence the rest of this read against changes to that verified identity.
+        def binding_snapshot():
+            # A pending intent can change before the binding revision advances.
+            return (
+                session.revision, session.member_id, session.binding_epoch,
+                session.unbound, session.displaced_info, session.pending_bind,
+            )
+
+        snapshot = binding_snapshot()
         revision = session.revision
 
+        def require_snapshot():
+            self.require_approved(session)
+            if binding_snapshot() != snapshot:
+                raise unavailable()
+
         def require_recipient(member):
+            require_snapshot()
             self.require_binding(session, revision)
             if (
                 member["member_id"].lower() != session.member_id
@@ -1377,7 +1401,9 @@ class BindingManager:
                 account_members = listing["members"]
                 account_members_status = "ready"
         private_status = {}
-        if bound_member is not None:
+        if bound_member is None:
+            require_snapshot()
+        else:
             require_recipient(bound_member)
             count = None
             try:

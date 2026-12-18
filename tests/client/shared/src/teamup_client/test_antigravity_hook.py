@@ -36,6 +36,8 @@ def test_native_hook_requires_unambiguous_conversation_and_workspace(
     }
     for change in (
         {"conversationId": None},
+        {"conversationId": None, "session_id": conversation},
+        {"session_id": "invalid"},
         {"session_id": str(uuid4())},
         {"workspacePaths": []},
         {"workspacePaths": [str(tmp_path), str(tmp_path.parent)]},
@@ -43,13 +45,14 @@ def test_native_hook_requires_unambiguous_conversation_and_workspace(
     ):
         dispatch(native | change)
     ipc.assert_not_called()
-    dispatch(native)
+    dispatch(native | {"session_id": None})
     dispatch(native | {"hookEventName": "Stop"})
     dispatch(
         {
             "hook_event_name": "SessionStart",
             "cwd": str(tmp_path),
             "conversation_id": conversation,
+            "session_id": None,
         }
     )
     assert [c.args[2] for c in ipc.await_args_list] == [
@@ -83,3 +86,34 @@ def test_legacy_aliases_cannot_choose_between_two_approvals(tmp_path):
         manager = BindingManager(config, None, store, AsyncMock(), {})
         with pytest.raises(ClientError, match="Ambiguous Antigravity"):
             manager.identity(install.binding_key, {"kind": "antigravity", "id": native})
+
+
+def test_static_antigravity_binding_requires_context_on_every_call(tmp_path):
+    import pytest
+    from teamup_client._bindings import BindingManager
+    from teamup_client._config import Binding
+    from teamup_client._notices import open_store
+    from teamup_client.ipc import ClientError
+
+    native = str(uuid4())
+    config = SimpleNamespace(
+        server_url="https://example.invalid",
+        account_token="account",
+        enrollment_key=None,
+        bindings=(
+            Binding("typed", "tokenA", "instance", native, harness="antigravity"),
+            Binding("plain", "tokenB", "other", "local"),
+        ),
+        installs=(),
+    )
+    with open_store(tmp_path / "client.sock") as store:
+        manager = BindingManager(config, None, store, AsyncMock(), {})
+        plain, _ = manager.identity("plain", None)
+        assert plain == ("other", "local")
+        ref = {"id": native, "kind": "antigravity"}
+        assert manager.identity("typed", ref)[0] == ("instance", native)
+        with pytest.raises(ClientError, match="every request"):
+            manager.identity("typed", None)
+        manager.identify(plain, "antigravity")
+        with pytest.raises(ClientError, match="every request"):
+            manager.identity("plain", None)
