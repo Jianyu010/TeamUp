@@ -931,3 +931,72 @@ def test_delivery_guidance_tracks_current_room_permission_without_mutating_slot(
             assert notices.dispatch_slot(key) == before
 
     asyncio.run(scenario())
+
+
+def test_unmatched_key_warns_only_its_profile_without_changing_sessions(tmp_path, monkeypatch, caplog):
+    from teamup_client import _bindings
+    from teamup_client._console_data import ConsoleReader
+
+    clock = 100.0
+    monkeypatch.setattr(_bindings, "monotonic", lambda: clock)
+
+    async def request(method, path, token, **kwargs):
+        if path == "/account/members":
+            return {"members": []}
+        if path == "/invitations":
+            return {"invitations": []}
+        return await member_profile(method, path, token, **kwargs)
+
+    async def scenario():
+        nonlocal clock
+        with open_store(tmp_path / "teamup.sock") as notices, open_store(tmp_path / "other.sock") as other:
+            def make(store):
+                return build_coordinator(
+                    config(), SimpleNamespace(request=request),
+                    store, None, None, DRIVERS, signed_in_console=True,
+                )
+
+            console, unrelated = make(notices), make(other)
+            reader = ConsoleReader(
+                console.console_sessions, request, launcher_warning=console.bindings.launcher_warning
+            )
+            owner = owner_key(config())
+            await confirm(console)
+            await set_wake(console, [ROOM], [SENDER])
+            await set_dm_wake(console, [SENDER])
+            before = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert "launcher_warning" not in await console.execute(owner, "sessions", {})
+            snapshot = {"sessions": []}
+
+            async def reject(key):
+                with pytest.raises(ClientError) as denied:
+                    await console.execute(key, "binding_status", {}, {"id": "claimed-id", "kind": "codex"})
+                assert denied.value.code == "unauthorized"
+
+            _, valid = await asyncio.gather(
+                reject("first-rejected-key"),
+                console.execute(BINDING.binding_key, "binding_status", {}),
+            )
+            assert valid == before
+            assert console.bindings.wake_allowed(IDENTITY, NOTICE)
+            assert not console.bindings.wake_allowed(IDENTITY, {**NOTICE, "sender_member_id": OTHER})
+            assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            assert not console.bindings.dm_allowed(IDENTITY, {**DM_NOTICE, "sender_member_id": OTHER})
+            assert unrelated.bindings.launcher_warning() is None
+            warning = (await console.execute(owner, "sessions", {}))["launcher_warning"]
+            assert "TEAMUP_SOCKET" in warning and "TEAMUP_BINDING_KEY" in warning
+            assert reader.workspace_with_wake_status(snapshot)["capability_notice"] == warning
+            assert "capability_notice" not in snapshot
+            clock += 299
+            await reject("another-rejected-key")
+            assert console.bindings.launcher_warning() == warning
+            clock += 1
+            assert "launcher_warning" not in await console.execute(owner, "sessions", {})
+            assert "capability_notice" not in reader.workspace_with_wake_status(snapshot)
+            await reject("first-rejected-key")
+            assert console.bindings.launcher_warning() == warning
+            for private in ("first-rejected-key", "another-rejected-key", "claimed-id",
+                            "account-token", BINDING.member_token, SENDER):
+                assert private not in warning and private not in caplog.text
+
+    asyncio.run(scenario())

@@ -1443,7 +1443,9 @@ def test_owner_methods_and_attach_reject_agent_credentials():
                         "invalid_request", socket, key, "sessions", {}, session
                     )
                     await expect("unauthorized", socket, "H" * 42 + "A", "sessions", {})
-                    assert await call(socket, owner, "sessions", {}) == {"sessions": []}
+                    report = await call(socket, owner, "sessions", {})
+                    assert report["sessions"] == []
+                    assert "TEAMUP_BINDING_KEY" in report["launcher_warning"]
                     # The first call parks the session for the owner.
                     await expect(
                         "session_pending", socket, key, "find_members", {}, session

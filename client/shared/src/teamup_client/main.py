@@ -145,6 +145,7 @@ async def _activate_client(
 
         reader = ConsoleReader(
             coordinator.console_sessions, upstream.request, coordinator, room_sync=room_sync,
+            launcher_warning=coordinator.bindings.launcher_warning,
             wake_unconfirmed=coordinator.console_wake_unconfirmed,
             renew_account=renewal.check if renewal is not None else None,
             version_scope=version_scope,

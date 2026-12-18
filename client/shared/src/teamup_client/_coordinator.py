@@ -387,7 +387,10 @@ class Coordinator:
         if operation is None or not valid_params(operation, params):
             raise ClientError("invalid_request", "Invalid owner method or parameters")
         if method == "sessions":
-            return {"sessions": self.lifecycle.session_report()}
+            report = {"sessions": self.lifecycle.session_report()}
+            if warning := self.bindings.launcher_warning():
+                report["launcher_warning"] = warning
+            return report
         identity = (params["harness_instance_id"], params["session_key"])
         if retired := self.bindings.retired.get(identity):
             if method == "retire_session" and self.lifecycle.visible_retired(retired):
