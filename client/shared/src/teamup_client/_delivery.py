@@ -1750,7 +1750,7 @@ class DeliveryManager:
         ):
             return True
         lease = target.lease
-        acting_by_room: dict[str, str | None] = {}
+        acting_by_room: dict[str, str] | None = None
         for notice in self._notices.pending_room_notices(scope):
             if self._bindings.wake_target(session.identity) != target or self._held(
                 scope
@@ -1800,17 +1800,16 @@ class DeliveryManager:
                 except OSError:
                     return True
             if ranking is None and notice["kind"] == "child_lease_due":
-                try:
-                    if room_id not in acting_by_room:
-                        acting_by_room[room_id] = await self._acting_member(
-                            target, room_id
-                        )
-                    acting = acting_by_room[room_id]
-                except ClientError as exc:
-                    if exc.code not in OBSOLETE_CODES:
+                if acting_by_room is None:
+                    try:
+                        acting_by_room = await self._acting_members(target)
+                    except ClientError as exc:
+                        if exc.code not in OBSOLETE_CODES:
+                            return True
+                        acting_by_room = {}
+                    except OSError:
                         return True
-                except OSError:
-                    return True
+                acting = acting_by_room.get(room_id)
             self._bindings.require_session_binding(session.identity, revision)
             self._require_delivery_transport()
             refreshed = self._bindings.wake_target(session.identity)
@@ -1855,17 +1854,17 @@ class DeliveryManager:
             )
         return await self._upstream.request("GET", path, target.member_token, **kwargs)
 
-    async def _acting_member(self, target: WakeTarget, room_id: str) -> str | None:
+    async def _acting_members(self, target: WakeTarget) -> dict[str, str]:
         page = await self._read_for_delivery(target, "/rooms")
         rooms = page.get("rooms") if isinstance(page, dict) else None
+        acting: dict[str, str] = {}
         for summary in rooms if isinstance(rooms, list) else ():
-            if isinstance(summary, dict) and summary.get("room_id") == room_id:
-                leadership = summary.get("leadership")
-                if isinstance(leadership, dict) and is_uuid(
-                    leadership.get("acting_member_id")
-                ):
-                    return leadership["acting_member_id"]
-        return None
+            if not isinstance(summary, dict) or not is_uuid(summary.get("room_id")):
+                continue
+            leadership = summary.get("leadership")
+            if isinstance(leadership, dict) and is_uuid(leadership.get("acting_member_id")):
+                acting.setdefault(summary["room_id"], leadership["acting_member_id"])
+        return acting
 
     def record_catch_up(
         self, session: DeliverySession, catch_up_notice_fn: Callable

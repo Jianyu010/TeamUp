@@ -442,3 +442,83 @@ def test_notice_recorded_behind_a_returned_event_is_returned_once(tmp_path):
         assert store.page("s", 12, 25) == []
         assert [row["event_id"] for row in store.page("s", 0, 25)] == [5, 6, 7, 8, 10, 12]
         assert store.unread("s") == 0
+
+
+def test_lease_snapshot_is_shared_across_rooms_and_refreshed_on_next_pass(tmp_path):
+    other = str(uuid4())
+    forbidden = ClientError("forbidden", "Only the leader reads candidates")
+    server = Server({
+        DETAIL: LEASED, CANDIDATES: forbidden,
+        f"/rooms/{other}": {**LEASED, "room_id": other},
+        f"/rooms/{other}/leadership/candidates": forbidden,
+    })
+    for index, selected in enumerate((ROOM, other)):
+        server.responses["/rooms"] = {"rooms": [
+            {"room_id": room, "leadership": {"acting_member_id": DEPUTY if room == selected else None}}
+            for room in (ROOM, other)
+        ]}
+        server.reads.clear()
+        notices = [
+            control(LEASE[0], index * 2 + offset, room_id=room, **LEASE[1])
+            for offset, room in enumerate((ROOM, other), 1)
+        ]
+        waiting, submitted, pending, _ = deliver(tmp_path, server, notices)
+        assert server.reads.count("/rooms") == 1
+        assert server.reads.count(CANDIDATES) == 1
+        assert server.reads.count(f"/rooms/{other}/leadership/candidates") == 1
+        assert (waiting, pending) == (False, [])
+        assert len(submitted) == 1 and selected in submitted[0]
+
+
+def test_failed_lease_snapshot_retries_on_a_new_pass(tmp_path):
+    notice = control(LEASE[0], **LEASE[1])
+    server = Server({
+        DETAIL: LEASED, CANDIDATES: ClientError("forbidden", "Deputy"),
+        "/rooms": ClientError("unavailable", "Retry later"),
+    })
+    assert deliver(tmp_path, server, [notice])[:3] == (True, [], [notice])
+    server.responses["/rooms"] = leadership_rooms(DEPUTY)
+    waiting, submitted, pending, _ = deliver(tmp_path, server, [])
+    assert (waiting, len(submitted), pending) == (False, 1, [])
+    assert server.reads.count("/rooms") == 2
+
+
+def test_displacement_during_second_candidate_read_fences_cached_acting_member(tmp_path):
+    async def scenario():
+        other = str(uuid4())
+        second_candidates = f"/rooms/{other}/leadership/candidates"
+
+        class Displacing(Server):
+            async def request(self, method, path, token, *, query=None):
+                if path == second_candidates:
+                    session.displaced_info = {"member_id": DEPUTY, "binding_epoch": 2}
+                    session.revision += 1
+                return await super().request(method, path, token, query=query)
+
+        async def driver(*args):
+            pytest.fail("A stale acting-member snapshot cannot authorize a wake")
+
+        forbidden = ClientError("forbidden", "Deputy")
+        server = Displacing({
+            DETAIL: LEASED, CANDIDATES: forbidden,
+            f"/rooms/{other}": {**LEASED, "room_id": other}, second_candidates: forbidden,
+            "/rooms": {"rooms": [{"room_id": other, "leadership": {"acting_member_id": DEPUTY}}]},
+        })
+        with open_store(tmp_path / "teamup.sock") as store:
+            console = build_coordinator(
+                config(), server, store, None, None, {"codex": driver}, signed_in_console=True
+            )
+            assert await console.confirmed_binding(console._console_id(IDENTITY)) is not None
+            session = console._sessions[IDENTITY]
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            first = control(LEASE[0], 1, **LEASE[1])
+            second = control(LEASE[0], 2, room_id=other, **LEASE[1])
+            for item in (first, second):
+                store.record_room_notice(session.scope, item)
+            with pytest.raises(ClientError) as failure:
+                await console.delivery._deliver_room_notices(BINDING.member_token, session)
+            assert failure.value.code == "binding_displaced"
+            assert server.reads.count("/rooms") == 1
+            assert store.pending_room_notices(session.scope) == [second]
+
+    asyncio.run(scenario())

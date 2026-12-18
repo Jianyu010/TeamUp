@@ -214,6 +214,8 @@ def forget_membership(connection: Connection, room_id: str, member_id: str) -> N
 
 def forget_member(connection: Connection, member_id: str) -> None:
     """Drop every liveness record of a retired member or a disabled account's member."""
+    connection.execute("DELETE FROM liveness_alert_deliveries WHERE recipient_member_id = ?", (member_id,))
+    connection.execute("DELETE FROM liveness_alert_marks WHERE recipient_member_id = ?", (member_id,))
     connection.execute("DELETE FROM liveness_alerts WHERE member_id = ?", (member_id,))
     connection.execute("DELETE FROM liveness_memberships WHERE member_id = ?", (member_id,))
     connection.execute("DELETE FROM liveness_idle WHERE member_id = ?", (member_id,))

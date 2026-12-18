@@ -1073,3 +1073,39 @@ def test_inactive_members_get_no_idle_record_from_heartbeats_or_sweeps(live):
         )
     live.sweep()
     assert member_rows(live, peer_id)["liveness_idle"] == 0
+
+
+@pytest.mark.parametrize("end", ["retire", "disable"])
+def test_ended_alert_recipient_does_not_erase_others_pending_alerts(live, end):
+    asker = live.member("Asker")
+    other = live.member("Other", owner="alice")
+    first, second, third = (live.member(name, owner="alice") for name in ("A", "B", "C"))
+    # The leader receives the first alert, then is rate-limited when the next
+    # two arrive. Their respective senders receive them immediately.
+    live.send(live.leader, mention=first)
+    live.advance(120)
+    live.send(asker, mention=second)
+    live.send(other, mention=third)
+    live.advance(900)
+
+    def recipients():
+        with closing(sqlite3.connect(live.path)) as db:
+            return tuple(
+                {row[0] for row in db.execute(f"SELECT recipient_member_id FROM {table}")}
+                for table in ("liveness_alert_marks", "liveness_alert_deliveries")
+            )
+
+    a, b, leader = map(live.id, (asker, other, live.leader))
+    assert recipients() == ({a, b, leader}, {a, b})
+    live.offline(asker)
+    if end == "retire":
+        live.db.retire_self(asker)
+    else:
+        live.db.disable_account("bob")
+    assert recipients() == ({b, leader}, {b})
+    assert live.rows("liveness_alerts") == 2
+    live.advance(480)
+    assert set(live.notices(live.leader, "member_unresponsive")[-1]["member_ids"]) == {
+        live.id(second), live.id(third),
+    }
+    assert len(live.notices(other, "member_unresponsive")) == 1
