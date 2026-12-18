@@ -108,3 +108,29 @@ def test_agent_evidence_must_match_the_complete_scenario_catalog():
         weekly_result(
             {**report, "scenarios": [{**rows[0], "status": "skip"}, *rows[1:]]}, sha
         )
+
+
+def test_review_uses_dedicated_text_settings_without_changing_labels(monkeypatch):
+    from scripts.ci import model_worker
+
+    payloads = []
+
+    def worker(kind, *, prompt):
+        assert kind == "label"
+        payloads.append(json.loads(prompt))
+        return {"answer": '{"findings":[]}'}
+
+    monkeypatch.setattr(model_worker, "result", worker)
+    messages = [{"role": "user", "content": "untrusted patch"}]
+    model_worker.ask_for_text(messages, "model", 6000)
+    model_worker.ask_for_labels(messages, "model", 6000)
+    assert payloads[0].pop("purpose") == "fork_review"
+    assert (
+        payloads[0]
+        == payloads[1]
+        == {
+            "messages": messages,
+            "model": "model",
+            "max_tokens": 6000,
+        }
+    )

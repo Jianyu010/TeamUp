@@ -71,6 +71,15 @@ Request up to two high-confidence findings. An empty response is distinct
 from a valid empty findings list. Report that condition explicitly without
 publishing raw model output. No output grants merge authority.
 
+Fork review sets `purpose: "fork_review"` in the text request. The private
+worker requests JSON with `chat_template_kwargs.enable_thinking=false` so
+the model can spend the completion budget on visible findings. The worker
+only publishes the final answer when the provider reports `stop`. It
+returns an empty answer on truncation and logs only the finish category
+and token counts for diagnostics. Never export intermediate reasoning.
+Other text requests omit the purpose and retain their existing behavior.
+Deploy the worker before the caller. The old caller remains compatible.
+
 During rollout the merge worker requires final `ready` on every outside
 head. Record routine documentation candidates separately from code changes.
 Promotion to unattended merging requires real fork evidence of admission,

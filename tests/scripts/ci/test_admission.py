@@ -378,3 +378,100 @@ def test_approval_wait_does_not_double_charge_the_ci_budget(fork):
         ci.select_run(
             event["pull_request"], history + [dict(history[-1], id=7)], grant, 9
         )
+
+
+def test_routine_fork_two_heads_hold_review_and_final_gate(fork, monkeypatch):
+    """Replay GitHub's two-stage approval format across a contributor fix."""
+    worker = Mock(
+        side_effect=[
+            {
+                "answer": '{"findings":[{"file":"client/example.py","severity":"P1","reason":"division by zero"}]}'
+            },
+            {"answer": '{"findings":[]}'},
+        ]
+    )
+    _exercise_routine_fork(fork, monkeypatch, worker)
+
+
+def _exercise_routine_fork(fork, monkeypatch, worker):
+    from scripts.ci import gate, merge
+
+    gh, event, run, _ = fork
+    pr = event["pull_request"]
+    pr.update(draft=False, author_association="FIRST_TIME_CONTRIBUTOR")
+    files = gh.file_entries.return_value
+    files[0].update(changes=2, patch="@@ -1 +1 @@\n-return 1\n+return 1 / 0")
+    required = ci.load_policy()["required_checks"]
+    jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in required
+    ]
+    gh.check_runs.return_value = jobs
+    gh.labeled_by.return_value = "owner"
+    original = gh.call.side_effect
+    attempts = {}
+
+    def api(method, path, body=None):
+        if path in attempts:
+            return attempts[path]
+        if path == "/pulls/7":
+            return pr
+        if "/status?" in path:
+            return {"statuses": gh.history.get(path.split("?")[0] + "es", [])}
+        return original(method, path, body)
+
+    gh.call.side_effect = api
+    gh.pages.side_effect = lambda path, **kwargs: gh.history[path]
+    monkeypatch.setattr(fork_review.model_worker, "result", worker)
+    for i, sha in enumerate((HEAD, "c" * 40)):
+        if i:
+            event["action"] = "synchronize"
+            pr["head"]["sha"] = gh.merge["parents"][1]["sha"] = sha
+            files[0]["patch"] = "@@ -1 +1 @@\n-return 1\n+return 2"
+        run.update(
+            id=15 + i,
+            head_sha=sha,
+            display_title=pr["title"],
+            run_attempt=1,
+            conclusion="action_required",
+            pull_requests=[],
+        )
+        if i:
+            pr["labels"].append({"name": "pr/hold"})
+            ci.process(gh, event)
+            assert len(gh.approved) == 1
+            pr["labels"].pop()
+            event.update(action="unlabeled", label={"name": "pr/hold"})
+        ci.process(gh, event)
+        assert gh.approved == [f"/actions/runs/{15 + j}/approve" for j in range(i + 1)]
+        attempts[f"/actions/runs/{run['id']}/attempts/1"] = deepcopy(run)
+        run.update(
+            display_title=f"CI #7 at {BASE}", run_attempt=2, conclusion="success"
+        )
+        gh.history[f"/actions/runs/{run['id']}/jobs"] = jobs
+        fork_review.review(gh, run)
+        comment = gh.history["/issues/7/comments"][-1]["body"]
+        assert sha in comment
+        assert ("No actionable" if i else "P1 client/example.py") in comment
+        assert merge.still_mergeable(gh, 7, sha, required=required) is not None
+    assert worker.call_count == 2
+    pr["labels"].append({"name": "ready"})
+    gh.open_pulls_with_head.return_value = [7]
+    gh.gate_description.return_value = ""
+    gh.memo = None
+
+    def post_status(revision, state, description, url=None, context="merge-gate"):
+        gh.history.setdefault(f"/commits/{revision}/statuses", []).insert(
+            0,
+            {
+                "creator": {"login": ci.BOT},
+                "context": context,
+                "state": state,
+                "description": description,
+            },
+        )
+
+    gh.status.side_effect = post_status
+    assert gate.override(gh, pr, required, "run") == []
+    assert merge.still_mergeable(gh, 7, sha, required=required) is None
+    assert merge.still_mergeable(gh, 7, HEAD, required=required) == "pushed since"
