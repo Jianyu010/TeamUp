@@ -6,13 +6,13 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from teamup_server import presence
-from teamup_server.collaboration import (
+from teamup_core.collaboration import (
     Collaboration,
     _member_online,
     _member_reachable,
     _utc_micros,
 )
+from teamup_server import presence
 from teamup_server.presence import _scoped
 from test_contract import KEYS, api, credential, enroll, error, get, join, post, room
 

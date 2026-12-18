@@ -1840,10 +1840,9 @@ def test_dm_notices_stay_out_of_desktop_wake_and_mention_counts():
                     )
                     await asyncio.sleep(0.5)
                     assert len(recorded(shown)) == 1
-                    # The unread count covers the mention only, and reading
-                    # just the DM notice leaves the mention pending.
+                    # Reading just the DM notice leaves the mention pending.
                     assert await call(socket, key, "mention_status", {}) == {
-                        "unread_mentions": 1
+                        "unread_mentions": 1, "unread_dms": 1
                     }
                     first = await call(socket, key, "notifications", {"limit": 1})
                     assert first["notifications"] == [dm_notice]

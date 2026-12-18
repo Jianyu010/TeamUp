@@ -492,7 +492,7 @@ def test_startup_clearing_of_legacy_challenges_logs_one_epoch_advance_per_room(t
 
 
 def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, monkeypatch):
-    from teamup_server import collaboration
+    from teamup_core import collaboration
 
     monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 3)
     monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
@@ -512,7 +512,7 @@ def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, 
 
 
 def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
-    from teamup_server import collaboration
+    from teamup_core import collaboration
 
     monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
     monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
@@ -532,7 +532,7 @@ def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
 
 
 def test_pruning_rotates_past_a_large_room_to_every_small_one(team, monkeypatch):
-    from teamup_server import collaboration
+    from teamup_core import collaboration
 
     monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
     monkeypatch.setattr(collaboration, "_ROOM_LOG_PRUNE_BATCH", 2)
@@ -557,7 +557,7 @@ def test_pruning_rotates_past_a_large_room_to_every_small_one(team, monkeypatch)
 
 
 def test_maintenance_throttles_room_log_pruning_unless_work_remains(team, monkeypatch):
-    from teamup_server import collaboration
+    from teamup_core import collaboration
 
     monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 2)
     calls = []

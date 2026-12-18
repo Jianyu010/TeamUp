@@ -661,3 +661,65 @@ def test_denied_backlog_is_rescanned_only_after_the_wake_policy_changes(tmp_path
             assert len(scans) == 3
 
     asyncio.run(scenario())
+
+
+def test_private_reminders_are_scoped_durable_and_independent_of_dispatch(tmp_path):
+    socket = tmp_path / "teamup.sock"
+    with open_store(socket) as notices:
+        assert notices.record("a", DM_NOTICE, epoch=3, deliver_dm=True)
+        assert not notices.record("a", DM_NOTICE)
+        assert notices.record("a", {**DM_NOTICE, "event_id": 3})
+        assert notices.record("b", DM_NOTICE)
+        assert notices.unread_dms("a") == 2
+        assert notices.unread("a") == 0
+        first = notices.page("a", 0, 1)
+        assert first == [DM_NOTICE]
+        notices.mark_delivered("a", [first[0]["event_id"]])
+
+    with open_store(socket) as notices:
+        assert notices.unread_dms("a") == notices.unread_dms("b") == 1
+        assert notices.next_pending("a", epoch=4) is None
+        assert notices.next_pending("a", epoch=3) == DM_NOTICE
+        notices.set_dm_wake_senders("a", [SENDER])
+        assert notices.next_pending("a", epoch=1) is None
+        notices.mark_delivered("a", [3])
+        assert notices.unread_dms("a") == 0
+        assert notices.unread_dms("b") == 1
+
+
+def test_binding_status_reports_policy_and_authenticated_invitation_count(tmp_path):
+    invitations = [{"status": "pending", "invitation_id": ROOM}]
+
+    async def request(method, path, token, **kwargs):
+        if path == "/account/members":
+            return {"members": []}
+        if path == "/invitations":
+            assert (method, token) == ("GET", BINDING.member_token)
+            if invitations is None:
+                raise ClientError("unavailable", "offline")
+            return {"invitations": invitations}
+        return await member_profile(method, path, token, **kwargs)
+
+    async def scenario():
+        nonlocal invitations
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            await confirm(console)
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["dm_wake_policy"] == "disabled"
+            assert status["pending_invitations"] == 1
+            assert ROOM not in str(status)
+            await set_dm_wake(console, [SENDER])
+            invitations.clear()  # The authority expires/revokes, the client never caches.
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["pending_invitations"] == 0
+            assert status["dm_wake_policy"] == "allowlist"
+            assert SENDER not in str(status)
+            invitations = None
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["pending_invitations"] is None
+
+    asyncio.run(scenario())

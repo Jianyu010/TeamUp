@@ -633,7 +633,7 @@ def test_revoked_member_credentials_are_reserved_in_the_account_token_domain(
 ):
     from base64 import urlsafe_b64decode
 
-    from teamup_server import collaboration
+    from teamup_core import collaboration
 
     client, owner, _, _, _, database = deployment
     release(client, owner, credential("target")).raise_for_status()

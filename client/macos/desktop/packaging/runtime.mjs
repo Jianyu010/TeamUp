@@ -42,6 +42,9 @@ export function validateRuntimeReport(build, report) {
       report.distributionNames.includes("teamup-server")) {
     throw new Error("The macOS Client package must exclude the TeamUp Server.");
   }
+  if (!report.imports.teamup_core || report.coreVersion !== build.version) {
+    throw new Error("The shared collaboration core must match the Client version.");
+  }
   if (!report.imports.teamup_client || !report.imports.teamup_mcp ||
       !Object.keys(ENTRYPOINTS).every((command) => report.ownCommands.includes(command))) {
     throw new Error("The macOS package must include both the Client and local MCP entry points.");
@@ -70,9 +73,10 @@ if Path(sys.prefix).resolve() != Path(sys.argv[1]).resolve():
 
 print(json.dumps({
     "version": metadata.version("teamup-client"),
+    "coreVersion": metadata.version("teamup-core"),
     "architecture": {"x86_64": "x64"}.get(platform.machine(), platform.machine()),
     "imports": {name: importlib.util.find_spec(name) is not None
-                for name in ("teamup_client", "teamup_mcp", "teamup_server")},
+                for name in ("teamup_core", "teamup_client", "teamup_mcp", "teamup_server")},
     "ownCommands": [ep.name for ep in metadata.entry_points(group="console_scripts")],
     "distributionNames": [dist.metadata["Name"].lower().replace("_", "-")
                           for dist in metadata.distributions()],
@@ -115,6 +119,7 @@ export async function stageRuntime(root, staging, build) {
       { recursive: true }),
     uv(["export", "--locked", "--no-dev", "--package", "teamup-mcp", "--no-emit-workspace",
       "--no-header", "--output-file", requirements]),
+    uv(["build", "--wheel", "--out-dir", wheels, "--package", "teamup-core"]),
     uv(["build", "--wheel", "--out-dir", wheels, "--package", "teamup-client"]),
     uv(["build", "--wheel", "--out-dir", wheels, "--package", "teamup-mcp"]),
   ]);

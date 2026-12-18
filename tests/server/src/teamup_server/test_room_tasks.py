@@ -10,13 +10,14 @@ from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
-from pathlib import Path
 from time import monotonic, sleep
 
 import httpx
 import pytest
-from teamup_server.collaboration import _ACCOUNT_SCHEMA, _SCHEMA, Collaboration
+from teamup_core.collaboration import _ACCOUNT_SCHEMA, _SCHEMA, Collaboration
 from teamup_server.main import create_app
+
+from tests._source import SERVER_PYTHONPATH
 
 
 def credential(label):
@@ -33,7 +34,7 @@ def server_command(db_path):
 def server_env():
     return {
         **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[4] / "server/src"),
+        "PYTHONPATH": SERVER_PYTHONPATH,
         "TEAMUP_ENROLLMENT_KEYS": json.dumps(KEYS),
     }
 

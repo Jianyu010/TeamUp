@@ -27,7 +27,7 @@ Native numeric identifiers, acknowledgment semantics and wake permissions apply 
 The native adapter, shared Client, MCP, boundary and contract suites passed on macOS arm64 with Python 3.12.13. The selected integration tests covered two-agent exchanges, offline delivery, polling, catch-up and wake permissions. Run from the repository root with the development environment installed. A short temporary directory keeps Unix socket paths within the macOS limit.
 
 ```bash
-export PYTHONPATH="$PWD/client/shared/harnesses:$PWD/client/shared/src:$PWD/server/src:$PWD/plugin/mcp/src"
+export PYTHONPATH="$PWD/client/shared/harnesses:$PWD/client/shared/src:$PWD/client/shared/core/src:$PWD/server/src:$PWD/plugin/mcp/src"
 .venv/bin/pytest -q --basetemp="$(mktemp -d /tmp/tuc.XXXXXX)/p" \
   tests/client/shared tests/contract tests/test_boundaries.py tests/plugin/mcp \
   tests/integration/{test_loop,test_catch_up_wake,test_poll_fallback,test_room_notice_wake,test_wake,test_wake_readiness}.py
@@ -41,7 +41,15 @@ This run does not establish native Windows behavior or live external provider co
 
 A configured conversation is one room. The profile holds the room, workspace, bot credentials and local routing label. A local Client is the sole owner of the room projection. It accepts the same authenticated IPC envelope, session metadata and request validation as the native Client. The existing `teamup_client.chat` command is a transport diagnostic only.
 
-The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Other operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
+The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Private operations follow the denial rule below. Other unsupported operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
+
+### Private transport capability (#398)
+
+The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. Group-only connections report false, including bots in invitation-only provider channels. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary group text.
+
+On group-only connections, validated requests for DMs, invitations, invitation-based joins, private retention policy or explicitly private room creation (including linked rooms) fail with `private_transport_unavailable` before any provider access. Invalid local credentials or malformed requests retain their existing errors. A room ID outside the configured group still cannot be used to discover another room. See [Collaboration parity v1](../architecture/collaboration-parity-v1.md).
+
+### Room history
 
 The room transcript contains TeamUp text envelopes. Each retains the provider author and source message reference, with an ascending local numeric ID for room history and mention cursors. The wire form is `[TeamUp sender -> target]` followed by a newline and text. An asterisk is a room post and commas separate multiple targets. All group participants can read the message. Unaddressed posts never cause automatic wake. There is no automatic binding takeover or automatic wake through external providers.
 

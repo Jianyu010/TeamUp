@@ -583,7 +583,7 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
                         assert sent["thread"] == thread
                         prompt = sent["entry"]["input"][0]["text"]
                         assert prompt.startswith("[TeamUp DM")
-                        assert first["text"] in prompt and dm_id in prompt
+                        assert first["text"] not in prompt and dm_id in prompt and "teamup_read_dm" in prompt
                         assert f"msg-{one['message_id']}" in prompt
 
                         # Desktop can record the correlated prompt with one extra final LF.

@@ -58,13 +58,15 @@ def build_fixture_releases(ws, commit):
     """Use production wheels and bundle CLI for all three synthetic versions."""
     source = ws.path("source")
     shutil.copytree(ROOT / "server", source / "server")
+    core = Path("client/shared/core")
+    shutil.copytree(ROOT / core, source / core)
     shutil.copytree(
         ROOT / "scripts",
         source / "scripts",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     requirements = ws.path("server-requirements.txt")
-    wheelhouse = ws.path("wheelhouse")
+    dependencies = ws.path("dependencies")
     run(
         uv(),
         "export",
@@ -87,7 +89,7 @@ def build_fixture_releases(ws, commit):
         "-r",
         str(requirements),
         "-d",
-        str(wheelhouse),
+        str(dependencies),
     )
     artifact_dir = ws.path("artifacts")
     artifact_dir.mkdir()
@@ -95,6 +97,12 @@ def build_fixture_releases(ws, commit):
     wheels = {}
     for version in (BASELINE, SUCCESS, BROKEN):
         (source / "TEAMUP-VERSION").write_text(version + "\n")
+        wheelhouse = ws.path(f"wheelhouse-{version}")
+        shutil.copytree(dependencies, wheelhouse)
+        run(
+            uv(), "build", "--wheel", "--out-dir", str(wheelhouse), str(source / core),
+            cwd=source,
+        )
         directory = ws.path(f"wheel-{version}")
         run(
             uv(),
@@ -147,7 +155,7 @@ def build_fixture_releases(ws, commit):
             release_feed(stable_server=entries[:1], development_server=entries[1:])
         )
     )
-    return wheels[BASELINE], wheelhouse, artifact_dir, catalog
+    return wheels[BASELINE], ws.path(f"wheelhouse-{BASELINE}"), artifact_dir, catalog
 
 
 @contextmanager

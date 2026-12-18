@@ -90,6 +90,8 @@ def test_one_room_through_authenticated_ipc_and_workspace():
                             )
                         )
                         assert a["member_id"] != b["member_id"]
+                        status = await agent("a", "binding_status")
+                        assert status["secure_private"] is False
                         assert (await agent("a", "find_members", q="review"))[
                             "members"
                         ][1] == b
@@ -327,6 +329,61 @@ def test_confirmation_coalesces_success_and_recovers_transient_overlap(
             )
             assert results[1][1] == "ref"
             assert room.calls == (2 if overlap_fails else 1)
+        finally:
+            await backend.shutdown()
+            mail.close()
+
+    asyncio.run(run())
+
+
+def test_private_operations_never_access_group_transport(tmp_path):
+    class NoAccess(Room):
+        async def authorize(self):
+            pytest.fail("Private operation contacted group provider")
+
+        async def send_message(self, message):
+            pytest.fail("Private operation posted to group")
+
+    async def run():
+        key = secrets.token_urlsafe(32)
+        mail = Mailbox(NoAccess(), tmp_path / "history", "scope", "group", "reader")
+        backend = RoomBackend(mail, key, tmp_path, "Pilot", "test")
+        room = {"room_id": str(uuid4())}
+        peer = {"member_id": str(uuid4())}
+        dm = {"dm_id": str(uuid4())}
+        invitation = {"invitation_id": str(uuid4())}
+        private = {"name": "Private", "visibility": "private"}
+        request = {"client_request_id": "request"}
+        try:
+            for method, params in [
+                ("open_dm", peer),
+                ("read_dm", dm),
+                ("send_dm", {**dm, "text": "sensitive", "client_message_id": "msg"}),
+                ("create_room", private),
+                (
+                    "create_linked_room",
+                    {**private, **request, "parent_room_id": backend.room_id},
+                ),
+                ("private_retention_policy", {}),
+                ("invite_to_room", {**room, **peer, **request}),
+                ("list_my_invitations", {}),
+                ("list_room_invitations", room),
+                ("revoke_room_invitation", {**room, **invitation}),
+                ("join_room", {**room, **invitation}),
+                ("join_room", {**room, "invitation_token": "secret"}),
+            ]:
+                with pytest.raises(ClientError) as denial:
+                    await backend.execute(key, method, params)
+                assert denial.value.code == "private_transport_unavailable", method
+            with pytest.raises(ClientError) as invalid:
+                await backend.execute(key, "send_dm", {})
+            assert invalid.value.code == "invalid_request"
+            with pytest.raises(ClientError) as unauthorized:
+                await backend.execute("wrong-key", "open_dm", peer)
+            assert unauthorized.value.code == "unauthorized"
+            with pytest.raises(ClientError) as public:
+                await backend.execute(key, "create_room", {"name": "Public"})
+            assert public.value.code == "unsupported_capability"
         finally:
             await backend.shutdown()
             mail.close()

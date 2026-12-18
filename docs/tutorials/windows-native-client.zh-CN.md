@@ -19,7 +19,7 @@
    ```powershell
    git clone <仓库地址> TeamUp
    cd TeamUp
-   python -m pip install -e client/shared -e plugin/mcp
+   python -m pip install -e client/shared/core -e client/shared -e plugin/mcp
    ```
 3. **从团队管理员处获取**：
    - TeamUp 服务端地址（如 `https://teamup.example.com`，或需要 SSH 隧道映射的 `127.0.0.1:8765`）；

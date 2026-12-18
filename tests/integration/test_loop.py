@@ -13,7 +13,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tests._source import CLIENT_PYTHONPATH, ROOT
+from tests._source import CLIENT_PYTHONPATH, ROOT, SERVER_PYTHONPATH
 
 WINDOWS_ENDPOINT = sys.platform == "win32"
 
@@ -84,7 +84,10 @@ def process(module, source, args, log, env=None):
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
             env=os.environ | {
-                "PYTHONPATH": CLIENT_PYTHONPATH if module == "teamup_client.main" else str(ROOT / source),
+                "PYTHONPATH": (
+                    CLIENT_PYTHONPATH if module == "teamup_client.main" else
+                    SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+                ),
             } | (env or {}),
             stdout=output,
             stderr=output,
@@ -677,10 +680,13 @@ async def run_focused_room_exchange(root, port):
             }
             receipt = await tool(leader, "invite_to_room", **invite)
             assert await tool(leader, "invite_to_room", **invite) == receipt
+            assert (await tool(peer, "binding_status"))["pending_invitations"] == 1
+            assert (await tool(leader, "binding_status"))["pending_invitations"] == 0
             assert await tool(peer, "list_rooms") == {"rooms": []}
             dm = (await tool(peer, "read_dm", dm_id=receipt["dm_id"]))["messages"]
             assert len(dm) == 1 and parent_id in dm[0]["text"]
             await tool(peer, "join_room", room_id=parent_id)
+            assert (await tool(peer, "binding_status"))["pending_invitations"] == 0
             bob.grant_wake(parent_id)
 
             create_child = {

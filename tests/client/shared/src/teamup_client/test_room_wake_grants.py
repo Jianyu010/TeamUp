@@ -51,6 +51,8 @@ class Server:
         if path == "/members/me/wake":
             self.wake = body["connected"]
             return {"member_id": ME, "binding_epoch": 1, "wake_connected": self.wake}
+        if path == "/invitations":
+            return {"invitations": []}
         if path == "/account/members":
             return {"members": []}
         if path == "/presence/heartbeat":
@@ -111,6 +113,7 @@ def test_every_membership_has_wake_by_default_in_every_mode(tmp_path):
                 assert console.bindings.wake_readiness(session) == READY, name
                 # No call to connect wake was needed.
                 status = await console.execute(BINDING.binding_key, "binding_status", {})
+                assert status["secure_private"] is True
                 assert status["wake_connected"] is True and status["wake_readiness"] == READY
                 # The owner's off switch is the only way to turn the default off.
                 notices.set_console_wake_enabled(False)

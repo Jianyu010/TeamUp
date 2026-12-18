@@ -909,6 +909,11 @@ class BindingManager:
     def identity(self, key: str, session_ref: dict | None):
         if identity := self._static.get(key):
             binding = self._static_bindings[key]
+            if session_ref is not None and session_ref["kind"] == "antigravity" and binding.harness is None:
+                raise ClientError(
+                    "unauthorized",
+                    "Antigravity needs a matching typed binding or a per-session installation.",
+                )
             declared_mismatch = False
             if session_ref is not None and binding.harness is not None:
                 expected_id = identity[1]
@@ -1348,6 +1353,8 @@ class BindingManager:
             },
             "state": state,
             "bound_member": bound_member,
+            **({"dm_wake_policy": "allowlist" if self._notices.dm_wake_senders(session.scope)
+                                 else "disabled"} if state == "bound" else {}),
             "wake_connected": bool(bound_member is not None and session.wake_connected),
             "wake_capable": self.wake_supported(session),
             "wake_readiness": (

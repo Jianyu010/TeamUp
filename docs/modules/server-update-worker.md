@@ -53,6 +53,7 @@ build_dir="$(mktemp -d)"
 version="$(python3 -m scripts.ci.version --local --sha HEAD)"
 commit="$(git rev-parse HEAD)"
 uv build --wheel --out-dir "$build_dir/server" server
+uv build --wheel --out-dir "$build_dir/wheelhouse" client/shared/core
 uv export --frozen --no-emit-workspace --no-dev --package teamup-server \
   --format requirements-txt > "$build_dir/requirements.txt"
 uvx --python 3.14 --from pip pip download --only-binary=:all: --require-hashes \

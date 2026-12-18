@@ -74,6 +74,8 @@ def test_install_each_package(workspace_venv):
         # Packages must come from the venv, not from the checkout.
         for bin_dir, module in (
             (server, "teamup_server"),
+            (server, "teamup_core"),
+            (client, "teamup_core"),
             (client, "teamup_client"),
             (mcp, "teamup_mcp"),
             (workspace_venv, "teamup_server"),

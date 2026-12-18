@@ -6,6 +6,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
+    "teamup_core": ROOT / "client/shared/core/src/teamup_core",
     "teamup_server": ROOT / "server/src/teamup_server",
     "teamup_client": ROOT / "client/shared/src/teamup_client",
     "teamup_harnesses": ROOT / "client/shared/harnesses/teamup_harnesses",
@@ -29,6 +30,42 @@ def imports(path, package_root):
             yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
+def allowed_core_import(package, path, imported):
+    if package == "teamup_client":
+        relative = path.relative_to(PACKAGES[package])
+        return "providers" not in relative.parts and imported in {
+            "teamup_core.Collaboration", "teamup_core.CollaborationError",
+            "teamup_core.LivenessPolicy",
+        }
+    if package == "teamup_server" and path.parent == PACKAGES[package] and path.stem in {
+        "collaboration", "liveness", "ops_metrics", "reconciliation_ledger",
+    }:
+        facade = f"teamup_core.{path.stem}"
+        if imported == facade:
+            return True
+        name = imported.removeprefix(facade + ".")
+        return name != imported and name.isidentifier() and not name.startswith("_")
+    return False
+
+
+def test_native_facade_reexports_the_shared_authority():
+    from teamup_core import Collaboration, CollaborationError
+    from teamup_server import collaboration as native
+
+    assert native.Collaboration is Collaboration
+    assert native.CollaborationError is CollaborationError
+
+
+def test_core_imports_require_public_host_boundaries():
+    client = PACKAGES["teamup_client"]
+    facade = PACKAGES["teamup_server"] / "collaboration.py"
+    public = "teamup_core.Collaboration"
+    assert allowed_core_import("teamup_client", client / "main.py", public)
+    assert not allowed_core_import("teamup_client", client / "providers/native.py", public)
+    assert not allowed_core_import("teamup_client", client / "main.py", "teamup_core._room_changes")
+    assert not allowed_core_import("teamup_server", facade, "teamup_core.collaboration._SCHEMA")
+
+
 def test_production_imports_follow_published_package_boundaries():
     for package, directory in PACKAGES.items():
         files = list(directory.rglob("*.py"))
@@ -38,7 +75,8 @@ def test_production_imports_follow_published_package_boundaries():
                 target, _, _ = imported.partition(".")
                 if target in PACKAGES and target != package:
                     allowed = (
-                        (
+                        (target == "teamup_core" and allowed_core_import(package, path, imported))
+                        or (
                             package == "teamup_mcp"
                             and (
                                 imported == "teamup_client.ipc"
@@ -60,15 +98,13 @@ def test_production_imports_follow_published_package_boundaries():
                     )
                     assert allowed, (path, imported)
                 if target == "sqlite3" and package == "teamup_server":
-                    assert (
-                        path.stem in {"collaboration", "_room_changes"}
-                        or "collaboration" in path.parts
-                        or path.parent == directory / "maintenance_notices"
-                    ), path
-                if imported == "teamup_server._room_changes" or imported.startswith(
-                    "teamup_server._room_changes."
+                    assert path.parent == directory / "maintenance_notices", path
+                if target == "sqlite3" and package == "teamup_core":
+                    assert path.stem in {"collaboration", "_room_changes"}, path
+                if imported == "teamup_core._room_changes" or imported.startswith(
+                    "teamup_core._room_changes."
                 ):
-                    assert package == "teamup_server" and path.stem == "collaboration", (
+                    assert package == "teamup_core" and path.stem == "collaboration", (
                         path,
                         imported,
                     )

@@ -29,6 +29,8 @@ from test_loop import (
     wait_for,
 )
 
+from tests._source import SERVER_PYTHONPATH
+
 CADDY = os.environ.get("TEAMUP_CADDY_BIN") or shutil.which("caddy")
 
 pytestmark = pytest.mark.skipif(
@@ -158,7 +160,7 @@ def create_account(database, username, password):
         ],
         password,
         prompts=2,
-        env={"PYTHONPATH": str(ROOT / "server/src")},
+        env={"PYTHONPATH": SERVER_PYTHONPATH},
     )
 
 

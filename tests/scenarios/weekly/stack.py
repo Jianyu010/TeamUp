@@ -23,7 +23,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
 
-from tests._source import CLIENT_PYTHONPATH, CLIENT_SOURCES
+from tests._source import CLIENT_PYTHONPATH, CLIENT_SOURCES, SERVER_SOURCES
 from tests.scenarios._leadership import accounts_cli
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -436,7 +436,7 @@ class Stack:
         keys = {name: dev.enrollment_key for name, dev in self.developers.items()}
         self.server = Daemon(
             "teamup_server.main",
-            ("server/src",),
+            SERVER_SOURCES,
             ["--db", self.root / "server.db", "--port", self.port],
             self.root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},

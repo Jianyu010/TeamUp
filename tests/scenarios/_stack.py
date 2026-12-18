@@ -26,11 +26,12 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tests._source import CLIENT_SOURCES, ROOT
+from tests._source import CLIENT_SOURCES, ROOT, SERVER_SOURCES
 
 CLIENT_PACKAGE = "client/shared"
+CORE_PACKAGE = "client/shared/core"
 SOURCES = {
-    "server": ("teamup_server.main", ("server/src",)),
+    "server": ("teamup_server.main", SERVER_SOURCES),
     "client": ("teamup_client.main", CLIENT_SOURCES),
     "mcp": ("teamup_mcp.main", ("plugin/mcp/src", f"{CLIENT_PACKAGE}/src")),
 }
@@ -136,7 +137,7 @@ def pip_install(venv, requirements, *options):
     assert installed.returncode == 0, installed.stderr[-1500:]
 
 
-def build_wheels(out_dir, packages=("server", CLIENT_PACKAGE, "plugin/mcp")):
+def build_wheels(out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")):
     """Build one wheel per package directory; return {package: wheel path}."""
     out_dir = Path(out_dir)
     wheels = {}
@@ -162,7 +163,8 @@ def install_venv(venv, packages):
     Returns the venv's bin directory.
     """
     create_venv(venv)
-    pip_install(venv, [ROOT / package for package in packages])
+    # A workspace source would silently install editable copies from the checkout.
+    pip_install(venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources")
     return Path(venv) / "bin"
 
 

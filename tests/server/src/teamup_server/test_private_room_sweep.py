@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from secrets import token_urlsafe
 
-from teamup_server.collaboration import Collaboration
+from teamup_core.collaboration import Collaboration
 
 
 class _Clock:

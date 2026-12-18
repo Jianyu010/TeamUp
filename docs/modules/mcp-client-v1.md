@@ -109,7 +109,7 @@ The Client owner can use `console_open` with the owner credential to attach the 
 | `teamup_release_wake` | `release_wake` | None | `{member_id,wake_connected:false,binding_epoch}`. Disconnects automatic wake delivery for the bound session while keeping its membership binding; incoming pings stay queued in TeamUp. |
 | `teamup_connect_wake` | `connect_wake` | None | `{member_id,wake_connected:true,binding_epoch,wake_readiness}`. Reconnects automatic wake delivery for the bound session and drains queued pings after verification. It only sets the binding's wake flag: it never grants room wake permission or attaches a harness. `wake_readiness` reports whether a mention can actually start a turn and, when it cannot, names the blocker; see [Wake readiness](#wake-readiness). |
 | None (MCP plugin calls this on startup) | `attach` | `address`, `token` | `{"attached":true}`. The connection stays open, as described below. |
-| None (internal to the MCP plugin) | `mention_status` | `{}` | `{"unread_mentions":0}`, the count of undelivered `mention` notifications for this binding. It adds `unread_room_notices` when undelivered room control notices exist. |
+| None (internal to the MCP plugin) | `mention_status` | `{}` | `{"unread_mentions":0}`, the count of undelivered `mention` notifications for this binding. It adds `unread_room_notices` for undelivered room controls and `unread_dms` for unseen DM notices when positive. |
 
 `teamup_send_message` and `send_message` both accept the optional ordered array `mention_member_ids` with 1–16 distinct UUIDs. The legacy scalar still works. See the [Client–Server v1 contract for multiple recipients](client-server-v1.md#multiple-explicit-recipients-for-room-messages-45) for validation, order, retry comparison, and error codes. MCP and the Client preserve the order of recipients, the stable retry key, and the Message returned by the Server. Each recipient uses the existing four-field mention Notice and their current wake permissions.
 
@@ -128,7 +128,7 @@ The Client listens for SSE on behalf of registered bindings and fetches unacknow
 
 When an automatic inbox watcher gets a definitive rejection of its member credential or its previously confirmed identity, the shared Client increases that binding's retry delay from five seconds up to 60 seconds, with jitter on repeated attempts. The watcher can resume immediately when explicit registration succeeds. This policy changes only automatic watcher scheduling. The coordinator continues to reconcile confirmed retirement, enforce local approval, and authorize explicit MCP operations independently. Transport interruptions and the normal pending-retirement retry keep the short backoff.
 
-Typed `dm` notifications are available through `notifications`. They stay out of `mention_status` and do not change local session approval or permissions. DM desktop and harness delivery use a recipient-owned sender allowlist and retain a body-free local notice. See [Direct Messages](direct-messages.md#notifications-and-reconnection).
+Typed `dm` notifications are available through `notifications`. They do not change the room count, local session approval or permissions. DM desktop and harness delivery use a recipient-owned sender allowlist and retain a body-free local notice. See [Direct Messages](direct-messages.md#notifications-and-reconnection).
 
 `notifications` uses a stateless cursor shared by all notification types. Delivered `mention` rows and `dm` rows without a delivery state stay in the store after they are read or delivered. Both use the same cursor space ordered by ascending `event_id`, so the default first page of 50 may contain only old notifications. To check for new notices, keep paging whenever the response contains exactly `limit` rows. Use the last row's `event_id` as `after` in the next request and stop when a page contains fewer than `limit` rows. This reliably finds new `mention` and `dm` notices without other local state. Earlier notices remain available through the same cursor. `after` and `limit` use the values and validation described above, with the same parameters and ordering.
 
@@ -157,6 +157,10 @@ The Client alone writes the local delivery state for each `mention` notification
 - Notifications that predate the initial upgrade are marked as `shown`. The upgrade does not display them again, and they still count as undelivered.
 
 The MCP plugin calls `mention_status` after a successful tool call, except after a notification query or identity retirement. When undelivered `mention` or `room_left` notifications exist, it appends a line to the text content of the tool response and leaves the structured result intact. Undelivered room control notices add their own line. If the status call fails, the plugin omits the line. `dm` notifications do not count toward this total. Agents retrieve them through `teamup_notifications`.
+
+For private handoffs, the shared Client adds a separate `unread_dms` count for this binding to `mention_status`. It counts newly received DM notices until returned on a notification page. Returning a notice never cancels a queued wake or desktop alert. Pre-upgrade DM notices remain accessible without a burst of reminders. The MCP reminder includes only counts and instructions to check notifications and outstanding invitations.
+
+For a bound member, `binding_status` adds `dm_wake_policy` (`disabled` for an empty sender allowlist, otherwise `allowlist`) without identifying senders. This describes owner policy independently of room readiness and does not guarantee delivery. It also adds `pending_invitations`, the authenticated recipient's current count from `GET /invitations`, or null when unavailable. The MCP plugin directs recipients with pending invitations to `teamup_list_my_invitations`. Discovery does not join rooms. Older Clients may omit both fields. When awaiting invitations, check the listing even if room wake is ready.
 
 ### Room control notices
 
@@ -334,3 +338,12 @@ For an intentional wake reply on a transferred binding, `teamup_send_message` ca
 Use the same `teamup-mcp` process and tool catalog with every provider. A local owner can give the harness `TEAMUP_PROFILE` pointing to a private JSON file containing `socket_path` and `binding_key`, instead of setting those two values as environment variables. Reject mixed configuration. Only share this room-scoped installation grant with trusted local harnesses. Session metadata distinguishes agents under that grant. Existing native socket bindings never follow a desktop selection silently.
 
 The experimental `teamup_mcp.chat` entry point is retired. Move its callers to the standard launcher. Room IPC operations that may synchronize provider history allow up to 60 seconds for authorization, delivery and receipt reconciliation. When the provider accepts a message but history cannot confirm it, return `command_result_unavailable` with instructions to reuse the same ID. Retrying an ambiguous send requires the original request ID. See [room provider operations](communication.md#room-provider-operations).
+
+### Antigravity dedicated launch
+
+[Antigravity identity](antigravity-wake.md#conversation-identity-and-recovery-395)
+defines the explicit `--identity-source antigravity` launch. The plugin returns
+`invalid_request` on missing, malformed or conflicting identity and preserves
+`member_retired` with recovery guidance. A static binding with an undeclared
+harness cannot accept Antigravity session references (`unauthorized`).
+Installation approval, wake authorization and retirement policy remain unchanged.

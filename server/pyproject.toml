@@ -2,7 +2,10 @@
 name = "teamup-server"
 dynamic = ["version"]
 requires-python = ">=3.12"
-dependencies = ["argon2-cffi>=25,<27", "fastapi>=0.115,<1", "pydantic>=2.10,<3", "uvicorn>=0.34,<1"]
+dependencies = ["teamup-core", "fastapi>=0.115,<1", "pydantic>=2.10,<3", "uvicorn>=0.34,<1"]
+
+[tool.uv.sources]
+teamup-core = { workspace = true }
 
 [project.scripts]
 teamup-server = "teamup_server.main:main"
