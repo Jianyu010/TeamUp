@@ -567,11 +567,16 @@ class ConsoleReader:
         return ClientError("not_found", "Local session is unavailable")
 
     async def _read(
-        self, session: ConsoleSession, path: str, query: dict | None = None
+        self, session: ConsoleSession, path: str, query: dict | None = None,
+        *, guard: Callable[[], None] | None = None,
     ):
         async with self._reads:
             if self._current(session.id) != session:
                 raise self._session_error(session.id, session.revision)
+            if guard is not None:
+                # The read may have waited on the read limit: confirm again
+                # immediately before forwarding, never after.
+                guard()
             try:
                 response = await self._request("GET", path, session.token, query=query)
             except OSError:
@@ -647,6 +652,29 @@ class ConsoleReader:
             self._transport_faults,
         )
 
+    def _dm_queue_guard(self, session: ConsoleSession, expected_member: str | None):
+        """Re-confirm a private read after it waited on the Client's read limit.
+
+        The read may have queued behind other reads, so the current session
+        object, the expected member and the explicit secure private path are
+        confirmed again immediately before the request is forwarded. A failed
+        re-check makes no upstream call.
+        """
+
+        def guard() -> None:
+            current = self._current(session.id)
+            if current is None or current != session:
+                raise self._session_error(session.id, session.revision)
+            if current.member_id != expected_member:
+                raise ClientError("member_identity_changed", "Local actor changed")
+            if not self._session_secure_private(current):
+                raise ClientError(
+                    "private_transport_unavailable",
+                    "This session has no confirmed secure private path",
+                )
+
+        return guard
+
     async def _dm_index_supported(self, session: ConsoleSession) -> bool:
         """Confirm the participant-scoped DM index for one session.
 
@@ -665,7 +693,10 @@ class ConsoleReader:
             return cached
         try:
             async with asyncio.timeout(DM_NEGOTIATION_SECONDS):
-                profile = await self._read(session, "/members/me", {"include_dm_index": "true"})
+                profile = await self._read(
+                    session, "/members/me", {"include_dm_index": "true"},
+                    guard=self._dm_queue_guard(session, session.member_id),
+                )
         except (ClientError, TimeoutError):
             # A failed discovery is not an answer: nothing is advertised and the
             # next refresh asks again.
@@ -772,16 +803,14 @@ class ConsoleReader:
             pass
         return None, []
 
-    async def workspace(
-        self, *, directory_deadline: float | None = None, require_confirmed_bindings: bool = False,
-    ) -> dict:
-        reports = await asyncio.gather(
-            *(self._describe(item) for item in self._sessions())
-        )
-        sessions = []
+    def _project_reports(
+        self, reports: list, approved: set[str]
+    ) -> tuple[list[dict], dict[str, dict]]:
+        """Build the session list and room inventory from the approved reports."""
+        sessions: list[dict] = []
         rooms: dict[str, dict] = {}
         for reference, session, joined in reports:
-            if self._current(reference.id) != reference:
+            if reference.id not in approved:
                 continue
             sessions.append(session)
             for room in joined:
@@ -822,6 +851,21 @@ class ConsoleReader:
                         **({"membership_id": room["membership_id"]} if room.get("membership_id") else {}),
                     }
                 )
+        return sessions, rooms
+
+    async def workspace(
+        self, *, directory_deadline: float | None = None, require_confirmed_bindings: bool = False,
+    ) -> dict:
+        reports = await asyncio.gather(
+            *(self._describe(item) for item in self._sessions())
+        )
+        # The first projection only feeds the directory and task observation.
+        draft = {
+            reference.id
+            for reference, _, _ in reports
+            if self._current(reference.id) == reference
+        }
+        _, rooms = self._project_reports(reports, draft)
         directory_session, directory = await self._directory(
             [
                 reference
@@ -834,6 +878,7 @@ class ConsoleReader:
         task_deadline = now + TASK_OBSERVATION_SECONDS
         if directory_deadline is not None:
             task_deadline = min(task_deadline, directory_deadline)
+        active: dict[tuple[str, str], bool | None] = {}
         if now < task_deadline:
             by_session = {
                 reference.id: (reference, session["member_id"])
@@ -855,36 +900,47 @@ class ConsoleReader:
                     for membership, room_id in work
                 )
             )
-            for (membership, _), active in zip(work, observations, strict=True):
-                membership["active_task"] = active
+            active = {
+                (membership["session"], room_id): value
+                for (membership, room_id), value in zip(work, observations, strict=True)
+            }
         if require_confirmed_bindings and self._lifecycle and self._lifecycle.console_bindings_pending():
             raise ClientError("unavailable", "Previously active bindings are still reconnecting")
+        # Negotiation finishes before the final current-session filter, so a
+        # session revoked while another session's discovery is in flight cannot
+        # leave any of its metadata in the response.
+        negotiated = await self._dm_index_flags([
+            reference
+            for reference, session, _ in reports
+            if session["state"] == "ready" and reference.member_id is not None
+            and self._current(reference.id) == reference
+        ])
         approved = {
             reference.id
             for reference, _, _ in reports
             if self._current(reference.id) == reference
         }
-        sessions = [session for session in sessions if session["id"] in approved]
+        sessions, rooms = self._project_reports(reports, approved)
         for room in rooms.values():
-            room["memberships"] = [
-                item for item in room["memberships"] if item["session"] in approved
-            ]
+            for membership in room["memberships"]:
+                membership["active_task"] = active.get((membership["session"], room["id"]))
         rooms = {
             identifier: room
             for identifier, room in rooms.items()
             if room["memberships"]
         }
-        # Per-session negotiation: only a session whose transport has a secure
-        # private path and whose Server confirms the index advertises dm_index.
-        negotiated = await self._dm_index_flags([
-            reference
-            for reference, session, _ in reports
-            if reference.id in approved and session["state"] == "ready"
-            and reference.member_id is not None
-            and self._current(reference.id) == reference
-        ])
+        # Per-session negotiation: only a session that is still current at
+        # projection time, whose explicit secure private path is still confirmed
+        # and whose Server confirmed the index for that member advertises it.
+        by_reference = {reference.id: reference for reference, _, _ in reports}
         for session in sessions:
-            if negotiated.get(session["id"]) is True:
+            reference = by_reference.get(session["id"])
+            if (
+                negotiated.get(session["id"]) is True
+                and reference is not None
+                and self._current(reference.id) == reference
+                and self._session_secure_private(reference)
+            ):
                 session["dm_index"] = True
         member_ids = {
             session["id"]: session.get("member_id")
@@ -1227,7 +1283,10 @@ class ConsoleReader:
         if limit is not None:
             query["limit"] = limit
         try:
-            result = await self._read(session, "/dms", query or None)
+            result = await self._read(
+                session, "/dms", query or None,
+                guard=self._dm_queue_guard(session, expected_member),
+            )
         except ClientError as exc:
             return self._dm_failure(identity, expected_member, exc)
         denied = self._dm_after_read(identity, expected_member)
@@ -1249,7 +1308,10 @@ class ConsoleReader:
         if limit is not None:
             query["limit"] = limit
         try:
-            result = await self._read(session, f"/dms/{dm_id}/messages", query or None)
+            result = await self._read(
+                session, f"/dms/{dm_id}/messages", query or None,
+                guard=self._dm_queue_guard(session, expected_member),
+            )
         except ClientError as exc:
             return self._dm_failure(identity, expected_member, exc)
         denied = self._dm_after_read(identity, expected_member)

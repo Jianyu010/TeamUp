@@ -2589,3 +2589,186 @@ def test_desktop_read_never_saves_or_serves_a_dm_page(tmp_path):
             ) == {"state": "unavailable"}
 
     asyncio.run(scenario())
+
+
+SHARED_ROOM = "3a1b2c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+
+
+class RaceUpstream:
+    """Two joined sessions; the second session's discovery can be held open."""
+
+    def __init__(self):
+        self.calls = []
+        self.probe_started = asyncio.Event()
+        self.release_probe = asyncio.Event()
+
+    async def __call__(self, method, path, token, *, query=None):
+        self.calls.append((method, path, token, query))
+        if path == "/members/me":
+            profile = {
+                "member_id": BACKEND if token == "backend-secret" else REVIEWER,
+                "role_description": "Member",
+            }
+            if query == {"include_dm_index": "true"}:
+                if token == "reviewer-secret":
+                    self.probe_started.set()
+                    await asyncio.wait_for(self.release_probe.wait(), 5)
+                profile["dm_index"] = True
+            return profile
+        if path == "/rooms":
+            joined = {
+                "backend-secret": [
+                    {
+                        "room_id": ROOM, "name": "Compatibility", "acked_board_version": 2,
+                        "current_board_version": 2, "latest_message_id": 99,
+                    },
+                    {
+                        "room_id": SHARED_ROOM, "name": "Shared", "acked_board_version": 2,
+                        "current_board_version": 2, "latest_message_id": 50,
+                    },
+                ],
+                "reviewer-secret": [
+                    {
+                        "room_id": SHARED_ROOM, "name": "Shared", "acked_board_version": 2,
+                        "current_board_version": 2, "latest_message_id": 7,
+                    },
+                ],
+            }[token]
+            return {"rooms": joined}
+        if path == "/room-directory":
+            raise ClientError("not_found", "Directory is unavailable on this Server")
+        if path in (f"/rooms/{ROOM}/tasks", f"/rooms/{SHARED_ROOM}/tasks"):
+            return {"tasks": [], "next_after": None}
+        raise AssertionError(path)
+
+    def probes(self):
+        return [call for call in self.calls if call[1] == "/members/me" and call[3] is not None]
+
+
+def test_workspace_drops_a_session_revoked_while_another_discovery_is_in_flight():
+    async def scenario():
+        upstream = RaceUpstream()
+        active = list(dm_sessions())
+        reader = ConsoleReader(lambda: tuple(active), upstream, secure_private=lambda identity: True)
+        pending = asyncio.create_task(reader.workspace())
+        # B's discovery is outstanding; A is revoked while it waits.
+        await asyncio.wait_for(upstream.probe_started.wait(), 5)
+        active[:] = [session for session in active if session.id != "primary"]
+        upstream.release_probe.set()
+        snapshot = await asyncio.wait_for(pending, 5)
+
+        by_id = {session["id"]: session for session in snapshot["sessions"]}
+        assert set(by_id) == {"review"}
+        assert by_id["review"]["dm_index"] is True
+        # No membership, room row or member mapping of the revoked session.
+        assert {room["id"] for room in snapshot["rooms"]} == {SHARED_ROOM}
+        shared = snapshot["rooms"][0]
+        assert [membership["session"] for membership in shared["memberships"]] == ["review"]
+        # The room metadata the revoked session sourced is gone as well.
+        assert shared["latest_message_id"] == "7"
+        assert set(reader._room_memberships) == {SHARED_ROOM}
+        assert set(reader._room_memberships[SHARED_ROOM]) == {"review"}
+        assert BACKEND not in {
+            mapping[3]
+            for room in reader._room_memberships.values()
+            for mapping in room.values()
+        }
+        # Its own discovery answer never reaches the response.
+        assert [call[2] for call in upstream.probes()] == ["backend-secret", "reviewer-secret"]
+
+    asyncio.run(scenario())
+
+
+def test_workspace_rechecks_the_secure_path_at_projection():
+    async def scenario():
+        upstream = RaceUpstream()
+        secure = {"primary": True, "review": True}
+        reader = ConsoleReader(
+            dm_sessions, upstream, secure_private=lambda identity: secure[identity],
+        )
+        pending = asyncio.create_task(reader.workspace())
+        await asyncio.wait_for(upstream.probe_started.wait(), 5)
+        # The private path of a still-approved session is revoked in flight.
+        secure["primary"] = False
+        upstream.release_probe.set()
+        snapshot = await asyncio.wait_for(pending, 5)
+        by_id = {session["id"]: session for session in snapshot["sessions"]}
+        assert set(by_id) == {"primary", "review"}
+        assert "dm_index" not in by_id["primary"]
+        assert by_id["review"]["dm_index"] is True
+
+    asyncio.run(scenario())
+
+
+def test_queued_dm_reads_recheck_the_secure_path_before_forwarding():
+    async def scenario():
+        upstream = ConsoleDmUpstream()
+        secure = {"value": True}
+        resolved = []
+
+        def resolver(identity):
+            resolved.append(identity)
+            return secure["value"]
+
+        reader = ConsoleReader(dm_sessions, upstream, secure_private=resolver)
+        reader._reads = asyncio.Semaphore(1)
+        await reader._reads.acquire()
+        session = dm_sessions()[0]
+        pending = [
+            asyncio.create_task(reader.list_direct_messages("primary", BACKEND)),
+            asyncio.create_task(reader.direct_message_transcript("primary", DM, BACKEND)),
+            asyncio.create_task(reader.list_direct_messages("primary", BACKEND, after=DM, limit=1)),
+            asyncio.create_task(reader._dm_index_supported(session)),
+        ]
+        for _ in range(10):
+            await asyncio.sleep(0)
+        # Every read passed its pre-read check and now waits on the read limit.
+        assert len(resolved) == 4
+        secure["value"] = False
+        reader._reads.release()
+        results = await asyncio.gather(*pending)
+
+        assert results == [
+            {"state": "private_transport_unavailable"},
+            {"state": "private_transport_unavailable"},
+            {"state": "private_transport_unavailable"},
+            False,
+        ]
+        assert upstream.calls == []
+        # A failed probe is not remembered.
+        assert reader._dm_capabilities == {}
+
+    asyncio.run(scenario())
+
+
+def test_queued_dm_reads_recheck_the_expected_member_before_forwarding():
+    async def scenario():
+        upstream = ConsoleDmUpstream()
+        active = list(dm_sessions())
+        reader = ConsoleReader(lambda: tuple(active), upstream, secure_private=lambda identity: True)
+        reader._reads = asyncio.Semaphore(1)
+        await reader._reads.acquire()
+        session = active[0]
+        pending = [
+            asyncio.create_task(reader.list_direct_messages("primary", BACKEND)),
+            asyncio.create_task(reader.direct_message_transcript("primary", DM, BACKEND)),
+            asyncio.create_task(reader.direct_message_transcript("primary", DM, BACKEND, after=40, limit=50)),
+            asyncio.create_task(reader._dm_index_supported(session)),
+        ]
+        for _ in range(10):
+            await asyncio.sleep(0)
+        # The session rebinds to another member while the reads wait.
+        active[0] = ConsoleSession("primary", "codex", "api", "rotated", 2, REVIEWER)
+        reader._reads.release()
+        results = await asyncio.gather(*pending)
+
+        assert results == [
+            {"state": "member_identity_changed"},
+            {"state": "member_identity_changed"},
+            {"state": "member_identity_changed"},
+            False,
+        ]
+        assert upstream.calls == []
+        assert reader._dm_capabilities == {}
+
+    asyncio.run(scenario())

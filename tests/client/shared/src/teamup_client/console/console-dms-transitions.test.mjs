@@ -329,3 +329,22 @@ test("a search change while the DM page is open clears the transcript and module
     assertNoVisiblePrivateData(harness, "search on the DM page");
     await assertModuleStateEmpty(harness, answersByPath, "search on the DM page");
 })(), "a search change while the DM page is open clears the transcript and module state"));
+
+test("a session removed from the workspace clears the DM transcript and module state", async () => within((async () => {
+  installDom();
+  const answersByPath = {workspace: liveWorkspace, dm: DM};
+  const harness = await loadConsole(answers(answersByPath));
+  await harness.refresh();
+  await flush();
+  await openTranscript(harness);
+
+  // The session is revoked while the view is open: the next inventory has no
+  // entry for it and no negotiated index.
+  answersByPath.workspace = () => ({sessions: [], rooms: [], directory_available: false});
+  await harness.refresh();
+  await flush();
+  assertNoVisiblePrivateData(harness, "revoked session");
+  assert.equal(harness.state.focused, null, "the revoked session keeps no focus");
+  assert.equal(harness.get("dm-nav").hidden, true, "a revoked session offers no DM entry");
+  await assertModuleStateEmpty(harness, answersByPath, "revoked session");
+})(), "a session removed from the workspace clears the DM transcript and module state"));
