@@ -136,3 +136,55 @@ def test_failed_persistence_leaves_mention_available_on_reconnect():
         "persisted",
         ("POST", "/inbox/7/ack"),
     ]
+
+
+def test_arrival_kind_negotiation_and_persist_before_ack():
+    event = {
+        "kind": "member_joined", "event_id": 7, "member_id": AUTHOR, "room_id": ROOM,
+        "recipient_membership_id": "f" * 32, "role_description": "X" * 200,
+    }
+    for drops in (1, 2):
+        request = AsyncMock(side_effect=[
+            *[ClientError("invalid_request", "Unsupported kind") for _ in range(drops)],
+            {"events": []}, {"events": []},
+        ])
+        inbox = NativeInbox(request, "bound")
+        asyncio.run(inbox.read_changes(None))
+        asyncio.run(inbox.read_changes(None))
+        kinds = [call.kwargs["query"]["kinds"] for call in request.await_args_list]
+        expected = ["message,mention,dm,room_left,member_joined",
+                    "message,mention,dm,room_left", "message,mention,dm"]
+        assert kinds == expected[:drops + 1] + [expected[drops]]
+    request = AsyncMock(side_effect=ClientError("unauthorized", "Denied"))
+    with pytest.raises(ClientError):
+        asyncio.run(NativeInbox(request, "bound").read_changes(None))
+    assert request.await_count == 1
+
+    actions = []
+
+    async def request_event(method, path, token, **kwargs):
+        actions.append(path)
+        return {"events": [event]}
+
+    def record(scope, generation, notice):
+        assert generation == event["recipient_membership_id"]
+        assert notice == {k: v for k, v in event.items() if k != "recipient_membership_id"}
+        if len(actions) == 1:
+            raise OSError("storage unavailable")
+        actions.append("persisted")
+
+    watcher = InboxWatcher(None, SimpleNamespace(record_arrival=record), None, None, None)
+
+    async def drain():
+        await watcher._drain(
+            NativeInbox(request_event, "bound"), SimpleNamespace(scope="one"), None, None
+        )
+
+    with pytest.raises(OSError):
+        asyncio.run(drain())
+    asyncio.run(drain())
+    assert actions == ["/inbox", "/inbox", "persisted", "/inbox/7/ack"]
+    event["recipient_membership_id"] = None
+    with pytest.raises(ClientError):
+        asyncio.run(drain())
+    assert actions[-1] == "/inbox"

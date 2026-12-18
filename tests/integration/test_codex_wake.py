@@ -269,7 +269,7 @@ async def run_codex_wake(root, port):
             one = await mention(reviewer, "ping-1", "Please review PR 15")
             await until(lambda: b.harness_states().get(one["message_id"]) == {"in_flight"})
             first_page = await call(codex_mcp, first, "notifications")
-            assert any(n["message_id"] == one["message_id"] for n in first_page["notifications"])
+            assert any(n.get("message_id") == one["message_id"] for n in first_page["notifications"])
             await ipc_call(
                 b.socket_path, b.install_key, "turn_settled", {"outcome": "completed"},
                 session={"kind": "codex", "id": first},
@@ -292,7 +292,7 @@ async def run_codex_wake(root, port):
             for thread in (first, second):
                 notices = await call(codex_mcp, thread, "notifications")
                 received = [
-                    n for n in notices["notifications"] if n["message_id"] == two["message_id"]
+                    n for n in notices["notifications"] if n.get("message_id") == two["message_id"]
                 ]
                 assert len(received) == 1
                 assert set(received[0]) == {"event_id", "room_id", "message_id", "sender_member_id"}

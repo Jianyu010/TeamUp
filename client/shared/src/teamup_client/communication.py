@@ -22,12 +22,13 @@ class MessageSender[Receipt](Protocol):
 @dataclass(frozen=True)
 class Change[Id]:
     event_id: Id
-    kind: Literal["message", "mention", "dm", "room_left"]
+    kind: Literal["message", "mention", "dm", "room_left", "member_joined"]
     conversation: str | None
     message_id: Id | None = None
     author: str | None = None
     text: str = field(default="", repr=False)
     system: bool = False
+    recipient_membership_id: str | None = None
 
 
 @dataclass(frozen=True)

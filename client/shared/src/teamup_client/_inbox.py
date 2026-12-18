@@ -168,7 +168,14 @@ class InboxWatcher:
                 if ordinary:
                     await inbox.acknowledge(ordinary)
                     ordinary = []
-                if event.kind == "room_left":
+                if event.kind == "member_joined":
+                    self._notices.record_arrival(
+                        session.scope, event.recipient_membership_id,
+                        {"event_id": event.event_id, "kind": event.kind,
+                         "room_id": event.conversation, "member_id": event.author,
+                         "role_description": event.text},
+                    )
+                elif event.kind == "room_left":
                     if self.record_departure(session.scope, event.event_id, event.conversation):
                         room_changed(event.conversation, departed=True)
                 else:

@@ -193,6 +193,7 @@ def test_client_binding_and_queue_tables_belong_to_the_notice_store():
     tables = {
         "codex_attempt_numbers", "codex_dispatch_slots", "member_canonical_scopes",
         "member_wake_permissions", "pending_member_binds", "session_member_bindings",
+        "room_arrival_notices",
     }
     for path in directory.rglob("*.py"):
         if path.stem == "_notices":

@@ -1487,3 +1487,92 @@ def test_one_shot_keeps_each_room_board_and_global_order(monkeypatch, tmp_path):
             assert 'Room board v9:' in text and 'other-rules' in text and 'other-protocol' in text
             assert text.count('Room board v1:') == 2
     asyncio.run(run())
+
+
+def test_arrivals_reauthorize_board_and_generation_without_losing_cursor(tmp_path):
+    async def run():
+        generation = "a" * 32
+        row = {
+            "event_id": 1, "kind": "member_joined", "room_id": ROOM,
+            "member_id": SENDER, "role_description": "Peer",
+        }
+        room = {
+            "room_id": ROOM, "membership_id": generation, "arrival_readable": True,
+            "acked_board_version": 1, "current_board_version": 1,
+        }
+        online = False
+
+        async def request(method, path, token, *, query):
+            assert (method, path, token, query) == ("GET", "/rooms", "token", {"include_membership": "true"})
+            if not online:
+                raise ClientError("unavailable", "offline")
+            return {"rooms": [room]}
+
+        path = tmp_path / "notices"
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            store.record_arrival("scope", generation, row)
+            store.record_arrival("scope", generation, row)
+            store.record_departure("scope", 2, ROOM)
+            rig = Rig(store, server=SimpleNamespace(request=request))
+            permitted = await rig.manager.readable_arrivals(rig.session)
+            assert not permitted
+            assert rig.manager.unread_status("scope", permitted).get("unread_room_notices", 0) == 0
+            page = rig.manager.read_notifications(rig.session, 0, 1, arrivals=permitted)
+            assert [item["event_id"] for item in page["notifications"]] == [2]
+
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, server=SimpleNamespace(request=request))
+            manager, session = rig.manager, rig.session
+            online = True
+            room["current_board_version"] = 2
+            assert not await manager.readable_arrivals(session)
+            room["acked_board_version"] = 2
+            room["arrival_readable"] = False
+            assert not await manager.readable_arrivals(session)
+            room["arrival_readable"] = True
+            allowed = await manager.readable_arrivals(session)
+            assert manager.unread_status("scope", allowed)["unread_room_notices"] == 1
+            filtered = manager.read_notifications(session, 2, 10, rooms=frozenset(), arrivals=allowed)
+            assert filtered["notifications"] == []
+            assert manager.read_notifications(session, 2, 10, arrivals=allowed)["notifications"] == [row]
+            assert manager.read_notifications(session, 2, 10, arrivals=allowed)["notifications"] == []
+            assert manager.unread_status("scope", allowed) == {"unread_mentions": 0}
+            assert store.next_pending("scope") is None
+            room["membership_id"] = "b" * 32
+            assert not await manager.readable_arrivals(session)
+            assert not store.arrival_generations("scope", unread_only=False)
+
+    asyncio.run(run())
+
+
+def test_arrivals_withheld_during_rebind_or_ambiguous_membership(tmp_path):
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "arrivals")) as db:
+            store = NoticeStore(db)
+            store.record_arrival(
+                "scope", "a" * 32,
+                {"kind": "member_joined", "room_id": ROOM, "event_id": 4,
+                     "member_id": SENDER, "role_description": "Tester"},
+            )
+            view = BindingView()
+            fits = {"room_id": ROOM, "membership_id": "a" * 32, "arrival_readable": True,
+                        "acked_board_version": 1, "current_board_version": 1}
+            changed = False
+
+            async def request(*args, **kwargs):
+                if changed:
+                    view.target = replace(view.target, revision=view.target.revision + 1)
+                    return {"rooms": []}
+                return {"rooms": [fits, fits | {"membership_id": "b" * 32}]}
+
+            rig = Rig(store, server=SimpleNamespace(request=request), view=view)
+            assert not await rig.manager.readable_arrivals(rig.session)
+            changed = True
+            with pytest.raises(ClientError) as failure:
+                await rig.manager.readable_arrivals(rig.session)
+            assert failure.value.code == "binding_changed"
+            assert store.arrival_generations("scope", unread_only=False) == {(ROOM, "a" * 32)}
+
+    asyncio.run(run())

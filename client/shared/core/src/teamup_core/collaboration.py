@@ -1403,6 +1403,54 @@ def _has_room_leadership(
     return privileged is not None and member_id == privileged
 
 
+_ARRIVAL_READABLE = """
+    r.archived_at IS NULL AND rm.acked_board_version = r.version
+    AND NOT EXISTS (SELECT 1 FROM child_rooms AS child WHERE child.room_id = r.room_id
+                    AND child.expires_us <= teamup_now_us())
+    AND (r.visibility != 'private' OR r.leadership_grace_deadline_us IS NULL
+         OR r.leadership_grace_deadline_us > teamup_now_us())
+"""
+
+_READABLE_ARRIVAL = f"""
+    FROM member_joined_events AS e
+    JOIN room_members AS rm ON rm.room_id = e.room_id
+        AND rm.member_id = e.recipient_member_id
+        AND rm.membership_id = e.recipient_membership_id
+    JOIN rooms AS r ON r.room_id = e.room_id
+    WHERE e.recipient_member_id = ? AND {_ARRIVAL_READABLE}
+"""
+
+
+def _record_arrivals(connection: sqlite3.Connection, room_id: str, member_id: str) -> set[str]:
+    """Fan out only in the transaction that created a membership."""
+    recipients = connection.execute(
+        """
+        SELECT rm.member_id, rm.membership_id, joined.membership_id AS generation,
+               entrant.role_description
+        FROM room_members AS rm JOIN members AS m USING (member_id)
+        JOIN room_members AS joined ON joined.room_id = rm.room_id AND joined.member_id = ?
+        JOIN members AS entrant ON entrant.member_id = joined.member_id
+        LEFT JOIN accounts AS a ON a.owner_id = m.owner_id
+        WHERE rm.room_id = ? AND rm.member_id != joined.member_id
+            AND m.retired = 0 AND COALESCE(a.disabled, 0) = 0
+            AND NOT EXISTS (SELECT 1 FROM revoked_accounts WHERE owner_id = m.owner_id)
+        """,
+        (member_id, room_id),
+    ).fetchall()
+    for row in recipients:
+        connection.execute(
+            """
+            INSERT INTO member_joined_events (
+                event_id, recipient_member_id, recipient_membership_id, room_id,
+                member_id, joining_membership_id, role_description
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (_next_id(connection, "event_id"), row["member_id"], row["membership_id"],
+             room_id, member_id, row["generation"], row["role_description"]),
+        )
+    return {row["member_id"] for row in recipients}
+
+
 def _active_room_member(connection: sqlite3.Connection, room_id: str, member_id: str) -> bool:
     return (
         connection.execute(
@@ -2401,6 +2449,30 @@ class Collaboration:
                 END
                 """
             )
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS member_joined_events (
+                    event_id INTEGER PRIMARY KEY,
+                    recipient_member_id TEXT NOT NULL,
+                    recipient_membership_id TEXT NOT NULL,
+                    room_id TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    joining_membership_id TEXT NOT NULL,
+                    role_description TEXT NOT NULL,
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(recipient_member_id, room_id, joining_membership_id)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS pending_arrivals
+                ON member_joined_events(recipient_member_id, event_id) WHERE acknowledged = 0
+            """)
+            connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS arrivals_end_with_membership
+                AFTER DELETE ON room_members BEGIN
+                    DELETE FROM member_joined_events WHERE room_id = OLD.room_id
+                      AND recipient_member_id = OLD.member_id;
+                END
+            """)
             self._liveness.initialize(connection)
             if not _has_table(connection, "room_leadership"):
                 self._migrate_room_leadership(connection)
@@ -7447,6 +7519,7 @@ class Collaboration:
                     """,
                     (room_id, member_id, room_id, membership_id),
                 )
+                notified.update(_record_arrivals(connection, room_id, member_id))
                 _record_activity(connection, room_id, "member_joined", member_id, _rfc3339(now_dt))
                 self._log_room_event(
                     connection,
@@ -7631,6 +7704,7 @@ class Collaboration:
                 self._add_room_joined_notice(connection, member_id, room_id, consumed_invitation_id)
                 notified.add(member_id)
             if joined.rowcount:
+                notified.update(_record_arrivals(connection, room_id, member_id))
                 connection.execute(
                     "UPDATE room_leadership SET next_check_at = ? WHERE room_id = ? AND leader_member_id IS NULL",
                     (now_us, room_id),
@@ -7803,8 +7877,8 @@ class Collaboration:
         with self._transaction() as connection:
             member = _member(connection, token)
             rows = connection.execute(
-                """
-                SELECT r.room_id, r.name, r.version AS current_board_version,
+                f"""
+                SELECT ({_ARRIVAL_READABLE}) AS arrival_readable, r.room_id, r.name, r.version AS current_board_version,
                     rm.acked_board_version, rm.membership_id, l.leader_member_id, l.leadership_epoch, (
                         SELECT MAX(m.message_id) FROM messages AS m
                         WHERE m.room_id = r.room_id
@@ -7821,6 +7895,7 @@ class Collaboration:
             for room in rooms:
                 room["leadership"] = _leadership_projection(connection, room["room_id"], now)
                 if include_membership:
+                    room["arrival_readable"] = bool(room["arrival_readable"])
                     room.update(_child_metadata(_child_row(connection, room["room_id"])))
                     room["can_remove_members"] = _has_room_leadership(
                         connection, room["room_id"], member["member_id"], now
@@ -7829,7 +7904,7 @@ class Collaboration:
                         connection, room["room_id"], member["member_id"]
                     )
                 else:
-                    for field in ("membership_id", "leader_member_id", "leadership_epoch"):
+                    for field in ("membership_id", "leader_member_id", "leadership_epoch", "arrival_readable"):
                         room.pop(field)
             return rooms
 
@@ -8385,6 +8460,7 @@ class Collaboration:
                 room_id,
             ),
         ).fetchone()
+        connection.execute("DELETE FROM member_joined_events WHERE room_id = ?", (room_id,))
         connection.execute(
             "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
             "AND message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
@@ -9622,6 +9698,11 @@ class Collaboration:
                 f"SELECT 1 {_INBOX} AND m.room_id = ? LIMIT 1",
                 (member_id, 0, room_id),
             ).fetchone()
+            if revealed is None:
+                revealed = connection.execute(
+                    f"SELECT 1 {_READABLE_ARRIVAL} AND e.room_id = ? AND e.acknowledged = 0 LIMIT 1",
+                    (member_id, room_id),
+                ).fetchone()
         if revealed:
             self._notify((member_id,))
 
@@ -11049,7 +11130,15 @@ class Collaboration:
                     (member_id, min(after, _SQLITE_MAX_ID), limit),
                 ):
                     events.append({"kind": "room_left", **dict(departure)})
-                events.sort(key=lambda event: event["event_id"])
+            if "member_joined" in kind_filter:
+                arrivals = connection.execute(
+                    "SELECT e.event_id, e.room_id, e.member_id, e.role_description, "
+                    "e.recipient_membership_id " + _READABLE_ARRIVAL
+                    + " AND e.event_id > ? AND e.acknowledged = 0 ORDER BY e.event_id LIMIT ?",
+                    (member_id, min(after, _SQLITE_MAX_ID), limit),
+                )
+                events.extend({"kind": "member_joined", **dict(row)} for row in arrivals)
+            events.sort(key=lambda event: event["event_id"])
             return events[:limit]
 
     def acknowledge_event(self, token: str, event_id: int) -> None:
@@ -11316,7 +11405,13 @@ class Collaboration:
                 (event_id, member_id),
             )
             if not departure.rowcount:
-                raise CollaborationError("not_found")
+                arrival = connection.execute(
+                    "UPDATE member_joined_events SET acknowledged = 1 WHERE event_id IN ("
+                    "SELECT e.event_id " + _READABLE_ARRIVAL + " AND e.event_id = ?)",
+                    (member_id, event_id),
+                )
+                if not arrival.rowcount:
+                    raise CollaborationError("not_found")
             return False
         if event["dm_id"] is None:
             room = _room_member(connection, event["room_id"], member_id)

@@ -489,6 +489,7 @@ def test_inbox_kinds_validate_subsets_and_keep_legacy_paging(tmp_path):
             "messages": [plain, at]
         }
 
+        assert dm_events(client, "target", kinds="message,mention,dm,member_joined") == events
         for kinds in (
             "",
             "dmx",
@@ -499,7 +500,7 @@ def test_inbox_kinds_validate_subsets_and_keep_legacy_paging(tmp_path):
             "message, dm",
             "DM",
             "message;mention",
-            "message,mention,dm,member_joined",
+            "message,mention,dm,invalid_kind",
         ):
             error(
                 get(client, "target", f"/inbox?kinds={quote(kinds)}"),
