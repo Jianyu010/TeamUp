@@ -191,3 +191,66 @@ def test_shared_instance_serializes_threads(tmp_path):
         receipts = list(pool.map(compete_in_thread, range(4)))
     assert sorted(e.seq for e in receipts) == [1, 2, 3, 4]
     assert sorted(receipts, key=lambda e: e.seq) == read(path)
+
+
+@pytest.mark.parametrize(("payload", "timestamp"), [
+    ({"item": "sensitive-value"}, 123),
+    (["sensitive-value"], "now"),
+    ({"nested": [{2: "sensitive-value", 10: "other"}]}, "now"),
+    ({"nested": {1: "sensitive-value"}}, "now"),
+    ({"nested": ("sensitive-value",)}, "now"),
+    ({"sensitive-value": float("nan")}, "now"),
+    ({"sensitive-value": float("inf")}, "now"),
+    ({"sensitive-value": object()}, "now"),
+])
+def test_invalid_append_preserves_prefix_and_sequence(tmp_path, payload, timestamp):
+    path = tmp_path / "ledger"
+    writer = ReconciliationLedger(path, "pilot")
+    first = append(writer, 1)
+    prefix = path.read_bytes()
+    with pytest.raises(ValueError) as failure:
+        writer.append("membership_revoked", payload, timestamp)
+    assert "sensitive-value" not in str(failure.value)
+    assert path.read_bytes() == prefix
+    second = append(writer, 2)
+    assert second.seq == 2
+    assert read(path) == [first, second]
+
+
+def test_append_returns_snapshot_of_verified_bytes(tmp_path):
+    path = tmp_path / "ledger"
+    payload = {"nested": [{"id": "before", "count": 3, "active": False}]}
+    entry = ReconciliationLedger(path, "pilot").append("membership_revoked", payload, "now")
+    payload["nested"][0]["id"] = "after"
+    assert read(path) == [entry]
+
+
+def test_existing_ledger_requires_directory_sync_on_first_append(tmp_path, monkeypatch):
+    path = tmp_path / "ledger"
+    first = append(ReconciliationLedger(path, "pilot"), 1)
+    writer = ReconciliationLedger(path, "pilot")
+    sync = os.fsync
+    directories = []
+
+    def fault(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            directories.append(True)
+            raise OSError(errno.EIO, "directory sync failed")
+        sync(fd)
+
+    if os.name != "posix":
+        monkeypatch.setattr(os, "fsync", fault)
+        second = append(writer, 2)
+        assert read(path) == [first, second]
+        assert not directories
+        return
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fault)
+        for _ in range(2):
+            with pytest.raises(OSError):
+                append(writer, 2)
+            assert read(path) == [first]
+    assert len(directories) == 2
+    assert append(writer, 2).seq == 2
+    monkeypatch.setattr(os, "fsync", fault)
+    assert append(writer, 3).seq == 3

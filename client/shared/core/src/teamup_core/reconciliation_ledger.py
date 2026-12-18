@@ -92,9 +92,9 @@ def _locked(path: Path, *, append: bool) -> Iterator[int]:
 
 
 def _sync_creation(path: Path) -> None:
-    # Before the first write, persist the file name and any new ancestors.
+    # Persist the file name and its ancestors, including legacy paths.
     # A racing creator may have made these entries but not yet synced them.
-    # Failure leaves the file empty, so the next writer repeats all syncs.
+    # The caller marks this descriptor identity synced only after all succeed.
     if sys.platform != "win32":
         for directory in path.resolve(strict=True).parents:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -121,6 +121,9 @@ class ReconciliationLedger:
     """Append-only, fsynced JSONL ledger of minimal security decisions outside SQLite."""
 
     def __init__(self, path: Path, deployment_id: str) -> None:
+        if not isinstance(deployment_id, str):
+            raise ReconciliationLedgerError("Invalid ledger deployment identity")
+        self._synced_file: tuple[int, int] | None = None
         self._path = Path(path)
         self._deployment_id = deployment_id
         if self._path.exists():
@@ -131,15 +134,31 @@ class ReconciliationLedger:
         return self._path
 
     def append(self, kind: str, payload: dict[str, Any], recorded_at: str) -> LedgerEntry:
-        if kind not in VALID_DECISION_KINDS:
-            raise ValueError(f"Unsupported reconciliation decision kind: {kind}")
+        if (
+            not isinstance(kind, str)
+            or kind not in VALID_DECISION_KINDS
+            or not isinstance(recorded_at, str)
+            or not isinstance(payload, dict)
+        ):
+            raise ReconciliationLedgerError("Invalid reconciliation decision")
+        # Snapshot caller-owned data before taking the lock. Reject lossy JSON
+        # conversions such as integer keys (including nested ones) and tuples.
+        try:
+            snapshot = json.loads(json.dumps(payload, allow_nan=False))
+            if snapshot != payload:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise ReconciliationLedgerError("Invalid reconciliation payload") from None
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with _locked(self._path, append=True) as fd:
             # Verify the entire prefix under the lock without retaining its payloads.
             length = sum(1 for _ in _verified_entries(fd, self._path, self._deployment_id))
-            if not length:
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+            if self._synced_file != identity or not length:
                 _sync_creation(self._path)
-            return self._append_locked(fd, length + 1, kind, payload, recorded_at)
+                self._synced_file = identity
+            return self._append_locked(fd, length + 1, kind, snapshot, recorded_at)
 
     def _append_locked(
         self, fd: int, seq: int, kind: str, payload: dict[str, Any], recorded_at: str
@@ -162,15 +181,10 @@ class ReconciliationLedger:
             "digest": digest,
         }
         line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
-        _write_all(fd, line.encode("utf-8"))
-        return LedgerEntry(
-            seq=seq,
-            deployment_id=self._deployment_id,
-            recorded_at=recorded_at,
-            kind=kind,
-            payload=payload,
-            digest=digest,
-        )
+        # Validate the actual line with the restore reader before writing it.
+        entry = _verify_entry(line, self._path, seq, self._deployment_id)
+        _write_all(fd, line.encode("ascii"))
+        return entry
 
 
 def load_and_verify_ledger(
