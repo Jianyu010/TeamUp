@@ -13,6 +13,10 @@ the actor's live role, the latest label event and the digest before each
 approval. A hold pauses new approvals. Removing the label revokes future
 approvals. Reapply after a scope change, retarget, reopen or expiration.
 
+The English and Simplified Chinese editions of the root README and
+CONTRIBUTING guides are eligible for scoped CI, just like documentation
+under `docs/`. Other root files still need manual review.
+
 Only the current native pull_request run of pr.yml for the approved head
 and current base can be approved. Validate its workflow identity and
 unchanged workflow tree. Refuse ambiguous, oversized, sensitive or incomplete
