@@ -649,15 +649,55 @@ async def check_disconnect(provider):
 async def check_duplicate_history(provider):
     """A repeated reference in one page, then the same page replayed."""
     native = provider == "native"
-    refs = (2, 1, 1) if native else ("2", "1", "1")
-    rows = page_rows(
-        provider,
-        [
-            (refs[0], AUTHOR_B, wire_text("peer", AGENT, "second")),
-            (refs[1], AUTHOR_A, wire_text("peer", AGENT, "first")),
-            (refs[2], AUTHOR_A, wire_text("peer", AGENT, "first")),
-        ],
-    )
+    if native:
+        # Ascending ids with the second id repeated, so the refusal comes from
+        # the duplicate and not from a descending page.
+        rows = page_rows(
+            provider,
+            [
+                (1, AUTHOR_A, wire_text("peer", AGENT, "first")),
+                (2, AUTHOR_B, wire_text("peer", AGENT, "second")),
+                (2, AUTHOR_B, wire_text("peer", AGENT, "second")),
+            ],
+        )
+    else:
+        rows = page_rows(
+            provider,
+            [
+                ("2", AUTHOR_B, wire_text("peer", AGENT, "second")),
+                ("1", AUTHOR_A, wire_text("peer", AGENT, "first")),
+                ("1", AUTHOR_A, wire_text("peer", AGENT, "first")),
+            ],
+        )
+    if native:
+        # The unique (1, 2) prefix applies on its own from the same checkpoint,
+        # which proves the later refusal is caused by the repeated id.
+        prefix = Replay(
+            provider,
+            page_rows(
+                provider,
+                [
+                    (1, AUTHOR_A, wire_text("peer", AGENT, "first")),
+                    (2, AUTHOR_B, wire_text("peer", AGENT, "second")),
+                ],
+            ),
+        )
+        async with boundary(provider, prefix.http) as at_prefix:
+            with TemporaryDirectory() as directory:
+                mail = Mailbox(
+                    at_prefix.room,
+                    Path(directory) / "history",
+                    "scope",
+                    at_prefix.room_id,
+                    AGENT,
+                )
+                try:
+                    await mail.synchronize()
+                    assert len(rows_of(mail)) == 2
+                    assert head_of(mail) is not None
+                    assert prefix.reads == 1
+                finally:
+                    mail.close()
     wire = Replay(provider, rows)
     async with boundary(provider, wire.http) as at:
         with TemporaryDirectory() as directory:
@@ -666,8 +706,9 @@ async def check_duplicate_history(provider):
             )
             try:
                 if native:
-                    # A repeated Server event id is refused by the adapter's
-                    # monotonic guard, so nothing reaches the Mailbox.
+                    # The same page with the repeated id is refused by the
+                    # adapter's monotonic guard at the duplicate, so nothing
+                    # reaches the Mailbox.
                     with pytest.raises(ClientError) as failed:
                         await mail.synchronize()
                     assert failed.value.code == "unavailable"
