@@ -1777,6 +1777,16 @@ class Gateway:
         ) -> dict:
             return collaboration.dm_history(token, dm_id, after, limit)
 
+        @app.get("/v1/dms", dependencies=[Depends(_reject_body)])
+        def list_dms(
+            token: _Bearer,
+            response: Response,
+            after: _Identifier | None = None,
+            limit: _Limit = 50,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.list_dms(token, after, limit)
+
         @app.get("/v1/room-notices", dependencies=[Depends(_reject_body)])
         def room_notices(
             token: _Bearer, response: Response, after: _After = 0, limit: _Limit = 50,

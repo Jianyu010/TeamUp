@@ -10210,6 +10210,55 @@ class Collaboration:
                 history["history_truncated"] = cursor < watermark
             return history
 
+    def list_dms(self, token: str, after: str | None, limit: int) -> dict:
+        """List the caller's own DM conversations in ascending ``dm_id`` order (#34).
+
+        One read-only transaction authorizes the caller, rechecks that a supplied
+        cursor names one of the caller's own conversations, and reads each
+        conversation's retained rows and watermark from the same snapshot. It
+        writes nothing: no conversation, message, event, notice or receipt. A
+        conversation whose ``dm_id`` sorts before the cursor is absent from this
+        page and reappears when the view refreshes from the first page.
+        """
+        with self._transaction() as connection:
+            member_id = _member(connection, token)["member_id"]
+            if after is not None:
+                _dm_participant(connection, after, member_id)
+            rows = connection.execute(
+                """
+                SELECT d.dm_id,
+                    CASE WHEN d.member_low = ? THEN d.member_high ELSE d.member_low END
+                        AS peer_member_id,
+                    (SELECT COUNT(*) FROM messages AS c WHERE c.dm_id = d.dm_id)
+                        AS retained_message_count,
+                    (SELECT MAX(m.message_id) FROM messages AS m WHERE m.dm_id = d.dm_id)
+                        AS latest_message_id,
+                    (SELECT l.created_at FROM messages AS l
+                        WHERE l.dm_id = d.dm_id ORDER BY l.message_id DESC LIMIT 1)
+                        AS latest_message_at,
+                    d.expired_through_message_id
+                FROM dms AS d
+                WHERE (d.member_low = ? OR d.member_high = ?) AND d.dm_id > ?
+                ORDER BY d.dm_id LIMIT ?
+                """,
+                (member_id, member_id, member_id, after or "", limit + 1),
+            ).fetchall()
+            dms = [
+                {
+                    "dm_id": row["dm_id"],
+                    "peer_member_id": row["peer_member_id"],
+                    "retained_message_count": row["retained_message_count"],
+                    "latest_message_id": row["latest_message_id"],
+                    "latest_message_at": row["latest_message_at"],
+                    "expired_through_message_id": row["expired_through_message_id"],
+                }
+                for row in rows[:limit]
+            ]
+            return {
+                "dms": dms,
+                "next_after": dms[-1]["dm_id"] if len(rows) > limit else None,
+            }
+
     def expire_due_dms(self, cutoff: datetime) -> tuple[int, bool]:
         """Delete one bounded batch of DM messages due at ``cutoff``.
 
