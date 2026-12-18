@@ -19,7 +19,7 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
    ```powershell
    git clone <repo-url> TeamUp
    cd TeamUp
-   python -m pip install -e client/shared -e plugin/mcp
+   python -m pip install -e client/shared/core -e client/shared -e plugin/mcp
    ```
 3. **Obtain from your team administrator**:
    - The TeamUp Server origin (`https://teamup.example.com`, or `127.0.0.1:8765` reached over an SSH tunnel);

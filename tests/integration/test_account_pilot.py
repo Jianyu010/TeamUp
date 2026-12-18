@@ -23,7 +23,7 @@ from test_loop import (
     wait_for,
 )
 
-from tests._source import CLIENT_PYTHONPATH
+from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
 
 
 def password_command(args, password, prompts=1, env=None):
@@ -211,7 +211,7 @@ def test_two_login_accounts_exchange_and_disable_over_public_entry_points():
                 operation,
                 username,
             ]
-            env = {"PYTHONPATH": str(ROOT / "server/src")}
+            env = {"PYTHONPATH": SERVER_PYTHONPATH}
             if password:
                 password_command(args, password, prompts=2, env=env)
             else:

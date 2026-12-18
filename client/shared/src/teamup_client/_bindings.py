@@ -40,6 +40,13 @@ from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
 
+
+def _dm_wake_policy(senders: list[str]) -> str:
+    if senders == ["*"]:
+        return "all"
+    return "allowlist" if senders else "disabled"
+
+
 BINDING_FIELDS = {
     "binding_epoch",
     "binding_pinned",
@@ -909,6 +916,21 @@ class BindingManager:
     def identity(self, key: str, session_ref: dict | None):
         if identity := self._static.get(key):
             binding = self._static_bindings[key]
+            active = self.sessions.get(identity)
+            if session_ref is None and (
+                binding.harness == "antigravity"
+                or (active is not None and active.kind == "antigravity")
+            ):
+                raise ClientError(
+                    "unauthorized",
+                    "Antigravity requires a conversation UUID on every request. "
+                    "Reconnect using --identity-source antigravity.",
+                )
+            if session_ref is not None and session_ref["kind"] == "antigravity" and binding.harness is None:
+                raise ClientError(
+                    "unauthorized",
+                    "Antigravity needs a matching typed binding or a per-session installation.",
+                )
             declared_mismatch = False
             if session_ref is not None and binding.harness is not None:
                 expected_id = identity[1]
@@ -944,6 +966,22 @@ class BindingManager:
                 "invalid_request", "This install needs a session ID from its harness"
             )
         identity = (install.harness_instance_id, session_ref["id"])
+        if session_ref["kind"] == "antigravity":
+            # Never create a new approval or credential for a case variant.
+            instance, native = identity
+            spellings = self._notices.uuid_session_keys(instance, native)
+            for records in (self.retired, self.pending_retirements):
+                spellings.update(
+                    key for owner, key in records
+                    if owner == instance and key.lower() == native.lower()
+                )
+            if len(spellings) > 1:
+                raise ClientError(
+                    "unauthorized",
+                    "Ambiguous Antigravity conversation. Ask the owner to review duplicate sessions.",
+                )
+            if spellings:
+                identity = (instance, next(iter(spellings)))
         if (
             session_ref["kind"] == "codex"
             and (static := self._codex_static.get((identity[0], identity[1].lower())))
@@ -1071,7 +1109,7 @@ class BindingManager:
 
     def dm_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         sender = notice.get("sender_member_id")
-        if notice.get("kind") != "dm" or not isinstance(sender, str):
+        if notice.get("kind") != "dm" or not isinstance(sender, str) or not is_uuid(sender):
             return False
         session = self.sessions.get(identity)
         if session is None or session.pending_bind is not None or session.reconcile_hold:
@@ -1080,7 +1118,8 @@ class BindingManager:
             self.require_binding(session)
         except ClientError:
             return False
-        return sender.lower() in self._notices.dm_wake_senders(session.scope)
+        senders = self._notices.dm_wake_senders(session.scope)
+        return _dm_wake_policy(senders) == "all" or sender.lower() in senders
 
     def wake_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         session = self.sessions.get(identity)
@@ -1325,6 +1364,32 @@ class BindingManager:
                     "binding_displaced",
                 }:
                     raise
+        # Verification may have confirmed a new association or recovered a binding.
+        # Fence the rest of this read against changes to that verified identity.
+        def binding_snapshot():
+            # A pending intent can change before the binding revision advances.
+            return (
+                session.revision, session.member_id, session.binding_epoch,
+                session.unbound, session.displaced_info, session.pending_bind,
+            )
+
+        snapshot = binding_snapshot()
+        revision = session.revision
+
+        def require_snapshot():
+            self.require_approved(session)
+            if binding_snapshot() != snapshot:
+                raise unavailable()
+
+        def require_recipient(member):
+            require_snapshot()
+            self.require_binding(session, revision)
+            if (
+                member["member_id"].lower() != session.member_id
+                or member["binding_epoch"] != session.binding_epoch
+            ):
+                raise unavailable()
+
         account_members: list[dict] = []
         account_members_status = "sign_in_required"
         if self.account_token is not None:
@@ -1340,6 +1405,27 @@ class BindingManager:
                     raise unavailable()
                 account_members = listing["members"]
                 account_members_status = "ready"
+        private_status = {}
+        if bound_member is None:
+            require_snapshot()
+        else:
+            require_recipient(bound_member)
+            count = None
+            try:
+                listing = await self._upstream.request(
+                    "GET", "/invitations", session.binding.member_token
+                )
+            except ClientError:
+                # Discovery is optional. A failed lookup never means zero invitations.
+                pass
+            else:
+                if isinstance(listing.get("invitations"), list):
+                    count = len(listing["invitations"])
+            require_recipient(bound_member)
+            private_status = {
+                "pending_invitations": count,
+                "dm_wake_policy": _dm_wake_policy(self._notices.dm_wake_senders(session.scope)),
+            }
         state = (
             "displaced"
             if session.displaced_info is not None
@@ -1353,6 +1439,7 @@ class BindingManager:
             },
             "state": state,
             "bound_member": bound_member,
+            **private_status,
             "wake_connected": bool(bound_member is not None and session.wake_connected),
             "wake_capable": self.wake_supported(session),
             "wake_readiness": (
@@ -1912,8 +1999,16 @@ class BindingManager:
             self._transition(session, "wake_changed")
         return changed
 
-    def set_dm_wake_permissions(self, session: Session, senders: list[str]) -> dict:
+    def set_dm_wake_permissions(
+        self, session: Session, senders: list[str], *, all_senders: bool = False
+    ) -> dict:
         self.require_approved(session)
+        if (
+            type(all_senders) is not bool or not isinstance(senders, list)
+            or len(senders) > 100 or (all_senders and senders)
+            or not all(is_uuid(sender) for sender in senders)
+        ):
+            raise ClientError("invalid_request", "Invalid DM sender policy")
         if session.displaced_info is not None:
             raise self.displaced_error(session.displaced_info)
         if session.unbound:
@@ -1923,9 +2018,11 @@ class BindingManager:
         if session.pending_bind is not None or session.reconcile_hold:
             raise unavailable()
         senders = sorted({sender.lower() for sender in senders})
-        self._notices.set_dm_wake_senders(session.scope, senders)
+        self._notices.set_dm_wake_senders(session.scope, ["*"] if all_senders else senders)
         session.notices_changed.set()
         session.harness_changed.set()
+        if all_senders:
+            return {"senders": [], "all_senders": True}
         return {"senders": senders}
 
     # Console Helpers -------------------------------------------------------

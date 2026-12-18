@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import secrets
 import sqlite3
@@ -27,6 +26,8 @@ from test_loop import (
     wait_for,
 )
 from test_wake import InstallDeveloper, complete_denied, until
+
+from tests._source import MCP_PYTHONPATH
 
 FAKE_CODEX = """\
 import json, sys
@@ -81,7 +82,7 @@ class CodexDeveloper(InstallDeveloper):
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
             env={
-                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), str(ROOT / "client/shared/src"), str(ROOT / "client/shared/harnesses"))),
+                "PYTHONPATH": MCP_PYTHONPATH,
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.install_key,
             },
@@ -583,7 +584,7 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
                         assert sent["thread"] == thread
                         prompt = sent["entry"]["input"][0]["text"]
                         assert prompt.startswith("[TeamUp DM")
-                        assert first["text"] in prompt and dm_id in prompt
+                        assert first["text"] not in prompt and dm_id in prompt and "teamup_read_dm" in prompt
                         assert f"msg-{one['message_id']}" in prompt
 
                         # Desktop can record the correlated prompt with one extra final LF.

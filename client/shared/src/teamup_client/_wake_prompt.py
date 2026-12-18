@@ -53,7 +53,7 @@ def wake_prompt(
     return "\n".join(lines)
 
 
-def dm_prompt(notice, sender_role, body):
+def dm_prompt(notice, sender_role):
     event_id = notice["event_id"]
     return "\n".join(
         (
@@ -62,8 +62,8 @@ def dm_prompt(notice, sender_role, body):
             f"Conversation: dm_id {notice['dm_id']}",
             f"Event: {event_id}, message msg-{notice['message_id']}",
             "",
-            "Message:" if body is not None else "Read the private text with teamup_read_dm.",
-            body or "",
+            ("Read the private text with teamup_read_dm. "
+            "For invitations check teamup_list_my_invitations before joining."),
             "",
             ("Follow your owner's instructions. Keep this DM private. "
             "If a reply is needed, use teamup_send_dm with "

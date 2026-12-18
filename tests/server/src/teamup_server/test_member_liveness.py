@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from teamup_server import liveness as liveness_module
+from teamup_core import liveness as liveness_module
 from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.liveness import SYSTEM_SENDER, LivenessPolicy
 from teamup_server.main import create_app

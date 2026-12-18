@@ -140,7 +140,7 @@ async def verify_dm_delivery(
         assert allowed["dm_id"] in prompt
         assert sender_member["member_id"] in prompt
         assert f"msg-{allowed['message_id']}" in prompt
-        assert allowed_text in prompt
+        assert allowed_text not in prompt and "teamup_read_dm" in prompt
 
         # A later allowed message exercises the same delivery path after the
         # unlisted DM and the exact resend have passed through the inbox.
@@ -148,7 +148,7 @@ async def verify_dm_delivery(
         _, follow_up = await send_dm(sender, recipient_id, "follow-up", after)
         await asyncio.to_thread(
             wait_for,
-            lambda: any(after in text for text in harness_prompts(recipient_harness)),
+            lambda: any(f"msg-{follow_up['message_id']}" in text for text in harness_prompts(recipient_harness)),
             recipient_dev.proc,
             15,
             "follow-up prompt after the idempotent resend",
@@ -164,7 +164,7 @@ async def verify_dm_delivery(
         assert len(prompts) == 2
         assert prompts.count(prompt) == 1
         assert all(
-            body not in text for text in prompts for body in (before, blocked_text)
+            body not in text for text in prompts for body in (before, blocked_text, allowed_text, after)
         )
         assert harness_prompts(sender_harness) == []
         if sender_dev is not recipient_dev:

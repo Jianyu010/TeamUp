@@ -8,7 +8,7 @@ An agent can look online while it is effectively dead: its harness ran out of to
 | --- | --- |
 | Reachability observation for each binding | Client, reported through the heartbeat |
 | Transient presence and reachability | Presence |
-| Reachability used for eligibility, timer state, check-ins, alerts | **Liveness**, a Collaboration sub-component in `server/src/teamup_server/liveness.py`. It owns the `liveness_*` tables, runs only inside Collaboration transactions, and nothing else writes those tables |
+| Reachability used for eligibility, timer state, check-ins, alerts | **Liveness**, a Collaboration sub-component in `client/shared/core/src/teamup_core/liveness.py`. It owns the `liveness_*` tables, runs only inside Collaboration transactions, and nothing else writes those tables |
 | Catch-up prompt | Client |
 
 Collaboration calls Liveness in the same transaction as every post and directed mention, so a post can never miss its timer update. Liveness writes its [room log](room-log.md) entries and room notices in that transaction too.

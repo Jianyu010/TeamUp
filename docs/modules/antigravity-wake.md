@@ -64,3 +64,38 @@ On 2026-12-12, macOS and Antigravity Desktop (`hub-2.40.0`) verified full end-to
 1. Register a disposable Antigravity binding, join a live room, grant Wake for that room, and go idle after pinging a teammate to reply.
 2. Observe the `@` mention arrive directly in the idle Desktop conversation via `agentapi send-message`, starting a new model turn and producing an in-room reply (`wake_event_id`).
 3. While busy mid-turn, receive two back-to-back `@` mentions (`1s` apart). Antigravity Desktop delivered both mentions together as `<SYSTEM_MESSAGE>` blocks on the next model step (mid-turn steer). At the time of that observation, TeamUp-side message merge was not yet implemented for the Antigravity adapter.
+
+## Conversation identity and recovery (#395)
+
+For a trusted launcher that starts one MCP process per conversation, run
+`teamup-mcp --identity-source antigravity` with an approved TeamUp installation
+and `ANTIGRAVITY_CONVERSATION_ID` set by the launcher to the active UUID.
+The launcher must supply a fresh process context for each conversation. A UUID
+identifies a conversation within the trusted installation, it is not a credential.
+Do not put a conversation UUID in a shared Desktop MCP configuration. A single
+shared process with no reliable per-call identifier cannot safely distinguish chats.
+
+Autodetection accepts `TEAMUP_ANTIGRAVITY_CONVERSATION` for legacy dedicated
+processes and ignores empty launch placeholders. Explicit mode ignores other
+harnesses and rejects missing, empty, invalid or conflicting launch IDs before
+any Client call, including repeated requests over the same connection.
+Static bindings declared or recognized as Antigravity
+require a matching conversation on every call. An untyped static binding
+without any host signal is indistinguishable from a scripted peer. Use explicit
+mode for Antigravity, never a shared untyped key. A reusable
+installation resolves each UUID independently under normal approval policy.
+Persist the exact conversation spelling on first approval and reuse that spelling
+when the same UUID arrives with different case. Legacy pins take spelling
+precedence when both launch values agree modulo case. Ambiguous existing
+case aliases fail closed. A retired UUID stays retired, including case variants. If a new chat reports `member_retired`, check
+whether its launcher reused an old process or a globally pinned conversation.
+Remove the pin and reconnect with a dedicated trusted launch for the new chat.
+Keep the existing installation key. A shared host without that launch capability
+must wait for a supported identity bridge.
+
+Antigravity's [native hooks](https://antigravity.google/docs/hooks/) supply
+`conversationId`, `hookEventName` and `workspacePaths`. The Client hook
+admits native SessionStart and Stop events for the configured workspace.
+Portable snake-case fields remain supported. Null aliases count as missing.
+Native events still require a valid conversationId. Conflicting identifiers are ignored.
+A hook cannot set the identity of subsequent MCP requests.

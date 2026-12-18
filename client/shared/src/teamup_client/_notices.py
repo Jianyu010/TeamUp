@@ -52,6 +52,8 @@ _DM_DELIVERY_COLUMNS = {
     name: _DELIVERY_COLUMNS[name]
     for name in ("state", "attempts", "harness_state", "delivery_epoch")
 }
+# Only new rows are unseen. Pre-upgrade rows remain available without new reminders.
+_DM_DELIVERY_COLUMNS["seen"] = "INTEGER NOT NULL DEFAULT 1"
 _FIELDS = ("event_id", "room_id", "message_id", "sender_member_id")
 _DISPATCH_SLOT_COLUMNS = {
     "batch_revision": "INTEGER NOT NULL DEFAULT 0",
@@ -666,10 +668,10 @@ class NoticeStore:
                     """
                     INSERT INTO dm_notices (
                         binding_scope, event_id, dm_id, message_id, sender_member_id,
-                        state, harness_state, delivery_epoch
+                        state, harness_state, delivery_epoch, seen
                     ) VALUES (
                         :scope, :event_id, :dm_id, :message_id, :sender_member_id,
-                        :state, :harness_state, :epoch
+                        :state, :harness_state, :epoch, 0
                     )
                     ON CONFLICT (binding_scope, event_id) DO NOTHING
                     """,
@@ -972,6 +974,11 @@ class NoticeStore:
                         f"DELETE FROM {table} WHERE binding_scope = ? AND event_id = ?",
                         addresses,
                     )
+            # Reading a DM notice never suppresses queued desktop or harness delivery.
+            self._db.executemany(
+                "UPDATE dm_notices SET seen = 1 WHERE binding_scope = ? AND event_id = ? AND seen = 0",
+                addresses,
+            )
             self._db.executemany(
                 "UPDATE notices SET state = 'delivered' "
                 "WHERE binding_scope = ? AND event_id = ?",
@@ -992,6 +999,13 @@ class NoticeStore:
                 "WHERE binding_scope = ? AND event_id = ?",
                 addresses,
             )
+
+    def unread_dms(self, scope):
+        (count,) = self._db.execute(
+            "SELECT count(*) FROM dm_notices WHERE binding_scope = ? AND seen = 0",
+            (scope,),
+        ).fetchone()
+        return count
 
     def unread_room_notices(self, scope):
         (count,) = self._db.execute(
@@ -1311,6 +1325,16 @@ class NoticeStore:
                     "WHERE binding_scope = ? AND harness_state = 'submitting'",
                     (scope,),
                 )
+
+    def uuid_session_keys(self, harness_instance_id, session_key):
+        """Find all legacy spellings, including pending or rejected sessions."""
+        return {
+            row[0] for row in self._db.execute(
+                "SELECT session_key FROM sessions "
+                "WHERE harness_instance_id = ? AND session_key = ? COLLATE NOCASE",
+                (harness_instance_id, session_key),
+            )
+        }
 
     def session(self, harness_instance_id, session_key):
         row = self._db.execute(

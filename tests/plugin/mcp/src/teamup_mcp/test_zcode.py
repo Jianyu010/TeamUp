@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -11,6 +10,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 from teamup_mcp import main
+
+from tests._source import MCP_PYTHONPATH
 
 
 @pytest.mark.parametrize("source", ["standalone", "codex", "claude-code"])
@@ -28,9 +29,7 @@ def test_zcode_real_stdio_catalog_matches_published_contract(tmp_path):
         env = {
             "TEAMUP_SOCKET": str(tmp_path / "unused.sock"),
             "TEAMUP_BINDING_KEY": "test-only",
-            "PYTHONPATH": os.pathsep.join(
-                str(root / path) for path in ("plugin/mcp/src", "client/shared/src")
-            ),
+            "PYTHONPATH": MCP_PYTHONPATH,
         }
         params = StdioServerParameters(
             command=sys.executable,

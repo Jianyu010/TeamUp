@@ -60,7 +60,7 @@ def test_notice_is_read_only_and_available_to_a_signed_in_account_without_agents
 def test_notice_read_rechecks_existing_enrollment_sessions(tmp_path, reset, monkeypatch):
     database = tmp_path / "server.db"
     clock = datetime.now(UTC).timestamp()
-    monkeypatch.setattr("teamup_server.collaboration.time", lambda: clock)
+    monkeypatch.setattr("teamup_core.collaboration.time", lambda: clock)
     collaboration = Collaboration(database, {})
     collaboration.create_account("viewer", PASSWORD)
     session = collaboration.login("viewer", PASSWORD, "enrollment")

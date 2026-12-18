@@ -370,6 +370,8 @@ class WakeServer(Server):
             assert (method, token) == ("POST", BINDING.member_token)
             self.wake = body["connected"]
             return {"member_id": OTHER, "binding_epoch": 1, "wake_connected": self.wake}
+        if path == "/invitations":
+            return {"invitations": []}
         if path == "/account/members":
             return {"members": []}
         return await super().request(method, path, token, query=query, body=body)

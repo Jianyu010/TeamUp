@@ -468,6 +468,8 @@ class DeliveryManager:
 
     def unread_status(self, scope: str) -> dict:
         counts = {"unread_mentions": self._notices.unread(scope)}
+        if dms := self._notices.unread_dms(scope):
+            counts["unread_dms"] = dms
         if departures := self._notices.unread_departures(scope):
             counts["unread_room_departures"] = departures
         if room_notices := self._notices.unread_room_notices(scope):
@@ -1516,12 +1518,11 @@ class DeliveryManager:
                 and self._bindings.wake_allowed(target.identity, notice)
             )
 
-        role = clean(role, 200)
+        reference = dm_prompt(notice, clean(role, 200))
         return await self._submit(
-            target, driver, "dm", notice["event_id"],
-            dm_prompt(notice, role, message["text"]),
+            target, driver, "dm", notice["event_id"], reference,
             permitted=permitted,
-            dm_reference=dm_prompt(notice, role, None),
+            dm_reference=reference,
         )
 
     async def _build_batch(

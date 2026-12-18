@@ -11,6 +11,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._source import MCP_PYTHONPATH
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -21,7 +23,7 @@ async def list_tools(socket_path):
         env={
             "TEAMUP_SOCKET": str(socket_path),
             "TEAMUP_BINDING_KEY": "contract-binding-key",
-            "PYTHONPATH": f"{ROOT / 'plugin/mcp/src'}:{ROOT / 'client/shared/src'}",
+            "PYTHONPATH": MCP_PYTHONPATH,
         },
     )
     async with (

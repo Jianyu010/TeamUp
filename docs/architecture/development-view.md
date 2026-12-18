@@ -11,6 +11,7 @@ TeamUp/
 ├── client/
 │   ├── macos/desktop/             # macOS Electron console and Client packaging
 │   ├── windows/native-desktop/    # Unified native Windows Console shell
+│   ├── shared/core/src/teamup_core/ # Transactional collaboration authority
 │   └── shared/src/teamup_client/  # Shared Client runtime and console assets
 ├── server/
 │   └── src/teamup_server/         # Team Server source
@@ -33,7 +34,8 @@ TeamUp/
 
 | Directory | Modules and boundaries |
 | --- | --- |
-| `server/src/teamup_server/` | `gateway`, `collaboration`, and `presence` each expose a public interface. Application tables and migrations belong to `collaboration`. The server startup entry point is the composition root. |
+| `client/shared/core/src/teamup_core/` | Shared transactional state machine and sole owner of collaboration tables and migrations. The public API is independent of the host and communication provider. |
+| `server/src/teamup_server/` | `gateway`, `collaboration`, and `presence` each expose a public interface. The collaboration facade forwards to the shared authority. The server startup entry point is the composition root. |
 | `client/shared/src/teamup_client/` | Shared Client runtime. Binding authentication and establishment (`_bindings.py`), member-scoped delivery queueing and dispatch (`_delivery.py`), shared value/protocol types (`_binding_types.py`), session/IPC facade coordination (`_coordinator.py`), local IPC, Server API access, and notifications have separate responsibilities with acyclic imports enforced by boundary tests. The Client entry point (`main.py`) is the composition root and exposes a local protocol for CLI and MCP callers. The running Client also owns the desktop Console listener. The macOS launcher requests it through the owner-only local IPC interface. |
 | `client/shared/harnesses/teamup_harnesses/` | Harness implementations of the Client's public Wake driver contract. They own harness-specific discovery, transport, and observation. Only the Client composition root imports the adapter package. Both source packages ship in the same Client wheel. |
 | `client/macos/desktop/` | macOS Electron console. It packages the shared static UI and accesses the local Client through the [Client Console interface](../modules/client-console.md). The main process owns [desktop release checks and download destinations](../modules/client-console.md#desktop-client-updates-on-macos). |

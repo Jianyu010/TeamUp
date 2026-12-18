@@ -179,13 +179,23 @@ def test_dm_wake_cli_uses_owner_credential_and_validates_sender_ids(
             asyncio.run(set_dm_wake(console, [SENDER], key=BINDING.binding_key))
         assert denied.value.code == "invalid_request"
 
+        requests = []
+
         async def call(path, key, method, params):
+            requests.append(params)
             assert path == socket
             return await console.execute(key, method, params)
 
         monkeypatch.setattr(client_main, "call", call)
         command = ["dm-wake", "--config", str(tmp_path / "config.json"), *IDENTITY]
+        assert main([*command, "--all-senders"]) == 0
+        assert requests[-1]["all_senders"] is True and not requests[-1]["senders"]
+        assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
+        with pytest.raises(SystemExit) as mixed:
+            main([*command, "--all-senders", "--sender", SENDER])
+        assert mixed.value.code == 2 and len(requests) == 1
         assert main([*command, "--sender", SENDER, "--sender", OTHER]) == 0
+        assert "all_senders" not in requests[-1]
         assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
         assert main([*command, "--sender", "unvalidated"]) == 1
         assert console.bindings.dm_allowed(IDENTITY, DM_NOTICE)
@@ -659,5 +669,221 @@ def test_denied_backlog_is_rescanned_only_after_the_wake_policy_changes(tmp_path
             session.wake_connected = False
             delivery._requeue_denied(session, session.scope, 1)
             assert len(scans) == 3
+
+    asyncio.run(scenario())
+
+
+def test_private_reminders_are_scoped_durable_and_independent_of_dispatch(tmp_path):
+    socket = tmp_path / "teamup.sock"
+    with open_store(socket) as notices:
+        assert notices.record("a", DM_NOTICE, epoch=3, deliver_dm=True)
+        assert not notices.record("a", DM_NOTICE)
+        assert notices.record("a", {**DM_NOTICE, "event_id": 3})
+        assert notices.record("b", DM_NOTICE)
+        assert notices.unread_dms("a") == 2
+        assert notices.unread("a") == 0
+        first = notices.page("a", 0, 1)
+        assert first == [DM_NOTICE]
+        notices.mark_delivered("a", [first[0]["event_id"]])
+
+    with open_store(socket) as notices:
+        assert notices.unread_dms("a") == notices.unread_dms("b") == 1
+        assert notices.next_pending("a", epoch=4) is None
+        assert notices.next_pending("a", epoch=3) == DM_NOTICE
+        notices.set_dm_wake_senders("a", [SENDER])
+        assert notices.next_pending("a", epoch=1) is None
+        notices.mark_delivered("a", [3])
+        assert notices.unread_dms("a") == 0
+        assert notices.unread_dms("b") == 1
+
+
+def test_binding_status_reports_policy_and_authenticated_invitation_count(tmp_path):
+    invitations = [{"status": "pending", "invitation_id": ROOM}]
+
+    async def request(method, path, token, **kwargs):
+        if path == "/account/members":
+            return {"members": []}
+        if path == "/invitations":
+            assert (method, token) == ("GET", BINDING.member_token)
+            if invitations is None:
+                raise ClientError("unavailable", "offline")
+            return {"invitations": invitations}
+        return await member_profile(method, path, token, **kwargs)
+
+    async def scenario():
+        nonlocal invitations
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            # First status call confirms the association and advances the revision.
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["dm_wake_policy"] == "disabled"
+            assert status["pending_invitations"] == 1
+            assert ROOM not in str(status)
+            await set_dm_wake(console, [SENDER])
+            invitations.clear()  # The authority expires/revokes, the client never caches.
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["pending_invitations"] == 0
+            assert status["dm_wake_policy"] == "allowlist"
+            assert SENDER not in str(status)
+            await console.execute(owner_key(config()), "set_dm_wake", {
+                "harness_instance_id": IDENTITY[0], "session_key": IDENTITY[1],
+                "senders": [], "all_senders": True,
+            })
+            assert (await console.execute(BINDING.binding_key, "binding_status", {}))["dm_wake_policy"] == "all"
+            invitations = None
+            status = await console.execute(BINDING.binding_key, "binding_status", {})
+            assert status["pending_invitations"] is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["/account/members", "/invitations"])
+@pytest.mark.parametrize("field", ["member_id", "binding_epoch", "revision"])
+def test_invitation_count_is_fenced_to_verified_recipient(tmp_path, stage, field):
+    async def scenario():
+        requested = []
+
+        async def request(method, path, token, **kwargs):
+            requested.append(path)
+            if path == stage:
+                session = console._sessions[IDENTITY]
+                if field == "member_id":
+                    session.member_id = SENDER
+                else:
+                    setattr(session, field, getattr(session, field) + 1)
+            if path == "/account/members":
+                return {"members": []}
+            if path == "/invitations":
+                return {"invitations": [{"invitation_id": ROOM}]}
+            return await member_profile(method, path, token, **kwargs)
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            with pytest.raises(ClientError) as caught:
+                await console.execute(BINDING.binding_key, "binding_status", {})
+            assert caught.value.code == "unavailable"
+            assert requested[-1] == stage
+
+    asyncio.run(scenario())
+
+
+def test_all_dm_senders_requires_owner_and_exclusive_valid_mode(tmp_path):
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(config(), None, notices, None, None, DRIVERS)
+            bindings = console.bindings
+            session = console._sessions[IDENTITY]
+            owner = owner_key(config())
+            identity = {"harness_instance_id": IDENTITY[0], "session_key": IDENTITY[1]}
+            grant = {"senders": [], "all_senders": True}
+            with pytest.raises(ClientError):
+                await console.execute(BINDING.binding_key, "set_dm_wake", {**identity, **grant})
+            assert not bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            for bad in (
+                {"senders": [SENDER], "all_senders": True},
+                {"senders": ["*"]}, {"senders": ["bad"]}, {"senders": None},
+                {"senders": [], "all_senders": 1}, {"senders": [], "all_senders": "true"},
+            ):
+                with pytest.raises(ClientError) as error:
+                    await console.execute(owner, "set_dm_wake", {**identity, **bad})
+                assert error.value.code == "invalid_request"
+                with pytest.raises(ClientError) as direct:
+                    bindings.set_dm_wake_permissions(session, **bad)
+                assert direct.value.code == "invalid_request"
+                assert not notices.dm_wake_senders(session.scope)
+            assert await console.execute(owner, "set_dm_wake", {**identity, **grant}) == grant
+            assert notices.dm_wake_senders(session.scope) == ["*"]
+            assert bindings.dm_allowed(IDENTITY, DM_NOTICE)
+            for invalid in ("*", "", None, "unknown", 123):
+                assert not bindings.dm_allowed(IDENTITY, {**DM_NOTICE, "sender_member_id": invalid})
+            assert not bindings.dm_allowed(IDENTITY, NOTICE)
+            notices.set_dm_wake_senders(session.scope, ["*", OTHER])
+            assert not bindings.dm_allowed(IDENTITY, DM_NOTICE)
+
+    asyncio.run(scenario())
+
+
+def test_all_dm_senders_follows_member_without_replaying_old_wakes(tmp_path):
+    async def scenario():
+        socket = tmp_path / "teamup.sock"
+        with open_store(socket) as notices:
+            console = build_coordinator(config(), None, notices, SimpleNamespace(emit=lambda _: None), None, DRIVERS)
+            session = console._sessions[IDENTITY]
+            await console.bindings.confirm_member(session, {**PROFILE, "binding_epoch": 1})
+            console.delivery.enqueue_dm(session, DM_NOTICE)
+            await console.execute(owner_key(config()), "set_dm_wake", {
+                "harness_instance_id": IDENTITY[0], "session_key": IDENTITY[1],
+                "senders": [], "all_senders": True,
+            })
+            console.delivery.enqueue_dm(session, DM_NOTICE)
+            assert not notices.undecided(session.scope)
+            queued = {**DM_NOTICE, "event_id": 3, "message_id": 3}
+            console.delivery.enqueue_dm(session, queued)
+            assert notices.undecided(session.scope, epoch=1) == [queued]
+            console.bindings._apply_local_displacement(session, {**PROFILE, "binding_epoch": 2})
+            assert not console.bindings.wake_allowed(IDENTITY, queued)
+            with pytest.raises(ClientError) as error:
+                await set_dm_wake(console, [])
+            assert error.value.code == "binding_displaced"
+            scope = session.scope
+
+        with open_store(socket) as notices:
+            renamed = config()
+            renamed.bindings = (Binding("renamed", "successor-token", "codex@other", "other", harness="codex"),)
+            successor = build_coordinator(renamed, None, notices, SimpleNamespace(emit=lambda _: None), None, DRIVERS)
+            identity = ("codex@other", "other")
+            current = successor._sessions[identity]
+            await successor.bindings.confirm_member(current, {**PROFILE, "binding_epoch": 2})
+            assert current.scope == scope
+            assert successor.bindings.wake_allowed(identity, queued)
+            successor.delivery.enqueue_dm(current, queued)
+            assert not notices.undecided(scope, epoch=2)
+            fresh = {**queued, "event_id": 4, "message_id": 4, "sender_member_id": ROOM}
+            successor.delivery.enqueue_dm(current, fresh)
+            assert notices.undecided(scope, epoch=2) == [fresh]
+            assert successor.bindings.wake_allowed(identity, fresh)
+            assert await successor.execute(owner_key(renamed), "set_dm_wake", {
+                "harness_instance_id": identity[0], "session_key": identity[1], "senders": [],
+            }) == {"senders": []}
+            assert not successor.bindings.wake_allowed(identity, fresh)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["bind", "pending", "displace", "revision"])
+@pytest.mark.parametrize("account_error", [True, False])
+def test_unbound_status_rechecks_binding_after_account_lookup(tmp_path, change, account_error):
+    async def scenario():
+        async def request(method, path, token, **kwargs):
+            assert path == "/account/members"
+            if change == "bind":
+                session.unbound = False
+                session.member_id = SENDER
+            elif change == "pending":
+                session.pending_bind = (SENDER, "pending-token")
+            elif change == "displace":
+                session.displaced_info = {"member_id": SENDER, "binding_epoch": 2}
+            else:
+                session.revision += 1
+            if account_error:
+                raise ClientError("unauthorized", "expired")
+            return {"members": [PROFILE]}
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            session = console._sessions[IDENTITY]
+            session.unbound = True
+            with pytest.raises(ClientError) as caught:
+                await console.execute(BINDING.binding_key, "binding_status", {})
+            assert caught.value.code == "unavailable"
 
     asyncio.run(scenario())

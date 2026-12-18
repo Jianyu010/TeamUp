@@ -162,6 +162,28 @@ class RoomBackend:
         self._check(key)
         if method not in OPERATIONS or not valid_params(OPERATIONS[method], params):
             raise ClientError("invalid_request", "Invalid operation or parameters")
+        # A provider group has no private delivery path. Reject private
+        # intent before syncing history or attempting any provider operation.
+        if (
+            method
+            in {
+                "open_dm",
+                "send_dm",
+                "read_dm",
+                "invite_to_room",
+                "list_room_invitations",
+                "list_my_invitations",
+                "revoke_room_invitation",
+                "private_retention_policy",
+            }
+            or params.get("visibility") == "private"
+            or "invitation_id" in params
+            or "invitation_token" in params
+        ):
+            raise ClientError(
+                "private_transport_unavailable",
+                "This connection has no secure path for private operations.",
+            )
         if params.get("room_id", self.room_id) != self.room_id:
             raise ClientError("not_found", "No such room in this profile")
         if (
@@ -236,6 +258,7 @@ class RoomBackend:
                 "session": session,
                 "state": "bound",
                 "bound_member": member,
+                "secure_private": False,
                 "wake_connected": False,
                 "wake_capable": False,
                 "wake_readiness": {

@@ -145,7 +145,7 @@ The `area/*` labels follow the component diagram in the [architecture docs](../a
 
 | Label | Scope | Sensitive |
 | --- | --- | --- |
-| `area/collaboration` | `server/src/teamup_server/collaboration.py` handles members, rooms, DMs, announcements, messages, inboxes, and deactivation, and is the sole owner of the collaboration SQLite database | Yes |
+| `area/collaboration` | `client/shared/core/src/teamup_core/collaboration.py` handles members, rooms, DMs, announcements, messages, inboxes, and deactivation, and is the sole owner of the collaboration SQLite database | Yes |
 | `area/gateway` | `server/src/teamup_server/{gateway,main}.py` covers the HTTPS API, SSE, protocol encoding and decoding, and Server configuration | |
 | `area/presence` | Presence covers heartbeats, health queries, and harness observations | |
 | `area/accounts` | Login, accounts, and credentials in `account_cli.py` and the Client's `_login.py` | Yes |

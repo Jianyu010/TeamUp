@@ -8,7 +8,7 @@ from datetime import timedelta
 from threading import Barrier
 
 import pytest
-from teamup_server.collaboration import (
+from teamup_core.collaboration import (
     TEAMUP_MEMBER_ID,
     CollaborationError,
     _acting_room_leader,
@@ -1018,7 +1018,7 @@ def test_a_leader_deaf_only_in_another_room_keeps_this_one(roles):
 
 
 def test_the_deaf_grace_is_configurable(tmp_path):
-    from teamup_server.collaboration import Collaboration
+    from teamup_core.collaboration import Collaboration
     from test_contract import KEYS
 
     roles = Roles(tmp_path / "grace.sqlite3")

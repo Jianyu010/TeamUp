@@ -8,6 +8,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._source import MCP_PYTHONPATH
+
 ROOT = Path(__file__).resolve().parents[5]
 
 
@@ -109,7 +111,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
             env={
                 "TEAMUP_SOCKET": str(socket_path),
                 "TEAMUP_BINDING_KEY": key,
-                "PYTHONPATH": f"{ROOT / 'plugin/mcp/src'}:{ROOT / 'client/shared/src'}",
+                "PYTHONPATH": MCP_PYTHONPATH,
             },
         )
         async with (
@@ -436,3 +438,29 @@ def test_room_message_accepts_an_optional_bounded_wake_event_id():
     for invalid in (0, -1, 2**63, True, 0.5, "42", None):
         assert not validator.is_valid({**payload, "wake_event_id": invalid})
     assert "wake_event_id" not in schemas["teamup_send_dm"]["properties"]
+
+
+def test_dm_and_invitation_discovery_uses_recipient_only_counts(monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_mcp import main
+
+    async def ipc(socket, binding_key, method, params, session):
+        assert session == {"kind": "codex", "id": "recipient"}
+        if method == "mention_status":
+            return {"unread_mentions": 0, "unread_dms": 2}
+        assert method == "binding_status"
+        return {"pending_invitations": 1}
+
+    async def run():
+        server = main.create_mcp("test.sock", "installation")
+        async with create_connected_server_and_client_session(server) as session:
+            result = await session.call_tool(
+                "teamup_binding_status", {}, meta={"threadId": "recipient"}
+            )
+            assert result.structuredContent == {"pending_invitations": 1}
+            assert "teamup_list_my_invitations" in result.content[1].text
+            assert "2 unread direct messages" in result.content[2].text
+            assert "unread mention" not in result.content[2].text
+
+    monkeypatch.setattr(main, "call", ipc)
+    asyncio.run(run())

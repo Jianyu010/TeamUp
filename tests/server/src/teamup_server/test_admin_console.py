@@ -41,7 +41,7 @@ def test_admin_capabilities_follow_current_grants_and_session_purpose(tmp_path):
 def test_account_session_status_distinguishes_expiry_from_revocation(tmp_path, monkeypatch):
     db = tmp_path / "teamup.db"
     clock = 1_800_000_000
-    monkeypatch.setattr("teamup_server.collaboration.time", lambda: clock)
+    monkeypatch.setattr("teamup_core.collaboration.time", lambda: clock)
     owner = Collaboration(db, {})
     owner.create_account("alice", PASSWORD)
     with TestClient(create_app(db)) as client:
@@ -169,7 +169,7 @@ def test_admin_session_uses_current_enrollment_account_and_expires_with_it(
 ):
     db = tmp_path / "teamup.db"
     clock = 1_800_000_000
-    monkeypatch.setattr("teamup_server.collaboration.time", lambda: clock)
+    monkeypatch.setattr("teamup_core.collaboration.time", lambda: clock)
     owner = Collaboration(db, {})
     owner.create_account("alice", PASSWORD)
     with TestClient(create_app(db)) as client:
@@ -260,7 +260,7 @@ def test_workspace_session_renewal_is_scoped_and_survives_original_expiry(tmp_pa
 
     db = tmp_path / "teamup.db"
     clock = 1_800_000_000
-    monkeypatch.setattr("teamup_server.collaboration.time", lambda: clock)
+    monkeypatch.setattr("teamup_core.collaboration.time", lambda: clock)
     owner = Collaboration(db, {})
     owner.create_account("alice", PASSWORD)
     secret = token_urlsafe(32)

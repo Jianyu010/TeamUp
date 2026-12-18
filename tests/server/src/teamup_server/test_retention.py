@@ -10,7 +10,7 @@ from time import monotonic
 
 import httpx
 import pytest
-from teamup_server import collaboration as collaboration_module
+from teamup_core import collaboration as collaboration_module
 from teamup_server.collaboration import Collaboration, RetentionPass
 from test_contract import (
     _V2_DATABASE,

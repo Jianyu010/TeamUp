@@ -16,6 +16,8 @@ from time import monotonic, sleep
 import httpx
 import pytest
 
+from tests._source import SERVER_PYTHONPATH
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -34,7 +36,7 @@ def live_server(db_path):
         port = candidate.getsockname()[1]
     env = {
         **os.environ,
-        "PYTHONPATH": str(ROOT / "server/src"),
+        "PYTHONPATH": SERVER_PYTHONPATH,
         "TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": credential("enroll-alice")}),
     }
     command = [sys.executable, "-m", "teamup_server.main", "--db", str(db_path)]

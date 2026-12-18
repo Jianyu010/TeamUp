@@ -389,7 +389,7 @@ def test_server_flags_must_be_supplied_together(tmp_path, monkeypatch):
 
 
 def test_a_rolled_back_reminder_scan_retries_the_same_page(tmp_path, monkeypatch):
-    from teamup_server import collaboration as module
+    from teamup_core import collaboration as module
 
     clock = Clock()
     instance = collaboration(tmp_path, clock)

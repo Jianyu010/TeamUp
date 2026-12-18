@@ -1,0 +1,32 @@
+# Authority receipt ledger v1
+
+[Collaboration parity v1](../architecture/collaboration-parity-v1.md) requires a single transactional writer and contiguous replay. The experimental [ledger](../../client/shared/src/teamup_client/authority.py) provides those storage primitives for a future designated client. Existing Native, Slack, Feishu, IPC and MCP behavior stays unchanged. This module does not provision credentials, run a transport or enable production replication.
+
+## Local trusted boundary
+
+The composition root supplies an owner-protected database path on local storage, an externally trusted `AuthorityPin(deployment, epoch, key_id)`, a verifier bound to its key and, for the writer only, an in-memory signer. The pin and writer or replica role are persisted at creation and checked on each transaction. Different pins and role changes fail closed. Never promote a replica on timeout. Moving to another epoch requires the separate fenced migration procedure.
+
+Construct `Command(actor, operation, request_id, payload, private=True)` from authenticated identity, stable operation name, caller-generated key and canonical request bytes. The trusted caller classifies the operation from the target and policy. Never delegate actor, private classification, capability or pin selection to a message sender. Only a confidential authenticated path may set `secure_private=True`. Private operations otherwise raise `private_transport_unavailable` before any application callback. A receipt contains sensitive original bytes. Full replica streams are for equally trusted, protected authority storage only. Never publish them into group messages or give them to ordinary participants.
+
+The required `authorize(db, command)` callback checks current authenticated access and target classification inside the transaction, including on lookup, retries and replay. Only literal True authorizes. Denials raise terminal `permission_denied`. All callbacks are trusted synchronous local functions. Authorization is read-only. Mutations use only their own tables on the supplied SQLite connection. No nested transaction, commit, rollback, DDL scripts that implicitly commit, network, external delivery or other side effects are allowed. Use durable outbox rows for later delivery. Signing and verification use only local memory. The ledger owns commit and rollback.
+
+## Operations
+
+- `AuthorityLedger.commit(command, execute)` serializes writes. The callback `execute(db, command)` returns result bytes in the same transaction as the signed receipt. An identical authorized retry returns the original verified receipt without executing again. A changed payload or classification under the same actor, operation and request ID raises `idempotency_conflict`.
+- `AuthorityLedger.lookup(command)` returns a verified receipt or None for an authoritative miss. After an unknown send outcome, only a successful negative lookup permits retransmission. Errors are never negative lookups.
+- `ReplicaLedger.apply(receipt, project)` verifies the pin and signature, then projects only the next sequence with the exact previous digest. The callback `project(db, receipt)` runs atomically with recording the receipt. An identical replay returns False without projection. A new application returns True. Reject gaps with `sequence_gap` and forks or reused keys with `divergent_history`. Suspend further delivery until the caller repairs a gap from the authority.
+- `AuthorityError.code` also distinguishes `pin_mismatch`, `role_mismatch` and `invalid_signature`. Storage failures and callback exceptions propagate. A failure before commit rolls back both domain changes and the receipt. Return or deliver the receipt only after commit.
+
+The signed bytes are the compact ASCII JSON array produced by `Receipt.signing_bytes()`. It binds a version domain, pin, one-based sequence, previous digest (empty at genesis), actor, operation, request ID, private bit, payload and result. Binary fields use standard base64. Each successor references SHA-256 of the preceding signed content, excluding signature bytes. The signer returns nonempty bytes and the pinned verifier must return True. Key management and signature algorithms belong to the trusted host.
+
+Retain receipts for the authority lifetime. Storage grows linearly with unique command count plus retained request, response and signature bytes. Preserve the complete database including receipts when snapshotting or compacting. Restore only a trusted complete snapshot under the original pin with the old writer stopped and no missing committed suffix. Restoring an older snapshot as a competing writer is unsafe.
+
+`ReplicaLedger.cursor()` returns the last committed contiguous sequence, zero for an empty replica. It exposes no receipt contents. It is local authority metadata, never evidence of a caller's permission.
+
+## Verification
+
+On macOS arm64, Python 3.13.13, the following command passed 17 tests (nine ledger cases and eight boundary checks). The ledger tests use an injected test signer and temporary SQLite files. They cover competing retries, conflict detection, snapshot restoration, authorization revocation, pin changes, fork detection, receipt tampering, missing private transport, projection rollback and a child process exiting during projection. This verifies local behavior only.
+
+```bash
+.venv/bin/python -m pytest -q tests/client/shared/src/teamup_client/test_authority.py tests/test_boundaries.py
+```

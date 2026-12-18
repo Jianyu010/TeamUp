@@ -298,7 +298,9 @@ OWNER_OPERATIONS = {
         }
     ),
     "set_wake": Operation(required={**IDENTITY, "rooms": _uuids, "senders": _uuids}),
-    "set_dm_wake": Operation(required={**IDENTITY, "senders": _uuids}),
+    "set_dm_wake": Operation(
+        required={**IDENTITY, "senders": _uuids}, optional={"all_senders": _boolean},
+    ),
     "leave_session_room": Operation(required={**IDENTITY, **ROOM}),
     "retire_session": Operation(required=IDENTITY),
     "release_session": Operation(required=IDENTITY, optional={"owner_override": _boolean}),
@@ -310,6 +312,8 @@ OWNER_OPERATIONS = {
 
 
 def valid_params(operation, params):
+    if params.get("all_senders") is True and params.get("senders"):
+        return False
     if params.get("mention_member_id") is not None and "mention_member_ids" in params:
         return False
     return (
