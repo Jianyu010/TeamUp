@@ -575,6 +575,15 @@ class Coordinator:
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
         return self.bindings.console_sessions()
 
+    def console_secure_private(self, session_id: str) -> bool:
+        """The private path that `binding_status.secure_private` reports for a Console session.
+
+        This Coordinator answers `secure_private: True` only for the native
+        sessions it currently serves; anything else, including a session it no
+        longer serves, has no confirmed private path for a Console read.
+        """
+        return any(session.id == session_id for session in self.bindings.console_sessions())
+
     def console_wake_unconfirmed(self, session_id: str) -> bool:
         session = self.bindings.console_session(session_id)
         return session is not None and self.delivery.wake_unconfirmed(session.identity)

@@ -1179,7 +1179,9 @@ def test_dm_reads_keep_the_expected_member_header_guard():
             calls.append((method, path, token))
             return {'dms': [], 'next_after': None}
 
-        reader = ConsoleReader(lambda: tuple(active), upstream)
+        reader = ConsoleReader(
+            lambda: tuple(active), upstream, secure_private=lambda identity: True,
+        )
         reader._reads = Barrier()
         async with serve_console(reader) as url:
             origin, credential = url.split('#')

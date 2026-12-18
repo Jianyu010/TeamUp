@@ -1,6 +1,7 @@
 """Read projections for the local console using existing member authorization."""
 
 import asyncio
+import logging
 import re
 import sys
 from collections import Counter, OrderedDict
@@ -612,20 +613,29 @@ class ConsoleReader:
         self._dm_capabilities.clear()
 
     def _session_secure_private(self, session: ConsoleSession) -> bool:
-        """Whether this session's transport has a secure private path.
+        """Whether an explicit resolver confirms this session's secure private path.
 
         The Coordinator answers `binding_status.secure_private` from the same
         native private path for the sessions it serves (_coordinator.py), and a
         group-only provider never reaches this reader: it answers the Console
         through its own projection and denies the private read before any group
-        I/O. An explicit resolver or lifecycle hook overrides that default.
+        I/O. A missing resolver, a non-True answer and a failing resolver all
+        deny (client-console.md#direct-messages-read-only).
         """
-        if self._secure_private is not None:
-            return self._secure_private(session.id) is True
-        reported = getattr(self._lifecycle, "console_secure_private", None)
-        if reported is not None:
-            return reported(session.id) is True
-        return True
+        resolver = self._secure_private
+        if resolver is None:
+            resolver = getattr(self._lifecycle, "console_secure_private", None)
+        if resolver is None:
+            return False
+        try:
+            return resolver(session.id) is True
+        except Exception:
+            # An indeterminate answer denies the private read and the capability.
+            logging.getLogger(__name__).warning(
+                "The secure private path could not be confirmed for a session",
+                exc_info=True,
+            )
+            return False
 
     def _dm_capability_key(self, session: ConsoleSession) -> tuple:
         return (
@@ -640,11 +650,12 @@ class ConsoleReader:
     async def _dm_index_supported(self, session: ConsoleSession) -> bool:
         """Confirm the participant-scoped DM index for one session.
 
-        Support needs a secure private path and a Server that confirms
-        `dm_index: true` through the opt-in discovery on `GET /v1/members/me`
-        (client-server-v1.md#participant-scoped-dm-index-34). A response without
-        that key, an older Server, or any failure leaves the session without a
-        DM entry.
+        Support needs an explicit secure private path and a Server that confirms
+        `dm_index: true` for the selected member through the opt-in discovery on
+        `GET /v1/members/me` (client-server-v1.md#participant-scoped-dm-index-34).
+        Only an answer from a successful discovery call is remembered: any
+        failure, including a forbidden one, advertises nothing and is retried on
+        the next refresh.
         """
         if not self._session_secure_private(session):
             return False
@@ -655,16 +666,15 @@ class ConsoleReader:
         try:
             async with asyncio.timeout(DM_NEGOTIATION_SECONDS):
                 profile = await self._read(session, "/members/me", {"include_dm_index": "true"})
-        except TimeoutError:
-            # A slow discovery is not an answer; the next refresh revalidates.
+        except (ClientError, TimeoutError):
+            # A failed discovery is not an answer: nothing is advertised and the
+            # next refresh asks again.
             return False
-        except ClientError as exc:
-            # Only a definitive Server answer is remembered; a transport failure
-            # leaves the entry hidden and revalidates on the next refresh.
-            if exc.code not in {"unavailable"}:
-                self._dm_capabilities[key] = False
-            return False
-        supported = isinstance(profile, dict) and profile.get("dm_index") is True
+        supported = (
+            isinstance(profile, dict)
+            and profile.get("member_id") == session.member_id
+            and profile.get("dm_index") is True
+        )
         self._dm_capabilities[key] = supported
         return supported
 
@@ -1157,8 +1167,10 @@ class ConsoleReader:
 
         Returns the session, or the answer that ends the read without any
         upstream call. The expected member is compared with the session's
-        current member, so a session that rebinds between render and read can
-        never answer for a member other than the one on screen.
+        current member, and the read also requires the explicit secure private
+        path, so a session that rebinds between render and read can never answer
+        for a member other than the one on screen and no private read is
+        dispatched without a confirmed private path.
         """
         try:
             session = self._current(identity)
@@ -1168,6 +1180,8 @@ class ConsoleReader:
             return {"state": "not_found"}
         if session.member_id != expected_member:
             return {"state": "member_identity_changed"}
+        if not self._session_secure_private(session):
+            return {"state": "private_transport_unavailable"}
         return session
 
     def _dm_failure(self, identity: str, expected_member: str, error: ClientError) -> dict:
@@ -1181,13 +1195,17 @@ class ConsoleReader:
         return {"state": error.code}
 
     def _dm_after_read(self, identity: str, expected_member: str) -> dict | None:
-        """Re-check the expected member after the upstream read."""
+        """Re-check the expected member and the secure path after the upstream read."""
         try:
             current = self._current(identity)
         except ClientError as guard:
             return {"state": guard.code}
         if current is None or current.member_id != expected_member:
             return {"state": "member_identity_changed"}
+        if not self._session_secure_private(current):
+            # The private path was revoked while the read was in flight: the
+            # answer is discarded and no data is returned.
+            return {"state": "private_transport_unavailable"}
         return None
 
     async def list_direct_messages(
