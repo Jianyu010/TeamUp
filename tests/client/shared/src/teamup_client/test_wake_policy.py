@@ -887,3 +887,47 @@ def test_unbound_status_rechecks_binding_after_account_lookup(tmp_path, change, 
             assert caught.value.code == "unavailable"
 
     asyncio.run(scenario())
+
+
+def test_delivery_guidance_tracks_current_room_permission_without_mutating_slot(tmp_path):
+    async def request(method, path, token, **kwargs):
+        assert method == "GET"
+        if path == "/account/members":
+            return {"members": []}
+        if path == "/invitations":
+            return {"invitations": []}
+        return await member_profile(method, path, token, **kwargs)
+
+    async def scenario():
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True, clock=lambda: 161,
+            )
+
+            async def status():
+                return await console.execute(BINDING.binding_key, "binding_status", {})
+
+            assert (await status())["wake_delivery"] is None
+            console._set_lease(IDENTITY, Lease("codex", "thread"))
+            assert (await status())["wake_delivery"]["state"] == "idle"
+            target = console.bindings.wake_target(IDENTITY)
+            key = target.lease.dispatch_key
+            slot = notices.begin_dispatch_slot(key, target.scope, target.binding_epoch, "mention", 8, True)
+            notices.update_dispatch_slot(key, slot, "submitting")
+            notices.note_dispatch_wait(key, slot, 100)
+            before = notices.dispatch_slot(key)
+            live = await status()
+            assert live["wake_readiness"]["state"] == "ready"
+            assert live["wake_readiness"]["poll"] is None
+            assert live["wake_delivery"]["poll"]["interval_seconds"] == 60
+            assert live["wake_delivery"]["unconfirmed"]
+            assert console.console_wake_unconfirmed(console._console_id(IDENTITY))
+            for rooms, senders in (([ROOM], []), ([ROOM], [SENDER]), ([], [])):
+                await set_wake(console, rooms, senders)
+                assert (await status())["wake_delivery"] == {
+                    "state": "ambiguous", "unconfirmed": True, "poll": None,
+                }
+            assert notices.dispatch_slot(key) == before
+
+    asyncio.run(scenario())

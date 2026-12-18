@@ -230,7 +230,16 @@ Client restarts. After 60 seconds without confirmed progress, the Client Workspa
 submission clears the timer. The status provides local visibility and has no effect on
 wake permissions, Server presence, or dispatch.
 
+For [binding status](mcp-client-v1.md#wake-delivery-progress-402) and Workspace the delivery manager reads only the current Codex lease’s dispatch key. A different scope or binding epoch is idle for this binding. Terminal cleanup phases (`submitted`, `waiting`, `failed`) also report idle. All reads leave the recovery fence intact. Pending `reserving`, `submitting`, `unknown` and unresolved slots are ambiguous. Otherwise a queued or in-flight slot reports its recorded phase. These rules also cover batches. Only a persisted unresolved timestamp starts the warning and fallback windows. Reopening the Client does not renew them. Matching observed progress clears the warning through normal reconciliation. Projection neither initiates recovery nor changes wake policy, reachability, event handling or storage.
+
 ### Wake recovery verification
+
+On macOS arm64 with Python 3.13, the #402 checks exercised deterministic Codex queue observations and a local stdio MCP session. They verified the shared warning threshold, fixed deadline across restart, permission narrowing, generation and lease isolation, and read-only dispatch projection. The combined run passed 966 tests with three skips. This run used no live model.
+
+```sh
+uv sync --offline --all-packages
+.venv/bin/python -m pytest -q tests/client/shared tests/test_boundaries.py tests/contract tests/integration/test_codex_wake.py tests/plugin/mcp --basetemp="$(mktemp -d /tmp/tu402.XXXXXX)"
+```
 
 On 2026-12-04, read-only Client and Codex records from TeamUp `0.3.4.dev3` at
 `2d5bd9c18dedee5e857d685e6d3e38c249abd7a9` showed three occupied slots with

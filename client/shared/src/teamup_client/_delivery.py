@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakValueDictionary
@@ -65,6 +66,13 @@ LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
 WAKE_UNCONFIRMED_SECONDS = 60
+DELIVERY_POLL_WINDOW = 600
+DELIVERY_POLL_INSTRUCTION = (
+    "Until the deadline, check teamup_binding_status before each poll. Stop if the check "
+    "fails, the binding or permissions change, or wake_delivery.poll disappears. "
+    "Page teamup_notifications normally, deduplicate by event ID and respect DM consent. "
+    "Arrivals are inbox-only. Never reconnect, resend or reset a dispatch to confirm it."
+)
 DEFAULT_REBIND_HOLD_SECONDS = 0.05
 BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
@@ -786,16 +794,49 @@ class DeliveryManager:
             or self._hold_until.get(scope, 0) > time.monotonic()
         )
 
-    def wake_unconfirmed(self, identity: tuple[str, str]) -> bool:
+    def wake_delivery(
+        self, identity: tuple[str, str], readiness: dict | None = None,
+    ) -> dict | None:
+        """Read the current Codex slot without reconciling or changing its fence."""
         target = self._bindings.wake_target(identity)
-        if target is None or target.lease is None:
-            return False
+        if (
+            target is None or target.member_id is None or target.lease is None
+            or target.lease.kind != "codex"
+        ):
+            return None
         slot = self._notices.dispatch_slot(target.lease.dispatch_key)
-        return (
-            slot is not None and slot.unresolved_since is not None
-            and slot.phase in ("submitting", "in_flight", "queued")
-            and self._clock() - slot.unresolved_since >= WAKE_UNCONFIRMED_SECONDS
-        )
+        if (
+            slot is None or (slot.scope, slot.epoch) != (target.scope, target.binding_epoch)
+            or slot.phase in ("submitted", "failed", "waiting")
+        ):
+            return {"state": "idle", "unconfirmed": False, "poll": None}
+
+        since = slot.unresolved_since
+        if since is None and slot.phase in ("queued", "in_flight"):
+            return {"state": slot.phase, "unconfirmed": False, "poll": None}
+
+        now = self._clock()
+        overdue = since is not None and now - since >= WAKE_UNCONFIRMED_SECONDS
+        poll = None
+        # A ready session may still have a room allowlist. The normal notification
+        # reader applies that filter only during the separate readiness fallback.
+        if (
+            overdue and since is not None and now < since + DELIVERY_POLL_WINDOW
+            and readiness is not None and readiness["state"] == "ready"
+            and readiness["rooms"] is None and readiness["poll"] is None
+            and target.wake_connected
+        ):
+            deadline = datetime.fromtimestamp(since + DELIVERY_POLL_WINDOW, UTC)
+            poll = {
+                "interval_seconds": 60,
+                "until": deadline.isoformat().replace("+00:00", "Z"),
+                "instruction": DELIVERY_POLL_INSTRUCTION,
+            }
+        return {"state": "ambiguous", "unconfirmed": overdue, "poll": poll}
+
+    def wake_unconfirmed(self, identity: tuple[str, str]) -> bool:
+        delivery = self.wake_delivery(identity)
+        return delivery is not None and delivery["unconfirmed"]
 
     def _keep_dispatch_slot(
         self, dispatch_key: DispatchKey, slot: DispatchSlot, status: str = "ambiguous"

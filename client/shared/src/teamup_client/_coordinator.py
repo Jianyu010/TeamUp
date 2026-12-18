@@ -253,7 +253,12 @@ class Coordinator:
             return profile
         if method == "binding_status":
             status = await self.bindings.binding_status(session, self.lifecycle.sync_retirement)
-            return {**status, "secure_private": True}
+            # Stay in the same synchronous turn as the verified binding snapshot.
+            delivery = (
+                self.delivery.wake_delivery(session.identity, status["wake_readiness"])
+                if status["state"] == "bound" else None
+            )
+            return {**status, "secure_private": True, "wake_delivery": delivery}
         if method == "connect_binding":
             return await self.bindings.connect_binding(session, sync_retirement=self.lifecycle.sync_retirement, **params)
         if method == "release_binding":
