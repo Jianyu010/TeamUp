@@ -17,6 +17,21 @@ TRANSPORT_V1 = (
     "arrival_spoof",
     "private_denial",
 )
+# Reviewer decision (issue #398): the v1 transport set stays byte-identical and
+# the fault cases join it as v2, verified by this same gate. There is no
+# separate fault gate. The new names are appended here and collected by
+# test_faults.py, so a v1 name still has exactly one passing source.
+TRANSPORT_V2 = TRANSPORT_V1 + (
+    "disconnect",
+    "duplicate_history",
+    "dropped_ack",
+    "restart_retry",
+    "revoked",
+    "private_send_no_leak",
+    "concurrent_read",
+    "continuation_loop",
+    "duplicate_ref_first_wins",
+)
 RELEASE_V1 = (
     "identity_and_replay",
     "board_cas",
@@ -54,11 +69,16 @@ def main():
     parser.add_argument("--release", action="store_true")
     options = parser.parse_args()
     evidence = Evidence()
+    here = Path(__file__).parent
     result = pytest.main(
-        ["-q", str(Path(__file__).with_name("test_transport.py"))],
+        [
+            "-q",
+            str(here / "test_transport.py"),
+            str(here / "test_faults.py"),
+        ],
         plugins=[evidence],
     )
-    missing = evidence.gaps(TRANSPORT_V1)
+    missing = evidence.gaps(TRANSPORT_V2)
     pending = evidence.gaps(RELEASE_V1)
     if missing:
         print("Missing transport evidence:", sorted(missing))
