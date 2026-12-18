@@ -231,7 +231,7 @@ order within each group.
 The Client's live Workspace response includes optional `wake_unconfirmed: true` on a
 registered Codex session when a persisted dispatch slot has gone 60 seconds without
 confirmed progress. The console shows **Wake unconfirmed** on that session card.
-The field is optional for older Clients and affects display only.
+The field is optional for older Clients and affects display only. It uses the same current lease, member scope, binding epoch and unresolved timer as [wake_delivery.unconfirmed](mcp-client-v1.md#wake-delivery-progress-402). An absent warning does not prove delivery.
 
 Refresh keeps the selected session visible. Changing search or scope clears the
 selected session and returns the panel to the top. The All sessions entry remains

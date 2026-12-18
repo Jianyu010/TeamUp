@@ -95,7 +95,8 @@ TOOLS = [
     tool(
         "binding_status",
         "Show this session's member and wake status and the signed-in account's available "
-        "members. Use this from an approved session to find the member you intend to take over.",
+        "members. Check wake_delivery for Codex dispatch progress when available. "
+        "Use this from an approved session to find the member you intend to take over.",
     ),
     tool(
         "release_binding",
@@ -620,6 +621,9 @@ def create_mcp(
             "TeamUp cannot wake this session: follow its instruction and arm a periodic "
             "teamup_notifications poll in your harness, and stop "
             "as soon as wake_readiness.poll is null. "
+            "Readiness does not confirm delivery. If binding status offers wake_delivery.poll, "
+            "follow its bounded instructions only while wake_readiness.poll is null. "
+            "Never run both polls. Missing delivery status means unknown. "
             "For a replayed wake, check recent room "
             "messages first. Reply in the original room with wake_event_id set to the "
             "mention's numeric event ID and client_message_id set to wake-<event_id>. "

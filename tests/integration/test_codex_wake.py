@@ -472,6 +472,10 @@ async def run_codex_wake_across_restart(root, port):
                         name="Codex worker",
                         description="Handles tasks after restarts.",
                     )
+                    status = await call(codex_mcp, thread, "binding_status")
+                    assert status["wake_delivery"] == {
+                        "state": "idle", "unconfirmed": False, "poll": None,
+                    }
                     await call(codex_mcp, thread, "join_room", room_id=room_id)
                     await call(codex_mcp, thread, "get_board", room_id=room_id)
                     await call(codex_mcp, thread, "ack_board", room_id=room_id, version=1)
