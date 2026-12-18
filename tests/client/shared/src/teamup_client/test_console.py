@@ -2277,6 +2277,33 @@ def test_dm_index_negotiation_is_cached_and_revalidated_on_scope_changes():
     asyncio.run(scenario())
 
 
+def test_dm_index_negotiation_is_revalidated_after_a_transport_fault():
+    async def scenario():
+        upstream = NegotiatingUpstream()
+        reader = ConsoleReader(dm_sessions, upstream)
+        assert (await reader.live_workspace())["sessions"][0]["dm_index"] is True
+        probes = len(upstream.probes())
+        # A refresh reuses the confirmed answer.
+        await reader.live_workspace()
+        assert len(upstream.probes()) == probes
+
+        # A transport fault revalidates the negotiated capability even when the
+        # binding revision, token, Server scope and connection phase are unchanged.
+        async def failing(method, path, token, *, query=None):
+            raise OSError("connection reset")
+
+        session = dm_sessions()[0]
+        reader._request = failing
+        faulted = await reader.list_direct_messages(session.id, session.member_id)
+        assert faulted == {"state": "unavailable"}
+        reader._request = upstream
+        live = await reader.live_workspace()
+        assert live["sessions"][0]["dm_index"] is True
+        assert len(upstream.probes()) == probes + 2
+
+    asyncio.run(scenario())
+
+
 def test_dm_index_needs_a_secure_private_path_and_a_confirming_server():
     async def scenario():
         # A transport without a secure private path never probes the Server.

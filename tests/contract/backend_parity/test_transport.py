@@ -29,6 +29,8 @@ REQUEST = "test-request"
 TARGETS = ("member-b", "member-a")
 
 DM = "5f2c1a0e-7c9b-4f2d-9a1e-3b6d5c8a2f41"
+MEMBER = "93e57f02-b2d7-4145-a968-9f0b60319c71"
+OTHER_MEMBER = "2c4d6e8f-1a3b-4c5d-9e7f-0a1b2c3d4e5f"
 PEER = "0f9b8c7d-6e5a-4b3c-8d2e-1f0a9b8c7d6e"
 DM_ENTRY = {
     "dm_id": DM,
@@ -67,7 +69,7 @@ PRIVATE_READS = (
 
 
 def sessions():
-    return (ConsoleSession("primary", "codex", "api", SECRET),)
+    return (ConsoleSession("primary", "codex", "api", SECRET, 0, MEMBER),)
 
 
 @asynccontextmanager
@@ -303,9 +305,17 @@ async def check_private_denial(provider):
         ) as server:
             request = ServerTransport([server], server).request
             async with console(ConsoleReader(sessions, request)) as http:
-                listing = await http.get("/api/dms", params={"session": "primary"})
+                listing = await http.get(
+                    "/api/dms",
+                    params={"session": "primary", "expected_member": MEMBER},
+                )
                 transcript = await http.get(
-                    "/api/dm-messages", params={"session": "primary", "dm": DM}
+                    "/api/dm-messages",
+                    params={
+                        "session": "primary",
+                        "dm": DM,
+                        "expected_member": MEMBER,
+                    },
                 )
                 # The private authority path served both reads with the selected
                 # session's own member credential and no group conversation.
@@ -324,6 +334,25 @@ async def check_private_denial(provider):
                     ("GET", "/v1/dms", "Bearer " + SECRET),
                     ("GET", f"/v1/dms/{DM}/messages", "Bearer " + SECRET),
                 ]
+                # A missing or mismatched identity is refused before upstream access.
+                before = len(authority.requests)
+                for path, params in (
+                    ("/api/dms", {"session": "primary"}),
+                    ("/api/dm-messages", {"session": "primary", "dm": DM}),
+                ):
+                    refused = await http.get(path, params=params)
+                    assert refused.status_code == 400, (path, params)
+                    assert refused.json() == {"state": "invalid_request"}, (path, params)
+                for path, params in (
+                    ("/api/dms", {"session": "primary", "expected_member": OTHER_MEMBER}),
+                    (
+                        "/api/dm-messages",
+                        {"session": "primary", "dm": DM, "expected_member": OTHER_MEMBER},
+                    ),
+                ):
+                    refused = await http.get(path, params=params)
+                    assert refused.json() == {"state": "member_identity_changed"}, (path, params)
+                assert len(authority.requests) == before
                 # The same connection records the group conversation, so the two
                 # private reads above are a real absence of group I/O.
                 await NativeInbox(request, SECRET).read_changes(None)

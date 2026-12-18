@@ -387,8 +387,9 @@ class ConsoleReader:
         self._task_paging_generations: dict[str, str | None] = {}
         # Negotiated DM index support per session, keyed by the binding identity
         # and the Server scope it was confirmed under.
-        self._dm_capabilities: dict[tuple[str, int, str, tuple, int], bool] = {}
+        self._dm_capabilities: dict[tuple[str, int, str, tuple, int, int], bool] = {}
         self._connection_epoch = 0
+        self._transport_faults = 0
 
     def workspace_revision(self) -> int:
         return self._lifecycle.console_workspace_revision() if self._lifecycle else 0
@@ -573,6 +574,10 @@ class ConsoleReader:
             try:
                 response = await self._request("GET", path, session.token, query=query)
             except OSError:
+                # A transport fault means the connection may have changed: a
+                # negotiated capability is confirmed again before it is
+                # advertised, even when the binding and Server scope are not.
+                self._transport_faults += 1
                 raise unavailable() from None
             if self._current(session.id) != session:
                 raise self._session_error(session.id, session.revision)
@@ -629,6 +634,7 @@ class ConsoleReader:
             sha256(session.token.encode()).hexdigest(),
             self._current_version_scope(),
             self._connection_epoch,
+            self._transport_faults,
         )
 
     async def _dm_index_supported(self, session: ConsoleSession) -> bool:
