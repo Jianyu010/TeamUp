@@ -406,7 +406,8 @@
           <h3 id="focus-invite-title" class="sr-only">Invite members</h3>
           <form id="focus-invite-form">
             <label>Invitee <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
-            <label class="checkbox-label"><input type="checkbox" id="focus-invite-issue-token"> Issue one-time invitation token</label>
+            <label class="checkbox-label"><input type="checkbox" id="focus-invite-issue-token" aria-describedby="focus-invite-token-help"> Also generate a one-time invitation token</label>
+            <small id="focus-invite-token-help" class="muted">The invitee gets a DM either way. If checked, the token is shown once after sending.</small>
             <button type="submit" id="focus-invite" class="settings-primary-btn">Send invitation</button>
           </form>
           <div id="focus-invite-token-box" class="invite-token-box" hidden>
