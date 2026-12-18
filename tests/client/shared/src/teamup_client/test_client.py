@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -453,6 +454,22 @@ def test_private_acl_setup_never_removes_current_principal(tmp_path, monkeypatch
     assert set(calls[1][3:]) == {
         f"*{entry}" for entry in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4") if entry != sid
     }
+
+
+@pytest.mark.parametrize("username", ["alice\nnext", "alice\x1b", "用户"])
+def test_login_omits_unsafe_prompt_name(monkeypatch, tmp_path, username):
+    from teamup_client import _login
+
+    path = tmp_path / "client.json"
+    profile = object()
+    prompt = Mock(return_value=ACCOUNT_PASSWORD)
+    authenticate = AsyncMock()
+    monkeypatch.setattr(_login, "locked_config", lambda path: nullcontext(profile))
+    monkeypatch.setattr(_login, "_terminal_login", authenticate)
+    monkeypatch.setattr(getpass, "getpass", prompt)
+    _login.login(path, username)
+    prompt.assert_called_once_with("TeamUp password: ")
+    authenticate.assert_awaited_once_with(path, profile, username, ACCOUNT_PASSWORD)
 
 
 @pytest.mark.parametrize("legacy", [False, True])

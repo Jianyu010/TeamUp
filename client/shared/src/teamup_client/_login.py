@@ -30,11 +30,12 @@ async def _terminal_login(path, profile, username, password):
 
 
 def login(path, username):
+    account = f" for {username}" if username and username.isascii() and username.isprintable() else ""
     with locked_config(path) as profile:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
-                password = getpass.getpass(f"TeamUp password for {username}: ")
+                password = getpass.getpass(f"TeamUp password{account}: ")
         except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
             raise ConfigError(
                 "A terminal with hidden input is required for login"
