@@ -493,3 +493,240 @@ def test_other_root_changes_still_require_manual_review(fork, path):
     gh.file_entries.return_value[0]["filename"] = path
     ci.process(gh, event)
     assert not gh.approved
+
+
+@pytest.fixture
+def guide(fork, monkeypatch):
+
+    gh, event, run, grant = fork
+    pr = event["pull_request"]
+    pr.update(draft=False, author_association="CONTRIBUTOR", body="Refs #42")
+    file = gh.file_entries.return_value[0]
+    file.update(
+        filename="CONTRIBUTING.md",
+        changes=2,
+        patch="@@ -1 +1 @@\n-old\n+new",
+        sha="new",
+    )
+    gh.open_pulls_with_head.return_value = [7]
+    gh.issue.return_value = {"number": 42}
+    gh.memo = None
+    gh.base_changed_at.return_value = ""
+    gh.gate_description.return_value = ""
+    required = ci.load_policy()["required_checks"]
+    jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in required
+    ]
+    gh.check_runs.return_value = jobs
+    gh.history["/actions/runs/15/jobs"] = jobs
+    gh.history["/actions/runs/99/jobs"] = [
+        {"name": "3 · Advisory fork review", "conclusion": "success"}
+    ]
+    gh.pages.side_effect = lambda path, **kw: (
+        [] if path.startswith("/issues?") else gh.history[path]
+    )
+    gh.tree = {"path": file["filename"], "type": "blob", "mode": "100644", "sha": "new"}
+    gh.source = {
+        "path": ".github/workflows/gate-queue.yml",
+        "event": "workflow_run",
+        "head_sha": BASE,
+        "head_branch": "main",
+        "repository": {"full_name": gh.repo},
+    }
+    original = gh.call.side_effect
+
+    def api(method, path, body=None):
+        if path == "/pulls/7":
+            return pr
+        if path == "/actions/runs/99":
+            return gh.source
+        if path.endswith("?recursive=1"):
+            item = dict(gh.tree, sha="old") if BASE in path else gh.tree
+            return {"truncated": False, "tree": [item]}
+        if "/status?" in path:
+            return {"statuses": gh.history[f"/commits/{HEAD}/statuses"]}
+        return original(method, path, body)
+
+    def publish(sha, state, description, url=None, context="merge-gate"):
+        gh.history[f"/commits/{sha}/statuses"].insert(
+            0,
+            {
+                "context": context,
+                "description": description,
+                "state": state,
+                "creator": {"login": ci.BOT},
+                "target_url": url,
+            },
+        )
+
+    gh.status.side_effect = publish
+    gh.call.side_effect = api
+    monkeypatch.setenv("GITHUB_RUN_ID", "99")
+    monkeypatch.setattr(
+        fork_review.model_worker, "ask_for_text", Mock(return_value='{"findings":[]}')
+    )
+    ci.process(gh, event)
+    run.update(conclusion="success")
+    return gh, pr, run, grant, required
+
+
+def test_clean_accepted_guide_merges_without_ready(guide):
+    from scripts.ci import gate, merge
+
+    gh, pr, run, _, required = guide
+    assert gate.auto_problems(gh, pr, required)
+    fork_review.review(gh, run)
+    assert gate.auto_problems(gh, pr, required) == []
+    gate.auto(gh, 7, required, "run")
+    assert merge.still_mergeable(gh, 7, HEAD, required=required) is None
+    assert pr["labels"] == [{"name": ci.LABEL}]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "revoked",
+        "relabel",
+        "demoted",
+        "wrong-bot",
+        "hold",
+        "draft",
+        "no-issue",
+        "new-run",
+        "rerun",
+        "failed-job",
+        "old-base",
+        "wrong-workflow",
+        "mode",
+        "symlink",
+        "freeze",
+    ],
+)
+def test_merge_rechecks_live_guide_evidence(guide, case):
+    from scripts.ci import gate, merge
+
+    gh, pr, run, grant, required = guide
+    fork_review.review(gh, run)
+    gate.auto(gh, 7, required, "run")
+    assert merge.still_mergeable(gh, 7, HEAD, required=required) is None
+    if case == "revoked":
+        pr["labels"].clear()
+    if case == "relabel":
+        grant["id"] += 1
+    if case == "demoted":
+        gh.role.return_value = "write"
+    if case == "wrong-bot":
+        for row in gh.history[f"/commits/{HEAD}/statuses"]:
+            if row["context"].startswith("Fork review"):
+                row["creator"]["login"] = "someone"
+    if case == "hold":
+        pr["labels"].append({"name": "pr/hold"})
+    if case == "draft":
+        pr["draft"] = True
+    if case == "no-issue":
+        pr["body"] = ""
+    if case == "new-run":
+        run["id"] = 16
+        gh.history["/actions/runs/16/jobs"] = gh.check_runs.return_value
+    if case == "rerun":
+        run["run_attempt"] += 1
+    if case == "failed-job":
+        gh.history["/actions/runs/99/jobs"][0]["conclusion"] = "failure"
+    if case == "old-base":
+        gh.source["head_sha"] = "stale"
+    if case == "wrong-workflow":
+        gh.source["path"] = ".github/workflows/other.yml"
+    if case == "mode":
+        gh.tree["mode"] = "100755"
+    if case == "symlink":
+        gh.tree["mode"] = "120000"
+    if case == "freeze":
+        page = gh.pages.side_effect
+        gh.pages.side_effect = lambda path, **kw: (
+            [{"number": 1, "title": "freeze"}]
+            if path.startswith("/issues?")
+            else page(path, **kw)
+        )
+    assert merge.still_mergeable(gh, 7, HEAD, required=required) is not None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",
+        "not json",
+        "{}",
+        '{"findings":null}',
+        '{"findings":[{"severity":"P1"}],"findings":[]}',
+        '{"findings":[],"approve":true}',
+        '{"findings":[{"file":"CONTRIBUTING.md","severity":"P2","reason":"needs clarification"}]}',
+    ],
+)
+def test_missing_invalid_or_nonempty_verdict_does_not_merge(guide, answer):
+    from scripts.ci import gate
+
+    gh, pr, run, _, required = guide
+    fork_review.model_worker.ask_for_text.return_value = answer
+    fork_review.review(gh, run)
+    assert gate.auto_problems(gh, pr, required)
+    assert not gh.status.called
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/modules/mcp-client-v1.md",
+        "docs/architecture/README.md",
+        "docs/ci/README.md",
+        "docs/tutorials/login.md",
+        "docs/tutorials/custom/guide.md",
+        "docs/tutorials/x.md.py",
+        "tests/something.md",
+        "client/README.md",
+        "tests/test_feature.py",
+        "SECURITY.md",
+    ],
+)
+def test_other_paths_require_ready(guide, path):
+    from scripts.ci import fork_policy
+
+    gh, _, _, _, _ = guide
+    item = gh.file_entries.return_value[0]
+    assert not fork_policy.low_risk([{**item, "filename": path}])
+
+
+def test_small_guide_scope_excludes_structural_or_large_changes(guide):
+    from scripts.ci import fork_policy
+
+    gh, _, _, _, _ = guide
+    item = gh.file_entries.return_value[0]
+    for path in (
+        "README.md",
+        "docs/modules/quickstart.zh-CN.md",
+        "docs/tutorials/new.md",
+    ):
+        assert fork_policy.low_risk([{**item, "filename": path, "status": "added"}])
+    for edit in (
+        {"previous_filename": "code.py"},
+        {"status": "removed"},
+        {"patch": ""},
+        {"patch": "+truncated"},
+        {"changes": 201, "patch": "+line\n" * 201},
+    ):
+        assert not fork_policy.low_risk([{**item, **edit}])
+    assert not fork_policy.low_risk([item] * 7)
+
+
+def test_non_guide_with_clean_review_needs_final_approval(guide):
+    from scripts.ci import gate
+
+    gh, pr, run, grant, required = guide
+    gh.file_entries.return_value[0]["filename"] = "client/example.py"
+    gh.history[f"/commits/{HEAD}/statuses"][0]["description"] = ci.scope(
+        pr, gh.file_entries.return_value, grant
+    )
+    fork_review.review(gh, run)
+    assert not gh.status.called
+    assert gate.auto_problems(gh, pr, required)
+    assert gate.override(gh, pr, required, "run", sender="owner") == []

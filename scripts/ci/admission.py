@@ -1,41 +1,30 @@
 """Admit native fork CI runs using trusted metadata only."""
 
-import hashlib
 import json
 import os
 import re
 import time
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
+from scripts.ci.fork_policy import (
+    BOT,
+    LABEL,
+    MARK,
+    SENSITIVE,
+    WORKFLOW,
+    Pause,
+    changed_files,
+    grant_for,
+    require,
+    scope_digest,
+)
 from scripts.ci.gate import (
-    HOLD_NAMES,
-    MAINTAINER_ROLES,
     GitHub,
     load_policy,
     native_fork_run,
     routing_problems,
 )
-
-LABEL = "ci/accepted"
-BOT = "github-actions[bot]"
-MARK = "<!-- teamup-admission "
-WORKFLOW = "/actions/workflows/pr.yml"
-SENSITIVE = re.compile(
-    r"login|account|binding|auth|credential|token|password|security|permission|session|secret|migration|"
-    r"install|release|backup|restore|exec|remote|wake|deploy|\.lock$|package\.json$",
-    re.IGNORECASE,
-)
-
-
-class Pause(Exception):
-    """A decision safe to display to the contributor."""
-
-
-def require(ok, reason):
-    if not ok:
-        raise Pause(reason)
 
 
 def scope(pr, files, grant):
@@ -62,52 +51,7 @@ def scope(pr, files, grant):
         ),
         "This area needs manual review.",
     )
-    head = pr["head"]
-    data = [
-        grant["id"],
-        pr["number"],
-        pr["user"]["id"],
-        head["repo"]["id"],
-        head["ref"],
-        pr["base"]["ref"],
-        paths,
-    ]
-    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
-
-
-def grant_for(gh, pr):
-    labels = {item["name"] for item in pr["labels"]}
-    require(LABEL in labels, "Waiting for a maintainer to accept the scope.")
-    require(not labels & HOLD_NAMES, "Processing paused by a maintainer.")
-    events = gh.pages(f"/issues/{pr['number']}/events")
-    require(len(events) < 3000, "Too much history for automatic approval.")
-    changes = [
-        e
-        for e in events
-        if e["event"] in ("labeled", "unlabeled")
-        and e.get("label", {}).get("name") == LABEL
-    ]
-    require(
-        changes and changes[-1]["event"] == "labeled", "Waiting for a fresh acceptance."
-    )
-    grant = changes[-1]
-    require(
-        gh.role(grant["actor"]["login"]) in MAINTAINER_ROLES,
-        "Only admins and maintainers can admit a contribution.",
-    )
-    require(
-        not any(
-            e["event"] in ("base_ref_changed", "closed", "reopened")
-            and e["created_at"] >= grant["created_at"]
-            for e in events
-        ),
-        "Please request a new scope decision after reopening or retargeting.",
-    )
-    age = datetime.now(UTC) - datetime.fromisoformat(grant["created_at"])
-    require(
-        age < timedelta(days=7), "Acceptance expired. Please request another review."
-    )
-    return grant
+    return scope_digest(pr, files, grant)
 
 
 def select_run(pr, runs, grant, workflow_id):
@@ -202,12 +146,6 @@ def approve(gh, pr, grant):
     return "CI approved. Check **Checks** and push fixes to this branch."
 
 
-def changed_files(gh, pr):
-    # Bind the diff to immutable endpoints even if a push races this request.
-    base, head = pr["base"]["sha"], pr["head"]["sha"]
-    return gh.call("GET", f"/compare/{base}...{head}?per_page=1")["files"]
-
-
 def anchor_of(previous):
     if previous:
         match = re.match(re.escape(MARK) + r"([0-9a-f]{40}) -->", previous["body"])
@@ -291,7 +229,7 @@ def process(gh, event):
     body = (
         f"{MARK}{anchor} -->\nThanks for contributing! **Fork CI** · "
         f"`{pr['head']['sha'][:8]}`\n\n{message}\n\n"
-        "A maintainer reviews the final revision before merging. "
+        "Small guide updates may merge after CI and a clean AI review. Other changes need `ready`. "
         "[Contribution guide](https://github.com/"
         + gh.repo
         + "/blob/main/CONTRIBUTING.md)"

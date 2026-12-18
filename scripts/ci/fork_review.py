@@ -1,11 +1,11 @@
-"""Text-only, advisory review of admitted public fork diffs."""
+"""Text-only review of admitted public fork diffs."""
 
 import json
 import os
 import re
 from pathlib import Path
 
-from scripts.ci import admission, model_worker
+from scripts.ci import admission, fork_policy, model_worker
 from scripts.ci.gate import GitHub, load_policy
 
 MARK = "<!-- teamup-fork-review "
@@ -39,8 +39,14 @@ def messages(files):
     return request
 
 
-def render(answer, files):
-    result = json.loads(answer)
+def findings(answer, files):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate review fields")
+        return fields
+
+    result = json.loads(answer, object_pairs_hook=unique_fields)
     if not isinstance(result, dict) or set(result) != {"findings"}:
         raise ValueError("invalid response")
     items = result["findings"]
@@ -62,7 +68,11 @@ def render(answer, files):
         # Keep every untrusted character in an indented code block.
         line = " ".join(f"{level} {path} — {reason}".split())
         rows.append("    " + line.replace("@", "＠"))
-    return "\n".join(rows) or "No actionable findings reported."
+    return rows
+
+
+def render(answer, files):
+    return "\n".join(findings(answer, files)) or "No actionable findings reported."
 
 
 def first_execution(gh, run):
@@ -120,7 +130,7 @@ def eligible(gh, number, run):
 
 
 def review(gh, run):
-    title = re.fullmatch(r"CI #([1-9][0-9]*) at [a-f0-9]{40}", run["display_title"])
+    title = re.fullmatch(r"CI #([1-9][0-9]*) at ([a-f0-9]{40})", run["display_title"])
     if not title or run["event"] != "pull_request" or run["conclusion"] != "success":
         return
     number = int(title[1])
@@ -130,18 +140,17 @@ def review(gh, run):
     admission.require(
         set(load_policy()["required_checks"]) <= passed, "Incomplete job evidence."
     )
-    routine = all(
-        f["filename"].endswith(".md") and f["status"] in ("added", "modified")
-        for f in files
-    )
-    risk = "Documentation candidate" if routine else "Code or structural change"
+    routine = fork_policy.low_risk(files)
+    risk = "Documentation candidate" if routine else "Final maintainer review required"
+    clean = False
     try:
         answer = model_worker.ask_for_text(messages(files), MODEL, 6000)
-        verdict = (
-            render(answer, files)
-            if answer.strip()
-            else "The review worker returned no text. Please review manually."
-        )
+        if answer.strip():
+            rows = findings(answer, files)
+            clean = not rows
+            verdict = "\n".join(rows) or "No actionable findings reported."
+        else:
+            verdict = "The review worker returned no text. Please review manually."
     except (
         OSError,
         RuntimeError,
@@ -153,12 +162,36 @@ def review(gh, run):
         verdict = "Automated review unavailable or incomplete. Please review manually."
     if eligible(gh, number, run)[2] != grant_id:
         return
+    approved = routine and clean
+    outcome = (
+        "Eligible for automatic merge once the gate confirms the current checks."
+        if approved
+        else "Push a fix or request a maintainer’s final `ready` review."
+    )
     body = (
-        f"{marker}\n**Advisory fork review** · `{run['head_sha'][:8]}` · {risk}\n\n"
+        f"{marker}\n**Fork review** · `{run['head_sha'][:8]}` · {risk}\n\n"
         f"{verdict}\n\nAddress findings or explain your reasoning here. "
-        "Treat suggestions as untrusted. A maintainer must review the final revision."
+        f"Treat suggestions as untrusted. {outcome}"
     )
     gh.call("POST", f"/issues/{number}/comments", {"body": body})
+    if approved:
+        sha = run["head_sha"]
+        pr = gh.pull(number, wait=False)
+        if pr["head"]["sha"] != sha or pr["base"]["sha"] != title[2]:
+            return
+        grant = admission.grant_for(gh, pr)
+        if grant["id"] != grant_id:
+            return
+        digest = fork_policy.review_digest(
+            admission.scope(pr, files, grant), sha, title[2], run
+        )
+        gh.status(
+            sha,
+            "success",
+            digest,
+            f"https://github.com/{gh.repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+            context=fork_policy.review_context(number),
+        )
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 # and runs them on hosted runners. These jobs run only scripts from main.
 #
 # - revoke: a PR-checks run that ends without success fails `merge-gate` on its commit.
+# - fork-review: the trusted reviewer publishes evidence before auto judges a guide.
 # - auto: the automatic route. When CI passes on a head, `merge-gate` goes green when every
 #   required check passed, layer 1 holds nothing, the OpenCode review of that head is clean with
 #   every finding answered, and the PR is not a draft, on `pr/hold`, or conflicting. When only the
@@ -35,7 +36,7 @@ on:
 permissions: {}
 
 env:
-  FETCH: scripts/ci/gate.py scripts/ci/merge.py scripts/ci/freeze.py scripts/ci/labels.py .github/ci/policy.json docs/ci/labeling.md
+  FETCH: scripts/ci/gate.py scripts/ci/fork_policy.py scripts/ci/merge.py scripts/ci/freeze.py scripts/ci/labels.py .github/ci/policy.json docs/ci/labeling.md
 
 jobs:
   revoke:
@@ -74,15 +75,16 @@ jobs:
         run: python3 -E -s -m scripts.ci.gate revoke --sha "$SHA" --workflow "$WORKFLOW" --conclusion "$CONCLUSION" --run-id "$RUN_ID"
 
   auto:
+    needs: fork-review
     name: 5 · Merge Gate · auto
     if: >-
-      ${{ github.event_name == 'schedule'
+      ${{ !cancelled() && (github.event_name == 'schedule'
       || (github.event_name == 'workflow_dispatch'
           && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
       || (github.event_name == 'workflow_run'
       && contains(fromJSON('["pull_request","pull_request_target"]'), github.event.workflow_run.event)
       && github.event.workflow_run.name != 'Merge Gate'
-      && github.event.workflow_run.conclusion == 'success') }}
+      && github.event.workflow_run.conclusion == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:
@@ -289,7 +291,7 @@ jobs:
       contents: read
       pull-requests: write # publish feedback on the pull request
       issues: write
-      statuses: read
+      statuses: write # publish the revision-bound verdict
     steps:
       - name: Fetch main's gate (contents API, not git)
         timeout-minutes: 2
@@ -299,7 +301,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/gate"
-          for f in scripts/ci/gate.py scripts/ci/admission.py scripts/ci/fork_review.py scripts/ci/model_worker.py .github/ci/policy.json; do
+          for f in scripts/ci/gate.py scripts/ci/fork_policy.py scripts/ci/admission.py scripts/ci/fork_review.py scripts/ci/model_worker.py .github/ci/policy.json; do
             mkdir -p "$RUNNER_TEMP/gate/$(dirname "$f")"
             curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
