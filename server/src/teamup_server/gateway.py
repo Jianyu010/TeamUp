@@ -580,7 +580,7 @@ class _DMMessage(_Body):
     text: _LongText
 
 
-_EVENT_KINDS = frozenset(("message", "mention", "dm", "room_left"))
+_EVENT_KINDS = frozenset(("message", "mention", "dm", "room_left", "member_joined"))
 
 
 def _event_kinds(value: str | None) -> tuple[str, ...]:

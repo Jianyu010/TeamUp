@@ -1,6 +1,6 @@
 # Backend parity evidence v1
 
-The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers only the [bound send operation](../modules/communication.md). It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates.
+The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md) and the distinction between room text and authoritative arrival events. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates.
 
 Run from the repository root in a synced workspace.
 
@@ -12,6 +12,7 @@ The gate requires every combination of backend and transport case to pass once. 
 
 | Case | Observable assertion |
 | --- | --- |
+| arrival_spoof | A message containing arrival-shaped JSON remains an ordinary message on every backend. Only an authenticated membership event can generate an arrival notice. |
 | send | One post to the intended group, exact text, usable provider reference |
 | expired | Rejected credentials produce no accepted post or credential disclosure |
 | throttle_retry | A rate limit triggers no automatic retry. One caller retry after rejection gets one acceptance |

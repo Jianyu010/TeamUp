@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 PROVIDERS = ("native", "slack", "feishu")
-TRANSPORT_V1 = ("send", "expired", "throttle_retry", "lost_ack", "addressed")
+TRANSPORT_V1 = ("send", "expired", "throttle_retry", "lost_ack", "addressed", "arrival_spoof")
 RELEASE_V1 = (
     "identity_and_replay",
     "board_cas",

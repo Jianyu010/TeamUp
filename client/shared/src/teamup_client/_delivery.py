@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -402,6 +403,49 @@ class DeliveryManager:
             self._invalidate_sync(self._target(session).scope)
             session.harness_changed.set()
 
+    async def readable_arrivals(self, session: DeliverySession, *, unread_only=False) -> set[tuple[str, str]]:
+        """Authorize generation-bound notices from one fresh, complete membership list."""
+        target = self._target(session)
+        generations = self._notices.arrival_generations(target.scope, unread_only=unread_only)
+        if not generations:
+            return set()
+        try:
+            async with asyncio.timeout(LOOKUP_TIMEOUT):
+                result = await self._upstream.request(
+                    "GET", "/rooms", target.member_token, query={"include_membership": "true"}
+                )
+        except (ClientError, OSError, TimeoutError):
+            self._bindings.require_session_binding(session.identity, target.revision)
+            return set()
+        self._bindings.require_session_binding(session.identity, target.revision)
+        if not isinstance(result, dict) or not isinstance(result.get("rooms"), list):
+            return set()
+        rooms = result["rooms"]
+        current = set()
+        seen_rooms = set()
+        allowed = set()
+        for room in rooms:
+            if not isinstance(room, dict) or not is_uuid(room.get("room_id")):
+                return set()
+            generation = room.get("membership_id")
+            if (
+                not isinstance(generation, str) or not re.fullmatch("[a-f0-9]{32}", generation)
+                or room["room_id"] in seen_rooms
+            ):
+                return set()
+            seen_rooms.add(room["room_id"])
+            membership = (room["room_id"], generation)
+            current.add(membership)
+            version = room.get("current_board_version")
+            ack = room.get("acked_board_version")
+            if (
+                membership in generations and room.get("arrival_readable") is True
+                and is_integer(version, 1) and type(ack) is int and ack == version
+            ):
+                allowed.add(membership)
+        self._notices.discard_arrivals(target.scope, generations - current)
+        return allowed
+
     def read_notifications(
         self,
         session: DeliverySession,
@@ -410,6 +454,7 @@ class DeliveryManager:
         *,
         codex_thread: str | None = None,
         rooms: frozenset[str] | None = None,
+        arrivals=(),
     ) -> dict:
         """One page of the session's notices.
 
@@ -419,10 +464,10 @@ class DeliveryManager:
         """
         target = self._target(session)
         if rooms is None:
-            notices = self._notices.page(target.scope, after, limit)
+            notices = self._notices.page(target.scope, after, limit, arrivals=arrivals)
         else:
             # Filtered in the store query, so excluded notices never crowd out allowed ones.
-            notices = self._notices.page(target.scope, after, limit, rooms=rooms)
+            notices = self._notices.page(target.scope, after, limit, rooms=rooms, arrivals=arrivals)
             if notices:
                 # Withheld notices the reader's cursor now passes stay readable later.
                 self._notices.withhold_outside(
@@ -466,13 +511,16 @@ class DeliveryManager:
             self._record_completion(scope, event_id)
             session.harness_changed.set()
 
-    def unread_status(self, scope: str) -> dict:
+    def unread_status(self, scope: str, arrivals=()) -> dict:
         counts = {"unread_mentions": self._notices.unread(scope)}
         if dms := self._notices.unread_dms(scope):
             counts["unread_dms"] = dms
         if departures := self._notices.unread_departures(scope):
             counts["unread_room_departures"] = departures
-        if room_notices := self._notices.unread_room_notices(scope):
+        room_notices = self._notices.unread_room_notices(scope)
+        if arrivals:
+            room_notices += self._notices.unread_arrivals(scope, arrivals)
+        if room_notices:
             counts["unread_room_notices"] = room_notices
         return counts
 

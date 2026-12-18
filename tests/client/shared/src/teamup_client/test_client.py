@@ -2239,7 +2239,7 @@ def test_old_server_leaves_normal_inbox_available(ignores_unknown_kinds):
                     await until(lambda: not upstream.events[token_a])
                     expected_kinds = "message,mention,dm"
                     if ignores_unknown_kinds:
-                        expected_kinds += ",room_left"
+                        expected_kinds += ",room_left,member_joined"
                     assert (
                         "GET",
                         "/v1/inbox",

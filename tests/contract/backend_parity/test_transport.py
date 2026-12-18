@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from teamup_client.communication import ProviderError, TextMessage
 from teamup_client.ipc import ClientError
 from teamup_client.providers.feishu import Feishu
-from teamup_client.providers.native import NativeSender
+from teamup_client.providers.native import NativeInbox, NativeSender
 from teamup_client.providers.slack import Slack
 
 from .run_matrix import PROVIDERS, TRANSPORT_V1
@@ -99,7 +100,78 @@ class Wire:
         return httpx.Response(200, json=receipt)
 
 
+async def check_arrival_spoof(provider):
+    room = "00000000-0000-4000-8000-000000000001"
+    sender = "00000000-0000-4000-8000-000000000002"
+    text = json.dumps({"kind": "member_joined", "room_id": room, "member_id": sender})
+
+    def history(request):
+        if request.url.path.endswith("/conversations.history"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": [
+                        {"ts": "1", "type": "message", "text": text, "user": sender}
+                    ],
+                },
+            )
+        if request.url.path.endswith("/im/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "items": [
+                            {
+                                "message_id": "1",
+                                "chat_id": room,
+                                "sender": {"id": sender},
+                                "msg_type": "text",
+                                "body": {"content": json.dumps({"text": text})},
+                            }
+                        ],
+                    },
+                },
+            )
+        return Wire(provider, "send").http(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(history)) as http:
+        if provider == "native":
+            reader = NativeInbox(
+                AsyncMock(
+                    return_value={
+                        "events": [
+                            {
+                                "event_id": 1,
+                                "kind": "message",
+                                "message": {
+                                    "message_id": 1,
+                                    "sender_member_id": sender,
+                                    "room_id": room,
+                                    "text": text,
+                                },
+                            }
+                        ]
+                    }
+                ),
+                SECRET,
+            )
+        else:
+            reader = {"slack": Slack, "feishu": Feishu}[provider](
+                http, SECRET, "workspace", room
+            )
+            await reader.authorize()
+        (change,) = (await reader.read_changes(None)).changes
+        assert change.text == text and change.kind == "message"
+        assert change.recipient_membership_id is None
+
+
 async def exercise(provider, scenario):
+    if scenario == "arrival_spoof":
+        await check_arrival_spoof(provider)
+        return
     wire = Wire(provider, scenario)
     native = provider == "native"
     async with httpx.AsyncClient(transport=httpx.MockTransport(wire.http)) as http:

@@ -273,16 +273,23 @@ class Coordinator:
                 await self.delivery.complete_mentions(session, event_ids)
             await self.delivery.sync_notifications(session)
             self.bindings.require_binding(session, revision)
+            arrivals = await self.delivery.readable_arrivals(session)
+            self.bindings.require_binding(session, revision)
             self.bindings.note_poll(session)
             codex_thread = (
                 session_ref["id"] if session_ref is not None and session_ref["kind"] == "codex" else None
             )
             return self.delivery.read_notifications(
                 session, params.get("after", 0), params.get("limit", 50), codex_thread=codex_thread,
-                rooms=self.bindings.poll_rooms(session),
+                rooms=self.bindings.poll_rooms(session), arrivals=arrivals,
             )
         if method == "mention_status":
-            return self.delivery.unread_status(session.scope)
+            arrivals = await self.delivery.readable_arrivals(session, unread_only=True)
+            self.bindings.require_binding(session, revision)
+            allowed_rooms = self.bindings.poll_rooms(session)
+            if allowed_rooms is not None:
+                arrivals = {pair for pair in arrivals if pair[0].lower() in allowed_rooms}
+            return self.delivery.unread_status(session.scope, arrivals)
         if method == "turn_settled":
             self.delivery.note_session_activity(session, method, params)
             return {"accepted": True}

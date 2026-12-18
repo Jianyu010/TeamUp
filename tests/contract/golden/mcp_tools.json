@@ -746,7 +746,7 @@
       }
     },
     "teamup_notifications": {
-      "description": "List received mentions, DM notices, room departures, and focused room notices after an event ID. Focused room notices prompt leadership actions, child lease extension, review of tasks brought into the parent room, liveness check-ins, idle checks and unresponsive-member alerts. Open room or DM history for message text. Rows stay after delivery, so a full first page can hold only older rows: when a page returns limit rows, pass its last event_id as after until a shorter page returns. Reading a mention leaves it available for handoff. To mark a handled mention complete without a room reply, pass its event ID in complete_event_ids.",
+      "description": "List received mentions, DM notices, room arrivals and departures, and focused room notices after an event ID. Focused room notices prompt leadership actions, child lease extension, review of tasks brought into the parent room, liveness check-ins, idle checks and unresponsive-member alerts. Open room or DM history for message text. Rows stay after delivery, so a full first page can hold only older rows: when a page returns limit rows, pass its last event_id as after until a shorter page returns. Reading a mention leaves it available for handoff. To mark a handled mention complete without a room reply, pass its event ID in complete_event_ids.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

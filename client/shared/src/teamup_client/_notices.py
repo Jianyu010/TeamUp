@@ -258,6 +258,17 @@ class NoticeStore:
             """)
 
             db.execute("""
+                CREATE TABLE IF NOT EXISTS room_arrival_notices (
+                    binding_scope TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    room_id TEXT NOT NULL,
+                    membership_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (binding_scope, event_id)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS room_departure_notices (
                     binding_scope TEXT NOT NULL,
                     event_id INTEGER NOT NULL,
@@ -469,6 +480,7 @@ class NoticeStore:
                 "room_control_notices",
                 "local_notices",
                 "room_departure_notices",
+                "room_arrival_notices",
                 "late_notices",
                 "withheld_notices",
                 "room_names",
@@ -601,6 +613,49 @@ class NoticeStore:
                 (generation, scope, member_id),
             )
             return self.binding_member(scope)
+
+    def record_arrival(self, scope, membership_id, notice):
+        with self._db:
+            inserted = self._db.execute(
+                """
+                INSERT INTO room_arrival_notices
+                    (binding_scope, event_id, room_id, membership_id, payload)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT (binding_scope, event_id) DO NOTHING
+                """,
+                (scope, notice["event_id"], notice["room_id"], membership_id, json.dumps(notice)),
+            )
+            if inserted.rowcount:
+                self._note_arrival(scope, notice["event_id"])
+
+    def arrival_generations(self, scope, *, unread_only):
+        return set(self._db.execute(
+            "SELECT DISTINCT room_id, membership_id FROM room_arrival_notices "
+            "WHERE binding_scope = ? AND (delivered = 0 OR ?)",
+            (scope, not unread_only),
+        ))
+
+    def discard_arrivals(self, scope, generations):
+        if not generations:
+            return
+        with self._db:
+            self._db.execute(
+                "DELETE FROM late_notices WHERE binding_scope = ? AND event_id IN ("
+                "SELECT event_id FROM room_arrival_notices WHERE binding_scope = ? "
+                "AND json_array(room_id, membership_id) IN (SELECT value FROM json_each(?)))",
+                (scope, scope, json.dumps(sorted(generations))),
+            )
+            self._db.executemany(
+                "DELETE FROM room_arrival_notices WHERE binding_scope = ? "
+                "AND room_id = ? AND membership_id = ?",
+                ((scope, room, generation) for room, generation in generations),
+            )
+
+    def unread_arrivals(self, scope, arrivals):
+        return self._db.execute(
+            "SELECT COUNT(*) FROM room_arrival_notices WHERE binding_scope = ? "
+            "AND delivered = 0 AND json_array(room_id, membership_id) IN (SELECT value FROM json_each(?))",
+            (scope, json.dumps(sorted(arrivals))),
+        ).fetchone()[0]
 
     def record_departure(self, scope, event_id, room_id):
         with self._db:
@@ -875,7 +930,7 @@ class NoticeStore:
                 (scope, event_id),
             )
 
-    def page(self, scope, after, limit, late=True, *, rooms=None):
+    def page(self, scope, after, limit, late=True, *, rooms=None, arrivals=()):
         """Notices after the cursor, in event order.
 
         With `late`, the page also holds notices recorded behind an event that an
@@ -908,6 +963,12 @@ class NoticeStore:
                 SELECT event_id, room_id, NULL, NULL, NULL, 'room_left', NULL
                 FROM room_departure_notices WHERE {wanted}
                 UNION ALL
+                SELECT event_id, room_id, NULL, NULL, NULL, 'member_joined', payload
+                FROM room_arrival_notices
+                WHERE {wanted} AND json_array(room_id, membership_id) IN (
+                    SELECT value FROM json_each(:arrivals)
+                )
+                UNION ALL
                 SELECT event_id, room_id, NULL, NULL, NULL, kind, payload
                 FROM room_control_notices WHERE {wanted}
                 UNION ALL
@@ -918,6 +979,7 @@ class NoticeStore:
             {
                 "scope": scope, "after": after, "late": int(late), "limit": limit,
                 "rooms": json.dumps(sorted(rooms or ())),
+                "arrivals": json.dumps(sorted(arrivals)),
             },
         )
         rows = []
@@ -969,6 +1031,15 @@ class NoticeStore:
                     """,
                     (scope, max([after, *event_ids])),
                 )
+                # A withheld arrival is still eligible after the board is acknowledged
+                # or the authority reconnects, even behind a later returned notice.
+                if addresses:
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO late_notices (binding_scope, event_id) "
+                        "SELECT binding_scope, event_id FROM room_arrival_notices "
+                        "WHERE binding_scope = ? AND delivered = 0 AND event_id > ? AND event_id <= ?",
+                        (scope, after, max(event_ids)),
+                    )
                 for table in ("late_notices", "withheld_notices"):
                     self._db.executemany(
                         f"DELETE FROM {table} WHERE binding_scope = ? AND event_id = ?",
@@ -981,6 +1052,11 @@ class NoticeStore:
             )
             self._db.executemany(
                 "UPDATE notices SET state = 'delivered' "
+                "WHERE binding_scope = ? AND event_id = ?",
+                addresses,
+            )
+            self._db.executemany(
+                "UPDATE room_arrival_notices SET delivered = 1 "
                 "WHERE binding_scope = ? AND event_id = ?",
                 addresses,
             )
@@ -1453,7 +1529,8 @@ class NoticeStore:
         Server event IDs share one sequence, so a grant notice at or below this mark
         predates the owner's choice and must not undo it (review F6 on #339).
         """
-        tables = ("notices", "dm_notices", "room_control_notices", "room_departure_notices")
+        tables = ("notices", "dm_notices", "room_control_notices", "room_departure_notices",
+                  "room_arrival_notices")
         newest = max(
             self._db.execute(
                 f"SELECT COALESCE(MAX(event_id), 0) FROM {table} WHERE binding_scope = ?", (scope,)

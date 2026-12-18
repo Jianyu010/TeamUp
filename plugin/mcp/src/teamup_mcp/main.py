@@ -432,7 +432,7 @@ TOOLS = [
     ),
     tool(
         "notifications",
-        "List received mentions, DM notices, room departures, and focused room notices "
+        "List received mentions, DM notices, room arrivals and departures, and focused room notices "
         "after an event ID. Focused room notices prompt leadership actions, child lease "
         "extension, review of tasks brought into the parent room, liveness check-ins, idle "
         "checks and unresponsive-member alerts. Open room or DM "
