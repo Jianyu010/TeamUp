@@ -15,7 +15,8 @@ def test_dedicated_antigravity_conversations_survive_retirement():
         port = available_port()
         dev = InstallDeveloper(root, "alice", port, auto_approve=True)
         config = dev.config_path.read_bytes()
-        first, second, third = [str(uuid4()) for _ in range(3)]
+        first = "ABCD1234-1234-4ABC-ABCD-123456789ABC"
+        second, third = str(uuid4()).upper(), str(uuid4())
 
         def launch(conversation, **overrides):
             return dev.agent(
@@ -56,8 +57,8 @@ def test_dedicated_antigravity_conversations_survive_retirement():
             dev.socket_path.unlink(missing_ok=True)
             with dev.daemon():
                 async with (
-                    launch(first) as stale,
-                    launch(second) as resumed,
+                    launch(first.lower()) as stale,
+                    launch(second.lower()) as resumed,
                     launch(third) as fresh,
                 ):
                     for method in ("binding_status", "release_binding", "register"):
@@ -70,6 +71,8 @@ def test_dedicated_antigravity_conversations_survive_retirement():
                         assert error.isError
                         assert "member_retired" in error.content[0].text
                         assert "dedicated launch" in error.content[0].text
+                    status = await tool(resumed, "binding_status")
+                    assert status["session"]["session_key"] == second
                     assert (await register(resumed, "Bob"))["member_id"] == bob[
                         "member_id"
                     ]

@@ -707,7 +707,7 @@ def test_binding_status_reports_policy_and_authenticated_invitation_count(tmp_pa
                 config(), SimpleNamespace(request=request),
                 notices, None, None, DRIVERS, signed_in_console=True,
             )
-            await confirm(console)
+            # First status call confirms the association and advances the revision.
             status = await console.execute(BINDING.binding_key, "binding_status", {})
             assert status["dm_wake_policy"] == "disabled"
             assert status["pending_invitations"] == 1
@@ -721,5 +721,38 @@ def test_binding_status_reports_policy_and_authenticated_invitation_count(tmp_pa
             invitations = None
             status = await console.execute(BINDING.binding_key, "binding_status", {})
             assert status["pending_invitations"] is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["/account/members", "/invitations"])
+@pytest.mark.parametrize("field", ["member_id", "binding_epoch", "revision"])
+def test_invitation_count_is_fenced_to_verified_recipient(tmp_path, stage, field):
+    async def scenario():
+        requested = []
+
+        async def request(method, path, token, **kwargs):
+            requested.append(path)
+            if path == stage:
+                session = console._sessions[IDENTITY]
+                if field == "member_id":
+                    session.member_id = SENDER
+                else:
+                    setattr(session, field, getattr(session, field) + 1)
+            if path == "/account/members":
+                return {"members": []}
+            if path == "/invitations":
+                return {"invitations": [{"invitation_id": ROOM}]}
+            return await member_profile(method, path, token, **kwargs)
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(), SimpleNamespace(request=request),
+                notices, None, None, DRIVERS, signed_in_console=True,
+            )
+            with pytest.raises(ClientError) as caught:
+                await console.execute(BINDING.binding_key, "binding_status", {})
+            assert caught.value.code == "unavailable"
+            assert requested[-1] == stage
 
     asyncio.run(scenario())

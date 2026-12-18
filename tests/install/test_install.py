@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from _stack import (
     CLIENT_PACKAGE,
+    CORE_PACKAGE,
     ROOT,
     agent_tool_names,
     build_wheels,
@@ -46,7 +47,7 @@ def venvs(wheels):
             "mcp": ["plugin/mcp", CLIENT_PACKAGE],
         }.items():
             create_venv(root / name)
-            pip_install(root / name, [wheels[p] for p in packages])
+            pip_install(root / name, [wheels[CORE_PACKAGE], *(wheels[p] for p in packages)])
             out[name] = root / name / "bin"
         yield out
     finally:
@@ -81,6 +82,7 @@ def imported_from(bin_dir, module):
 def test_wheels_are_built(wheels):
     assert {p.suffix for p in wheels.values()} == {".whl"}
     assert {p.name.split("-")[0] for p in wheels.values()} == {
+        "teamup_core",
         "teamup_server",
         "teamup_client",
         "teamup_mcp",
@@ -88,7 +90,7 @@ def test_wheels_are_built(wheels):
 
 
 @pytest.mark.parametrize(
-    ("project", "package_path"), [("client", CLIENT_PACKAGE), ("server", "server")]
+    ("project", "package_path"), [("client", CLIENT_PACKAGE), ("server", "server"), ("core", CORE_PACKAGE)]
 )
 def test_stamped_source_build_preserves_version_in_sdist_and_wheel(
     tmp_path, project, package_path
@@ -122,7 +124,8 @@ def test_stamped_source_build_preserves_version_in_sdist_and_wheel(
 
 @pytest.mark.parametrize(
     ("venv", "module"),
-    [("server", "teamup_server"), ("client", "teamup_client"), ("mcp", "teamup_mcp")],
+    [("server", "teamup_server"), ("client", "teamup_client"), ("mcp", "teamup_mcp"),
+     ("server", "teamup_core"), ("client", "teamup_core"), ("mcp", "teamup_core")],
 )
 def test_imports_resolve_from_the_venv(venvs, venv, module):
     where = imported_from(venvs[venv], module)

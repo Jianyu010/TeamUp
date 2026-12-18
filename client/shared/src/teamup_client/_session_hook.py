@@ -68,13 +68,13 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
         return
     session_id = event.get("session_id")
     if kind == "antigravity":
-        keys = ("conversationId", "conversation_id", "session_id")
+        keys = ("session_id", "conversation_id", "conversationId")
         ids = [event[key] for key in keys if key in event]
         if (native and "conversationId" not in event) or not all(map(is_uuid, ids)):
             return
         if len({value.lower() for value in ids}) != 1:
             return
-        session_id = ids[0].lower()
+        session_id = ids[0]
     if is_uuid(session_id):
         suffix = session_id[-8:].lower()
     elif kind == "claude-code" and is_string(session_id, limit=128):

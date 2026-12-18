@@ -504,7 +504,7 @@ def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str]
     """Resolve a dedicated process only. Never infer the last active chat."""
     native = environ.get("ANTIGRAVITY_CONVERSATION_ID")
     pinned = environ.get("TEAMUP_ANTIGRAVITY_CONVERSATION")
-    values = [v for v in (native, pinned) if v is not None]
+    values = [v for v in (pinned, native) if v is not None]
     if not values and not explicit:
         return None
     if (
@@ -520,7 +520,7 @@ def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str]
             "Antigravity needs one consistent conversation UUID. Remove global pins "
             "and launch a dedicated MCP process with ANTIGRAVITY_CONVERSATION_ID.",
         )
-    return {"id": values[0].lower(), "kind": "antigravity"}
+    return {"id": values[0], "kind": "antigravity"}
 
 
 def dsh_session(environ=os.environ) -> dict[str, str] | None:

@@ -1326,6 +1326,16 @@ class NoticeStore:
                     (scope,),
                 )
 
+    def uuid_session_keys(self, harness_instance_id, session_key):
+        """Find all legacy spellings, including pending or rejected sessions."""
+        return {
+            row[0] for row in self._db.execute(
+                "SELECT session_key FROM sessions "
+                "WHERE harness_instance_id = ? AND session_key = ? COLLATE NOCASE",
+                (harness_instance_id, session_key),
+            )
+        }
+
     def session(self, harness_instance_id, session_key):
         row = self._db.execute(
             "SELECT member_token, state, harness FROM sessions "

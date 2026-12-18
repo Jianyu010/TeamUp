@@ -4,12 +4,15 @@ import hashlib
 import json
 import re
 import tarfile
+from collections.abc import Iterable
 from contextlib import contextmanager
 from http.client import HTTPException
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
+
+from .core_wheel import CoreWheelCheck
 
 FEED_URL = "https://jianyu010.github.io/TeamUp/releases/v1.json"
 PROJECT_RELEASES = "https://github.com/Jianyu010/TeamUp/releases"
@@ -228,6 +231,14 @@ def _unpack_wheels(tar: tarfile.TarFile, wheelhouse: Path) -> set[str]:
     return seen
 
 
+def _check_core_version(server: str, version: str, wheels: Iterable[Path]) -> None:
+    check = CoreWheelCheck(server, version)
+    for wheel in wheels:
+        with wheel.open("rb") as stream:
+            check.inspect(wheel.name, stream)
+    check.finish()
+
+
 def verify_and_unpack(
     asset: dict, mirror: Path | None, staging: Path, python: str
 ) -> Path:
@@ -238,6 +249,7 @@ def verify_and_unpack(
         server_wheel = _read_manifest(tar, asset, python)
         if server_wheel not in _unpack_wheels(tar, wheelhouse):
             raise ValueError("release archive lacks the Server wheel")
+    _check_core_version(server_wheel, asset["version"], wheelhouse.glob("*.whl"))
     return wheelhouse / server_wheel
 
 
@@ -272,6 +284,7 @@ def package(
         or sum(wheel.stat().st_size for wheel in wheels.values()) > MAX_UNPACKED_BYTES
     ):
         raise ValueError("wheelhouse exceeds release archive limits")
+    _check_core_version(server_wheel.name, version, wheels.values())
     manifest = json.dumps(
         {
             "schema_version": 1,

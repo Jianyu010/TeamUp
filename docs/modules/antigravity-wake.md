@@ -80,7 +80,10 @@ and rejects conflicting legacy overrides before IPC. Autodetection still accepts
 `TEAMUP_ANTIGRAVITY_CONVERSATION` for legacy dedicated processes. A static
 binding must declare Antigravity and match the conversation. A reusable
 installation resolves each UUID independently under normal approval policy.
-A retired UUID stays retired. If a new chat reports `member_retired`, check
+Persist the exact conversation spelling on first approval and reuse that spelling
+when the same UUID arrives with different case. Legacy pins take spelling
+precedence when both launch values agree modulo case. Ambiguous existing
+case aliases fail closed. A retired UUID stays retired, including case variants. If a new chat reports `member_retired`, check
 whether its launcher reused an old process or a globally pinned conversation.
 Remove the pin and reconnect with a dedicated trusted launch for the new chat.
 Keep the existing installation key. A shared host without that launch capability

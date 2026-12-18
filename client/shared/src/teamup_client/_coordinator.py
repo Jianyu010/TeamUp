@@ -252,21 +252,7 @@ class Coordinator:
             self.delivery.remember_members(session.scope, [profile])
             return profile
         if method == "binding_status":
-            revision = session.revision
             status = await self.bindings.binding_status(session, self.lifecycle.sync_retirement)
-            if status["state"] == "bound":
-                # Consult the recipient's live listing. A DM is not proof of a valid invitation.
-                self.bindings.require_binding(session, revision)
-                status["pending_invitations"] = None
-                try:
-                    listing = await self._bound_request(
-                        session, revision, "GET", "/invitations", session.binding.member_token
-                    )
-                except ClientError:
-                    self.bindings.require_binding(session, revision)
-                else:
-                    if isinstance(listing.get("invitations"), list):
-                        status["pending_invitations"] = len(listing["invitations"])
             return {**status, "secure_private": True}
         if method == "connect_binding":
             return await self.bindings.connect_binding(session, sync_retirement=self.lifecycle.sync_retirement, **params)

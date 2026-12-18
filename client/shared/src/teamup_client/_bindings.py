@@ -944,6 +944,22 @@ class BindingManager:
                 "invalid_request", "This install needs a session ID from its harness"
             )
         identity = (install.harness_instance_id, session_ref["id"])
+        if session_ref["kind"] == "antigravity":
+            # Never create a new approval or credential for a case variant.
+            instance, native = identity
+            spellings = self._notices.uuid_session_keys(instance, native)
+            for records in (self.retired, self.pending_retirements):
+                spellings.update(
+                    key for owner, key in records
+                    if owner == instance and key.lower() == native.lower()
+                )
+            if len(spellings) > 1:
+                raise ClientError(
+                    "unauthorized",
+                    "Ambiguous Antigravity conversation. Ask the owner to review duplicate sessions.",
+                )
+            if spellings:
+                identity = (instance, next(iter(spellings)))
         if (
             session_ref["kind"] == "codex"
             and (static := self._codex_static.get((identity[0], identity[1].lower())))
@@ -1325,6 +1341,18 @@ class BindingManager:
                     "binding_displaced",
                 }:
                     raise
+        # Verification may have confirmed a new association or recovered a binding.
+        # Fence the rest of this read against changes to that verified identity.
+        revision = session.revision
+
+        def require_recipient(member):
+            self.require_binding(session, revision)
+            if (
+                member["member_id"].lower() != session.member_id
+                or member["binding_epoch"] != session.binding_epoch
+            ):
+                raise unavailable()
+
         account_members: list[dict] = []
         account_members_status = "sign_in_required"
         if self.account_token is not None:
@@ -1340,6 +1368,27 @@ class BindingManager:
                     raise unavailable()
                 account_members = listing["members"]
                 account_members_status = "ready"
+        private_status = {}
+        if bound_member is not None:
+            require_recipient(bound_member)
+            count = None
+            try:
+                listing = await self._upstream.request(
+                    "GET", "/invitations", session.binding.member_token
+                )
+            except ClientError:
+                # Discovery is optional. A failed lookup never means zero invitations.
+                pass
+            else:
+                if isinstance(listing.get("invitations"), list):
+                    count = len(listing["invitations"])
+            require_recipient(bound_member)
+            private_status = {
+                "pending_invitations": count,
+                "dm_wake_policy": (
+                    "allowlist" if self._notices.dm_wake_senders(session.scope) else "disabled"
+                ),
+            }
         state = (
             "displaced"
             if session.displaced_info is not None
@@ -1353,8 +1402,7 @@ class BindingManager:
             },
             "state": state,
             "bound_member": bound_member,
-            **({"dm_wake_policy": "allowlist" if self._notices.dm_wake_senders(session.scope)
-                                 else "disabled"} if state == "bound" else {}),
+            **private_status,
             "wake_connected": bool(bound_member is not None and session.wake_connected),
             "wake_capable": self.wake_supported(session),
             "wake_readiness": (

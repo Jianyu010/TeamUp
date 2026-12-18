@@ -545,15 +545,20 @@ async def run_dm_exchange(root, port):
                         "sender_member_id": alice["member_id"],
                     }
                     assert "text" not in notice
-                    # A DM notice never becomes a room mention: no desktop
-                    # reminder and no unread-mention hint on later tool calls.
+                    # No desktop wake without consent. An active agent still sees
+                    # a count-only DM reminder until it reads that notice.
                     await asyncio.sleep(1)
                     assert b.desktop_notices() == []
                     response = await agent_b.call_tool("teamup_find_members", {})
-                    assert len(response.content) == 1
+                    assert len(response.content) == 2
+                    assert response.content[1].text == (
+                        "TeamUp: 1 unread direct message. Call teamup_notifications to read them. "
+                        "Check teamup_list_my_invitations for pending invitations."
+                    )
                     assert (await tool(agent_b, "notifications"))["notifications"] == [
                         notice
                     ]
+                    assert len((await agent_b.call_tool("teamup_find_members", {})).content) == 1
                     assert await tool(
                         agent_b, "open_dm", member_id=alice["member_id"]
                     ) == {"dm_id": dm["dm_id"], "peer_member_id": alice["member_id"]}
