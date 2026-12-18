@@ -325,3 +325,33 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
         dialog.get_by_role("button", name="OK").click()
         expect(page.locator("#sign-in")).to_be_visible()
         expect(dialog).to_be_hidden()
+
+
+@pytest.mark.scenario("NS-26C", "Room settings keep choice controls beside their labels")
+def test_room_settings_choice_labels():
+    with browser_page(ORIGIN) as (page, expect):
+        html = (ASSETS / "index.html").read_text()
+        drawer = html[html.index('<aside id="room-settings-drawer"'):]
+        page.set_content(drawer[:drawer.index("</aside>") + len("</aside>")])
+        page.add_style_tag(path=str(ASSETS / "console.css"))
+        for control in ("focus-invite-issue-token", "visibility-retention-default"):
+            field = page.locator(f"#{control}")
+            field.evaluate("""input => {
+              for (let el = input; el; el = el.parentElement) el.hidden = false;
+            }""")
+            for width in (320, 960):
+                page.set_viewport_size({"width": width, "height": 800})
+                assert field.evaluate("""input => {
+                  const label = input.labels[0];
+                  const range = document.createRange();
+                  range.selectNodeContents(label.lastChild);
+                  const text = range.getClientRects()[0];
+                  const box = input.getBoundingClientRect();
+                  return box.width > 0 && box.right <= text.left &&
+                    text.left - box.right < 16 && text.top < box.bottom &&
+                    text.bottom > box.top && label.scrollWidth <= label.clientWidth;
+                }"""), (control, width)
+        token = page.get_by_role("checkbox", name="Also generate a one-time invitation token")
+        expect(token).not_to_be_checked()
+        page.get_by_text("Also generate a one-time invitation token", exact=True).click()
+        expect(token).to_be_checked()

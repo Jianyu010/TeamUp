@@ -626,8 +626,10 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .settings-pane { display: grid; gap: 12px; align-content: start; }
 .settings-pane[hidden] { display: none; }
 .settings-section { display: grid; gap: 10px; align-content: start; font-size: 13px; }
-.settings-section form, .settings-section label { display: grid; gap: 5px; }
-.settings-drawer :is(input:not([type="checkbox"]), select, textarea) {
+.settings-section form, .settings-section label:not(.checkbox-label) { display: grid; gap: 5px; }
+.settings-section .checkbox-label { align-items: flex-start; }
+.settings-section .checkbox-label input { flex: none; margin: 2px 0 0; }
+.settings-drawer :is(input:not([type="checkbox"], [type="radio"]), select, textarea) {
   min-width: 0; width: 100%; max-width: 100%; padding: 7px 9px; resize: vertical;
   border: 1px solid var(--edge); border-radius: 7px; background: #1e2929; color: inherit; font: inherit;
 }
