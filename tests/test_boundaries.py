@@ -237,8 +237,9 @@ def test_group_only_providers_never_reach_the_coordinator():
     directory = PACKAGES["teamup_client"]
     provider_side = {
         Path("_room_backend.py"), Path("_external.py"), Path("chat.py"),
-        Path("communication.py"), Path("providers/native.py"),
-        Path("providers/slack.py"), Path("providers/feishu.py"),
+        Path("communication.py"),
+        # Every provider module is covered by default, including a new one.
+        *(item.relative_to(directory) for item in sorted((directory / "providers").glob("*.py"))),
     }
     pure_console_helpers = {"installed_client_version", "transcript_page"}
     constructed = set()
