@@ -352,6 +352,8 @@ async def _owner(args):
             "session_key": args.session_key,
             "senders": args.senders,
         }
+        if args.all_senders:
+            params["all_senders"] = True
     elif args.decision is None:
         method, params = "sessions", {}
     else:
@@ -501,7 +503,12 @@ def main(argv=None):
     dm_wake.add_argument("--config", required=True, type=Path)
     dm_wake.add_argument("harness_instance_id")
     dm_wake.add_argument("session_key")
-    dm_wake.add_argument("--sender", action="append", default=[], dest="senders")
+    dm_policy = dm_wake.add_mutually_exclusive_group()
+    dm_policy.add_argument("--sender", action="append", default=[], dest="senders")
+    dm_policy.add_argument(
+        "--all-senders", action="store_true",
+        help="Allow every authenticated DM sender to wake this member, including after handoff",
+    )
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)

@@ -40,6 +40,13 @@ from ._upstream import console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
 
+
+def _dm_wake_policy(senders: list[str]) -> str:
+    if senders == ["*"]:
+        return "all"
+    return "allowlist" if senders else "disabled"
+
+
 BINDING_FIELDS = {
     "binding_epoch",
     "binding_pinned",
@@ -1087,7 +1094,7 @@ class BindingManager:
 
     def dm_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         sender = notice.get("sender_member_id")
-        if notice.get("kind") != "dm" or not isinstance(sender, str):
+        if notice.get("kind") != "dm" or not isinstance(sender, str) or not is_uuid(sender):
             return False
         session = self.sessions.get(identity)
         if session is None or session.pending_bind is not None or session.reconcile_hold:
@@ -1096,7 +1103,8 @@ class BindingManager:
             self.require_binding(session)
         except ClientError:
             return False
-        return sender.lower() in self._notices.dm_wake_senders(session.scope)
+        senders = self._notices.dm_wake_senders(session.scope)
+        return _dm_wake_policy(senders) == "all" or sender.lower() in senders
 
     def wake_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         session = self.sessions.get(identity)
@@ -1385,9 +1393,7 @@ class BindingManager:
             require_recipient(bound_member)
             private_status = {
                 "pending_invitations": count,
-                "dm_wake_policy": (
-                    "allowlist" if self._notices.dm_wake_senders(session.scope) else "disabled"
-                ),
+                "dm_wake_policy": _dm_wake_policy(self._notices.dm_wake_senders(session.scope)),
             }
         state = (
             "displaced"
@@ -1962,8 +1968,16 @@ class BindingManager:
             self._transition(session, "wake_changed")
         return changed
 
-    def set_dm_wake_permissions(self, session: Session, senders: list[str]) -> dict:
+    def set_dm_wake_permissions(
+        self, session: Session, senders: list[str], *, all_senders: bool = False
+    ) -> dict:
         self.require_approved(session)
+        if (
+            type(all_senders) is not bool or not isinstance(senders, list)
+            or len(senders) > 100 or (all_senders and senders)
+            or not all(is_uuid(sender) for sender in senders)
+        ):
+            raise ClientError("invalid_request", "Invalid DM sender policy")
         if session.displaced_info is not None:
             raise self.displaced_error(session.displaced_info)
         if session.unbound:
@@ -1973,9 +1987,11 @@ class BindingManager:
         if session.pending_bind is not None or session.reconcile_hold:
             raise unavailable()
         senders = sorted({sender.lower() for sender in senders})
-        self._notices.set_dm_wake_senders(session.scope, senders)
+        self._notices.set_dm_wake_senders(session.scope, ["*"] if all_senders else senders)
         session.notices_changed.set()
         session.harness_changed.set()
+        if all_senders:
+            return {"senders": [], "all_senders": True}
         return {"senders": senders}
 
     # Console Helpers -------------------------------------------------------

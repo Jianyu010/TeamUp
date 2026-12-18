@@ -403,7 +403,9 @@ class Coordinator:
                 owner_override=params.get("owner_override", False),
             )
         if method == "set_dm_wake":
-            return self.bindings.set_dm_wake_permissions(session, params["senders"])
+            return self.bindings.set_dm_wake_permissions(
+                session, params["senders"], all_senders=params.get("all_senders", False)
+            )
         return self.bindings.set_wake_permissions(identity, params["rooms"], params["senders"])
 
     async def _session_action(self, identity, room_id, membership_id=None):
