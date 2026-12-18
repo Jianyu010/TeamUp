@@ -56,3 +56,5 @@ uv run --no-sync teamup-client serve --config /private/path/client.json
 ```
 
 Follow the [local MCP setup instructions](quickstart.md#set-up-local-mcp) to configure stdio MCP once for your Claude Code installation. Each session registers and is approved separately. Resuming a session reuses its member identity. If the human sign-in token expires, sign in again when you need to register a new session.
+
+For unattended service on macOS or Linux, stop the Client and add `--renewable` to the login command above. Use HTTPS or the private Unix forward, and keep the profile directory accessible only to your account. This saves a separate private renewal credential next to the profile. The headless Client can then keep the login active without opening a Console. Restarting after the session has expired or been revoked requires a new login. See [renewable headless login](account-login-v1.md#renewable-headless-login-338).
