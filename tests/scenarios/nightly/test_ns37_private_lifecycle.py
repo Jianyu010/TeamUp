@@ -272,9 +272,10 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 )
                 await server.restart()
 
-                # The creator returns five minutes before grace expires. Keep
-                # chat fresh so inactivity cannot independently archive the room.
-                clock.now += timedelta(hours=23, minutes=55)
+                # Return 20 seconds before grace ends. Cross the deadline within
+                # this one heartbeat's 45-second lifetime, without a late rescue.
+                # Fresh chat rules out an independent inactivity closure.
+                clock.now += timedelta(hours=24) - timedelta(seconds=20)
                 await _beat(api, alice_a2_tok)
                 await api.call(
                     "POST",
@@ -282,8 +283,8 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                     alice_a2_tok,
                     json={"client_message_id": "return", "text": "Back before grace expires"},
                 )
-                clock.now += timedelta(minutes=6)
-                await _beat(api, alice_a2_tok, bob_b1_tok, carol_tok)
+                clock.now += timedelta(seconds=21)
+                await _beat(api, bob_b1_tok, carol_tok)
                 await server.restart()
                 await _expect_closure(api, carol_tok, priv_revive, "trusted_leadership_lost")
                 # Archived transcripts remain readable. A fresh write proves
@@ -343,10 +344,15 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 await server.restart()
                 await _expect_closure(api, carol_tok, priv_expire, "trusted_pool_lost")
 
-                # Both production copies expire 24 hours after closure.
-                clock.now += timedelta(hours=24, minutes=1)
-                await _beat(api, alice_a1_tok, alice_a2_tok, carol_tok)
-                await server.restart()
+                # Both closures were observed on the same clock tick. Check
+                # access on either side of their shared production deadline.
+                clock.now += timedelta(hours=24) - timedelta(seconds=1)
+                await _expect_closure(api, carol_tok, priv_revive, "trusted_leadership_lost")
+                await api.call("GET", f"/v1/rooms/{priv_expire}/board", carol_tok)
+
+                # Expiry is enforced inline, even between sweeps (room-archive.md).
+                # Do not restart or wait for a physical purge before these reads.
+                clock.now += timedelta(seconds=1)
                 await api.reject(
                     "POST",
                     f"/v1/account/rooms/{priv_revive}/revive",
@@ -363,6 +369,7 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 )
 
                 # Also test revival BEFORE 24h production expiry on a closed private room:
+                await _beat(api, alice_a1_tok, alice_a2_tok, carol_tok)
                 priv_revive_ok = await _create_room(
                     api, alice_a1_tok, "Private Revive Before 24h"
                 )
