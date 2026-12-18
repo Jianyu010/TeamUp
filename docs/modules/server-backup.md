@@ -120,6 +120,18 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 
 Run `teamup-server` with `--reconciliation-ledger /path/to/reconciliation.jsonl` stored outside the SQLite database file so minimal, non-content security decisions (private-room closures and their original 24-hour deadlines, account disables, membership revocations, invitation finalizations, and credential revocations) survive database replacement. Each entry is scoped to the database's `deployment_id`, sequentially numbered, SHA-256 verified, and fsynced.
 
+Use a regular file on a trusted local filesystem with reliable locking. All processes sharing a ledger must use the same deployment and locking protocol. Stop all writers before upgrade, restore, promotion or file replacement. Never rotate the file while it is open. Network shares and writers that bypass the lock are unsupported.
+
+Each append verifies the ledger and assigns its next sequence under one exclusive file lock. Readers cooperate using the same lock protocol. POSIX uses `flock` and requires directory sync support and readable parent directories through the filesystem root for initial creation. Windows uses an exclusive byte-range lock even for readers and fails on lock timeout. Windows flushes the file but has no portable directory flush.
+
+Each record must end in a newline. Short writes are completed under lock. A write or sync error fails the operation. A complete entry can survive a failed sync, so stop writers and verify the ledger before retrying. A partial or unterminated entry blocks further appends and promotion. Recover from a verified complete ledger without discarding any surviving security decisions.
+
+The #401 regression suite passed on macOS arm64 with Python 3.13.13. It exercises competing writers, blocked readers, short writes, failed sync and recovery from incomplete records. Native Windows remains unverified. Reproduce from a synced checkout with
+
+```sh
+uv run --no-sync pytest -q tests/client/shared/core tests/server/src/teamup_server/test_restore_reconciliation.py tests/test_boundaries.py
+```
+
 Before promoting any restored snapshot to live traffic, reconcile the isolated working copy against the surviving ledger:
 
 ```sh
