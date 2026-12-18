@@ -586,7 +586,7 @@ NO_REVIEW = "no OpenCode review of this commit yet"
 # before run-names named their PR head (#94), or a hand-posted one. It is reviewed again, forced.
 UNATTRIBUTED = "no review run of this commit vouches for its OpenCode review"
 UNTRUSTED = (
-    "the AI review runs only on members' PRs; a maintainer reviews it and adds `ready`"
+    "Fork feedback is advisory. A maintainer must review this revision and add `ready`."
 )
 # The sweep re-runs a review run that ended without a review (the reviewer could not run, e.g. the
 # gateway's parallel-request limit was used up), up to this attempt, and only once the run has
@@ -844,7 +844,10 @@ def layer1_verdicts(
         PROTECTED_STATUS: guarded,
         LIMITS_STATUS: capped,
         ISSUE_STATUS: linked,
-        FINDINGS_STATUS: ("success", "AI review skipped for an outside contribution")
+        FINDINGS_STATUS: (
+            "success",
+            "Fork feedback appears in PR comments when available. The OpenCode ledger does not apply.",
+        )
         if outside
         else findings_verdict(gh, pull, ready, exempt),
     }

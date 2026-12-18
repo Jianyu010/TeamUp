@@ -1811,7 +1811,10 @@ def test_outside_approval_is_reported_without_failing_ci_diagnostics(path) -> No
     assert statuses[LIMITS] == ("success", "within the automation limits")
     assert statuses[FINDINGS] == (
         "success",
-        "AI review skipped for an outside contribution",
+        "Fork feedback appears in PR comments when available. The OpenCode ledger does not apply.",
+    )
+    assert UNTRUSTED == (
+        "Fork feedback is advisory. A maintainer must review this revision and add `ready`."
     )
     assert statuses[ROUTE] == (
         "success",
