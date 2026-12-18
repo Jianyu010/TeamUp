@@ -112,6 +112,8 @@ The receipt is `{room_id, at}`. A retry with the same body within 60 seconds ret
 
 ## Alerts
 
+On retirement or account disablement, Collaboration calls `forget_member` within the same transaction. Liveness deletes the member's own records and removes all alert interval marks and delivery records addressed to that member (#180). Pending alerts about other members and delivery state for their remaining recipients are preserved. The wire protocol is unchanged.
+
 When a member is flagged, Liveness queues the member for an alert in that room. Each pass of the sweep sends at most one `member_unresponsive` notice per room per recipient within the alert interval (default 10 minutes), listing every member queued since that recipient's last alert. Recipients are the room's [acting leader](leadership.md#acting-leader) and, for the `no_reply` cause, the sender of the oldest unanswered message. A recipient never receives an alert about itself; when the acting leader is the flagged member, the next acting role receives it. The notice text lists member names, causes and elapsed times, without message bodies, and the notice carries `room_id` and `member_ids`.
 
 ## Roster fields
