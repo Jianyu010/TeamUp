@@ -247,3 +247,70 @@ def test_failed_publication_preserves_previous_grant(profile, monkeypatch):
     assert profile.read_text() == before
     assert _headless_renewal.load_secret(profile, config) == previous_secret
     assert list(profile.parent.glob(".teamup-renew-*")) == [existing]
+
+
+def test_os_errors_retry_with_capped_backoff_and_reset(monkeypatch):
+    wait = AsyncMock()
+    monkeypatch.setattr(_headless_renewal, "sleep", wait)
+    renewal = AsyncMock()
+    renewal.check.side_effect = [
+        *[OSError("network") for _ in range(8)],
+        None,
+        TimeoutError(),
+        ClientError("not_found", "old server"),
+    ]
+    asyncio.run(_headless_renewal._run(renewal))
+    assert [call.args[0] for call in wait.await_args_list] == [
+        5, 10, 20, 40, 80, 160, 300, 300, 60, 5,
+    ]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, _login.ConfigError])
+def test_renewal_stops_without_logging_exception_details(error, caplog):
+    renewal = AsyncMock()
+    renewal.check.side_effect = error("fixture-sensitive-detail")
+    asyncio.run(_headless_renewal._run(renewal))
+    renewal.check.assert_awaited_once()
+    assert "Headless renewal stopped" in caplog.text
+    assert "fixture-sensitive-detail" not in caplog.text
+    assert all(not record.exc_info for record in caplog.records)
+
+
+def test_cancellation_during_retry_exits_cleanly(monkeypatch, caplog):
+    async def scenario():
+        waiting = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def blocked(seconds):
+            assert seconds == 5
+            waiting.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        monkeypatch.setattr(_headless_renewal, "sleep", blocked)
+        renewal = AsyncMock()
+        renewal.check.side_effect = OSError("network")
+        async with _headless_renewal.renewing(renewal):
+            await asyncio.wait_for(waiting.wait(), 2)
+        assert cancelled.is_set()
+        renewal.check.assert_awaited_once()
+
+    asyncio.run(scenario())
+    assert "Headless renewal stopped" not in caplog.text
+
+
+def test_directory_is_checked_before_opening_a_matching_secret(profile, monkeypatch):
+    if os.name != "posix":
+        return
+    config = replace(read_config(profile), account_token=secrets.token_urlsafe(32))
+    profile.parent.chmod(0o755)
+    assert _headless_renewal.load_secret(profile, config) is None
+    profile.parent.chmod(0o700)
+    _headless_renewal.save_secret(profile, config, secrets.token_urlsafe(32))
+    profile.parent.chmod(0o755)
+    monkeypatch.setattr(_headless_renewal, "private_file", lambda _: pytest.fail("opened file"))
+    with pytest.raises(LocalError):
+        _headless_renewal.load_secret(profile, config)

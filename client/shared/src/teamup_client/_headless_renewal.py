@@ -37,11 +37,12 @@ def load_secret(path: Path, config: ClientConfig) -> str | None:
     if location is None:
         return None
     try:
-        with os.fdopen(private_file(location), "rb") as stream:
-            require_storage(path, config)
-            secret = stream.read(44)
+        location.lstat()
     except FileNotFoundError:
         return None
+    require_storage(path, config)
+    with os.fdopen(private_file(location), "rb") as stream:
+        secret = stream.read(44)
     if not secret.isascii() or not is_secret(secret.decode("ascii")):
         raise ConfigError("Invalid headless renewal credential. Sign in again")
     return secret.decode("ascii")
@@ -85,8 +86,13 @@ async def _run(renewal: WorkspaceRenewal) -> None:
     while True:
         try:
             await renewal.check()
-        except ClientError as exc:
-            if exc.code not in ("unavailable", "rate_limited"):
+        except Exception as exc:  # noqa: BLE001 - terminal boundary for this background task
+            # Only transport failures and explicit retryable statuses can retry.
+            # Never log upstream exceptions, which can include credential data.
+            transient = isinstance(exc, OSError) or (
+                isinstance(exc, ClientError) and exc.code in ("unavailable", "rate_limited")
+            )
+            if not transient:
                 logging.getLogger(__name__).warning(
                     "Headless renewal stopped. Sign in again with teamup-client login --renewable."
                 )
