@@ -42,6 +42,8 @@ For multiple Claude Code sessions, the standard setup uses one secret for the lo
 
 The harness session reference is resolved from the launch configuration. `--identity-source standalone` declares a scripted peer: the MCP ignores inherited harness environment, sends calls without a session reference, and skips native wake attachment; the Client still resolves the configured static binding. `--identity-source claude-code` or `--identity-source codex` declares a native harness session: identity is read only from that harness's source (the Claude Code session ID supplied at launch, or the Codex thread ID supplied with each tool call), and a missing identity fails the call instead of falling back to another source. When the flag is omitted, the existing autodetection behavior is preserved. The CLI rejects combining `--identity-source` with `--zcode` because each selects the session identity.
 
+`--identity-source antigravity-per-call` declares the opt-in [per-call Antigravity profile](antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395). Identity comes only from a Client-owned ticket minted by the TeamUp native `PreToolUse` hook, and a call without a valid ticket fails instead of falling back to another source.
+
 ### Adding an installation and diagnosing a stale launcher (#347)
 
 On macOS and Linux, the owner can stop the Client and use `teamup-client init-install HARNESS_INSTANCE_ID --config PATH` to append one installation to a private profile. The command locks the configured endpoint, validates the complete result and replaces the profile atomically. It preserves every existing entry, including its original JSON bytes. Duplicate IDs, key collisions and results exceeding the desktop launcher limit of 128 KiB are errors. Only the new snippet is printed after success. Keep its output private. The command without `--config` still prints a fresh snippet without modifying a profile. Neither mode changes existing launchers. A competing writer that encounters a busy lock fails without printing a key or changing the profile. Retry after the first writer exits.
@@ -366,6 +368,26 @@ defines the explicit `--identity-source antigravity` launch. The plugin returns
 `member_retired` with recovery guidance. A static binding with an undeclared
 harness cannot accept Antigravity session references (`unauthorized`).
 Installation approval, wake authorization and retirement policy remain unchanged.
+
+### Antigravity per-call identity (opt-in prototype)
+
+[Per-call conversation identity](antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395)
+defines the opt-in `--identity-source antigravity-per-call` launch. The plugin
+accepts the reserved `teamup_authorization` argument only in this profile,
+strips it before calling the Client, redeems it for the conversation recorded
+at mint, and sends that conversation as the session reference for that one
+call. A call without a valid ticket fails with `invalid_request`. The plugin
+never falls back to an environment pin, a static binding, a previous call or
+model-supplied text, and it never logs the ticket or the arguments. The
+ordinary tool catalog and its goldens are unchanged.
+
+Two internal IPC methods serve the profile. The owner-only
+`antigravity_mint_ticket` takes `harness_instance_id`, `conversation`, `tool`,
+`payload_digest` and optional `tool_call_id`, and returns `{"ticket": "…"}`; it
+requires the owner credential and is unavailable to agents. The agent-side
+`antigravity_redeem_ticket` takes `ticket`, `tool` and `payload_digest` under an
+installation key, returns `{"conversation": "…"}` for one atomic one-use
+redemption, and grants no mint, listing, reset or other owner capability.
 
 ### Arrival notices (#279)
 
