@@ -26,6 +26,7 @@ from teamup_harnesses.zcode import default_zcode_state
 from ._bindings import BindingManager
 from ._config import (
     ConfigError,
+    append_install,
     canonical_profile_path,
     create_managed_profile,
     locked_config,
@@ -462,6 +463,10 @@ def main(argv=None):
         help="Generate a key that identifies sessions within a harness install",
     )
     install.add_argument("harness_instance_id")
+    install.add_argument(
+        "--config", type=Path,
+        help="Append to this private profile while the Client is stopped (macOS and Linux)",
+    )
     for name in ("codex", "claude", "antigravity"):
         hook = commands.add_parser(
             f"{name}-hook", help=f"Register a local {name.capitalize()} session"
@@ -527,15 +532,13 @@ def main(argv=None):
                 raise ConfigError(
                     "The harness instance ID must contain 1–128 characters"
                 )
-            print(
-                json.dumps(
-                    {
-                        "binding_key": secrets.token_urlsafe(32),
-                        "harness_instance_id": args.harness_instance_id,
-                    },
-                    indent=2,
-                )
-            )
+            snippet = {
+                "binding_key": secrets.token_urlsafe(32),
+                "harness_instance_id": args.harness_instance_id,
+            }
+            if args.config is not None:
+                append_install(args.config, snippet)
+            print(json.dumps(snippet, indent=2))
         elif args.command in ("codex-hook", "claude-hook", "antigravity-hook"):
             kind = {
                 "codex-hook": "codex",

@@ -933,7 +933,12 @@ class BindingManager:
             return identity, None
         install = self._installs.get(key)
         if install is None:
-            raise ClientError("unauthorized", "Unknown local binding")
+            raise ClientError(
+                "unauthorized",
+                "Unknown local binding. Check that TEAMUP_SOCKET and TEAMUP_BINDING_KEY "
+                "match the same Client profile. If the install key changed, update the "
+                "private MCP launcher entry and restart the MCP process.",
+            )
         if session_ref is None:
             raise ClientError(
                 "invalid_request", "This install needs a session ID from its harness"

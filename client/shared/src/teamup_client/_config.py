@@ -441,7 +441,7 @@ def locked_config(path, *, remove_stale_socket=False):
 
 def verify_config_unchanged(path, contents):
     if _read_contents(path) != contents:
-        raise ConfigError("Client configuration changed during login. Please try again")
+        raise ConfigError("Client configuration changed. Please try again")
 
 
 def save_account_token(path, config, data, contents, token):
@@ -455,12 +455,54 @@ def save_account_token(path, config, data, contents, token):
     _write_config(path, updated, previous=contents)
 
 
+def append_install(path, snippet):
+    """Insert into an already validated profile without reserializing existing entries."""
+    if sys.platform == "win32":
+        raise ConfigError(
+            "Cannot guarantee private replacement permissions on Windows. "
+            "Run init-install without --config and add the snippet privately."
+        )
+    with locked_config(path) as (_, data, contents):
+        updated = {**data, "installs": [*data.get("installs", []), snippet]}
+        _parse(path, updated)
+        text = contents.decode("utf-8")
+        entry = json.dumps(snippet)
+        if "installs" in data:
+            # Walk the validated top-level object, skipping complete JSON values.
+            # This also handles escaped field names and brackets inside strings.
+            decoder = json.JSONDecoder()
+            cursor = text.index("{") + 1
+            for _key in data:
+                key, end = decoder.raw_decode(text, text.index('"', cursor))
+                start = text.index(":", end) + 1
+                while text[start].isspace():
+                    start += 1
+                _, cursor = decoder.raw_decode(text, start)
+                if key == "installs":
+                    break
+            index = cursor - 1
+            addition = (", " if data["installs"] else "") + entry
+        else:
+            index = text.rindex("}")
+            addition = ', "installs": [' + entry + ']'
+        result = (text[:index] + addition + text[index:]).encode("utf-8")
+        if len(result) > 128 * 1024:
+            raise ConfigError("Updated profile exceeds the desktop launcher limit of 128 KiB")
+        if decode_json(result) != updated:
+            raise ConfigError("Could not preserve existing Client configuration")
+        _write_contents(path, result, previous=contents)
+
+
 def _write_config(path, data, *, previous=None, create=False):
+    contents = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    _write_contents(path, contents, previous=previous, create=create)
+
+
+def _write_contents(path, contents, *, previous=None, create=False):
     temporary = None
     try:
         with NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=path.parent,
             prefix=".teamup-config-",
             delete=False,
@@ -468,8 +510,7 @@ def _write_config(path, data, *, previous=None, create=False):
             temporary = Path(target.name)
             if hasattr(os, "fchmod"):
                 os.fchmod(target.fileno(), 0o600)
-            json.dump(data, target, indent=2)
-            target.write("\n")
+            target.write(contents)
             target.flush()
             os.fsync(target.fileno())
         if create:
