@@ -20,8 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
-from tests.scenarios._leadership import READY, accounts_cli
+from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock, until
+from tests.scenarios._leadership import READY, accounts_cli, operator
 from tests.scenarios._stack import Developer, new_secret, tool
 
 NO_DRIVER = {"state": "no_driver", "rooms": None}
@@ -136,6 +136,18 @@ async def _invite_and_join(
     return inv
 
 
+async def _expect_closure(api: FocusedApi, token: str, room_id: str, reason: str) -> None:
+    # Server startup launches maintenance on a background thread. Wait for the
+    # committed closure before advancing the clock or attempting revival.
+    async def archived():
+        rooms = (await api.call("GET", "/v1/rooms/archive", token))["rooms"]
+        return next((room for room in rooms if room["room_id"] == room_id), None)
+
+    room = await until(archived, what=f"{reason} closure of {room_id}", timeout=20)
+    assert room["archive_reason"] == reason, room
+    assert room["revivable"] is (reason == "trusted_leadership_lost"), room
+
+
 @pytest.mark.scenario(
     "NS-37A",
     "Private-room lifecycle across overlapping trusted pools, grace return, closure, revival, and 24h expiry",
@@ -189,10 +201,9 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 # 1. Mixed rooms:
                 # - priv_return: overlapping trusted pool {alice, bob}, guest dave_mcp
                 # - priv_revive: trusted pool {alice}, guest carol, pending invite for bob_b1
-                # - priv_expire: trusted pool {bob}, guest carol (bob will be disabled)
                 # - pub_mix: active public room alongside private rooms
-                priv_return = await _create_room(api, alice_a1_tok, "Private Grace Return")
-                bob_owner = await _owner_id_for(api, alice_a1_tok, priv_return, "bob")
+                priv_return = await _create_room(api, alice_a2_tok, "Private Grace Return")
+                bob_owner = await _owner_id_for(api, alice_a2_tok, priv_return, "bob")
                 await api.call(
                     "POST",
                     f"/v1/account/rooms/{priv_return}/trusted-pool",
@@ -204,13 +215,13 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                     },
                 )
                 await _invite_and_join(
-                    api, alice_a1_tok, priv_return, bob_b2_id, bob_b2_tok, "inv-b2-ret"
+                    api, alice_a2_tok, priv_return, bob_b2_id, bob_b2_tok, "inv-b2-ret"
                 )
                 # Invite Dave's real MCP agent and have it join through MCP!
                 await api.call(
                     "POST",
                     f"/v1/rooms/{priv_return}/invitations",
-                    alice_a1_tok,
+                    alice_a2_tok,
                     json={"member_id": dave_id, "client_request_id": "inv-dave-ret"},
                 )
                 await tool(dave_agent, "join_room", room_id=priv_return)
@@ -245,18 +256,12 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 )
                 stale_token = stale_inv["invitation_token"]
 
-                priv_expire = await _create_room(api, bob_b1_tok, "Private Permanent Loss")
-                await _invite_and_join(
-                    api, bob_b1_tok, priv_expire, carol_id, carol_tok, "inv-carol-exp"
-                )
-
                 pub_mix = await _create_room(
                     api, alice_a2_tok, "Mixed Public Room", visibility="public"
                 )
                 await api.call("POST", f"/v1/rooms/{pub_mix}/join", carol_tok, json={})
 
-                # 2. All trusted agents in priv_return and priv_revive go unavailable;
-                #    bob is permanently disabled for priv_expire.
+                # 2. All trusted agents in priv_return and priv_revive go unavailable.
                 await _beat(
                     api,
                     alice_a1_tok,
@@ -265,26 +270,31 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                     bob_b2_tok,
                     state=NO_DRIVER,
                 )
-                await server.restart()  # Arms 24h grace on priv_return, priv_revive, priv_expire
-
-                # 3. Trusted return just before 24h grace deadline (23h55m) for priv_return!
-                #    Bob's second agent returns ready on priv_return before Bob is disabled;
-                #    actually keep alice_a2 returning ready for priv_return? Wait: Alice is in
-                #    both priv_return and priv_revive, so let bob_b2 return ready on priv_return
-                #    (bob is NOT in priv_revive, and we'll disable bob AFTER priv_return survives
-                #    or use a dedicated account? Even better: bob_b2 returns ready for priv_return
-                #    at 23h55m, keeping priv_return alive, while alice stays unavailable so
-                #    priv_revive closes at 24h01m!)
-                clock.now += timedelta(hours=23, minutes=55)
-                await _beat(api, bob_b2_tok, state=READY)
                 await server.restart()
 
-                # Advance 6 minutes -> t = 24h01m:
-                # - priv_return MUST still be active (bob_b2 returned before grace!)
-                # - priv_revive MUST be closed (alice never returned within 24h)
-                clock.now += timedelta(minutes=6)
-                await _beat(api, bob_b2_tok, carol_tok, state=READY)
+                # Return 20 seconds before grace ends. Cross the deadline within
+                # this one heartbeat's 45-second lifetime, without a late rescue.
+                # Fresh chat rules out an independent inactivity closure.
+                clock.now += timedelta(hours=24) - timedelta(seconds=20)
+                await _beat(api, alice_a2_tok)
+                await api.call(
+                    "POST",
+                    f"/v1/rooms/{priv_return}/messages",
+                    alice_a2_tok,
+                    json={"client_message_id": "return", "text": "Back before grace expires"},
+                )
+                clock.now += timedelta(seconds=21)
+                await _beat(api, bob_b1_tok, carol_tok)
                 await server.restart()
+                await _expect_closure(api, carol_tok, priv_revive, "trusted_leadership_lost")
+                # Archived transcripts remain readable. A fresh write proves
+                # the returning leader kept the room active past the deadline.
+                await api.call(
+                    "POST",
+                    f"/v1/rooms/{priv_return}/messages",
+                    alice_a2_tok,
+                    json={"client_message_id": "active", "text": "Still active after grace"},
+                )
 
                 # Verify priv_return survived and Dave's real MCP agent still reads it.
                 msgs = await tool(
@@ -319,31 +329,38 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                     json={"invitation_token": stale_token},
                 )
 
-                # 4. Now permanently disable Bob (last trusted account of priv_expire)!
-                await asyncio.to_thread(accounts_cli, server.db, "disable", "bob")
-                await server.restart()
-                # Advance 24h01m -> priv_expire closes due to permanent loss of last trusted account
-                clock.now += timedelta(hours=24, minutes=1)
-                await _beat(api, alice_a1_tok, alice_a2_tok, carol_tok, state=READY)
-                await server.restart()
+                # Create this room while Bob is ready so only permanent
+                # account loss can close it, independently of the grace test.
+                priv_expire = await _create_room(api, bob_b1_tok, "Private Permanent Loss")
+                await _invite_and_join(
+                    api, bob_b1_tok, priv_expire, carol_id, carol_tok, "inv-carol-exp"
+                )
 
-                # Meanwhile, priv_revive was closed at t=24h01m, and now t=48h02m ->
-                # wait: that would already cross priv_revive's 24h production expiry!
-                # Let's revive priv_revive BEFORE advancing 24h! (See below — we check
-                # priv_revive revival at t=36h, then advance to t=48h+ for priv_expire.)
-                # Check priv_revive is already past 24h expiry -> revival MUST be denied!
+                # The standalone CLI uses wall time. Disable through the running
+                # Server so production retention starts on the scenario clock.
+                admin = await operator(server)
+                await asyncio.to_thread(accounts_cli, server.db, "grant-account-admin", "operator")
+                await api.call("POST", "/v1/console/accounts/bob/disable", admin.console)
+                await server.restart()
+                await _expect_closure(api, carol_tok, priv_expire, "trusted_pool_lost")
+
+                # Both closures were observed on the same clock tick. Check
+                # access on either side of their shared production deadline.
+                clock.now += timedelta(hours=24) - timedelta(seconds=1)
+                await _expect_closure(api, carol_tok, priv_revive, "trusted_leadership_lost")
+                await api.call("GET", f"/v1/rooms/{priv_expire}/board", carol_tok)
+
+                # Expiry is enforced inline, even between sweeps (room-archive.md).
+                # Do not restart or wait for a physical purge before these reads.
+                clock.now += timedelta(seconds=1)
                 await api.reject(
                     "POST",
                     f"/v1/account/rooms/{priv_revive}/revive",
                     alice_acct,
-                    {404: {"not_found"}, 409: {"conflict"}},
+                    {404: {"not_found"}},
                     json={"member_id": alice_a1_id},
                 )
 
-                # Verify priv_expire closed and then expires at +24h01m with denial & purge.
-                clock.now += timedelta(hours=24, minutes=1)
-                await _beat(api, alice_a1_tok, carol_tok, state=READY)
-                await server.restart()
                 await api.reject(
                     "GET",
                     f"/v1/rooms/{priv_expire}/board",
@@ -352,13 +369,17 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 )
 
                 # Also test revival BEFORE 24h production expiry on a closed private room:
+                await _beat(api, alice_a1_tok, alice_a2_tok, carol_tok)
                 priv_revive_ok = await _create_room(
                     api, alice_a1_tok, "Private Revive Before 24h"
                 )
                 await _beat(api, alice_a1_tok, alice_a2_tok, state=NO_DRIVER)
-                await server.restart()
+                # The NO_DRIVER heartbeat arms grace synchronously. Stop the
+                # worker before moving time across both maintenance deadlines.
+                await server.stop()
                 clock.now += timedelta(hours=24, minutes=1)
-                await server.restart()  # closed
+                await server.start()
+                await _expect_closure(api, alice_a1_tok, priv_revive_ok, "trusted_leadership_lost")
 
                 clock.now += timedelta(hours=12)  # well before 24h expiry
                 await _beat(api, alice_a1_tok, state=READY)
