@@ -32,3 +32,5 @@ Antigravity must supply a validated per-conversation identity through a trusted 
 Run identical versioned cases across all three transports. Missing, skipped or expected-failure cases cannot establish parity. Cover duplicate, reordered, delayed and dropped events, rate limits, expired credentials, concurrent leadership and board changes, concurrent joins and finishes, snapshot and late retries, ten-minute authority outages, and crashes before and after outbox write, send, acknowledgment, receipt commit and inbox apply. Keep real private sandbox results separate from fixture results. Keep incomplete provider paths experimental.
 
 [Backend parity evidence](parity-evidence.md) lists the executable gates and the current limits of their coverage.
+
+The [opt-in core journal](../modules/command-journal.md) defines the first atomic receipt boundary and inventories the still-unreplicated write paths. Provider enablement requires full coverage and the release gate.
