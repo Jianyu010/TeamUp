@@ -457,6 +457,11 @@ def save_account_token(path, config, data, contents, token):
 
 def append_install(path, snippet):
     """Insert into an already validated profile without reserializing existing entries."""
+    if sys.platform == "win32":
+        raise ConfigError(
+            "Cannot guarantee private replacement permissions on Windows. "
+            "Run init-install without --config and add the snippet privately."
+        )
     with locked_config(path) as (_, data, contents):
         updated = {**data, "installs": [*data.get("installs", []), snippet]}
         _parse(path, updated)

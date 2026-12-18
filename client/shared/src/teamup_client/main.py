@@ -465,7 +465,7 @@ def main(argv=None):
     install.add_argument("harness_instance_id")
     install.add_argument(
         "--config", type=Path,
-        help="Append to this private profile while the Client is stopped",
+        help="Append to this private profile while the Client is stopped (macOS and Linux)",
     )
     for name in ("codex", "claude", "antigravity"):
         hook = commands.add_parser(

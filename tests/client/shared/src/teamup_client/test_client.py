@@ -419,13 +419,72 @@ def test_init_binding_and_reject_untrusted_config():
     asyncio.run(scenario())
 
 
-def test_init_install_atomic_append_and_stale_launcher():
-    from teamup_client.ipc import ClientError, call
+def test_windows_append_refuses_before_access(monkeypatch, tmp_path):
+    from types import SimpleNamespace
 
+    from teamup_client import _config
+
+    config = tmp_path / "config.json"
+    monkeypatch.setattr(_config, "sys", SimpleNamespace(platform="win32"))
+    with pytest.raises(_config.ConfigError, match="without --config"):
+        _config.append_install(config, {})
+    assert not list(tmp_path.iterdir())
+
+
+def test_competing_install_appends_preserve_winner_and_retry(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from teamup_client import _config
+    from teamup_client._local import LocalError
+
+    config, _ = write_config(tmp_path, "http://127.0.0.1:8765")
+    original = config.read_bytes()
+    first = {"harness_instance_id": "first", "binding_key": "G" * 42 + "A"}
+    second = {"harness_instance_id": "second", "binding_key": "H" * 42 + "A"}
+    if sys.platform == "win32":
+        with pytest.raises(_config.ConfigError, match="without --config"):
+            _config.append_install(config, first)
+        assert config.read_bytes() == original
+        return
+
+    writing = Event()
+    release = Event()
+    write = _config._write_contents
+
+    def paused_write(path, contents, **kwargs):
+        writing.set()
+        assert release.wait(5)
+        write(path, contents, **kwargs)
+
+    monkeypatch.setattr(_config, "_write_contents", paused_write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        winner = pool.submit(_config.append_install, config, first)
+        try:
+            assert writing.wait(5)
+            with pytest.raises(LocalError, match="already in use"):
+                _config.append_install(config, second)
+            assert config.read_bytes() == original
+        finally:
+            release.set()
+        winner.result()
+    assert json.loads(config.read_bytes())["installs"] == [first]
+    _config.append_install(config, second)
+    assert json.loads(config.read_bytes())["installs"] == [first, second]
+
+
+def test_init_install_atomic_append():
     async def scenario():
         with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (_upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
+                if sys.platform == "win32":
+                    saved = config.read_bytes()
+                    add = await cli("init-install", "first", "--config", str(config))
+                    out, err = await add.communicate()
+                    assert add.returncode and not out and b"without --config" in err
+                    assert config.read_bytes() == saved
+                    return
                 for instance in ("first", "second"):
                     add = await cli("init-install", instance, "--config", str(config))
                     out, err = await add.communicate()
@@ -461,13 +520,25 @@ def test_init_install_atomic_append_and_stale_launcher():
                     stdout, stderr = await busy.communicate()
                     assert busy.returncode and not stdout
                     assert config.read_bytes() == saved
+    asyncio.run(scenario())
+
+
+def test_stale_launcher_diagnostics():
+    from teamup_client.ipc import ClientError, call
+
+    async def scenario():
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
+            async with gateway() as (_upstream, server_url):
+                install = {"harness_instance_id": "first", "binding_key": "G" * 42 + "A"}
+                config, socket = write_config(Path(name), server_url, installs=[install])
+                async with daemon(config, socket):
                     session = {"kind": "claude-code", "id": "session-one"}
                     with pytest.raises(ClientError) as error:
                         await call(socket, ENROLLMENT, "binding_status", {}, session=session)
                     assert error.value.code == "unauthorized"
                     message = error.value.message
                     assert "TEAMUP_BINDING_KEY" in message and "TEAMUP_SOCKET" in message
-                    for secret in (ENROLLMENT, first["binding_key"], current["binding_key"],
+                    for secret in (ENROLLMENT, install["binding_key"], BINDINGS[0]["binding_key"],
                                    str(config), session["id"], "no_driver"):
                         assert secret not in message
 
