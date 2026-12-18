@@ -36,6 +36,20 @@ def require_expected_actor(session_id, session):
 
 PAGE = 30
 ROOM_PAGE_LIMIT = 100
+# Operations the local Console can serve for an authorized native session. The
+# renderer hides a control whose capability this Client does not advertise
+# (client-console.md#direct-messages-read-only).
+CONSOLE_CAPABILITIES = (
+    "archive",
+    "board",
+    "dm_index",
+    "focused_rooms",
+    "retention",
+    "retirement",
+    "room_settings",
+    "server_version",
+    "tasks",
+)
 HISTORY_DIRECTORIES = 8
 TASK_OBSERVATION_SECONDS = 2
 TASK_OBSERVATION_PAGES = 2
@@ -814,6 +828,7 @@ class ConsoleReader:
 
     def workspace_with_wake_status(self, workspace: dict) -> dict:
         """Add current local delivery evidence to an authorized live response."""
+        workspace = {**workspace, "capabilities": list(CONSOLE_CAPABILITIES)}
         if self._wake_unconfirmed is None:
             return workspace
         sessions = [
@@ -1026,6 +1041,46 @@ class ConsoleReader:
             return {"state": "not_found"}
         try:
             result = await self._read(session, "/invitations", None)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def list_direct_messages(
+        self, identity: str, *, after: str | None = None, limit: int | None = None
+    ) -> dict:
+        """List the selected session's own conversations (client-server-v1.md#participant-scoped-dm-index-34).
+
+        The read is scoped to one locally approved session, keeps no durable
+        cache and passes no credential to the renderer.
+        """
+        session = self._current(identity)
+        if session is None:
+            return {"state": "not_found"}
+        query: dict = {}
+        if after is not None:
+            query["after"] = after
+        if limit is not None:
+            query["limit"] = limit
+        try:
+            result = await self._read(session, "/dms", query or None)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
+    async def direct_message_transcript(
+        self, identity: str, dm_id: str, *, after: int | None = None, limit: int | None = None
+    ) -> dict:
+        """Relay the authorized transcript read of one conversation (direct-messages.md)."""
+        session = self._current(identity)
+        if session is None:
+            return {"state": "not_found"}
+        query: dict = {}
+        if after is not None:
+            query["after"] = after
+        if limit is not None:
+            query["limit"] = limit
+        try:
+            result = await self._read(session, f"/dms/{dm_id}/messages", query or None)
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}

@@ -14,6 +14,7 @@ const assets = new Map([
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-dms.mjs", ["console-dms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-focused-rooms.mjs", ["console-focused-rooms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-members.js", ["console-members.js", "text/javascript; charset=utf-8"]],
   ["/console-board.js", ["console-board.js", "text/javascript; charset=utf-8"]],

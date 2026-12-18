@@ -334,6 +334,10 @@ class RoomBackend:
         return {"matches" if method == "search_room" else "messages": messages}
 
     async def view(self, path, params):
+        if path in ("/api/dms", "/api/dm-messages"):
+            # A provider group has no secure private path. Reject the private
+            # read before syncing history or attempting any group I/O.
+            return {"state": "private_transport_unavailable"}
         if path == "/api/versions":
             return {
                 "client_version": installed_client_version(),

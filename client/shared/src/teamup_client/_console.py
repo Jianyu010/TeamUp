@@ -69,6 +69,7 @@ STATIC = {
     "/console-updates.mjs": ("console-updates.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
+    "/console-dms.mjs": ("console-dms.mjs", "text/javascript; charset=utf-8"),
     "/console-members.js": ("console-members.js", "text/javascript; charset=utf-8"),
     "/console-board.js": ("console-board.js", "text/javascript; charset=utf-8"),
     "/console-tasks.js": ("console-tasks.js", "text/javascript; charset=utf-8"),
@@ -1773,6 +1774,24 @@ class Handler(BaseHTTPRequestHandler):
             if set(params) != {"session", "room"} or not is_uuid(params["room"]):
                 raise ValueError
             return self._reader.room_members(params["session"], params["room"])
+        if path == "/api/dms":
+            if not {"session"} <= params.keys() <= {"session", "after", "limit"}:
+                raise ValueError
+            after = params.get("after")
+            if after is not None and not is_uuid(after):
+                raise ValueError
+            return self._reader.list_direct_messages(
+                params["session"], after=after, limit=self._dm_limit(params)
+            )
+        if path == "/api/dm-messages":
+            if not {"session", "dm"} <= params.keys() <= {"session", "dm", "after", "limit"}:
+                raise ValueError
+            if not is_uuid(params["dm"]):
+                raise ValueError
+            return self._reader.direct_message_transcript(
+                params["session"], params["dm"],
+                after=self._dm_after(params), limit=self._dm_limit(params),
+            )
         if path == "/api/my-invitations":
             if set(params) != {"session"} or not self._hex_id(params["session"], 64):
                 raise ValueError
@@ -1942,6 +1961,32 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 <= after < MAX_BEFORE:
             raise ValueError
         return after
+
+    @staticmethod
+    def _dm_after(params):
+        """The transcript cursor is a message ID; absent means the first page."""
+        if "after" not in params:
+            return None
+        value = params["after"]
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError
+        after = int(value)
+        if not 0 <= after < MAX_BEFORE:
+            raise ValueError
+        return after
+
+    @staticmethod
+    def _dm_limit(params):
+        """A DM page limit is 1..100 upstream; absent keeps the Server default."""
+        if "limit" not in params:
+            return None
+        value = params["limit"]
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError
+        limit = int(value)
+        if not 1 <= limit <= ROOM_PAGE_LIMIT:
+            raise ValueError
+        return limit
 
 
 @asynccontextmanager

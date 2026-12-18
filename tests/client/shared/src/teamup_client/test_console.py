@@ -1,13 +1,19 @@
 import asyncio
 import sys
 from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
 from teamup_client import _console, _console_data
 from teamup_client._console import serve_console
+from teamup_client._console_cache import OFFLINE_VIEWS, open_console_cache
 from teamup_client._console_data import ConsoleReader, ConsoleSession
+from teamup_client._external import Mailbox
+from teamup_client._room_backend import RoomBackend
 from teamup_client._upstream import Upstream as ServerTransport
+from teamup_client.communication import Page
 from teamup_client.ipc import ClientError
 
 ROOM = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
@@ -16,6 +22,8 @@ BACKEND = "93e57f02-b2d7-4145-a968-9f0b60319c71"
 REVIEWER = "a4a4610b-42b2-45d3-9002-c4ee89fe3427"
 REMOTE = "1fb1fae4-88ac-4bb8-aec1-be36cb403825"
 OUTSIDER = "bde4ac72-f5d5-4590-9ca0-51dcc075aa40"
+DM = "5f2c1a0e-7c9b-4f2d-9a1e-3b6d5c8a2f41"
+PEER = "0f9b8c7d-6e5a-4b3c-8d2e-1f0a9b8c7d6e"
 
 
 class Upstream:
@@ -1892,5 +1900,268 @@ def test_private_retention_before_room_creation_reads_as_member_and_approves_as_
             response = await client.post(address, json=body, headers=headers)
             assert response.json() == {"state": "ready", "approval_id": REMOTE}
             assert approvals == [("/account/private-retention-approvals", body)]
+
+    asyncio.run(scenario())
+
+
+DM_ENTRY = {
+    "dm_id": DM,
+    "peer_member_id": PEER,
+    "retained_message_count": 2,
+    "latest_message_id": 41,
+    "latest_message_at": "2026-12-01T10:00:00Z",
+    "expired_through_message_id": 17,
+}
+DM_MESSAGE = {
+    "message_id": 41,
+    "dm_id": DM,
+    "sender_member_id": PEER,
+    "client_message_id": "peer-1",
+    "text": "Private hello",
+    "created_at": "2026-12-01T10:00:00Z",
+}
+
+
+class DmUpstream:
+    """Answers the participant-scoped index and the transcript read for one session."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, method, path, token, *, query=None):
+        self.calls.append((method, path, token, query))
+        if path == "/dms":
+            return {"dms": [DM_ENTRY], "next_after": None}
+        if path == f"/dms/{DM}/messages":
+            return {
+                "messages": [DM_MESSAGE],
+                "expired_through_message_id": 17,
+                "history_truncated": True,
+            }
+        raise AssertionError(path)
+
+
+def test_dm_routes_relay_the_selected_session_and_omit_absent_parameters():
+    async def scenario():
+        upstream = DmUpstream()
+        async with (
+            serve_console(ConsoleReader(sessions, upstream)) as url,
+            httpx.AsyncClient(trust_env=False) as client,
+        ):
+            origin, token = url.split("#")
+            headers = {"Authorization": "Bearer " + token}
+            listing = origin + "api/dms"
+            transcript = origin + "api/dm-messages"
+            # Both reads require the launch credential and offer no write.
+            assert (await client.get(listing, params={"session": "primary"})).status_code == 401
+            assert (await client.get(transcript, params={"session": "primary", "dm": DM})).status_code == 401
+            posted = {**headers, "Origin": origin.rstrip("/")}
+            assert (await client.post(listing, headers=posted, json={})).status_code == 404
+            assert (await client.post(transcript, headers=posted, json={})).status_code == 404
+            assert upstream.calls == []
+            for params in (
+                {},
+                {"session": "primary", "after": "not-a-uuid"},
+                {"session": "primary", "limit": "0"},
+                {"session": "primary", "limit": "101"},
+                {"session": "primary", "limit": "1.5"},
+                {"session": "primary", "dm": DM},
+                {"session": "primary", "unknown": "1"},
+            ):
+                response = await client.get(listing, headers=headers, params=params)
+                assert response.status_code == 400, params
+            for params in (
+                {"session": "primary"},
+                {"session": "primary", "dm": "nope"},
+                {"session": "primary", "dm": DM, "after": "-1"},
+                {"session": "primary", "dm": DM, "after": "1_0"},
+                {"session": "primary", "dm": DM, "limit": "0"},
+                {"session": "primary", "dm": DM, "limit": "101"},
+            ):
+                response = await client.get(transcript, headers=headers, params=params)
+                assert response.status_code == 400, params
+            assert upstream.calls == []
+            first = await client.get(listing, headers=headers, params={"session": "primary"})
+            paged = await client.get(
+                listing, headers=headers, params={"session": "primary", "after": DM, "limit": "1"}
+            )
+            messages = await client.get(
+                transcript,
+                headers=headers,
+                params={"session": "primary", "dm": DM, "after": "40", "limit": "50"},
+            )
+
+        assert first.status_code == 200
+        assert first.headers["cache-control"] == "no-store"
+        assert "-secret" not in first.text and "-secret" not in messages.text
+        assert first.json() == {"state": "ready", "dms": [DM_ENTRY], "next_after": None}
+        assert paged.json() == {"state": "ready", "dms": [DM_ENTRY], "next_after": None}
+        assert messages.json() == {
+            "state": "ready",
+            "messages": [DM_MESSAGE],
+            "expired_through_message_id": 17,
+            "history_truncated": True,
+        }
+        # The selected session's own member token authorizes each upstream read, and an
+        # absent parameter is omitted rather than sent empty.
+        assert upstream.calls == [
+            ("GET", "/dms", "backend-secret", None),
+            ("GET", "/dms", "backend-secret", {"after": DM, "limit": 1}),
+            ("GET", f"/dms/{DM}/messages", "backend-secret", {"after": 40, "limit": 50}),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_dm_reads_check_local_approval_before_and_after_the_upstream_call():
+    async def scenario():
+        upstream = DmUpstream()
+        active = list(sessions())
+        reader = ConsoleReader(lambda: tuple(active), upstream)
+        # Not approved: the relay answers locally and never calls upstream.
+        assert await reader.list_direct_messages("missing") == {"state": "not_found"}
+        assert await reader.direct_message_transcript("missing", DM) == {"state": "not_found"}
+        assert upstream.calls == []
+
+        async def revoked(method, path, token, *, query=None):
+            result = await upstream(method, path, token, query=query)
+            # The local approval ends while the answer is in flight.
+            active.clear()
+            return result
+
+        revoked_reader = ConsoleReader(lambda: tuple(active), revoked)
+        assert await revoked_reader.list_direct_messages("primary") == {"state": "not_found"}
+        active.extend(sessions())
+        assert await revoked_reader.direct_message_transcript("primary", DM) == {"state": "not_found"}
+        assert [call[1] for call in upstream.calls] == ["/dms", f"/dms/{DM}/messages"]
+
+    asyncio.run(scenario())
+
+
+def test_dm_reads_discard_a_late_response_after_a_session_switch():
+    async def scenario():
+        upstream = DmUpstream()
+        active = list(sessions())
+        rotations = 0
+
+        async def switched(method, path, token, *, query=None):
+            nonlocal rotations
+            result = await upstream(method, path, token, query=query)
+            # The selected session is rebound before its answer lands.
+            rotations += 1
+            active[0] = ConsoleSession(
+                "primary", "codex", "api", f"rotated-{rotations}", revision=rotations, member_id=BACKEND
+            )
+            return result
+
+        reader = ConsoleReader(lambda: tuple(active), switched)
+        assert await reader.list_direct_messages("primary") == {"state": "not_found"}
+        assert await reader.direct_message_transcript("primary", DM) == {"state": "not_found"}
+        assert [call[2] for call in upstream.calls] == ["backend-secret", "rotated-1"]
+
+    asyncio.run(scenario())
+
+
+def test_dm_reads_report_definitive_404_and_401_answers():
+    async def scenario():
+        requested = []
+
+        def upstream(request):
+            assert request.method == "GET"
+            assert request.headers["authorization"] == "Bearer backend-secret"
+            requested.append(str(request.url))
+            if request.url.path == "/v1/dms":
+                return httpx.Response(404, json={"error": {"code": "not_found"}})
+            if request.url.query:
+                return httpx.Response(422, json={"error": {"code": "invalid_request"}})
+            return httpx.Response(401, json={"error": {"code": "unauthorized"}})
+
+        async with httpx.AsyncClient(
+            base_url="https://teamup.example.test", transport=httpx.MockTransport(upstream)
+        ) as server:
+            reader = ConsoleReader(sessions, ServerTransport([server], server).request)
+            assert await reader.list_direct_messages("primary") == {"state": "not_found"}
+            # A member-auth 401 is the Client's definitive not_registered answer.
+            assert await reader.direct_message_transcript("primary", DM) == {"state": "not_registered"}
+            assert await reader.direct_message_transcript("primary", DM, after=1) == {
+                "state": "invalid_request"
+            }
+
+        assert requested == [
+            "https://teamup.example.test/v1/dms",
+            f"https://teamup.example.test/v1/dms/{DM}/messages",
+            f"https://teamup.example.test/v1/dms/{DM}/messages?after=1",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_dm_reads_are_never_stored_in_the_offline_console_cache(tmp_path):
+    assert {"/api/dms", "/api/dm-messages"}.isdisjoint(OFFLINE_VIEWS)
+    with open_console_cache(tmp_path / "client.sock") as cache:
+        grant = cache.issue("scope", "owner")
+        page = {"state": "ready", "dms": [DM_ENTRY], "next_after": None}
+        cache.save("/api/dms", "session=primary", page)
+        cache.save("/api/dm-messages", f"dm={DM}&session=primary", {"messages": [DM_MESSAGE]})
+        cache.save("/api/workspace", "", {"sessions": [], "rooms": []})
+        assert cache.view(grant, "scope", "/api/dms", "session=primary") is None
+        assert cache.view(grant, "scope", "/api/dm-messages", f"dm={DM}&session=primary") is None
+        # The durable cache itself still works for an ordinary view.
+        assert cache.view(grant, "scope", "/api/workspace", "") == {"sessions": [], "rooms": []}
+
+
+def test_workspace_advertises_dm_index_only_for_a_private_capable_transport():
+    async def scenario():
+        reader = ConsoleReader(sessions, Upstream())
+        live = await reader.live_workspace()
+        assert "dm_index" in live["capabilities"]
+        assert set(live["capabilities"]) == set(_console_data.CONSOLE_CAPABILITIES)
+        # The raw inventory projection is unchanged.
+        assert "capabilities" not in await reader.workspace()
+
+        class Group:
+            """A group-only provider: any access is group I/O."""
+
+            author_id = "bot"
+            accesses = 0
+
+            async def authorize(self):
+                self.accesses += 1
+
+            async def read_changes(self, checkpoint):
+                self.accesses += 1
+                return Page((), None)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            provider = Group()
+            backend = RoomBackend(
+                Mailbox(provider, root / "db", "scope", "group", "pilot"),
+                "key", root, "Design", "workspace",
+            )
+            try:
+                denied = Group()
+                denied_backend = RoomBackend(
+                    Mailbox(denied, root / "denied", "scope", "group", "pilot"),
+                    "key", root, "Design", "workspace",
+                )
+                try:
+                    for path, params in (
+                        ("/api/dms", {"session": "primary"}),
+                        ("/api/dm-messages", {"session": "primary", "dm": DM}),
+                    ):
+                        assert await denied_backend.view(path, params) == {
+                            "state": "private_transport_unavailable"
+                        }
+                    # The private denial precedes any group read.
+                    assert denied.accesses == 0
+                finally:
+                    await denied_backend.shutdown()
+
+                workspace = await backend.view("/api/workspace", {})
+                assert "dm_index" not in workspace["capabilities"]
+                assert provider.accesses > 0
+            finally:
+                await backend.shutdown()
 
     asyncio.run(scenario())

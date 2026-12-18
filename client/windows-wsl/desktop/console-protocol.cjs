@@ -14,6 +14,7 @@ const assets = new Map([
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-dms.mjs", ["console-dms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-focused-rooms.mjs", ["console-focused-rooms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-members.js", ["console-members.js", "text/javascript; charset=utf-8"]],
   ["/console-board.js", ["console-board.js", "text/javascript; charset=utf-8"]],
@@ -26,6 +27,7 @@ const reads = new Set([
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events", "/api/task-count",
   "/api/child-rooms", "/api/room-leadership", "/api/room-trusted-pool",
   "/api/room-invitations", "/api/my-invitations", "/api/private-retention-policy",
+  "/api/dms", "/api/dm-messages",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
