@@ -34,6 +34,7 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError
 
 from . import liveness as _liveness
+from ._command_journal import CommandJournal, JournalEntry, JournalError
 from ._room_changes import (
     begin_room_change_group,
     cursor_key,
@@ -2139,7 +2140,11 @@ class Collaboration:
         private_archive_policy_summary: str | None = None,
         ordinary_backup_summary: str | None = None,
         reconciliation_ledger_path: str | Path | None = None,
+        command_journal: CommandJournal | None = None,
     ):
+        if command_journal is not None and reconciliation_ledger_path is not None:
+            raise JournalError("Journal cannot cover an out-of-band ledger")
+        self._journal = command_journal
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
                 "task_stall_after and task_reminder_interval are both required"
@@ -2528,6 +2533,8 @@ class Collaboration:
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
                 (_server_generation(connection),),
             )
+            if self._journal is not None:
+                self._initialize_journal(connection, self._journal)
         self._room_changes_ready = True
         if self._reconciliation_ledger_path is not None:
             self._reconciliation_ledger = ReconciliationLedger(
@@ -5304,6 +5311,89 @@ class Collaboration:
                 "membership_revision": _membership_revision(connection, room_id, member_id),
             }
 
+    @property
+    def deployment_id(self) -> str:
+        """Deployment UUID for offline host provisioning."""
+        return self._deployment_id
+
+    @staticmethod
+    def _store_entry(connection: sqlite3.Connection, entry: JournalEntry) -> None:
+        connection.execute(
+            "INSERT INTO room_command_journal(sequence, signed_bytes, signature) VALUES (?, ?, ?)",
+            (entry.sequence, entry.signed_bytes, entry.signature),
+        )
+
+    def _initialize_journal(self, connection: sqlite3.Connection, journal: CommandJournal) -> None:
+        if self._deployment_id != journal.deployment_id:
+            raise JournalError("Journal deployment mismatch")
+        if not _has_table(connection, "room_command_journal"):
+            connection.execute("""
+                CREATE TABLE room_command_journal (
+                    sequence INTEGER PRIMARY KEY CHECK (sequence >= 0),
+                    signed_bytes BLOB NOT NULL,
+                    signature BLOB NOT NULL
+                )
+            """)
+            self._store_entry(connection, journal._issue(None, None, None))
+        self._verified_journal_head(connection, journal)
+
+    @staticmethod
+    def _verified_journal_head(
+        connection: sqlite3.Connection, journal: CommandJournal
+    ) -> JournalEntry:
+        """Verify the entire prefix under the writer lock before extending it."""
+        deployment = connection.execute(
+            "SELECT deployment_id FROM deployment_identity WHERE singleton = 1"
+        ).fetchone()
+        if deployment is None or deployment[0] != journal.deployment_id:
+            raise JournalError("Journal deployment mismatch")
+        previous = None
+        for row in connection.execute(
+            "SELECT sequence, signed_bytes, signature FROM room_command_journal ORDER BY sequence"
+        ):
+            entry = journal._decode(*row)
+            if entry.sequence != (previous.sequence + 1 if previous else 0) or (
+                entry.previous_digest != (previous.digest if previous else "")
+            ):
+                raise JournalError("Broken journal chain")
+            previous = entry
+        if previous is None:
+            raise JournalError("Missing journal pin")
+        return previous
+
+    def _journal_page_head(self, connection: sqlite3.Connection, journal: CommandJournal) -> JournalEntry:
+        row = connection.execute(
+            "SELECT sequence, signed_bytes, signature FROM room_command_journal "
+            "ORDER BY sequence DESC LIMIT 1"
+        ).fetchone()
+        if row is None or journal.deployment_id != self._deployment_id:
+            raise JournalError("Missing journal or deployment mismatch")
+        return journal._decode(*row)
+
+    def journal_page(self, after: int = 0, limit: int = 100) -> list[JournalEntry]:
+        """Read committed signed receipts for the local authority host only."""
+        journal = self._journal
+        if journal is None:
+            raise JournalError("Journal disabled")
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Invalid journal page")
+        with self._transaction() as connection:
+            head = self._journal_page_head(connection, journal)
+            if after > head.sequence:
+                raise JournalError("Cursor ahead of journal")
+            rows = connection.execute(
+                "SELECT sequence, signed_bytes, signature FROM room_command_journal "
+                "WHERE sequence >= ? ORDER BY sequence LIMIT ?",
+                (after, limit + 1),
+            )
+            entries = [journal._decode(*row) for row in rows]
+            if len(entries) != min(limit, head.sequence - after) + 1 or entries[0].sequence != after:
+                raise JournalError("Missing journal cursor")
+            for previous, entry in pairwise(entries):
+                if entry.sequence != previous.sequence + 1 or entry.previous_digest != previous.digest:
+                    raise JournalError("Broken journal chain")
+            return entries[1:]
+
     def submit_room_command(
         self,
         token: str,
@@ -5331,6 +5421,19 @@ class Collaboration:
                     room_row, _utc_micros(self._now_datetime())
                 ):
                     raise CollaborationError("not_found")
+            journal = self._journal
+            head = None
+            if journal is not None:
+                # Direct hosts must supply the same canonical identifier as the Gateway.
+                if not isinstance(operation_id, str) or len(operation_id) != 36:
+                    raise CollaborationError("invalid_request")
+                try:
+                    canonical_id = str(UUID(operation_id))
+                except ValueError:
+                    raise CollaborationError("invalid_request") from None
+                if canonical_id != operation_id:
+                    raise CollaborationError("invalid_request")
+                head = self._verified_journal_head(connection, journal)
             receipt_key = (server_generation, member_id, operation_id)
             existing = connection.execute(
                 """
@@ -5381,6 +5484,8 @@ class Collaboration:
                 "INSERT INTO room_command_receipts VALUES (?, ?, ?, ?, ?)",
                 (*receipt_key, fingerprint, json.dumps(receipt)),
             )
+            if journal is not None:
+                self._store_entry(connection, journal._issue(head, member_id, receipt))
         self._notify(command.recipients)
         return receipt
 

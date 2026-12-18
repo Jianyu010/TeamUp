@@ -43,3 +43,5 @@ Use the optional local `client_request_id` on Join and Leave to distinguish a ne
 The [guard matrix](../architecture/local-storage-and-sync.md#scheduled-guards) maps installed nightly guards NS-20A–L, weekly recovery NP-17, and weekly agent scenarios WE-04 and WE-08.
 
 For invite-only rooms ([Focused rooms](focused-rooms.md#invite-only-room-admission-290)), durable `join_room` commands accept optional `invitation_id` and `invitation_token` for the live Server call, strip any raw `invitation_token` before persisting command records or receipts, and never restore a removed membership on retry. Sync and room reads remain scoped to current room membership.
+
+The [experimental core command journal](command-journal.md) records minimized receipts atomically when explicitly configured by a trusted host. No change to the public wire protocol.
