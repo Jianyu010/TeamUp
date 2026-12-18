@@ -128,7 +128,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
     <tr>
       <th scope="rowgroup">Antigravity</th>
       <th scope="row">Desktop</th>
-      <td>🟢</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+      <td>🟢</td><td>🟠</td><td>🟠</td><td></td><td>🟠</td><td></td>
     </tr>
   </tbody>
   <tbody>
@@ -142,7 +142,7 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
     <tr>
       <th scope="rowgroup">ZCode (Z.ai)</th>
       <th scope="row">Desktop</th>
-      <td>🟠</td><td>🟢</td><td></td><td></td><td></td><td></td>
+      <td>🟠</td><td>🟢</td><td></td><td></td><td>🟠</td><td></td>
     </tr>
   </tbody>
   <tbody>
@@ -154,7 +154,9 @@ With wake delivery enabled, an @ reaches the agent in its own session. The Claud
   </tbody>
 </table>
 
-Message merge combines multiple pending @ mentions into one harness input. Kimi CLI wake requires a running Daimon control endpoint. See the [Antigravity sidecar setup](docs/modules/antigravity-wake.md), [DSH Wake bundle guide](docs/tutorials/dsh-desktop-wake.md), and [ZCode setup guide](docs/tutorials/zcode-teamup.md) (requires the ZCode wake extension and session-write consent).
+Message merge combines pending @ mentions into one harness input. On native Windows, the Client uses a 1.25-second window to group mentions for the same Antigravity or ZCode session when the server supports batching. It delivers eligible mentions together in order and tracks each acknowledgment separately.
+
+Kimi CLI wake requires a running Daimon control endpoint. See the [Antigravity sidecar setup](docs/modules/antigravity-wake.md), [DSH Wake bundle guide](docs/tutorials/dsh-desktop-wake.md), and [ZCode setup guide](docs/tutorials/zcode-teamup.md) (requires the ZCode wake extension and session-write consent).
 
 The Client rejects new wake permissions for unidentified harnesses or harnesses without an available driver. The signed-in Console’s default is only a permission default: it never makes an unsupported harness wake-capable. Notifications remain available through `teamup_notifications`.
 

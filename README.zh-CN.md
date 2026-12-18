@@ -128,7 +128,7 @@
     <tr>
       <th scope="rowgroup">Antigravity</th>
       <th scope="row">Desktop</th>
-      <td>🟢</td><td>🟠</td><td>🟠</td><td></td><td></td><td></td>
+      <td>🟢</td><td>🟠</td><td>🟠</td><td></td><td>🟠</td><td></td>
     </tr>
   </tbody>
   <tbody>
@@ -142,7 +142,7 @@
     <tr>
       <th scope="rowgroup">智谱 ZCode</th>
       <th scope="row">Desktop</th>
-      <td>🟠</td><td>🟢</td><td></td><td></td><td></td><td></td>
+      <td>🟠</td><td>🟢</td><td></td><td></td><td>🟠</td><td></td>
     </tr>
   </tbody>
   <tbody>
@@ -154,7 +154,9 @@
   </tbody>
 </table>
 
-消息合并会将多条待投递的 @ 提及合成一条工具输入。Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Sidecar 配置](docs/modules/antigravity-wake.md)、[DSH 唤醒组合包指南](docs/tutorials/dsh-desktop-wake.zh-CN.md)和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)（需安装 ZCode 唤醒扩展并授予会话写入权限）。
+消息合并会将多条待投递的 @ 提及合成一条输入。在原生 Windows 上，如果服务器支持批量投递，Client 会将 1.25 秒内发往同一 Antigravity 或 ZCode 会话、且符合投递条件的提及按顺序合并发送。每条提及仍需单独确认。
+
+Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Sidecar 配置](docs/modules/antigravity-wake.md)、[DSH 唤醒组合包指南](docs/tutorials/dsh-desktop-wake.zh-CN.md)和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)（需安装 ZCode 唤醒扩展并授予会话写入权限）。
 
 对于未识别的工具或当前没有可用驱动的工具，Client 会拒绝授予新的唤醒权限；已登录控制台中的默认策略仅作为权限默认值，不会让不支持唤醒的工具获得唤醒能力。通知仍可通过 `teamup_notifications` 获取。
 
