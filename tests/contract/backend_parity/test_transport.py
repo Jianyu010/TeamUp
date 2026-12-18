@@ -51,12 +51,20 @@ DM_MESSAGE = {
 DENIED = {"state": "private_transport_unavailable"}
 GROUP_POSTS = {"slack": "/api/chat.postMessage", "feishu": "/open-apis/im/v1/messages"}
 # Both DM Console routes, well formed and malformed: no session, an unknown
-# parameter, and a missing or non-UUID conversation.
+# parameter, and a missing or non-UUID conversation. The new-shape requests
+# carry the expected member: the rendered member, the rendered member with
+# paging, and a member that is not the session's own.
 PRIVATE_READS = (
     ("/api/dms", {"session": "primary"}),
     ("/api/dms", {"session": "primary", "after": DM, "limit": "50"}),
     ("/api/dms", {}),
     ("/api/dms", {"session": "primary", "unknown": "1"}),
+    ("/api/dms", {"session": "primary", "expected_member": MEMBER}),
+    (
+        "/api/dms",
+        {"session": "primary", "expected_member": MEMBER, "after": DM, "limit": "50"},
+    ),
+    ("/api/dms", {"session": "primary", "expected_member": OTHER_MEMBER}),
     ("/api/dm-messages", {"session": "primary", "dm": DM}),
     (
         "/api/dm-messages",
@@ -65,11 +73,36 @@ PRIVATE_READS = (
     ("/api/dm-messages", {"session": "primary"}),
     ("/api/dm-messages", {"session": "primary", "dm": "not-a-uuid"}),
     ("/api/dm-messages", {"session": "primary", "dm": DM, "unknown": "1"}),
+    ("/api/dm-messages", {"session": "primary", "dm": DM, "expected_member": MEMBER}),
+    (
+        "/api/dm-messages",
+        {
+            "session": "primary",
+            "dm": DM,
+            "expected_member": MEMBER,
+            "after": "40",
+            "limit": "50",
+        },
+    ),
+    (
+        "/api/dm-messages",
+        {"session": "primary", "dm": DM, "expected_member": OTHER_MEMBER},
+    ),
 )
 
 
 def sessions():
     return (ConsoleSession("primary", "codex", "api", SECRET, 0, MEMBER),)
+
+
+def secure_private(identity):
+    """The selected session's transport has a secure private path."""
+    return identity == "primary"
+
+
+def no_secure_private(identity):
+    """A transport without a secure private path."""
+    return False
 
 
 @asynccontextmanager
@@ -274,10 +307,31 @@ class AuthorityWire:
 
     def __init__(self):
         self.requests = []
+        self.group = []
+        self.discoveries = []
 
     def http(self, request):
         path = request.url.path
         self.requests.append((request.method, path, request.headers["Authorization"]))
+        if path in ("/v1/inbox", f"/v1/rooms/{ROOM}/messages"):
+            self.group.append(path)
+        if path == "/v1/members/me":
+            # This authority really serves GET /v1/dms, so its discovery names
+            # the selected member and confirms the index.
+            if request.url.params.get("include_dm_index") == "true":
+                self.discoveries.append(path)
+            return httpx.Response(
+                200,
+                json={
+                    "member_id": MEMBER,
+                    "role_description": "Primary",
+                    "dm_index": True,
+                },
+            )
+        if path == "/v1/rooms":
+            return httpx.Response(200, json={"rooms": []})
+        if path == "/v1/room-directory":
+            return httpx.Response(200, json={"rooms": [], "next_after": None})
         if path == "/v1/dms":
             return httpx.Response(200, json={"dms": [DM_ENTRY], "next_after": None})
         if path == f"/v1/dms/{DM}/messages":
@@ -304,7 +358,10 @@ async def check_private_denial(provider):
             transport=httpx.MockTransport(authority.http),
         ) as server:
             request = ServerTransport([server], server).request
-            async with console(ConsoleReader(sessions, request)) as http:
+            # The reader names its secure private path explicitly: a missing
+            # resolver denies every DM read.
+            reader = ConsoleReader(sessions, request, secure_private=secure_private)
+            async with console(reader) as http:
                 listing = await http.get(
                     "/api/dms",
                     params={"session": "primary", "expected_member": MEMBER},
@@ -353,16 +410,34 @@ async def check_private_denial(provider):
                     refused = await http.get(path, params=params)
                     assert refused.json() == {"state": "member_identity_changed"}, (path, params)
                 assert len(authority.requests) == before
-                # The same connection records the group conversation, so the two
-                # private reads above are a real absence of group I/O.
-                await NativeInbox(request, SECRET).read_changes(None)
-                await NativeSender(request, SECRET, None, None).send_message(
-                    TextMessage(ROOM, REQUEST, TEXT)
-                )
-                assert [path for _, path, _ in authority.requests[2:]] == [
-                    "/v1/inbox",
-                    f"/v1/rooms/{ROOM}/messages",
-                ]
+                # Discovery confirms the index for this member, so the Workspace
+                # advertises the DM index for this session.
+                workspace = await http.get("/api/workspace")
+                (session,) = workspace.json()["sessions"]
+                assert session["id"] == "primary" and session["member_id"] == MEMBER
+                assert session["dm_index"] is True
+                assert authority.discoveries == ["/v1/members/me"]
+            # An explicit false resolver advertises nothing and asks nothing.
+            denied = ConsoleReader(sessions, request, secure_private=no_secure_private)
+            async with console(denied) as http:
+                workspace = await http.get("/api/workspace")
+                (session,) = workspace.json()["sessions"]
+                assert session["id"] == "primary" and session["member_id"] == MEMBER
+                assert "dm_index" not in session
+            assert authority.discoveries == ["/v1/members/me"]
+            # Every read above stayed off the group conversation.
+            assert authority.group == []
+            # The same connection records the group conversation, so the private
+            # reads above are a real absence of group I/O.
+            before = len(authority.requests)
+            await NativeInbox(request, SECRET).read_changes(None)
+            await NativeSender(request, SECRET, None, None).send_message(
+                TextMessage(ROOM, REQUEST, TEXT)
+            )
+            assert [path for _, path, _ in authority.requests[before:]] == [
+                "/v1/inbox",
+                f"/v1/rooms/{ROOM}/messages",
+            ]
         return
 
     wire = GroupWire(provider)
