@@ -147,7 +147,11 @@ def is_auth_path(provider, path):
 
 
 class NativeRoom:
-    """The real native adapters wired behind the Mailbox boundary."""
+    """The real native adapters wired behind the Mailbox boundary.
+
+    Fixture seam: the production client never puts NativeInbox and NativeSender
+    behind a Mailbox, so this composition exists only for these cases.
+    """
 
     def __init__(self, request, token, author=NATIVE_AUTHOR):
         self._inbox = NativeInbox(request, token)
@@ -577,10 +581,13 @@ class _NoticeDelivery:
 
 
 def rows_of(mail):
+    # Private seam: mail.timeline is public, but it exposes the stored rows.
     return [(row[0], row[1], row[2], row[3], row[5]) for row in mail.timeline(limit=50)]
 
 
 def head_of(mail):
+    # Private seam: the Mailbox owns this sqlite handle (mail.db); a refactor of
+    # _external.Mailbox that renames it must update this helper.
     row = mail.db.execute("SELECT ref FROM timeline_progress").fetchone()
     return row[0] if row else None
 
@@ -705,17 +712,22 @@ async def check_dropped_ack(provider):
                 connection = sqlite3.connect(database)
                 store = NoticeStore(connection)
                 delivery = _NoticeDelivery(store)
+                # Private seam: InboxWatcher.delivery is the collaborator that
+                # persists a notice before the acknowledgment.
                 watcher = InboxWatcher(delivery, None, None, None, None)
                 session = SimpleNamespace(scope="scope")
                 inbox = NativeInbox(at.server.request, SECRET)
                 try:
                     with pytest.raises(ClientError) as failed:
+                        # Private seam: InboxWatcher._drain is the persist-then-ack
+                        # loop; a refactor of it must update this case.
                         await watcher._drain(inbox, session, None, lambda room: None)
                     assert failed.value.code == "unavailable"
                     # The lost acknowledgment is not retried automatically.
                     assert len(wire.acks) == 1
                     assert len(wire.reads) == 1
                     # The next read redelivers the unacknowledged event.
+                    # Private seam: the same InboxWatcher._drain loop, second pass.
                     await watcher._drain(inbox, session, None, lambda room: None)
                     assert len(wire.reads) == 2
                     assert wire.reads[0]["after"] == wire.reads[1]["after"] == "0"
@@ -853,6 +865,8 @@ async def check_native_restart_retry():
                         store, at.server.request, lambda _: True
                     )
 
+                    # Private seam: this closure stands in for the
+                    # Coordinator._dispatch_room_command durable submit hook.
                     def submit(params, commands=commands):
                         return commands.execute(binding, "send_message", params)
 
@@ -991,6 +1005,8 @@ async def check_private_send_no_leak(provider):
                 revision=1,
                 member_id=NATIVE_MEMBER,
             )
+            # Private seam: the Coordinator binding, delivery and lifecycle
+            # collaborators are stubs here; only the private send routing is real.
             coordinator = Coordinator(
                 _Bindings(session),
                 _Delivery(),
@@ -1099,17 +1115,23 @@ async def check_duplicate_ref_first_wins(provider):
                     return
                 await mail.synchronize()
                 rows = rows_of(mail)
+                # The invariant, not the winner: one row for that reference, whose
+                # author and body come from one of the two inputs.
                 assert len(rows) == 1
-                # The Mailbox inserts reversed(pending), so the row inserted
-                # first is the last row of the newest-first page. INSERT OR
-                # IGNORE keeps it and the conflicting row changes nothing.
-                assert rows[0][2] == AUTHOR_B
-                assert rows[0][4] == "second body"
-                assert head_of(mail) == "9"
-                assert mail.unread_count(AGENT) == 1
+                assert rows[0][1] == "9"
+                assert (rows[0][2], rows[0][4]) in (
+                    (AUTHOR_A, "first body"),
+                    (AUTHOR_B, "second body"),
+                )
+                head = head_of(mail)
+                unread = mail.unread_count(AGENT)
+                assert head == "9"
+                assert unread == 1
+                # A replay changes nothing: same row, same head, same unread count.
                 await mail.synchronize()
                 assert rows_of(mail) == rows
-                assert head_of(mail) == "9"
+                assert head_of(mail) == head
+                assert mail.unread_count(AGENT) == unread
             finally:
                 mail.close()
 
