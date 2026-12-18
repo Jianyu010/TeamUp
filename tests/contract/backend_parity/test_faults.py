@@ -693,8 +693,13 @@ async def check_duplicate_history(provider):
                 )
                 try:
                     await mail.synchronize()
-                    assert len(rows_of(mail)) == 2
-                    assert head_of(mail) is not None
+                    applied_prefix = rows_of(mail)
+                    assert len(applied_prefix) == 2
+                    assert applied_prefix[0][1] != applied_prefix[1][1]
+                    # The last prefix row is the second event, and the head is
+                    # that row's id.
+                    assert str(applied_prefix[-1][1]) == "2"
+                    assert head_of(mail) == applied_prefix[-1][1]
                     assert prefix.reads == 1
                 finally:
                     mail.close()
