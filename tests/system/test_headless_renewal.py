@@ -78,6 +78,12 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
     assert secret not in profile.read_text()
     assert renewals == [200]
 
+    # An absolute login and a relative serve must find the same sidecar,
+    # even when a restart reaches the directory through a symlink.
+    assert profile.is_absolute()
+    monkeypatch.chdir(profile.parent)
+    Path("alias").symlink_to(profile.parent, target_is_directory=True)
+
     async def exercise():
         nonlocal now
         sleeps = asyncio.Queue()
@@ -91,8 +97,8 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
         monkeypatch.setattr(_headless_renewal, "sleep", wait)
 
         @asynccontextmanager
-        async def running():
-            daemon = asyncio.create_task(cli._serve(profile))
+        async def running(relative_path):
+            daemon = asyncio.create_task(cli._serve(relative_path))
             try:
                 assert await asyncio.wait_for(sleeps.get(), 5) == 60
                 yield
@@ -101,7 +107,7 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
                 with suppress(asyncio.CancelledError):
                     await daemon
 
-        async with running():
+        async with running(Path(profile.name)):
             now += 7 * 3600
             tick.set()
             assert await asyncio.wait_for(sleeps.get(), 5) == 60
@@ -110,7 +116,7 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
                 await upstream.request("GET", "/account/members", token, member_auth=False)
         assert renewals == [200, 200, 200]
         now += 5 * 3600
-        async with running():
+        async with running(Path("alias") / profile.name):
             now += 2 * 3600
             async with connect(config) as upstream:
                 await upstream.request("GET", "/account/members", token, member_auth=False)
@@ -182,17 +188,23 @@ def test_rejects_unverified_transport(profile, monkeypatch):
     assert cli.main(["login", "--config", str(path), "--username", "alice", "--renewable"]) == 1
 
 
-@pytest.mark.parametrize("legacy", ["reject_login", "missing_renewal"])
-def test_unsupported_server_does_not_retry_or_publish_credentials(profile, monkeypatch, legacy):
+@pytest.mark.parametrize(
+    "legacy", ["reject_login", "missing_login", "reject_renewal", "missing_renewal"]
+)
+def test_unsupported_server_does_not_retry_or_publish_credentials(profile, monkeypatch, legacy, capsys):
     before = profile.read_bytes()
     calls = []
 
     def reject(request):
         calls.append(request.url.path)
+        if legacy == "missing_login":
+            return httpx.Response(404)
         if legacy == "reject_login":
             return httpx.Response(422, json={"error": {"code": "invalid_request"}})
         if request.url.path == "/v1/auth/login":
             return httpx.Response(200, json={"access_token": secrets.token_urlsafe(32), "expires_at": 12345})
+        if legacy == "reject_renewal":
+            return httpx.Response(422, json={"error": {"code": "invalid_request"}})
         return httpx.Response(404)
 
     @asynccontextmanager
@@ -206,9 +218,17 @@ def test_unsupported_server_does_not_retry_or_publish_credentials(profile, monke
     monkeypatch.setattr(_login.getpass, "getpass", lambda _: "fixture")
     assert cli.main(["login", "--config", str(profile), "--username", "alice", "--renewable"]) == 1
     expected = ["/v1/auth/login"]
-    if legacy == "missing_renewal":
+    if legacy.endswith("_renewal"):
         expected.append("/v1/auth/session/renew")
     assert calls == (expected if os.name == "posix" else [])
+    if os.name == "posix":
+        error = capsys.readouterr().err
+        assert "fixture" not in error and "alice" not in error
+        assert "Server does not support" not in error
+        if legacy.endswith("_login"):
+            assert "Server URL" in error and "login input" in error
+        else:
+            assert "renewal check" in error
     assert profile.read_bytes() == before
     assert not list(profile.parent.glob(".teamup-renew-*"))
 

@@ -39,12 +39,24 @@ async def _renewable_login(path, profile, username, password):
     async with connect(config) as upstream:
         try:
             token, secret = await upstream.login_workspace(username, password, required=True)
-            if secret is None:
-                raise ConfigError("Server does not support renewable login")
+        except ClientError as exc:
+            # A missing login route may be normalized to unavailable by Upstream.
+            if exc.code in ("invalid_request", "not_found", "unavailable"):
+                raise ConfigError(
+                    "Renewable login failed. Check the Server URL, login input "
+                    "and support for renewable sign-in."
+                ) from None
+            raise
+        if secret is None:
+            raise ConfigError("Login did not establish a renewable session")
+        try:
             await WorkspaceRenewal(upstream, token, secret, required=True).check()
         except ClientError as exc:
             if exc.code in ("invalid_request", "not_found"):
-                raise ConfigError("Server does not support renewable login") from None
+                raise ConfigError(
+                    "Login succeeded but the renewal check failed. "
+                    "Check the Server's renewal endpoint and version."
+                ) from None
             raise
     updated = replace(config, account_token=token, enrollment_key=None)
     location = _headless_renewal.save_secret(path, updated, secret)
