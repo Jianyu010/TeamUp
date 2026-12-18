@@ -44,6 +44,9 @@ class BindingServer:
                 "binding_pinned": False,
                 "wake_connected": self.wake,
             }
+        if path == "/invitations":
+            assert method == "GET" and token is not None and token == self.active
+            return {"invitations": []}
         if path == "/members/me/displacement":
             if token not in self.previous:
                 raise ClientError("not_found", "unknown")
@@ -164,6 +167,7 @@ def test_lost_bind_receipt_recovers_same_credential_on_restart_without_stealing(
             manager.subscribe_transitions(transitions.append)
             status = await manager.binding_status(session, not_retired)
             assert status["bound_member"]["member_id"] == MEMBER
+            assert status["pending_invitations"] == 0
             assert manager.wake_target(session.identity).member_token == committed_token
             assert [e.kind for e in transitions][-1] == "verified"
             assert len(server.posts) == attempts
