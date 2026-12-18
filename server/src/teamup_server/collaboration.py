@@ -8503,7 +8503,6 @@ class Collaboration:
                     AND NOT (
                         visibility = 'private'
                         AND leadership_grace_deadline_us IS NOT NULL
-                        AND leadership_grace_deadline_us > ?
                     )
                     AND NOT EXISTS (SELECT 1 FROM child_rooms WHERE room_id = root.room_id)
                     AND NOT EXISTS (
@@ -8512,7 +8511,7 @@ class Collaboration:
                     )
                 ORDER BY last_chat_at, room_id LIMIT ?
                 """,
-                (now_us - _ROOM_IDLE_MICROS, now_us, _ROOM_ARCHIVE_BATCH),
+                (now_us - _ROOM_IDLE_MICROS, _ROOM_ARCHIVE_BATCH),
             ).fetchall()
             for row in rows:
                 _, notified = self._archive_room(
