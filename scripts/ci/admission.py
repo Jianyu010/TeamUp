@@ -51,7 +51,13 @@ def scope(pr, files, grant):
     require(
         all(
             p.startswith(("docs/", "tests/", "client/", "server/", "plugin/"))
-            or p in ("README.md", "README.zh-CN.md")
+            or p
+            in (
+                "README.md",
+                "README.zh-CN.md",
+                "CONTRIBUTING.md",
+                "CONTRIBUTING.zh-CN.md",
+            )
             for p in paths
         ),
         "This area needs manual review.",
