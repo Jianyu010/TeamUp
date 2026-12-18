@@ -90,6 +90,20 @@ The local Client's room panel fetches the following metadata with the member tok
 
 The same room membership rules apply to local and remote sessions. The Client compares each member's acknowledged version with the current Board version. The panel shows recent messages only if the selected session can read them. Tasks and teammates come only from room tasks readable by that session. The roster can still display when details are unavailable. The Server separately authorizes access to message bodies, tasks, and presence.
 
+## Participant-scoped DM index (#34)
+
+The local Client's direct-message view lists the conversations of the session selected for reading. `GET /v1/dms` is an additive read; the [Direct Messages](direct-messages.md) contract keeps open, send and history unchanged. The route uses the caller's member token, runs one read-only transaction, and re-authorizes on every request. It records no receipt and creates no conversation, message, event or notice. Successful responses set `Cache-Control: no-store`.
+
+| Route | Request | Response |
+| --- | --- | --- |
+| `GET /v1/dms` | Bearer member token. Optional `after` (hyphenated UUID, exclusive lower bound on `dm_id`) and optional `limit` (1–100, default 50). Callers omit absent parameters. A request body is rejected. | `{"dms":[DMEntry],"next_after":null}` ascending by `dm_id`. `next_after` is the last `dm_id` of the page when another page exists, otherwise null. A caller with no conversations receives an empty list. |
+
+DMEntry has `dm_id`, `peer_member_id`, `retained_message_count`, `latest_message_id`, `latest_message_at` and `expired_through_message_id`. Every field is always present. The count and the latest fields describe retained messages only. `latest_message_id` is the greatest retained `message_id`, or null when the conversation retains no message. `latest_message_at` is that message's `created_at`, which is null for a retained message stored without a timestamp. `expired_through_message_id` is the conversation's retention watermark, or null. An entry carries no body, snippet, sender list, unread count or all-time total.
+
+- **Participation.** The caller's identity comes from the token. A supplied `after` must name a conversation the caller participates in. A foreign conversation and an unknown valid UUID return the same 404 `not_found` as a nonparticipant's read of any DM route. A malformed `after` or a `limit` outside 1–100 returns 422 `invalid_request`. An expired credential or a disabled account returns 401 `unauthorized`.
+- **Unavailable peers.** A retired or disabled peer does not hide the conversation from the active participant, matching the existing rule that an active participant keeps read access to stored DM history.
+- **Cursors.** A cursor is a position, not a grant: every page re-runs participation and retention filtering at read time. A conversation whose `dm_id` sorts before the cursor appears when the view refreshes from the first page. Ordering by recent activity describes only the results already loaded.
+
 ## Room Board (#64)
 
 The local Client accesses the Board through the Gateway. Collaboration owns Board state. Both routes use the current session's member token and are available before Board acknowledgment. Successful responses set `Cache-Control: no-store`.

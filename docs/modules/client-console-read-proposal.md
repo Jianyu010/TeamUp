@@ -1,6 +1,6 @@
 # Client console read data (#34)
 
-**Contract scope.** Room detail, roster, member Presence (#43 and #44) and team-public room discovery (#56) are specified in [Client–Server v1](client-server-v1.md). The board viewer is specified in [#64](client-server-v1.md#room-board-64). The DM index, explicit disconnect and harness observations below remain proposals. Consumer: the local console served by one machine's TeamUp Client over its approved configured sessions ([#34](https://github.com/Jianyu010/TeamUp/issues/34)). Providers: Server Gateway read ports over Collaboration-owned state, plus Presence for [#31 scoped presence](https://github.com/Jianyu010/TeamUp/issues/31). Related: [#3 DMs](https://github.com/Jianyu010/TeamUp/issues/3), [#4 room directory](https://github.com/Jianyu010/TeamUp/issues/4), [#5 control console](https://github.com/Jianyu010/TeamUp/issues/5), [#6 history and retention](https://github.com/Jianyu010/TeamUp/issues/6). Surveyed at base `94261a7` against code and the published contracts ([Client–Server v1](client-server-v1.md), [MCP–Client v1](mcp-client-v1.md), [conversation history](conversation-history.md), [collaboration surfaces](../specs/collaboration-surfaces.md)). The approval table below applies to proposals still open.
+**Contract scope.** Room detail, roster, member Presence (#43 and #44) and team-public room discovery (#56) are specified in [Client–Server v1](client-server-v1.md). The board viewer is specified in [#64](client-server-v1.md#room-board-64). The DM index in section B is agreed (2026-12-18, TeamUp Backend Design task #19) and is specified in [Client–Server v1](client-server-v1.md#participant-scoped-dm-index-34) and [Direct Messages](direct-messages.md). The explicit disconnect and harness observations in section C remain proposals. Consumer: the local console served by one machine's TeamUp Client over its approved configured sessions ([#34](https://github.com/Jianyu010/TeamUp/issues/34)). Providers: Server Gateway read ports over Collaboration-owned state, plus Presence for [#31 scoped presence](https://github.com/Jianyu010/TeamUp/issues/31). Related: [#3 DMs](https://github.com/Jianyu010/TeamUp/issues/3), [#4 room directory](https://github.com/Jianyu010/TeamUp/issues/4), [#5 control console](https://github.com/Jianyu010/TeamUp/issues/5), [#6 history and retention](https://github.com/Jianyu010/TeamUp/issues/6). Surveyed at base `94261a7` against code and the published contracts ([Client–Server v1](client-server-v1.md), [MCP–Client v1](mcp-client-v1.md), [conversation history](conversation-history.md), [collaboration surfaces](../specs/collaboration-surfaces.md)). The approval table below applies to proposals still open.
 
 The read paths render rooms, boards, rosters, DMs and presence for the local operator. Opening the viewer produces no heartbeat. It reads with each approved session's own member credential; the operator credential is never reused across client memberships, and existing member `GET /v1/rooms` stays unchanged.
 
@@ -39,15 +39,14 @@ The [Client console's team-public directory](client-console.md#room-discovery) r
 
 ### B. Participant-scoped DM index (retention-aware)
 
-`GET /v1/dms` returns `{"dms":[DMEntry]}` for conversations the calling member participates in. DM send and read stay in #3; this is the read-side index the console needs.
+`GET /v1/dms` returns `{"dms":[DMEntry],"next_after":null}` for conversations the calling member participates in. DM send and read stay in #3; this is the read-side index the console needs. The route is read-only, side-effect free, and re-authorizes every page.
 
-DMEntry (**proposed with the #3 owner**): `dm_id` (stable, allocated when the pair opens the conversation), `peer_member_id`, `retained_message_count`, `latest_message_id`, `latest_message_at` (null when the latest retained message predates timestamps), `expired_through_message_id` (the #6 retention boundary; present once cleanup has removed messages, null otherwise), and optional `origin`:
+DMEntry (**agreed**): `dm_id` (stable, allocated when the pair opens the conversation), `peer_member_id`, `retained_message_count`, `latest_message_id`, `latest_message_at` (the greatest retained message's own timestamp, null when that row has none), and `expired_through_message_id` (the #6 retention boundary, null when the conversation never expired). Every field is always present.
 
-- `origin` = `{"room_id","message_id"}` referencing the room `@` that led to the DM (**proposed**; the #3 owner confirms whether and when it is recorded).
-- If adopted, the explicit link is stored with the DM and returned only to the two participants. Room reads, room search and other members' views never show it; the room `@` itself gains no "taken to DM" indicator.
-- It is a pointer, not a copy: resolving it goes through the ordinary transcript read with the caller's current authorization; an expired or inaccessible message renders as unavailable without leaking room content.
-- The session's conversation view can list authorized room @ events alongside its direct messages using their existing room message identifiers. A room @ by itself creates no DM and does not populate `origin`.
-- The orbit uses retained-message count and latest retained-message time. Keeping partner identities or all-time totals after message expiry requires a separate retention decision.
+- There is no `origin` field in this release. No DM-to-room pointer is stored or returned, and the room `@` gains no "taken to DM" indicator.
+- The session's conversation view can list authorized room @ events alongside its direct messages using their existing room message identifiers, resolved through the ordinary transcript read with the caller's current authorization. A room @ by itself creates no DM.
+- The view uses the retained-message count and the latest retained-message time. After expiry it keeps the conversation and the peer identity for the two participants and keeps the watermark; it never exposes pre-expiry activity, all-time totals, bodies or snippets.
+- A supplied `after` must name one of the caller's own conversations, and a foreign or unknown valid UUID returns the same 404 as any other nonparticipant read. An empty list is a successful response.
 
 ### C. Presence ownership and observation age (#31)
 
@@ -83,9 +82,9 @@ Explicit disconnects and supported Driver reports of `harness_state` and `harnes
 
 | # | Decision | Owner |
 | --- | --- | --- |
-| 2 | `dm_id` allocation; DMEntry fields; the `origin` recording point and privacy rules; DM retention boundary exposure | DM (#3) owner + Collaboration |
-| 3 | Explicit disconnect and harness observation reporting beyond the heartbeat lease | Presence (#31) owner |
-| 4 | Client consumption and any IPC surface extension for the remaining proposed reads | Client owner |
+| 2 | `dm_id` allocation; DMEntry fields; the `origin` recording point and privacy rules; DM retention boundary exposure | DM (#3) owner + Collaboration | **Agreed 2026-12-18.** `dm_id` is the existing pair key; DMEntry as above; no `origin` in this release; peer identity and watermark remain visible to the authorized pair after expiry. |
+| 3 | Explicit disconnect and harness observation reporting beyond the heartbeat lease | Presence (#31) owner | Still open. |
+| 4 | Client consumption and any IPC surface extension for the remaining proposed reads | Client owner | **Agreed 2026-12-18 for the DM index.** A member-scoped Console relay only; no new IPC operation and no MCP contract change. |
 
 Every field marked **proposed** above requires its row's approval before implementation.
 
@@ -93,7 +92,7 @@ Every field marked **proposed** above requires its row's approval before impleme
 
 1. **Board view is side-effect-free.** Viewing returns the board and session-specific edit capability. Agent acknowledgment still requires a receipt from the explicit board read.
 2. **Roster and room detail.** A member sees the roster with per-member ack state while its own ack is pending; a non-member, a removed member and a disabled account get 404/401.
-3. **DM privacy.** Each participant sees the shared entry with the retention boundary after expiry; a third member gets no entry; `origin` resolves only while the reader can still read that room message; room history and search never surface `origin` or any DM fact.
+3. **DM privacy.** Each participant sees the shared entry with the retention boundary after expiry; a third member gets no entry; room history and search never surface any DM fact, and no DM-to-room pointer exists.
 4. **Presence.** `online` with a fresh heartbeat, `offline` after heartbeat expiry, `unknown` without observation; `observed_at` is the server receive time; no entries for other members without a shared room; the read writes nothing and emits no telemetry.
 5. **Cursors and revocation.** `after`/`before` behave as published on the transcript; the DM `after` pages without gaps or duplicates; after revocation the same cursor and a direct read both fail closed.
 6. **Credentials.** With only the owner key, no member-data read succeeds; with one session's binding, another local session's rooms and DMs are invisible on the same machine.
