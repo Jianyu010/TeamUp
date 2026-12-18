@@ -51,18 +51,19 @@ def _read_password(username: str) -> str:
     """Read the account's new sign-in password, checking its length before confirming."""
     if not sys.stdin.isatty():
         raise ValueError("Enter the password in a terminal with echo disabled.")
+    account = f" for {username}" if username and username.isascii() and username.isprintable() else ""
     with catch_warnings():
         simplefilter("error", GetPassWarning)
         try:
             password = getpass(
-                f"New TeamUp password for {username} (at least 12 characters): "
+                f"New TeamUp password{account} (12-128 characters): "
             )
             if len(password) not in _PASSWORD_LENGTH:
                 raise ValueError(
                     f"The password has {len(password)} characters. "
                     "Use 12–128 characters."
                 )
-            confirmation = getpass(f"Confirm the new password for {username}: ")
+            confirmation = getpass(f"Confirm the new password{account}: ")
         except (EOFError, GetPassWarning, KeyboardInterrupt):
             raise ValueError("Password entry was cancelled or unavailable.") from None
     if password != confirmation:

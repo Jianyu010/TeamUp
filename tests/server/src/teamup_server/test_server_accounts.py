@@ -10,6 +10,7 @@ from queue import Queue
 from select import select
 from threading import Thread
 from time import monotonic, time
+from unittest.mock import Mock
 from uuid import UUID
 
 import httpx
@@ -90,7 +91,7 @@ def enter_password(
                 prompts = [
                     (
                         f"New TeamUp password for {username} "
-                        "(at least 12 characters): ".encode(),
+                        "(12-128 characters): ".encode(),
                         password,
                     )
                 ]
@@ -207,20 +208,44 @@ def test_account_cli_confirmation_and_password_policy(tmp_path):
     assert not admin(db_path, "list").strip()
 
 
-def test_account_cli_checks_password_length_before_confirmation(monkeypatch):
+@pytest.mark.parametrize("command", ["create", "reset-password"])
+@pytest.mark.parametrize("length,valid", [(11, False), (12, True), (128, True), (129, False)])
+def test_account_cli_password_boundaries(monkeypatch, command, length, valid):
     from teamup_server import account_cli
 
-    prompts = []
-
-    def prompt(text):
-        prompts.append(text)
-        return "too short"
-
+    args = account_cli.parser().parse_args(["--db", "unused", command, "alice"])
+    password = "x" * length
+    prompt = Mock(return_value=password)
+    owner = Mock(spec=collaboration.Collaboration)
     monkeypatch.setattr(account_cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(account_cli, "getpass", prompt)
-    with pytest.raises(ValueError, match="has 9 characters. Use 12–128 characters"):
-        account_cli._read_password("alice")
-    assert prompts == ["New TeamUp password for alice (at least 12 characters): "]
+    if valid:
+        account_cli.run(args, owner)
+        assert prompt.call_count == 2
+        operation = owner.create_account if command == "create" else owner.reset_account_password
+        operation.assert_called_once_with("alice", password)
+    else:
+        with pytest.raises(ValueError, match=rf"has {length} characters\. Use 12–128 characters"):
+            account_cli.run(args, owner)
+        prompt.assert_called_once_with("New TeamUp password for alice (12-128 characters): ")
+        assert not owner.mock_calls
+
+
+@pytest.mark.parametrize("username", ["alice\nnext", "alice\x1b", "用户"])
+def test_account_cli_omits_unsafe_prompt_name(monkeypatch, username):
+    from teamup_server import account_cli
+
+    args = account_cli.parser().parse_args(["--db", "unused", "create", username])
+    prompt = Mock(return_value=PASSWORD)
+    owner = Mock(spec=collaboration.Collaboration)
+    monkeypatch.setattr(account_cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(account_cli, "getpass", prompt)
+    account_cli.run(args, owner)
+    assert [call.args[0] for call in prompt.call_args_list] == [
+        "New TeamUp password (12-128 characters): ",
+        "Confirm the new password: ",
+    ]
+    owner.create_account.assert_called_once_with(username, PASSWORD)
 
 
 def test_account_lifecycle_and_credential_isolation(tmp_path):
