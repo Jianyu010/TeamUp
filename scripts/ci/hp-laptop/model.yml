@@ -133,11 +133,25 @@ jobs:
           url = "http://127.0.0.1:18081/v1/chat/completions"
           body = {key: prompt[key] for key in ("model", "messages", "max_tokens")}
           body["temperature"] = 0
+          review = prompt.get("purpose") == "fork_review"
+          if review:
+              body["chat_template_kwargs"] = {"enable_thinking": False}
+              body["response_format"] = {"type": "json_object"}
           request = urllib.request.Request(
               url, json.dumps(body).encode(), {"Content-Type": "application/json"}
           )
           with urllib.request.urlopen(request, timeout=120) as response:
-              answer = json.load(response)["choices"][0]["message"].get("content") or ""
+              result = json.load(response)
+          choice = result["choices"][0]
+          answer = choice["message"].get("content") or ""
+          if review:
+              finish = choice.get("finish_reason")
+              category = finish if finish in ("stop", "length") else "other"
+              usage = result.get("usage") or {}
+              count = usage.get("completion_tokens")
+              print("Fork review", category, "completion tokens", count if type(count) is int else "unknown")
+              if category != "stop" or not isinstance(answer, str):
+                  answer = ""
           (Path(os.environ["RUNNER_TEMP"]) / "result.json").write_text(
               json.dumps({"answer": answer}), encoding="utf-8"
           )
