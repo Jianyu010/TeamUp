@@ -104,3 +104,12 @@ spends the token. The resulting membership has no token-based expiration and
 survives token cleanup or revocation attempts. Ordinary departure, removal and
 room lifecycle rules govern subsequent access. A lost receipt does not enable
 another grant.
+
+The HTTP surface consists of `GET /v1/rooms/{room_id}/share-tokens`,
+`POST /v1/rooms/{room_id}/share-tokens`,
+`POST /v1/rooms/{room_id}/share-tokens/{share_id}/revoke` and
+`POST /v1/rooms/{room_id}/share-tokens/redeem`. Invalid, expired, mismatched or
+revoked shares return `forbidden`. A current participant claiming an unused share
+receives `conflict`. A disabled caller receives `unauthorized`. Restore reconciliation
+invalidates outstanding shares so that restoring an old database cannot revive a
+spent token. This does not remove memberships recorded in the restored state.
