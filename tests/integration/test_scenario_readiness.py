@@ -2,11 +2,16 @@ import asyncio
 import json
 import socket
 import sys
+import threading
+import time
+import traceback
+from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
 from teamup_client import ipc
 
+from tests.scenarios import _stack
 from tests.scenarios._stack import _endpoint_stamp, _wait_for_windows_client
 
 
@@ -73,7 +78,7 @@ def test_client_exit_during_status_is_fatal(tmp_path, monkeypatch):
         return {}
 
     monkeypatch.setattr(ipc, "call", probe)
-    with pytest.raises(AssertionError, match="exited with status 17"):
+    with pytest.raises(AssertionError, match="^process_exited$"):
         _wait_for_windows_client(path, None, proc, "fixture")
 
 
@@ -85,8 +90,10 @@ def test_hung_status_cannot_extend_deadline(tmp_path, monkeypatch):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(ipc, "call", probe)
-    with pytest.raises(AssertionError, match="Timed out"):
+    start = time.monotonic()
+    with pytest.raises(AssertionError, match="call_hung"):
         _wait_for_windows_client(path, None, Mock(), "fixture", 0.2)
+    assert time.monotonic() - start < 0.8
 
 
 @pytest.mark.parametrize(
@@ -147,3 +154,251 @@ def test_identity_error_requires_explicit_live_restart(
         ):
             wait()
     assert bool(calls) == (condition != "stale")
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        "no_endpoint",
+        "stale_endpoint",
+        "unstable_endpoint",
+        "unauthorized",
+        "unavailable",
+        "identity_changed_not_accepted",
+        "call_hung",
+        "process_exited",
+    ],
+)
+def test_last_failure_only(category, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "client.sock"
+    stamp = None if category == "no_endpoint" else (1, 2)
+    previous = stamp if category == "stale_endpoint" else None
+    proc = Mock()
+    proc.alive.return_value = category != "process_exited"
+    calls = []
+
+    async def probe(*args):
+        nonlocal stamp
+        calls.append(True)
+        if category == "call_hung":
+            await asyncio.Event().wait()
+        if category == "unstable_endpoint":
+            stamp = (stamp[0], stamp[1] + 1)
+            return {}
+        code = {
+            "unauthorized": "unauthorized",
+            "identity_changed_not_accepted": "member_identity_changed",
+        }.get(category, "SECRET_CODE")
+        raise ipc.ClientError(code, "SECRET_MESSAGE")
+
+    monkeypatch.setattr(_stack, "_endpoint_stamp", lambda _: stamp)
+    monkeypatch.setattr(ipc, "call", probe)
+    with pytest.raises(AssertionError) as caught:
+        _wait_for_windows_client(path, previous, proc, "SECRET_KEY", 0.2)
+    expected = "Timed out after 0.2s waiting for client socket: " + category
+    assert str(caught.value) == (category if category == "process_exited" else expected)
+    assert bool(calls) == (
+        category not in {"no_endpoint", "stale_endpoint", "process_exited"}
+    )
+    assert caught.value.__context__ is None
+    assert "SECRET" not in str(capsys.readouterr())
+
+
+def test_only_last_category_survives(tmp_path, monkeypatch):
+    path = tmp_path / "client.sock"
+    path.touch()
+    calls = []
+
+    async def probe(*args):
+        calls.append(True)
+        if len(calls) == 1:
+            raise ipc.ClientError("unauthorized", "private")
+        raise OSError("private")
+
+    monkeypatch.setattr(ipc, "call", probe)
+    with pytest.raises(AssertionError) as caught:
+        _wait_for_windows_client(path, None, Mock(), "fixture", 0.3)
+    assert len(calls) > 1
+    assert (
+        str(caught.value)
+        == "Timed out after 0.3s waiting for client socket: unavailable"
+    )
+
+
+def test_unexpected_error_is_sanitized(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "client.sock"
+    path.touch()
+
+    async def probe(*args):
+        raise RuntimeError("RAW_SENTINEL")
+
+    monkeypatch.setattr(ipc, "call", probe)
+    with pytest.raises(
+        AssertionError, match="^Client readiness failed: unavailable$"
+    ) as caught:
+        _wait_for_windows_client(path, None, Mock(), "fixture")
+    assert "RAW_SENTINEL" not in "".join(traceback.format_exception(caught.value))
+    assert "RAW_SENTINEL" not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        asyncio.CancelledError,
+        KeyboardInterrupt,
+        SystemExit,
+        GeneratorExit,
+        BaseException,
+    ],
+)
+def test_worker_signal_is_sanitized(tmp_path, monkeypatch, capsys, signal):
+    path = tmp_path / "client.sock"
+    path.touch()
+    sentinel = "synthetic-private-" + "marker"
+    leaks = []
+
+    def hook(args):
+        leaks.append(sentinel in str(args.exc_value))
+
+    async def probe(*args):
+        raise signal(sentinel)
+
+    monkeypatch.setattr(threading, "excepthook", hook)
+    monkeypatch.setattr(ipc, "call", probe)
+    with pytest.raises(BaseException) as caught:
+        _wait_for_windows_client(path, None, Mock(), "fixture", 1)
+    assert leaks == []
+    expected = signal if signal in (KeyboardInterrupt, SystemExit) else AssertionError
+    assert type(caught.value) is expected
+    if expected is AssertionError:
+        assert str(caught.value) == "Client readiness failed: unavailable"
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    assert sentinel not in "".join(traceback.format_exception(caught.value))
+    assert sentinel not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize(
+    "signal", [asyncio.CancelledError, GeneratorExit, BaseException]
+)
+def test_private_probe_failure_keeps_caller_running(tmp_path, monkeypatch, signal):
+    path = tmp_path / "client.sock"
+    path.touch()
+
+    async def probe(*args):
+        raise signal("private probe")
+
+    async def caller():
+        task = asyncio.current_task()
+        assert task is not None
+        with pytest.raises(
+            AssertionError, match="^Client readiness failed: unavailable$"
+        ):
+            _wait_for_windows_client(path, None, Mock(), "fixture", 1)
+        await asyncio.sleep(0)
+        assert asyncio.current_task() is task
+        assert not task.cancelled() and task.cancelling() == 0
+
+    monkeypatch.setattr(ipc, "call", probe)
+    asyncio.run(caller())
+
+
+def test_posix_keeps_socket_predicate(monkeypatch, tmp_path):
+    dev = Mock()
+    dev.name = "fixture"
+    dev.socket_path = tmp_path / "client.sock"
+    wait = Mock()
+    monkeypatch.setattr(_stack, "sys", Mock(platform="darwin"))
+    monkeypatch.setattr(_stack, "command", lambda *_: ([], {}))
+    monkeypatch.setattr(_stack, "wait_for", wait)
+    monkeypatch.setattr(
+        _stack, "_endpoint_stamp", lambda _: pytest.fail("Windows path")
+    )
+    assert _stack.Developer.start(dev) is dev
+    wait.assert_called_once_with(
+        dev.socket_path.is_socket, dev.proc, what="client socket"
+    )
+
+
+def test_join_and_attempt_share_deadline(monkeypatch, tmp_path):
+    # Simulate 19.75s of startup and a worker that finishes at the deadline.
+    path = tmp_path / "client.sock"
+    path.touch()
+    now = [10.0]
+    clock = Mock()
+    clock.monotonic.side_effect = lambda: now[0]
+    budgets = []
+    real_timeout = asyncio.timeout
+
+    def timed(seconds):
+        budgets.append(seconds)
+        return real_timeout(seconds)
+
+    async def probe(*args):
+        now[0] = 30.0
+        return {}
+
+    class Worker:
+        def __init__(self, target, daemon):
+            self.target = target
+
+        def start(self):
+            now[0] += 19.75
+
+        def join(self, seconds):
+            budgets.append(seconds)
+            self.target()
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(_stack, "time", clock)
+    monkeypatch.setattr(_stack, "threading", Mock(Thread=Worker))
+    monkeypatch.setattr(_stack, "asyncio", Mock(wraps=asyncio, timeout=timed))
+    monkeypatch.setattr(ipc, "call", probe)
+    with pytest.raises(
+        AssertionError,
+        match="^Timed out after 20s waiting for client socket: call_hung$",
+    ):
+        _wait_for_windows_client(path, None, Mock(), "fixture")
+    assert budgets == [0.25, 0.25]
+
+
+def test_windows_requires_binding_before_spawn_and_checks_after_binding(monkeypatch):
+    # Select the Windows fixture branch only. The daemon and public IPC use the
+    # host's real transport, including on POSIX.
+    with closing(_stack.Workspace()) as ws:
+        server = _stack.Server(ws, {})
+        dev = _stack.Developer(ws, "late", server, bindings=0, notify=False)
+        server.keys = {dev.name: dev.enrollment_key}
+        server.start()
+        monkeypatch.setattr(
+            _stack, "sys", Mock(platform="win32", executable=sys.executable)
+        )
+        with monkeypatch.context() as guard:
+            spawn = Mock(side_effect=AssertionError("unexpected spawn"))
+            guard.setattr(ws, "spawn", spawn)
+            with pytest.raises(AssertionError) as caught:
+                dev.start()
+            assert str(caught.value) == (
+                "Windows Client readiness needs a binding or a binding-free public IPC call"
+            )
+            spawn.assert_not_called()
+            assert dev.proc is None
+
+        dev.bindings.append(dev._init_binding(0))
+        config = json.loads(dev.config_path.read_text())
+        config["bindings"] = dev.bindings
+        dev.config_path.write_text(json.dumps(config))
+        public_call = ipc.call
+        verified = []
+
+        async def observe(endpoint, key, method, params):
+            result = await public_call(endpoint, key, method, params)
+            verified.append(
+                (method, key == dev.binding_key, endpoint == dev.socket_path)
+            )
+            return result
+
+        monkeypatch.setattr(ipc, "call", observe)
+        dev.start()
+        assert verified == [("binding_status", True, True)]
