@@ -178,6 +178,20 @@ def poison(root, monkeypatch):
     )
 
 
+def assert_sidecar_silent(marker):
+    """Fail when the poisoned sidecar ran; the caller checks before any self-test."""
+    assert not marker.exists(), "the poisoned sidecar was launched"
+
+
+def test_sidecar_silence_check_detects_a_preexisting_marker(tmp_path):
+    """The silence check has teeth: a marker that already exists fails it."""
+    marker = tmp_path / "agentapi-ran"
+    assert_sidecar_silent(marker)
+    marker.write_text("ran")
+    with pytest.raises(AssertionError):
+        assert_sidecar_silent(marker)
+
+
 def assert_isolated_home(env, real):
     """No home variable of ``env`` points at the real home, for the keys that exist."""
     for key in HOME_KEYS:
@@ -219,7 +233,11 @@ def test_home_comparisons_hold_with_a_userprofile_only_real_home(monkeypatch, tm
     real = {"USERPROFILE": str(tmp_path / "real-user")}
     monkeypatch.setattr(env_module, "_REAL_HOME", real)
     assert env_module.real_home_values() == real
-    assert_isolated_home(env_module.minimal_env(), real)
+    isolated = env_module.minimal_env()
+    assert_isolated_home(isolated, real)
+    # The isolated environment names a real directory, not None and not the real home.
+    assert Path(isolated["USERPROFILE"]).is_dir()
+    assert isolated["USERPROFILE"] != real["USERPROFILE"]
     assert env_module.minimal_env(real_home=True)["USERPROFILE"] == real["USERPROFILE"]
 
 
@@ -358,7 +376,7 @@ def test_wakes_reach_only_the_fixture_endpoints(poison, root):
             assert poisoned_claude.connections == 0
             assert poisoned_client.connections == 0
             # Nothing launched the poisoned sidecar while the stack ran.
-            assert not poison.marker.exists()
+            assert_sidecar_silent(poison.marker)
             # The fake records through the same exec path the driver would use.
             await asyncio.to_thread(
                 subprocess.run, [str(poison.agentapi)], env=minimal_env(), check=True
