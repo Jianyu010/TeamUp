@@ -129,6 +129,80 @@ async def register_sender(sender, room_name):
     return owner, room_id
 
 
+async def check_sibling_wakes(sender, room_id, developer, siblings):
+    """Check both eligible siblings through the final completion round trip."""
+    offsets = [len(session.received) for session, _, _ in siblings]
+    expected = [0, 0]
+    notices = []
+    event_ids = [[], []]
+
+    def previews():
+        return [
+            row[3] for row in developer.desktop_notices()
+            if row[3].startswith("Sibling wake:")
+        ]
+
+    for key, targets in (("first", (0,)), ("second", (1,)), ("both", (0, 1))):
+        text = f"Sibling wake: {key}"
+        sent = await tool(
+            sender,
+            "send_message",
+            room_id=room_id,
+            client_message_id=f"sibling-{key}",
+            text=text,
+            mention_member_ids=[siblings[i][2]["member_id"] for i in targets],
+        )
+        for i in targets:
+            expected[i] += 1
+            notices.append(text)
+
+        # Observe delivery before any session polls. The final dual mention also
+        # puts a later event behind each single-target case on both queues.
+        await until(
+            lambda: all(
+                len(session.received) >= offsets[i] + expected[i]
+                for i, (session, _, _) in enumerate(siblings)
+            )
+        )
+
+        await until(lambda: len(previews()) >= len(notices))
+        assert sorted(previews()) == sorted(notices)
+        for i, (session, agent, _) in enumerate(siblings):
+            frames = session.received[offsets[i]:]
+            assert len(frames) == expected[i]
+            page = await tool(agent, "notifications")
+            events = [
+                n["event_id"] for n in page["notifications"]
+                if n.get("room_id") == room_id and n.get("message_id") == sent["message_id"]
+            ]
+            if i not in targets:
+                assert events == []
+                continue
+            [event_id] = events
+            event_ids[i].append(event_id)
+            auth, user = frames[-1]
+            assert auth == {"type": "auth", "token": session.token}
+            content = user["message"]["content"]
+            assert content.count("\nEvent: ") == 1
+            assert content.count('client_message_id "wake-') == 1
+            assert content.count("wake_event_id ") == 1
+            assert f"Event: {event_id}, message msg-{sent['message_id']}\n" in content
+            assert f'client_message_id "wake-{event_id}" and wake_event_id {event_id}.' in content
+            assert f"Message:\n{text}\n" in content
+
+    # Completion is idempotent. Pages retain history without a handled flag.
+    all_ids = set(event_ids[0] + event_ids[1])
+    assert len(all_ids) == 4
+    for (_, agent, _), ids in zip(siblings, event_ids, strict=True):
+        await tool(agent, "notifications", complete_event_ids=ids)
+        replay = await tool(agent, "notifications", complete_event_ids=ids)
+        assert [n["event_id"] for n in replay["notifications"] if n["event_id"] in all_ids] == ids
+
+    # Bound the bystander and duplicate checks at the last completion round trip.
+    assert [len(s.received) - start for (s, _, _), start in zip(siblings, offsets, strict=True)] == [2, 2]
+    assert sorted(previews()) == sorted(notices)
+
+
 async def run_wake(root, port):
     a = Developer(root, "alice", port)
     b = InstallDeveloper(root, "bob", port)
@@ -283,6 +357,21 @@ async def run_wake(root, port):
             )
             # Only the mentioned session is woken.
             assert second.received == []
+
+            b.owner(
+                "wake",
+                "--config",
+                str(b.config_path),
+                "claude-code@mac",
+                second.session_id,
+                "--room",
+                room_id,
+                "--sender",
+                alice["member_id"],
+            )
+            await check_sibling_wakes(
+                agent_a, room_id, b, ((first, s1, reviewer), (second, s2, tester))
+            )
 
             # The woken session replies; a repeated delivery yields the same reply.
             reply = {
