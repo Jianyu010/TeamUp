@@ -52,6 +52,8 @@ BASE_KEYS = (
 # The home directory and the profile directories that follow it on Windows.
 HOME_KEYS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
 
+_REAL_HOME: dict[str, str] | None = None
+
 # Identity variables of the harnesses that have no dedicated --identity-source.
 IDENTITY_VARIABLES = (
     "TEAMUP_DSH_SESSION",
@@ -85,13 +87,36 @@ def minimal_env(extra=None, *, home=None, real_home=False):
     """
     env = {key: os.environ[key] for key in BASE_KEYS if key in os.environ}
     if real_home:
-        env.update({key: os.environ[key] for key in HOME_KEYS if key in os.environ})
+        env.update(real_home_values())
     else:
         home = str(home or isolated_home())
         Path(home).mkdir(parents=True, exist_ok=True)
         env.update({key: home for key in HOME_KEYS})
     env.update(extra or {})
     return env
+
+
+def redirect_process_home():
+    """Point the test process's home at a session directory.
+
+    Module constants such as ``teamup_harnesses.dsh.DSH_STATE`` bind to
+    ``Path.home()`` at import time, and a spawn that passes no ``env`` inherits
+    this process's home. The real values stay available for ``real_home=True``.
+    """
+    global _REAL_HOME
+    if _REAL_HOME is None:
+        _REAL_HOME = {key: os.environ[key] for key in HOME_KEYS if key in os.environ}
+    home = isolated_home("tu-session-home-")
+    for key in HOME_KEYS:
+        os.environ[key] = home
+    return home
+
+
+def real_home_values():
+    """The home variables the process had before :func:`redirect_process_home`."""
+    if _REAL_HOME is None:
+        return {key: os.environ[key] for key in HOME_KEYS if key in os.environ}
+    return dict(_REAL_HOME)
 
 
 def isolated_client_config(config):

@@ -29,6 +29,7 @@ from tests._env import (
     assert_isolated_drivers,
     client_driver_kinds,
     minimal_env,
+    real_home_values,
 )
 from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
@@ -179,7 +180,7 @@ def test_minimal_env_is_an_allowlist(poison):
     assert not set(env) & set(AMBIENT_DENY)
     assert set(env) <= set(BASE_KEYS) | set(HOME_KEYS) | {"EXTRA"}
     assert env["HOME"] != os.environ["HOME"]
-    assert minimal_env(real_home=True)["HOME"] == os.environ["HOME"]
+    assert minimal_env(real_home=True)["HOME"] == real_home_values()["HOME"]
 
 
 def test_shared_launchers_drop_the_ambient_environment(poison, root):
@@ -209,31 +210,14 @@ def test_test_client_configs_construct_only_the_expected_drivers(poison, root):
         assert {"dsh", "antigravity"} <= discovered
 
 
-def test_real_home_shaped_state_file_is_never_resolved(root, monkeypatch):
-    """No DSH_SESSION_ID or DSH_HOME in the parent: only the HOME a fixture uses.
-
-    A state file shaped like ``~/.dsh/teamup-wake.state.json`` is what default
-    discovery would find, with a live pid and a recording URL. The isolated
-    test Client must not resolve it; without the isolation keys the same
-    configuration would.
-    """
+def test_process_home_is_isolated():
+    """In-process constants and spawns without ``env`` must not see the real home."""
     from teamup_harnesses import dsh as dsh_adapter
 
-    for name in ("DSH_SESSION_ID", "TEAMUP_DSH_SESSION", "DSH_HOME"):
-        monkeypatch.delenv(name, raising=False)
-    planted = root / "would-be-home" / ".dsh" / "teamup-wake.state.json"
-    planted.parent.mkdir(parents=True)
-    monkeypatch.setattr(dsh_adapter, "DSH_STATE", planted)
-    with wake_bridge(planted) as bridge:
-        developer = Developer(root, "alice", available_port())
-        config = json.loads(developer.config_path.read_text())
-        assert_isolated_drivers(config)
-        discovered = client_driver_kinds(
-            {key: value for key, value in config.items() if key not in ISOLATED_DRIVERS}
-        )
-        assert "dsh" in discovered
-        assert bridge.received == []
-        assert minimal_env()["HOME"] != os.environ["HOME"]
+    real = real_home_values()
+    assert real, "pytest_configure must redirect the process home"
+    assert os.environ["HOME"] != real["HOME"]
+    assert not dsh_adapter.DSH_STATE.is_relative_to(Path(real["HOME"]))
 
 
 def configure_dsh(client, state_path, session_id):
@@ -357,3 +341,89 @@ def test_wakes_reach_only_the_fixture_endpoints(poison, root):
         ):
             wait_for(lambda: tcp_is_ready(port), server)
             asyncio.run(asyncio.wait_for(run(), 60))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
+def test_home_state_file_alone_cannot_wake_a_fixture_client(root, monkeypatch):
+    """The leak that happened: no DSH_* variable, only the fixture's own HOME.
+
+    Each Client's home holds a ``.dsh/teamup-wake.state.json`` with a live pid
+    and a recording URL. The isolated Client delivers to its explicit
+    ``dsh_state`` and leaves that file untouched. The control Client, whose
+    configuration drops the isolation keys, delivers to the planted file, which
+    proves the case can see a leak through HOME alone.
+    """
+    for name in ("DSH_SESSION_ID", "TEAMUP_DSH_SESSION", "DSH_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    control_session = "control-dsh-session"
+    port = available_port()
+    alice = Developer(root, "alice", port)
+    bob = Developer(root, "bob", port)
+    dave = Developer(root, "dave", port)
+    configure_dsh(bob, root / "fixture-wake.state.json", DSH_SESSION)
+    control = json.loads(dave.config_path.read_text())
+    control = {key: value for key, value in control.items() if key not in ISOLATED_DRIVERS}
+    control["bindings"][0].update(
+        harness_instance_id=DSH_INSTANCE, session_key=control_session, harness="dsh"
+    )
+    dave.config_path.write_text(json.dumps(control))
+    for developer in (bob, dave):
+        (developer.config_path.parent / ".dsh").mkdir(exist_ok=True)
+    keys = json.dumps(
+        {
+            developer.config_path.parent.name: developer.enrollment_key
+            for developer in (alice, bob, dave)
+        }
+    )
+
+    async def run():
+        async with (
+            alice.agent() as lead,
+            bob.agent({"TEAMUP_DSH_SESSION": DSH_SESSION}) as isolated,
+            dave.agent({"TEAMUP_DSH_SESSION": control_session}) as control_peer,
+        ):
+            await tool(lead, "register", name="Lead", description="Home-only guard sender")
+            isolated_member = await tool(
+                isolated, "register", name="Isolated", description="Explicit dsh_state"
+            )
+            control_member = await tool(
+                control_peer, "register", name="Control", description="No isolation keys"
+            )
+            room = (await tool(lead, "create_room", name="Home only"))["room_id"]
+            for peer in (lead, isolated, control_peer):
+                await tool(peer, "join_room", room_id=room)
+                board = await tool(peer, "get_board", room_id=room)
+                await tool(peer, "ack_board", room_id=room, version=board["version"])
+            await asyncio.to_thread(grant_wake, bob, DSH_INSTANCE, DSH_SESSION, room)
+            await asyncio.to_thread(grant_wake, dave, DSH_INSTANCE, control_session, room)
+            await tool(
+                lead, "send_message", room_id=room, client_message_id="isolated-ping",
+                mention_member_id=isolated_member["member_id"], text="Synthetic isolated mention",
+            )
+            await until(lambda: fixture_bridge.received)
+            assert planted.received == []
+            await tool(
+                lead, "send_message", room_id=room, client_message_id="control-ping",
+                mention_member_id=control_member["member_id"], text="Synthetic control mention",
+            )
+            await until(lambda: control_bridge.received)
+
+    with (
+        wake_bridge(root / "fixture-wake.state.json") as fixture_bridge,
+        wake_bridge(bob.config_path.parent / ".dsh" / "teamup-wake.state.json") as planted,
+        wake_bridge(dave.config_path.parent / ".dsh" / "teamup-wake.state.json") as control_bridge,
+        process(
+            "teamup_server.main", "server/src",
+            ["--db", root / "server.db", "--port", port], root / "server.log",
+            {"TEAMUP_ENROLLMENT_KEYS": keys},
+        ) as server,
+        alice.daemon(),
+        bob.daemon(),
+        dave.daemon(),
+    ):
+        wait_for(lambda: tcp_is_ready(port), server)
+        asyncio.run(asyncio.wait_for(run(), 60))
+
+    assert [body["sessionId"] for _, body in fixture_bridge.received] == [DSH_SESSION]
+    assert planted.received == []
+    assert [body["sessionId"] for _, body in control_bridge.received] == [control_session]
