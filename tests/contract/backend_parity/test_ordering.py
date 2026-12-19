@@ -701,12 +701,16 @@ async def check_head_on_second_page(provider):
     assert len(first_read) == len(page_one) == len(page_two) == 50
     assert HEAD not in {ref for ref, _, _ in page_one}
     assert HEAD in {ref for ref, _, _ in page_two}
+    # A third page is offered behind the head's page, so the stop is pinned:
+    # the scan must not read it even though the head's page reports more rows.
+    third_page = [mention(f"older-{index:02d}") for index in range(1, 51)]
     wire = Pages(
         provider,
         [
             (page_rows(provider, first_read), False),
             (page_rows(provider, page_one), True),
-            (page_rows(provider, page_two), False),
+            (page_rows(provider, page_two), True),
+            (page_rows(provider, third_page), False),
         ],
     )
     async with boundary(provider, wire.http) as at:
