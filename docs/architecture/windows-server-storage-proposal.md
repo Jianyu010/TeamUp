@@ -1,6 +1,6 @@
 # Windows Server storage privacy
 
-**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](server-backup.md), [update worker](server-update-worker.md) and [designated Client](designated-client.md) contracts remain in force. The Windows policy below awaits review.
+**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](../modules/server-backup.md), [update worker](../modules/server-update-worker.md) and [designated Client](../modules/designated-client.md) contracts remain in force. The Windows policy below awaits review.
 
 ## Evidence and limits
 
@@ -54,10 +54,35 @@ Three distinctions matter for recovery.
 4. **Order.** Check caller, trusted parent and existing targets before reading secrets, opening SQLite, acquiring a writable lock, stopping a service or mutating state. Create missing objects exclusively with a private descriptor at creation. Verify owner, DACL and object identity on handles before use. Cover temporary files, SQLite sidecars, archives, credentials, manifests, locks, jobs, guards and displaced copies. Prevent path substitution across checks, including SQLite path reopens. Revalidate at publication, restart, recovery and deletion. If identity stability cannot be guaranteed, refuse.
 5. **Failure.** Refuse on missing identity, ACL query failure, unsupported host primitive or ambiguity. Never silently repair permissions or downgrade checks. Before publication preserve existing data and remove only verified new staging objects. After uncertain publication or interrupted cutover retain protected recovery evidence and block writes pending verified recovery. Report phase and stable category without raw paths, descriptors or credentials.
 
+### First use and verification
+
+The following operation names describe proposed behavior only. No such CLI is delivered here.
+
+- **verify** runs read-only under the expected identity. Inspect every path component, root, descendant, existing sidecar and discovery record. Reject incomplete enumeration, a changed object, an unsafe grant or an unsupported filesystem. Normal startup must verify before opening protected data. A missing root or one inheriting extra access requires explicit owner action. Startup must never repair it.
+- **provision** runs offline under the intended owner, with an explicit target and a trusted, non-replaceable parent. Confirm the token SID first. For a missing root, create it exclusively with its protected owner-only descriptor in the creation call. For an existing empty root, require matching owner, stable identity, safe ancestry and exclusive control against concurrent mutation. Show the proposed change and require explicit confirmation before replacing the DACL on that root alone. Refuse if emptiness cannot be guaranteed. Never take ownership.
+- For a nonempty tree allow only a fully verified no-op. Refuse unverified contents without recursive changes. A separate reviewed migration must handle populated legacy roots. After creation or change reopen and verify before returning success. On failure block use and require inspection. Record the operation, time, root identifier, change category (created, DACL replaced, unchanged or refused) and verification outcome in a protected audit log. Never log grant contents, raw paths or descriptors.
+
+### Windows primitives and inheritance
+
+Proposed dependency: Python ctypes calling Windows Advapi32 for token and descriptor operations, including [SetSecurityInfo](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo) for the approved empty-root change. Use explicit signatures, checked return values, deterministic handle and descriptor cleanup, and fail closed if the APIs are unavailable. No pywin32 dependency is proposed. A descriptor query alone provides no synchronization.
+
+Require both file and directory inheritance on every verified SQLite parent, with propagation to nested children. SQLite creates its own -wal, -shm and -journal files. Each must inherit the owner-only DACL at creation from that parent. Verify the parent before any SQLite open and check existing sidecars before reuse. Reject suppressed propagation or foreign grants. A later chmod or ACL rewrite cannot establish privacy at creation.
+
+### Local command endpoints
+
+At this revision client/shared/src/teamup_client/_local.py:95–111,269–286,306–352 checks loopback addresses, opens a local TCP port and uses a transport token. Loopback alone does not identify a Windows SID. The Client profile grant is a separate binding check. The update worker currently uses a Unix socket.
+
+For a future Windows implementation, require distinct local named pipes for the worker and Client control endpoints. Keep the owner SID policy above for each pipe. Supply an explicit owner-only DACL at creation, reject remote clients with PIPE_REJECT_REMOTE_CLIENTS and acquire the first instance using FILE_FLAG_FIRST_PIPE_INSTANCE. Keep the first instance alive while serving. Refuse a collision before publishing discovery information. Never attach to, remove or reuse a pre-existing endpoint. Restrict client rights to the individual data and security-query rights needed, excluding instance creation. Preserve operation and binding authorization after transport authentication.
+
+Publish a fresh unpredictable instance name only after successful creation, via the verified private root. Before sending credentials or commands, verify the connected handle's owner and DACL against the expected identity and the current protected discovery record. Reject stale records, unexpected peers or unverifiable identity. Withdraw discovery before closing on shutdown. A foreign process may reserve a guessed name and cause refusal. It must never be accepted as the service. No silent fallback to an unauthenticated port. See [CreateNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea) and [pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
+
 ### Proposed acceptance on disposable Windows fixtures
 
 | Case | Required observation |
 | --- | --- |
+| Provision and verify | Start refuses an empty owner directory inheriting SYSTEM or Administrators access. Verify leaves it unchanged. Explicit provision protects it, records the change and permits verify and start. Repeat provision makes no change. Refuse a populated unverifiable tree, owner mismatch or concurrent insertion without altering descendants. |
+| IPC isolation | The owner can connect with a valid grant. Reject an invalid binding. A second account cannot open the live pipe or add an instance. Force a first-instance collision and stale discovery in isolation. Startup refuses the collision and no secret or command reaches a substitute. Reject remote access. |
+| SQLite creation during use | Exercise WAL and rollback journal modes separately. While writes are active inspect newly created -wal, -shm and -journal files for owner-only inherited access. A second account cannot open them. With child inheritance disabled refuse before SQLite creates a sidecar. |
 | Owner-only fresh and reopened roots | Initial start and restart succeed. Inspect every created file and sidecar under load. A second ordinary account cannot list private contents, read, write, replace, delete or change permissions. |
 | Snapshot, pull, check and restore | Validate source and destination separately, verify digest and SQLite integrity, restore to a fresh name and reopen. Wrong digest, existing target or sidecar leaves the target unchanged. Concurrent pulls admit one writer. |
 | Worker and recovery | Exercise lock contention, job reload, unavailable endpoint, interrupted publication and rollback on a supported service implementation. No stop on failed preflight. Verify guard, database and sidecars after each interruption. |
