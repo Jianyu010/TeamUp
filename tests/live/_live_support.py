@@ -751,6 +751,22 @@ class Recorder:
         return sum(1 for item in self.observations if item["kind"] == kind)
 
 
+def provider_call_counts(recorder):
+    """The authorize and token calls beside the sends. No value is in this.
+
+    ``auth_calls`` covers both: ``auth.test``, the CLI ``whoami`` and the
+    Feishu tenant access token call are one classified kind. The field names
+    avoid a credential word on purpose, so the record's own key redaction
+    cannot blank a count.
+    """
+    return {
+        "send_calls": recorder.count("send"),
+        "history_calls": recorder.count("history"),
+        "auth_calls": recorder.count("auth"),
+        "other_calls": recorder.count("other"),
+    }
+
+
 class _RecordingClient(httpx.AsyncClient):
     """The provider's own client, observed and paced at the request boundary."""
 
@@ -990,6 +1006,7 @@ def machine_record(
         "configured_by": state.config.configured_by if state.config else None,
         "exact_redaction": exact_redaction_evidence(environ),
         "evidence_privacy": evidence_privacy(),
+        "provider_calls": provider_call_counts(recorder),
         "observations": [
             {
                 "api_method": item["api_method"],

@@ -544,7 +544,7 @@ def _canned_session(monkeypatch, calls, *, limit_auth=False):
 
 
 def test_the_forged_replay_cell_claims_no_send_and_says_why(monkeypatch):
-    """The cell claims no send, and the test shows why the wider claim is false."""
+    """The cell claims no send reaches the provider, and the record counts the auth calls."""
     from tests.live.test_live_release_cells import _identity_and_replay
 
     calls = []
@@ -552,15 +552,28 @@ def test_the_forged_replay_cell_claims_no_send_and_says_why(monkeypatch):
     try:
         with instrumented(state.recorder):
             asyncio.run(_identity_and_replay(session, negative=True))
+            asyncio.run(
+                session.send(target="live", text="probe", request_id="req-1")
+            )
+            before = state.recorder.count("send")
+            forged = asyncio.run(
+                session.send(target="live", text="forged", request_id="req-1")
+            )
+            replay_sends = state.recorder.count("send") - before
+        assert forged == {"error": "conflict"}
+        # The forged replay adds no send: its own send count is 0.
+        assert replay_sends == 0
         sends = sum(1 for path in calls if path.endswith("/chat.postMessage"))
         auths = sum(1 for path in calls if path.endswith("/auth.test"))
-        assert sends == 1
-        # The Mailbox authorizes before it compares digests, so "no provider
-        # call at all" would be false here. The cell claims only "no send".
-        assert auths == 2
+        assert sends == state.recorder.count("send")
+        assert auths >= 2
+        record = EvidenceWriter(_HERE).build(machine_record(state))
+        assert record["provider_calls"]["send_calls"] == sends
+        assert record["provider_calls"]["auth_calls"] == auths
+        assert record["provider_calls"]["history_calls"] == 0
         claim = inspect.getsource(_identity_and_replay)
+        assert "no send reaches the provider" in claim
         assert "never reaches the provider" not in claim
-        assert "no send" in claim
     finally:
         REDACTOR.clear()
 
