@@ -59,3 +59,42 @@ For lease offers whose candidate list is unavailable to a deputy, the Client rea
 The startup scenario in `tests/scenarios/nightly/test_ns19_focused_rooms.py` waits for the control room to archive or for the expected lease offer before advancing the clock. Those observable outcomes cover startup synchronization without a new maintenance timestamp.
 
 New member actions reuse 401 `unauthorized` for invalid credentials, 404 `not_found` for unavailable or inaccessible resources, 403 `forbidden` for a joined actor without powers, 422 `invalid_request` for malformed requests, and 409 `conflict` for stale epochs, conflicting retries, and invalid state transitions unless an existing specific error applies. Old clients continue issuing ordinary leave, retirement, and room calls. Old servers lack the new operations and the Client surfaces their failure without issuing substitutes.
+
+## Shareable private-room tokens (#422)
+
+A trusted leader or deputy of an active private room can create a one-use token without
+selecting a member. This creates no DM or named invitation. The recipient signs into
+the same server and creates or selects an approved member before joining. A token
+never grants account access, creates a member, or targets a particular membership.
+The original named invitation endpoints remain compatible. Their optional legacy
+token stays bound to the named invitee and must never be interpreted as a share.
+
+The following member-authenticated operations belong to Collaboration. The Gateway
+forwards calls under `/v1/rooms/{room_id}/share-tokens`.
+
+- POST calls `create_room_share(token, room_id, client_request_id, **options)`.
+  The body contains a UUID `client_request_id` and optionally `username` (exact
+  active account name resolved to immutable owner ID at creation). Omission allows
+  any active account. Null, blank, unknown or disabled restrictions fail closed.
+  Return `share_id` (UUID), `expires_at` (UTC), `username` (nullable) and, only
+  on first creation, `share_token` in the form `tu1.<room UUID>.<43 base64url characters>`.
+  Generate 32 random bytes and persist only the digest. Identical retries by this
+  issuer return metadata alone. Conflicting reuse fails.
+- GET calls `list_room_shares(token, room_id)` and returns `shares`, an array of
+  pending metadata without secrets. POST `/{share_id}/revoke` with an empty
+  object calls `revoke_room_share(token, room_id, share_id)` and returns `revoked`
+  set to true. Both require the current trusted leader or deputy.
+- POST `/redeem` calls `redeem_room_share(token, room_id, share_token)` with
+  only `share_token` in the body. Return the normal join response. In one write
+  transaction validate the active private room and lease, digest, 24-hour expiry,
+  revocation, authenticated active member and active account, owner restriction
+  and removal history. Reject a share issued before the caller's removal. An
+  existing participant cannot consume an unused share. Atomically consume for one
+  claimant and apply ordinary join semantics including history and notifications.
+  A retry by that winner while still joined is harmless. Never rejoin on replay.
+  Reject invalid or unauthorized redemption without revealing room details.
+  Closing, archiving or opening the room to public access invalidates pending shares.
+
+Keep secrets out of URLs, logs, durable command queues, notifications and provider
+traffic. Use private authority paths only. Older endpoints that lack support must
+never fall back to issuing a named invitation.

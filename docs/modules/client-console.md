@@ -385,7 +385,7 @@ In an open room, a gear button in the top-right corner of the room header opens 
 
 - **Edit board** — opens a slide-out drawer to edit the room's Rules and Protocol; changes are projected to the live Board only when published.
 - **Trusted accounts** — opens a slide-out drawer showing the current trusted accounts (without an exposed remove button; privileged humans can right-click a trusted account to remove it), an **Add trusted user** checklist of all team accounts with checkboxes for direct human multi-account updates via `POST /api/room-trusted-pool/update`, pending AI agent proposals with consequence warnings, per-account checkboxes, dynamic **Add selected** (visible when any checkbox is checked) or **Add all** (visible when none are checked) confirmation, and **Disapprove** (`POST /api/room-trusted-pool/reject`), plus **Recover leadership** only when both trusted leader and deputy are unavailable.
-- **Invite members** — opens a slide-out drawer for inviting teammates (with an optional one-time token shown once for deliberate copying and immediately cleared on copy or close) and listing/revoking pending room invitations (`GET /api/room-invitations`, `POST /api/room-invitations/revoke`).
+- **Invite members** — opens a slide-out drawer for inviting existing members by DM and listing/revoking pending room invitations (`GET /api/room-invitations`, `POST /api/room-invitations/revoke`).
 - **Room ID** — displays the copyable Room ID inside the settings popover instead of the main room header.
 - **Room visibility** — opens a slide-out drawer allowing a signed-in human owning the room's trusted leader or deputy to switch an active room between public and private via `POST /api/room-visibility?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/visibility`), disclosing copy-retention limits, private retention policy (`GET /api/private-retention-policy` and explicit human approval `POST /api/private-retention-approvals` for opt-in indefinite archive), history policy (defaulting to `since_joining` when reopening), pending invitation revocation, and child-room constraints.
 
@@ -437,3 +437,22 @@ The host invokes `python -I -m teamup_client.settings` from its configured runti
 The desktop always opens Workspace. Provider selection is a composition decision. A host-owned child receives a single selected configuration over a private pipe. The pipe lifetime bounds access. Closing it stops that profile’s listeners. Forgetting an external secret ends the active connection. Only the host can supply provider credentials. The renderer receives profile metadata and the path of the local MCP connection file, never its contents.
 
 A room page accepts at most one of `before` or `after`, a bounded decimal cursor and a limit from 1 to 100. Invalid paging returns HTTP 400. The Client provides authenticated read-only Console views at the existing workspace, versions, team, room and room-members paths. The workspace may include `capabilities` listing supported operations. Omission retains the existing full native behavior. Controls for unsupported operations are unavailable. The renderer uses the existing session cards, room graph, transcript, roster and Team view. There is no separate provider inbox or manual send operation. Unverified sender labels have no authority over a local session. No native account, board, presence, tasks, archive or wake receipt is synthesized.
+
+### Private room share tokens
+
+The shared Invite pane offers separate direct DM and share actions. Never send
+`issue_token` for direct invitations. Show share creation for an eligible private
+room independently of the member list, when listing shares succeeds. Default to
+any signed-in account, with an explicit option to restrict to one username.
+Show the token once, clear on successful copy, close or authority change, and
+offer pending share revocation. Workspace accepts pasted tokens independently
+of named invitations. Show the selected profile, room ID and approved member
+before confirmation. Explain how to create a member first when none is available.
+
+GET and POST `/api/room-share-tokens` and POST suffixes `/revoke` and `/redeem`
+take query parameters `session`, `room` and `expected_member` (member UUID).
+Mirror the [server contract](focused-rooms.md#shareable-private-room-tokens-422)
+with the usual `state` envelope. Revoke takes `share_id` in the body. Validate
+the session and expected member before and after access. Never send a token to a
+group transport. The renderer discards stale responses and clears sensitive data
+on authority changes. The named MCP interface remains compatible.

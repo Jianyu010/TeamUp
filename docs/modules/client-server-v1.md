@@ -231,3 +231,8 @@ Clients opt into `member_joined` in the existing inbox kinds list. Defaults, mes
 Reads and single-event acknowledgments require an active room, the original recipient membership generation and the current board acknowledgment. A missing or unauthorized event returns 404 on acknowledgment. Successful acknowledgments are idempotent. Rows persist for that generation, growing by one row per subsequent arrival, including when an older Client does not fetch them. Ending the recipient membership or archiving the room discards its rows. A later departure by the joiner leaves a still-authorized recipient's historical arrival intact.
 
 To authorize local arrival reads, `GET /v1/rooms?include_membership=true` adds `arrival_readable` per membership. Only a true value with the original room and membership ID permits returning an arrival. This requires the current board acknowledgment and an active room, including child lease and private leadership grace checks. Missing evidence, including on an older server, withholds arrivals. This does not grant any other operation.
+
+### Private room share tokens
+
+See [shareable private-room tokens](focused-rooms.md#shareable-private-room-tokens-422)
+for the four member-authenticated share operations and their compatibility rules.
