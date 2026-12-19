@@ -16,6 +16,12 @@ _TOKEN_PATH = "/auth/v3/tenant_access_token/internal"
 
 
 class _FeishuRoom(HistoryRoom):
+    # The rows this adapter reads in one provider page. The declared `order none`
+    # makes no ordering claim, so the Mailbox keeps today's best-effort head and
+    # reports `ordering: unsupported`; the lookback window is declared for the
+    # record and is not applied to an `order none` scan.
+    lookback_window = 50
+
     def __init__(self, app_id: str, chat: str):
         self.app_id = app_id
         self.chat = chat
@@ -103,7 +109,7 @@ class _FeishuRoom(HistoryRoom):
                     text,
                 )
             )
-        return Page(tuple(changes), cursor)
+        return Page(tuple(changes), cursor, "none")
 
 
 class Feishu(_FeishuRoom):

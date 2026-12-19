@@ -348,10 +348,12 @@ class HistoryWire:
         self.provider = provider
         self.pages = pages
         self.reads = 0
+        self.requests = []
 
     def handle(self, request):
         slack = self.provider is Slack
         path = request.url.path
+        self.requests.append((request.method, path, dict(request.url.params)))
         if path == "/open-apis/auth/v3/tenant_access_token/internal":
             return httpx.Response(
                 200, json={"code": 0, "tenant_access_token": "tenant", "expire": 3600}
@@ -402,13 +404,14 @@ def provider_rows(provider, rows):
     ]
 
 
-@pytest.mark.parametrize("provider", [Slack, Feishu], ids=["slack", "feishu"])
-def test_adapters_declare_no_ordering_evidence(tmp_path, provider):
-    wire = HistoryWire(provider, [(provider_rows(provider, [("1", "B1", "hello")]), False)])
+def test_feishu_declares_no_ordering_evidence(tmp_path):
+    wire = HistoryWire(
+        Feishu, [(provider_rows(Feishu, [("1", "B1", "hello")]), False)]
+    )
 
     async def case():
         async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
-            room = provider(http, "secret", "workspace", ROOM)
+            room = Feishu(http, "secret", "workspace", ROOM)
             page = await room.read_changes(None)
             assert page.order == "none"
             assert [change.ordered_at for change in page.changes] == [None]
@@ -416,6 +419,177 @@ def test_adapters_declare_no_ordering_evidence(tmp_path, provider):
             try:
                 await mail.synchronize()
                 assert mail.status()["ordering"] == "unsupported"
+            finally:
+                mail.close()
+
+    asyncio.run(case())
+
+
+def test_slack_reads_the_time_range_form_and_declares_newest_first(tmp_path):
+    wire = HistoryWire(
+        Slack,
+        [(provider_rows(Slack, [("1700000000.000001", "B1", "hello")]), False)],
+    )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            page = await room.read_changes(None)
+            assert page.order == "contract_newest_first"
+            assert room.lookback_window == 100
+            # Only the `oldest`/`latest` form contracts newest-first pages.
+            _, path, params = wire.requests[-1]
+            assert path == "/api/conversations.history"
+            assert params["oldest"] == "0"
+            assert params["inclusive"] == "true"
+            assert params["latest"].replace(".", "").isdigit()
+            assert "cursor" not in params
+            mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
+            try:
+                await mail.synchronize()
+                assert mail.status()["ordering"] == "contract_newest_first"
+            finally:
+                mail.close()
+
+    asyncio.run(case())
+
+
+def test_slack_ts_values_that_differ_only_in_the_last_digit_order_as_integers(
+    tmp_path,
+):
+    first, second = "1700000000.000001", "1700000000.000002"
+    wire = HistoryWire(
+        Slack,
+        [
+            (
+                provider_rows(
+                    Slack,
+                    [
+                        (second, "B1", "[TeamUp other -> pilot]\nsecond"),
+                        (first, "B1", "[TeamUp other -> pilot]\nfirst"),
+                    ],
+                ),
+                False,
+            )
+        ],
+    )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            page = await room.read_changes(None)
+            # Integer microseconds, never a float and never the reference text.
+            assert [type(change.ordered_at) for change in page.changes] == [int, int]
+            assert [change.ordered_at for change in page.changes] == [
+                1700000000000002,
+                1700000000000001,
+            ]
+            mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
+            try:
+                await mail.synchronize()
+                assert mail.status()["head"] == second
+                assert [row[1] for row in mail.timeline(limit=10)] == [first, second]
+            finally:
+                mail.close()
+
+    asyncio.run(case())
+
+
+def test_slack_row_without_a_decimal_ts_carries_no_timestamp(tmp_path):
+    wire = HistoryWire(
+        Slack, [(provider_rows(Slack, [("not-a-ts", "B1", "hello")]), False)]
+    )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            page = await room.read_changes(None)
+            assert page.order == "contract_newest_first"
+            assert [change.ordered_at for change in page.changes] == [None]
+            mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
+            try:
+                # A missing timestamp is not an error.
+                await mail.synchronize()
+                assert mail.status()["refusal"] is None
+                assert mail.status()["head"] == "not-a-ts"
+            finally:
+                mail.close()
+
+    asyncio.run(case())
+
+
+class BoundaryWire:
+    """The Slack inclusive boundary: `latest` at the stored head, `inclusive` true.
+
+    With `latest` set at the stored head and `inclusive` true the provider
+    returns the head row itself, which is what the vendor page shows.
+    """
+
+    def __init__(self, head, older):
+        self.head = head
+        self.older = older
+        self.requests = []
+
+    def handle(self, request):
+        path = request.url.path
+        params = dict(request.url.params)
+        self.requests.append((request.method, path, params))
+        if path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+            )
+        assert path == "/api/conversations.history"
+        assert params["oldest"] == "0" and params["inclusive"] == "true"
+        rows = [
+            {"type": "message", "ts": ref, "text": text, "bot_id": "B1"}
+            for ref, text in (
+                [(self.head, "[TeamUp other -> pilot]\nhead")]
+                if params.get("cursor") != "next"
+                else [
+                    (self.head, "[TeamUp other -> pilot]\nhead"),
+                    (self.older, "[TeamUp other -> pilot]\nolder"),
+                ]
+            )
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": rows,
+                "response_metadata": {
+                    "next_cursor": "next" if params.get("cursor") != "next" else ""
+                },
+            },
+        )
+
+
+def test_slack_inclusive_boundary_drops_the_head_row(tmp_path):
+    head, older = "1700000000.000200", "1700000000.000100"
+    wire = BoundaryWire(head, older)
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            first = await room.read_changes(None)
+            assert [change.event_id for change in first.changes] == [head]
+            # The continuation read carries `latest` at the head the provider
+            # returned, and the provider answers with the head row again.
+            second = await room.read_changes(first.continuation)
+            assert wire.requests[-1][2]["latest"] == head
+            assert wire.requests[-1][2]["cursor"] == "next"
+            # The adapter drops the boundary row it already delivered.
+            assert [change.event_id for change in second.changes] == [older]
+
+            mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
+            try:
+                await mail.synchronize()
+                await mail.synchronize()
+                refs = [row[1] for row in mail.timeline(limit=10)]
+                # The head row is not inserted twice and the head does not move.
+                assert refs == [older, head]
+                assert refs.count(head) == 1
+                assert mail.status()["head"] == head
+                assert mail.status()["refusal"] is None
             finally:
                 mail.close()
 
@@ -434,7 +608,7 @@ def test_duplicate_reference_with_a_different_author_rolls_back_the_page(
             (
                 provider_rows(
                     provider,
-                    [("1", "B1", hello), ("1", "B2", hello), ("2", "B1", hello)],
+                    [("1", "B1", hello), ("1", "B2", hello), ("0", "B1", hello)],
                 ),
                 False,
             ),
