@@ -1,12 +1,14 @@
 # Tracked DeepSeek Harness Wake
 
+Bridge-wide: a wake naming a session id the bridge is not serving is refused with HTTP 404 and error `not_found`, with a redacted log line carrying no text, token or path, and the bridge never substitutes another session. Enforcement requires the session controller to reject unknown session ids; the plugin maps that rejection to 404. If a controller accepts unknown ids, that is an external gap.
+
 TeamUp Client owns batch selection, permissions, the Server reservation, and the dispatch journal. The Desktop plugin adapts the DSH Host's public Session Controller. DSH owns its native pending queue and turn history. The Client adopts the tracked queue capability only when the running plugin publishes `tracked-queue-v1` in the state file's optional `capabilities` array. A Client reads the capability at startup. The existing version 1 state file and `POST /wake` remain available so older Client and plugin versions can still deliver single mentions.
 
 This contract operates on one TeamUp request and DSH session at a time. The Client derives a stable request ID of the form `teamup-wake-<64 lowercase SHA-256 hex digits>` from the dispatch marker. The plugin sends that ID to DSH as `requestId`. DSH preserves it as `rpcId` on the queued and claimed input and assigns a separate native `itemId`. The Client keeps the same TeamUp request ID for all revisions of one batch. The per-mention reply and completion keys remain the original TeamUp event IDs.
 
 ## Local bridge
 
-All queue operations use `POST /wake/queue` at the same loopback origin and with the same private bearer as `POST /wake`. Every request has `action`, `sessionId`, and `requestId`. Use the same session ID and text limits as ordinary wake. The table lists the additional fields and the meaning of each result. A wake naming a session id the bridge is not serving is refused with HTTP 404 and error `not_found`, with a redacted log line carrying no text, token or path. The bridge never falls back to another session.
+All queue operations use `POST /wake/queue` at the same loopback origin and with the same private bearer as `POST /wake`. Every request has `action`, `sessionId`, and `requestId`. Use the same session ID and text limits as ordinary wake. The table lists the additional fields and the meaning of each result.
 
 | Action | Additional fields | Result |
 | --- | --- | --- |
