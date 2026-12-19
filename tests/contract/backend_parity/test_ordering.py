@@ -1,22 +1,34 @@
 """Ordering and replay cases at the bound external provider boundary (#415).
 
-Every case runs the real Slack and Feishu adapters over an injected transport
-boundary and the real `Mailbox`, so the evidence these cases consume is the
-evidence the adapters declare. Native is absent on purpose: this contract adds
-no native ordering evidence kind, so the native variant of the ordering cases
-stays with the native owners (#417).
+Every external case runs the real Slack and Feishu adapters over an injected
+transport boundary and the real `Mailbox`, so the evidence these cases consume
+is the evidence the adapters declare. Slack and Feishu are the ordering-evidence
+providers; Native declares `order none` and this contract adds no native
+ordering evidence kind.
+
+The Native cells (`native-late_row` and `native-duplicate_reference`, issue #459)
+are supporting evidence of Native event-ID monotonicity and drain coverage, not
+a Native ordering parity claim. `native-late_row` drives the production drain
+through `teamup_client.main.build_coordinator` and
+`Coordinator.watching_inboxes()` with `NativeInbox` wired as `inbox_reader`;
+`native-duplicate_reference` calls `NativeInbox.read_changes` directly. Both
+use `httpx.MockTransport` at the HTTP transport layer and a temporary notice
+store only, assert `Page.order == "none"` and `Change.ordered_at is None`, and
+use no Mailbox composition and no new import allowance. Native ordering is
+recorded as `n/a by declaration`, like Feishu.
 
 The cases that need declared evidence run on Slack alone, because Feishu
 declares `order none` and the late-row, head-regression and window rules do not
-apply to it. The cases that need no ordering evidence run on both adapters. The
-one case that needs the Feishu adapter's own page size runs on Feishu alone.
+apply to it. The cases that need no ordering evidence run on both external
+adapters. The one case that needs the Feishu adapter's own page size runs on
+Feishu alone.
 
 `early_end_without_head` is the D1(a) case of issue #439, promoted from the
 adapter suite: the walk ends early without the stored head. It needs no declared
 evidence and no provider-specific page shape, so it is provider-independent and
-runs on both adapters here. Its native cell is not collected, because this
-module has no native boundary and the contract adds no native ordering evidence
-kind; it stays with the native owners (#417).
+runs on both external adapters here. Its native cell is not collected: native
+ordering coverage is limited to the three supporting cells of issue #459 and
+this contract adds no native ordering evidence kind.
 """
 
 import asyncio

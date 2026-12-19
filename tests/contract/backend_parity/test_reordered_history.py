@@ -35,6 +35,9 @@ Per provider, what E1 asserts:
   still holds because the Mailbox stores a row it has already read behind the
   stored head without moving that head, which is the documented best-effort
   behaviour of ``order none``.
+* native: the adapter declares ``order none``; the Native cell (issue #459)
+  asserts event-ID monotonicity directly on ``NativeInbox.read_changes``, not
+  Mailbox ordering evidence.
 
 A2 needs a negative twin, so the case runs both:
 
@@ -43,8 +46,13 @@ A2 needs a negative twin, so the case runs both:
 * (b) a row whose ordering evidence is absent entirely. It must raise the
   defined ``history_gap`` or ``invalid_page`` and must not be silently kept.
 
-The native variant is left to the native owners with #417: this contract adds no
-native ordering evidence kind.
+The Native variant (`native-reordered_history`, issue #459) is a direct
+``NativeInbox.read_changes`` supporting cell, not a Mailbox case: an ascending
+page is returned in event-ID order with ``order none`` and no ``ordered_at``; a
+reordered or repeated event ID is refused with ``unavailable`` and no partial
+changes, and no acknowledgment is sent. It asserts Native event-ID monotonicity,
+not ``history_gap`` or ``invalid_page``, and adds no native ordering evidence
+kind.
 """
 
 import asyncio
