@@ -7,7 +7,7 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63450, and `docs/a
 ## How to read a row
 
 - Rows are capability x backend (Native, Slack, Feishu) x OS (macOS, Windows). A row with OS `CI/Linux` came from a CI job.
-- `Verdict` is one of `pass`, `fail`, `gap`, `blocked`, `n/a`, `pending-merge`. `pending-merge` is a pass observed at an unmerged head whose CI is not green; it is not a pass on main.
+- `Verdict` is one of `pass`, `fail`, `gap`, `blocked`, `n/a`, `pending-merge`, `partial`. `partial` means the required positive node passes and a required node is skipped or missing, so the cell is not a pass. `pending-merge` is a pass observed at an unmerged head whose CI is not green; it is not a pass on main.
 - `Revision` is the commit the evidence was produced at. A PR head is not main; those rows say so and are pending that PR's merge.
 - `Kind` is `simulated` (MockTransport, offline fixture, fake adapter or in-memory fake), `live` (real provider, installed build, real harness or second host) or `none` (no evidence exists).
 - A diagnostic run never counts as parity. The 10/10 run with a widened environment in msg-62860 is recorded as a `gap`.
@@ -146,12 +146,46 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | DMs and privacy | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | live secure path blocked; named gap 24 |
 | faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | real provider rate limits, real accounts, real history, cross-machine and Windows: NOT_RUN or BLOCKED; named gap 24 |
 
-| boards | Native | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B) |
-| DMs and privacy | Native | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence |
-| boards | Slack | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B) |
-| DMs and privacy | Slack | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence |
-| boards | Feishu | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B) |
-| DMs and privacy | Feishu | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence |
+| boards | Native | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
+| DMs and privacy | Native | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; plain-pytest supporting evidence, the gate status is the #51 C table |
+| boards | Slack | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
+| DMs and privacy | Slack | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; plain-pytest supporting evidence, the gate status is the #51 C table |
+| boards | Feishu | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
+| DMs and privacy | Feishu | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; plain-pytest supporting evidence, the gate status is the #51 C table |
+## Windows `--release` at main `1e0c4f04` (#51 C)
+
+Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only.
+
+| Backend | Pass | Fail | Skip |
+| --- | --- | --- | --- |
+| Native | 23 | 8 | 1 |
+| Slack | 45 | 2 | 1 |
+| Feishu | 40 | 2 | 1 |
+
+| Module | Native | Slack | Feishu |
+| --- | --- | --- | --- |
+| transport | 7 pass | 7 pass | 7 pass |
+| faults | 9 pass | 9 pass | 9 pass |
+| ordering | no nodes | 15 pass | 10 pass, `order none` |
+| reordered_history | no nodes | 1 pass | 1 pass |
+| board_cas | 1 pass, 1 fail, 1 skip | 1 pass, 1 fail, 1 skip | 1 pass, 1 fail, 1 skip |
+| task_serialization | 2 pass | 2 pass | 2 pass |
+| secure_private | 2 pass | 2 pass | 2 pass |
+| private_denied | 2 pass | 2 pass | 2 pass |
+| identity_and_replay | 2 fail | 2 pass | 2 pass |
+| migration | 2 fail | 2 pass | 2 pass |
+| crash_recovery | 2 fail | 2 pass | 2 pass |
+| wake_and_invitations | 2 fail | 2 fail | 2 fail |
+
+- The board_cas negative node is skipped on Win32 for all three backends, so it is not counted as evidence; the gate puts it in Invalid and Unverified, and Windows `--release` stays exit 1 until #432 lands.
+- task_serialization never entered `harness.listening()`.
+- The six Native failures hang at `tests/scenarios/_stack.py:635` waiting for `socket_path.is_socket()` for 20 s. That is a harness readiness bug under #55 (test-only), not a product gap.
+- wake_and_invitations fails 2 x 3 for the missing `start_unix_server` (#432).
+
+Invalid evidence (verbatim, 15 nodes): `test_release_board_cas.py::test_negative[feishu-board_cas]`, `[native-board_cas]`, `[slack-board_cas]`; `test_release_crash_recovery.py::test_negative[native-crash_recovery]`, `::test_v1[native-crash_recovery]`; `test_release_identity_and_replay.py::test_negative[native-identity_and_replay]`, `::test_v1[native-identity_and_replay]`; `test_release_migration.py::test_negative[native-migration]`, `::test_v1[native-migration]`; `test_release_wake_and_invitations.py::test_negative[feishu-wake_and_invitations]`, `[native-wake_and_invitations]`, `[slack-wake_and_invitations]`, `::test_v1[feishu-wake_and_invitations]`, `[native-wake_and_invitations]`, `[slack-wake_and_invitations]`.
+
+Unverified collaboration capabilities (verbatim, 9): `feishu/board_cas`, `feishu/wake_and_invitations`, `native/board_cas`, `native/crash_recovery`, `native/identity_and_replay`, `native/migration`, `native/wake_and_invitations`, `slack/board_cas`, `slack/wake_and_invitations`.
+
 ## Cells with no evidence
 
 These cells have no row above. They are `gap` by absence, not `pass`.
@@ -170,7 +204,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 
 1. **Native ordering** is pending the #417 fixture; there is no native ordering evidence kind (msg-62832, msg-62843, msg-62899).
 2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged, and #448 closes the Native send-outcome gap at `8302bc97` (msg-63044, msg-63046, msg-63055); the afc9791f-only limitation is retired.
-3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067).
+3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067). #468 counts as component coverage only, and its end-to-end version is in progress, so Gap 3 is not closed (msg-63512).
 4. **AF_UNIX negative CAS is macOS-only**; Windows lacks AF_UNIX (msg-62860, msg-62864, msg-62899).
 5. **Native Windows lacks the human-account Console routes**; the sessionless human-account, `/api/access` and `/api/room-previews` routes are recorded as known differences in PR #452 (issue #450, msg-62810, msg-62899).
 6. **DSH bridge session validation is external**: the bridge detects an unserved session by matching controller error text, with no typed signal yet, and the plugin can only map a controller `not_found` to 404. A wake can also reach a session that is not bound; #432 classifies that as an authorization defect and it is in scope as a bug fix (#48, msg-62808, msg-62879, msg-62947, msg-62745, msg-62790, msg-62845).
@@ -192,6 +226,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 22. **macOS system tests need a proxy fixture fix**: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`, so a system HTTP proxy turns loopback calls into 502; the product's loopback clients already set it. Fixture bug, not product (msg-62950, msg-62956).
 23. **Closed on macOS** by #461, merged at `368e90b7`; it was NOT_RUN before (msg-63060, msg-63062).
 24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
+25. **Live DSH driver attach without restart**: deferred (msg-63349, msg-63512).
 
 ## Resolved and open questions for the reviewers
 
@@ -209,7 +244,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 ## Windows `--release` and cleanup
 
 - A, harness-only, fixed at `09c70106` (PR #463): `tests/scenarios/_room_sync.py` imported `ThreadingUnixStreamServer` at module load, so identity_and_replay, migration and crash_recovery failed collection on Windows. The import moved into the `else:` branch of `LoopbackRelay.__init__`; no POSIX behavior change. The per-module Windows `--release` results decide which cells now pass.
-- B, product-dependent named gap: "Windows wake_and_invitations and board_cas[native-negative]: BLOCKED, the product claude-code wake driver is AF_UNIX-only; Windows wake evidence depends on the Windows wake path (#432 DSH)". No skip: these cells run and fail visibly.
+- B, product-dependent named gap: board_cas `test_negative` is "SKIPPED on Windows, all three backends, AF_UNIX product dependency (#432)" (test_release_board_cas.py L142-145, a win32 `skipif` from #454). The gate counts it as invalid and unverified, so Windows `--release` is expected to exit 1 until #432 lands. wake_and_invitations still runs and fails, 2 failures x 3 backends (#432): the product claude-code wake driver is AF_UNIX-only, so Windows wake evidence depends on the Windows wake path (#432 DSH).
 - Windows cleanup (WinError 32) fixed at `1e0c4f04` (PR #465). Its value is a truthful error, not a pass; `board_cas[native-negative]` stays blocked by gap B.
 - Gap 23 (two eligible sibling sessions) is closed on macOS by #461, merged at `368e90b7`.
 
