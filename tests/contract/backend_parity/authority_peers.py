@@ -87,10 +87,27 @@ class Wire:
     def posts(self):
         return [body for _, _, body, posted in self._entries("history") if posted]
 
+    def _ref(self):
+        """The next row's provider reference, in that provider's own shape.
+
+        Slack identifies a message by a sortable decimal `ts`, so a Slack row
+        carries a strictly increasing decimal `ts` here too. An opaque
+        reference would be a row with no timestamp, and the adapter refuses
+        such a page when it offers more rows behind it. The counter lives
+        beside the history file, so the test process and the authority child
+        share one sequence. Feishu message ids stay opaque.
+        """
+        if self.provider != "slack":
+            return secrets.token_hex(10)
+        path = self.path / "sequence"
+        count = int(path.read_text()) + 1 if path.exists() else 1
+        tmp = self.path / "sequence.tmp"
+        tmp.write_text(str(count))
+        tmp.replace(path)
+        return f"{1_700_000_000 + count // 1_000_000}.{count % 1_000_000:06d}"
+
     def inject(self, text, *, author=None):
-        self._record(
-            "history", [secrets.token_hex(10), author or self.author, text, False]
-        )
+        self._record("history", [self._ref(), author or self.author, text, False])
 
     def _history(self):
         rows = []
@@ -180,7 +197,7 @@ class Wire:
         fields = json.loads(request.content)
         assert fields["channel" if slack else "receive_id"] == self.room
         body = fields["text"] if slack else json.loads(fields["content"])["text"]
-        ref = secrets.token_hex(10)
+        ref = self._ref()
         if self.crash == "before_post":
             os._exit(88)
         self._record("history", [ref, self.author, body, True])
