@@ -35,6 +35,8 @@ from ._reachability import (
     reachability_report,
     restricts_senders,
     wake_readiness,
+    DSH_BLOCKER_ACTIONS,
+    dsh_driver_blocker,
     with_polling,
 )
 from ._upstream import console_account_owner, unavailable
@@ -157,6 +159,7 @@ class BindingManager:
         )
         self._upstream = upstream
         self._notices = notices
+        self._dsh_state = getattr(config, "dsh_state", None)
         self._notifier = notifier
         self._drivers = drivers
         self._static = {
@@ -1314,7 +1317,7 @@ class BindingManager:
 
     def wake_readiness(self, session: Session) -> dict:
         """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
-        return wake_readiness(
+        readiness = wake_readiness(
             self._base_reachability(session),
             wake_connected=session.wake_connected,
             polling=self.polling(session),
@@ -1324,6 +1327,19 @@ class BindingManager:
                 member_id=session.member_id,
             ),
         )
+        lease = self.leases.get(session.identity)
+        kind = lease.kind if lease is not None else getattr(session, "kind", None)
+        override = dsh_driver_blocker(
+            kind, self._drivers.get("dsh") is not None, self._dsh_state
+        )
+        if override is not None and readiness["blocker"] == "no_driver":
+            # A DSH binding without a usable path names the reason and the fix.
+            readiness = {
+                **readiness,
+                "blocker": override,
+                "action": DSH_BLOCKER_ACTIONS[override],
+            }
+        return readiness
 
     # Swappable Member & Wake Binding Operations ----------------------------
 
