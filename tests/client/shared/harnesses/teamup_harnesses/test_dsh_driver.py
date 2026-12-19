@@ -539,3 +539,49 @@ setInterval(() => {{}}, 10000);
     finally:
         bridge_proc.terminate()
         bridge_proc.wait(timeout=10)
+
+
+def test_plain_wake_not_found_fails_one_lease_without_disabling_the_driver(tmp_path):
+    """A 404 not_found is a definitive failure for that lease, never a driver-wide disable."""
+    mode = {"behavior": "ok"}
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/wake"
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            received.append(body["sessionId"])
+            if mode["behavior"] == "not_found":
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"not_found"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "sessionId": body["sessionId"]}).encode())
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        state_file = _write_state(tmp_path / "teamup-wake.state.json", port)
+        available = drivers((), dsh_state=state_file)
+        driver = available["dsh"]
+
+        mode["behavior"] = "not_found"
+        assert asyncio.run(driver("stale-session", None, "hi")) is False
+        assert "dsh" in available, "one stale session must not disable the driver"
+
+        mode["behavior"] = "ok"
+        assert asyncio.run(driver(DSH_SESSION_ID, None, "hi")) is True
+        assert received == ["stale-session", DSH_SESSION_ID]
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)

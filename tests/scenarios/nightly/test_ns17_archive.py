@@ -181,7 +181,7 @@ def test_archive_inactivity_at_exact_deadline(ws):
         app = create_app(db, {}, clock=lambda: now)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
-            transport=transport, base_url="http://127.0.0.1"
+            transport=transport, base_url="http://127.0.0.1", trust_env=False
         ) as client:
             login = await client.post(
                 "/v1/auth/login", json={"username": "inactivity", "password": password}

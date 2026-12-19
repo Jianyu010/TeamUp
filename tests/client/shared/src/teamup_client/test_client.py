@@ -87,6 +87,9 @@ class TeamupGateway:
         self.dm_history = []
         self.dm_expiry = None
         self.dm_open_error = None
+        self.dm_post_drop = False
+        self.close_after_member_read = False
+        self.server = None
         self.heartbeat_reply = None
         self.room_name = None
 
@@ -160,6 +163,9 @@ class TeamupGateway:
                 )
             elif path == "/v1/members/me":
                 await self.json_response(writer, self.registered[token])
+                if self.close_after_member_read:
+                    self.close_after_member_read = False
+                    self.server.close()
             elif path == "/v1/sync/capabilities":
                 await self.json_response(
                     writer, {"error": {"code": "not_found", "message": "Not found"}}, 404
@@ -228,6 +234,13 @@ class TeamupGateway:
             elif path == "/v1/dms" and method == "POST":
                 await self._open_dm(writer, token, body)
             elif path == f"/v1/dms/{DM}/messages" and method == "POST":
+                if self.dm_post_drop:
+                    # Abruptly close after receiving the request: the send may
+                    # have committed, so the Client must report outcome_unknown.
+                    writer.close()
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                    return
                 message = {
                     "message_id": len(self.dm_history) + 1,
                     "dm_id": DM,
@@ -312,6 +325,7 @@ class TeamupGateway:
 async def gateway():
     upstream = TeamupGateway()
     server = await asyncio.start_server(upstream.respond, "127.0.0.1", 0)
+    upstream.server = server
     async with server:
         yield upstream, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
 
@@ -471,11 +485,19 @@ def test_competing_install_appends_preserve_winner_and_retry(tmp_path, monkeypat
     assert json.loads(config.read_bytes())["installs"] == [first, second]
 
 
+def pin_migrated(config):
+    """Opt out of the one-time DSH pin migration so the profile stays byte-stable."""
+    profile = json.loads(config.read_bytes())
+    profile["dsh_pin_migrated"] = True
+    config.write_text(json.dumps(profile, indent=4))
+
+
 def test_init_install_atomic_append():
     async def scenario():
         with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (_upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
+                pin_migrated(config)
                 if sys.platform == "win32":
                     saved = config.read_bytes()
                     add = await cli("init-install", "first", "--config", str(config))
@@ -756,6 +778,7 @@ def test_login_requires_the_client_to_stop(monkeypatch, capsys):
         with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (_, server_url):
                 config, socket = write_config(Path(name), server_url)
+                pin_migrated(config)
                 original = config.read_bytes()
                 async with daemon(config, socket):
                     result = await asyncio.to_thread(
@@ -2190,6 +2213,58 @@ def test_dm_ipc_routing_credentials_and_error_passthrough():
                         await call(socket, key_a, "open_dm", {"member_id": MEMBERS[1]})
                     assert error.value.code == "invalid_peer"
                     assert MEMBERS[1] not in error.value.message
+
+    asyncio.run(scenario())
+
+
+def test_dm_ipc_send_transport_failures_distinguish_not_sent_and_unknown():
+    from teamup_client.ipc import ClientError, call
+
+    async def scenario():
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
+            async with gateway() as (upstream, server_url):
+                config, socket = write_config(Path(name), server_url)
+                token_a, token_b = (binding["member_token"] for binding in BINDINGS)
+                key_a, key_b = (binding["binding_key"] for binding in BINDINGS)
+                upstream.registered = {
+                    token: {"member_id": member, "role_description": "dev"}
+                    for token, member in zip((token_a, token_b), MEMBERS, strict=True)
+                }
+                async with daemon(config, socket):
+                    assert await call(
+                        socket, key_a, "open_dm", {"member_id": MEMBERS[1]}
+                    ) == {"dm_id": DM, "peer_member_id": MEMBERS[1]}
+                    upstream.dm_post_drop = True
+                    with pytest.raises(ClientError) as unknown:
+                        await call(
+                            socket,
+                            key_b,
+                            "send_dm",
+                            {"dm_id": DM, "client_message_id": "dm-lost", "text": "hello"},
+                        )
+                    assert unknown.value.code == "outcome_unknown"
+                    posts = [
+                        entry
+                        for entry in upstream.calls
+                        if entry[0] == "POST" and entry[1] == f"/v1/dms/{DM}/messages"
+                    ]
+                    assert len(posts) == 1, "no automatic retry after an unknown send"
+                    assert upstream.dm_history == []
+                    # Let the member verification read succeed, then refuse new
+                    # connections: a direct DM send that cannot connect before
+                    # writing is not_sent, while a read keeps unavailable.
+                    upstream.close_after_member_read = True
+                    with pytest.raises(ClientError) as refused:
+                        await call(
+                            socket,
+                            key_b,
+                            "send_dm",
+                            {"dm_id": DM, "client_message_id": "dm-refused", "text": "hello"},
+                        )
+                    assert refused.value.code == "not_sent"
+                    with pytest.raises(ClientError) as read_failed:
+                        await call(socket, key_a, "read_dm", {"dm_id": DM})
+                    assert read_failed.value.code == "unavailable"
 
     asyncio.run(scenario())
 

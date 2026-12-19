@@ -128,6 +128,23 @@ def with_polling(report: dict, polling: bool) -> dict:
     return report
 
 
+DSH_BLOCKER_ACTIONS = {
+    "driver_unavailable": (
+        "Reconnect the binding, then restart the Client."
+    ),
+    "driver_disabled": (
+        "Set a state path in dsh_state, then restart the Client."
+    ),
+}
+
+
+def dsh_driver_blocker(kind, driver_attached, dsh_state):
+    """Name why a DSH session cannot be woken, or None when the driver is usable."""
+    if kind != "dsh" or driver_attached:
+        return None
+    return "driver_disabled" if dsh_state == "" else "driver_unavailable"
+
+
 def wake_readiness(
     report: dict, *, wake_connected: bool, permission: dict | None, polling: bool = False
 ) -> dict:

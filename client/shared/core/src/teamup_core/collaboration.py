@@ -1485,7 +1485,7 @@ def _member_available(
         return False
     # 1. An active, nonretired member of the room on an enabled account.
     # 2. A Server heartbeat received less than 45 seconds ago.
-    # 3. Reachability `ready` for this room, or no report (older Clients).
+    # 3. Reachability `ready` or `polling` for this room, or no report (older Clients).
     available = (
         _active_room_member(connection, room_id, member_id)
         and _member_online(connection, member_id, now)

@@ -118,35 +118,58 @@ class Slack(HistoryRoom):
             raise ProviderError("outcome_unknown")
         return ref
 
+    @staticmethod
+    def _continues(data: dict, raw_rows: int) -> bool:
+        """Whether the walk continues behind this page.
+
+        An explicit boolean `has_more` decides it, whatever `next_cursor`
+        holds. An absent or null `has_more` is read as absent and falls back to
+        the hints: a non-blank string `next_cursor`, or a full raw page at the
+        requested limit, counted before the inclusive duplicate row is dropped.
+        An unusable hint field is ignored and never refuses a page; a `has_more`
+        that is present and not a boolean is a malformed page.
+        """
+        has_more = data.get("has_more")
+        if has_more is None:
+            metadata = data.get("response_metadata")
+            cursor = (
+                metadata.get("next_cursor") if isinstance(metadata, dict) else None
+            )
+            hint = isinstance(cursor, str) and bool(cursor.strip())
+            return hint or raw_rows >= _LIMIT
+        if type(has_more) is not bool:
+            raise ProviderError("invalid_page")
+        return has_more
+
     async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
         # Only the `oldest`/`latest` form contracts newest-first pages, so the
         # adapter reads that form and declares `contract_newest_first` for it.
         # The walk is by `latest` alone: the first page omits `latest` and lets
         # Slack apply its own default, every continuation asks for the rows
         # behind the boundary the previous page ended on, and no request ever
-        # carries a cursor.
+        # carries a cursor. The provider's `next_cursor` is never stored, never
+        # returned and never sent: the continuation token is the boundary `ts`.
+        boundary = checkpoint or None
+        if boundary is not None and (
+            not isinstance(boundary, str) or _microseconds(boundary) is None
+        ):
+            # An unvalidated reference is never sent as `latest`.
+            raise ProviderError("invalid_page")
         params = {
             "channel": self.channel,
             "limit": str(_LIMIT),
             "oldest": "0",
             "inclusive": "true",
         }
-        boundary = checkpoint or None
         if boundary:
             params["latest"] = boundary
         data = await self._call("conversations.history", params=params)
         rows = data.get("messages")
-        meta = data.get("response_metadata", {})
-        if not isinstance(rows, list) or not isinstance(meta, dict):
+        if not isinstance(rows, list):
             raise ProviderError("invalid_page")
-        next_cursor = meta.get("next_cursor", "")
-        if next_cursor is None and not data.get("has_more"):
-            next_cursor = ""
-        if not isinstance(next_cursor, str) or (
-            data.get("has_more") and not next_cursor
-        ):
-            raise ProviderError("history_gap")
-        more = bool(data.get("has_more")) or bool(next_cursor)
+        # The raw row count decides the full-page hint, before the inclusive
+        # duplicate row is dropped below.
+        more = self._continues(data, len(rows))
         changes = []
         newest = boundary
         for row in rows:
@@ -178,9 +201,14 @@ class Slack(HistoryRoom):
                     ordered_at=_microseconds(ref),
                 )
             )
-        if more and not newest:
-            # The provider offers more but the page gave no boundary to walk from.
-            raise ProviderError("history_gap")
+        if more:
+            if not newest:
+                # The provider offers more but the page gave no boundary to walk
+                # from.
+                raise ProviderError("history_gap")
+            if _microseconds(newest) is None:
+                # The walk would have to send this reference as `latest`.
+                raise ProviderError("invalid_page")
         if boundary is not None and more:
             if not changes:
                 # The provider answered with the boundary row alone.

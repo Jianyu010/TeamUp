@@ -65,6 +65,46 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
   }
 });
 
+test('the Cordis apply hook logs a refused wake through ctx.logger', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-apply-log-'));
+  const statePath = join(dir, 'teamup-wake.state.json');
+  const warnings = [];
+  let setup;
+  let dispose;
+  const context = {
+    sessionController: {
+      async prompt() {
+        throw new Error('session "other-session" does not exist');
+      },
+    },
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    effect(install) { setup = install(); },
+  };
+
+  try {
+    apply(context, { statePath });
+    dispose = await setup;
+    const deadline = Date.now() + 3000;
+    while (!existsSync(statePath) && Date.now() < deadline) {
+      await delay(10);
+    }
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    const response = await fetch(state.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${state.token}`,
+      },
+      body: JSON.stringify({ sessionId: 'other-session', text: 'secret mention text' }),
+    });
+    assert.equal(response.status, 404);
+    assert.deepEqual(warnings, ['[teamup-dsh-wake] refused a wake for a session it is not serving']);
+  } finally {
+    await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Cordis disposal during startup closes the wake listener and removes its state', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-dispose-'));
   const statePath = join(dir, 'teamup-wake.state.json');
@@ -108,7 +148,11 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
     },
   };
 
-  const bridge = await startWakeBridge(sessionController, { statePath });
+  const warnings = [];
+  const bridge = await startWakeBridge(sessionController, {
+    statePath,
+    logger: { warn: (line) => warnings.push(line) },
+  });
   try {
     assert.equal(existsSync(statePath), true);
     const state = JSON.parse(readFileSync(statePath, 'utf8'));
@@ -146,6 +190,8 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
       body: JSON.stringify({ sessionId: 'missing-session', text: 'hi' }),
     });
     assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), { ok: false, error: 'not_found' });
+    assert.equal(received.length, 0, 'an unserved session is never substituted');
 
     // 4. Valid wake request -> 200 and queued in sessionController
     const ok = await fetch(bridge.url, {
@@ -167,9 +213,37 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
     assert.equal(received[0].mode, 'queue');
     assert.deepEqual(received[0].content, [{ type: 'text', text: 'TeamUp mention payload' }]);
     assert.equal(typeof received[0].requestId, 'string');
+    assert.deepEqual(warnings, ['[teamup-dsh-wake] refused a wake for a session it is not serving']);
   } finally {
     await bridge.close();
     assert.equal(existsSync(statePath), false);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unrecognized controller error keeps the existing mapping and never returns 404', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-unknown-error-'));
+  const statePath = join(dir, 'teamup-wake.state.json');
+  const sessionController = {
+    async prompt() {
+      throw new Error('controller exploded');
+    },
+  };
+
+  const bridge = await startWakeBridge(sessionController, { statePath });
+  try {
+    const response = await fetch(bridge.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${bridge.token}`,
+      },
+      body: JSON.stringify({ sessionId: 'session-1', text: 'hi' }),
+    });
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { ok: false, error: 'controller exploded' });
+  } finally {
+    await bridge.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

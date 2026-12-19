@@ -94,12 +94,35 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
-This shell opens the shared renderer with the presentation-only
-`#no-host-settings` startup fragment. The desktop renderer hides Settings and
-additional connection options for this host because it does not implement the
-privileged Settings bridge; Client and Server versions remain visible. Other
-desktop hosts and browser credentials retain their existing startup behavior.
-The fragment grants no access and does not alter protocol authorization.
+#### Native Windows connection host (#442)
+
+The original selection opens the unified Windows Workspace. Shared Settings
+offers the installed Client's chat forms. Native server configuration stays
+with the existing profile owner. WSL and the MCP bridge remain separate.
+The dedicated permission-denied partition accepts Settings only at the exact
+`teamup://console/api/settings` URL from `teamup://console`. The host handles
+this request locally and never forwards it to a Client.
+
+The shared manager uses a native-only namespace even when WSL and native
+hosts share the same user data directory. Neither reads or overwrites the
+other catalog. Unavailable encryption visibly refuses a credential save with
+`secure_storage_unavailable`, without remembering it or writing plaintext.
+Saved credentials require OS encryption. Test never persists a profile.
+Failed saves preserve the selection. The Python runtime
+(absolute `TEAMUP_DESKTOP_PYTHON` or sibling `python.exe` of an absolute
+`TEAMUP_DESKTOP_CLIENT`, never a PATH lookup) receives helper requests on stdin
+only. Launch in isolated Python mode with an allowlisted environment that
+excludes Python override variables. If the interpreter is missing, a saved
+chat can still be deselected in favor of the original Workspace.
+Form values stay out of arguments, environment, logs and error dialogs.
+
+Selection relaunches the desktop. Only the desktop-owned chat helper ends
+with its pipe. A switch during startup ends the old helper and invalidates
+its pending endpoint for every waiting request, including concurrent reads.
+Existing native daemons, sockets, profiles and agent bindings
+remain untouched across switches. Chat requests use only the selected
+helper's validated loopback endpoint. On failure Settings remains available
+to select the original Workspace. Requests never fall back to another account.
 
 The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
 read rediscovers `client.json` in that directory and its immediate, non-linked
@@ -134,6 +157,8 @@ not retain actor routes. An all-source failure clears those routes and reports
 unavailable; the visible Console retries. The native shell does not expose a
 combined login or wake-policy mutation. Sign in and approve sessions through each
 Client's existing owner interfaces before attaching.
+
+The native shell forwards the member-scoped invitation, trusted-pool, and private-retention routes `GET /api/my-invitations`, `GET /api/room-invitations`, `GET /api/room-trusted-pool`, `GET /api/private-retention-policy`, `POST /api/room-invitations/accept`, `POST /api/room-invitations/revoke`, and `POST /api/room-trusted-pool/proposals` to the selected source Client through the same session routing, membership and history-epoch checks, and `X-TeamUp-Expected-Member` actor guard as other named routes. For `POST /api/room-invitations/accept` and `POST /api/room-invitations/revoke`, the shared Console includes `expected_member` when the Workspace advertises `native_shell: true`. The native shell requires `session` and `expected_member` to appear once each and to equal the member of the source session named by `session`; missing, duplicate, or mismatched values return 409 `membership_changed` without forwarding. After validation, the native shell removes `expected_member` from the forwarded query and rewrites only `session` to the source local session ID, because the Python Console focused-room routes accept only `session` and `room`. Browser, macOS, and Python Console request shapes remain unchanged. The native shell does not provide the sessionless human-account routes `POST /api/room-trusted-pool/confirm`, `POST /api/room-trusted-pool/reject`, `POST /api/room-trusted-pool/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive`, and `POST /api/private-retention-approvals`, or the `GET /api/access` and `GET /api/room-previews` routes; these are known differences from the macOS desktop bridge.
 
 On Windows, room-pane reads can wait up to 60 seconds for authorized history,
 roster, Board, task, or archive data; the bridge and renderer allow 65 and 70

@@ -1,0 +1,243 @@
+# Identity, membership and room authority
+
+Status: proposal (2026-12-20). Owner direction: a member is a session, and every function has one home. Implementation starts only after the leads' review recorded at the end of this page.
+
+## The problem
+
+TeamUp has three backends: Native, Slack and Feishu. Today they differ in who knows what:
+
+- **Native.** The Server owns accounts, members (sessions), rooms, boards, leadership, tasks and invitations. Each session holds its own member token (`_bindings.py:1050-1056`). The core resolves the member by token digest (`collaboration.py:1244-1265`) and enforces every compare-and-set (CAS).
+- **Slack and Feishu (group-only).** A Client holds one bot credential per channel. Sessions are local labels. Handoff, board, task and removal operations are refused (`_room_backend.py:189-209`). Private operations are refused (`:261`).
+
+The Slack and Feishu backends cannot grow these features by copying Server logic into the Client: that would leave two implementations of every rule. The goal is one implementation of each rule, with the backends supplying only what genuinely differs.
+
+## What genuinely differs between backends
+
+A shared room needs exactly three services. These are the only things a backend provides:
+
+| Service | Native | Slack | Feishu |
+|---|---|---|---|
+| **Account authentication**: who sent this, verified by someone other than the sender | Server account token | Workspace sender identity (`bot_id` / `user`) on each history row | Sender `app_id` / `open_id` on each row |
+| **Total order** of room operations | Server transaction order | Channel history order (`ts`, unique per channel) | Not yet established: the adapter declares `order none` (`providers/feishu.py:19-22`) |
+| **Read access control** per account | Server room membership | Private channel membership | Private group membership |
+
+A backend runs the fold only if it provides all three, with a **verified unique tiebreak** for order. Feishu stays group-only (no fold) until a vendor-guaranteed unique, monotonic sequence is shown and tested.
+
+An **account** is the provider's stable principal: `(team_id, app_id | user_id)` on Slack, because `bot_id` changes on reinstall, and `(tenant_key, app_id | open_id)` on Feishu. User principals are accepted only where the owner enables them.
+
+Everything else is TeamUp logic: members, roster, roles, invitations, leadership epochs, board versions, task claims, acknowledgments, retention. That logic lives in one place, `teamup_core`, and is the same code on every backend.
+
+## The model
+
+```
+ session ──binds──▶ member ──belongs to──▶ account ──authenticated by──▶ backend
+ (Client, local)    (core state)           (backend identity)
+```
+
+1. **Account.** A backend-verified principal: a Native account, a Slack bot or user, or a Feishu app or user. TeamUp never invents account identity.
+2. **Member = session.** A member is identified by `(account, member_key)`. The member key is chosen by the Client when a session registers. A member's account is never claimed in message text. It is the authenticated sender of the operation that created it. So a session behind account A can never act as a member of account B. That closes cross-account forgery by construction.
+3. **Session binding.** Which local harness session speaks for which member is Client-local state. It covers the binding key, the label, wake routing and the IPC envelope. Its one owner is the Client (today's `_bindings.py`). The trust unit inside one Client is the OS user plus the owner-only Client runtime directory (`agent.json`).
+4. **Room state** (roster, invitations, leadership epoch, board version, tasks, acknowledgments) has exactly one authority per room: **the backend's total order, folded by the core.** On Native, the Server is the fold (it applies operations in transaction order, as today). On Slack and Feishu, every Client folds the same channel history with the same core code; the channel order is the authority, and each Client's state is a replica.
+
+### Trust boundaries (stated, not implied)
+
+- **Between accounts:** enforced on every backend, by the backend's authentication plus rule 2.
+- **Between members of one account:** on Native, enforced by per-member tokens, unchanged. On Slack and Feishu, members of one account share the account's credential, so **any holder of that credential can act as any member of that account.** Member-level authorization there holds only between cooperative Clients. It is never claimed as security evidence. It is the same person's sessions.
+- **Confidentiality:** the backend's read ACL is the only source of truth for who can read. The fold only requests changes to it. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients. Provider admins, and on Slack ordinary channel members, can add readers outside TeamUp. So for a **private** room, before every private post and every private read, and on each fold, a Client compares the channel's member list with the room's roster, and any reader the roster does not know puts the room in `diverged`, with an owner notice. Public rooms have no drift check: open join means unknown readers are expected.
+- **Admission:** a public room is open to any account that can post in its channel, which is the owner's model: anyone may join, and nobody may impersonate. A private room admits a member only through a named invitation (`invite`, then `accept_invitation`) or a share (`redeem_share`). A direct message is a two-member private room.
+
+## Operations as a replicated log
+
+Room-changing operations already exist as durable commands; the v1 set is listed under Operation set (v1) (`_room_commands.KINDS`, `:17-29`): create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress and finish_task. Handoff joins this set. The Native Server receives these over `/v1/room-commands`. On Slack and Feishu, the Client posts the same command as a message whose text is a versioned envelope:
+
+```
+teamup-op v1 <base64url(JSON)>
+JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": hex-or-null}
+```
+
+- The account is **not** in the envelope. The fold takes it from the row's authenticated sender.
+- The idempotency key is `(room, account, member_key, op_id)`. The same key with the same payload returns the original receipt. The same key with a different payload is `idempotency_conflict`. A different account or member never sees another actor's receipt. `authority.Command.actor` is `account:member_key`.
+- The encoded envelope is checked against the strictest provider message limit before posting. If it is too large, the Client returns `too_large` and posts nothing. A row that fails to parse is never an operation, and no submitter is ever waiting on one.
+- `prev` is the `op_id` of the **same actor's** previous operation, or null for its first. Each actor submits one operation at a time. A replica that meets a `prev` it has not folded for that actor marks **only that actor** `incomplete`: that actor's later operations are held, and every other actor keeps folding. A forged `prev` therefore hurts only the forger. `prev` is a hint for detecting loss, never proof of completeness. It names the full scoped key, so another actor reusing the bare UUID cannot mask it, and it is frozen on retry.
+- **Immutable history is a provider requirement.** A fold room is supported only where members can neither delete nor edit messages: on Slack, the workspace's message deletion and message editing settings are restricted to admins (editing set to never); on Feishu, recall and edit are checked and disabled. Otherwise `create_room` is refused. The live run verifies this, and the provider contract records it. An admin who deletes an applied row anyway breaks the room, and the remedy is a new room. This is stated as a contract limit, not a guarantee.
+- Only top-level rows are operations. Thread replies are not, because Slack `conversations.history` omits them.
+
+### The fold
+
+`fold(state, row) -> state'` is a pure function in `teamup_core`:
+
+0. The envelope version is pinned at genesis: `create_room` carries it, and every replica refuses to fold a room whose pinned version it does not support (`unsupported_version`, reads and writes refused). A row with another version in a pinned room is ignored the same way by every replica. Upgrades are a new room in v1.
+1. The history adapter yields two kinds of input in backend order: **operation rows** (a parsed envelope) and **membership events** (the provider's own system rows for an account joining or leaving the channel, authenticated by the provider). A row that is neither is ordinary chat. Membership events feed only the read-ACL state: drift detection, and clearing `revoking`.
+2. `actor = (row.sender_account, envelope.member_key)`.
+3. Apply `kind` through **the same core function** the Server uses, with the clock set to the row's backend timestamp and new IDs derived from `op_id` (see Determinism).
+4. A rule failure (a stale epoch, a non-member or a forbidden action) is recorded as a rejection receipt for `op_id`, and the cursor advances atomically with no domain effect. A later valid row is unaffected. That is how the submitting session learns the outcome. CAS: the first valid operation in backend order wins, and every replica agrees because every replica folds the same order.
+
+The fold's local store is the cursor plus receipts, keyed `(room, account, member_key, op_id)`, with the canonical payload (kind, args, prev) compared on retry. It reuses `authority.py`'s transactional storage primitives only. `ReplicaLedger.apply` requires signed Server receipts and live authorization (`authority.py:278-292`), which provider rows cannot supply, so it stays Native-only. Ingestion is the provider's read ACL; actor checks run at the row's prefix; disclosure is rechecked at read time.
+
+### Invitations and share tokens
+
+These are two separate mechanisms that complement each other, on every backend:
+
+| | Invitation | Share token |
+|---|---|---|
+| Targets | One named member | Whoever holds the token, or optionally only one named account |
+| Secret | None: the member accepts as itself | A single-use token, returned only to its issuer, who delivers it by any outside channel |
+| Outcome | Accepted, declined or revoked | Redeemed once, then spent; or revoked |
+
+A share token has nothing to do with invitations or identities: it is a one-time right to join one **private** room. Public rooms are open to join, so they have no shares. The token has at least 128 bits of entropy (32 random bytes), so its posted hash cannot be brute-forced. On Native this is `room_shares` (#426). The old `invite_to_room(issue_token=True)` mixes the two mechanisms. It is retired once share tokens land (see below).
+
+On providers, the **issuer's Client** generates the token, never the fold, and `create_share` carries only `hash(token)` plus the optional account restriction. The redeemer is not yet in the private channel, so redemption is **mediated**. The redeemer sends the token to the issuer's bot by direct message. The mediator is any online session of the issuer's account, the only account that can read that direct message. It checks the token against the hash and the direct message's authenticated sender against any account restriction. It then posts `redeem_share {share_id, redeemer_account, redeemer_member_key}` in the room channel as its own operation. Replicas fold that in channel order: the first redemption of a share wins, and later ones are rejected. Replicas trust the mediator's account attestation, just as they trust the member who performs the provider-level add, which the mediator then does. The redeeming member is part of the attested arguments, because the operation's own actor is the mediator. Issuance names no member. The channel never holds the token, only its hash and the audited redemption. A refused redemption (wrong account, already a participant, spent) is answered privately by the mediator and never reaches the channel.
+
+- **Add only after finality.** The mediator performs the provider add only after its `redeem_share` row is final and accepted. The accepted redemption is one pending admission, bound to the winning account and member, until the provider's membership event confirms it. A failed or timed-out add retries only that admission, after rechecking the share is not revoked and the account has not been removed since. A share is never spent twice, and a removed account is never re-added.
+- **Issuer availability.** Redemption waits until a session of the issuer's account is online. When the issuer's account has no member left in the room, the fold revokes its unspent shares at that row, so they are revoked, not stranded.
+- **Departure rules are Native's** (`focused-rooms.md`, from #426): an account removed from the room cannot redeem a share made before its removal, through any member. A voluntary leave fences only the departing member.
+- **Legacy named tokens** (`invite_to_room(issue_token=True)`) keep working until they are redeemed or expire. They are never reinterpreted as shares. Retiring them means only that no new ones are issued.
+
+### Operation set (v1)
+
+The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress, finish_task), plus `handoff_leadership` and `confirm_room_leadership`, plus `invite`, `accept_invitation` and `revoke_invitation`, plus `create_share`, `redeem_share` and `revoke_share` (step 6). Deputies, child rooms, leases and trusted-pool changes stay Native-only in v1 and return `unsupported_capability` on providers.
+
+### Time
+
+Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. The fold clock is `max(previous clock, row time)`, so it never runs backwards. Background expiry of idle state on providers is a named gap.
+
+### Inputs a rule may read
+
+A rule may read only the room state folded so far and the current row. Anything else, such as presence, heartbeats, wall time or local reachability, is a hidden input that makes replicas diverge. Leadership eligibility today reads presence and heartbeat age (`collaboration.py:1475-1495`, `:6119`). The core therefore takes **liveness as an explicit argument**, with one rule and two sources:
+
+- **Native:** the Server's presence table, as today.
+- **Fold:** "the member's last ordered operation is no older than the window at this row's backend time", computed from the folded prefix.
+
+A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
+
+### Finality
+
+A provider page can look complete and still miss a row that sorts earlier: a delayed row can appear later. So a row is **final** when a full `settle` interval, measured on the Client's monotonic clock from the row's first observation, has passed and a reread of the prefix still contains it at the same position. A restart resets the measurement. No newer row is needed. No newer row is needed, so an idle room still reaches finality. `settle` is a per-provider constant in the adapter. It is an assumption, not a proof: the live run measures it and records it as part of the provider contract, conservative until then.
+
+- A receipt is returned only when its row is final. Until then the outcome is `outcome_unknown`.
+- Validity is decided by the fold in the final order, so a write never builds on non-final state: wherever a competing operation lands, the loser is rejected the same way on every replica. Writes are therefore not held room-wide.
+- Each actor has at most one operation in flight: its next operation waits for the previous one's final receipt.
+
+Test: an earlier-sorting competing CAS is inserted after an apparently complete page. No replica may report success for the loser. An idle-room CAS becomes final with no later row. A room with chat every `settle/2` still accepts and finalizes a CAS.
+
+### Writes and reads under incomplete history
+
+- **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id` **and the row is final** (Finality), at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
+- **Gap.** If history has a gap (a `history_gap` or a reordered page), the Client stops folding at the last contiguous row and refuses new writes with `catching_up` until the gap closes. The existing ordering tests (`slack_ts_last_digit`, `head_on_second_page`, `late_row`, `reordered_history`) become authorization tests.
+- **Edits.** Clients never edit operation rows. Edit metadata is checked **before** parsing: from genesis on, any edited top-level row puts **the room** in `diverged`, because its original may have been an operation. That includes one whose body no longer parses. The provider's edited flag is visible to every replica, warm or cold, so they all agree: reads continue, writes are refused, and the owner notice names the editing account. A single-actor freeze would let warm and cold replicas disagree on shared state, such as a removal. Consistency wins over availability. Because members cannot edit (above), only an admin can trigger this. The remedy is a new room.
+- **Deletion of an applied operation row.** A Client that has applied a row that later disappears marks the room `diverged`: reads continue, writes are refused, and the owner is told. There is no re-anchor in v1. Recovery is a new room. No silent re-fold.
+- **Bootstrap.** A fold starts from the room's genesis, its earliest **operation** row, which must be `create_room`. Ordinary chat before it is ignored. If the earliest readable operation is not `create_room`, because of retention, history visibility or paging limits, the room is `incomplete` for that Client: read-only, writes refused. v1 requires providers configured so that members can read the full history. Checkpoints are out of scope.
+
+## Determinism (the main implementation risk)
+
+The fold must give identical state on every replica. The core already takes an injectable clock (`collaboration.py:3226-3233`). It still mints IDs with `uuid4()` at 21 sites (for example `:4060`, `:5781`, `:7639`, `:8488`), and it reads `datetime.now` directly at `:11664`, which must go through the injected clock. Required change: an ID source, injected like the clock. Native keeps `uuid4`; the fold derives `uuid5(uuid5(NS, f"{room}:{account}:{member_key}:{op_id}"), purpose)`, (identifiers only: secrets such as member tokens keep `token_bytes` and are never derived, because anyone reading the channel could compute them), with `purpose` carrying a per-operation counter (`"membership:0"`, `"membership:1"`), so a reused `op_id` in another room or by another actor never collides. No other core logic changes for the fold. If a rule reads wall time or randomness anywhere else, it is a bug under this design and is fixed in the core, not worked around in a backend.
+
+## Where each function lives after this change
+
+| Function | One home |
+|---|---|
+| Account authentication | Backend (Server, Slack or Feishu) |
+| Read access to a room | Backend (Server room membership, private channel or private group) |
+| Operation order | Backend |
+| All room rules: roster, invitations, epochs, board, tasks, acknowledgment, retention | `teamup_core` |
+| Applying ordered operations | Core fold, run by the Server (Native) or by each Client (Slack/Feishu) |
+| Receipts and replay | `authority.py` (Native ledger; storage primitives for the fold store) |
+| Session to member binding, labels, wake | Client (`_bindings.py`, wake drivers) |
+| Envelope codec and provider history readers | Provider adapters (thin; codec shared) |
+
+The Server keeps no Slack or Feishu code, and the Client keeps no copy of a rule. The Native Server is the case where the fold happens to run centrally. Moving Native to Client-side folding is possible later; nothing in this design requires it.
+
+## Bots
+
+Decision, settling #495: one backend account per person, shared by that person's sessions on every machine. That means one Slack app or Feishu app per person, or the person's own user identity where the owner allows it. Clients on two machines with the same account both fold the full history and never drop rows because they were "sent by me", so self-filtering cannot hide a sibling machine. Feishu apps need `im:message.group_msg.include_bot:read` to see other bots.
+
+## Delivery plan
+
+Each step lands alone, keeps every existing parity test green, and adds tests for exactly its own scope.
+
+1. **Core ID source.** Inject an ID factory next to the clock and replace the `uuid4()` sites. No behavior change on Native. Test: two cores with the same clock, the same ID factory and the same command sequence produce byte-identical state.
+2. **One command path.** Add `handoff_leadership`, `confirm_room_leadership`, `invite`, `accept_invitation` and `revoke_invitation` to `KINDS`, routed through the same core functions as today's direct calls. Remove the direct paths, so every backend has one path.
+3. **Envelope codec.** Pure encode and decode with a version gate and a size limit: the strictest provider limit, with Slack's at 40,000 characters and Feishu's measured and named here. Oversized operations, a large board for example, are refused and never split. Shared by both providers. Fuzz and property tests.
+4. **Fold driver.** History rows go to the codec, then the core with the row clock and derived IDs, then the fold store. Gap and diverged states. Provider-agnostic, tested with the existing simulated transports.
+5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
+6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms. A fold-applied operation never mints a secret, because a random value would differ on every replica. So `invite` is ID-only (the invitee accepts with its authenticated account), share tokens are generated by the issuer's Client and committed as a hash (see Invitations and share tokens), and no fold kind reaches the enroll or bind paths that mint member tokens.
+
+   **Revocation is complete only when the provider says so.** Removing an account's last member folds as `revoking`: from that row on, every writer refuses private posts to the room. The state clears only when the provider's own membership-change row for that account (channel leave or kick system message) appears in the ordered history. A timeout or failed kick stays `revoking`, failing closed for every writer on every machine. Removing one session while the account keeps other members changes no provider membership. It is a fold-only change, and the account boundary stated above applies.
+
+### Acceptance tests (shared contract suite, all three backends)
+
+- Two Clients race the same CAS (handoff and board publish): exactly one wins, and both report the same receipt.
+- A Client offline across a handoff rejoins, folds and converges to the same epoch.
+- An operation whose envelope names a member of another account is rejected by the fold.
+- An edited row whose envelope was erased entirely puts the room in `diverged` on warm and cold replicas alike. Both refuse the next write by a different actor.
+- A history gap leads to `catching_up`, writes are refused, and once the gap closes the room converges.
+- A revoked account cannot read a private room: the backend refuses, and the fold rejects its later operations.
+- Same account, two sessions, only session A invited: on Native, B is refused. On Slack, a cooperative Client refuses B; this is a policy test, not security evidence.
+- Bootstrap: a Client whose earliest readable row is not genesis reports `incomplete` and refuses writes.
+- Idempotency: the same key with another payload is `idempotency_conflict`; another account reusing an `op_id` gets its own result, never the first actor's receipt.
+- Size: an oversized operation returns `too_large` and posts nothing.
+- Reader drift (private rooms only): a reader added directly in Slack outside TeamUp, with no new operation posted, blocks the next private post and private read (fail closed), and puts the room in `diverged`, with an owner notice.
+- Revocation clears only on the provider's membership event, never on ordinary chat.
+- Genesis after chat: a channel with chat before `create_room` folds normally.
+- Missing row: a replica that joins after an applied row was deleted marks that author `incomplete` at the author's next operation. A bogus `prev` freezes neither the room nor other actors.
+- Thread reply: an envelope posted as a thread reply is ignored by every replica.
+- Invite: a fold-applied invite yields an identical state digest on two replicas and no bearer token.
+- Share: a token restricted to account A is refused for account B; two concurrent redemptions give exactly one winner on every replica; a redeemed or revoked share cannot be redeemed again; history never contains the token. Two mediated redemptions of one share, posted by two sessions of the issuer's account, give one winner in channel order. A refused claim followed by a valid one leaves no token on any room row. The provider add waits for finality, and a delayed earlier revoke wins with no add. Add timeout, restart and removal before retry never cause a second spend or a re-add. A removed account cannot redeem an older share through a new member. A member A1 that left voluntarily is refused without spending the share, while its sibling A2 is accepted, and cold replay binds the admission to A2.
+- Version: a room pinned at v1 refuses a v2 row the same way on every replica.
+- Rejection then valid row: a forbidden row followed by a valid board change, replayed cold and warm, ends in the same state.
+- Edited removal: an edited `remove_member` row makes the room `diverged` on warm and cold replicas alike.
+- Determinism: replaying recorded histories on two replicas gives identical state digests.
+- Liveness boundary: handoff at 44 s, 45 s and 46 s since the successor's last operation gives the same epoch on cold and warm replicas.
+- Finality: a delayed earlier-sorting competing CAS never turns a reported success into a loss.
+- Revocation: a kick timeout, then a second writer on another machine, means no private post is readable by the removed account.
+
+## Not in scope
+
+The Windows Server host (#492), automatic wake (#432) and the live run gating (#483) are unchanged by this design.
+
+## Review record
+
+| Reviewer | Finding | Decision |
+|---|---|---|
+| LuckySamoyed (msg-64170) | Handoff eligibility reads presence and heartbeat, which are unlogged | Accepted: liveness as an explicit input, sourced from the folded prefix |
+| LuckySamoyed | A sorted page is not a final prefix | Accepted: per-provider `settle` finality and dependent-write refusal |
+| LuckySamoyed | Private revocation spans two writes | Accepted: `revoking` fails closed until the provider's own membership row |
+
+| Haowen (msg-64177) | Feishu has no verified total order | Accepted: the fold requires a verified unique tiebreak; Feishu stays group-only until proven |
+| Haowen | Wall-clock sweeps diverge replicas | Accepted: no replica sweeps; lazy time rules on row time; idle expiry is a named gap |
+| Haowen | Idempotency key mismatch | Accepted: `(room, account, member_key, op_id)` |
+| Haowen | No bootstrap; re-anchor undefined | Accepted, simplified: genesis-or-`incomplete`; re-anchor dropped; checkpoints rejected for v1 (a new subsystem) |
+| Haowen | Same-account member auth is not security | Accepted: stated, plus account normalization |
+| Haowen | Incomplete operation set | Accepted: v1 set enumerated, the rest `unsupported_capability` |
+| Haowen | Envelope size | Accepted: `too_large`, no silent fallback |
+| Haowen | Derived-ID scope | Accepted |
+
+| Sonnet (msg-64179) | The read ACL has two sources of truth | Accepted: the backend owns it; roster-vs-channel drift is `diverged` |
+| Sonnet | Admission: anyone can post a join | Rejected for public rooms (the owner's model is open join, no impersonation); private rooms need `invite` |
+| Sonnet | Silent divergence through deletion; checkpoints | Accepted the problem; rejected checkpoints (a new subsystem); `prev` op_id detection instead |
+| Sonnet | Invitations and handoff missing from KINDS | Accepted (step 2) |
+| Sonnet | Time rules and the `:11664` wall clock | Accepted |
+| Sonnet | Thread replies, canonical account, monotonic clock, ID counter, size, DMs, bot unit | Accepted |
+
+| Sonnet (msg-64182/64183) | Drift check freezes public rooms; a forged `prev` freezes a room; edit rules contradict | Accepted: drift check for private rooms only; `prev` per actor, with `incomplete` scoped to that actor; edit rule superseded by Junfei's row below |
+
+| LH-lead121901 (msg-64187) | Receipt vs finality; idle room | Accepted: receipts only when final; finality from a read made `settle` after the row, so no newer row is needed |
+| LH-lead121901 | `settle` is not proof; dependent writes | Accepted: stated as a measured provider assumption (the room-wide write hold was later dropped, see msg-64193) |
+| LH-lead121901 | Edit contradiction | Already fixed at c5545416 |
+| LH-lead121901 | Drift check only on fold leaks the next post | Accepted: checked before every private post and read |
+| LH-lead121901 | Membership rows are not a fold input | Accepted: provider membership events are an explicit second input kind |
+| LH-lead121901 | `prev` cannot see others' deletions; genesis vs pre-existing chat | Accepted: named gap stated; genesis is the earliest operation row |
+
+| Sonnet (msg-64193) | The room-wide write hold livelocks busy rooms | Accepted: the hold is dropped; receipts wait for finality; one operation in flight per actor |
+| Sonnet | State the nondeterministic cases plainly | Accepted: a row deleted or edited after some replicas applied it leaves warm and cold replicas with different state for that actor's effects. The actor is identified, its `incomplete` status is shown in reads, and the remedy is a new room. (Superseded for edits: an edited row now makes the room `diverged`, see the msg-64201 row.) |
+
+| Junfei (msg-64184, msg-64194) | Edits and unreferenced deletions diverge shared state | Accepted: an edited operation row makes the room `diverged` everywhere (the flag is visible to all); immutable history is a provider configuration requirement; `prev` is a scoped hint only |
+| Junfei | Receipts on apply; clock skew in finality | Accepted: applied and final; `settle` measured on a monotonic clock from first observation, then the prefix is reread |
+| Junfei | Version skew | Accepted: the version is pinned at genesis; upgrade means a new room |
+| Junfei | Idempotency domain in the ledger | Accepted: one key, with kind, args and prev in the compared payload |
+| Junfei | `ReplicaLedger` needs signed receipts | Accepted: only storage primitives are reused; `ReplicaLedger` stays Native-only |
+
+| Sonnet (msg-64201), Junfei (msg-64203) | Room-wide `diverged` on edit is a DoS under open join; an erased envelope evades classification | Accepted: editing is disabled by provider configuration like deletion; edit metadata is checked before parsing, so any edited row after genesis makes the room `diverged` |
+| Owner, after merge | Share tokens were folded into invitations and declared unsupported on providers | Corrected: share tokens are a separate single-use mechanism, optionally restricted to one account. On providers the issuer's Client generates the token and posts only its hash. `issue_token` on invitations is retired. |
+
+**Go-ahead (b8ad5f3d).** Steps 1-2 started at c56307cb (#498, #499). Steps 3-6 are approved at b8ad5f3d with the agreement of Sonnet (msg-64201), Junfei (msg-64203), LH-lead121901 (msg-64204), and LuckySamoyed and Haowen through their folded findings. Feishu fold rooms stay off until a verified total order exists. Live provider runs stay gated by #483.

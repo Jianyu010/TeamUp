@@ -14,11 +14,26 @@ PACKAGES = {
 }
 
 
+def test_boundary_source_io_uses_utf8():
+    """Source scans and their fixtures must work even on non-UTF-8 hosts."""
+    tree = ast.parse(Path(__file__).read_bytes())
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr in {"read_text", "write_text"}:
+            assert any(
+                kw.arg == "encoding"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value == "utf-8"
+                for kw in call.keywords
+            ), call.lineno
+
+
 def imports(path, package_root):
     package = ".".join(
         (package_root.name, *path.parent.relative_to(package_root).parts)
     )
-    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -147,7 +162,7 @@ def test_harness_package_root_import_checks_the_named_module(tmp_path, monkeypat
     monkeypatch.setitem(PACKAGES, "teamup_harnesses", package)
     adapter = package / "example.py"
 
-    adapter.write_text("from teamup_client import wake_driver as wake\n")
+    adapter.write_text("from teamup_client import wake_driver as wake\n", encoding="utf-8")
     test_production_imports_follow_published_package_boundaries()
 
     for statement, forbidden in (
@@ -155,7 +170,7 @@ def test_harness_package_root_import_checks_the_named_module(tmp_path, monkeypat
         ("from teamup_client import *", "teamup_client.*"),
         ("import teamup_client", "teamup_client"),
     ):
-        adapter.write_text(statement + "\n")
+        adapter.write_text(statement + "\n", encoding="utf-8")
         with pytest.raises(AssertionError) as error:
             test_production_imports_follow_published_package_boundaries()
         assert repr(forbidden) in str(error.value)
@@ -167,7 +182,7 @@ def test_room_store_file_and_table_names_are_private():
     private_names = (".rooms.sqlite3", "room_scopes", "room_records", "room_commands")
     for path in directory.rglob("*.py"):
         if path != owner:
-            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     assert all(name not in node.value for name in private_names), (
                         path,
@@ -185,7 +200,7 @@ def test_maintenance_notice_sidecar_is_private_to_its_owner():
                 for imported in imports(path, directory)
             ), path
         else:
-            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     assert ".maintenance-notices.sqlite3" not in node.value, (path, node.lineno)
             if path.stem != "main":
@@ -217,7 +232,7 @@ def test_client_binding_and_queue_tables_belong_to_the_notice_store():
     for path in directory.rglob("*.py"):
         if path.stem == "_notices":
             continue
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert all(table not in node.value for table in tables), (path, node.lineno)
 
@@ -264,7 +279,7 @@ def test_group_only_providers_never_reach_the_coordinator():
     constructed = set()
     for path in directory.rglob("*.py"):
         relative = path.relative_to(directory)
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if not isinstance(node, ast.Call):
                 continue
             name = node.func.id if isinstance(node.func, ast.Name) else (
@@ -287,7 +302,7 @@ def test_group_only_providers_never_reach_the_coordinator():
 
 def test_inbox_workflow_does_not_decode_server_frames_or_routes():
     path = PACKAGES["teamup_client"] / "_inbox.py"
-    for node in ast.walk(ast.parse(path.read_text())):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             assert not node.value.startswith(("/inbox", "event:", "data:")), node.lineno
 
@@ -310,7 +325,7 @@ def test_native_authority_facades_preserve_module_definitions(module):
     original = import_module(f"teamup_core.{module}")
     facade = import_module(f"teamup_server.{module}")
     source = PACKAGES["teamup_core"] / f"{module}.py"
-    for node in ast.parse(source.read_text()).body:
+    for node in ast.parse(source.read_text(encoding="utf-8")).body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             name = node.name
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):

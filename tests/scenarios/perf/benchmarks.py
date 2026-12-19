@@ -183,7 +183,11 @@ async def np02_level(server, label, rate, seconds):
     limits = httpx.Limits(max_connections=60, max_keepalive_connections=60)
     clients = [
         httpx.AsyncClient(
-            base_url=server.url, verify=server.verify, limits=limits, timeout=30
+            base_url=server.url,
+            verify=server.verify,
+            limits=limits,
+            timeout=30,
+            trust_env=False,
         )
         for _ in members
     ]
@@ -357,6 +361,7 @@ async def np03(ws, quick, profile="nightly"):
         verify=server.verify,
         timeout=60,
         limits=httpx.Limits(max_connections=32),
+        trust_env=False,
     )
     auth = {
         w: {"Authorization": f"Bearer {m.token}"}
