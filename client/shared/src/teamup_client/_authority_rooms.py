@@ -110,11 +110,21 @@ def _command(core, actor, body, secure_private):
     _require(is_string(generation, 128))
     kind = body.get("kind")
     _require(isinstance(kind, str) and isinstance(body.get("parameters"), dict))
-    fields = body["parameters"].copy()
+    room = body.get("room_id")
+    if kind != "create_room":
+        room = _identifier(room)
+    params = command_parameters(kind, room, body["parameters"], secure_private)
+    return core.submit_room_command(
+        actor, operation, member, generation, kind, room, params
+    )
+
+
+def command_parameters(kind, room, parameters, secure_private):
+    """Validate locally submitted and authenticated historical commands alike."""
+    fields = parameters.copy()
     _privacy(fields, secure_private)
     if kind in {"invite", "revoke_invitation"} and not secure_private:
         raise ClientError("private_transport_unavailable", "No secure private path")
-    room = body.get("room_id")
     if kind == "create_room":
         _require(room is None)
         params = _room(fields)
@@ -138,9 +148,7 @@ def _command(core, actor, body, secure_private):
             membership = _membership(fields.pop("membership_id", None))
             params = _joined_command(kind, room, fields)
             params["membership_id"] = membership
-    return core.submit_room_command(
-        actor, operation, member, generation, kind, room, params
-    )
+    return params
 
 
 def _joined_command(kind, room, fields):
@@ -166,7 +174,7 @@ def _joined_command(kind, room, fields):
         epoch = fields.get("leadership_epoch")
         _require(POSITIVE(epoch))
         mode = fields.get("mode")
-        _require(mode in {"choose", "auto", "defer"})
+        _require(mode in ("choose", "auto", "defer"))
         _require(type(fields.get("leave", False)) is bool)
         target_member = fields.get("target_member_id")
         target_membership = fields.get("target_membership_id")
@@ -175,7 +183,7 @@ def _joined_command(kind, room, fields):
             _identifier(target_member)
             _membership(target_membership)
         else:
-            _require(target_member is None and target_membership is None)
+            _require(not fields.keys() & {"target_member_id", "target_membership_id"})
         return fields
     if kind == "confirm_room_leadership":
         _require(fields.keys() == {"leadership_epoch"})
