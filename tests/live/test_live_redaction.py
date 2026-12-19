@@ -15,6 +15,7 @@ import logging
 import os
 import secrets
 import stat
+import string
 import subprocess
 import sys
 import time
@@ -46,7 +47,9 @@ from tests.live._live_support import (
     instrumented,
     live_logger,
     machine_record,
+    redacted_logging,
     scrub_report,
+    scrub_text,
     utc_stamp,
 )
 
@@ -743,3 +746,82 @@ def test_a_skip_reason_is_scrubbed_and_keeps_its_tuple_shape(tmp_path):
     assert "1 skipped" in output
     assert REDACTED in output
     assert value not in output
+
+
+def _mixed(length):
+    """A random run that always holds an upper, a lower and a digit."""
+    alphabet = string.ascii_letters + string.digits
+    parts = [
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.digits),
+    ]
+    parts.extend(secrets.choice(alphabet) for _ in range(length - 3))
+    secrets.SystemRandom().shuffle(parts)
+    return "".join(parts)
+
+
+def underscore_sentinel(head=12, middle=8, tail=8):
+    """A token whose random part holds two underscores, and that random part.
+
+    The head is long enough for the Slack shape to match, and the part after
+    the first underscore stays under the 20-character floor of the entropy
+    shape, so a shape that cannot cross an underscore leaves a tail behind.
+    """
+    random_part = "_".join((_mixed(head), _mixed(middle), _mixed(tail)))
+    return "xo" + "x" + "b-" + random_part, random_part
+
+
+def surviving_windows(random_part, output, size=6):
+    """Every 6-character window of the random part still present in ``output``."""
+    return sorted(
+        {
+            random_part[index : index + size]
+            for index in range(len(random_part) - size + 1)
+            if random_part[index : index + size] in output
+        }
+    )
+
+
+def test_no_window_of_an_underscored_token_survives_any_redaction_path(tmp_path):
+    """No tail after an underscore survives, on any path that uses scrub_text.
+
+    The windows are taken from the random part only: the fixed prefix of the
+    shape may legitimately appear in a note. The positions covered are the
+    head, the middle, the tail after the first underscore and the tail after
+    the second underscore.
+    """
+    value, random_part = underscore_sentinel()
+    outputs = {}
+
+    outputs["scrub_text"] = scrub_text(f"echoed {value}")
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    logger = logging.getLogger("teamup.live.underscore")
+    logger.setLevel(logging.DEBUG)
+    logger.addHandler(handler)
+    try:
+        with redacted_logging():
+            logger.warning("probe %s", value)
+    finally:
+        logger.removeHandler(handler)
+    outputs["log record factory"] = stream.getvalue()
+
+    report = SimpleNamespace(
+        longrepr=f"assert {value!r} in 'nothing'",
+        longreprtext=f"assert {value!r} in 'nothing'",
+        sections=[("Captured stdout", f"printed {value}")],
+    )
+    scrub_report(report)
+    outputs["report scrub"] = f"{report.longrepr}\n{report.sections[0][1]}"
+
+    record = EvidenceWriter(tmp_path).build({"probe": value, "nested": [value]})
+    outputs["evidence writer"] = json.dumps(record, ensure_ascii=False, sort_keys=True)
+
+    for path, output in outputs.items():
+        assert value not in output, path
+        assert not surviving_windows(random_part, output), (
+            path,
+            surviving_windows(random_part, output),
+        )

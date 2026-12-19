@@ -89,7 +89,7 @@ def _shape(*parts):
     return re.compile("".join(parts))
 
 
-_SLACK_SHAPE = _shape("xo", "x", "[A-Za-z]-[A-Za-z0-9-]{10,}")
+_SLACK_SHAPE = _shape("xo", "x", "[A-Za-z]-[A-Za-z0-9_-]{10,}")
 _TENANT_SHAPE = _shape(r"\bt-", "[A-Za-z0-9_-]{16,}")
 _JWT_SHAPE = _shape(
     "ey",
