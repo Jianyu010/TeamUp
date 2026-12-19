@@ -1,6 +1,6 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft.** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft.** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63067; later results land in follow-up PRs. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
 Sources: the TeamUp Backend Design room from msg-62736 to msg-63067, and `docs/architecture/parity-evidence.md`. Main is `8302bc97` at the time of writing.
 
