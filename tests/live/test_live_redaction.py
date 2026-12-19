@@ -761,15 +761,31 @@ def _mixed(length):
     return "".join(parts)
 
 
-def underscore_sentinel(head=12, middle=8, tail=8):
-    """A token whose random part holds two underscores, and that random part.
+# Every shape in the module that carries a fixed literal prefix.
+PREFIXED_SHAPES = ("slack", "tenant", "jwt", "bearer")
 
-    The head is long enough for the Slack shape to match, and the part after
-    the first underscore stays under the 20-character floor of the entropy
-    shape, so a shape that cannot cross an underscore leaves a tail behind.
+
+def prefixed_sentinel(shape, head=16, middle=8, tail=8):
+    """A token behind one shape's fixed prefix, and its two-underscore random part.
+
+    The head satisfies the longest minimum of the four shapes, and the part
+    after the first underscore stays under the 20-character floor of the
+    entropy shape, so a shape that cannot cross an underscore leaves a tail
+    behind. The windows are always taken from the random part, never from a
+    prefix, which may legitimately appear in a note.
     """
     random_part = "_".join((_mixed(head), _mixed(middle), _mixed(tail)))
-    return "xo" + "x" + "b-" + random_part, random_part
+    if shape == "slack":
+        value = "xo" + "x" + "b-" + random_part
+    elif shape == "tenant":
+        value = "t-" + random_part
+    elif shape == "bearer":
+        value = "Bearer " + random_part
+    else:
+        # The random part is the last of the three segments, so a shape that
+        # stops at the underscore still matches and leaves a tail behind.
+        value = "ey" + "J" + _mixed(9) + "." + _mixed(9) + "." + random_part
+    return value, random_part
 
 
 def surviving_windows(random_part, output, size=6):
@@ -783,7 +799,10 @@ def surviving_windows(random_part, output, size=6):
     )
 
 
-def test_no_window_of_an_underscored_token_survives_any_redaction_path(tmp_path):
+@pytest.mark.parametrize("shape", PREFIXED_SHAPES)
+def test_no_window_of_an_underscored_token_survives_any_redaction_path(
+    tmp_path, shape
+):
     """No tail after an underscore survives, on any path that uses scrub_text.
 
     The windows are taken from the random part only: the fixed prefix of the
@@ -791,7 +810,7 @@ def test_no_window_of_an_underscored_token_survives_any_redaction_path(tmp_path)
     head, the middle, the tail after the first underscore and the tail after
     the second underscore.
     """
-    value, random_part = underscore_sentinel()
+    value, random_part = prefixed_sentinel(shape)
     outputs = {}
 
     outputs["scrub_text"] = scrub_text(f"echoed {value}")
@@ -820,8 +839,9 @@ def test_no_window_of_an_underscored_token_survives_any_redaction_path(tmp_path)
     outputs["evidence writer"] = json.dumps(record, ensure_ascii=False, sort_keys=True)
 
     for path, output in outputs.items():
-        assert value not in output, path
+        assert value not in output, (shape, path)
         assert not surviving_windows(random_part, output), (
+            shape,
             path,
             surviving_windows(random_part, output),
         )
