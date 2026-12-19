@@ -2,41 +2,16 @@
 
 import asyncio
 import json
-import subprocess
-import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import httpx
 import pytest
 
-from tests._env import minimal_env
-from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import tool
 
 from ._native_peers import needs_polled_successor, room_peers
-
-
-async def native_endpoint(developer):
-    # Request a private endpoint using the owner CLI of the already running Client.
-    result = await asyncio.to_thread(
-        subprocess.run,
-        [
-            sys.executable,
-            "-m",
-            "teamup_client.main",
-            "console-endpoint",
-            "--config",
-            str(developer.config_path),
-        ],
-        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=15,
-        cwd=ROOT,
-    )
-    return result.stdout.splitlines()[0]
+from .private_release_helpers import native_endpoint
 
 
 @asynccontextmanager

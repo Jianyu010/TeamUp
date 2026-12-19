@@ -1,6 +1,7 @@
 """Exercise participant-only reads and private rooms with real stdio MCP peers."""
 
 import asyncio
+from uuid import uuid4
 
 import pytest
 
@@ -11,6 +12,7 @@ from .private_release_helpers import (
     private_room,
     public_baseline,
     register,
+    share_console,
     tool,
 )
 
@@ -18,7 +20,7 @@ from .private_release_helpers import (
 async def exchange(provider):
     async with peers_for(provider) as peers:
         lead, peer = peers.a, peers.b
-        await register(lead, "Lead")
+        actor = await register(lead, "Lead")
         other = await register(peer, "Reader")
         if provider != "native":
             before = await public_baseline(peers)
@@ -47,6 +49,8 @@ async def exchange(provider):
         history = await tool(peer, "read_messages", room_id=room)
         assert [m["text"] for m in history["messages"]].count("Private") == 1
         if provider != "native":
+            guest = await register(peers.c, "Guest")
+            await shares(peers, room, actor, other, guest)
             assert peers.wire.requests == before
             peers.kill()
             await peers.process.wait()
@@ -115,3 +119,49 @@ def test_v1(provider, case):
 @pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
 def test_negative(provider, case):
     asyncio.run(forbidden(provider))
+
+
+async def shares(peers, room, lead, other, guest):
+    async with share_console(peers, room) as request:
+
+        async def issue():
+            result = await request(lead, body={"client_request_id": str(uuid4())})
+            assert result["state"] == "ready"
+            return result
+
+        async def claim(member, share):
+            return (
+                await request(member, "/redeem", {"share_token": share["share_token"]})
+            )["state"]
+
+        old = await issue()
+        members = (await tool(peers.a, "list_room_members", room_id=room))["members"]
+        membership = next(
+            m["membership_id"] for m in members if m["member_id"] == other
+        )
+        await tool(
+            peers.a,
+            "remove_room_member",
+            room_id=room,
+            member_id=other,
+            membership_id=membership,
+        )
+        assert await claim(other, old) == "forbidden"
+        assert await claim(guest, old) == "forbidden"
+        race = await issue()
+        listing = await request(lead)
+        assert {item["share_id"] for item in listing["shares"]} == {
+            race["share_id"],
+            old["share_id"],
+        }
+        assert all("share_token" not in item for item in listing["shares"])
+        revoked, claimed = await asyncio.gather(
+            request(lead, "/revoke", {"share_id": race["share_id"]}),
+            claim(guest, race),
+        )
+        assert (revoked["state"], claimed) in {
+            ("ready", "forbidden"),
+            ("conflict", "ready"),
+        }
+        if claimed != "ready":
+            assert await claim(guest, await issue()) == "ready"

@@ -135,6 +135,16 @@ Paths below are relative to `tests/contract/backend_parity/`. These are required
 | feishu | migration | `test_release_migration.py::test_v1[feishu-migration]` | `test_release_migration.py::test_negative[feishu-migration]` |
 | feishu | crash_recovery | `test_release_crash_recovery.py::test_v1[feishu-crash_recovery]` | `test_release_crash_recovery.py::test_negative[feishu-crash_recovery]` |
 
+For private-room shares, `private_denied` checks all four Console requests with
+the private path disabled. The designated `secure_private` positive node must
+also witness all four core methods, a revoke versus claim race and the account
+fence after removal. These requests must leave the public provider trace unchanged.
+
+When private operations are disabled, the Native Console hides every session.
+Its denial case uses a well-formed unavailable session. Designated public-only
+profiles use a real approved session. Both must refuse valid share requests
+before dispatch without disclosing the identity's existence.
+
 ## Fixture isolation gate
 
 `tests/contract/test_fixture_isolation.py` is a required gate for every change to a shared fixture. It runs the shared DSH, Codex, Claude and Antigravity fixture paths with harness identity and delivery variables deliberately set in the parent environment, and asserts that no spawned process inherits them, that each test Client constructs only its expected driver kinds, and that offline recorders standing in for each sidecar receive nothing. It is fixture evidence about isolation, not provider evidence, and it is not one of the 48 transport or 24 collaboration cells.

@@ -55,3 +55,17 @@ def test_wrong_adapter_and_unrelated_rejection_are_insufficient():
             "test_negative",
             labels | {"member_identity_changed"},
         )
+
+
+def test_designated_private_shares_require_all_four_core_methods():
+    calls = {
+        "create_room_share",
+        "list_room_shares",
+        "revoke_room_share",
+        "redeem_room_share",
+    }
+    labels = {"core", "coordinator", "slack", "projection"} | calls
+    _validate("slack", "secure_private", "test_v1", labels)
+    for call in calls:
+        with pytest.raises(AssertionError, match="Missing production execution"):
+            _validate("slack", "secure_private", "test_v1", labels - {call})
