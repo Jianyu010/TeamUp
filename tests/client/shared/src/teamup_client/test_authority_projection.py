@@ -10,6 +10,11 @@ from teamup_client.communication import Change, Page, ProviderError
 from teamup_core import Collaboration
 
 
+def brief(status):
+    """The three fields the older assertions compare; status() now carries evidence."""
+    return {key: status[key] for key in ("state", "cursor", "pending")}
+
+
 class Wire:
     author_id = "bot"
     rejection = None
@@ -90,7 +95,7 @@ def test_recover_only_from_exact_authenticated_observation(profile):
     first, second = send("first"), send("second")
     wire.uncertain = True
     p = start()
-    assert asyncio.run(p.flush()) == {
+    assert brief(asyncio.run(p.flush())) == {
         "state": "uncertain",
         "cursor": 0,
         "pending": first,
@@ -111,7 +116,7 @@ def test_recover_only_from_exact_authenticated_observation(profile):
     assert len(wire.posts) == 1
     wire.offline = False
     wire.events = [actual, actual]
-    assert asyncio.run(p.flush()) == {
+    assert brief(asyncio.run(p.flush())) == {
         "state": "ready",
         "cursor": second,
         "pending": None,
@@ -149,23 +154,32 @@ def test_foreign_or_conflicting_marker_fences_even_after_restart(profile, old, n
 def test_owner_resolution_and_definite_failure(profile):
     wire, start, send, *_ = profile
     first, second = send("one"), send("two")
+
+    # Unknown by default: a generic send failure keeps the fence and never retries.
     p = start()
     wire.rejection = "not_sent"
-    assert asyncio.run(p.flush()) == {
-        "state": "unavailable",
+    assert brief(asyncio.run(p.flush())) == {
+        "state": "uncertain",
         "cursor": 0,
-        "pending": None,
+        "pending": first,
     }
-    wire.rejection = None
-    wire.uncertain = True
-    asyncio.run(p.flush())
+    assert not wire.posts
     with pytest.raises(ValueError):
         p.abandon(second)
     assert p.abandon(first)["cursor"] == first
-    wire.uncertain = False
+    p.close()
+
+    # Synthetic declaration only: this adapter proves the provider did not accept it.
+    wire.definite_non_acceptance = frozenset({"not_sent"})
+    p = start()
+    wire.rejection = "not_sent"
+    status = asyncio.run(p.flush())
+    assert status["pending"] is None and status["cursor"] == first
+    assert not wire.posts
+    wire.rejection = None
     wire.events.clear()
     assert asyncio.run(p.flush())["cursor"] == second
-    assert len(wire.posts) == 2
+    assert len(wire.posts) == 1
     p.close()
 
 
@@ -256,10 +270,10 @@ def test_projection_recovers_after_process_exit(profile, checkpoint, tmp_path):
     try:
         status = asyncio.run(p.flush())
         if checkpoint == "before_post":
-            assert status == {"state": "uncertain", "pending": message_id, "cursor": 0}
+            assert brief(status) == {"state": "uncertain", "pending": message_id, "cursor": 0}
             assert not wire.posts
         else:
-            assert status == {"state": "ready", "pending": None, "cursor": message_id}
+            assert brief(status) == {"state": "ready", "pending": None, "cursor": message_id}
             assert int(published.exists()) + len(wire.posts) == 1
     finally:
         p.close()
@@ -303,7 +317,7 @@ def test_rejected_copies_are_audited_without_stalling_public_sends(profile):
     second = core.send_message(token, room, "big", "x" * 3000)["message_id"]
     p = start()
     try:
-        assert asyncio.run(p.flush()) == {
+        assert brief(asyncio.run(p.flush())) == {
             "state": "ready",
             "cursor": second,
             "pending": None,
