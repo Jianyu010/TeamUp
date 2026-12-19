@@ -41,6 +41,11 @@ def _reference(change: Change) -> str:
     return ref if isinstance(ref, str) else str(ref)
 
 
+def _digest(parsed: re.Match[str]) -> str:
+    """The content of a row, as the stable digest that detects an edit."""
+    return sha256("\n".join(parsed.groups()).encode()).hexdigest()
+
+
 class _Refusal(ProviderError):
     """A history refusal that carries the anomalous reference it must record."""
 
@@ -74,7 +79,7 @@ class Mailbox:
                 seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, body TEXT
             );
             CREATE TABLE IF NOT EXISTS timeline (
-                seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, targets TEXT, body TEXT
+                seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, targets TEXT, body TEXT, digest TEXT
             );
             CREATE TABLE IF NOT EXISTS delivered_mentions (
                 target TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(target,seq)
@@ -100,6 +105,14 @@ class Mailbox:
                 ref TEXT PRIMARY KEY, count INTEGER NOT NULL
             );
         """)
+        # A mailbox created before the last-seen content digest keeps its rows.
+        # The column is added in place, and a missing digest seeds from the
+        # stored content, so an upgrade cannot double-count an edit.
+        if "digest" not in {
+            row[1] for row in self.db.execute("PRAGMA table_info(timeline)")
+        }:
+            self.db.execute("ALTER TABLE timeline ADD COLUMN digest TEXT")
+            self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -172,14 +185,20 @@ class Mailbox:
         row = self.db.execute("SELECT declared FROM history_order").fetchone()
         return row[0] if row and row[0] in _EVIDENCE else "none"
 
+    def _refusal(self) -> tuple[str, str | None] | None:
+        row = self.db.execute("SELECT code,ref FROM history_refusal").fetchone()
+        return (row[0], row[1]) if row else None
+
     def _declare(self, declared: str) -> None:
+        """Record the declared evidence of the applied page.
+
+        The caller owns the transaction, so a refused page rolls the recorded
+        declaration back with the page.
+        """
         row = self.db.execute("SELECT declared FROM history_order").fetchone()
         if row and row[0] == declared:
             return
-        with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO history_order VALUES(1,?)", (declared,)
-            )
+        self.db.execute("INSERT OR REPLACE INTO history_order VALUES(1,?)", (declared,))
 
     def _window(self, first_page_rows: int) -> int:
         """The adapter-declared lookback window, defaulting to one provider page."""
@@ -344,25 +363,34 @@ class Mailbox:
             ref = row.ref
             parsed = _HEADER.fullmatch(change.text)
             stored = self.db.execute(
-                "SELECT author,label,targets,body FROM timeline WHERE ref=?", (ref,)
+                "SELECT author,label,targets,body,digest FROM timeline WHERE ref=?",
+                (ref,),
             ).fetchone()
             if stored is not None:
                 # The first stored row wins. A different author is an anomaly; a
                 # different body is an edit that keeps the stored content.
                 if stored[0] != change.author:
                     raise _Refusal("duplicate_reference", ref)
-                if parsed and change.author and stored[1:] != tuple(parsed.groups()):
-                    self.db.execute(
-                        "INSERT INTO history_edits(ref,count) VALUES(?,1) "
-                        "ON CONFLICT(ref) DO UPDATE SET count=count+1",
-                        (ref,),
-                    )
+                if parsed and change.author and stored[1:4] != tuple(parsed.groups()):
+                    # Only a transition of the last-seen content counts, so a
+                    # rescan of the same edit never inflates the counter.
+                    digest = _digest(parsed)
+                    if stored[4] != digest:
+                        self.db.execute(
+                            "UPDATE timeline SET digest=? WHERE ref=?", (digest, ref)
+                        )
+                        self.db.execute(
+                            "INSERT INTO history_edits(ref,count) VALUES(?,1) "
+                            "ON CONFLICT(ref) DO UPDATE SET count=count+1",
+                            (ref,),
+                        )
                 continue
             if not (parsed and change.author):
                 continue
             self.db.execute(
-                "INSERT INTO timeline(ref,author,label,targets,body) VALUES(?,?,?,?,?)",
-                (ref, change.author, parsed[1], parsed[2], parsed[3]),
+                "INSERT INTO timeline(ref,author,label,targets,body,digest) "
+                "VALUES(?,?,?,?,?,?)",
+                (ref, change.author, parsed[1], parsed[2], parsed[3], _digest(parsed)),
             )
             if self.agent in parsed[2].split(","):
                 self.db.execute(
@@ -378,10 +406,14 @@ class Mailbox:
         """Store the refusal state in its own transaction, after the rollback."""
         if error.code not in _REFUSALS:
             return
+        previous = self.db.execute("SELECT time FROM history_refusal").fetchone()
+        # A fresh refusal is always strictly newer, so a failed re-baseline
+        # cannot look like the state it replaced.
+        now = max(time_ns() // 1000, (previous[0] + 1) if previous else 0)
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO history_refusal VALUES(1,?,?,?)",
-                (error.code, getattr(error, "reference", None), time_ns() // 1000),
+                (error.code, getattr(error, "reference", None), now),
             )
 
     def _gate(self) -> asyncio.Lock:
@@ -407,10 +439,15 @@ class Mailbox:
                     raise ProviderError("concurrent_read")
                 continue
             try:
+                refusal = self._refusal()
+                if refusal is not None:
+                    # Nothing auto-rebaselines: only the owner's single explicit
+                    # action clears the stored refusal, so a sync raises it
+                    # before any provider read.
+                    raise ProviderError(refusal[0])
                 boundary = self._head()
                 try:
                     rows, boundary_at, declared = await self._scan(boundary)
-                    self._declare(declared)
                     head, insert = self._plan(rows, boundary, boundary_at, declared)
                     if not insert and (head is None or head == boundary):
                         return
@@ -418,6 +455,9 @@ class Mailbox:
                         self.db.execute("BEGIN IMMEDIATE")
                         if self._head() != boundary:
                             raise ProviderError("concurrent_read")
+                        # Inside the page transaction, so a refused page leaves
+                        # the recorded declaration unchanged.
+                        self._declare(declared)
                         self._write(insert, head, boundary)
                 except ProviderError as error:
                     self._record(error)
@@ -452,6 +492,7 @@ class Mailbox:
                 self.db.execute("BEGIN IMMEDIATE")
                 if self._head() != boundary:
                     raise ProviderError("concurrent_read")
+                self._declare(order)
                 self._write(insert, newest.ref, boundary)
                 self.db.execute(
                     "INSERT OR REPLACE INTO history_skipped VALUES(1,?,?,?)",
@@ -497,14 +538,17 @@ class Mailbox:
         skipped = self.db.execute(
             "SELECT from_ref,to_ref,time FROM history_skipped"
         ).fetchone()
+        state = None
+        if refusal is not None:
+            state = {"code": refusal[0], "reference": refusal[1], "time": refusal[2]}
+            if refusal[0] == "invalid_page" and refusal[1]:
+                # A malformed row is an adapter defect, not an anomaly, so it
+                # has no re-baseline exit before the adapter is fixed.
+                state["requires"] = "adapter_fix"
         return {
             "ordering": "unsupported" if declared == "none" else declared,
             "head": self._head(),
-            "refusal": (
-                None
-                if refusal is None
-                else {"code": refusal[0], "reference": refusal[1], "time": refusal[2]}
-            ),
+            "refusal": state,
             "acknowledged": [
                 row[0]
                 for row in self.db.execute("SELECT ref FROM history_acknowledged")

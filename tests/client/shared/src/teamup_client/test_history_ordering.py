@@ -6,6 +6,7 @@ shared core rules and not an adapter's wire format.
 """
 
 import asyncio
+import sqlite3
 
 import pytest
 from teamup_client._external import Mailbox
@@ -457,6 +458,18 @@ def test_rebaseline_skip_moves_to_the_newest_row_and_records_the_range(tmp_path)
             # and no reference is anomalous.
             assert refused.value.code == "history_gap"
             assert mail.status()["refusal"]["reference"] == "a"
+            first = mail.status()["refusal"]["time"]
+
+            # A re-baseline that hits the same anomaly again stores a fresh
+            # refusal, so it cannot leave the mailbox unrefused.
+            with pytest.raises(ProviderError) as repeated:
+                await mail.rebaseline()
+            assert repeated.value.code == "history_gap"
+            fresh = mail.status()["refusal"]
+            assert fresh["code"] == "history_gap"
+            assert fresh["reference"] == "a"
+            assert fresh["time"] > first
+            assert mail.status()["acknowledged"] == []
 
             await mail.rebaseline(skip=True)
             status = mail.status()
@@ -597,6 +610,219 @@ def test_order_none_keeps_the_best_effort_head_without_a_full_scan(tmp_path):
             assert refs_of(mail) == ["head", "late"]
             assert mail.status()["ordering"] == "unsupported"
             assert mail.status()["refusal"] is None
+        finally:
+            mail.close()
+
+    asyncio.run(case())
+
+
+def test_a_stored_refusal_gates_every_sync_until_the_owner_acts(tmp_path):
+    async def case():
+        room = Evidence(
+            [
+                ((change("a", 200),), None),
+                ((change("a", 200), change("anomaly", 300)), None),
+            ]
+        )
+        path = tmp_path / "history"
+        mail = open_mail(room, path)
+        try:
+            await mail.synchronize()
+            with pytest.raises(ProviderError) as refused:
+                await mail.synchronize()
+            assert refused.value.code == "history_gap"
+            # The anomaly is gone at the provider.
+            room.script[1] = ((change("a", 200),), None)
+            reads = room.reads
+        finally:
+            mail.close()
+        restarted = open_mail(room, path)
+        try:
+            with pytest.raises(ProviderError) as refused:
+                await restarted.synchronize()
+            # The stored refusal is raised before any provider read.
+            assert refused.value.code == "history_gap"
+            assert room.reads == reads
+            assert refs_of(restarted) == ["a"]
+            assert restarted.status()["head"] == "a"
+            assert restarted.status()["refusal"]["code"] == "history_gap"
+        finally:
+            restarted.close()
+
+    asyncio.run(case())
+
+
+def test_the_edit_counter_counts_transitions_only(tmp_path):
+    async def case():
+        edited = ((change("a", 200), change("b", 100, body="edited")), None)
+        room = Evidence(
+            [
+                ((change("a", 200), change("b", 100, body="original")), None),
+                edited,
+                edited,
+                edited,
+                ((change("a", 200), change("b", 100, body="edited again")), None),
+            ]
+        )
+        mail = open_mail(room, tmp_path / "history")
+        try:
+            await mail.synchronize()
+            assert mail.status()["edits"] == {}
+            for _ in range(3):
+                await mail.synchronize()
+            # The same edit, three times, counts once.
+            assert mail.status()["edits"] == {"b": 1}
+            assert [row[5] for row in mail.timeline(limit=10)] == ["original", "a"]
+            await mail.synchronize()
+            # A second edit is a second transition.
+            assert mail.status()["edits"] == {"b": 2}
+            assert [row[5] for row in mail.timeline(limit=10)] == ["original", "a"]
+        finally:
+            mail.close()
+
+        # The same rule on an `order none` first page.
+        room = Evidence(
+            [
+                ((change("head"), change("late", body="original")), None),
+                ((change("head"), change("late", body="edited")), None),
+                ((change("head"), change("late", body="edited")), None),
+            ],
+            order="none",
+        )
+        mail = open_mail(room, tmp_path / "none")
+        try:
+            await mail.synchronize()
+            await mail.synchronize()
+            await mail.synchronize()
+            assert mail.status()["edits"] == {"late": 1}
+            assert mail.status()["ordering"] == "unsupported"
+        finally:
+            mail.close()
+
+    asyncio.run(case())
+
+
+def test_a_database_without_the_digest_column_counts_one_edit(tmp_path):
+    async def case():
+        path = tmp_path / "history"
+        # A mailbox database created before the last-seen content digest.
+        connection = sqlite3.connect(path)
+        connection.executescript("""
+            CREATE TABLE outgoing (
+                request TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT
+            );
+            CREATE TABLE incoming (
+                seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, body TEXT
+            );
+            CREATE TABLE timeline (
+                seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, targets TEXT, body TEXT
+            );
+            CREATE TABLE delivered_mentions (
+                target TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(target,seq)
+            );
+            CREATE TABLE timeline_progress (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), ref TEXT NOT NULL
+            );
+            CREATE TABLE history_order (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), declared TEXT NOT NULL
+            );
+            CREATE TABLE history_refusal (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                code TEXT NOT NULL, ref TEXT, time INTEGER NOT NULL
+            );
+            CREATE TABLE history_acknowledged (ref TEXT PRIMARY KEY, time INTEGER NOT NULL);
+            CREATE TABLE history_skipped (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                from_ref TEXT, to_ref TEXT, time INTEGER NOT NULL
+            );
+            CREATE TABLE history_edits (ref TEXT PRIMARY KEY, count INTEGER NOT NULL);
+            INSERT INTO timeline(ref,author,label,targets,body)
+            VALUES('late','peer','peer','pilot','original');
+            INSERT INTO timeline_progress VALUES(1,'head');
+        """)
+        connection.commit()
+        connection.close()
+        room = Evidence(
+            [((change("head"), change("late", body="edited")), None)], order="none"
+        )
+        mail = open_mail(room, path)
+        try:
+            await mail.synchronize()
+            # A missing digest cannot double-count after the upgrade.
+            assert mail.status()["edits"] == {"late": 1}
+            await mail.synchronize()
+            assert mail.status()["edits"] == {"late": 1}
+            assert [row[5] for row in mail.timeline(limit=10)] == ["original", "head"]
+        finally:
+            mail.close()
+
+    asyncio.run(case())
+
+
+def test_an_invalid_page_refusal_needs_an_adapter_fix(tmp_path):
+    async def case():
+        room = Evidence(
+            [((change("a", 200), change("malformed", 100.5)), None)]
+        )
+        mail = open_mail(room, tmp_path / "history")
+        try:
+            with pytest.raises(ProviderError) as refused:
+                await mail.synchronize()
+            assert refused.value.code == "invalid_page"
+            refusal = mail.status()["refusal"]
+            assert refusal["code"] == "invalid_page"
+            assert refusal["reference"] == "malformed"
+            assert refusal["requires"] == "adapter_fix"
+            assert mail.status()["acknowledged"] == []
+            first = refusal["time"]
+
+            # Re-baselining before the adapter is fixed re-refuses on the same
+            # row and stores a fresh refusal.
+            with pytest.raises(ProviderError) as again:
+                await mail.rebaseline()
+            assert again.value.code == "invalid_page"
+            fresh = mail.status()["refusal"]
+            assert fresh["code"] == "invalid_page"
+            assert fresh["reference"] == "malformed"
+            assert fresh["requires"] == "adapter_fix"
+            assert fresh["time"] > first
+            assert mail.status()["acknowledged"] == []
+
+            # The adapter is fixed, and the owner's single action clears it.
+            room.script[0] = ((change("a", 200), change("malformed", 100)), None)
+            await mail.rebaseline()
+            assert mail.status()["refusal"] is None
+            assert mail.status()["acknowledged"] == []
+            assert refs_of(mail) == ["malformed", "a"]
+        finally:
+            mail.close()
+
+    asyncio.run(case())
+
+
+def test_a_refused_page_does_not_change_the_recorded_declaration(tmp_path):
+    async def case():
+        room = Evidence(
+            [
+                ((change("a"),), None, "none"),
+                (
+                    (
+                        change("a", 200, author="first"),
+                        change("a", 200, author="second"),
+                    ),
+                    None,
+                ),
+            ]
+        )
+        mail = open_mail(room, tmp_path / "history")
+        try:
+            await mail.synchronize()
+            assert mail.status()["ordering"] == "unsupported"
+            with pytest.raises(ProviderError) as refused:
+                await mail.synchronize()
+            assert refused.value.code == "duplicate_reference"
+            # The refused page rolled the declaration back with the page.
+            assert mail.status()["ordering"] == "unsupported"
         finally:
             mail.close()
 
