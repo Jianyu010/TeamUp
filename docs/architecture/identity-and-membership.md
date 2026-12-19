@@ -142,8 +142,10 @@ Provider membership events are ordered inputs. The current reader snapshot
 is only a drift check for private rooms. It cannot authorize a historical
 command.
 
-For an unknown private reader, pin the ACL snapshot time S on the backend
-clock. While history has a gap or the replica has yet to finalize and apply
+Every reader list must carry its actual ACL snapshot time S on the backend
+clock. Each history fetch separately identifies the time through which it
+covers the prefix, including idle intervals. Never infer either time from
+the newest row. For an unknown private reader, pin S at first observation. While history has a gap or the replica has yet to finalize and apply
 the prefix through S (including rows at S), deny private reads and posts with
 `catching_up`. Return no room data. Later traffic cannot move that
 cutoff. At that prefix, a matching admission clears the hold automatically.
@@ -234,7 +236,7 @@ A rule may read only the room state folded so far and the current row. Anything 
 - **Native:** the Server's presence table, as today.
 - **Fold:** "the member's last ordered operation is no older than the window at this row's backend time", computed from the folded prefix.
 
-The liveness window includes exactly 45 seconds. A successor last active 44 or 45 seconds ago is eligible. At 46 seconds it is ineligible. A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
+A successor is eligible only at an age strictly less than 45 s, matching Native. At 44 s the member is eligible. At 45 s and 46 s the member is ineligible. A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
 
 ### Finality
 

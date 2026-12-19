@@ -38,6 +38,8 @@ skips bearer authentication for the Client fold driver only. The driver
 derives a member ID from the authenticated history sender and member key.
 The entry requires a dedicated fold database and an active transaction.
 It shares the internal member-scoped dispatch with Native after Native
-resolves the bearer. No Server, Gateway, MCP or IPC route may reference it.
+resolves the bearer. An internal resolved member belongs only to its current
+transaction. Empty bearers never resolve a member. Native login refuses an
+empty password digest. No Server, Gateway, MCP or IPC route may reference it.
 The boundary test restricts all callers outside the core to the fold driver.
 See [fold storage](../architecture/identity-and-membership.md#fold-driver-and-storage).
