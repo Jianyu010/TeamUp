@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import re
 import sqlite3
 import time
@@ -847,6 +848,9 @@ class DeliveryManager:
             since = None
         elif since is None:
             since = self._clock()
+            logging.getLogger(__name__).info(
+                "Wake blocked kind=%s age_seconds=0 reason=awaiting_terminal_evidence", slot.kind
+            )
         if since != slot.unresolved_since:
             self._notices.note_dispatch_wait(dispatch_key, slot, since)
         return True
@@ -1031,6 +1035,24 @@ class DeliveryManager:
             target.scope,
             target.binding_epoch,
         )
+        if status == "interrupted_control":
+            age = 0 if slot.unresolved_since is None else self._clock() - slot.unresolved_since
+            if (
+                not retract and not different_binding and slot.kind == "control"
+                and slot.submission_id and slot.control_digest
+                and (slot.notice_read or (
+                    age >= WAKE_UNCONFIRMED_SECONDS
+                    and self._notices.is_check_in(slot.scope, slot.event_id)
+                ))
+                and self._can_submit(target)
+            ):
+                await self._finish_slot(target, slot, "submitted")
+                logging.getLogger(__name__).info(
+                    "Wake recovered kind=control age_seconds=%d reason=%s",
+                    max(0, age), "read_interrupted" if slot.notice_read else "superseded_check_in",
+                )
+                return False
+            return self._keep_dispatch_slot(target.lease.dispatch_key, slot)
         if status == "retracted" or (different_binding and status == "failed_turn"):
             await self._finish_slot(target, slot, "waiting")
             return False
