@@ -3,6 +3,7 @@
 from ._command_journal import CommandJournal, JournalEntry, JournalError
 from .collaboration import Collaboration, CollaborationError
 from .liveness import LivenessPolicy
+from .presence import Presence
 
 __all__ = [
     "Collaboration",
@@ -11,4 +12,5 @@ __all__ = [
     "JournalEntry",
     "JournalError",
     "LivenessPolicy",
+    "Presence",
 ]

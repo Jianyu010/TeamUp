@@ -134,6 +134,10 @@ class BindingManager:
         signed_in_console: bool = False,
     ):
         self.server_url = config.server_url
+        self.secure_private = (
+            getattr(config, "secure_private", True) is True
+            and getattr(upstream, "public_rooms_only", False) is not True
+        )
         self._signed_in_console = signed_in_console and config.account_token is not None
         self.account_token = config.account_token
         self._account_verification = asyncio.Lock()
@@ -1123,6 +1127,8 @@ class BindingManager:
 
     def dm_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         sender = notice.get("sender_member_id")
+        if not self.secure_private:
+            return False
         if notice.get("kind") != "dm" or not isinstance(sender, str) or not is_uuid(sender):
             return False
         session = self.sessions.get(identity)
@@ -1420,7 +1426,7 @@ class BindingManager:
                 account_members = listing["members"]
                 account_members_status = "ready"
         private_status = {}
-        if bound_member is None:
+        if bound_member is None or not self.secure_private:
             require_snapshot()
         else:
             require_recipient(bound_member)

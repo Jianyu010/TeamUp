@@ -40,6 +40,7 @@ def notice(event):
 
 
 class BindingView:
+    secure_private = True
     def __init__(self):
         self.target = WakeTarget(
             IDENTITY,

@@ -35,10 +35,10 @@ def allowed_core_import(package, path, imported):
         relative = path.relative_to(PACKAGES[package])
         return "providers" not in relative.parts and imported in {
             "teamup_core.Collaboration", "teamup_core.CollaborationError",
-            "teamup_core.LivenessPolicy",
+            "teamup_core.LivenessPolicy", "teamup_core.Presence", "teamup_core.JournalError",
         }
     if package == "teamup_server" and path.parent == PACKAGES[package] and path.stem in {
-        "collaboration", "liveness", "ops_metrics", "reconciliation_ledger",
+        "collaboration", "liveness", "ops_metrics", "reconciliation_ledger", "presence",
     }:
         facade = f"teamup_core.{path.stem}"
         if imported == facade:

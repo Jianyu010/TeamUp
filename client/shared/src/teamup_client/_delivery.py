@@ -471,11 +471,12 @@ class DeliveryManager:
         notices outside it are withheld, not returned and not marked read.
         """
         target = self._target(session)
+        opts = {} if self._bindings.secure_private else {"include_dms": False}
         if rooms is None:
-            notices = self._notices.page(target.scope, after, limit, arrivals=arrivals)
+            notices = self._notices.page(target.scope, after, limit, arrivals=arrivals, **opts)
         else:
             # Filtered in the store query, so excluded notices never crowd out allowed ones.
-            notices = self._notices.page(target.scope, after, limit, rooms=rooms, arrivals=arrivals)
+            notices = self._notices.page(target.scope, after, limit, rooms=rooms, arrivals=arrivals, **opts)
             if notices:
                 # Withheld notices the reader's cursor now passes stay readable later.
                 self._notices.withhold_outside(
@@ -521,7 +522,7 @@ class DeliveryManager:
 
     def unread_status(self, scope: str, arrivals=()) -> dict:
         counts = {"unread_mentions": self._notices.unread(scope)}
-        if dms := self._notices.unread_dms(scope):
+        if self._bindings.secure_private and (dms := self._notices.unread_dms(scope)):
             counts["unread_dms"] = dms
         if departures := self._notices.unread_departures(scope):
             counts["unread_room_departures"] = departures
