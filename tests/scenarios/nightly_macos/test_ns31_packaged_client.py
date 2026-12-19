@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._env import minimal_env
 from tests.scenarios._release_fixtures import release_entry, release_feed
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._ssh_fixture import SSHFixture
@@ -137,6 +138,7 @@ def stop_test_client(profile, runtime):
     pid = int(pidfile.read_text())
     process = subprocess.run(
         ["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)],
+        env=minimal_env(),
         capture_output=True,
         text=True,
         check=False,

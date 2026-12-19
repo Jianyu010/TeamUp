@@ -56,6 +56,25 @@ def test_native_facade_reexports_the_shared_authority():
     assert native.CollaborationError is CollaborationError
 
 
+def test_no_fixture_passes_the_ambient_environment():
+    """Every test process gets an explicit environment from tests/_env.py."""
+    patterns = (
+        "env=" + "os.environ",
+        "**" + "os.environ",
+        "dict(" + "os.environ)",
+        "os.environ" + " |",
+        "os.environ" + ".copy(",
+    )
+    offenders = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path == ROOT / "tests/_env.py":
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if any(pattern in line for pattern in patterns):
+                offenders.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+    assert not offenders, "build environments with tests/_env.py:\n" + "\n".join(offenders)
+
+
 def test_core_imports_require_public_host_boundaries():
     client = PACKAGES["teamup_client"]
     facade = PACKAGES["teamup_server"] / "collaboration.py"
@@ -303,3 +322,88 @@ def test_native_authority_facades_preserve_module_definitions(module):
         if not name.startswith("_"):
             assert name in facade.__all__
             assert getattr(facade, name) is getattr(original, name)
+
+
+SUBPROCESS_CALLS = frozenset({"Popen", "run", "call", "check_call", "check_output"})
+ASYNC_SPAWNS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+OS_EXECS = frozenset({"execvpe", "execvp", "execve"})
+
+
+def _spawn_name(node):
+    """The spawn function a call invokes, or None when it starts no process."""
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        base = func.value.id if isinstance(func.value, ast.Name) else None
+        if base == "subprocess" and func.attr in SUBPROCESS_CALLS:
+            return f"subprocess.{func.attr}"
+        if base == "asyncio" and func.attr in ASYNC_SPAWNS:
+            return f"asyncio.{func.attr}"
+        if base == "os" and func.attr in OS_EXECS:
+            return f"os.{func.attr}"
+        return None
+    if isinstance(func, ast.Name) and (
+        func.id == "StdioServerParameters" or func.id in ASYNC_SPAWNS
+    ):
+        return func.id
+    return None
+
+
+LAUNCH_TOKENS = ("teamup_client.main", "teamup-client", "teamup_mcp.main", "teamup-mcp")
+
+
+def _enclosing_function(parents, node):
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+    return None
+
+
+def _env_defaults_to_none(function):
+    if function is None:
+        return False
+    args = function.args
+    defaults = dict(
+        zip((arg.arg for arg in args.args[len(args.args) - len(args.defaults):]), args.defaults)
+    )
+    defaults.update(zip((arg.arg for arg in args.kwonlyargs), args.kw_defaults))
+    default = defaults.get("env")
+    return isinstance(default, ast.Constant) and default.value is None
+
+
+def test_client_and_mcp_spawns_pass_an_explicit_environment():
+    """A Client or MCP launch passes an environment; a helper default is not None."""
+    offenders = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path == ROOT / "tests/_env.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        if not any(token in source for token in LAUNCH_TOKENS):
+            continue
+        tree = ast.parse(source)
+        parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _spawn_name(node)
+            if name is None:
+                continue
+            keyword = next((kw for kw in node.keywords if kw.arg == "env"), None)
+            if keyword is None and name.startswith("os.exec") and len(node.args) >= 3:
+                continue
+            where = f"{path.relative_to(ROOT)}:{node.lineno}"
+            if keyword is None:
+                offenders.append(f"{where}: {name}() without env")
+            elif isinstance(keyword.value, ast.Constant) and keyword.value.value is None:
+                offenders.append(f"{where}: {name}(env=None)")
+            elif (
+                isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "env"
+                and _env_defaults_to_none(_enclosing_function(parents, node))
+            ):
+                offenders.append(f"{where}: {name}(env=env) from a helper defaulting to None")
+    assert not offenders, "pass minimal_env() or an explicit environment:\n" + "\n".join(offenders)

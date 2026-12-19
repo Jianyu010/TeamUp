@@ -1,5 +1,4 @@
 import json
-import os
 import re
 import socket
 import sqlite3
@@ -22,6 +21,7 @@ import httpx
 import pytest
 from teamup_server.collaboration import Collaboration
 
+from tests._env import minimal_env
 from tests._source import SERVER_PYTHONPATH
 
 
@@ -30,11 +30,10 @@ def server_command(db_path, *extra):
 
 
 def server_env():
-    return {
-        **os.environ,
+    return minimal_env({
         "PYTHONPATH": SERVER_PYTHONPATH,
         "TEAMUP_ENROLLMENT_KEYS": json.dumps(KEYS),
-    }
+    })
 
 
 @contextmanager
