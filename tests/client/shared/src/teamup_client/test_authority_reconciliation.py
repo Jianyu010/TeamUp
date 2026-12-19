@@ -3,8 +3,8 @@
 import asyncio
 import secrets
 import sqlite3
-from time import monotonic
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 import pytest
 from teamup_client._authority_projection import (
@@ -339,8 +339,7 @@ def test_full_page_is_scanned_for_foreign_writers_after_a_match(profile):
         delivered = wire.events[0]
         foreign = Change(
             "ref-9", "message", "group", "ref-9", "bot",
-            "[TeamUp-v1 %s 2 other 00000000-0000-4000-8000-000000000000]\nforeign"
-            % core.deployment_id,
+            f"[TeamUp-v1 {core.deployment_id} 2 other 00000000-0000-4000-8000-000000000000]\nforeign",
         )
         wire.events = [foreign, delivered]
         status = asyncio.run(projection.flush(post=False))
@@ -599,7 +598,7 @@ def test_history_gap_found_after_the_read_fences_immediately(profile):
 
 
 def test_history_gap_during_the_read_fences_persists_and_stops_io(profile):
-    wire, start, send, core, _token, _room, _state_path = profile
+    wire, start, send, _core, _token, _room, _state_path = profile
     message_id, projection = uncertain_pending(wire, start, send)
     original = wire.read_changes
 

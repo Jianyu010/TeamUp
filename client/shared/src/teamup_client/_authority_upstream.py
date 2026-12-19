@@ -10,9 +10,9 @@ from teamup_core import Collaboration, CollaborationError, JournalError, Presenc
 
 from . import _authority_inbox, _authority_rooms
 from ._authority_projection import RETRY_BASE_SECONDS
-from .communication import ProviderError
 from ._protocol import is_integer, is_secret, is_string, is_uuid
 from ._upstream import ERROR_MESSAGES, unavailable
+from .communication import ProviderError
 from .ipc import ClientError
 
 
@@ -244,7 +244,7 @@ class LocalAuthorityUpstream:
         moment = status.get("next_retry_at")
         if isinstance(moment, str):
             try:
-                due = datetime.fromisoformat(moment.replace("Z", "+00:00"))
+                due = datetime.fromisoformat(moment)
             except ValueError:
                 return RETRY_BASE_SECONDS
             return max(0.5, (due - datetime.now(UTC)).total_seconds())
