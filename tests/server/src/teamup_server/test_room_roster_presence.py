@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from threading import Event
 
-from teamup_server import presence
+from teamup_core import presence
 from teamup_server.collaboration import Collaboration
 from test_contract import (
     KEYS,
