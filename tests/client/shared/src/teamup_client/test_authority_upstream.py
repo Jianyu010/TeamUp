@@ -268,3 +268,37 @@ def test_share_failure_never_echoes_secret_or_flushes_projection(deployment, mon
         await local.close()
 
     asyncio.run(run())
+
+
+def test_designated_removal_keeps_unused_share_valid_for_another_account(deployment):
+    authority, owner = deployment
+    password = token_urlsafe(32)
+    authority.create_account("peer", password)
+    peer = authority.login("peer", password)["access_token"]
+
+    async def run():
+        local = LocalAuthorityUpstream(authority)
+        lead, _ = await enroll(local, owner, "Lead")
+        removed, member_id = await enroll(local, peer, "Removed")
+        room = authority.create_room(lead, "Private", None, None, visibility="private")["room_id"]
+        base = f"/rooms/{room}/share-tokens"
+
+        async def issue():
+            return await local.request("POST", base, lead, body={"client_request_id": str(uuid4())})
+
+        async def claim(token, share):
+            return await local.request("POST", base + "/redeem", token, body={"share_token": share["share_token"]})
+
+        await claim(removed, await issue())
+        unused = await issue()
+        membership = authority.list_rooms(removed, include_membership=True)[0]["membership_id"]
+        authority.remove_room_member(lead, room, member_id, membership)
+        sibling, _ = await enroll(local, peer, "Sibling")
+        with pytest.raises(ClientError) as rejected:
+            await claim(sibling, unused)
+        assert rejected.value.code == "forbidden"
+        other, _ = await enroll(local, owner, "Other")
+        assert (await claim(other, unused))["room_id"] == room
+        await local.close()
+
+    asyncio.run(run())

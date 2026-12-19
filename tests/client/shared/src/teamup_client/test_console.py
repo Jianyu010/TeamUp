@@ -3,6 +3,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -2790,7 +2791,7 @@ def test_room_share_console_routes_keep_secrets_in_bodies_and_require_member():
             calls.append((method, path, token, query, body))
             return {"share_token": secret} if body and "client_request_id" in body else {}
 
-        reader = ConsoleReader(lambda: (session,), upstream, secure_private=confirmed_private_path)
+        reader = ConsoleReader(lambda: (session,), upstream, SimpleNamespace(secure_private=True), secure_private=confirmed_private_path)
         async with serve_console(reader) as url, httpx.AsyncClient(trust_env=False) as client:
             origin, token = url.split("#")
             address = origin + "api/room-share-tokens"
@@ -2858,7 +2859,7 @@ def test_room_shares_fence_private_session_before_and_after_access(body):
                 current = ConsoleSession(session.id, session.harness, "new", "other", 2, other.member_id)
             return {"share_token": "discarded"}
 
-        reader = ConsoleReader(lambda: (current,), upstream, secure_private=lambda _: private)
+        reader = ConsoleReader(lambda: (current,), upstream, SimpleNamespace(secure_private=True), secure_private=lambda _: private)
         denied = {"state": "private_transport_unavailable"}
         assert await reader.room_shares(session.id, BACKEND, ROOM, body) == denied
         assert calls == []
@@ -2871,3 +2872,14 @@ def test_room_shares_fence_private_session_before_and_after_access(body):
         assert len(calls) == 2
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("profile", [None, SimpleNamespace(), SimpleNamespace(secure_private=1)])
+def test_room_share_requires_explicit_profile_permission(profile):
+    def unexpected(*args, **kwargs):
+        pytest.fail("unconfirmed private path reached a session or upstream")
+
+    reader = ConsoleReader(unexpected, unexpected, profile, secure_private=confirmed_private_path)
+    assert asyncio.run(reader.room_shares("primary", BACKEND, ROOM)) == {
+        "state": "private_transport_unavailable",
+    }

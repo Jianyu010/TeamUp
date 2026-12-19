@@ -464,3 +464,7 @@ profiles. This display field never selects a backend or authorizes an operation.
 A profile with private operations disabled returns `private_transport_unavailable`
 for each well-formed share request before session lookup. This applies even
 when Native hides the session inventory.
+
+Share requests require both an explicit true profile-level private-path flag and
+a positive check for the selected session. Missing or indeterminate flags deny
+access even if a session resolver independently reports a private path.
