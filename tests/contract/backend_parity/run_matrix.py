@@ -138,14 +138,10 @@ ALLOWED_IMPORTS = {
     "contextlib",
     "dataclasses",
     "datetime",
-    # The cross-process sequence lock of authority_peers.py: `fcntl.flock` on
-    # POSIX and `msvcrt.locking` on Windows, on the lock file beside the wire.
-    "fcntl",
     "hashlib",
     "http.server",
     "json",
     "math",
-    "msvcrt",
     "os",
     "pathlib",
     "pty",
@@ -197,8 +193,11 @@ TRACE_IMPORTS = {
     "tests.contract.backend_parity.witness",
 }
 
+# Only the cross-process sequence lock of authority_peers.py takes these.
+LOCK_IMPORTS = {"fcntl", "msvcrt"}
 
-def prohibited_imports(code, *, integration=False, tracer=False):
+
+def prohibited_imports(code, *, integration=False, tracer=False, lock=False):
     """Require reviewed modules, independent of symbol spelling or aliases."""
     for node in ast.walk(ast.parse(code)):
         if isinstance(node, ast.Import):
@@ -219,6 +218,8 @@ def prohibited_imports(code, *, integration=False, tracer=False):
             if integration and path in {"test_loop", "test_wake"}:
                 continue
             if tracer and path in TRACE_IMPORTS:
+                continue
+            if lock and path in LOCK_IMPORTS:
                 continue
             if path not in ALLOWED_IMPORTS:
                 yield path
@@ -271,8 +272,9 @@ def audit_sources():
             problems.add(f"{path.name} placeholder or copied twin {name}")
         integration = path in helpers and path.parent.name == "integration"
         tracer = path in {HERE / "witness.py", HERE / "test_witness.py"}
+        lock = path == HERE / "authority_peers.py"
         for forbidden in prohibited_imports(
-            code, integration=integration, tracer=tracer
+            code, integration=integration, tracer=tracer, lock=lock
         ):
             problems.add(f"{path.name} unapproved import {forbidden}")
     return problems

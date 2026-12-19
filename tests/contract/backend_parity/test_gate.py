@@ -171,6 +171,17 @@ def test_subfolder_and_shared_helpers_are_audited(tmp_path, monkeypatch):
     }
 
 
+def test_release_evidence_cannot_import_the_lock_modules(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    (folder / "test_release_board_cas.py").write_text("import fcntl")
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", ())
+    assert audit_sources() == {"test_release_board_cas.py unapproved import fcntl"}
+
+
 @pytest.mark.parametrize(
     "body",
     [

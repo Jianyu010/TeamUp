@@ -10,7 +10,7 @@ import json
 import os
 import secrets
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -55,6 +55,11 @@ def _sequence_lock(path):
             fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
     finally:
+        if sys.platform == "win32":
+            # An unlock error must not mask the exception that reaches here.
+            with suppress(OSError):
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
         os.close(descriptor)
 
 
