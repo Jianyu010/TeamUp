@@ -46,6 +46,7 @@ from ._config import (
     owner_key,
     read_config,
     read_locked_profile,
+    write_dsh_pin,
 )
 from ._connection import Connection, SSHProvider, SSHSettings, TransportError
 from ._console import desktop_console, serve_console
@@ -100,6 +101,19 @@ def build_coordinator(
     return coordinator
 
 
+def _migrate_dsh_pin(path, config, data, contents):
+    """Resolve and pin the DSH state path once, and record that it never repeats."""
+    if (
+        config.dsh_state is not None
+        or config.dsh_state_pinned is not None
+        or config.dsh_pin_migrated
+    ):
+        return config
+    resolved = default_dsh_state()
+    write_dsh_pin(path, data, contents, pinned=resolved or None, migrated=True)
+    return read_config(path)
+
+
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, upstream=None,
@@ -121,7 +135,7 @@ async def _activate_client(
         codex = config.codex_command
         kimi = config.kimi_state
         antigravity = config.antigravity_command
-        dsh = config.dsh_state
+        dsh = config.dsh_state if config.dsh_state is not None else config.dsh_state_pinned
 
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
@@ -136,7 +150,7 @@ async def _activate_client(
                 default_codex_command() if codex is None else codex,
                 default_kimi_state() if kimi is None else kimi,
                 default_antigravity_command() if antigravity is None else antigravity,
-                default_dsh_state() if dsh is None else dsh,
+                dsh or "",
                 codex_queue_tracking=config.codex_queue_tracking,
                 codex_homes=config.codex_homes,
                 zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
@@ -307,7 +321,10 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
     try:
         path = canonical_profile_path(path)
         with ExitStack() as profile_lock:
-            config, _, _ = profile_lock.enter_context(locked_config(path, remove_stale_socket=True))
+            config, data, contents = profile_lock.enter_context(
+                locked_config(path, remove_stale_socket=True)
+            )
+            config = _migrate_dsh_pin(path, config, data, contents)
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:

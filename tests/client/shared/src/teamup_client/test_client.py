@@ -471,11 +471,19 @@ def test_competing_install_appends_preserve_winner_and_retry(tmp_path, monkeypat
     assert json.loads(config.read_bytes())["installs"] == [first, second]
 
 
+def pin_migrated(config):
+    """Opt out of the one-time DSH pin migration so the profile stays byte-stable."""
+    profile = json.loads(config.read_bytes())
+    profile["dsh_pin_migrated"] = True
+    config.write_text(json.dumps(profile, indent=4))
+
+
 def test_init_install_atomic_append():
     async def scenario():
         with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (_upstream, server_url):
                 config, socket = write_config(Path(name), server_url)
+                pin_migrated(config)
                 if sys.platform == "win32":
                     saved = config.read_bytes()
                     add = await cli("init-install", "first", "--config", str(config))
@@ -756,6 +764,7 @@ def test_login_requires_the_client_to_stop(monkeypatch, capsys):
         with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
             async with gateway() as (_, server_url):
                 config, socket = write_config(Path(name), server_url)
+                pin_migrated(config)
                 original = config.read_bytes()
                 async with daemon(config, socket):
                     result = await asyncio.to_thread(

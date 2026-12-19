@@ -65,6 +65,8 @@ class ClientConfig:
     codex_homes: tuple[str, ...] = ()
     zcode_state: str | None = None
     secure_private: bool = True
+    dsh_state_pinned: str | None = None
+    dsh_pin_migrated: bool = False
 
     @property
     def remember_scope(self) -> str | None:
@@ -140,6 +142,8 @@ def _read(path):
         "kimi_state",
         "console_port",
         "dsh_state",
+        "dsh_state_pinned",
+        "dsh_pin_migrated",
         "zcode_state",
         "secure_private",
         "installs",
@@ -285,6 +289,16 @@ def _parse(path, data):
         or dsh_state and not Path(dsh_state).is_absolute()
     ):
         raise ConfigError("dsh_state must be an absolute path or an empty string")
+    dsh_state_pinned = data.get("dsh_state_pinned")
+    if dsh_state_pinned is not None and (
+        not is_string(dsh_state_pinned, require_content=False)
+        or "\0" in dsh_state_pinned
+        or dsh_state_pinned and not Path(dsh_state_pinned).is_absolute()
+    ):
+        raise ConfigError("dsh_state_pinned must be an absolute path or an empty string")
+    dsh_pin_migrated = data.get("dsh_pin_migrated", False)
+    if type(dsh_pin_migrated) is not bool:
+        raise ConfigError("dsh_pin_migrated must be a boolean")
     codex_queue_tracking = data.get("codex_queue_tracking")
     if "codex_queue_tracking" in data and type(codex_queue_tracking) is not bool:
         raise ConfigError("codex_queue_tracking must be a boolean")
@@ -319,6 +333,8 @@ def _parse(path, data):
         codex_homes,
         zcode_state,
         secure_private=secure_private,
+        dsh_state_pinned=dsh_state_pinned,
+        dsh_pin_migrated=dsh_pin_migrated,
     )
 
 
@@ -460,6 +476,15 @@ def save_account_token(path, config, data, contents, token):
         raise ConfigError("Account token conflicts with an existing binding secret")
     updated = {key: value for key, value in data.items() if key != "enrollment_key"}
     updated["account_token"] = token
+    _write_config(path, updated, previous=contents)
+
+
+def write_dsh_pin(path, data, contents, *, pinned: str | None, migrated: bool):
+    """Record the DSH pin and its one-time migration marker in one atomic write."""
+    updated = {key: value for key, value in data.items() if key not in ("dsh_state_pinned", "dsh_pin_migrated")}
+    if pinned is not None:
+        updated["dsh_state_pinned"] = pinned
+    updated["dsh_pin_migrated"] = migrated
     _write_config(path, updated, previous=contents)
 
 
