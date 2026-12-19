@@ -288,11 +288,14 @@ class Workspaces {
     if (dmReads.has(target.pathname) && !dmRead) return failure(404,'not_found');
     const scopedRequest = request.method === 'GET' ? new Request(request, {signal}) : request;
     const session = target.searchParams.get('session');
+    if (invitationActions.has(target.pathname) &&
+        target.searchParams.getAll('session').length !== 1) {
+      return failure(409,'membership_changed');
+    }
     const route = this.routes.get(session);
     if (!route) return failure(404,'not_found');
     if (invitationActions.has(target.pathname) &&
-        (target.searchParams.getAll('session').length !== 1 ||
-         target.searchParams.getAll('expected_member').length !== 1 ||
+        (target.searchParams.getAll('expected_member').length !== 1 ||
          target.searchParams.get('expected_member') !== route.member)) {
       return failure(409,'membership_changed');
     }

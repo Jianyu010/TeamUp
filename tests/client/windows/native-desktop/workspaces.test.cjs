@@ -883,10 +883,12 @@ test('invitation accept and revoke require the source session expected_member an
   const before=calls.length;
   for(const path of ['/api/room-invitations/accept','/api/room-invitations/revoke']) {
     for(const query of [
+      '?room='+ROOM+'&expected_member='+MEMBER_B,
       '?session='+worker.id+'&room='+ROOM,
       '?session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_A,
       '?session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B+'&expected_member='+MEMBER_B,
       '?session='+worker.id+'&session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B,
+      '?session=unknown&session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B,
     ]) {
       const response=await handler(request(path+query,'POST',{invitation_id:'inv-1'}));
       assert.equal(response.status,409,path+query);
