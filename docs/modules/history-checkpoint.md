@@ -104,6 +104,8 @@ The vendor page is <https://docs.slack.dev/reference/methods/conversations.histo
 
 The `oldest`/`latest` form carries a boundary fixture. With `latest` set at the stored head and `inclusive` true, the provider returns the head row itself, as the page's typical response with `latest` and `inclusive` specified shows, so the adapter must drop or dedupe that row. Switching the adapter requires a fixture that pins this inclusive-boundary behavior and shows that the head row is not inserted twice and that the head does not move.
 
+The adapter sends a page token only on a continuation read: the first read of a scan carries no `cursor`, and a continuation read carries the cursor the provider returned for the previous page. A single-page history therefore never carries a page token, and a multi-page history carries one on every read after the first.
+
 Slack `ts` is declared as timestamp evidence, normalized in the adapter to an integer number of microseconds from its decimal seconds with microsecond digits. The shared core never compares the reference strings. An edited Slack message keeps its `ts`, so a repeated reference with the same author is an edit under the duplicate rule and must not be refused.
 
 ### Feishu

@@ -645,3 +645,34 @@ def test_duplicate_reference_with_a_different_author_rolls_back_the_page(
                 mail.close()
 
     asyncio.run(case())
+
+
+@pytest.mark.parametrize("provider", [Slack, Feishu], ids=["slack", "feishu"])
+def test_a_page_token_appears_only_on_a_continuation_read(provider):
+    """The first read of a scan carries no page token."""
+    token = "cursor" if provider is Slack else "page_token"
+    wire = HistoryWire(
+        provider,
+        [
+            (provider_rows(provider, [("1700000000.000200", "B1", "newest")]), True),
+            (provider_rows(provider, [("1700000000.000100", "B1", "older")]), False),
+        ],
+    )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = provider(http, "secret", "workspace", ROOM)
+            page = await room.read_changes(None)
+            assert token not in wire.requests[-1][2]
+            assert [change.event_id for change in page.changes] == [
+                "1700000000.000200"
+            ]
+            # A continuation read carries the token the provider returned for
+            # the previous page.
+            continuation = await room.read_changes(page.continuation)
+            assert wire.requests[-1][2][token] == "next"
+            assert [change.event_id for change in continuation.changes] == [
+                "1700000000.000100"
+            ]
+
+    asyncio.run(case())
