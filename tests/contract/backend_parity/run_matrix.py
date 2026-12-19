@@ -109,6 +109,7 @@ def required_nodes(case):
 # Test infrastructure outside this folder also participates in the audit.
 HARNESS_MODULES = (
     "tests._source",
+    "tests._env",
     "tests.integration.test_loop",
     "tests.integration.test_wake",
     "tests.scenarios._stack",
@@ -167,6 +168,12 @@ ALLOWED_IMPORTS = {
     "teamup_client.main",
     "teamup_client.providers.feishu",
     "teamup_client.providers.slack",
+    "teamup_harnesses",
+    "teamup_harnesses.antigravity",
+    "teamup_harnesses.codex",
+    "teamup_harnesses.dsh",
+    "teamup_harnesses.kimi",
+    "teamup_harnesses.zcode",
     "teamup_server.collaboration",
     "teamup_server.main",
     *HARNESS_MODULES,

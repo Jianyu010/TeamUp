@@ -103,6 +103,21 @@ async def deny_replay(app):
         assert not app.tasks()
 
 
+async def wait_for_pass(peers, timeout=10.0):
+    """Wait for the host startup reconciliation pass instead of relying on timing."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        status = await peers.status()
+        if status["pending"] is None:
+            if status.get("last_evidence_at"):
+                return status
+        elif (status.get("reconcile_attempts") or 0) >= 1:
+            return status
+        await asyncio.sleep(0.05)
+    raise AssertionError("the startup reconciliation pass did not run")
+
+
 async def accepted(peers, lead, peer):
     # Kill after local commit, before projector reads the outbox.
     peers.wire.fail_reads = True
@@ -117,8 +132,12 @@ async def accepted(peers, lead, peer):
         await peers.project()
     peers.wire.crash = None
     await peers.restart()
+    # The startup pass confirms the delivered copy: no pending row, an advanced
+    # cursor, exactly one existing provider copy and no extra post.
+    status = await wait_for_pass(peers)
+    assert status["pending"] is None
+    assert status["cursor"] == receipt["message_id"]
     assert len(peers.wire.posts) == 1
-    assert (await peers.status())["pending"] == receipt["message_id"]
     await post(peers, "second")
     assert (await peers.project())["state"] == "ready"
     assert [p.split("\n", 1)[1] for p in peers.wire.posts] == ["first", "second"]
@@ -138,6 +157,10 @@ async def uncertain(peers, lead, peer):
         await peers.project()
     peers.wire.crash = None
     await peers.restart()
+    # The marker is absent, so the startup pass leaves the row uncertain.
+    status = await wait_for_pass(peers)
+    assert status["state"] == "uncertain"
+    assert status["pending"] == first["message_id"]
     assert not peers.wire.posts
     await post(peers, "later")
     for fails in (True, False):

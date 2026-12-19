@@ -29,6 +29,7 @@ from test_loop import (
     wait_for,
 )
 
+from tests._env import minimal_env
 from tests._source import SERVER_PYTHONPATH
 
 CADDY = os.environ.get("TEAMUP_CADDY_BIN") or shutil.which("caddy")
@@ -115,7 +116,7 @@ def caddy_process(config_path, env, log):
     with log.open("ab") as output:
         child = subprocess.Popen(
             [CADDY, "run", "--config", str(config_path), "--adapter", "caddyfile"],
-            env=os.environ | env,
+            env=minimal_env(env),
             stdout=output,
             stderr=output,
         )
@@ -177,8 +178,7 @@ def wait_for_https(origin, context, child):
     wait_for(ready, child)
 
 
-def adapt_caddyfile(env, drop=()):
-    inherited = {key: value for key, value in os.environ.items() if key not in drop}
+def adapt_caddyfile(env):
     return subprocess.run(
         [
             CADDY,
@@ -188,7 +188,7 @@ def adapt_caddyfile(env, drop=()):
             "--adapter",
             "caddyfile",
         ],
-        env=inherited | env,
+        env=minimal_env(env),
         check=False,
         capture_output=True,
         text=True,
@@ -449,7 +449,7 @@ def test_caddy_bind_fails_closed(tmp_path):
         "TEAMUP_UPSTREAM_PORT": "8765",
     }
 
-    missing = adapt_caddyfile(base, drop={"TEAMUP_HTTPS_BIND"})
+    missing = adapt_caddyfile(base)
     assert missing.returncode == 0, missing.stderr
     addresses = listen_addresses(json.loads(missing.stdout))
     assert addresses
@@ -484,7 +484,7 @@ def test_caddy_required_environment_fails_closed(tmp_path):
         "TEAMUP_UPSTREAM_PORT",
     ):
         omitted = adapt_caddyfile(
-            {key: value for key, value in base.items() if key != name}, drop={name}
+            {key: value for key, value in base.items() if key != name}
         )
         assert omitted.returncode != 0, omitted.stdout
         assert omitted.stderr

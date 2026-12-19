@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -11,6 +10,7 @@ import httpx
 import pytest
 from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -37,7 +37,7 @@ def test_native_owner_workspace_and_guarded_room_reads(tmp_path):
                     cli = await asyncio.create_subprocess_exec(
                         sys.executable, "-m", "teamup_client.main", "console-endpoint", "--config", str(developer.config_path),
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                        env={**os.environ, "PYTHONPATH": CLIENT_PYTHONPATH},
+                        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
                     )
                     try:
                         stdout, stderr = await asyncio.wait_for(cli.communicate(), 30)

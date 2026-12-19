@@ -91,6 +91,12 @@ The Client authorizes and dispatches notices through the driver for the selected
 
 A successful socket write or queue submission records a harness handoff. A matching turn can settle the Codex slot. Event handling requires the member’s explicit completion or a matching room reply. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 
+## Test isolation
+
+Test fixtures must never reach a live harness destination. A fixture starts every process with the explicit, minimal environment from `tests/_env.py`: an allowlist of the ambient environment plus explicit extras, and an isolated `HOME` by default. It never passes the ambient environment, so no harness session identity, wake state path, Client socket or binding key is inherited. Every MCP process gets an explicit identity: a scripted peer passes `--identity-source standalone`, a Claude fixture passes `--identity-source claude-code` with its own socket, and DSH, Kimi and Antigravity, which have no dedicated source, receive their identity variable as the only identity variable in that environment. Every test Client configuration is written through the same module, which disables the discoverable drivers (`codex_command`, `kimi_state`, `antigravity_command`, `dsh_state`, `zcode_state`) and asserts the driver kinds the Client constructs. The `claude-code` driver is always constructed; it is bounded by the address a session attaches with, which is a fixture socket under these rules. Production discovery is unchanged: an installation that omits these keys keeps today's behavior, and an empty `dsh_state` already disables the DSH Driver ([MCP–Client v1](mcp-client-v1.md)).
+
+`tests/contract/test_fixture_isolation.py` proves the rule with offline recorders that stand in for each sidecar, and `tests/test_boundaries.py` fails when a fixture passes the ambient environment to a process.
+
 ## Contract changes
 
 Before implementation, update [MCP–Client v1](mcp-client-v1.md) and get agreement from the Client and plugin owners.

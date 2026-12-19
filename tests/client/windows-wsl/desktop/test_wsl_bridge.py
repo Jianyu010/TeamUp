@@ -5,6 +5,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests._env import minimal_env
+from tests._source import CLIENT_PYTHONPATH
+
 BRIDGE = (
     Path(__file__).resolve().parents[4] / "client/windows-wsl/desktop/launch-wsl.py"
 )
@@ -35,6 +38,7 @@ def test_bridge_enters_selected_runtime_without_shell_interpolation(tmp_path):
             "--state-dir",
             str(state),
         ],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         capture_output=True,
         text=True,
         check=True,
@@ -64,6 +68,7 @@ def test_bridge_rejects_missing_runtime_without_printing_a_launch_credential(tmp
             "--state-dir",
             str(tmp_path / "state"),
         ],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         capture_output=True,
         text=True,
         check=False,
@@ -88,6 +93,7 @@ def test_bridge_rejects_relative_wsl_configuration_paths(tmp_path):
             "--state-dir",
             str(tmp_path / "state"),
         ],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         capture_output=True,
         text=True,
         check=False,
@@ -101,6 +107,7 @@ def test_settings_requires_provider_before_entering_runtime():
     result = subprocess.run(
         [sys.executable, "-I", str(BRIDGE), "--settings", "--runtime", "/missing",
          "--config", "/fixture", "--launcher", "/launcher", "--state-dir", "/state"],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         check=False, text=True, capture_output=True, timeout=5,
     )
     assert result.returncode == 2
