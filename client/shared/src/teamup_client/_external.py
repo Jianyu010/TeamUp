@@ -32,6 +32,13 @@ class _Row(NamedTuple):
     change: Change
     order: str
     position: int
+    ref: str
+
+
+def _reference(change: Change) -> str:
+    """The opaque provider reference normalized to text, as the checkpoint stores it."""
+    ref = change.event_id
+    return ref if isinstance(ref, str) else str(ref)
 
 
 class _Refusal(ProviderError):
@@ -245,19 +252,16 @@ class Mailbox:
                 if change.conversation != self.room:
                     # Never record another conversation's reference.
                     raise _Refusal("invalid_page", None)
+                ref = _reference(change)
                 if (
                     order != "none"
                     and change.ordered_at is not None
                     and type(change.ordered_at) is not int
                 ):
-                    raise _Refusal("invalid_page", change.event_id)
-                if (
-                    boundary_at is None
-                    and boundary is not None
-                    and change.event_id == boundary
-                ):
+                    raise _Refusal("invalid_page", ref)
+                if boundary_at is None and boundary is not None and ref == boundary:
                     boundary_at = len(rows)
-                rows.append(_Row(change, order, len(rows)))
+                rows.append(_Row(change, order, len(rows), ref))
                 if (
                     declared != "none"
                     and boundary_at is not None
@@ -291,24 +295,22 @@ class Mailbox:
         if declared == "none":
             # Today's best-effort head: the first row of the first page. It is
             # not an ordering claim, so a late row behind it moves nothing.
-            head = rows[0].change.event_id if rows else boundary
-            insert = [
-                row for row in reversed(rows) if row.change.event_id not in acknowledged
-            ]
+            head = rows[0].ref if rows else boundary
+            insert = [row for row in reversed(rows) if row.ref not in acknowledged]
             return head, insert
         head_row = None
         if boundary_at is not None:
             head_row = rows[boundary_at]
             for row in rows[boundary_at + 1 :]:
-                if row.change.event_id in acknowledged:
+                if row.ref in acknowledged:
                     continue
                 if self._newer(row, head_row):
                     # A row newer by evidence positioned behind the boundary is
                     # a detectable regression.
-                    raise _Refusal("history_gap", row.change.event_id)
+                    raise _Refusal("history_gap", row.ref)
         candidate = None
         for row in rows[:boundary_at] if boundary_at is not None else rows:
-            if row.change.event_id in acknowledged or not self._evidenced(row):
+            if row.ref in acknowledged or not self._evidenced(row):
                 continue
             if candidate is None or self._newer(row, candidate):
                 candidate = row
@@ -316,10 +318,8 @@ class Mailbox:
         if candidate is not None and (
             head_row is None or self._newer(candidate, head_row)
         ):
-            head = candidate.change.event_id
-        insert = [
-            row for row in reversed(rows) if row.change.event_id not in acknowledged
-        ]
+            head = candidate.ref
+        insert = [row for row in reversed(rows) if row.ref not in acknowledged]
         return head, self._ordered(insert, declared)
 
     def _ordered(self, rows: list[_Row], declared: str) -> list[_Row]:
@@ -341,7 +341,7 @@ class Mailbox:
         """Store the planned rows and the new head. The caller owns the transaction."""
         for row in rows:
             change = row.change
-            ref = change.event_id
+            ref = row.ref
             parsed = _HEADER.fullmatch(change.text)
             stored = self.db.execute(
                 "SELECT author,label,targets,body FROM timeline WHERE ref=?", (ref,)
@@ -439,7 +439,7 @@ class Mailbox:
             for change in page.changes:
                 if change.conversation != self.room:
                     raise _Refusal("invalid_page", None)
-                rows.append(_Row(change, order, len(rows)))
+                rows.append(_Row(change, order, len(rows), _reference(change)))
             if not rows:
                 raise ProviderError("history_gap")
             pool = [row for row in rows if self._evidenced(row)] or rows
@@ -447,15 +447,15 @@ class Mailbox:
             for row in pool[1:]:
                 if self._newer(row, newest):
                     newest = row
-            insert = [] if newest.change.event_id in self._acknowledged() else [newest]
+            insert = [] if newest.ref in self._acknowledged() else [newest]
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 if self._head() != boundary:
                     raise ProviderError("concurrent_read")
-                self._write(insert, newest.change.event_id, boundary)
+                self._write(insert, newest.ref, boundary)
                 self.db.execute(
                     "INSERT OR REPLACE INTO history_skipped VALUES(1,?,?,?)",
-                    (boundary, newest.change.event_id, time_ns() // 1000),
+                    (boundary, newest.ref, time_ns() // 1000),
                 )
                 self.db.execute("DELETE FROM history_refusal")
         except ProviderError as error:
