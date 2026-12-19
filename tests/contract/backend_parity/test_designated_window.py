@@ -2,13 +2,12 @@
 
 import asyncio
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pytest
 
 from tests.integration.test_loop import tool
 
-from .authority_peers import authority_peers
+from .authority_peers import authority_peers, fixture_directory
 
 
 @pytest.mark.parametrize(("provider", "window"), [("slack", 100), ("feishu", 50)])
@@ -48,5 +47,5 @@ def test_only_first_history_page_can_confirm_delivery(provider, window):
             assert (await peers.project())["cursor"] == first["message_id"]
             assert len(wire.posts) == 1
 
-    with TemporaryDirectory(dir="/tmp") as directory:
+    with fixture_directory() as directory:
         asyncio.run(exercise(Path(directory) / "authority"))

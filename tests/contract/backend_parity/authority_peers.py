@@ -23,8 +23,14 @@ from teamup_client.ipc import call
 from teamup_client.providers.feishu import Feishu
 from teamup_client.providers.slack import Slack
 
+from tests._env import minimal_env
 from tests._source import MCP_PYTHONPATH, ROOT
 from tests.integration.test_loop import tool
+
+
+def fixture_directory():
+    """Keep Unix socket paths short while using isolated Windows temp storage."""
+    return TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp")
 
 
 class Wire:
@@ -261,11 +267,7 @@ class Peers:
             self.wire.provider,
             str(self.root),
             str(self.wire.path),
-            env={
-                "PYTHONPATH": MCP_PYTHONPATH,
-                "PATH": os.environ["PATH"],
-                "HOME": str(self.wire.path),
-            },
+            env=minimal_env({"PYTHONPATH": MCP_PYTHONPATH}, home=self.wire.path),
             cwd=ROOT,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -372,7 +374,7 @@ class Peers:
         launch = StdioServerParameters(
             command=sys.executable,
             args=["-m", "teamup_mcp.main", "--identity-source", "claude-code"],
-            env=env,
+            env=minimal_env(env, home=self.wire.path),
         )
         reads, writes = await stack.enter_async_context(stdio_client(launch))
         peer = await stack.enter_async_context(ClientSession(reads, writes))
@@ -391,7 +393,7 @@ async def authority_peers(provider, root, *, secure_private=True, harness=False)
     """Three distinct MCP sessions against the same explicitly provisioned authority."""
     from teamup_client._designated import provision
 
-    with TemporaryDirectory(dir="/tmp") as directory:
+    with fixture_directory() as directory:
         wire = Wire(provider, Path(directory))
         peers = Peers(Path(root).resolve(), wire)
         provision(
@@ -423,7 +425,7 @@ async def authority_peers(provider, root, *, secure_private=True, harness=False)
 
 @asynccontextmanager
 async def designated_room(provider, count, *, successor=False):
-    with TemporaryDirectory(dir="/tmp") as directory:
+    with fixture_directory() as directory:
         async with authority_peers(
             provider, Path(directory) / "profile", harness=successor
         ) as peers:
