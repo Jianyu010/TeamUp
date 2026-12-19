@@ -25,13 +25,15 @@ from ._binding_types import (
     TransitionListener,
     WakeTarget,
 )
-from ._config import Binding, owner_key
+from ._config import Binding, ConfigError, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
 from ._reachability import (
+    DSH_BLOCKER_ACTIONS,
     POLL_FRESH_SECONDS,
     WakeOutcomes,
+    dsh_driver_blocker,
     reachability_report,
     restricts_senders,
     wake_readiness,
@@ -132,6 +134,8 @@ class BindingManager:
         drivers,
         *,
         signed_in_console: bool = False,
+        dsh_connect=None,
+        dsh_state_reader=None,
     ):
         self.server_url = config.server_url
         self.secure_private = (
@@ -157,6 +161,9 @@ class BindingManager:
         )
         self._upstream = upstream
         self._notices = notices
+        self._dsh_state = getattr(config, "dsh_state", None)
+        self._dsh_connect = dsh_connect
+        self._dsh_state_reader = dsh_state_reader
         self._notifier = notifier
         self._drivers = drivers
         self._static = {
@@ -1073,6 +1080,14 @@ class BindingManager:
             self._notices.session_member_binding(self.state_profile, identity),
         )
 
+    def _refresh_dsh_state(self, kind) -> None:
+        """Re-read the DSH state configuration the connect writer owns."""
+        if kind != "dsh" or self._dsh_connect is None:
+            return
+        read, value = self._dsh_connect()
+        if read:
+            self._dsh_state = value
+
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)
         if lease.kind not in PERSISTED_LEASE_KINDS or lease.token is not None:
@@ -1087,6 +1102,7 @@ class BindingManager:
         if lease.kind in PERSISTED_LEASE_KINDS and lease.token is None:
             self._notices.set_session_lease(*identity, lease.kind, lease.address)
         self.leases[identity] = lease
+        self._refresh_dsh_state(lease.kind)
         if session := self.sessions.get(identity):
             session.harness_changed.set()
             session.reachability_changed.set()
@@ -1314,7 +1330,7 @@ class BindingManager:
 
     def wake_readiness(self, session: Session) -> dict:
         """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
-        return wake_readiness(
+        readiness = wake_readiness(
             self._base_reachability(session),
             wake_connected=session.wake_connected,
             polling=self.polling(session),
@@ -1324,6 +1340,26 @@ class BindingManager:
                 member_id=session.member_id,
             ),
         )
+        lease = self.leases.get(session.identity)
+        kind = lease.kind if lease is not None else getattr(session, "kind", None)
+        dsh_state = self._dsh_state
+        if self._dsh_state_reader is not None:
+            try:
+                # The same profile the connect writer updates, read at report time.
+                dsh_state = self._dsh_state_reader()
+            except (ConfigError, OSError, ValueError):
+                dsh_state = self._dsh_state
+        override = dsh_driver_blocker(
+            kind, self._drivers.get("dsh") is not None, dsh_state
+        )
+        if override is not None and readiness["blocker"] == "no_driver":
+            # A DSH binding without a usable path names the reason and the fix.
+            readiness = {
+                **readiness,
+                "blocker": override,
+                "action": DSH_BLOCKER_ACTIONS[override],
+            }
+        return readiness
 
     # Swappable Member & Wake Binding Operations ----------------------------
 

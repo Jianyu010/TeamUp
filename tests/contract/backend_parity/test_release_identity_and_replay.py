@@ -82,7 +82,7 @@ async def spoof(app):
 
     commands = app.relay.calls(COMMANDS, "POST")
     with app.relay.report_member_as(lead.member_id, app.peer.member_id):
-        app.restart_client()
+        app.restart_client(accept=("member_identity_changed",))
         async with app.client.agent() as resumed:
             await tool(
                 resumed,
