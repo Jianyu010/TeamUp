@@ -75,8 +75,10 @@ class Mailbox:
         self.db = sqlite3.connect(database)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS outgoing (
-                request TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT,
-                receipt_format TEXT NOT NULL DEFAULT 'text'
+                request TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT
+            );
+            CREATE TABLE IF NOT EXISTS outgoing_format (
+                request TEXT PRIMARY KEY, format TEXT NOT NULL CHECK(format IN ('text','json'))
             );
             CREATE TABLE IF NOT EXISTS incoming (
                 seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, body TEXT
@@ -116,13 +118,17 @@ class Mailbox:
         }:
             self.db.execute("ALTER TABLE timeline ADD COLUMN digest TEXT")
             self.db.commit()
-        if "receipt_format" not in {
-            row[1] for row in self.db.execute("PRAGMA table_info(outgoing)")
-        }:
+        # Rows written before receipt_format existed were decoded by prefix
+        # sniffing; migrate them atomically into the separate format table so a
+        # crash can never leave a JSON receipt reading as plain text.
+        with self.db:
             self.db.execute(
-                "ALTER TABLE outgoing ADD COLUMN receipt_format TEXT NOT NULL DEFAULT 'text'"
+                """
+                INSERT OR IGNORE INTO outgoing_format (request, format)
+                SELECT request, 'json' FROM outgoing
+                WHERE receipt IS NOT NULL AND substr(receipt, 1, 1) IN ('{', '[')
+                """
             )
-            self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -154,14 +160,17 @@ class Mailbox:
                 "INSERT OR IGNORE INTO outgoing (request, digest, receipt) VALUES(?,?,NULL)", (key, digest)
             )
             if not inserted.rowcount:
-                previous, receipt, receipt_format = self.db.execute(
-                    "SELECT digest,receipt,receipt_format FROM outgoing WHERE request=?",
-                    (key,),
+                previous, receipt = self.db.execute(
+                    "SELECT digest,receipt FROM outgoing WHERE request=?", (key,)
                 ).fetchone()
                 if previous != digest:
                     raise ProviderError("conflict")
                 if receipt is None:
                     raise ProviderError("outcome_unknown")
+                row = self.db.execute(
+                    "SELECT format FROM outgoing_format WHERE request=?", (key,)
+                ).fetchone()
+                receipt_format = row[0] if row is not None else "text"
                 return {
                     "message_id": (
                         json.loads(receipt) if receipt_format == "json" else receipt
@@ -191,8 +200,14 @@ class Mailbox:
         )
         with self.db:
             self.db.execute(
-                "UPDATE outgoing SET receipt=?, receipt_format=? WHERE request=?",
-                (stored, receipt_format, key),
+                "UPDATE outgoing SET receipt=? WHERE request=?", (stored, key)
+            )
+            self.db.execute(
+                """
+                INSERT INTO outgoing_format (request, format) VALUES (?, ?)
+                ON CONFLICT(request) DO UPDATE SET format=excluded.format
+                """,
+                (key, receipt_format),
             )
         return {"message_id": receipt}
 
