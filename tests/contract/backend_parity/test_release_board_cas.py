@@ -139,5 +139,9 @@ def test_v1(provider, case):
 
 @pytest.mark.parametrize("case", ["board_cas"])
 @pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Leadership handoff fixture requires asyncio.start_unix_server (AF_UNIX)",
+)
 def test_negative(provider, case):
     asyncio.run(exercise(provider, negative=True))
