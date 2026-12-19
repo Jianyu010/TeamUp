@@ -70,3 +70,20 @@ def test_explicit_mode_does_not_reuse_previous_identity(monkeypatch):
             ipc.assert_not_called()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "pin", ["TEAMUP_ANTIGRAVITY_CONVERSATION", "ANTIGRAVITY_CONVERSATION_ID"]
+)
+def test_per_call_refuses_pins_before_profile_or_socket(monkeypatch, pin):
+    from teamup_mcp import main
+
+    monkeypatch.setenv(pin, "")
+    monkeypatch.setattr(
+        main, "call", lambda *args: pytest.fail("Unexpected Client call")
+    )
+    monkeypatch.setattr(
+        main, "profile_binding", lambda *args: pytest.fail("Unexpected profile read")
+    )
+    with pytest.raises(SystemExit, match="Remove conversation pins"):
+        main.main(["--identity-source", "antigravity-per-call"])
