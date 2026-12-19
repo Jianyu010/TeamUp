@@ -8,19 +8,18 @@ private denial. Nothing here talks to a live provider.
 
 Ordering evidence used by the cases that observe the Mailbox head:
 
-* E1 page position under the ``HistoryRoom`` contract, which promises
-  newest-first pages. Slack and Feishu deliver that contract; the Mailbox takes
-  the first change of the first page as the newest and stores it as the head.
-  Native does not use the page contract at all: ``NativeInbox`` enforces
-  strictly increasing Server event ids inside one page.
-* E2 an explicit provider timestamp. None of the three adapters carries one, so
-  no case here uses one.
+* E1 page position under the declared ``Page.order``. Slack reads the
+  ``oldest``/``latest`` form and declares ``contract_newest_first``; Feishu and
+  native declare ``order none``, so the Mailbox keeps today's best-effort head,
+  the first change of the first page, with no ordering claim.
+* E2 an explicit provider timestamp. Slack normalizes ``ts`` into ``ordered_at``;
+  Feishu and native carry none.
 * E3 a continuation boundary. The Mailbox stops a replay at the stored head
   reference.
 
 No case compares opaque provider references as timestamps. ``reordered_history``
-is deliberately absent from this branch: it belongs to the core ordering fix on
-issue #415 / task #30 and must not be collected red here.
+is collected by its own module and joins this gate with the core ordering fix on
+issue #415 / task #30.
 """
 
 import asyncio
@@ -391,11 +390,39 @@ class CursorWire:
             return httpx.Response(200, json={"events": events})
         cursor = "c1" if self.mode == "repeat" else f"c{self.reads}"
         if self.provider == "slack":
+            # Slack walks by `latest` alone and never sends a cursor: the
+            # repeat mode answers with the boundary row alone, and the cap mode
+            # answers with one older row per read.
+            latest = request.url.params.get("latest")
+            assert "cursor" not in request.url.params
+            if self.mode == "repeat":
+                rows = [
+                    {
+                        "type": "message",
+                        "ts": latest or "1700000000.999999",
+                        "text": "",
+                        "bot_id": "B1",
+                    }
+                ]
+            else:
+                rows = []
+                if latest:
+                    rows.append(
+                        {"type": "message", "ts": latest, "text": "", "bot_id": "B1"}
+                    )
+                rows.append(
+                    {
+                        "type": "message",
+                        "ts": f"1700000000.{999999 - self.reads:06d}",
+                        "text": "",
+                        "bot_id": "B1",
+                    }
+                )
             return httpx.Response(
                 200,
                 json={
                     "ok": True,
-                    "messages": [],
+                    "messages": rows,
                     "response_metadata": {"next_cursor": cursor},
                 },
             )
@@ -1080,32 +1107,46 @@ async def check_private_send_no_leak(provider):
             assert wire.requests == []
 
 
+class RacingWire(Replay):
+    """A replay whose read yields, so two syncs really overlap."""
+
+    async def http(self, request):
+        await asyncio.sleep(0)
+        return await super().http(request)
+
+
 async def check_concurrent_read(provider):
-    """Two racing syncs on the same boundary."""
+    """Two racing syncs on the same boundary and the same durable mailbox."""
     ref = 1 if provider == "native" else "1"
     rows = page_rows(provider, [(ref, AUTHOR_A, wire_text("peer", AGENT, "once"))])
-    wire = Replay(provider, rows, gate=Gate(2))
+    wire = RacingWire(provider, rows)
     async with boundary(provider, wire.http) as at:
         with TemporaryDirectory() as directory:
-            mail = Mailbox(
-                at.room, Path(directory) / "history", "scope", at.room_id, AGENT
-            )
+            path = Path(directory) / "history"
+            first = Mailbox(at.room, path, "scope", at.room_id, AGENT)
+            second = Mailbox(at.room, path, "scope", at.room_id, AGENT)
             try:
                 results = await asyncio.gather(
-                    mail.synchronize(), mail.synchronize(), return_exceptions=True
+                    first.synchronize(), second.synchronize(), return_exceptions=True
                 )
-                applied = [r for r in results if isinstance(r, str)]
-                refused = [r for r in results if isinstance(r, ProviderError)]
-                assert len(applied) == 1 and len(refused) == 1
-                assert refused[0].code == "concurrent_read"
-                # One row per reference, and the head is the winner's head.
+                # Both syncs succeed: the loser of the head compare-and-set
+                # retries once after re-reading the first page and applies
+                # nothing.
+                assert len(results) == 2
+                assert all(isinstance(result, str) for result in results)
+                # One row per reference, and the head is unchanged.
                 # The timeline and progress columns are TEXT, so a native event
                 # id is stored as its decimal text.
-                assert [row[1] for row in rows_of(mail)] == ["1"]
-                assert head_of(mail) == "1"
-                assert wire.reads == 2
+                assert [row[1] for row in rows_of(first)] == ["1"]
+                assert len(rows_of(second)) == 1
+                assert head_of(first) == head_of(second) == "1"
+                assert first.unread_count(AGENT) == 1
+                # Two reads when the loser scanned after the winner committed,
+                # three when its retry re-read the first page.
+                assert wire.reads in (2, 3)
             finally:
-                mail.close()
+                first.close()
+                second.close()
 
 
 async def check_continuation_loop(provider):
@@ -1140,6 +1181,7 @@ async def check_continuation_loop(provider):
 async def check_duplicate_ref_first_wins(provider):
     """A repeated reference with a different body and author."""
     ref = 9 if provider == "native" else "9"
+    other = 8 if provider == "native" else "8"
     wire = Replay(
         provider,
         page_rows(
@@ -1147,6 +1189,7 @@ async def check_duplicate_ref_first_wins(provider):
             [
                 (ref, AUTHOR_A, wire_text("first", AGENT, "first body")),
                 (ref, AUTHOR_B, wire_text("second", AGENT, "second body")),
+                (other, AUTHOR_A, wire_text("first", AGENT, "other body")),
             ],
         ),
     )
@@ -1164,25 +1207,26 @@ async def check_duplicate_ref_first_wins(provider):
                     assert rows_of(mail) == []
                     assert head_of(mail) is None
                     return
-                await mail.synchronize()
-                rows = rows_of(mail)
-                # The invariant, not the winner: one row for that reference, whose
-                # author and body come from one of the two inputs.
-                assert len(rows) == 1
-                assert rows[0][1] == "9"
-                assert (rows[0][2], rows[0][4]) in (
-                    (AUTHOR_A, "first body"),
-                    (AUTHOR_B, "second body"),
-                )
-                head = head_of(mail)
-                unread = mail.unread_count(AGENT)
-                assert head == "9"
-                assert unread == 1
-                # A replay changes nothing: same row, same head, same unread count.
-                await mail.synchronize()
-                assert rows_of(mail) == rows
-                assert head_of(mail) == head
-                assert mail.unread_count(AGENT) == unread
+                # A stored reference that reappears with a different author is
+                # an anomaly, not a supported shape: the first stored row wins
+                # and the Mailbox refuses.
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                assert refused.value.code == "duplicate_reference"
+                # The refusal rolls back the whole page, applies no other row
+                # from it and leaves the cursor unchanged.
+                assert rows_of(mail) == []
+                assert mail.unread_count(AGENT) == 0
+                assert head_of(mail) is None
+                refusal = mail.status()["refusal"]
+                assert refusal["code"] == "duplicate_reference"
+                assert refusal["reference"] == "9"
+                # It is sticky: an automatic retry repeats the same refusal.
+                with pytest.raises(ProviderError) as repeated:
+                    await mail.synchronize()
+                assert repeated.value.code == "duplicate_reference"
+                assert rows_of(mail) == []
+                assert head_of(mail) is None
             finally:
                 mail.close()
 
