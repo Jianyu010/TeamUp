@@ -128,7 +128,9 @@ class SocketRecorder:
 
 @pytest.fixture
 def root():
-    with tempfile.TemporaryDirectory(prefix="tu-iso-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="tu-iso-", dir=None if sys.platform == "win32" else "/tmp"
+    ) as directory:
         yield Path(directory)
 
 
@@ -224,6 +226,10 @@ def test_shared_launchers_drop_the_ambient_environment(poison, root):
     child = json.loads(log.read_text())
     assert not set(child) & set(AMBIENT_DENY)
     assert_isolated_home(child, real)
+    if sys.platform == "win32":
+        assert child["SYSTEMROOT"] == os.environ["SYSTEMROOT"]
+        assert child["USERPROFILE"] == child["HOME"]
+        assert set(child) <= set(BASE_KEYS) | set(HOME_KEYS) | {"PYTHONPATH"}
 
 
 def test_home_comparisons_hold_with_a_userprofile_only_real_home(monkeypatch, tmp_path):
