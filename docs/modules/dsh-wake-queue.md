@@ -6,7 +6,7 @@ This contract operates on one TeamUp request and DSH session at a time. The Clie
 
 ## Local bridge
 
-All queue operations use `POST /wake/queue` at the same loopback origin and with the same private bearer as `POST /wake`. Every request has `action`, `sessionId`, and `requestId`. Use the same session ID and text limits as ordinary wake. The table lists the additional fields and the meaning of each result.
+All queue operations use `POST /wake/queue` at the same loopback origin and with the same private bearer as `POST /wake`. Every request has `action`, `sessionId`, and `requestId`. Use the same session ID and text limits as ordinary wake. The table lists the additional fields and the meaning of each result. A wake naming a session id the bridge is not serving is refused with HTTP 404 and error `not_found`, with a redacted log line carrying no text, token or path. The bridge never falls back to another session.
 
 | Action | Additional fields | Result |
 | --- | --- | --- |
