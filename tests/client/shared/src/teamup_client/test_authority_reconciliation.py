@@ -579,8 +579,23 @@ def test_history_gap_found_after_the_read_fences_immediately(profile):
         assert status["cursor"] == 0
         assert len(wire.posts) == 1
     finally:
+        # Restore the real core methods first, so the fence itself blocks I/O.
         core.next_public_projection = original
         projection.close()
+
+    reopened = start()
+    try:
+        status = reopened.status()
+        assert status["state"] == "fenced", "the fence survives a restart"
+        assert status["pending"] == message_id
+        assert status["cursor"] == 0
+        reads, posts = wire.reads, len(wire.posts)
+        assert asyncio.run(reopened.flush(post=False))["state"] == "fenced"
+        assert asyncio.run(reopened.flush(post=True))["state"] == "fenced"
+        assert wire.reads == reads, "a fenced projection makes no provider read"
+        assert len(wire.posts) == posts, "a fenced projection never posts"
+    finally:
+        reopened.close()
 
 
 def test_history_gap_during_the_read_fences_persists_and_stops_io(profile):
@@ -598,10 +613,8 @@ def test_history_gap_during_the_read_fences_persists_and_stops_io(profile):
         assert status["state"] == "fenced", "a gap during the read fences like one before it"
         assert status["pending"] == message_id
         assert status["cursor"] == 0
-        reads = wire.reads
-        assert asyncio.run(projection.flush(post=False))["state"] == "fenced"
-        assert wire.reads == reads, "a fenced projection makes no further provider I/O"
     finally:
+        # Restore the real provider method first, so the fence itself blocks I/O.
         wire.read_changes = original
         projection.close()
 
@@ -610,5 +623,13 @@ def test_history_gap_during_the_read_fences_persists_and_stops_io(profile):
         status = reopened.status()
         assert status["state"] == "fenced", "the fence survives a restart"
         assert status["pending"] == message_id
+        assert status["cursor"] == 0
+        reads, posts = wire.reads, len(wire.posts)
+        assert asyncio.run(reopened.flush(post=False))["state"] == "fenced"
+        assert asyncio.run(reopened.flush(post=True))["state"] == "fenced"
+        assert wire.reads == reads, "a fenced projection makes no provider read"
+        assert len(wire.posts) == posts, "a fenced projection never posts"
     finally:
         reopened.close()
+
+
