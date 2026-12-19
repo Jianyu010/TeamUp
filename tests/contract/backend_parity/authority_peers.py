@@ -482,9 +482,13 @@ async def authority_peers(provider, root, *, secure_private=True, harness=False)
 
 @asynccontextmanager
 async def designated_room(provider, count, *, successor=False):
+    from ._native_peers import needs_polled_successor
+
     with fixture_directory() as directory:
         async with authority_peers(
-            provider, Path(directory) / "profile", harness=successor
+            provider,
+            Path(directory) / "profile",
+            harness=successor and not needs_polled_successor(),
         ) as peers:
             clients = [peers.a, peers.b, peers.c][:count]
             ids = []

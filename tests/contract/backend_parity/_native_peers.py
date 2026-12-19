@@ -59,7 +59,10 @@ async def native_room(provider, count, *, successor=False):
             server = stack.enter_context(service)
             wait_for(lambda: tcp_is_ready(port), server)
             if harness:
-                env = await stack.enter_async_context(harness.listening())
+                if needs_polled_successor():
+                    env = {"CLAUDE_CODE_SESSION_ID": harness.session_id}
+                else:
+                    env = await stack.enter_async_context(harness.listening())
             peers, ids = [], []
             for index, dev in enumerate(developers):
                 stack.enter_context(dev.daemon())
@@ -94,6 +97,10 @@ async def native_room(provider, count, *, successor=False):
             if harness:
                 await asyncio.to_thread(developers[1].grant_wake, room)
             yield room, peers, ids, developers
+
+
+def needs_polled_successor():
+    return sys.platform == "win32" and not hasattr(asyncio, "open_unix_connection")
 
 
 def room_peers(provider, count, *, successor=False):
