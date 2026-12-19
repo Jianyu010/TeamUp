@@ -819,6 +819,11 @@ def test_client_has_no_direct_handoff_or_invitation_write_routes():
         "/rooms/{room_id}/leadership/confirm",
         "/rooms/{room_id}/invitations/{invitation_id}/revoke",
     }
+    from teamup_client._console import FOCUSED_ROOM_WRITES
+
+    assert not {"invitations", "leadership/handoff", "leadership/confirm"} & set(
+        FOCUSED_ROOM_WRITES.values()
+    )
     for path in root.rglob("*.py"):
         if path.name in allowed:
             continue

@@ -403,7 +403,7 @@ class Coordinator:
             if result is None:
                 raise ClientError(
                     "unsupported_capability",
-                    "This connection does not provide that operation.",
+                    f"The Server does not advertise the durable {method} command; upgrade the Server.",
                 )
         else:
             result = None

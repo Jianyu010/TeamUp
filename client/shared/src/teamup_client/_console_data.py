@@ -623,7 +623,7 @@ class ConsoleReader:
                 if not path:
                     raise ClientError(
                         "unsupported_capability",
-                        "This connection does not provide that operation.",
+                        f"The Server does not advertise the durable {method} command; upgrade the Server.",
                     )
                 session = self._current(identity)
                 if session is None:
