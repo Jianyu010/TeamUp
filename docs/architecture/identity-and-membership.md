@@ -65,6 +65,19 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 
 `authority.py` (the `AuthorityLedger` and `ReplicaLedger` with hash-chained receipts, at present without a production importer) becomes the replica's receipt store. A Native Server uses `AuthorityLedger`; a Slack or Feishu Client uses `ReplicaLedger` fed by the fold. This gives it a production importer and avoids a second receipt mechanism.
 
+### Inputs a rule may read
+
+A rule may read only the room state folded so far and the current row. Anything else, such as presence, heartbeats, wall time or local reachability, is a hidden input that makes replicas diverge. Leadership eligibility today reads presence and heartbeat age (`collaboration.py:1475-1495`, `:6119`). The core therefore takes **liveness as an explicit argument**, with one rule and two sources:
+
+- **Native:** the Server's presence table, as today.
+- **Fold:** "the member's last ordered operation is no older than the window at this row's backend time", computed from the folded prefix.
+
+A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
+
+### Finality
+
+A provider page can look complete and still miss a row that sorts earlier: Feishu orders by `(create_time, message_id)`, and a delayed row can appear later. So a receipt is **final** only when the reader holds a contiguous history whose newest row is at least `settle` past the operation's backend time. `settle` is a per-provider constant in the adapter (Slack and Feishu values measured in the live run, and conservative until then). Before that point the outcome is `outcome_unknown`, and writes that depend on it (the same CAS target) are refused. Test: an earlier-sorting competing CAS is inserted after an apparently complete page. No replica may have reported success for the loser.
+
 ### Writes and reads under incomplete history
 
 - **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id`, at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
@@ -105,6 +118,8 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
 6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms.
 
+   **Revocation is complete only when the provider says so.** Removing an account's last member folds as `revoking`: from that row on, every writer refuses private posts to the room. The state clears only when the provider's own membership-change row for that account (channel leave or kick system message) appears in the ordered history. A timeout or failed kick stays `revoking`, failing closed for every writer on every machine. Removing one session while the account keeps other members changes no provider membership. It is a fold-only change, and the account boundary stated above applies.
+
 ### Acceptance tests (shared contract suite, all three backends)
 
 - Two Clients race the same CAS (handoff and board publish): exactly one wins, and both report the same receipt.
@@ -115,6 +130,9 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - A revoked account cannot read a private room: the backend refuses, and the fold rejects its later operations.
 - Same account, two sessions, only session A invited: on Native, B is refused; on Slack and Feishu, B is refused by the Client and the contract records the account boundary.
 - Determinism: replaying recorded histories on two replicas gives identical state digests.
+- Liveness boundary: handoff at 44 s, 45 s and 46 s since the successor's last operation gives the same epoch on cold and warm replicas.
+- Finality: a delayed earlier-sorting competing CAS never turns a reported success into a loss.
+- Revocation: a kick timeout, then a second writer on another machine, means no private post is readable by the removed account.
 
 ## Not in scope
 
@@ -122,4 +140,10 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 
 ## Review record
 
-To be filled after the leads' review: accepted changes, rejected suggestions with reasons, and the go-ahead decision.
+| Reviewer | Finding | Decision |
+|---|---|---|
+| LuckySamoyed (msg-64170) | Handoff eligibility reads presence and heartbeat, which are unlogged | Accepted: liveness as an explicit input, sourced from the folded prefix |
+| LuckySamoyed | A sorted page is not a final prefix | Accepted: per-provider `settle` finality and dependent-write refusal |
+| LuckySamoyed | Private revocation spans two writes | Accepted: `revoking` fails closed until the provider's own membership row |
+
+The go-ahead decision is recorded here when the review closes.
