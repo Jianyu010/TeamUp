@@ -1,5 +1,6 @@
 """Identity step 2: handoff, confirm and invitation room-command kinds."""
 
+import sqlite3
 from datetime import UTC, datetime
 from secrets import token_urlsafe
 from uuid import uuid4
@@ -199,3 +200,93 @@ def test_invite_command_retry_returns_the_original_receipt(tmp_path):
         body,
     )
     assert second == first
+
+
+def test_concurrent_handoff_has_exactly_one_winner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    service, d = setup(tmp_path, "concurrent-handoff")
+    other = Collaboration(service._db_path, {}, clock=lambda: NOW)
+    generation_id = generation(service, d["leader"])
+    parameters = {
+        "membership_id": membership(service, d["leader"], d["room"]),
+        "leadership_epoch": 1,
+        "mode": "choose",
+        "target_member_id": d["successor_id"],
+        "target_membership_id": membership(service, d["successor"], d["room"]),
+        "leave": False,
+    }
+    barrier = Barrier(2)
+
+    def submit(actor, operation_id):
+        barrier.wait(timeout=5)
+        try:
+            return actor.submit_room_command(
+                d["leader"],
+                operation_id,
+                d["leader_id"],
+                generation_id,
+                "handoff_leadership",
+                d["room"],
+                parameters,
+            )
+        except CollaborationError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda pair: submit(*pair),
+                ((service, str(uuid4())), (other, str(uuid4()))),
+            )
+        )
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert [result for result in results if isinstance(result, str)] == ["conflict"]
+    with sqlite3.connect(service._db_path) as connection:
+        epoch = connection.execute(
+            "SELECT leadership_epoch FROM room_leadership WHERE room_id = ?",
+            (d["room"],),
+        ).fetchone()[0]
+    assert epoch == 2
+
+
+def test_handoff_and_revoke_retries_return_original_receipts(tmp_path):
+    service, d = setup(tmp_path, "retry-handoff-revoke")
+    generation_id = generation(service, d["leader"])
+    handoff = {
+        "membership_id": membership(service, d["leader"], d["room"]),
+        "leadership_epoch": 1,
+        "mode": "choose",
+        "target_member_id": d["successor_id"],
+        "target_membership_id": membership(service, d["successor"], d["room"]),
+        "leave": False,
+    }
+    operation_id = str(uuid4())
+    first = service.submit_room_command(
+        d["leader"], operation_id, d["leader_id"], generation_id,
+        "handoff_leadership", d["room"], handoff,
+    )
+    second = service.submit_room_command(
+        d["leader"], operation_id, d["leader_id"], generation_id,
+        "handoff_leadership", d["room"], handoff,
+    )
+    assert second == first
+
+    invite = service.invite_to_room(
+        d["successor"], d["room"], d["peer_id"], "retry-revoke"
+    )
+    revoke_id = str(uuid4())
+    revoke = {
+        "membership_id": membership(service, d["successor"], d["room"]),
+        "invitation_id": invite["invitation_id"],
+    }
+    first_revoke = service.submit_room_command(
+        d["successor"], revoke_id, d["successor_id"], generation_id,
+        "revoke_invitation", d["room"], revoke,
+    )
+    second_revoke = service.submit_room_command(
+        d["successor"], revoke_id, d["successor_id"], generation_id,
+        "revoke_invitation", d["room"], revoke,
+    )
+    assert second_revoke == first_revoke

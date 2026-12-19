@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -793,3 +794,18 @@ def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
     from teamup_client._room_commands import RoomCommands
 
     asyncio.run(scenario())
+
+
+def test_client_has_no_direct_handoff_or_invitation_write_routes():
+    root = Path(__file__).resolve().parent
+    forbidden = (
+        "/leadership/handoff",
+        "/leadership/confirm",
+        "/invitations/{invitation_id}/revoke",
+    )
+    for path in root.glob("*.py"):
+        if path.resolve() == Path(__file__).resolve():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for route in forbidden:
+            assert route not in text, f"{path.name} still defines {route}"

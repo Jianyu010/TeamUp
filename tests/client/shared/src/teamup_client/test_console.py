@@ -1363,6 +1363,8 @@ def test_focused_room_write_uses_exact_origin_and_requested_approved_session(rou
         actor = "9" * 64
         active = [ConsoleSession(actor, "codex", "api", "selected-secret")]
         calls = []
+        commands = []
+        queued = route in {"room-invitations", "room-leadership"}
 
         async def upstream(method, path, token, *, query=None, body=None):
             calls.append((method, path, token, query, body))
@@ -1370,8 +1372,17 @@ def test_focused_room_write_uses_exact_origin_and_requested_approved_session(rou
                 raise ClientError("conflict", "Conflicting request")
             return {"room_id": ROOM}
 
+        class Lifecycle:
+            async def room_command(self, identity, method, params):
+                commands.append((identity, method, params))
+                return {"room_id": ROOM}
+
         async with (
-            serve_console(ConsoleReader(lambda: tuple(active), upstream)) as url,
+            serve_console(
+                ConsoleReader(
+                    lambda: tuple(active), upstream, Lifecycle() if queued else None
+                )
+            ) as url,
             httpx.AsyncClient(trust_env=False) as client,
         ):
             origin, token = url.split("#")
@@ -1384,11 +1395,15 @@ def test_focused_room_write_uses_exact_origin_and_requested_approved_session(rou
             accepted = await client.post(address, params=params, json=body, headers=auth)
             assert accepted.status_code == 200
             assert accepted.json() == {"state": "ready", "room_id": ROOM}
-            assert calls == [("POST", f"/rooms/{ROOM}/{suffix}", "selected-secret", None, body)]
+            if queued:
+                assert calls == []
+                assert len(commands) == 1
+            else:
+                assert calls == [("POST", f"/rooms/{ROOM}/{suffix}", "selected-secret", None, body)]
             active.clear()
             missing = await client.post(address, params=params, json=body, headers=auth)
             assert missing.status_code == 404
-            assert len(calls) == 1
+            assert len(calls) == (0 if queued else 1)
 
     asyncio.run(scenario())
 

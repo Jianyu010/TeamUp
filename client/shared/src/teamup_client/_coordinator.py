@@ -400,6 +400,11 @@ class Coordinator:
             fields.pop("client_request_id", None)
         if durable:
             result = await self._dispatch_room_command(session, method, params)
+            if result is None:
+                raise ClientError(
+                    "unsupported_capability",
+                    "This connection does not provide that operation.",
+                )
         else:
             result = None
         self.bindings.require_binding(session, revision)
