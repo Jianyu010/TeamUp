@@ -581,3 +581,34 @@ def test_history_gap_found_after_the_read_fences_immediately(profile):
     finally:
         core.next_public_projection = original
         projection.close()
+
+
+def test_history_gap_during_the_read_fences_persists_and_stops_io(profile):
+    wire, start, send, core, _token, _room, _state_path = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    original = wire.read_changes
+
+    async def gap_before_page(cursor):
+        await original(cursor)
+        raise CollaborationError("history_gap")
+
+    wire.read_changes = gap_before_page
+    try:
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "fenced", "a gap during the read fences like one before it"
+        assert status["pending"] == message_id
+        assert status["cursor"] == 0
+        reads = wire.reads
+        assert asyncio.run(projection.flush(post=False))["state"] == "fenced"
+        assert wire.reads == reads, "a fenced projection makes no further provider I/O"
+    finally:
+        wire.read_changes = original
+        projection.close()
+
+    reopened = start()
+    try:
+        status = reopened.status()
+        assert status["state"] == "fenced", "the fence survives a restart"
+        assert status["pending"] == message_id
+    finally:
+        reopened.close()
