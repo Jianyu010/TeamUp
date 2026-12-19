@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  creationRetentionDialog, focusedRoomPanel, isRoomLeader, leadershipDialog, leadershipKnown, leaseWindow,
+  creationRetentionDialog, focusedRoomPanel, invitationActionParams, isRoomLeader, leadershipDialog, leadershipKnown,
+  leaseWindow, privateAcceptParams,
 } from "../../../../../../client/shared/src/teamup_client/console/console-focused-rooms.mjs";
 
 const room = {id: "room", name: "Release"};
@@ -221,7 +222,7 @@ class Control {
   submit() { return this.listeners.get("submit")({preventDefault() {}}); }
 }
 
-function panel(t, {room = root, rooms, sessions = [leader, peer], respond} = {}) {
+function panel(t, {room = root, rooms, sessions = [leader, peer], respond, nativeShell = false} = {}) {
   const elements = new Map();
   const get = (id) => {
     if (!elements.has(id)) elements.set(id, new Control());
@@ -244,6 +245,7 @@ function panel(t, {room = root, rooms, sessions = [leader, peer], respond} = {})
     rooms: () => rooms ?? [state.room],
     sessions: () => sessions,
     active: () => true,
+    nativeShell: () => nativeShell,
     openRoom: (id) => events.opened.push(id),
     changed: async () => { events.changed++; },
   });
@@ -1021,4 +1023,46 @@ test("making the same parent public clears private child and archive selections"
   assert.equal(view.get("focus-private").checked, false);
   assert.equal(view.get("focus-indefinite").checked, false);
   assert.equal(view.get("focus-retention").hidden, true);
+});
+
+test("invitation actions add expected_member only for native_shell and keep the source member", async (t) => {
+  const pending = {roomId: "room", sessionId: "leader-session", memberId: "lead", invitationId: "inv-1"};
+  assert.deepEqual(privateAcceptParams(pending, {sessions: [{id: "other-session", member_id: "other"}]}),
+    {session: "leader-session", room: "room"});
+  assert.deepEqual(Object.keys(privateAcceptParams(pending, {sessions: []})), ["session", "room"]);
+  // Switching the selected workspace session still accepts as the invitation's own member.
+  assert.deepEqual(privateAcceptParams(pending, {native_shell: true, sessions: [{id: "other-session", member_id: "other"}]}),
+    {session: "leader-session", room: "room", expected_member: "lead"});
+  assert.deepEqual(invitationActionParams({session: "s", room: "r"}, "m", false), {session: "s", room: "r"});
+  assert.deepEqual(invitationActionParams({session: "s", room: "r"}, "m", true),
+    {session: "s", room: "r", expected_member: "m"});
+
+  for (const nativeShell of [false, true]) {
+    const view = panel(t, {
+      nativeShell,
+      respond: (path, _params, action) => {
+        if (path === "/api/room-invitations" && !action) return {state: "ready", invitations: [
+          {invitation_id: "inv-1", invitee_member_id: "peer", invitee_name: "Sam", status: "pending", expires_at: future(60)},
+        ]};
+        if (path === "/api/room-invitations/revoke" && action) return {state: "ready"};
+        return empty;
+      },
+    });
+    await view.api.refresh({forceSettings: true});
+    // A stale render after a session switch still carries this scope's member.
+    if (nativeShell) view.state.actor = {...leader, member_id: "changed-member"};
+    const [invRow] = view.get("focus-invite-pending-list").children;
+    const revokeBtn = invRow.children.find((c) => c.textContent === "Revoke");
+    await revokeBtn.click();
+    const [path, params, body] = view.writes()[0];
+    assert.equal(path, "/api/room-invitations/revoke");
+    assert.deepEqual(body, {invitation_id: "inv-1"});
+    if (nativeShell) {
+      assert.deepEqual(params, {room: "room", session: "leader-session", expected_member: "lead"});
+      assert.deepEqual(Object.keys(params), ["room", "session", "expected_member"]);
+    } else {
+      assert.deepEqual(params, {room: "room", session: "leader-session"});
+      assert.deepEqual(Object.keys(params), ["room", "session"]);
+    }
+  }
 });

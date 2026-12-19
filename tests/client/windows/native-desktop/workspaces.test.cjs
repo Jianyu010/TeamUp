@@ -27,7 +27,7 @@ function setup() {
   const calls=[];const failures=new Set();
   const call=async(profile,req,target,expectedMember)=>{
     calls.push({profile:profile.key,path:target.pathname,session:target.searchParams.get('session'),method:req.method,
-      expectedMember,body:req.method==='POST'?await req.json():null});
+      search:target.search,expectedMember,body:req.method==='POST'?await req.json():null});
     if(failures.has(profile.key)) throw new Error('unavailable');
     if(target.pathname==='/api/workspace') return Response.json(snapshots.get(profile.key));
     return Response.json({state:'ready',source:profile.key,session:target.searchParams.get('session')});
@@ -823,7 +823,99 @@ test('retired history uses the slow scoped deadline',async()=>{
   };
   assert.equal((await waitFor(handler(request('/api/retired?session='+retired.id)),1000)).status,200);
 });
+test('member-scoped invitation and retention reads stay on the selected source session',async()=>{
+  const profile={key:'account',name:'Account'};
+  const snapshot={
+    sessions:[
+      {id:'sibling-a',label:'Sibling A',state:'ready',harness:'codex',member_id:MEMBER_A},
+      {id:'sibling-b',label:'Sibling B',state:'ready',harness:'codex',member_id:MEMBER_B},
+    ],
+    rooms:[{id:ROOM,name:'Shared',latest_message_id:'1',memberships:[
+      {session:'sibling-a',acknowledged:1,current:1},
+      {session:'sibling-b',acknowledged:1,current:1},
+    ]}],
+    retired_sessions:[],directory_available:true,expected_actor_supported:true,room_history_epoch:'epoch-1',
+  };
+  const calls=[];
+  const workspaces=new Workspaces([profile],async (p,req,target,expected)=>{
+    calls.push({path:target.pathname,session:target.searchParams.get('session'),member:expected});
+    if(target.pathname==='/api/workspace') return Response.json(snapshot);
+    if(target.pathname==='/api/my-invitations') {
+      const session=target.searchParams.get('session');
+      return Response.json({state:'ready',invitations:[{invitation_id:'inv-'+session,room_id:ROOM,status:'pending'}]});
+    }
+    if(target.pathname==='/api/private-retention-policy') {
+      return Response.json({state:'ready',policy_digest:'digest-'+target.searchParams.get('session')});
+    }
+    return Response.json({state:'ready'});
+  });
+  const handler=createConsoleHandler(__dirname,()=>null,()=>{},(req,target)=>workspaces.handle(req,target));
+  const data=await workspaces.workspace();
+  const siblingA=data.sessions.find(s=>s.label==='Sibling A');
+  const siblingB=data.sessions.find(s=>s.label==='Sibling B');
+  for(const [session,local,other,member] of [
+    [siblingA,'sibling-a','inv-sibling-b',MEMBER_A],
+    [siblingB,'sibling-b','inv-sibling-a',MEMBER_B],
+  ]) {
+    const invitations=await handler(request('/api/my-invitations?session='+session.id));
+    assert.equal(invitations.status,200);
+    const invitationBody=await invitations.json();
+    assert.deepEqual(invitationBody,{state:'ready',invitations:[{invitation_id:'inv-'+local,room_id:ROOM,status:'pending'}]});
+    assert.equal(JSON.stringify(invitationBody).includes(other),false);
+    const retention=await handler(request('/api/private-retention-policy?session='+session.id));
+    assert.equal(retention.status,200);
+    assert.deepEqual(await retention.json(),{state:'ready',policy_digest:'digest-'+local});
+    assert.equal(calls.at(-1).member,member);
+  }
+  assert.deepEqual(calls.filter(c=>c.path==='/api/my-invitations').map(c=>[c.session,c.member]),[
+    ['sibling-a',MEMBER_A],['sibling-b',MEMBER_B],
+  ]);
+  assert.deepEqual(calls.filter(c=>c.path==='/api/private-retention-policy').map(c=>[c.session,c.member]),[
+    ['sibling-a',MEMBER_A],['sibling-b',MEMBER_B],
+  ]);
+});
 
+test('invitation accept and revoke require the source session expected_member and strip it before forwarding',async()=>{
+  const {workspaces,handler,calls}=setup();
+  const data=await workspaces.workspace();
+  const worker=data.sessions.find(s=>s.label==='Worker');
+  const before=calls.length;
+  for(const path of ['/api/room-invitations/accept','/api/room-invitations/revoke']) {
+    for(const query of [
+      '?room='+ROOM+'&expected_member='+MEMBER_B,
+      '?session='+worker.id+'&room='+ROOM,
+      '?session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_A,
+      '?session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B+'&expected_member='+MEMBER_B,
+      '?session='+worker.id+'&session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B,
+      '?session=unknown&session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B,
+    ]) {
+      const response=await handler(request(path+query,'POST',{invitation_id:'inv-1'}));
+      assert.equal(response.status,409,path+query);
+      assert.equal((await response.json()).state,'membership_changed');
+    }
+  }
+  assert.equal(calls.length,before);
+  for(const [path,body] of [
+    ['/api/room-invitations/accept',{invitation_id:'inv-1'}],
+    ['/api/room-invitations/revoke',{invitation_id:'inv-2'}],
+  ]) {
+    const response=await handler(request(
+      path+'?session='+worker.id+'&room='+ROOM+'&expected_member='+MEMBER_B,'POST',body,
+    ));
+    assert.equal(response.status,200);
+    const forwarded=calls.at(-1);
+    const query=new URLSearchParams(forwarded.search);
+    assert.equal(forwarded.path,path);
+    assert.equal(forwarded.method,'POST');
+    assert.equal(forwarded.profile,'worker');
+    assert.equal(forwarded.session,'same-local-id');
+    assert.equal(forwarded.expectedMember,MEMBER_B);
+    assert.equal(query.get('session'),'same-local-id');
+    assert.equal(query.get('room'),ROOM);
+    assert.equal(query.has('expected_member'),false);
+    assert.deepEqual(forwarded.body,body);
+  }
+});
 test('room shares stay on the selected profile and reject a stale or ambiguous actor before forwarding', async () => {
   const {handler, workspaces, calls, snapshots} = setup();
   snapshots.get('worker').sessions[0].profile_name = 'Not authoritative';
@@ -840,7 +932,9 @@ test('room shares stay on the selected profile and reject a stale or ambiguous a
     const result = await handler(request(path + query, method, body));
     assert.equal((await result.json()).source, 'worker');
     const last = calls.at(-1);
-    assert.deepEqual(last, {profile: 'worker', path, method, body: body ?? null,
+    const {search, ...forwarded} = last;
+    assert.equal(new URLSearchParams(search).get('session'), 'same-local-id');
+    assert.deepEqual(forwarded, {profile: 'worker', path, method, body: body ?? null,
       session: 'same-local-id', expectedMember: MEMBER_B});
   }
   const count = calls.length;

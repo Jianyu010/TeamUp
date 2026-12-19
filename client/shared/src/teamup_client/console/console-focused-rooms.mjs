@@ -35,6 +35,20 @@ const failures = {
 const changed = ["conflict", "forbidden", "not_found", "membership_changed", "room_archived",
   "member_retired", "not_registered", "unauthorized"];
 
+// Invitation accept and revoke carry expected_member only under the native
+// Windows shell. Browser and macOS requests keep their existing exact shape.
+export function invitationActionParams(params, memberId, nativeShell) {
+  return nativeShell === true ? {...params, expected_member: memberId} : params;
+}
+
+export function privateAcceptParams(pending, workspace) {
+  return invitationActionParams(
+    {session: pending.sessionId, room: pending.roomId},
+    pending.memberId,
+    workspace?.native_shell === true,
+  );
+}
+
 function localDate(value) {
   const date = new Date(value);
   return Number.isNaN(date.valueOf()) ? value : date.toLocaleString();
@@ -1097,12 +1111,15 @@ export function focusedRoomPanel(context) {
     const room = context.room();
     const actor = context.actor();
     if (busy || !scope || !room || !actor) return;
+    const scopeMember = scope.member;
+    const nativeShell = context.nativeShell?.() === true;
     await write({
       working: "Revoking invitation…",
       statusTarget: inviteStatus,
-      run: () => request(invitationRevokePath, {room: room.id, session: actor.id}, {
-        body: {invitation_id: invitationId},
-      }),
+      run: () => request(invitationRevokePath,
+        invitationActionParams({room: room.id, session: actor.id}, scopeMember, nativeShell), {
+          body: {invitation_id: invitationId},
+        }),
       done: async () => {
         setStatus("Invitation revoked.", inviteStatus);
         await loadPendingInvitations();
