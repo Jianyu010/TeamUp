@@ -2,7 +2,7 @@
 
 **Status: draft.** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-63052, and `docs/architecture/parity-evidence.md`. Main is `8302bc97` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-63067, and `docs/architecture/parity-evidence.md`. Main is `8302bc97` at the time of writing.
 
 ## How to read a row
 
@@ -64,8 +64,8 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63052, and `docs/a
 | faults | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; no live provider or real rate limit; Contract job failed at 3c70e199; re-run at the merge commit |
 | faults | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; no live provider or real rate limit; Contract job failed at 3c70e199; re-run at the merge commit |
 | faults | Native | Windows | gap | msg-62872 | main `afc9791f` | simulated | Native faults cover Client retry and reservation only; Server-side dedup is not exercised |
-| ordering | Native | macOS | gap | msg-62832, msg-62843 | main `afc9791f` | simulated | No native ordering evidence kind; the #417 fixture is required; #417 has no ordering kind and `ORDERING_PROVIDERS` is Slack and Feishu only (msg-63044, msg-63046) |
-| ordering | Native | Windows | gap | msg-62832, msg-62843 | main `afc9791f` | simulated | Same named gap; must not be reported as parity; #417 has no ordering kind and `ORDERING_PROVIDERS` is Slack and Feishu only (msg-63044, msg-63046) |
+| ordering | Native | macOS | gap | msg-63054, msg-63044, msg-63046 | main `8302bc97` | simulated | No `native-*` node exists in test_ordering; `ORDERING_PROVIDERS` is slack/feishu only; duplicate_history and duplicate_ref are fault guards, not ordering evidence; #417 stays a separate named gap |
+| ordering | Native | Windows | gap | msg-63054, msg-63044, msg-63046 | main `8302bc97` | simulated | No `native-*` node exists in test_ordering; `ORDERING_PROVIDERS` is slack/feishu only; duplicate_history and duplicate_ref are fault guards, not ordering evidence; #417 stays a separate named gap |
 | ordering | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Standalone gate 77 passed, including early_end_without_head; Contract job failed at 3c70e199; re-run at the merge commit |
 | ordering | Slack | Windows | pass | msg-62799 | main `afc9791f` | simulated | 25 external ordering cases; synthetic transports, subprocess and external network blocked |
 | ordering | Slack | macOS | gap | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | The `latest`/`inclusive` walk is unverified against the vendor reference; fixtures pin behaviour only |
@@ -99,6 +99,53 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63052, and `docs/a
 | faults | all | macOS | pending-merge | msg-63005 | PR #448 `ae58a346` (now merged as `8302bc97`; not re-run there) | simulated | test_faults 27/27 (9 per backend); Native NS-20J 1/1 and upstream send errors 72/72; the macOS requirement for #448 is met |
 
 | retries | Native | Windows | pass | msg-63044 | main `8302bc97` | simulated | Server-side: `tests/server/src/teamup_server/test_room_commands_http.py::test_durable_send_checks_actor_and_replays_without_a_second_message` passed on a real loopback Server (wrong actor denied, same receipt, one reader-visible message); this partly addresses gap 3 |
+| retries | Native | Windows | gap | msg-63065, msg-63066 | main `8302bc97` | simulated | Client-Server lost reply (send_message, unkeyed create_room): 2/2, a real Server behind a dropping relay, restart and reopen, one operation ID, one effect; independent probe, not checked in |
+## macOS acceptance matrix from #46 (P1+P2)
+
+Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.18. P1 ran with `env -i`, a temporary HOME and TMPDIR and `NO_PROXY=127.0.0.1,localhost`; every row is simulated or offline (real Server and Client, MCP and UDS, with fake harness sockets and MockTransport). No row is a live parity claim. The `7e118cf3` and `8302bc97` reruns were in progress when this draft was written; when the `8302bc97` rerun lands, these rows are superseded and only the main-revision rerun counts as `pass` (msg-63056, msg-63057, msg-63060).
+
+| Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| acceptance (nightly, 9 files) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | 20 passed, 0 failed, 0 skipped in 118.69s |
+| identity | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns04_members 2 passed: register and find over HTTP and MCP |
+| rooms and admission | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns05_rooms 1 passed: room creation and join; non-member refusal |
+| boards | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns06_board 2 passed: board gate over HTTP and MCP |
+| wake | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns07_mentions 1 passed: live notice, offline backfill once, idempotent resend, no replay after restart |
+| DMs and privacy | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns08_private 1 passed: two-member conversation |
+| wake (DM) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns08_dm_wake 2 passed: same and cross account, three bindings, unauthorized sender blocked, recipient-only prompt, no DM body logged |
+| tasks | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns18_task_details 3 passed: addressed visibility, task tools and persistence, tracer invalidation |
+| rooms and admission (room sync) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns20_room_sync 6 passed: baseline, racing write, catch-up without SSE, scope, hidden page, archive, left room |
+| DMs and privacy | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns37_private_lifecycle 2 passed: private lifecycle end to end; public churn and quiet inactivity |
+| retries | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | NS-20J on main 1 passed in 145.91s: same operation_id, no automatic resend |
+| acceptance (system workflow, 5 files) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | 8 passed in about 35s: task, focused room, room archive, cross-component, shared binding retirement |
+| wake | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | integration wake, 5 files, 8 passed in 24.56s: only the mentioned attached session woken, unauthorized and unbound not woken, same-key reply once |
+| rooms and admission | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | creation, public admission, non-member refusal (NS-04, NS-05, system focused_room and cross_component) |
+| rooms and admission | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | private admission, invite, revoke, remove (NS-37, NS-08 private, system shared_binding_retirement) |
+| boards and tasks | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | board and task updates (NS-06, NS-18, system task_workflow and focused_room) |
+| retries | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | same-ID retry after restart (NS-20J on main, NS-07 idempotent resend) |
+| wake | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | targeted room wake, one target once and zero bystanders (NS-07 and integration test_wake) |
+| wake | Native | macOS | gap | msg-63056 | main `afc9791f` | simulated | targeted room wake with two siblings both wake-eligible: no dedicated case; named gap 23 |
+| wake (DM) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | DM wake and no DM leakage (NS-08B, NS-08C; two accounts, three bindings) |
+| retries | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_designated_window.py 2 passed (slack-100, feishu-50) |
+| faults | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_transport.py 21 passed (7 cases x 3), offline fake |
+| faults | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_faults.py 27 passed (9 cases x 3), offline fake |
+| ordering | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_ordering.py 25 passed, offline fake |
+| ordering | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_reordered_history.py 2 passed, offline fake |
+| release gate | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | run_matrix.py standalone gate 75 passed (48 transport + 27 ordering) |
+| release gate (collaboration) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | release parity, 8 files, 48 passed in 146.63s; Slack and Feishu 32 nodes each |
+| faults (provider) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | providers/test_external.py 36 passed |
+| connection setup (CLI profile) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | providers/test_feishu_profile.py 10 passed; not a parity claim |
+| faults | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | group-only send and history, simulated: transport 21 and faults 27; history is polled or manual, no SSE |
+| faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | group-only send and history, live: no approved private test chat or credentials; named gap 24 |
+| rooms and admission | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | group-only room creation, admission, invite-revoke-remove, board, task, wake and private, simulated; private returns private_transport_unavailable before any group I/O |
+| acceptance (designated profile) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | designated single-host profile, 8 cases x pos/neg = 16 nodes each; projection, outbox and wake scheduled by the Client |
+| ordering | Slack | macOS | pass | msg-63057 | main `afc9791f` | simulated | latest/inclusive walk is fixture-pinned only; vendor semantics unverified (named gap 9) |
+| ordering | Feishu | macOS | n/a | msg-63057 | main `afc9791f` | simulated | declares order none; ordering unsupported is recorded as n/a, not pass |
+| DMs and privacy | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | designated secure_private positive: no leak to the group wire |
+| DMs and privacy | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | group-only refusal |
+| DMs and privacy | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | live secure path blocked; named gap 24 |
+| faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | real provider rate limits, real accounts, real history, cross-machine and Windows: NOT_RUN or BLOCKED; named gap 24 |
+
 ## Cells with no evidence
 
 These cells have no row above. They are `gap` by absence, not `pass`.
@@ -116,8 +163,8 @@ These cells have no row above. They are `gap` by absence, not `pass`.
 Each gap names the evidence it came from. A gap is not a product failure unless the note says so.
 
 1. **Native ordering** is pending the #417 fixture; there is no native ordering evidence kind (msg-62832, msg-62843, msg-62899).
-2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged (msg-63044, msg-63046); the afc9791f-only limitation is retired.
-3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046).
+2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged, and #448 closes the Native send-outcome gap at `8302bc97` (msg-63044, msg-63046, msg-63055); the afc9791f-only limitation is retired.
+3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067).
 4. **AF_UNIX negative CAS is macOS-only**; Windows lacks AF_UNIX (msg-62860, msg-62864, msg-62899).
 5. **Native Windows lacks the human-account Console routes**; the sessionless human-account, `/api/access` and `/api/room-previews` routes are recorded as known differences in PR #452 (issue #450, msg-62810, msg-62899).
 6. **DSH bridge session validation is external**: the bridge detects an unserved session by matching controller error text, with no typed signal yet, and the plugin can only map a controller `not_found` to 404. A wake can also reach a session that is not bound; #432 classifies that as an authorization defect and it is in scope as a bug fix (#48, msg-62808, msg-62879, msg-62947, msg-62745, msg-62790, msg-62845).
@@ -125,7 +172,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 8. **Windows Settings (#446)** has no packaged Electron, no real safeStorage or DPAPI and no live credentials; it is simulated only until an installed #41 build runs it (msg-62901).
 9. **Slack `latest`/`inclusive` walk semantics** are unverified against the vendor reference; fixtures pin the behaviour only (msg-62901, parity-evidence.md).
 10. **Feishu ordering** declares `order none`, so those cells are `n/a` by declaration, not `pass` (msg-62901, parity-evidence.md).
-11. **#448's NS-20J nightly** is Unix-socket-only and has never run on Windows; it is macOS-only evidence, and the macOS run from #46 is still pending (msg-62901, msg-62906, msg-62922).
+11. **#448's NS-20J nightly** is Unix-socket-only and has never run on Windows; it is macOS-only evidence; the macOS run from #46 ran at `ae58a346` (msg-63005), and a re-run at `8302bc97` is pending (msg-62901, msg-62906, msg-62922).
 12. **Windows external private and CAS cells**: 5 of 13 at `afc9791f` are fixture failures, so they are blocked and rerun after #454, not product failures (msg-62860, msg-62901).
 13. **#449 residual**: an MCP fixture launched without HOME outside pytest falls back to the SDK default; this is a harness-only gap, not a product one (msg-62846, msg-62901).
 14. **Durable room-command queue**: there is no owner abandon or resolve command (#417 known gap), so a row blocked by access loss or generation rotation stays blocked (msg-62837, msg-62901).
@@ -137,13 +184,15 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 20. **WSL launcher sessions assertion** fails on macOS 27.2.1 at `afc9791f` and `06466e8f`; issue #453 is labelled `agent/human-only` (msg-62896).
 21. **cp936 boundary reads**: `tests/test_boundaries.py` under cp936 with utf8_mode=0 gave 8 failed and 7 passed at `8e075a07`; PR #447 merged; main is now `7e118cf3` (msg-62751).
 22. **macOS system tests need a proxy fixture fix**: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`, so a system HTTP proxy turns loopback calls into 502; the product's loopback clients already set it. Fixture bug, not product (msg-62950, msg-62956).
+23. **Native targeted wake with two sibling sessions both wake-eligible: NOT_RUN.** No dedicated case exists; assigned to Junfei Worker2 (msg-63060, msg-63062).
+24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
 
 ## Resolved and open questions for the reviewers
 
 1. Resolved by reading: `parity-evidence.md` line 73 is conditional ("until those scenarios have executable coverage"), all eight `test_release_<case>.py` files are on main, and `run_matrix.py` fails `--release` only on missing, ordering, invalid or pending gaps. A 125-pass run is consistent with that sentence, not a contradiction. The parity claim itself needs a passing release CI job invoking the runner with `--release` (line 83); msg-62828 was a local macOS run at an unmerged head, so it is pre-merge evidence. See the "release gate" rows.
 2. Every Windows and macOS run in the room used `afc9791f`, which predates #447. Main is `7e118cf3`.
 3. Rows at PR heads (#441, #446, #448, #452, #454) are not main. The lead's merge order is #447, then #446, then #426; after #426 lands, the stock Windows rerun replaces the 5/13 result.
-4. The macOS connection-setup lane (Haowen, #46) had not started when this draft was written.
+4. Superseded: the macOS lane (#46) reported its P1+P2 matrix at `afc9791f` (msg-63056, msg-63057); the `7e118cf3` and `8302bc97` reruns were in progress when this draft was written.
 5. The room's 125 at `3c70e199` is two more than 48 + 27 + 48 = 123, which Haowen's macOS run at `afc9791f` reports (msg-62944). The room does not itemize the two extra nodes at `3c70e199`.
 
 ## Run notes
