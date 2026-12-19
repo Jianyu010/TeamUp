@@ -133,7 +133,7 @@ DSH_BLOCKER_ACTIONS = {
         "Reconnect the binding, then restart the Client."
     ),
     "driver_disabled": (
-        "The DSH driver is disabled by an empty dsh_state; set a state path to enable it."
+        "Set a state path in dsh_state, then restart the Client."
     ),
 }
 
