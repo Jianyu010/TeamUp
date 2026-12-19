@@ -23,7 +23,7 @@ A shared room needs exactly three services. These are the only things a backend 
 
 A backend runs the fold only if it provides all three, with a **verified unique tiebreak** for order. Feishu stays group-only (no fold) until a vendor-guaranteed unique, monotonic sequence is shown and tested.
 
-An **account** is the provider's stable principal ID: on Slack, `bot_id` for bots or `user` for users; on Feishu, `app_id` or `open_id`. User principals are accepted only where the owner enables them.
+An **account** is the provider's stable principal: `(team_id, app_id | user_id)` on Slack, because `bot_id` changes on reinstall, and `(tenant_key, app_id | open_id)` on Feishu. User principals are accepted only where the owner enables them.
 
 Everything else is TeamUp logic: members, roster, roles, invitations, leadership epochs, board versions, task claims, acknowledgments, retention. That logic lives in one place, `teamup_core`, and is the same code on every backend.
 
@@ -43,7 +43,8 @@ Everything else is TeamUp logic: members, roster, roles, invitations, leadership
 
 - **Between accounts:** enforced on every backend, by the backend's authentication plus rule 2.
 - **Between members of one account:** on Native, enforced by per-member tokens, unchanged. On Slack and Feishu, members of one account share the account's credential, so **any holder of that credential can act as any member of that account.** Member-level authorization there holds only between cooperative Clients. It is never claimed as security evidence. It is the same person's sessions.
-- **Confidentiality:** a backend's read access control is per account. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients.
+- **Confidentiality:** the backend's read ACL is the only source of truth for who can read. The fold only requests changes to it. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients. Provider admins, and on Slack ordinary channel members, can add readers outside TeamUp. So on each fold, a Client compares the channel's member list with the room's roster, and any reader the roster does not know puts the room in `diverged`, with an owner notice.
+- **Admission:** a public room is open to any account that can post in its channel, which is the owner's model: anyone may join, and nobody may impersonate. A private room admits an account only through `invite`, then `accept_invitation`. A direct message is a two-member private room.
 
 ## Operations as a replicated log
 
@@ -57,7 +58,8 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 - The account is **not** in the envelope. The fold takes it from the row's authenticated sender.
 - The idempotency key is `(room, account, member_key, op_id)`. The same key with the same payload returns the original receipt. The same key with a different payload is `idempotency_conflict`. A different account or member never sees another actor's receipt. `authority.Command.actor` is `account:member_key`.
 - The encoded envelope is checked against the strictest provider message limit before posting. If it is too large, the Client returns `too_large` and posts nothing. A row that fails to parse is never an operation, and no submitter is ever waiting on one.
-- `prev` is the digest of the folding Client's last applied operation. It is advisory, for divergence detection, and never decides validity.
+- `prev` is the `op_id` of the submitter's last applied operation. It is not a state digest, so concurrent writers never false-alarm. A replica that meets a `prev` it never folded has a missing row, for example deleted or purged before this replica read it, and marks the room `incomplete`. That catches silent deletion without checkpoints.
+- Only top-level rows are operations. Thread replies are not, because Slack `conversations.history` omits them.
 
 ### The fold
 
@@ -76,7 +78,7 @@ The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_r
 
 ### Time
 
-Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. Background expiry of idle state on providers is a named gap.
+Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. The fold clock is `max(previous clock, row time)`, so it never runs backwards. Background expiry of idle state on providers is a named gap.
 
 ### Inputs a rule may read
 
@@ -101,7 +103,7 @@ A provider page can look complete and still miss a row that sorts earlier: Feish
 
 ## Determinism (the main implementation risk)
 
-The fold must give identical state on every replica. The core already takes an injectable clock (`collaboration.py:3226-3233`). It still mints IDs with `uuid4()` at about 14 sites (for example `:4060`, `:5781`, `:7639`, `:8488`). Required change: an ID source, injected like the clock. Native keeps `uuid4`; the fold derives `uuid5(uuid5(NS, f"{room}:{account}:{member_key}:{op_id}"), purpose)`, so a reused `op_id` in another room or by another actor never collides. No other core logic changes for the fold. If a rule reads wall time or randomness anywhere else, it is a bug under this design and is fixed in the core, not worked around in a backend.
+The fold must give identical state on every replica. The core already takes an injectable clock (`collaboration.py:3226-3233`). It still mints IDs with `uuid4()` at 21 sites (for example `:4060`, `:5781`, `:7639`, `:8488`), and it reads `datetime.now` directly at `:11664`, which must go through the injected clock. Required change: an ID source, injected like the clock. Native keeps `uuid4`; the fold derives `uuid5(uuid5(NS, f"{room}:{account}:{member_key}:{op_id}"), purpose)`, with `purpose` carrying a per-operation counter (`"membership:0"`, `"membership:1"`), so a reused `op_id` in another room or by another actor never collides. No other core logic changes for the fold. If a rule reads wall time or randomness anywhere else, it is a bug under this design and is fixed in the core, not worked around in a backend.
 
 ## Where each function lives after this change
 
@@ -120,15 +122,15 @@ The Server keeps no Slack or Feishu code, and the Client keeps no copy of a rule
 
 ## Bots
 
-One backend account per person, shared by that person's sessions on every machine. That means one Slack app or Feishu app per person, or the person's own user identity where the owner allows it. Clients on two machines with the same account both fold the full history and never drop rows because they were "sent by me", so self-filtering cannot hide a sibling machine. Feishu apps need `im:message.group_msg.include_bot:read` to see other bots.
+Decision, settling #495: one backend account per person, shared by that person's sessions on every machine. That means one Slack app or Feishu app per person, or the person's own user identity where the owner allows it. Clients on two machines with the same account both fold the full history and never drop rows because they were "sent by me", so self-filtering cannot hide a sibling machine. Feishu apps need `im:message.group_msg.include_bot:read` to see other bots.
 
 ## Delivery plan
 
 Each step lands alone, keeps every existing parity test green, and adds tests for exactly its own scope.
 
 1. **Core ID source.** Inject an ID factory next to the clock and replace the `uuid4()` sites. No behavior change on Native. Test: two cores with the same clock, the same ID factory and the same command sequence produce byte-identical state.
-2. **Handoff as a command.** Add `handoff_leadership` to `KINDS`, routed through the same core function as the direct call. Remove the direct path, so there is one path.
-3. **Envelope codec.** Pure encode and decode with a version gate and size limit, shared by both providers. Fuzz and property tests.
+2. **One command path.** Add `handoff_leadership`, `confirm_room_leadership`, `invite`, `accept_invitation` and `revoke_invitation` to `KINDS`, routed through the same core functions as today's direct calls. Remove the direct paths, so every backend has one path.
+3. **Envelope codec.** Pure encode and decode with a version gate and a size limit: the strictest provider limit, with Slack's at 40,000 characters and Feishu's measured and named here. Oversized operations, a large board for example, are refused and never split. Shared by both providers. Fuzz and property tests.
 4. **Fold driver.** History rows go to the codec, then the core with the row clock and derived IDs, then `ReplicaLedger`. Gap and diverged states. Provider-agnostic, tested with the existing simulated transports.
 5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
 6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms.
@@ -147,6 +149,9 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Bootstrap: a Client whose earliest readable row is not genesis reports `incomplete` and refuses writes.
 - Idempotency: the same key with another payload is `idempotency_conflict`; another account reusing an `op_id` gets its own result, never the first actor's receipt.
 - Size: an oversized operation returns `too_large` and posts nothing.
+- Reader drift: a reader added directly in Slack outside TeamUp puts the room in `diverged`, with an owner notice.
+- Missing row: a replica that joins after an applied row was deleted reaches `incomplete` at the first operation whose `prev` it never folded.
+- Thread reply: an envelope posted as a thread reply is ignored by every replica.
 - Determinism: replaying recorded histories on two replicas gives identical state digests.
 - Liveness boundary: handoff at 44 s, 45 s and 46 s since the successor's last operation gives the same epoch on cold and warm replicas.
 - Finality: a delayed earlier-sorting competing CAS never turns a reported success into a loss.
@@ -172,5 +177,12 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | Haowen | Incomplete operation set | Accepted: v1 set enumerated, the rest `unsupported_capability` |
 | Haowen | Envelope size | Accepted: `too_large`, no silent fallback |
 | Haowen | Derived-ID scope | Accepted |
+
+| Sonnet (msg-64179) | The read ACL has two sources of truth | Accepted: the backend owns it; roster-vs-channel drift is `diverged` |
+| Sonnet | Admission: anyone can post a join | Rejected for public rooms (the owner's model is open join, no impersonation); private rooms need `invite` |
+| Sonnet | Silent divergence through deletion; checkpoints | Accepted the problem; rejected checkpoints (a new subsystem); `prev` op_id detection instead |
+| Sonnet | Invitations and handoff missing from KINDS | Accepted (step 2) |
+| Sonnet | Time rules and the `:11664` wall clock | Accepted |
+| Sonnet | Thread replies, canonical account, monotonic clock, ID counter, size, DMs, bot unit | Accepted |
 
 The go-ahead decision is recorded here when the review closes.
