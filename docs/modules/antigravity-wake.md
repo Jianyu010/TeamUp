@@ -173,7 +173,13 @@ Use the native hook command
 NAME is the exact MCP server name from the trusted launch configuration.
 Match eager `mcp_<NAME>_teamup_<operation>` and lazy `call_mcp_tool` with exact
 `ServerName`, `ToolName` and object-valued `Arguments`. The canonical tool is
-`teamup_<operation>`. Other servers receive an empty object, no ticket. A
+`teamup_<operation>`. The hook requires an exact match in the closed MCP
+catalog before interpreting tool-specific metadata or minting. Unrecognized
+tools and other servers receive an empty object, no ticket. Eager names
+flatten the server and tool with underscores. Avoid configuring another server
+that produces an identical full name, as the hook cannot distinguish that case.
+The ticket store uses lowercase UUIDs for mint, deduplication, limits and
+redemption. Existing Client identity resolution retains legacy stored spelling. A
 matching request requires the configured workspace, a native conversation
 UUID and tool call ID. Never accept a pre-populated reserved field.
 

@@ -26,6 +26,7 @@ class Tickets:
     def mint(
         self, harness_instance_id, conversation, tool, payload_digest, tool_call_id=None
     ):
+        conversation = conversation.lower()
         now = self._clock()
         self._records = {k: v for k, v in self._records.items() if v.expires > now}
         total = local = 0
@@ -33,7 +34,7 @@ class Tickets:
             if record.installation != harness_instance_id:
                 continue
             total += 1
-            local += int(record.conversation.lower() == conversation.lower())
+            local += int(record.conversation == conversation)
             if tool_call_id and record.call_id == tool_call_id:
                 if (
                     record.consumed

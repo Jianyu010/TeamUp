@@ -289,8 +289,16 @@ def _uuids(value):
 
 
 IDENTITY = {"harness_instance_id": SESSION_KEY, "session_key": SESSION_KEY}
+# All agent operations except Client-internal helpers are published as MCP tools.
+# A cross-component contract test checks this against the actual plugin catalog.
+MCP_TOOL_NAMES = frozenset(
+    f"teamup_{method}"
+    for method in OPERATIONS.keys() - {"register_session", "turn_settled", "mention_status"}
+)
+
+
 TICKET_FIELDS = {
-    "tool": lambda v: isinstance(v, str) and re.fullmatch(r"teamup_[a-z_]{1,100}", v) is not None,
+    "tool": lambda v: isinstance(v, str) and v in MCP_TOOL_NAMES,
     "payload_digest": lambda v: isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) is not None,
 }
 REDEEM_TICKET = Operation(required={**TICKET_FIELDS, "ticket": SESSION_KEY})

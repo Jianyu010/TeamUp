@@ -15,7 +15,7 @@ def test_limits_and_retries():
     def mint(conversation, call_id):
         return store.mint("local", conversation, tool, digest, call_id)["ticket"]
 
-    ticket = mint(first, "id")
+    ticket = mint(first.upper(), "id")
     assert ticket == mint(first, "id")
     with pytest.raises(ClientError, match="Invalid Antigravity authorization"):
         mint(str(uuid4()), "id")

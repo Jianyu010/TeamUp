@@ -6,6 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from ._config import ConfigError, read_config
+from ._ipc_operations import MCP_TOOL_NAMES
 from ._protocol import RESPONSE_LIMIT, decode_json, is_string, is_uuid
 from .ipc import ClientError, call
 
@@ -140,16 +141,19 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
             if args.get("ServerName") != server:
                 return {}
             tool = args["ToolName"]
-            args = args["Arguments"]
-        elif name.startswith(prefix + "teamup_"):
+        elif name.startswith(prefix):
             tool = name[len(prefix):]
-            # Desktop drops this outer eager-only metadata before MCP dispatch.
-            if isinstance(args, dict) and "toolSummary" in args:
-                if not isinstance(args["toolSummary"], str):
-                    raise ValueError
-                args = {key: value for key, value in args.items() if key != "toolSummary"}
         else:
             return {}
+        if not isinstance(tool, str) or tool not in MCP_TOOL_NAMES:
+            return {}
+        if lazy:
+            args = args["Arguments"]
+        elif isinstance(args, dict) and "toolSummary" in args:
+            # Desktop drops this outer eager-only metadata before MCP dispatch.
+            if not isinstance(args["toolSummary"], str):
+                raise ValueError
+            args = {key: value for key, value in args.items() if key != "toolSummary"}
 
         paths = event["workspacePaths"]
         if (
@@ -159,7 +163,6 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
             or not all(_workspace_contains(workspace, path) for path in paths)
             or not is_uuid(event["conversationId"])
             or not is_string(proposed["id"], limit=256)
-            or not tool.startswith("teamup_")
             or not isinstance(args, dict)
             or "teamup_authorization" in args
         ):

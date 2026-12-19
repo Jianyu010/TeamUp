@@ -98,6 +98,17 @@ def test_per_call_bridge():
                     args = {"name": "Reviewer", "description": "Testing 🚀"}
                     assert await hook(first, name, args, target="other") == {}
                     for lazy in (False, True):
+                        for suffix in ("read", "mention_status", "teamup_register"):
+                            assert (
+                                await hook(
+                                    first,
+                                    suffix,
+                                    {"toolSummary": None},
+                                    lazy=lazy,
+                                    target="agtest_teamup",
+                                )
+                                == {}
+                            )
                         assert (
                             await hook(
                                 first, "read", {}, lazy=lazy, target="agtest_extra"
