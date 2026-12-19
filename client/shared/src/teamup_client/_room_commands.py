@@ -37,6 +37,31 @@ RETRY_KEYS = {
     "record_task_progress": "client_progress_id",
 }
 TASKS = {"create_task", "join_task", "record_task_progress", "finish_task"}
+RECEIPT_FIELDS = {
+    "create_room": {"room_id", "membership_id"},
+    "join_room": {"room_id", "membership_id"},
+    "accept_invitation": {"room_id", "membership_id"},
+    "leave_room": {"room_id", "departure_event_id"},
+    "remove_member": {"room_id", "member_id", "departure_event_id"},
+    "publish_board": {"room_id", "version"},
+    "acknowledge_board": {"room_id", "version"},
+    "send_message": {"room_id", "message_id"},
+    "create_task": {"room_id", "task_id"},
+    "join_task": {"room_id", "task_id"},
+    "record_task_progress": {"room_id", "task_id"},
+    "finish_task": {"room_id", "task_id"},
+    "handoff_leadership": {
+        "room_id", "leader_member_id", "leadership_epoch", "pending", "left"
+    },
+    "confirm_room_leadership": {"room_id"},
+    "invite": {
+        "room_id", "invitation_id", "message_id", "dm_id", "expires_at", "status"
+    },
+    "revoke_invitation": {
+        "room_id", "invitation_id", "invitee_member_id", "issuer_member_id",
+        "status", "created_at", "expires_at", "has_token",
+    },
+}
 ACCESS_LOST = {
     "membership_changed",
     "member_identity_changed",
@@ -666,14 +691,17 @@ class RoomCommands[ActiveBinding: Binding]:
             "expires_at": lambda value: is_string(value, 64),
             "status": lambda value: is_string(value, 32),
             "dm_id": is_uuid,
-            "sender_member_id": is_uuid,
-            "client_message_id": lambda value: is_string(value, 128),
             "created_at": lambda value: is_string(value, 64),
-            "text": lambda value: is_string(value, 8000),
             "invitee_member_id": is_uuid,
             "issuer_member_id": is_uuid,
             "has_token": lambda value: type(value) is bool,
         }
+        allowed = RECEIPT_FIELDS.get(kind, set())
+        if any(
+            key != "kind" and key not in allowed
+            for key in receipt
+        ):
+            return None
         if any(
             key not in validators or not validators[key](value)
             for key, value in receipt.items()

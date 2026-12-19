@@ -91,11 +91,29 @@ _LEADER_COMMANDS = {"remove_member", "publish_board"}
 _INVITER_COMMANDS = {"invite", "revoke_invitation"}
 _JOIN_COMMANDS = {"join_room", "accept_invitation"}
 _COMMAND_RECEIPT_FIELDS = {
-    "room_id", "membership_id", "member_id", "version", "message_id",
-    "task_id", "departure_event_id", "leader_member_id", "leadership_epoch",
-    "pending", "left", "invitation_id", "expires_at", "status", "dm_id",
-    "sender_member_id", "created_at", "text", "invitee_member_id",
-    "issuer_member_id", "has_token",
+    "create_room": {"room_id", "membership_id"},
+    "join_room": {"room_id", "membership_id"},
+    "accept_invitation": {"room_id", "membership_id"},
+    "leave_room": {"room_id", "departure_event_id"},
+    "remove_member": {"room_id", "member_id", "departure_event_id"},
+    "publish_board": {"room_id", "version"},
+    "acknowledge_board": {"room_id", "version"},
+    "send_message": {"room_id", "message_id"},
+    "create_task": {"room_id", "task_id"},
+    "join_task": {"room_id", "task_id"},
+    "record_task_progress": {"room_id", "task_id"},
+    "finish_task": {"room_id", "task_id"},
+    "handoff_leadership": {
+        "room_id", "leader_member_id", "leadership_epoch", "pending", "left"
+    },
+    "confirm_room_leadership": {"room_id"},
+    "invite": {
+        "room_id", "invitation_id", "message_id", "dm_id", "expires_at", "status"
+    },
+    "revoke_invitation": {
+        "room_id", "invitation_id", "invitee_member_id", "issuer_member_id",
+        "status", "created_at", "expires_at", "has_token",
+    },
 }
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PRIVATE_GRACE_MICROS = 24 * 3600 * 1_000_000
@@ -5556,7 +5574,11 @@ class Collaboration:
                 "server_generation": server_generation,
                 "receipt": {
                     "kind": kind,
-                    **{key: value for key, value in result.items() if key in _COMMAND_RECEIPT_FIELDS},
+                    **{
+                        key: value
+                        for key, value in result.items()
+                        if key in _COMMAND_RECEIPT_FIELDS.get(kind, set())
+                    },
                 },
             }
             connection.execute(

@@ -7623,6 +7623,7 @@
           "enum": [
             "create_room",
             "join_room",
+            "accept_invitation",
             "leave_room",
             "remove_member",
             "publish_board",
@@ -7631,7 +7632,11 @@
             "create_task",
             "join_task",
             "record_task_progress",
-            "finish_task"
+            "finish_task",
+            "handoff_leadership",
+            "confirm_room_leadership",
+            "invite",
+            "revoke_invitation"
           ],
           "title": "Kind",
           "type": "string"

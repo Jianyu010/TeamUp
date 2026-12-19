@@ -290,3 +290,14 @@ def test_handoff_and_revoke_retries_return_original_receipts(tmp_path):
         "revoke_invitation", d["room"], revoke,
     )
     assert second_revoke == first_revoke
+
+
+def test_receipts_never_carry_text_or_tokens(tmp_path):
+    service, d = setup(tmp_path, "receipt-privacy")
+    invite = command(
+        service, d["leader"], d["room"], "invite",
+        {"member_id": d["peer_id"], "client_request_id": "privacy", "issue_token": False},
+        d["leader_id"],
+    )
+    assert "text" not in invite
+    assert not any(key.endswith("_token") for key in invite)
