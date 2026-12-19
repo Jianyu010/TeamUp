@@ -103,15 +103,23 @@ The dedicated permission-denied partition accepts Settings only at the exact
 `teamup://console/api/settings` URL from `teamup://console`. The host handles
 this request locally and never forwards it to a Client.
 
-The shared manager owns a separate native catalog under native user data.
+The shared manager uses a native-only namespace even when WSL and native
+hosts share the same user data directory. Neither reads or overwrites the
+other catalog. Unavailable encryption visibly refuses a credential save with
+`secure_storage_unavailable`, without remembering it or writing plaintext.
 Saved credentials require OS encryption. Test never persists a profile.
 Failed saves preserve the selection. The Python runtime
 (absolute `TEAMUP_DESKTOP_PYTHON` or sibling `python.exe` of an absolute
 `TEAMUP_DESKTOP_CLIENT`, never a PATH lookup) receives helper requests on stdin
-only. Form values stay out of arguments, environment, logs and error dialogs.
+only. Launch in isolated Python mode with an allowlisted environment that
+excludes Python override variables. If the interpreter is missing, a saved
+chat can still be deselected in favor of the original Workspace.
+Form values stay out of arguments, environment, logs and error dialogs.
 
 Selection relaunches the desktop. Only the desktop-owned chat helper ends
-with its pipe. Existing native daemons, sockets, profiles and agent bindings
+with its pipe. A switch during startup ends the old helper and invalidates
+its pending endpoint for every waiting request, including concurrent reads.
+Existing native daemons, sockets, profiles and agent bindings
 remain untouched across switches. Chat requests use only the selected
 helper's validated loopback endpoint. On failure Settings remains available
 to select the original Workspace. Requests never fall back to another account.
