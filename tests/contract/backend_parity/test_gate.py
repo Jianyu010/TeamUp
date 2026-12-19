@@ -237,3 +237,46 @@ def test_windows_process_imports_are_path_scoped(tmp_path, monkeypatch):
         "test_release_probe.py unapproved import ctypes.wintypes",
         f"test_release_probe.py unapproved import {helper}",
     }
+
+@pytest.mark.parametrize("skip_setup", [False, True])
+def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
+    from . import run_matrix
+
+    case = "board_cas"
+    monkeypatch.setattr(sys, "argv", ["run_matrix", "--release"])
+    for name in ("TRANSPORT_V2", "ORDERING_V1", "ORDERING_SLACK_ONLY", "ORDERING_FEISHU_ONLY"):
+        monkeypatch.setattr(run_matrix, name, ())
+    monkeypatch.setattr(run_matrix, "RELEASE_V1", (case,))
+    monkeypatch.setattr(run_matrix, "audit_sources", set)
+    target = ("native", case, "test_negative")
+
+    def run(args, *, plugins):
+        assert args == ["-q", str(source(case))]
+        [evidence] = plugins
+        items = [
+            item_for(provider, case, name)
+            for provider in PROVIDERS
+            for name in required_nodes(case)
+        ]
+        evidence.pytest_collection_finish(SimpleNamespace(items=items))
+        assert not evidence.invalid
+        for item in items:
+            cell = evidence.nodes[item.nodeid]
+            skipped = skip_setup and cell == target
+            for phase in PHASES:
+                if phase == "call":
+                    if skipped:
+                        continue
+                    evidence.witnessed.add(cell)
+                setup_skip = skipped and phase == "setup"
+                evidence.pytest_runtest_logreport(SimpleNamespace(
+                    nodeid=item.nodeid, when=phase, passed=not setup_skip,
+                    skipped=setup_skip, failed=False,
+                ))
+        nodeid = next(key for key, cell in evidence.nodes.items() if cell == target)
+        assert evidence.invalid == ({nodeid} if skip_setup else set())
+        assert evidence.gaps((case,)) == ({"native/board_cas"} if skip_setup else set())
+        return 0
+
+    monkeypatch.setattr(run_matrix.pytest, "main", run)
+    assert run_matrix.main() == (1 if skip_setup else 0)
