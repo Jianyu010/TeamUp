@@ -258,13 +258,9 @@ def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
 
     case = "board_cas"
     monkeypatch.setattr(sys, "argv", ["run_matrix", "--release"])
-    for name in (
-        "TRANSPORT_V2",
-        "ORDERING_V1",
-        "ORDERING_SLACK_ONLY",
-        "ORDERING_FEISHU_ONLY",
-    ):
-        monkeypatch.setattr(run_matrix, name, ())
+    for name in vars(run_matrix):
+        if name.startswith(("ORDERING_", "TRANSPORT_")):
+            monkeypatch.setattr(run_matrix, name, ())
     monkeypatch.setattr(run_matrix, "RELEASE_V1", (case,))
     monkeypatch.setattr(run_matrix, "audit_sources", set)
     target = ("native", case, "test_negative")
