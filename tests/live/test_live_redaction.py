@@ -553,6 +553,7 @@ def _run_probe(
         options = ("-p", "tests.live._report_plugin", *options)
     else:
         # Copy the real hook so pytest collects the probe under its _HERE.
+        # Revisit this copy if the hook loads resources relative to __file__.
         (tmp_path / "conftest.py").write_bytes((_HERE / "conftest.py").read_bytes())
         extra.update(_chat_environ(TEAMUP_CHAT_CREDENTIAL=credential))
         extra["TEAMUP_LIVE_EVIDENCE_DIR"] = str(tmp_path / "evidence")
