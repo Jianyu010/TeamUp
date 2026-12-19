@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63450. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63607. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-63450, and `docs/architecture/parity-evidence.md`. Main is `1e0c4f04` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-63607, and `docs/architecture/parity-evidence.md`. Main is `1e0c4f04` at the time of writing.
 
 ## How to read a row
 
@@ -181,6 +181,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 - task_serialization never entered `harness.listening()`.
 - The six Native failures hang at `tests/scenarios/_stack.py:635` waiting for `socket_path.is_socket()` for 20 s. That is a harness readiness bug under #55 (test-only), not a product gap.
 - wake_and_invitations fails 2 x 3 for the missing `start_unix_server` (#432).
+- The Native migration nodes (2) also hit the POSIX-only `os.geteuid()` in `scripts/ops/snapshot_sqlite.py:62` (named gap 26); Windows `--release` stays exit 1 for it.
 
 Invalid evidence (verbatim, 15 nodes): `test_release_board_cas.py::test_negative[feishu-board_cas]`, `[native-board_cas]`, `[slack-board_cas]`; `test_release_crash_recovery.py::test_negative[native-crash_recovery]`, `::test_v1[native-crash_recovery]`; `test_release_identity_and_replay.py::test_negative[native-identity_and_replay]`, `::test_v1[native-identity_and_replay]`; `test_release_migration.py::test_negative[native-migration]`, `::test_v1[native-migration]`; `test_release_wake_and_invitations.py::test_negative[feishu-wake_and_invitations]`, `[native-wake_and_invitations]`, `[slack-wake_and_invitations]`, `::test_v1[feishu-wake_and_invitations]`, `[native-wake_and_invitations]`, `[slack-wake_and_invitations]`.
 
@@ -227,6 +228,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 23. **Closed on macOS** by #461, merged at `368e90b7`; it was NOT_RUN before (msg-63060, msg-63062).
 24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
 25. **Live DSH driver attach without restart**: deferred (msg-63349, msg-63512).
+26. **migration (Native) on a Windows test host**: the Server ops snapshot tool `scripts/ops/snapshot_sqlite.py:62` checks ownership with POSIX-only `os.geteuid()`; the cell fails there, and Windows Server hosting is not established by any contract (msg-63591, msg-63607). Windows `--release` stays exit 1 for it. Slack and Feishu migration pass on Windows (#51 C).
 
 ## Resolved and open questions for the reviewers
 
