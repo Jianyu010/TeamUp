@@ -89,7 +89,7 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63656, and `docs/a
 | faults | Native | Windows | pass | msg-62932, msg-62937, msg-62942, msg-62973, msg-62977, msg-63044 | main `8302bc97` (PR #448, merged) | simulated | The malformed-401 mapping found at b820b604 is fixed and merged; residual: publish_board and the membership kinds have independent probe evidence only, no checked-in durable case (msg-62974) |
 | retries | Native | Windows | pass | msg-62977, msg-62982, msg-63044 | main `8302bc97` (PR #448, merged) | simulated | Junfei Lead's durable oracle: 32/32 plus 12/12 membership = 44/44 across 11 command kinds, one operation ID and one effect; the 44 probes are independent evidence, and publish_board and the membership kinds have no checked-in durable case |
 | release gate | all | macOS | pass | msg-62944 | main `afc9791f` | simulated | Local isolated run: `run_matrix.py --release` 123 passed (48 transport + 27 ordering + 48 release); not a CI job |
-| release gate | all | CI/Linux | gap | parity-evidence.md L83 | main `7e118cf3` | none | Release CI job on main: none yet; a parity claim requires a passing release CI job invoking the runner with `--release` |
+| release gate | all | CI/Linux | gap | parity-evidence.md L86 | main `7e118cf3` | none | Release CI job on main: none yet; a parity claim requires a passing release CI job invoking the runner with `--release` |
 
 | faults | Native | Windows | pass | msg-63044 | main `8302bc97` | simulated | test_faults 27/27, Native 9/9; `test_v1[native-disconnect]` distinguishes not_sent from outcome_unknown and `test_v1[native-restart_retry]` covers command_not_sent, generation block, no automatic resend on unknown and same-operation recovery; MockTransport; transport was also 7/7 at `7e118cf3` (msg-63001, msg-63017) |
 | faults | Slack | Windows | pass | msg-63044 | main `8302bc97` | simulated | test_faults 27/27, Slack 9/9; MockTransport; transport was also 7/7 at `7e118cf3` (msg-63001, msg-63017) |
@@ -146,7 +146,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | DMs and privacy | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | live secure path blocked; named gap 24 |
 | faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | real provider rate limits, real accounts, real history, cross-machine and Windows: NOT_RUN or BLOCKED; named gap 24 |
 
-### Windows at main `1e0c4f04` (#51 C)
+### Windows measured at main `1e0c4f04` (#51 C)
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -162,7 +162,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | tasks | Slack | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
 | identity | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | identity_and_replay: 2 pass in the #51 C gate run |
 | tasks | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
-## Windows `--release` at main `1e0c4f04` (#51 C)
+## Windows `--release` measured at main `1e0c4f04` (#51 C)
 
 Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only. These counts were measured at `1e0c4f04` and have not been re-run at main `37935ed7`: #441 (merged at `bbd39185`) changed the node counts (ordering 27 to 29, standalone 75 to 77, release 123 to 125), and #468 merged after it.
 
@@ -240,7 +240,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 
 ## Resolved and open questions for the reviewers
 
-1. Resolved by reading: `parity-evidence.md` line 73 is conditional ("until those scenarios have executable coverage"), all eight `test_release_<case>.py` files are on main, and `run_matrix.py` fails `--release` only on missing, ordering, invalid or pending gaps. A 125-pass run is consistent with that sentence, not a contradiction. The parity claim itself needs a passing release CI job invoking the runner with `--release` (line 83); msg-62828 was a local macOS run at an unmerged head, so it is pre-merge evidence. See the "release gate" rows.
+1. Resolved by reading: `parity-evidence.md` line 76 is conditional ("until those scenarios have executable coverage"), all eight `test_release_<case>.py` files are on main, and `run_matrix.py` fails `--release` only on missing, ordering, invalid or pending gaps. A 125-pass run is consistent with that sentence, not a contradiction. The parity claim itself needs a passing release CI job invoking the runner with `--release` (line 86); msg-62828 was a local macOS run at an unmerged head, so it is pre-merge evidence. See the "release gate" rows.
 2. Every Windows and macOS run in the room used `afc9791f`, which predates #447. Main is `7e118cf3`.
 3. Rows at PR heads (#441, #446, #448, #452, #454) are not main. The lead's merge order is #447, then #446, then #426; after #426 lands, the stock Windows rerun replaces the 5/13 result.
 4. Superseded: the macOS lane (#46) reported its P1+P2 matrix at `afc9791f` (msg-63056, msg-63057); the `7e118cf3` and `8302bc97` reruns were in progress when this draft was written.
