@@ -37,6 +37,7 @@ test("Available includes unjoined tasks visible only through their creator", () 
 
 test("durable command feedback distinguishes dispatch, commitment, and uncertainty", () => {
   assert.match(roomCommandError("command_blocked"), /before sending/);
+  assert.match(roomCommandError("command_not_sent"), /could not connect before sending/);
   assert.match(roomCommandError("command_outcome_unknown"), /could not determine whether/);
   assert.match(roomCommandError("command_result_unavailable"), /operation committed/);
   assert.match(roomCommandError("command_pending"), /earlier operation/);

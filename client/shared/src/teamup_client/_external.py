@@ -1,6 +1,7 @@
 """Durable room history and delivery for one preconfigured external conversation."""
 
 import asyncio
+import json
 import re
 import sqlite3
 from hashlib import sha256
@@ -10,6 +11,7 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, uuid5
 
 from .communication import Change, HistoryRoom, ProviderError, TextMessage
+from .ipc import ClientError
 
 _LABEL = r"[A-Za-z0-9_-]{1,32}"
 _TARGETS = rf"(?:\*|{_LABEL}(?:,{_LABEL}){{0,15}})"
@@ -44,6 +46,16 @@ def _reference(change: Change) -> str:
 def _digest(parsed: re.Match[str]) -> str:
     """The content of a row, as the stable digest that detects an edit."""
     return sha256("\n".join(parsed.groups()).encode()).hexdigest()
+
+
+def _receipt_value(stored):
+    """Decode a stored non-string receipt; external receipts stay strings."""
+    if isinstance(stored, str) and stored.startswith(("{", "[")):
+        try:
+            return json.loads(stored)
+        except ValueError:
+            pass
+    return stored
 
 
 class _Refusal(ProviderError):
@@ -151,14 +163,14 @@ class Mailbox:
                     raise ProviderError("conflict")
                 if receipt is None:
                     raise ProviderError("outcome_unknown")
-                return {"message_id": receipt}
+                return {"message_id": _receipt_value(receipt)}
         try:
             receipt = await self.provider.send_message(
                 TextMessage(self.room, key, wire)
             )
         except (ValueError, TypeError):
             raise ProviderError("outcome_unknown") from None
-        except ProviderError as exc:
+        except (ProviderError, ClientError) as exc:
             if exc.code in (
                 "access_denied",
                 "rate_limited",
@@ -168,9 +180,14 @@ class Mailbox:
                 with self.db:
                     self.db.execute("DELETE FROM outgoing WHERE request=?", (key,))
             raise
+        stored = (
+            receipt
+            if isinstance(receipt, str)
+            else json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        )
         with self.db:
             self.db.execute(
-                "UPDATE outgoing SET receipt=? WHERE request=?", (receipt, key)
+                "UPDATE outgoing SET receipt=? WHERE request=?", (stored, key)
             )
         return {"message_id": receipt}
 

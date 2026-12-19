@@ -361,7 +361,7 @@ def test_late_receipt_cannot_release_row_after_local_revocation(tmp_path):
     asyncio.run(scenario())
 
 
-def test_reconnect_reconciles_receipt_without_hydrating_private_result(tmp_path):
+def test_reconnect_does_not_resend_unknown_and_explicit_retry_recovers_receipt(tmp_path):
     async def scenario():
         server = Server()
         server.fail_after_commit = True
@@ -376,14 +376,16 @@ def test_reconnect_reconciles_receipt_without_hydrating_private_result(tmp_path)
             await client.retry_pending(Binding())
             await client.retry_pending(Binding())
             assert not server.hydrations
-            assert server.attempts == [server.attempts[0]] * 2
+            assert len(server.attempts) == 1, "unknown is never resent automatically"
+            # The explicit authorized same-key retry is an idempotent write that
+            # recovers the original receipt and hydrates the original result.
             assert await send(client) == server.messages[0]
-            assert len(server.attempts) == 2
+            assert server.attempts == [server.attempts[0]] * 2
 
     asyncio.run(scenario())
 
 
-def test_ambiguous_background_retry_runs_only_once_across_restarts(tmp_path):
+def test_ambiguous_unknown_is_never_resent_automatically_across_restarts(tmp_path):
     async def scenario():
         server = Server()
         server.fail_after_commit = True
@@ -393,15 +395,14 @@ def test_ambiguous_background_retry_runs_only_once_across_restarts(tmp_path):
             pytest.raises(ClientError, match="outcome"),
         ):
             await send(server.client(store))
-        server.fail_after_commit = True
         with open_room_store(socket_path) as store:
             await server.client(store).retry_pending(Binding())
         with open_room_store(socket_path) as store:
             client = server.client(store)
             await client.retry_pending(Binding())
-            assert server.attempts == [server.attempts[0]] * 2
+            assert len(server.attempts) == 1
             assert await send(client) == server.messages[0]
-        assert server.attempts == [server.attempts[0]] * 3
+        assert server.attempts == [server.attempts[0]] * 2
 
     asyncio.run(scenario())
 
