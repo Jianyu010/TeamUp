@@ -52,6 +52,78 @@ def unavailable():
     return ClientError("unavailable", "TeamUp Server is unavailable")
 
 
+def not_sent():
+    return ClientError(
+        "not_sent", "The request was not sent; retry with the same request ID"
+    )
+
+
+def outcome_unknown():
+    return ClientError(
+        "outcome_unknown",
+        "The request outcome is unknown; reconcile by request ID before retrying",
+    )
+
+
+_SEND_PATH = re.compile(r"^/(?:rooms/[^/]+/messages|dms/[^/]+/messages|room-commands)$")
+
+
+def _is_send(method, path):
+    return method == "POST" and _SEND_PATH.fullmatch(path) is not None
+
+
+# Explicit Server-defined 4xx codes that may reject a send without committing it.
+_SERVER_SEND_REJECTIONS = frozenset({
+    "binding_changed",
+    "binding_cooldown",
+    "binding_displaced",
+    "binding_in_use",
+    "binding_pinned",
+    "binding_unbound",
+    "board_ack_required",
+    "board_read_required",
+    "conflict",
+    "forbidden",
+    "invalid_mention",
+    "invalid_peer",
+    "invalid_request",
+    "member_identity_changed",
+    "member_retired",
+    "membership_changed",
+    "not_found",
+    "private_transport_unavailable",
+    "rate_limited",
+    "room_archived",
+    "room_has_live_children",
+    "server_generation_changed",
+    "session_expired",
+    "session_revoked",
+    "sync_reset_required",
+    "unauthorized",
+    "wake_in_flight",
+})
+
+
+def _send_status_error(response, *, member_auth):
+    """Pass through only a defined 4xx Server rejection; anything else is unknown."""
+    status = response.status_code
+    if not 400 <= status < 500:
+        return outcome_unknown()
+    try:
+        code = decode_json(response.content)["error"]["code"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return outcome_unknown()
+    if not (isinstance(code, str) and code in _SERVER_SEND_REJECTIONS):
+        return outcome_unknown()
+    if member_auth and status == 401:
+        if code in {"unauthorized", "session_expired", "session_revoked"}:
+            return ClientError(
+                "not_registered", "This binding has not registered with TeamUp"
+            )
+        return outcome_unknown()
+    return ClientError(code, ERROR_MESSAGES.get(code, "Server rejected the request"))
+
+
 def _status_error(response, *, member_auth):
     if response.status_code >= 500 or response.status_code < 400:
         return unavailable()
@@ -199,8 +271,10 @@ class Upstream:
         self.server_socket = server_socket
         self._transport_ready = transport_ready
 
-    def _require_transport(self):
+    def _require_transport(self, *, send=False):
         if self._transport_ready is not None and not self._transport_ready():
+            if send:
+                raise not_sent()
             raise unavailable()
 
     async def login_workspace(self, username: str, password: str, *, required: bool = False) -> tuple[str, str | None]:
@@ -246,7 +320,8 @@ class Upstream:
         self, method, path, token=None, *, query=None, body=None, member_auth=True,
         required_renewal: bool = False,
     ):
-        self._require_transport()
+        send = _is_send(method, path)
+        self._require_transport(send=send)
         headers = {"Accept": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
@@ -258,22 +333,27 @@ class Upstream:
         if required_renewal:
             options["follow_redirects"] = False
         for attempt in range(2):
-            self._require_transport()
+            self._require_transport(send=send)
             try:
                 response = await client.request(
                     method, f"/v1{path}", headers=headers, params=query, json=body,
                     **options,
                 )
                 break
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError):
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
+                if send:
+                    raise (not_sent() if isinstance(exc, httpx.ConnectError)
+                           else outcome_unknown()) from None
                 if method != "GET" or attempt:
                     raise unavailable() from None
+            except (httpx.ConnectTimeout, httpx.PoolTimeout):
+                raise (not_sent() if send else unavailable()) from None
             except httpx.HTTPError:
-                raise unavailable() from None
+                raise (outcome_unknown() if send else unavailable()) from None
             except RuntimeError:
                 if not client.is_closed:
                     raise
-                raise unavailable() from None
+                raise (outcome_unknown() if send else unavailable()) from None
         if required_renewal and response.status_code >= 300:
             raise _required_renewal_error(response)
         if response.status_code == 404:
@@ -282,13 +362,15 @@ class Upstream:
             if method == "POST" and path == _WORKSPACE_RENEWAL_PATH:
                 raise ClientError("not_found", ERROR_MESSAGES["not_found"])
         if response.status_code != 200:
+            if send:
+                raise _send_status_error(response, member_auth=member_auth)
             raise _status_error(response, member_auth=member_auth)
         try:
             result = decode_json(response.content)
         except (ValueError, RecursionError):
-            raise unavailable() from None
-        if not isinstance(result, dict):
-            raise unavailable()
+            raise (outcome_unknown() if send else unavailable()) from None
+        if not isinstance(result, dict) or (send and not result):
+            raise (outcome_unknown() if send else unavailable())
         return result
 
     @asynccontextmanager

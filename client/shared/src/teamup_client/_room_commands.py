@@ -125,6 +125,13 @@ def _result_unavailable() -> ClientError:
     )
 
 
+def _command_not_sent() -> ClientError:
+    return ClientError(
+        "command_not_sent",
+        "The room command was not sent; retry with the same request key",
+    )
+
+
 class RoomCommands[ActiveBinding: Binding]:
     def __init__(
         self,
@@ -568,7 +575,13 @@ class RoomCommands[ActiveBinding: Binding]:
                 "command_outcome_unknown", "The room command outcome is unknown"
             ) from None
         except ClientError as exc:
-            if exc.code == "unavailable":
+            if exc.code == "not_sent":
+                if self._store.rollback_command_dispatch(command.operation_id):
+                    raise _command_not_sent() from None
+                raise ClientError(
+                    "command_outcome_unknown", "The room command outcome is unknown"
+                ) from None
+            if exc.code in {"unavailable", "outcome_unknown"}:
                 raise ClientError(
                     "command_outcome_unknown", "The room command outcome is unknown"
                 ) from None

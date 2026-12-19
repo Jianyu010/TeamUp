@@ -10,6 +10,7 @@ const errors = {
   unavailable: "TeamUp could not confirm the operation. You can retry.",
 };
 const commandErrors = {
+  command_not_sent: "TeamUp could not connect before sending the operation. Retry with the same request.",
   command_outcome_unknown: "TeamUp could not determine whether the operation committed. Check the room before submitting a new operation.",
   command_pending: "An earlier operation is still pending for this room.",
   command_blocked: "TeamUp blocked the operation before sending it.",
