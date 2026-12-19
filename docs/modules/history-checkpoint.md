@@ -128,7 +128,7 @@ The merged gate case `concurrent_read` changes to: both syncs succeed, exactly o
 
 ## Error codes
 
-The new code `duplicate_reference` is a proposal in this contract and needs the same provider and caller owner agreement as the interface change. The status field `ordering: unsupported` is not an error code; it never fails a sync.
+The new code `duplicate_reference` is agreed: the lead, as delegated lead for the affected adapter and Mailbox contracts, recorded that agreement in room msg-62336 to the defaulted page `order` and change `ordered_at` fields and to the external `duplicate_reference` refusal, with no Native error change. The status field `ordering: unsupported` is not an error code; it never fails a sync.
 
 | Code | Raised when | Terminal or retried |
 | --- | --- | --- |
