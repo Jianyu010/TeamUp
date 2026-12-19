@@ -52,7 +52,7 @@ Room-changing operations already exist as durable commands; the v1 set is listed
 
 ```
 teamup-op v1 <base64url(JSON)>
-JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": hex-or-null}
+JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": UUID-or-null}
 ```
 
 - The account is **not** in the envelope. The fold takes it from the row's authenticated sender.
@@ -61,6 +61,43 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 - `prev` is the `op_id` of the **same actor's** previous operation, or null for its first. Each actor submits one operation at a time. A replica that meets a `prev` it has not folded for that actor marks **only that actor** `incomplete`: that actor's later operations are held, and every other actor keeps folding. A forged `prev` therefore hurts only the forger. `prev` is a hint for detecting loss, never proof of completeness. It names the full scoped key, so another actor reusing the bare UUID cannot mask it, and it is frozen on retry.
 - **Immutable history is a provider requirement.** A fold room is supported only where members can neither delete nor edit messages: on Slack, the workspace's message deletion and message editing settings are restricted to admins (editing set to never); on Feishu, recall and edit are checked and disabled. Otherwise `create_room` is refused. The live run verifies this, and the provider contract records it. An admin who deletes an applied row anyway breaks the room, and the remedy is a new room. This is stated as a contract limit, not a guarantee.
 - Only top-level rows are operations. Thread replies are not, because Slack `conversations.history` omits them.
+
+### Envelope codec (v1)
+
+The provider writer and history reader share `teamup_core.envelope`. This
+module performs no I/O. Native commands keep their existing representation.
+
+- `encode(operation)` returns one ASCII string. `EnvelopeError.code` is
+  `invalid_request` for invalid input or `too_large` for an oversized operation.
+  Never truncate or split a row. `decode(text)` returns the operation or
+  `None` for ordinary chat, malformed input, excess size or another version.
+- A row starts with exactly `teamup-op v1 ` followed by unpadded base64url
+  of compact UTF-8 JSON. Sort object keys recursively by Unicode code point,
+  preserve array order and use Python JSON escaping with `ensure_ascii=False`.
+  Reject duplicate keys, non-scalar Unicode, floats and integers outside
+  [-2^53, 2^53]. A decoded row must re-encode byte for byte.
+- The five fields above are required and exhaustive. All UUIDs use the
+  lowercase hyphenated form. Resolve a non-null `prev` in the current room
+  under the provider-authenticated sender and this nonblank `member_key`.
+  The row never supplies the actor's account. Only the 19 v1 kinds below
+  are recognized. `canonical_payload(operation)` returns the same canonical
+  JSON encoding of `[kind,args,prev]` as bytes for receipt comparison.
+- The `args` object recursively excludes `token`, `secret`, `password`,
+  `credential`, `*_token` and `*_secret` keys (case insensitive). The
+  `create_share` fields are `token_hash` (64 lowercase hex digits) and an
+  optional `restricted_account`. `redeem_share` requires exactly `share_id`
+  (UUID), `redeemer_account` and `redeemer_member_key`. This attestation
+  does not identify the actor. `revoke_share` takes only `share_id`.
+  Account and member keys are nonblank strings. The command owner validates
+  arguments and preconditions identically for local and folded operations.
+
+[Slack](https://docs.slack.dev/reference/methods/chat.postMessage/) truncates
+text above 40,000 characters. [Feishu](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)
+limits the full text message request body to 150 KB. Budget 150,000 UTF-8
+bytes conservatively, including addressing, request ID and nested JSON.
+The shared limit is 40,000 ASCII characters including the prefix. The
+provider writer must also check the serialized request with its actual
+metadata. These are documented limits, with no live delivery claim.
 
 ### The fold
 
@@ -143,7 +180,8 @@ The fold must give identical state on every replica. The core already takes an i
 | Applying ordered operations | Core fold, run by the Server (Native) or by each Client (Slack/Feishu) |
 | Receipts and replay | `authority.py` (Native ledger; storage primitives for the fold store) |
 | Session to member binding, labels, wake | Client (`_bindings.py`, wake drivers) |
-| Envelope codec and provider history readers | Provider adapters (thin; codec shared) |
+| Envelope codec | `teamup_core.envelope` |
+| Provider history readers | Provider adapters |
 
 The Server keeps no Slack or Feishu code, and the Client keeps no copy of a rule. The Native Server is the case where the fold happens to run centrally. Moving Native to Client-side folding is possible later; nothing in this design requires it.
 
