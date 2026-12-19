@@ -536,6 +536,7 @@ class _Bindings:
 
     owner_key = None
     signed_in_console = False
+    secure_private = True
 
     def __init__(self, session):
         self._session = session
