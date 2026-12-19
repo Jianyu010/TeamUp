@@ -438,7 +438,11 @@ def read_config(path):
 
 
 def read_locked_profile(path, socket_path):
-    """Read a profile without releasing the lock for its configured socket."""
+    """Read and parse a profile without taking the endpoint lock.
+
+    The caller keeps whatever lock it already holds; this function only reads,
+    parses and checks that the configured socket path is unchanged.
+    """
     data, contents = _read(path)
     config = _parse(path, data)
     if config.socket_path != socket_path:

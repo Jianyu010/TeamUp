@@ -125,12 +125,15 @@ def _dsh_connect_hook(path, socket_path):
     return hook
 
 
-def _dsh_state_reader(path, socket_path):
-    """Read the profile's explicit dsh_state for binding status, without writing."""
+def _dsh_state_reader(path):
+    """Read the profile's explicit dsh_state for binding status.
+
+    Uses the documented lock-free load, so no wake_readiness call takes the
+    profile endpoint lock or contends with the connect writer.
+    """
 
     def read():
-        config, _, _ = read_locked_profile(path, socket_path)
-        return config.dsh_state
+        return read_config(path).dsh_state
 
     return read
 
@@ -199,9 +202,7 @@ async def _activate_client(
                 else None
             ),
             dsh_state_reader=(
-                _dsh_state_reader(profile_path, config.socket_path)
-                if profile_path is not None
-                else None
+                _dsh_state_reader(profile_path) if profile_path is not None else None
             ),
         )
         startup.push_async_callback(coordinator.delivery.close)

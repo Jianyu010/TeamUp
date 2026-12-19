@@ -102,7 +102,7 @@ def test_state_reader_reflects_a_hand_edit_without_a_restart(tmp_path):
     from teamup_client.main import _dsh_state_reader
 
     path = profile(tmp_path)
-    read = _dsh_state_reader(path, Path(tmp_path) / "teamup.sock")
+    read = _dsh_state_reader(path)
     assert read() is None
 
     data = json.loads(path.read_text())
