@@ -204,7 +204,12 @@ def test_quota_and_incomplete_history(workspace, tmp_path):
         workspace.loop = True
         with pytest.raises(ProviderError, match="history_gap"):
             await b.read()
+        # The stored refusal gates every sync until the owner's single action
+        # clears it, so the same code repeats without a provider read.
+        with pytest.raises(ProviderError, match="history_gap"):
+            await b.read()
         workspace.loop = False
+        await b.rebaseline()
         assert (await b.read())["after"] == 1
         workspace.rows.clear()
         with pytest.raises(ProviderError, match="history_gap"):

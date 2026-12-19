@@ -78,6 +78,8 @@ The re-baseline action clears the refusal state and then rescans from the stored
 
 The status output shows the acknowledged references, and that is how a sticky duplicate refusal ends: the refusal holds until the owner acts.
 
+An invalid_page refusal that carries a reference is an adapter defect. The status output reports requires: adapter_fix. Re-baselining before the adapter is fixed re-refuses on the same row and stores a fresh refusal. After an adapter fix, the owner's single re-baseline action clears it as usual. The reference is not acknowledged, because the row is malformed, not anomalous. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement to this sentence in room msg-62395.
+
 A page is applied atomically. A refusal rolls back the whole page, applies no other row from it, and leaves the cursor unchanged. The refusal state is written in its own transaction after the rollback, so the state survives it.
 
 Display order follows the same decision. The Console shows the timeline by local sequence, which is arrival order and not chronological, and a late mention is delivered once and an earlier cursor does not mark it delivered. Because a late row receives a new, higher local sequence, a cursor already returned to a caller can never cover it, and the mention is delivered on the next read.
