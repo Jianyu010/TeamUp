@@ -97,6 +97,7 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63752, and `docs/a
 | faults | all | macOS | pending-merge | msg-63005 | PR #448 `ae58a346` (now merged as `8302bc97`; not re-run there) | simulated | test_faults 27/27 (9 per backend); Native NS-20J 1/1 and upstream send errors 72/72; the macOS requirement for #448 is met |
 | retries | Native | Windows | pass | msg-63044 | main `8302bc97` | simulated | Server-side: `tests/server/src/teamup_server/test_room_commands_http.py::test_durable_send_checks_actor_and_replays_without_a_second_message` passed on a real loopback Server (wrong actor denied, same receipt, one reader-visible message); this partly addresses gap 3 |
 | retries | Native | Windows | gap | msg-63065, msg-63066 | main `8302bc97` | simulated | Client-Server lost reply (send_message, unkeyed create_room): 2/2, a real Server behind a dropping relay, restart and reopen, one operation ID, one effect; independent probe, not checked in |
+
 ## macOS acceptance matrix from #46 (P1+P2)
 
 Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.18. P1 ran with `env -i`, a temporary HOME and TMPDIR and `NO_PROXY=127.0.0.1,localhost`; every row is simulated or offline (real Server and Client, MCP and UDS, with fake harness sockets and MockTransport). No row is a live parity claim. The `7e118cf3` and `8302bc97` reruns were in progress when this draft was written; these rows are superseded by the `8302bc97` rerun when it lands, and only the main-revision rerun counts as `pass` (msg-63056, msg-63057, msg-63060).
@@ -159,6 +160,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | tasks | Slack | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
 | identity | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | identity_and_replay: 2 pass in the #51 C gate run |
 | tasks | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
+
 ## Windows `--release` measured at main `1e0c4f04` (#51 C)
 
 Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only. These counts were measured at `1e0c4f04` and have not been re-run at main `8cdf260b`: #441 changed the node counts (ordering 27 to 29, standalone 75 to 77, release 123 to 125) and #470 added the Native ordering cells, so at `8cdf260b` the counts are ordering 32, standalone 80 and release 128 (msg-63752).
@@ -168,6 +170,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | Native | 23 | 8 | 1 |
 | Slack | 45 | 2 | 1 |
 | Feishu | 40 | 2 | 1 |
+
 | Module | Native | Slack | Feishu |
 | --- | --- | --- | --- |
 | transport | 7 pass | 7 pass | 7 pass |
