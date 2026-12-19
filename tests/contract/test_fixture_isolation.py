@@ -209,6 +209,33 @@ def test_test_client_configs_construct_only_the_expected_drivers(poison, root):
         assert {"dsh", "antigravity"} <= discovered
 
 
+def test_real_home_shaped_state_file_is_never_resolved(root, monkeypatch):
+    """No DSH_SESSION_ID or DSH_HOME in the parent: only the HOME a fixture uses.
+
+    A state file shaped like ``~/.dsh/teamup-wake.state.json`` is what default
+    discovery would find, with a live pid and a recording URL. The isolated
+    test Client must not resolve it; without the isolation keys the same
+    configuration would.
+    """
+    from teamup_harnesses import dsh as dsh_adapter
+
+    for name in ("DSH_SESSION_ID", "TEAMUP_DSH_SESSION", "DSH_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    planted = root / "would-be-home" / ".dsh" / "teamup-wake.state.json"
+    planted.parent.mkdir(parents=True)
+    monkeypatch.setattr(dsh_adapter, "DSH_STATE", planted)
+    with wake_bridge(planted) as bridge:
+        developer = Developer(root, "alice", available_port())
+        config = json.loads(developer.config_path.read_text())
+        assert_isolated_drivers(config)
+        discovered = client_driver_kinds(
+            {key: value for key, value in config.items() if key not in ISOLATED_DRIVERS}
+        )
+        assert "dsh" in discovered
+        assert bridge.received == []
+        assert minimal_env()["HOME"] != os.environ["HOME"]
+
+
 def configure_dsh(client, state_path, session_id):
     config = json.loads(client.config_path.read_text())
     config["dsh_state"] = str(state_path)
