@@ -85,6 +85,7 @@ def _reason(report):
     return ""
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_logreport(report):
     state = _state()
     if report.nodeid not in state.known:

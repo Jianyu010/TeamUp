@@ -6,8 +6,11 @@ needs the hook from a plugin. The plugin holds no value of its own: it only
 scrubs what pytest is about to print.
 """
 
+import pytest
+
 from tests.live._live_support import scrub_report
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_logreport(report):
     scrub_report(report)
