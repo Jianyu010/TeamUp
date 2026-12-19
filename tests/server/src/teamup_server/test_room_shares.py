@@ -9,6 +9,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from legacy_invitations import seed_legacy_invitation
 from teamup_server.collaboration import Collaboration, CollaborationError
 
 
@@ -46,6 +47,16 @@ def team(tmp_path):
     service.read_board(leader, room)
     service.confirm_board(leader, room, 1)
     return service, leader, room, alice, bob, advance, reopen
+
+
+def test_member_bound_invitation_tokens_are_retired(team):
+    service, leader, room, _, bob, _, _ = team
+    _, member_id = enroll(service, bob, "Reader")
+    with pytest.raises(CollaborationError, match="invitation_token_retired"):
+        service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+    assert service.list_room_invitations(leader, room)["invitations"] == []
+    named = service.invite_to_room(leader, room, member_id, str(uuid4()))
+    assert "invitation_token" not in named
 
 
 def test_share_for_account_before_member_exists(team):
@@ -176,7 +187,14 @@ def test_share_cannot_fall_back_to_named_invite_or_cross_rooms(team):
         service.join_room(claimant, room, invitation_token=first["share_token"])
     with pytest.raises(CollaborationError, match="forbidden"):
         service.redeem_room_share(claimant, other_room, first["share_token"])
-    named = service.invite_to_room(leader, room, member, str(uuid4()), issue_token=True)
+    named = seed_legacy_invitation(
+        service._db_path,
+        room_id=room,
+        invitee_member_id=member,
+        issuer_token=leader,
+        client_request_id=str(uuid4()),
+        now=service._clock(),
+    )
     with pytest.raises(CollaborationError, match="forbidden"):
         service.redeem_room_share(claimant, room, named["invitation_token"])
     assert service.list_rooms(claimant) == []
@@ -203,7 +221,14 @@ def test_share_admission_retires_pending_named_grants_including_ledger(team, tmp
     service, leader, room, _, bob, _, _ = team
     claimant, member_id = enroll(service, bob, "Later")
     grants = [
-        service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+        seed_legacy_invitation(
+            service._db_path,
+            room_id=room,
+            invitee_member_id=member_id,
+            issuer_token=leader,
+            client_request_id=str(uuid4()),
+            now=service._clock(),
+        )
         for _ in range(2)
     ]
     share = service.create_room_share(leader, room, str(uuid4()))
@@ -304,7 +329,14 @@ def test_legacy_named_tokens_need_a_new_invitation_after_leave(team):
     peer, member_id = enroll(service, bob, "Peer")
     sibling, _ = enroll(service, bob, "Sibling")
     old, other = (
-        service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+        seed_legacy_invitation(
+            service._db_path,
+            room_id=room,
+            invitee_member_id=member_id,
+            issuer_token=leader,
+            client_request_id=str(uuid4()),
+            now=service._clock(),
+        )
         for _ in range(2)
     )
     with pytest.raises(CollaborationError, match="forbidden"):
@@ -314,5 +346,12 @@ def test_legacy_named_tokens_need_a_new_invitation_after_leave(team):
     for grant in (old, other):
         with pytest.raises(CollaborationError, match="forbidden"):
             service.join_room(peer, room, invitation_token=grant["invitation_token"])
-    new = service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+    new = seed_legacy_invitation(
+        service._db_path,
+        room_id=room,
+        invitee_member_id=member_id,
+        issuer_token=leader,
+        client_request_id=str(uuid4()),
+        now=service._clock(),
+    )
     assert service.join_room(peer, room, invitation_token=new["invitation_token"])["room_id"] == room

@@ -49,6 +49,10 @@ _ERRORS = {
     "board_read_required": (409, "Read the current board version first."),
     "board_ack_required": (409, "Confirm the current board version first."),
     "conflict": (409, "The request conflicts with the existing state."),
+    "invitation_token_retired": (
+        409,
+        "Member-bound invitation tokens are retired; create a room share with create_room_share.",
+    ),
     "update_unavailable": (503, "The Server update runner is unavailable."),
     "member_retired": (409, "This member's binding has been retired."),
     "room_archived": (409, "This room is archived."),

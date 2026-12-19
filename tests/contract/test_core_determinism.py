@@ -259,7 +259,6 @@ def test_wall_time_ids_and_credential_sources():
             "__init__",
             "_insert_account_session",
             "create_room_share",
-            "invite_to_room",
             "initialize_room_changes",
             "rotate_generation",
         ]

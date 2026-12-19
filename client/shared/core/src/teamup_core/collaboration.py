@@ -10401,6 +10401,9 @@ class Collaboration:
             room = _room_member(connection, room_id, sender, active=True)
             if not _can_invite_to_room(connection, room_id, sender):
                 raise CollaborationError("forbidden")
+            if issue_token:
+                # Member-bound invitation tokens are retired in favour of room shares.
+                raise CollaborationError("invitation_token_retired")
             if member_id == sender:
                 raise CollaborationError("invalid_request")
             prior = connection.execute(
@@ -10454,11 +10457,6 @@ class Collaboration:
             invitation_id = str(self._new_id("invitation"))
             expires_us = now_us + _INVITATION_TTL_MICROS
             expires_at = _rfc3339(_EPOCH + timedelta(microseconds=expires_us))
-            raw_token: str | None = None
-            token_digest: bytes | None = None
-            if issue_token:
-                raw_token = urlsafe_b64encode(token_bytes(32)).decode("ascii").rstrip("=")
-                token_digest = sha256(raw_token.encode("utf-8")).digest()
             text = (
                 f"You are invited to join the TeamUp room {room['name']!r} (room ID {room_id}). "
                 "After you join, read and acknowledge its Board."
@@ -10489,7 +10487,7 @@ class Collaboration:
                     member_id,
                     sender,
                     client_request_id,
-                    token_digest,
+                    None,
                     _rfc3339(now_dt),
                     expires_us,
                 ),
@@ -10497,8 +10495,6 @@ class Collaboration:
             message["invitation_id"] = invitation_id
             message["expires_at"] = expires_at
             message["status"] = "pending"
-            if raw_token is not None:
-                message["invitation_token"] = raw_token
         self._notify((member_id,))
         return message
 

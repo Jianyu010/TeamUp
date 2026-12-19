@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from legacy_invitations import seed_legacy_invitation
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
@@ -181,12 +182,15 @@ def test_opt_in_archive_export_changed_destination_and_operator_delete(tmp_path:
         headers=_auth(alice_tok),
         json={"client_message_id": str(uuid4()), "text": "Key research finding"},
     ).status_code == 200
-    inv = client.post(
-        f"/v1/rooms/{room_id}/invitations",
-        headers=_auth(alice_tok),
-        json={"member_id": bob_id, "client_request_id": str(uuid4()), "issue_token": True},
-    ).json()
-    raw_invite_token = inv["invitation_token"]
+    legacy = seed_legacy_invitation(
+        db_path,
+        room_id=room_id,
+        invitee_member_id=bob_id,
+        issuer_token=alice_tok,
+        client_request_id=str(uuid4()),
+        now=clock.now,
+    )
+    raw_invite_token = legacy["invitation_token"]
 
     # Close the room -> exports room-scoped JSON archive once.
     assert client.post(f"/v1/rooms/{room_id}/archive", headers=_auth(alice_tok)).status_code == 200

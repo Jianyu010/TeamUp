@@ -43,7 +43,10 @@ def _private(core, actor, method, parts, query, body):
         case "POST", ["rooms", room, "invitations"]:
             validate("invite_to_room", room_id=room)
             return core.invite_to_room(
-                actor, room.lower(), body["member_id"].lower(), body["client_request_id"],
+                actor,
+                room.lower(),
+                body["member_id"].lower(),
+                body["client_request_id"],
                 issue_token=body.get("issue_token", False),
             )
         case "POST", ["rooms", room, "invitations", invitation, "revoke"]:
