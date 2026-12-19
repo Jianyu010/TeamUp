@@ -248,9 +248,12 @@ Server; there is no direct-endpoint fallback. Upgrade the Server before using th
 operations from a new Client.
 
 An `invite` result is rebuilt from the inviter's own DM through the authorized DM
-read; if that message has expired or been purged on replay, the Client returns the
-receipt's `{room_id, invitation_id, message_id, dm_id, expires_at, status}` fields
-instead.
+read. A retry returns the same result. If that message has expired or been purged
+on replay, the Client returns the receipt's
+`{room_id, invitation_id, message_id, dm_id, expires_at, status}` fields instead;
+any other read error surfaces as `command_result_unavailable`. `has_token` is an
+output-only legacy flag: new invitations carry no token, so it is false for them
+and only describes previously issued invitations.
 
 ## Local authority control path
 
