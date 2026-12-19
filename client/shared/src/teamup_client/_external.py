@@ -48,16 +48,6 @@ def _digest(parsed: re.Match[str]) -> str:
     return sha256("\n".join(parsed.groups()).encode()).hexdigest()
 
 
-def _receipt_value(stored):
-    """Decode a stored non-string receipt; external receipts stay strings."""
-    if isinstance(stored, str) and stored.startswith(("{", "[")):
-        try:
-            return json.loads(stored)
-        except ValueError:
-            pass
-    return stored
-
-
 class _Refusal(ProviderError):
     """A history refusal that carries the anomalous reference it must record."""
 
@@ -85,7 +75,8 @@ class Mailbox:
         self.db = sqlite3.connect(database)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS outgoing (
-                request TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT
+                request TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT,
+                receipt_format TEXT NOT NULL DEFAULT 'text'
             );
             CREATE TABLE IF NOT EXISTS incoming (
                 seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, body TEXT
@@ -125,6 +116,13 @@ class Mailbox:
         }:
             self.db.execute("ALTER TABLE timeline ADD COLUMN digest TEXT")
             self.db.commit()
+        if "receipt_format" not in {
+            row[1] for row in self.db.execute("PRAGMA table_info(outgoing)")
+        }:
+            self.db.execute(
+                "ALTER TABLE outgoing ADD COLUMN receipt_format TEXT NOT NULL DEFAULT 'text'"
+            )
+            self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -153,17 +151,22 @@ class Mailbox:
         await self.provider.authorize()
         with self.db:
             inserted = self.db.execute(
-                "INSERT OR IGNORE INTO outgoing VALUES(?,?,NULL)", (key, digest)
+                "INSERT OR IGNORE INTO outgoing (request, digest, receipt) VALUES(?,?,NULL)", (key, digest)
             )
             if not inserted.rowcount:
-                previous, receipt = self.db.execute(
-                    "SELECT digest,receipt FROM outgoing WHERE request=?", (key,)
+                previous, receipt, receipt_format = self.db.execute(
+                    "SELECT digest,receipt,receipt_format FROM outgoing WHERE request=?",
+                    (key,),
                 ).fetchone()
                 if previous != digest:
                     raise ProviderError("conflict")
                 if receipt is None:
                     raise ProviderError("outcome_unknown")
-                return {"message_id": _receipt_value(receipt)}
+                return {
+                    "message_id": (
+                        json.loads(receipt) if receipt_format == "json" else receipt
+                    )
+                }
         try:
             receipt = await self.provider.send_message(
                 TextMessage(self.room, key, wire)
@@ -180,6 +183,7 @@ class Mailbox:
                 with self.db:
                     self.db.execute("DELETE FROM outgoing WHERE request=?", (key,))
             raise
+        receipt_format = "text" if isinstance(receipt, str) else "json"
         stored = (
             receipt
             if isinstance(receipt, str)
@@ -187,7 +191,8 @@ class Mailbox:
         )
         with self.db:
             self.db.execute(
-                "UPDATE outgoing SET receipt=? WHERE request=?", (stored, key)
+                "UPDATE outgoing SET receipt=?, receipt_format=? WHERE request=?",
+                (stored, receipt_format, key),
             )
         return {"message_id": receipt}
 

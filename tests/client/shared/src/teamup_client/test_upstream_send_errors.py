@@ -150,9 +150,27 @@ def test_proxy_responses_without_server_error_code_are_unknown(status, body):
     asyncio.run(_check_status(status, body, "outcome_unknown"))
 
 
+@pytest.mark.parametrize("status", [301, 302, 400, 500, 502, 503, 504])
+@pytest.mark.parametrize("code", ["internal_error", "conflict"])
+def test_non_4xx_or_undefined_code_never_becomes_a_definite_send_rejection(
+    status, code
+):
+    body = (
+        b'{"error":{"code":"' + code.encode() + b'","message":"synthetic"}}'
+    )
+    if status == 400:
+        # 4xx with an undefined code is unknown; 409/422 conflict/invalid_request
+        # are covered as defined 4xx rejections below.
+        body = b'{"error":{"code":"undefined_code","message":"synthetic"}}'
+    asyncio.run(_check_status(status, body, "outcome_unknown"))
+
+
 async def _check_status(status, body, expected_code):
     async def handler(request):
-        return httpx.Response(status, content=body, headers={"content-type": "text/html"})
+        content_type = (
+            "application/json" if body.lstrip().startswith(b"{") else "text/html"
+        )
+        return httpx.Response(status, content=body, headers={"content-type": content_type})
 
     http, server = upstream(handler)
     async with http:

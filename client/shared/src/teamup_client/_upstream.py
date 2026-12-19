@@ -72,17 +72,52 @@ def _is_send(method, path):
     return method == "POST" and _SEND_PATH.fullmatch(path) is not None
 
 
+# Explicit Server-defined 4xx codes that may reject a send without committing it.
+_SERVER_SEND_REJECTIONS = frozenset({
+    "binding_changed",
+    "binding_cooldown",
+    "binding_displaced",
+    "binding_in_use",
+    "binding_pinned",
+    "binding_unbound",
+    "board_ack_required",
+    "board_read_required",
+    "conflict",
+    "forbidden",
+    "invalid_mention",
+    "invalid_peer",
+    "invalid_request",
+    "member_identity_changed",
+    "member_retired",
+    "membership_changed",
+    "not_found",
+    "private_transport_unavailable",
+    "rate_limited",
+    "room_archived",
+    "room_has_live_children",
+    "server_generation_changed",
+    "session_expired",
+    "session_revoked",
+    "sync_reset_required",
+    "unauthorized",
+    "wake_in_flight",
+})
+
+
 def _send_status_error(response, *, member_auth):
-    """Keep a defined Server error; every other response is an uncertain send."""
-    if member_auth and response.status_code == 401:
+    """Pass through only a defined 4xx Server rejection; anything else is unknown."""
+    status = response.status_code
+    if member_auth and status == 401:
         return ClientError(
             "not_registered", "This binding has not registered with TeamUp"
         )
+    if not 400 <= status < 500:
+        return outcome_unknown()
     try:
         code = decode_json(response.content)["error"]["code"]
     except (KeyError, TypeError, ValueError, RecursionError):
         return outcome_unknown()
-    if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+    if isinstance(code, str) and code in _SERVER_SEND_REJECTIONS:
         return ClientError(code, ERROR_MESSAGES.get(code, "Server rejected the request"))
     return outcome_unknown()
 

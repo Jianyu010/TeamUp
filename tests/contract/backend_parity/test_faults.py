@@ -309,6 +309,13 @@ class DurableWire:
         self.posts.append(body)
         if self.mode == "connect":
             raise httpx.ConnectError("connection refused")
+        if self.mode == "server_500":
+            self.accepted.append(body)
+            return httpx.Response(
+                500,
+                content=b'{"error":{"code":"internal_error","message":"proxy"}}',
+                headers={"content-type": "application/json"},
+            )
         if self.mode == "recover":
             original = self.accepted[0]
             assert body["operation_id"] == original["operation_id"]
@@ -1068,6 +1075,22 @@ async def check_native_restart_retry():
     wire = await scenario("timeout", "command_outcome_unknown",
                           REQUEST + "-uncertain", check=uncertain_removed_stays_unknown)
     assert len(wire.posts) == 1 and len(wire.accepted) == 1
+
+    async def server_500_stays_unknown_not_rejected(wire, restarted, message):
+        # A 500 with a well-formed JSON code must not be recorded as a definite
+        # rejection: the same staged operation ID must still recover its receipt.
+        assert len(wire.posts) == 1
+        assert len(wire.accepted) == 1
+        wire.mode = "recover"
+        result = await restarted.send_message(message)
+        assert [post["operation_id"] for post in wire.posts] == [
+            wire.posts[0]["operation_id"]
+        ] * 2
+        assert len(wire.accepted) == 1
+        assert result["client_message_id"] == message.request_id
+
+    await scenario("server_500", "command_outcome_unknown", REQUEST + "-500",
+                   check=server_500_stays_unknown_not_rejected)
 
 
 async def check_revoked(provider):
