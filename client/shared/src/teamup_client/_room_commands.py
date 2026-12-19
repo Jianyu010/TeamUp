@@ -718,7 +718,11 @@ class RoomCommands[ActiveBinding: Binding]:
         if kind in {"create_room", "join_room", "accept_invitation"} and "membership_id" not in receipt:
             return None
         if kind == "invite" and (
-            "invitation_id" not in receipt or "message_id" not in receipt
+            "invitation_id" not in receipt
+            or "message_id" not in receipt
+            or "dm_id" not in receipt
+            or "expires_at" not in receipt
+            or "status" not in receipt
         ):
             return None
         if kind == "revoke_invitation" and "invitation_id" not in receipt:
@@ -769,6 +773,66 @@ class RoomCommands[ActiveBinding: Binding]:
             raise ClientError("command_pending", "The room has an unresolved command")
         raise _blocked(command)
 
+    @staticmethod
+    def _invitation_fields(receipt: dict) -> dict:
+        return {
+            key: receipt[key]
+            for key in (
+                "room_id",
+                "invitation_id",
+                "message_id",
+                "dm_id",
+                "expires_at",
+                "status",
+            )
+        }
+
+    async def _invite_result(self, binding: ActiveBinding, receipt: dict) -> dict:
+        """Rebuild the invite result from the inviter's own DM, never the journal."""
+        message_id = receipt["message_id"]
+        dm_id = receipt["dm_id"]
+        try:
+            page = await self._read(
+                binding,
+                f"/dms/{dm_id}/messages",
+                {"after": message_id - 1, "limit": 1},
+            )
+        except ClientError as exc:
+            if exc.code != "not_found":
+                raise
+            return self._invitation_fields(receipt)
+        rows = page.get("messages")
+        if not isinstance(rows, list):
+            raise unavailable()
+        if not rows or not isinstance(rows[0], dict):
+            return self._invitation_fields(receipt)
+        message = rows[0]
+        if message.get("message_id") != message_id:
+            # The invitation message was purged; the invite itself still happened.
+            return self._invitation_fields(receipt)
+        if (
+            message.get("dm_id") != dm_id
+            or message.get("sender_member_id") != binding.member_id
+            or not is_string(message.get("client_message_id"), 128)
+            or not is_string(message.get("text"), 8_000)
+            or not (
+                message.get("created_at") is None
+                or is_string(message.get("created_at"), 64)
+            )
+        ):
+            raise unavailable()
+        return {
+            "message_id": message_id,
+            "dm_id": dm_id,
+            "sender_member_id": message["sender_member_id"],
+            "client_message_id": message["client_message_id"],
+            "text": message["text"],
+            "created_at": message["created_at"],
+            "invitation_id": receipt["invitation_id"],
+            "expires_at": receipt["expires_at"],
+            "status": receipt["status"],
+        }
+
     async def _hydrate(
         self,
         binding: ActiveBinding,
@@ -783,11 +847,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if kind == "leave_room":
             return self._leave_result(room_id, fields, receipt)
         if kind == "invite":
-            return {
-                key: value
-                for key, value in receipt.items()
-                if key not in {"kind", "room_id"}
-            }
+            return await self._invite_result(binding, receipt)
         if kind in {"handoff_leadership", "revoke_invitation"}:
             return {key: value for key, value in receipt.items() if key != "kind"}
         if kind == "confirm_room_leadership":

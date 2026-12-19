@@ -247,6 +247,11 @@ through the durable room-command queue. The Server must advertise those kinds in
 Server; there is no direct-endpoint fallback. Upgrade the Server before using these
 operations from a new Client.
 
+An `invite` result is rebuilt from the inviter's own DM through the authorized DM
+read; if that message has expired or been purged on replay, the Client returns the
+receipt's `{room_id, invitation_id, message_id, dm_id, expires_at, status}` fields
+instead.
+
 ## Local authority control path
 
 An owner-provisioned single-host Client may call the same authenticated operations through `LocalAuthorityUpstream(core, *, secure_private=True, projection=None)`. This is a private Client adapter to `teamup_core.Collaboration` for the existing binding, delivery, room command, synchronization and Console workflows. The adapter accepts an explicit route vocabulary. A profile credential never comes from a group message. Each operation supplies the current account or member bearer to the core, which owns authorization, membership, CAS and receipt checks. Invalid arguments return `invalid_request`, invalid member credentials return `not_registered`, and unavailable storage returns `unavailable`. Unknown operations fail closed. The local host can renew its active enrollment session with its per-login renewal secret. The version probe reports no separate Server version. No network listener, remote console grants or administrative update routes are installed.

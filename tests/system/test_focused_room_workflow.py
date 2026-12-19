@@ -130,12 +130,7 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
         )
         assert notified["kind"] == "dm" and notified["sender_member_id"] == owner_id
         [message] = (await tool(lead, "read_dm", dm_id=dm))["messages"]
-        # #499 narrows the invite receipt to identity and invitation fields: the
-        # DM body stays on the message and is no longer echoed in the receipt.
-        assert message["message_id"] == delivered["message_id"]
-        assert message["dm_id"] == delivered["dm_id"]
-        assert message["sender_member_id"] == owner_id
-        assert "text" not in delivered and "sender_member_id" not in delivered
+        assert message == {key: delivered[key] for key in message}
         assert {"invitation_id", "expires_at", "status"} <= set(delivered)
         assert room in message["text"] and child["name"] in message["text"]
         assert "board" in message["text"].lower()

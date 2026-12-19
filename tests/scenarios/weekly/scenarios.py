@@ -824,20 +824,13 @@ async def we07(options) -> str:
             task["title"]: task for task in opened.output_of("teamup_create_task")
         }
         dm = await run.dm_messages(invitation["dm_id"], "A")
-        # #499 narrows the invite receipt to identity and invitation fields; the
-        # DM body (sender, text, timestamps) is read from the DM itself.
-        if (
-            len(dm) != 1
-            or invitation.get("message_id") != dm[0]["message_id"]
-            or invitation.get("dm_id") != dm[0]["dm_id"]
-            or invitation.get("status") != "pending"
-            or "text" in invitation
-            or "sender_member_id" in invitation
-            or not (
-                child in dm[0]["text"]
-                and "Release verification" in dm[0]["text"]
-                and "board" in dm[0]["text"].lower()
-            )
+        # The receipt is the DM message plus the invitation's own fields (mcp-client-v1.md).
+        receipt_only = {"invitation_id", "expires_at", "status", "invitation_token"}
+        message = {k: v for k, v in invitation.items() if k not in receipt_only}
+        if dm != [message] or invitation.get("status") != "pending" or not (
+            child in invitation["text"]
+            and "Release verification" in invitation["text"]
+            and "board" in invitation["text"].lower()
         ):
             raise Failure(f"The invitation is not the expected DM: {dm} vs {invitation}")
 

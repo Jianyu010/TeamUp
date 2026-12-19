@@ -727,6 +727,20 @@ def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
                     }
                 ]
             }
+        if (method, path) == ("GET", f"/dms/{dm}/messages"):
+            assert query == {"after": 0, "limit": 1}
+            return {
+                "messages": [
+                    {
+                        "message_id": 1,
+                        "dm_id": dm,
+                        "sender_member_id": MEMBER,
+                        "client_message_id": "invitation-message-1",
+                        "text": "You are invited to join the TeamUp room.",
+                        "created_at": "2026-12-19T00:00:00Z",
+                    }
+                ]
+            }
         assert (method, path) == ("POST", "/room-commands")
         kind = body["kind"]
         if kind == "invite":
@@ -773,7 +787,22 @@ def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
                 "invite_to_room",
                 {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
             )
-            assert invited["invitation_id"] == invitation
+            assert invited == {
+                "message_id": 1,
+                "dm_id": dm,
+                "sender_member_id": MEMBER,
+                "client_message_id": "invitation-message-1",
+                "text": "You are invited to join the TeamUp room.",
+                "created_at": "2026-12-19T00:00:00Z",
+                "invitation_id": invitation,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            }
+            assert await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            ) == invited
             revoked = await client.execute(
                 Binding(),
                 "revoke_room_invitation",
@@ -790,6 +819,161 @@ def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
         assert not any("/invitations" in path or "leadership/handoff" in path for _, path in paths)
 
     from teamup_client._room_commands import RoomCommands
+
+    asyncio.run(scenario())
+
+
+def test_invite_result_degrades_to_the_receipt_when_the_dm_is_gone(tmp_path):
+    from teamup_client._room_commands import RoomCommands
+
+    invitation = "00000000-0000-4000-8000-000000000004"
+    peer = "00000000-0000-4000-8000-000000000005"
+    dm = "00000000-0000-4000-8000-000000000006"
+    posts = []
+
+    async def request(method, path, token, *, query=None, body=None):
+        if (method, path) == ("GET", "/sync/capabilities"):
+            return {
+                "version": 1,
+                "server_generation": "generation-1",
+                "commands": ["invite"],
+            }
+        if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+            return {
+                "server_generation": "generation-1",
+                "member_id": MEMBER,
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "membership_revision": 1,
+            }
+        if (method, path) == ("GET", "/rooms"):
+            return {
+                "rooms": [
+                    {
+                        "room_id": ROOM,
+                        "membership_id": "1" * 32,
+                        "current_board_version": 1,
+                        "acked_board_version": 1,
+                    }
+                ]
+            }
+        if (method, path) == ("GET", f"/dms/{dm}/messages"):
+            return {"messages": []}
+        assert (method, path) == ("POST", "/room-commands")
+        posts.append(body["operation_id"])
+        return {
+            "operation_id": body["operation_id"],
+            "server_generation": "generation-1",
+            "receipt": {
+                "kind": "invite",
+                "room_id": ROOM,
+                "message_id": 1,
+                "dm_id": dm,
+                "invitation_id": invitation,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            },
+        }
+
+    async def scenario():
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = RoomCommands(store, request, lambda _binding: True)
+            expected = {
+                "room_id": ROOM,
+                "invitation_id": invitation,
+                "message_id": 1,
+                "dm_id": dm,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            }
+            first = await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            )
+            assert first == expected
+            assert await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            ) == expected
+            # A replay is a fresh submission; the Server returns the same receipt
+            # and the Client rebuilds the same degraded result.
+            assert len(posts) == 2 and posts[0] != posts[1]
+
+    asyncio.run(scenario())
+
+
+def test_invite_result_rejects_a_foreign_dm_sender(tmp_path):
+    from teamup_client._room_commands import RoomCommands
+
+    peer = "00000000-0000-4000-8000-000000000005"
+    dm = "00000000-0000-4000-8000-000000000006"
+
+    async def request(method, path, token, *, query=None, body=None):
+        if (method, path) == ("GET", "/sync/capabilities"):
+            return {
+                "version": 1,
+                "server_generation": "generation-1",
+                "commands": ["invite"],
+            }
+        if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+            return {
+                "server_generation": "generation-1",
+                "member_id": MEMBER,
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "membership_revision": 1,
+            }
+        if (method, path) == ("GET", "/rooms"):
+            return {
+                "rooms": [
+                    {
+                        "room_id": ROOM,
+                        "membership_id": "1" * 32,
+                        "current_board_version": 1,
+                        "acked_board_version": 1,
+                    }
+                ]
+            }
+        if (method, path) == ("GET", f"/dms/{dm}/messages"):
+            return {
+                "messages": [
+                    {
+                        "message_id": 1,
+                        "dm_id": dm,
+                        "sender_member_id": peer,
+                        "client_message_id": "invitation-message-1",
+                        "text": "You are invited to join the TeamUp room.",
+                        "created_at": "2026-12-19T00:00:00Z",
+                    }
+                ]
+            }
+        assert (method, path) == ("POST", "/room-commands")
+        return {
+            "operation_id": body["operation_id"],
+            "server_generation": "generation-1",
+            "receipt": {
+                "kind": "invite",
+                "room_id": ROOM,
+                "message_id": 1,
+                "dm_id": dm,
+                "invitation_id": "00000000-0000-4000-8000-000000000004",
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            },
+        }
+
+    async def scenario():
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = RoomCommands(store, request, lambda _binding: True)
+            with pytest.raises(ClientError) as failure:
+                await client.execute(
+                    Binding(),
+                    "invite_to_room",
+                    {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+                )
+            assert failure.value.code == "command_result_unavailable"
 
     asyncio.run(scenario())
 
