@@ -99,6 +99,7 @@ Within Collaboration, responsibilities are divided among members and credentials
 ## Implementation references
 
 - [Communication backends](communication-backends.md) shows how the shared Client separates communication providers, host services and harness drivers.
+- [Identity, membership and room authority](identity-and-membership.md) proposes one home for every identity and room rule across Native, Slack and Feishu: backends authenticate, order and control reads; the core folds ordered operations.
 - [Parity verdict (draft)](parity-verdict.md) records, per capability, backend and OS, whether parity is reached and on what evidence.
 
 - [Development view](development-view.md) covers the repository layout, process dependencies, and where checks run.
