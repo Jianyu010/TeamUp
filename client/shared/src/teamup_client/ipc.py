@@ -183,3 +183,34 @@ def profile_binding(filename: str) -> tuple[str, str]:
         raise ClientError(
             "unauthorized", "Cannot open the private TeamUp connection profile."
         ) from None
+
+
+def argument_digest(arguments: dict) -> str:
+    """Digest strict, portable MCP arguments before hook authorization."""
+    import hashlib
+    import json
+
+    def check(value):
+        if value is None or isinstance(value, (str, bool)):
+            return
+        if type(value) is int and -(2**53) < value < 2**53:
+            return
+        if isinstance(value, dict) and all(isinstance(k, str) for k in value):
+            for item in value.values():
+                check(item)
+            return
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+            return
+        raise ValueError("Unsupported argument value")
+
+    if not isinstance(arguments, dict):
+        raise TypeError("Expected MCP arguments")
+    check(arguments)
+    canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def invalid_authorization() -> ClientError:
+    return ClientError("invalid_request", "Invalid Antigravity authorization")

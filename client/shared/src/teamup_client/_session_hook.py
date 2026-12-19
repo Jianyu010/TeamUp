@@ -118,3 +118,65 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
                 params,
                 session={"kind": kind, "id": session_id},
             )
+
+
+async def authorize_antigravity(config_path, install, server, workspace, stdin):
+    """Use the native pre-tool event only. Never echo input or IPC error details."""
+    from ._config import owner_key
+    from ._local import LocalError
+    from .ipc import argument_digest
+
+    try:
+        data = stdin.read(RESPONSE_LIMIT + 1)
+        if len(data) > RESPONSE_LIMIT or not server:
+            raise ValueError
+        event = decode_json(data)
+        proposed = event["toolCall"]
+        name = proposed["name"]
+        args = proposed["args"]
+        lazy = name == "call_mcp_tool"
+        prefix = f"mcp_{server}_"
+        if lazy:
+            if args.get("ServerName") != server:
+                return {}
+            tool = args["ToolName"]
+            args = args["Arguments"]
+        elif name.startswith(prefix):
+            tool = name[len(prefix):]
+        else:
+            return {}
+
+        paths = event["workspacePaths"]
+        if (
+            event["hookEventName"] != "PreToolUse"
+            or not isinstance(paths, list)
+            or not paths
+            or not all(_workspace_contains(workspace, path) for path in paths)
+            or not is_uuid(event["conversationId"])
+            or not is_string(proposed["id"], limit=256)
+            or not tool.startswith("teamup_")
+            or not isinstance(args, dict)
+            or "teamup_authorization" in args
+        ):
+            raise ValueError
+        params = {
+            "harness_instance_id": install,
+            "conversation": event["conversationId"],
+            "tool": tool,
+            "payload_digest": argument_digest(args),
+            "tool_call_id": proposed["id"],
+        }
+        config = read_config(config_path)
+        credential = owner_key(config)
+        if not credential:
+            raise ValueError
+        async with asyncio.timeout(5):
+            response = await call(config.socket_path, credential, "antigravity_mint_ticket", params)
+        patch = {"teamup_authorization": response["ticket"]}
+        return {"overwrite": {"Arguments": {**args, **patch}} if lazy else patch}
+    except (
+        AttributeError, ClientError, ConfigError, KeyError, LocalError, OSError,
+        RecursionError, TypeError, ValueError,
+    ):
+        # Antigravity otherwise fails open on malformed hook output or nonzero exit.
+        return {"decision": "deny", "reason": "TeamUp could not authorize this call."}

@@ -289,7 +289,16 @@ def _uuids(value):
 
 
 IDENTITY = {"harness_instance_id": SESSION_KEY, "session_key": SESSION_KEY}
+TICKET_FIELDS = {
+    "tool": lambda v: isinstance(v, str) and re.fullmatch(r"teamup_[a-z_]{1,100}", v) is not None,
+    "payload_digest": lambda v: isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) is not None,
+}
+REDEEM_TICKET = Operation(required={**TICKET_FIELDS, "ticket": SESSION_KEY})
 OWNER_OPERATIONS = {
+    "antigravity_mint_ticket": Operation(
+        required={**TICKET_FIELDS, "harness_instance_id": SESSION_KEY, "conversation": is_uuid},
+        optional={"tool_call_id": partial(is_string, limit=256)},
+    ),
     "sessions": Operation(),
     "decide_session": Operation(
         required={
