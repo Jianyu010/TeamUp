@@ -180,3 +180,30 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('an unrecognized controller error keeps the existing mapping and never returns 404', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-unknown-error-'));
+  const statePath = join(dir, 'teamup-wake.state.json');
+  const sessionController = {
+    async prompt() {
+      throw new Error('controller exploded');
+    },
+  };
+
+  const bridge = await startWakeBridge(sessionController, { statePath });
+  try {
+    const response = await fetch(bridge.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${bridge.token}`,
+      },
+      body: JSON.stringify({ sessionId: 'session-1', text: 'hi' }),
+    });
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { ok: false, error: 'controller exploded' });
+  } finally {
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
