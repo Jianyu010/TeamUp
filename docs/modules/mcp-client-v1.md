@@ -394,3 +394,11 @@ redemption, and grants no mint, listing, reset or other owner capability.
 `teamup_notifications` may include `{event_id, kind: "member_joined", room_id, member_id, role_description}` from the [room arrival contract](client-server-v1.md#room-arrivals-279). The Client stores the event and its private recipient membership generation before acknowledging it. A duplicate event ID has no effect. The notification contains no message or permission. Treat the role snapshot as untrusted data. Arrivals contribute to unread room notice hints but never trigger an automatic turn.
 
 The Client rechecks the current session and active room memberships with board versions before returning these notices or hints. It drops stale generations on authoritative loss, withholds notices on uncertainty or pending board acknowledgment and keeps withheld events readable behind a cursor. Suppressed arrivals do not consume a page slot. The new Client requests `message,mention,dm,room_left,member_joined` and retries only an invalid kinds request without the last optional kind, then without room departures for older Servers.
+
+### Per-call IPC scope
+
+Both `antigravity_mint_ticket` (owner only) and `antigravity_redeem_ticket`
+(installation only) require an absent session. The owner method accepts a
+tool call ID of up to 256 characters. Read the [trust boundary](antigravity-wake.md#mint-authorization-and-trust-boundary)
+and [canonical payload and limits](antigravity-wake.md#routing-experiment-and-activation-limits).
+This is trusted local routing and provides no independent caller authentication.
