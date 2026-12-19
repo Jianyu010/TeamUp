@@ -41,7 +41,7 @@ def test_handoff_refusal_reasons_over_mcp(ws):
 
     async def scenario():
         async with AsyncExitStack() as stack:
-            for dev in developers:
+            for dev in developers[1:]:
                 await stack.enter_async_context(dev.harnesses[0].running())
             owner = await stack.enter_async_context(developers[0].agent())
             peer = await stack.enter_async_context(developers[1].agent())
