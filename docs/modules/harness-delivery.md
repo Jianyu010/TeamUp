@@ -213,7 +213,11 @@ For a tracked room control only, the Codex driver can report
 an interrupted turn, a distinct newer completed turn is present in newest-first
 history, and a fresh queue read is empty. This observation does not assert success.
 Delivery may settle the slot without replay only for a control read by that thread,
-under the same binding scope, epoch and still-current wake lease. The rule never
+under the same binding scope, epoch and still-current wake lease. For a durable
+`liveness_check` or `idle_check` only, the read requirement can be omitted after
+60 seconds unresolved with all the same positive evidence. This leaves the notice
+unread. Log redacted blocked and recovery reasons without message or identity data.
+The rule never
 applies during retraction or to CLI fallback, batches, DMs or mentions. A timeout or
 a restart alone cannot settle a slot. The ordinary dispatch lock and conditional
 slot transition protect against concurrent reconciliation. Other notices and
