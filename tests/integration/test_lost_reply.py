@@ -9,44 +9,37 @@ after a returned result is deliberately outside this test.
 import asyncio
 import json
 import re
-import subprocess
-import sys
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
-from types import SimpleNamespace
+from threading import Event, Thread
 
 import httpx
 import pytest
+from teamup_client.ipc import ClientError, call
 
-from tests._env import minimal_env
-from tests._source import CLIENT_PYTHONPATH, ROOT
+from tests.contract.backend_parity.authority_peers import fixture_directory
+from tests.integration.test_loop import Developer, process, wait_for
 from tests.server.src.teamup_server.test_contract import (
     KEYS,
     confirm,
-    credential,
     enroll,
     get,
     join,
     member,
-    room,
 )
 
 
-def _environment(root):
-    return {
+@contextmanager
+def _server(root, boot, sender):
+    keys = {**KEYS, "alice": sender.enrollment_key}
+    env = {
+        "TEAMUP_ENROLLMENT_KEYS": json.dumps(keys),
         "PYTHONDONTWRITEBYTECODE": "1",
         "TMPDIR": str(root),
         "TEMP": str(root),
         "TMP": str(root),
     }
-
-
-@contextmanager
-def _server(root, boot):
-    from tests.integration.test_loop import process, wait_for
-
     log = root / f"server-{boot}.log"
 
     def bound_port():
@@ -61,7 +54,7 @@ def _server(root, boot):
         "server/src",
         ["--db", root / "server.sqlite3", "--port", "0"],
         log,
-        {**_environment(root), "TEAMUP_ENROLLMENT_KEYS": json.dumps(KEYS)},
+        env,
         home=root,
     ) as child:
         port = wait_for(bound_port, child, timeout=15)
@@ -76,6 +69,18 @@ class _Relay(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle(self):
+        # Pin late requests to their own boot. Background heartbeats and the
+        # event stream can still be in flight when the daemon shuts down.
+        self.api, self.reads, stopping = self.server.boot
+        if stopping.is_set():
+            return
+        try:
+            super().handle()
+        except (OSError, httpx.HTTPError, RuntimeError):
+            if not stopping.is_set():
+                raise
+
     def do_GET(self):
         self._forward()
 
@@ -83,39 +88,57 @@ class _Relay(BaseHTTPRequestHandler):
         self._forward()
 
     def _forward(self):
-        if not self.path.startswith("/v1/") or (
-            self.command == "POST" and self.path != "/v1/room-commands"
-        ):
+        if not self.path.startswith("/v1/"):
             self.send_error(404)
             return
+        headers = {
+            "Authorization": self.headers["Authorization"],
+            "Content-Type": "application/json",
+            "Accept": self.headers.get("Accept", "*/*"),
+        }
+        if self.path == "/v1/events":
+            self._events(headers)
+            return
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        response = self.server.api.request(
-            self.command,
-            self.path,
-            content=data,
-            headers={
-                "Authorization": self.headers["Authorization"],
-                "Content-Type": "application/json",
-            },
+        response = self.api.request(
+            self.command, self.path, content=data, headers=headers
         )
-        if self.command == "POST":
-            self.server.posts.append((json.loads(data), response.json()))
-            self.server.trace.append(response.status_code)
-            if self.server.drop and response.status_code == 200:
-                self.server.drop = False
-                self.server.trace.append("dropped")
-                self.close_connection = True
-                return
+        if self.command == "POST" and self.path == "/v1/room-commands":
+            request = json.loads(data)
+            if request["kind"] == self.server.kind:
+                self.server.posts.append((request, response.json()))
+                self.server.trace.append(response.status_code)
+                if self.server.drop and response.status_code == 200:
+                    self.server.drop = False
+                    self.server.trace.append("dropped")
+                    self.close_connection = True
+                    return
+        if self.command == "GET" and response.status_code == 200:
+            self.reads.add(self.path.split("?")[0])
         self.send_response(response.status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response.content)))
         self.end_headers()
         self.wfile.write(response.content)
 
+    def _events(self, headers):
+        # Forward the real event stream so the daemon runs its own recovery.
+        url = self.api.base_url.join(self.path)
+        with httpx.stream("GET", url, headers=headers, trust_env=False, timeout=30) as stream:
+            self.send_response(stream.status_code)
+            self.send_header("Content-Type", stream.headers["Content-Type"])
+            self.end_headers()
+            if stream.status_code == 200:
+                self.reads.add(self.path)
+            for chunk in stream.iter_bytes():
+                self.wfile.write(chunk)
+
 
 @contextmanager
-def _relay(drop):
-    with HTTPServer(("127.0.0.1", 0), _Relay) as relay:
+def _relay(kind, drop):
+    with ThreadingHTTPServer(("127.0.0.1", 0), _Relay) as relay:
+        relay.daemon_threads = False
+        relay.kind = kind
         relay.posts = []
         relay.trace = []
         relay.drop = drop
@@ -129,124 +152,91 @@ def _relay(drop):
             assert not thread.is_alive()
 
 
-async def _client(payload):
-    from teamup_client._room_commands import RoomCommands
-    from teamup_client._room_store import CommandScope, open_room_store
-    from teamup_client._upstream import connect
-    from teamup_client.ipc import ClientError
-
-    binding = SimpleNamespace(**payload["binding"])
-    config = SimpleNamespace(
-        managed_ssh=None, server_socket=None, server_url=payload["url"], tls=True
-    )
-    with open_room_store(Path(payload["socket"])) as store:
-        async with connect(config) as upstream:
-            commands = RoomCommands(store, upstream.request, lambda _: True)
-            if payload["reconnect"]:
-                await commands.retry_pending(binding)
-                # A marked, unresolved dispatch is still unknown. pending_command
-                # also excludes rejected and blocked commands.
-                pending = store.pending_command(CommandScope(
-                    binding.server_profile,
-                    binding.account_id,
-                    binding.member_id,
-                    payload["params"].get("room_id", ""),
-                ))
-                assert pending is not None
-                return [pending.operation_id, pending.attempts, pending.receipt]
-            try:
-                result = await commands.execute(binding, payload["kind"], payload["params"])
-            except ClientError as exc:
-                return exc.code
-            return result[payload["effect_key"]]
+def _call(sender, method, **params):
+    return asyncio.run(call(sender.socket_path, sender.binding_key, method, params))
 
 
-def _run_client(root, payload, *, reconnect=False):
-    # Each phase opens the same durable store in a fresh interpreter.
-    result = subprocess.run(
-        [sys.executable, "-B", "-m", "tests.integration.test_lost_reply"],
-        cwd=ROOT,
-        env=minimal_env(
-            {**_environment(root), "PYTHONPATH": CLIENT_PYTHONPATH}, home=root
-        ),
-        input=json.dumps({**payload, "reconnect": reconnect}),
-        text=True,
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
-    return json.loads(result.stdout)
-
-
-def _prepare(api, kind):
-    assert enroll(api, "sender").status_code == 200
+def _prepare(api, sender, kind):
+    _call(sender, "register", name="Sender", description="Tests command recovery.")
     if kind == "create_room":
         return {"name": "recovery-probe"}
     assert enroll(api, "reader", owner="bob").status_code == 200
-    path = room(api)
+    room_id = _call(sender, "create_room", name="Fixture")["room_id"]
+    board = _call(sender, "get_board", room_id=room_id)
+    _call(sender, "ack_board", room_id=room_id, version=board["version"])
+    path = f"/rooms/{room_id}"
     join(api, "reader", path)
-    for label in ("sender", "reader"):
-        confirm(api, label, path)
+    confirm(api, "reader", path)
     return {
-        "room_id": path.split("/")[-1],
+        "room_id": room_id,
         "text": "synthetic",
         "client_message_id": "recovery-probe",
         "mention_member_id": member(api, "reader"),
     }
 
 
-def _visible(api, params):
+def _visible(api, sender, params):
     if "name" in params:
-        rows = get(api, "sender", "/rooms").raise_for_status().json()["rooms"]
+        rows = _call(sender, "list_rooms")["rooms"]
         return [row["room_id"] for row in rows if row["name"] == params["name"]]
     path = f"/rooms/{params['room_id']}/messages"
     rows = get(api, "reader", path).raise_for_status().json()["messages"]
     return [row["message_id"] for row in rows if row["text"] == params["text"]]
 
 
+@contextmanager
+def _stack(root, boot, sender, relay):
+    with _server(root, boot, sender) as api:
+        stopping = Event()
+        reads = set()
+        relay.boot = api, reads, stopping
+        with sender.daemon() as child:
+            try:
+                yield api, child, reads
+            finally:
+                stopping.set()
+
+
 @pytest.mark.parametrize("kind", ["send_message", "create_room"])
 @pytest.mark.parametrize("drop", [False, True], ids=["control", "lost"])
-def test_committed_reply(tmp_path, kind, drop):
+def test_committed_reply(kind, drop):
     effect_key = "message_id" if kind == "send_message" else "room_id"
-    with _relay(drop) as relay:
-        with _server(tmp_path, 1) as api:
-            relay.api = api
-            params = _prepare(api, kind)
-            payload = {
-                "kind": kind,
-                "params": params,
-                "effect_key": effect_key,
-                "socket": str(tmp_path / "client.sock"),
-                "url": f"http://127.0.0.1:{relay.server_port}",
-                "binding": {
-                    "account_id": "alice",
-                    "member_id": member(api, "sender"),
-                    "token": credential("sender"),
-                    "server_profile": "local",
-                },
-            }
-            assert _visible(api, params) == []
-            initial = _run_client(tmp_path, payload)
+    with fixture_directory() as directory, _relay(kind, drop) as relay:
+        root = Path(directory)
+        sender = Developer(root, "alice", relay.server_port)
+        with _stack(root, 1, sender, relay) as (api, _, _):
+            params = _prepare(api, sender, kind)
+            assert _visible(api, sender, params) == []
+            if drop:
+                with pytest.raises(ClientError) as error:
+                    _call(sender, kind, **params)
+                assert error.value.code == "command_outcome_unknown"
+            else:
+                initial = _call(sender, kind, **params)
             assert relay.trace == ([200, "dropped"] if drop else [200])
             assert len(relay.posts) == 1
             request, reply = relay.posts[0]
-            assert request["kind"] == kind
             for key in ("operation_id", "server_generation"):
                 assert request[key] and request[key] == reply[key]
             effect = reply["receipt"][effect_key]
-            assert _visible(api, params) == [effect]
+            assert _visible(api, sender, params) == [effect]
             if not drop:
-                assert initial == effect
+                assert initial[effect_key] == effect
                 return
-            assert initial == "command_outcome_unknown"
 
-        with _server(tmp_path, 2) as api:
-            relay.api = api
-            assert _visible(api, params) == [effect]
-            pending = _run_client(tmp_path, payload, reconnect=True)
-            assert pending == [request["operation_id"], 1, None]
+        with _stack(root, 2, sender, relay) as (api, child, reads):
+            # Only the restarted daemon has issued requests since this boot.
+            # Wait for verified membership, stream and inbox catch-up before IPC.
+            expected = {"/v1/members/me", "/v1/events", "/v1/inbox"}
+            wait_for(lambda: expected <= reads, child, timeout=20)
+            status = _call(sender, "binding_status")
+            assert status["bound_member"]["member_id"] == request["expected_member_id"]
+            with pytest.raises(ClientError) as denied:
+                asyncio.run(call(sender.socket_path, "wrong-key", kind, params))
+            assert denied.value.code == "unauthorized"
+            assert _visible(api, sender, params) == [effect]
             assert len(relay.posts) == 1
-            recovered = _run_client(tmp_path, payload)
+            recovered = _call(sender, kind, **params)
             assert relay.trace == [200, "dropped", 200]
             assert len(relay.posts) == 2
             retry, replay = relay.posts[1]
@@ -254,9 +244,5 @@ def test_committed_reply(tmp_path, kind, drop):
             assert retry["server_generation"] == request["server_generation"]
             assert retry == request
             assert replay == reply
-            assert recovered == effect
-            assert _visible(api, params) == [effect]
-
-
-if __name__ == "__main__":
-    print(json.dumps(asyncio.run(_client(json.load(sys.stdin)))))
+            assert recovered[effect_key] == effect
+            assert _visible(api, sender, params) == [effect]
