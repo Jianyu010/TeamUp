@@ -40,7 +40,8 @@ TRANSPORT_V2 = TRANSPORT_V1 + (
 # no native ordering evidence kind, so the native variant stays with the native
 # owners (#417). The cases that need declared evidence run on Slack alone,
 # because Feishu declares `order none` and the late-row, head-regression and
-# window rules do not apply to it.
+# window rules do not apply to it. The one case that needs the Feishu adapter's
+# own page size runs on Feishu alone.
 ORDERING_PROVIDERS = ("slack", "feishu")
 ORDERING_SLACK_ONLY = (
     "history_gap_behind_boundary",
@@ -50,6 +51,7 @@ ORDERING_SLACK_ONLY = (
     "window_edge",
     "slack_inclusive_boundary",
 )
+ORDERING_FEISHU_ONLY = ("head_on_second_page",)
 ORDERING_V1 = (
     "late_row",
     "history_gap_behind_boundary",
@@ -66,6 +68,7 @@ ORDERING_V1 = (
     "refusal_restart",
     "concurrent_read_retry",
     "slack_inclusive_boundary",
+    "head_on_second_page",
     "reordered_history",
 )
 RELEASE_V1 = (
@@ -362,9 +365,15 @@ def main():
     )
     missing = evidence.gaps(TRANSPORT_V2)
     ordering = evidence.gaps(
-        tuple(case for case in ORDERING_V1 if case not in ORDERING_SLACK_ONLY),
+        tuple(
+            case
+            for case in ORDERING_V1
+            if case not in ORDERING_SLACK_ONLY + ORDERING_FEISHU_ONLY
+        ),
         ORDERING_PROVIDERS,
-    ) | evidence.gaps(ORDERING_SLACK_ONLY, ("slack",))
+    ) | evidence.gaps(ORDERING_SLACK_ONLY, ("slack",)) | evidence.gaps(
+        ORDERING_FEISHU_ONLY, ("feishu",)
+    )
     pending = evidence.gaps(RELEASE_V1)
     if missing:
         print("Missing transport evidence:", sorted(missing))

@@ -8,7 +8,8 @@ stays with the native owners (#417).
 
 The cases that need declared evidence run on Slack alone, because Feishu
 declares `order none` and the late-row, head-regression and window rules do not
-apply to it. The cases that need no ordering evidence run on both adapters.
+apply to it. The cases that need no ordering evidence run on both adapters. The
+one case that needs the Feishu adapter's own page size runs on Feishu alone.
 """
 
 import asyncio
@@ -25,7 +26,7 @@ from teamup_client.communication import ProviderError
 from teamup_client.providers.feishu import Feishu
 from teamup_client.providers.slack import Slack
 
-from .run_matrix import ORDERING_SLACK_ONLY, ORDERING_V1
+from .run_matrix import ORDERING_FEISHU_ONLY, ORDERING_SLACK_ONLY, ORDERING_V1
 
 ROOM = "bound-room"
 SECRET = "synthetic-credential"
@@ -679,6 +680,75 @@ async def check_slack_inclusive_boundary(provider):
                 mail.close()
 
 
+async def check_head_on_second_page(provider):
+    """The stored head on page 2, at the adapter's real page size of 50 rows.
+
+    Feishu reads 50 rows per page and declares `order none`, so this is the
+    no-skip check at the real page size: the scan reads the first page and the
+    page that carries the stored head, and every row it read is stored exactly
+    once. Rows on a later page behind the head are not read, as the contract
+    states, and the rows already stored are not stored again.
+    """
+    assert provider == "feishu"
+    behind_refs = [f"behind-{index:02d}" for index in range(1, 50)]
+    arrived_refs = [f"new-{index:02d}" for index in range(60, 0, -1)]
+    behind = [mention(ref) for ref in behind_refs]
+    arrived = [mention(ref) for ref in arrived_refs]
+    first_read = [mention(HEAD), *behind]
+    page_one = arrived[:50]
+    page_two = [*arrived[50:], mention(HEAD), *behind[:39]]
+    # Pages at the adapter's real page size, and the head on the second page.
+    assert len(first_read) == len(page_one) == len(page_two) == 50
+    assert HEAD not in {ref for ref, _, _ in page_one}
+    assert HEAD in {ref for ref, _, _ in page_two}
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, first_read), False),
+            (page_rows(provider, page_one), True),
+            (page_rows(provider, page_two), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                first = [*reversed(behind_refs), HEAD]
+                assert refs_of(mail) == first
+                assert head_of(mail) == HEAD
+                await mail.synchronize()
+                refs = refs_of(mail)
+                # No row is lost and none is stored twice: the exact sequence
+                # is the 50 rows of the first sync, then the 60 rows that
+                # arrived, oldest first.
+                assert refs == [*first, *reversed(arrived_refs)]
+                assert len(refs) == 110
+                assert len(set(refs)) == 110
+                assert mail.unread_count(AGENT) == 110
+                # The best-effort head is the first row of the first page.
+                assert head_of(mail) == arrived_refs[0]
+                assert mail.status()["ordering"] == "unsupported"
+                assert mail.status()["refusal"] is None
+                assert mail.status()["edits"] == {}
+                # The scan stopped at the page that carries the head, so the
+                # third page was never read.
+                assert wire.reads == 3
+                reads = [
+                    params
+                    for _, path, params in wire.requests
+                    if path == "/open-apis/im/v1/messages"
+                ]
+                assert [params.get("page_token") for params in reads] == [
+                    None,
+                    None,
+                    "c2",
+                ]
+                assert all(params["page_size"] == "50" for params in reads)
+            finally:
+                mail.close()
+
+
 async def exercise(provider, case):
     await {
         "late_row": check_late_row,
@@ -696,6 +766,7 @@ async def exercise(provider, case):
         "refusal_restart": check_refusal_restart,
         "concurrent_read_retry": check_concurrent_read_retry,
         "slack_inclusive_boundary": check_slack_inclusive_boundary,
+        "head_on_second_page": check_head_on_second_page,
     }[case](provider)
 
 
@@ -705,7 +776,13 @@ CASES = [
     (provider, case)
     for case in ORDERING_V1
     if case != "reordered_history"
-    for provider in (("slack",) if case in ORDERING_SLACK_ONLY else ("slack", "feishu"))
+    for provider in (
+        ("slack",)
+        if case in ORDERING_SLACK_ONLY
+        else ("feishu",)
+        if case in ORDERING_FEISHU_ONLY
+        else ("slack", "feishu")
+    )
 ]
 
 

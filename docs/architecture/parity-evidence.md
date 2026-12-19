@@ -1,6 +1,6 @@
 # Backend parity evidence v1
 
-The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md), the distinction between room text and authoritative arrival events, and the private denial of the read-only DM Console routes. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates. The v1 transport set is unchanged: the same seven cases over three backends, 21 combinations. The gate target is now `TRANSPORT_V2`, which appends the transport fault and replay cases below, so the collected count moves from 21 to 48 combinations. The ordering gate `ORDERING_V1` adds the ordering and replay cases of the history checkpoint contract over the two external adapters, 26 more combinations, so the standalone gate collects 74. Both sets are fixture evidence only: they are neither live provider evidence nor full collaboration parity, and no case exercises a live provider or real rate-limit behavior.
+The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md), the distinction between room text and authoritative arrival events, and the private denial of the read-only DM Console routes. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates. The v1 transport set is unchanged: the same seven cases over three backends, 21 combinations. The gate target is now `TRANSPORT_V2`, which appends the transport fault and replay cases below, so the collected count moves from 21 to 48 combinations. The ordering gate `ORDERING_V1` adds the ordering and replay cases of the history checkpoint contract over the two external adapters, 27 more combinations, so the standalone gate collects 75. Both sets are fixture evidence only: they are neither live provider evidence nor full collaboration parity, and no case exercises a live provider or real rate-limit behavior.
 
 Run from the repository root in a synced workspace.
 
@@ -38,7 +38,7 @@ Duplicate dedup comes from the Mailbox ref UNIQUE constraint, not from the adapt
 
 ## Ordering and replay cases (#415)
 
-The ordering cases are collected by `test_ordering.py` and by the preserved strict regression `test_reordered_history.py`, which joins the gate with the core ordering fix. They run the real Slack and Feishu adapters over an injected transport boundary and the real `Mailbox`. Native is absent on purpose: the contract adds no native ordering evidence kind, so the native variant stays with the native owners (#417). The cases that need declared evidence run on Slack alone, because Feishu declares `order none` and the late-row, head-regression and window rules do not apply to it.
+The ordering cases are collected by `test_ordering.py` and by the preserved strict regression `test_reordered_history.py`, which joins the gate with the core ordering fix. They run the real Slack and Feishu adapters over an injected transport boundary and the real `Mailbox`. Native is absent on purpose: the contract adds no native ordering evidence kind, so the native variant stays with the native owners (#417). The cases that need declared evidence run on Slack alone, because Feishu declares `order none` and the late-row, head-regression and window rules do not apply to it. The one case that needs the Feishu adapter's own page size runs on Feishu alone.
 
 | Case | Observable assertion |
 | --- | --- |
@@ -57,6 +57,7 @@ The ordering cases are collected by `test_ordering.py` and by the preserved stri
 | refusal_restart | The refusal state is written in its own transaction after the rollback and persists across a restart |
 | concurrent_read_retry | Both syncs succeed, exactly one applies, one row per reference, head unchanged |
 | slack_inclusive_boundary | With `latest` at the stored head and `inclusive` true the provider returns the head row, the adapter drops it, the head row is not inserted twice and the head does not move |
+| head_on_second_page | Feishu alone, at the adapter's real page size of 50 rows: more than 50 rows across two pages with the stored head on page 2, and the exact stored row count and reference sequence, so no row is lost and none is stored twice |
 | reordered_history | The preserved strict regression: no duplicate rows, the late row inserted, no head regression, the late row's local sequence greater than the head row's, and a defined refusal for the negative twin |
 
 The ordering and replay contract for issue #415 lives in [External history checkpoint and replay](../modules/history-checkpoint.md). It settles the checkpoint, the ordering evidence carried by `Change` and `Page`, the head rule, the lookback window, late rows, duplicates and edits, refusal state with one explicit re-baseline, `order none` and the concurrent-read retry. The `concurrent_read` evidence row above changed with the implementation: both syncs succeed, exactly one applies the rows, the timeline holds one row per reference, and the head is unchanged. The `duplicate_ref_first_wins` row changed with it: a different author is refused, the refusal rolls back the whole page and leaves the cursor unchanged.
@@ -73,13 +74,13 @@ The full release gate additionally requires authenticated identity and ordered r
 
 ## Release evidence contract
 
-The standalone runner always requires all 48 transport cells and all 26 ordering cells. Run the release gate from the repository root with the synced Python environment.
+The standalone runner always requires all 48 transport cells and all 27 ordering cells. Run the release gate from the repository root with the synced Python environment.
 
 ```sh
 .venv/bin/python tests/contract/backend_parity/run_matrix.py --release
 ```
 
-This single-host v1 release gate adds all 24 collaboration cells, one for each provider and each scenario below. Missing files and providers count as gaps. Adding an implementation for Native does not fill either external provider cell. A parity claim requires a passing release CI job invoking the standalone runner with `--release`. All 48 transport nodes, all 26 ordering nodes and 48 distinct release nodes (24 cells with two witnesses each) are mandatory. Ordinary pytest or the transport-only job cannot satisfy the release requirement.
+This single-host v1 release gate adds all 24 collaboration cells, one for each provider and each scenario below. Missing files and providers count as gaps. Adding an implementation for Native does not fill either external provider cell. A parity claim requires a passing release CI job invoking the standalone runner with `--release`. All 48 transport nodes, all 27 ordering nodes and 48 distinct release nodes (24 cells with two witnesses each) are mandatory. Ordinary pytest or the transport-only job cannot satisfy the release requirement.
 
 | Release case | Required observations |
 | --- | --- |
