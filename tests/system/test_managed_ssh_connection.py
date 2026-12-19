@@ -80,7 +80,7 @@ def private_console(endpoint):
 
 
 def ssh_child(client_pid, forward):
-    output = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,command="], text=True)
+    output = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,command="], text=True, env=minimal_env())
     rows = [line.split(maxsplit=2) for line in output.splitlines()]
     providers = {
         pid for pid, parent, command in rows

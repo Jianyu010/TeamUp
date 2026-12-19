@@ -25,6 +25,12 @@ def pytest_configure(config):
     redirect_process_home()
 
 
+def pytest_sessionfinish(session, exitstatus):
+    from tests._env import cleanup_homes
+
+    cleanup_homes()
+
+
 def pytest_ignore_collect(collection_path, config):
     path = Path(collection_path).resolve()
     for suite in _OWN_JOB:

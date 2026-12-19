@@ -7,6 +7,7 @@ in ``docs/modules/harness-delivery.md`` under "Test isolation".
 """
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -32,6 +33,7 @@ AMBIENT_DENY = (
     "TEAMUP_KIMI_CONVERSATION",
     "TEAMUP_SOCKET",
     "TEAMUP_BINDING_KEY",
+    "TEAMUP_PROFILE",
 )
 
 # The only ambient variables a spawned process keeps.
@@ -53,6 +55,7 @@ BASE_KEYS = (
 HOME_KEYS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
 
 _REAL_HOME: dict[str, str] | None = None
+_CREATED_HOMES: list[str] = []
 
 # Identity variables of the harnesses that have no dedicated --identity-source.
 IDENTITY_VARIABLES = (
@@ -74,7 +77,20 @@ ISOLATED_DRIVERS = {
 
 def isolated_home(prefix="tu-home-"):
     """Create an empty directory to stand in for the user's home."""
-    return tempfile.mkdtemp(prefix=prefix)
+    path = tempfile.mkdtemp(prefix=prefix)
+    _CREATED_HOMES.append(path)
+    return path
+
+
+def cleanup_homes():
+    """Remove the home directories this process created.
+
+    Call it once the process's children have exited; a session finish or an
+    interpreter exit is late enough for fixture-managed children.
+    """
+    while _CREATED_HOMES:
+        shutil.rmtree(_CREATED_HOMES.pop(), ignore_errors=True)
+
 
 
 def minimal_env(extra=None, *, home=None, real_home=False):

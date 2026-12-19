@@ -142,6 +142,7 @@ def poison(root, monkeypatch):
     marker = root / "agentapi-ran"
     agentapi = root / "agentapi.py"
     agentapi.write_text(
+        "#!/usr/bin/env python3\n"
         f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n"
     )
     agentapi.chmod(0o755)
@@ -163,6 +164,7 @@ def poison(root, monkeypatch):
         "TEAMUP_KIMI_CONVERSATION": "poison-kimi",
         "TEAMUP_SOCKET": str(root / "poison-client.sock"),
         "TEAMUP_BINDING_KEY": "poison-binding-key",
+        "TEAMUP_PROFILE": str(root / "poison-profile"),
     }
     assert set(values) == set(AMBIENT_DENY)
     for name, value in values.items():
@@ -172,6 +174,7 @@ def poison(root, monkeypatch):
         claude_socket=root / "poison-claude.sock",
         client_socket=root / "poison-client.sock",
         marker=marker,
+        agentapi=agentapi,
     )
 
 
@@ -216,8 +219,12 @@ def test_process_home_is_isolated():
 
     real = real_home_values()
     assert real, "pytest_configure must redirect the process home"
-    assert os.environ["HOME"] != real["HOME"]
-    assert not dsh_adapter.DSH_STATE.is_relative_to(Path(real["HOME"]))
+    for key in ("HOME", "USERPROFILE"):
+        if key not in real:
+            continue
+        assert os.environ.get(key) != real[key]
+        state = Path(real[key]) / ".dsh" / "teamup-wake.state.json"
+        assert dsh_adapter.DSH_STATE != state
 
 
 def configure_dsh(client, state_path, session_id):
@@ -327,6 +334,12 @@ def test_wakes_reach_only_the_fixture_endpoints(poison, root):
             assert poisoned_bridge.received == []
             assert poisoned_claude.connections == 0
             assert poisoned_client.connections == 0
+            # The fake sidecar can record: its silence is evidence only after this.
+            await asyncio.to_thread(
+                subprocess.run, [sys.executable, str(poison.agentapi)], check=True
+            )
+            assert poison.marker.exists()
+            poison.marker.unlink()
             assert not poison.marker.exists()
 
         with (

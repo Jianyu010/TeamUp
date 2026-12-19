@@ -80,9 +80,11 @@ def tcp_ready(port):
         return False
 
 
-def run_process(argv, **kwargs):
+def run_process(argv, env=None, **kwargs):
     """Run a command to completion; callers inspect ``returncode`` themselves."""
-    return subprocess.run(argv, check=False, **kwargs)
+    return subprocess.run(
+        argv, check=False, env=minimal_env() if env is None else env, **kwargs
+    )
 
 
 def new_secret():

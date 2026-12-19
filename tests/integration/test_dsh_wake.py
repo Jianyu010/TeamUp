@@ -151,7 +151,10 @@ process.once('SIGTERM', async () => {
     )
     log_path = profile / "bridge.log"
     with log_path.open("wb") as log:
-        child = subprocess.Popen([node, str(runner), str(state_path), str(capture)], stderr=log)
+        child = subprocess.Popen(
+            [node, str(runner), str(state_path), str(capture)],
+            env=minimal_env(), stderr=log,
+        )
         try:
             wait_for(state_path.is_file, child)
             yield capture

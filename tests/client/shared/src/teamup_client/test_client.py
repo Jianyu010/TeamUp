@@ -317,11 +317,11 @@ async def gateway():
 
 
 async def cli(*args, env=None, stderr=asyncio.subprocess.PIPE):
-    env = minimal_env({**(env or {}), "PYTHONPATH": CLIENT_PYTHONPATH})
+    child_env = minimal_env({**(env or {}), "PYTHONPATH": CLIENT_PYTHONPATH})
     return await asyncio.create_subprocess_exec(
         *CLI,
         *args,
-        env=env,
+        env=child_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=stderr,
     )
