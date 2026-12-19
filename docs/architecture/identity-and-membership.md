@@ -141,7 +141,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 3. **Envelope codec.** Pure encode and decode with a version gate and a size limit: the strictest provider limit, with Slack's at 40,000 characters and Feishu's measured and named here. Oversized operations, a large board for example, are refused and never split. Shared by both providers. Fuzz and property tests.
 4. **Fold driver.** History rows go to the codec, then the core with the row clock and derived IDs, then the fold store. Gap and diverged states. Provider-agnostic, tested with the existing simulated transports.
 5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
-6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms.
+6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms. A fold-applied operation never mints a secret, because a random value would differ on every replica. So `invite` on providers is ID-only (`issue_token` false; the invitee accepts with its authenticated account), the fold rejects `issue_token=true`, and no fold kind reaches the enroll or bind paths that mint member tokens.
 
    **Revocation is complete only when the provider says so.** Removing an account's last member folds as `revoking`: from that row on, every writer refuses private posts to the room. The state clears only when the provider's own membership-change row for that account (channel leave or kick system message) appears in the ordered history. A timeout or failed kick stays `revoking`, failing closed for every writer on every machine. Removing one session while the account keeps other members changes no provider membership. It is a fold-only change, and the account boundary stated above applies.
 
@@ -162,6 +162,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Genesis after chat: a channel with chat before `create_room` folds normally.
 - Missing row: a replica that joins after an applied row was deleted marks that author `incomplete` at the author's next operation. A bogus `prev` freezes neither the room nor other actors.
 - Thread reply: an envelope posted as a thread reply is ignored by every replica.
+- Invite: a fold-applied invite yields an identical state digest on two replicas and no bearer token.
 - Version: a room pinned at v1 refuses a v2 row the same way on every replica.
 - Rejection then valid row: a forbidden row followed by a valid board change, replayed cold and warm, ends in the same state.
 - Edited removal: an edited `remove_member` row makes the room `diverged` on warm and cold replicas alike.
@@ -208,7 +209,7 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | LH-lead121901 | `prev` cannot see others' deletions; genesis vs pre-existing chat | Accepted: named gap stated; genesis is the earliest operation row |
 
 | Sonnet (msg-64193) | The room-wide write hold livelocks busy rooms | Accepted: the hold is dropped; receipts wait for finality; one operation in flight per actor |
-| Sonnet | State the nondeterministic cases plainly | Accepted: a row deleted or edited after some replicas applied it leaves warm and cold replicas with different state for that actor's effects. The actor is identified, its `incomplete` status is shown in reads, and the remedy is a new room. |
+| Sonnet | State the nondeterministic cases plainly | Accepted: a row deleted or edited after some replicas applied it leaves warm and cold replicas with different state for that actor's effects. The actor is identified, its `incomplete` status is shown in reads, and the remedy is a new room. (Superseded for edits: an edited row now makes the room `diverged`, see the msg-64201 row.) |
 
 | Junfei (msg-64184, msg-64194) | Edits and unreferenced deletions diverge shared state | Accepted: an edited operation row makes the room `diverged` everywhere (the flag is visible to all); immutable history is a provider configuration requirement; `prev` is a scoped hint only |
 | Junfei | Receipts on apply; clock skew in finality | Accepted: applied and final; `settle` measured on a monotonic clock from first observation, then the prefix is reread |
