@@ -28,7 +28,7 @@ from secrets import token_bytes
 from threading import BoundedSemaphore, Lock
 from time import monotonic, time
 from typing import NoReturn
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError
@@ -42,6 +42,7 @@ from ._room_changes import (
     encode_cursor,
     end_room_change_group,
     initialize_room_changes,
+    random_id,
     room_change_head,
     room_change_page,
     rotate_generation,
@@ -929,8 +930,8 @@ def _next_id(connection: sqlite3.Connection, counter: str) -> int:
     ).fetchone()[0]
 
 
-def _rfc3339_utc_now() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+def _system_clock() -> datetime:
+    return datetime.fromtimestamp(time(), UTC)
 
 
 def _rfc3339(value: datetime) -> str:
@@ -2127,7 +2128,12 @@ class _CommandTransaction:
 
 
 class Collaboration:
-    """Public operations and post-commit inbox subscriptions."""
+    """Public operations and post-commit inbox subscriptions.
+
+    The ID factory receives "purpose:index" for non-secret IDs. Each outer
+    write starts fresh counters, so deterministic callers must supply a
+    distinct operation namespace. Native callers get independent UUID4s.
+    """
 
     def __init__(
         self,
@@ -2138,6 +2144,7 @@ class Collaboration:
         task_reminder_interval: int | None = None,
         leadership_deaf_grace: int | None = None,
         clock: Callable[[], datetime] | None = None,
+        id_factory: Callable[[str], UUID] = random_id,
         liveness: LivenessPolicy | None = None,
         allow_private_room_creation: bool = True,
         private_archive_dir: str | Path | None = None,
@@ -2179,7 +2186,9 @@ class Collaboration:
         self._ordinary_backup_summary = (
             ordinary_backup_summary or _DEFAULT_ORDINARY_BACKUP_SUMMARY
         )
-        self._clock = clock or (lambda: datetime.now(UTC))
+        self._clock = clock or _system_clock
+        self._id_factory = id_factory
+        self._id_counts: dict[str, int] = {}
         self._liveness = Liveness(
             liveness or LivenessPolicy(),
             LivenessHost(
@@ -2244,7 +2253,7 @@ class Collaboration:
             """)
             connection.execute(
                 "INSERT OR IGNORE INTO deployment_identity VALUES (1, ?)",
-                (str(uuid4()),),
+                (str(self._new_id("deployment")),),
             )
             self._deployment_id = connection.execute(
                 "SELECT deployment_id FROM deployment_identity WHERE singleton = 1"
@@ -2535,7 +2544,7 @@ class Collaboration:
                         "leadership_epoch": state["leadership_epoch"] + 1,
                     },
                 )
-            initialize_room_changes(connection, self._db_path.stat())
+            initialize_room_changes(connection, self._db_path.stat(), self._new_id)
             connection.execute(
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
                 (_server_generation(connection),),
@@ -3240,9 +3249,12 @@ class Collaboration:
                 connection,
             ):
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                # The write lock serializes operations. Nested commands share this scope.
+                if write:
+                    self._id_counts.clear()
                 grouped = write and self._room_changes_ready
                 if grouped:
-                    begin_room_change_group(connection)
+                    begin_room_change_group(connection, self._new_id)
                 yield connection
                 if grouped:
                     end_room_change_group(connection)
@@ -3262,6 +3274,11 @@ class Collaboration:
         ):
             with self._metrics_lock:
                 self._sqlite_busy_errors_total += 1
+
+    def _new_id(self, purpose: str) -> UUID:
+        index = self._id_counts.get(purpose, 0)
+        self._id_counts[purpose] = index + 1
+        return self._id_factory(f"{purpose}:{index}")
 
     def _now_datetime(self) -> datetime:
         value = self._clock()
@@ -3346,7 +3363,7 @@ class Collaboration:
                 INSERT INTO accounts (owner_id, username, password_digest) VALUES (?, ?, ?)
                 ON CONFLICT (username) DO NOTHING
                 """,
-                (str(uuid4()), username, digest),
+                (str(self._new_id("account")), username, digest),
             )
             if not created.rowcount:
                 raise CollaborationError("conflict")
@@ -3880,7 +3897,7 @@ class Collaboration:
             ).fetchone():
                 raise CollaborationError("unauthorized")
             return self._insert_account_session(
-                connection, owner_id, purpose, int(time()) + _SESSION_SECONDS, renewal_digest
+                connection, owner_id, purpose, int(self._now_datetime().timestamp()) + _SESSION_SECONDS, renewal_digest
             )
 
     def renew_account_session(self, token: str, renewal_secret: str) -> dict:
@@ -3895,7 +3912,7 @@ class Collaboration:
             ).fetchone()
             if renewal is None or not compare_digest(renewal["secret_digest"], secret_digest):
                 raise CollaborationError("unauthorized")
-            now = int(time())
+            now = int(self._now_datetime().timestamp())
             session = self._enrollment_session(
                 connection, token_digest, include_session_status=True, now=now,
             )
@@ -3921,7 +3938,7 @@ class Collaboration:
                 connection,
                 owner_id,
                 "console",
-                min(session["expires_at"], int(time()) + 3600),
+                min(session["expires_at"], int(self._now_datetime().timestamp()) + 3600),
             )
             return {**issued, "username": session["username"]}
 
@@ -3974,8 +3991,8 @@ class Collaboration:
                     owner = candidate
         return owner
 
-    @staticmethod
     def _enrollment_session(
+        self,
         connection: sqlite3.Connection, digest: bytes | None, *,
         include_session_status: bool = False, now: int | None = None,
     ) -> sqlite3.Row | None:
@@ -4000,7 +4017,7 @@ class Collaboration:
             raise CollaborationError("unauthorized")
         if session["disabled"] or session["expires_at"] == 0:
             raise CollaborationError("session_revoked" if include_session_status else "unauthorized")
-        if session["expires_at"] <= (int(time()) if now is None else now):
+        if session["expires_at"] <= (int(self._now_datetime().timestamp()) if now is None else now):
             raise CollaborationError("session_expired" if include_session_status else "unauthorized")
         return session
 
@@ -4097,7 +4114,7 @@ class Collaboration:
             if name is None:
                 raise CollaborationError("invalid_request")
 
-            member_id = str(uuid4())
+            member_id = str(self._new_id("member"))
             now_iso = self._now()
             connection.execute(
                 """
@@ -5224,7 +5241,7 @@ class Collaboration:
                     owner_id, room_id, action, at, page_before, page_limit
                 ) VALUES (?, ?, 'transcript_read', ?, ?, ?)
                 """,
-                (owner_id, room_id, _rfc3339_utc_now(), cursor, limit),
+                (owner_id, room_id, self._now(), cursor, limit),
             )
             return {
                 "messages": [
@@ -5286,7 +5303,7 @@ class Collaboration:
             self._deny_console("unauthorized", "missing_session")
         if session["purpose"] != "console":
             self._deny_console("unauthorized", "wrong_purpose")
-        if session["disabled"] or session["expires_at"] <= int(time()):
+        if session["disabled"] or session["expires_at"] <= int(self._now_datetime().timestamp()):
             self._deny_console("unauthorized", "inactive_session")
         return session["owner_id"]
 
@@ -5713,7 +5730,7 @@ class Collaboration:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
             expires_us = now_us + _RETENTION_APPROVAL_TTL_MICROS
-            approval_id = str(uuid4())
+            approval_id = str(self._new_id("retention_approval"))
             connection.execute(
                 """
                 INSERT INTO private_retention_approvals (
@@ -5818,7 +5835,7 @@ class Collaboration:
                 approved_by_owner_id = approval["owner_id"]
                 approved_digest = approval["policy_digest"]
                 approved_destination = approval["destination"]
-        room_id = str(uuid4())
+        room_id = str(self._new_id("room"))
         connection.execute(
             """
             INSERT INTO rooms (
@@ -5856,7 +5873,7 @@ class Collaboration:
             INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
             VALUES (?, ?, 0, ?)
             """,
-            (room_id, member_id, uuid4().hex),
+            (room_id, member_id, self._new_id("creator_membership").hex),
         )
         _record_activity(
             connection, room_id, "member_joined", member_id, _rfc3339(now)
@@ -7045,7 +7062,7 @@ class Collaboration:
                     raise CollaborationError("conflict")
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
-            proposal_id = str(uuid4())
+            proposal_id = str(self._new_id("trust_proposal"))
             row = connection.execute(
                 """
                 INSERT INTO room_pool_proposals (
@@ -7677,7 +7694,7 @@ class Collaboration:
                 (room_id, member_id),
             ).fetchone()
             if membership_row is None:
-                membership_id = uuid4().hex
+                membership_id = self._new_id("recovered_membership").hex
                 connection.execute(
                     """
                     INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
@@ -7872,7 +7889,7 @@ class Collaboration:
             VALUES (?, ?, COALESCE((SELECT MAX(message_id) FROM messages WHERE room_id = ?), 0), ?)
             ON CONFLICT (room_id, member_id) DO NOTHING
             """,
-            (room_id, member_id, room_id, uuid4().hex),
+            (room_id, member_id, room_id, self._new_id("membership").hex),
         )
         if joined.rowcount or consumed_invitation_id is not None:
             self._add_room_joined_notice(connection, member_id, room_id, consumed_invitation_id)
@@ -7884,7 +7901,7 @@ class Collaboration:
                 (now_us, room_id),
             )
             _record_activity(
-                connection, room_id, "member_joined", member_id, _rfc3339_utc_now()
+                connection, room_id, "member_joined", member_id, self._now()
             )
             self._log_room_event(
                 connection, room_id, "member_joined", actor=member_id, subject=member_id,
@@ -7951,7 +7968,7 @@ class Collaboration:
                 ):
                     raise CollaborationError("conflict")
                 return self._share_metadata(prior["share_id"], prior["expires_us"], username)
-            share_id = str(uuid4())
+            share_id = str(self._new_id("share"))
             expires = _utc_micros(self._now_datetime()) + _INVITATION_TTL_MICROS
             secret = f"tu1.{room_id}." + urlsafe_b64encode(token_bytes(32)).decode("ascii").rstrip("=")
             connection.execute(
@@ -8331,7 +8348,7 @@ class Collaboration:
     def rotate_server_generation(self) -> None:
         """Invalidate pre-recovery cursors and command preconditions while offline."""
         with self._transaction(write=True) as connection:
-            rotate_generation(connection)
+            rotate_generation(connection, self._new_id)
             connection.execute("DELETE FROM room_command_receipts")
 
     def sync_room(
@@ -8725,7 +8742,7 @@ class Collaboration:
             "SELECT COALESCE(MAX(task_number), 0) FROM tasks WHERE room_id = ?", (parent,)
         ).fetchone()[0]
         for number, task in enumerate(tasks, start=last_number + 1):
-            successor = str(uuid4())
+            successor = str(self._new_id("rolled_task"))
             masked = bool(task["restricted"]) or child_private
             title = "Coordinate continuation of restricted work" if masked else task["title"]
             description = (
@@ -8739,7 +8756,7 @@ class Collaboration:
                     title, description, status, version, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
                 """,
-                (successor, number, parent, actor, str(uuid4()), title, description, now, now),
+                (successor, number, parent, actor, str(self._new_id("rolled_task_request")), title, description, now, now),
             )
             _add_task_event(connection, successor, actor, "created", now)
             connection.execute(
@@ -9396,7 +9413,7 @@ class Collaboration:
             )
             if reviver_in_parent:
                 successor_parent_id = old_child["parent_room_id"]
-        successor_id = str(uuid4())
+        successor_id = str(self._new_id("revived_room"))
         connection.execute(
             """
             INSERT INTO rooms (
@@ -9419,7 +9436,7 @@ class Collaboration:
             INSERT INTO room_members (room_id, member_id, joined_after, membership_id)
             VALUES (?, ?, 0, ?)
             """,
-            (successor_id, reviver_member_id, uuid4().hex),
+            (successor_id, reviver_member_id, self._new_id("revived_membership").hex),
         )
         _record_activity(connection, successor_id, "member_joined", reviver_member_id, now_text)
         self._initialize_room_leadership(connection, successor_id, reviver_member_id)
@@ -9470,7 +9487,7 @@ class Collaboration:
             (room_id,),
         ).fetchall()
         for old_task in old_tasks:
-            new_task_id = str(uuid4())
+            new_task_id = str(self._new_id("revived_task"))
             connection.execute(
                 """
                 INSERT INTO tasks (
@@ -9483,7 +9500,7 @@ class Collaboration:
                     old_task["task_number"],
                     successor_id,
                     reviver_member_id,
-                    str(uuid4()),
+                    str(self._new_id("revived_task_request")),
                     old_task["title"],
                     old_task["description"],
                     old_task["status"],
@@ -9519,7 +9536,7 @@ class Collaboration:
             ).fetchone()
             if eligible is None:
                 continue
-            inv_id = str(uuid4())
+            inv_id = str(self._new_id("revived_invitation"))
             connection.execute(
                 """
                 INSERT INTO room_invitations (
@@ -9913,7 +9930,7 @@ class Collaboration:
                     connection, row["owner_id"], row["username"], now_dt, now_text, notified_reconcile
                 )
                 cleaned_accounts += 1
-            rotate_generation(connection)
+            rotate_generation(connection, self._new_id)
             connection.execute("DELETE FROM room_command_receipts")
             reconciled_seq = entries[-1].seq if entries else 0
             ledger_digest = entries[-1].digest if entries else ""
@@ -10067,7 +10084,7 @@ class Collaboration:
                 (version, room_id, member_id),
             )
             _record_activity(
-                connection, room_id, "board_acknowledged", member_id, _rfc3339_utc_now()
+                connection, room_id, "board_acknowledged", member_id, self._now()
             )
             revealed = connection.execute(
                 f"SELECT 1 {_INBOX} AND m.room_id = ? LIMIT 1",
@@ -10250,8 +10267,8 @@ class Collaboration:
         ]
         return message, visible_recipients
 
-    @staticmethod
     def _get_or_create_dm(
+        self,
         connection: sqlite3.Connection, member_id: str, peer_member_id: str
     ) -> str:
         member_low, member_high = sorted((member_id, peer_member_id))
@@ -10260,7 +10277,7 @@ class Collaboration:
             INSERT INTO dms (dm_id, member_low, member_high) VALUES (?, ?, ?)
             ON CONFLICT (member_low, member_high) DO NOTHING
             """,
-            (str(uuid4()), member_low, member_high),
+            (str(self._new_id("dm")), member_low, member_high),
         )
         dm_id: str = connection.execute(
             "SELECT dm_id FROM dms WHERE member_low = ? AND member_high = ?",
@@ -10305,8 +10322,8 @@ class Collaboration:
         self._notify((peer,))
         return message
 
-    @staticmethod
     def _write_dm(
+        self,
         connection: sqlite3.Connection,
         dm_id: str,
         sender: str,
@@ -10322,7 +10339,7 @@ class Collaboration:
                 text, mention_member_id, created_at
             ) VALUES (?, NULL, ?, ?, ?, ?, NULL, ?)
             """,
-            (message_id, dm_id, sender, client_message_id, text, _rfc3339_utc_now()),
+            (message_id, dm_id, sender, client_message_id, text, self._now()),
         )
         connection.execute(
             """
@@ -10429,7 +10446,7 @@ class Collaboration:
             ).fetchone() is not None:
                 raise CollaborationError("conflict")
             dm_id = self._get_or_create_dm(connection, sender, member_id)
-            invitation_id = str(uuid4())
+            invitation_id = str(self._new_id("invitation"))
             expires_us = now_us + _INVITATION_TTL_MICROS
             expires_at = _rfc3339(_EPOCH + timedelta(microseconds=expires_us))
             raw_token: str | None = None
@@ -10443,7 +10460,7 @@ class Collaboration:
             )
             # Keep invitation request IDs independent of caller-chosen DM message IDs.
             message = self._write_dm(
-                connection, dm_id, sender, member_id, str(uuid4()), text
+                connection, dm_id, sender, member_id, str(self._new_id("invitation_message")), text
             )
             self._liveness.activity(connection, sender, now_us)
             connection.execute(
@@ -10860,7 +10877,7 @@ class Collaboration:
             addressees = _validated_addressees(connection, room_id, raw_addressees)
             now_datetime = self._now_datetime()
             now = _rfc3339(now_datetime)
-            task_id = str(uuid4())
+            task_id = str(self._new_id("task"))
             task_number = connection.execute(
                 """
                 SELECT COALESCE(MAX(task_number), 0) + 1 FROM tasks
@@ -10928,8 +10945,8 @@ class Collaboration:
             self._notify(visible_recipients)
         return result
 
-    @staticmethod
     def _assignment_message_key(
+        self,
         connection: sqlite3.Connection, sender: str, task_id: str
     ) -> str:
         prefix = f"task-assignment-{task_id}"
@@ -10943,7 +10960,7 @@ class Collaboration:
             """,
             (sender, key),
         ).fetchone():
-            key = f"{prefix}-{uuid4()}"
+            key = f"{prefix}-{self._new_id('assignment_message')}"
         return key
 
     def list_tasks(
@@ -11816,8 +11833,8 @@ class Collaboration:
                     connection, member_id, event_id, ordinary_only=True
                 )
 
-    @staticmethod
     def _acknowledge_event(
+        self,
         connection: sqlite3.Connection,
         member_id: str,
         event_id: int,
@@ -11873,7 +11890,7 @@ class Collaboration:
                 event["room_id"],
                 "delivery",
                 member_id,
-                _rfc3339_utc_now(),
+                self._now(),
                 event["message_id"],
             )
         return event["kind"] != "message"
@@ -11907,7 +11924,7 @@ class Collaboration:
         if now is not None and (not isinstance(now, datetime) or now.tzinfo is None):
             raise ValueError("The expiry clock must be a timezone-aware datetime")
         try:
-            moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
+            moment = self._now_datetime() if now is None else now.astimezone(UTC)
             cutoff = _utc_micros(moment - max_age)
         except OverflowError:
             raise ValueError(
