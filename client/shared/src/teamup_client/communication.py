@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Literal, Protocol
 
+# The evidence a read call declares. Silence is `none`: an adapter that declares
+# nothing claims no ordering at all, so page position is never read as evidence.
+Order = Literal["contract_newest_first", "timestamp", "none"]
+
 
 @dataclass(frozen=True)
 class TextMessage:
@@ -29,12 +33,19 @@ class Change[Id]:
     text: str = field(default="", repr=False)
     system: bool = False
     recipient_membership_id: str | None = None
+    # An integer number of microseconds, only where the provider guarantees a
+    # timestamp. The shared core compares these integers and never parses or
+    # compares the opaque provider reference.
+    ordered_at: int | None = None
 
 
 @dataclass(frozen=True)
 class Page[Id, Cursor]:
     changes: tuple[Change[Id], ...]
     continuation: Cursor | None
+    # The evidence this read call declares. It defaults to `none`, so every
+    # existing constructor call keeps working and claims no ordering.
+    order: Order = "none"
 
 
 class ChangeReader[Id, Cursor](Protocol):
