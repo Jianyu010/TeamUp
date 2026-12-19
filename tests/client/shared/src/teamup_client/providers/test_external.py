@@ -872,10 +872,14 @@ def test_a_page_token_appears_only_on_a_continuation_read(provider):
             assert [change.event_id for change in page.changes] == [
                 "1700000000.000200"
             ]
-            # A continuation read carries the token the provider returned for
-            # the previous page.
             continuation = await room.read_changes(page.continuation)
-            assert wire.requests[-1][2][token] == "next"
+            if provider is Feishu:
+                # Feishu still pages by its provider token.
+                assert wire.requests[-1][2][token] == "next"
+            else:
+                # Slack walks by `latest` alone: no request carries a cursor.
+                assert token not in wire.requests[-1][2]
+                assert wire.requests[-1][2]["latest"] == "1700000000.000200"
             assert [change.event_id for change in continuation.changes] == [
                 "1700000000.000100"
             ]
