@@ -130,11 +130,11 @@ async def register_sender(sender, room_name):
 
 
 async def check_sibling_wakes(sender, room_id, developer, siblings):
-    """With both grants active, each event belongs to exactly one session."""
+    """Check both eligible siblings through the final completion round trip."""
     offsets = [len(session.received) for session, _, _ in siblings]
     expected = [0, 0]
     notices = []
-    event_ids = set()
+    event_ids = [[], []]
 
     def previews():
         return [
@@ -179,8 +179,7 @@ async def check_sibling_wakes(sender, room_id, developer, siblings):
                 assert events == []
                 continue
             [event_id] = events
-            assert event_id not in event_ids
-            event_ids.add(event_id)
+            event_ids[i].append(event_id)
             auth, user = frames[-1]
             assert auth == {"type": "auth", "token": session.token}
             content = user["message"]["content"]
@@ -188,7 +187,15 @@ async def check_sibling_wakes(sender, room_id, developer, siblings):
             assert f'client_message_id "wake-{event_id}" and wake_event_id {event_id}.' in content
             assert f"Message:\n{text}\n" in content
 
-    # Recheck both streams after the last notification round trip.
+    # Completion is idempotent. Pages retain history without a handled flag.
+    all_ids = set(event_ids[0] + event_ids[1])
+    assert len(all_ids) == 4
+    for (_, agent, _), ids in zip(siblings, event_ids, strict=True):
+        await tool(agent, "notifications", complete_event_ids=ids)
+        replay = await tool(agent, "notifications", complete_event_ids=ids)
+        assert [n["event_id"] for n in replay["notifications"] if n["event_id"] in all_ids] == ids
+
+    # Bound the bystander and duplicate checks at the last completion round trip.
     assert [len(s.received) - start for (s, _, _), start in zip(siblings, offsets, strict=True)] == [2, 2]
     assert sorted(previews()) == sorted(notices)
 
