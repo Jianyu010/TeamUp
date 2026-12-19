@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft.** This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft.** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-62922, and `docs/architecture/parity-evidence.md`. Main is `7e118cf3` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-63022, and `docs/architecture/parity-evidence.md`. Main is `7e118cf3` at the time of writing.
 
 ## How to read a row
 
@@ -18,30 +18,30 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-62922, and `docs/a
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| identity | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | identity_and_replay positive and negative nodes in an aggregate `--release` run of 125; head has a failing Contract job; re-run at the merge commit |
-| identity | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; no live provider account; head has a failing Contract job; re-run at the merge commit |
-| identity | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; no live provider account; head has a failing Contract job; re-run at the merge commit |
+| identity | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | identity_and_replay positive and negative nodes in an aggregate `--release` run of 125; head has a failing Contract job; re-run at the merge commit |
+| identity | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; no live provider account; head has a failing Contract job; re-run at the merge commit |
+| identity | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; no live provider account; head has a failing Contract job; re-run at the merge commit |
 | rooms and admission | Native | macOS | pass | msg-62810, msg-62814 | main `afc9791f` | simulated | The macOS console already routes all seven member-scoped routes; read-only confirmation, nothing run |
-| rooms and admission | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | wake_and_invitations nodes: acceptance, revocation, consent recheck; not wake delivery; head has a failing Contract job; re-run at the merge commit |
-| rooms and admission | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; invitation admission only; head has a failing Contract job; re-run at the merge commit |
-| rooms and admission | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; invitation admission only; head has a failing Contract job; re-run at the merge commit |
+| rooms and admission | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | wake_and_invitations nodes: acceptance, revocation, consent recheck; not wake delivery; head has a failing Contract job; re-run at the merge commit |
+| rooms and admission | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; invitation admission only; head has a failing Contract job; re-run at the merge commit |
+| rooms and admission | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; invitation admission only; head has a failing Contract job; re-run at the merge commit |
 | rooms and admission | Native | Windows | gap | issue #450, PR #452 | main `afc9791f` | simulated | Seven member-scoped Console routes return 404; #452 is docs-only and unmerged |
-| boards | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | board_cas positive and negative nodes in the aggregate run; head has a failing Contract job; re-run at the merge commit |
-| boards | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
-| boards | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
+| boards | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | board_cas positive and negative nodes in the aggregate run; head has a failing Contract job; re-run at the merge commit |
+| boards | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
+| boards | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
 | boards | Native | Windows | pass | msg-62860, msg-62864 | main `afc9791f` | simulated | Positive board CAS passes; single host, synthetic sessions |
 | boards | Native | Windows | gap | msg-62860, msg-62864 | main `afc9791f` | simulated | Negative CAS needs AF_UNIX, which Windows lacks; covered on macOS only |
-| boards | Native | Windows | pass | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Pre-merge: positive CAS 3/3; the three handoff CAS cases skip for AF_UNIX |
+| boards | Native | Windows | pending-merge | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Pre-merge: positive CAS 3/3; the three handoff CAS cases skip for AF_UNIX; unmerged head, re-run at the merge commit |
 | boards | Slack | Windows | blocked | msg-62860 | main `afc9791f` | simulated | Positive CAS is among 13 stock fixture failures (WinError 10106); rerun after #454 |
 | boards | Feishu | Windows | blocked | msg-62860 | main `afc9791f` | simulated | Same fixture block; no product failure claimed |
-| tasks | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | task_serialization nodes in the aggregate run; head has a failing Contract job; re-run at the merge commit |
-| tasks | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
-| tasks | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
-| DMs and privacy | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | secure_private and private_denied nodes in the aggregate run; head has a failing Contract job; re-run at the merge commit |
-| DMs and privacy | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; zero group I/O asserted; head has a failing Contract job; re-run at the merge commit |
-| DMs and privacy | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; zero group I/O asserted; head has a failing Contract job; re-run at the merge commit |
+| tasks | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | task_serialization nodes in the aggregate run; head has a failing Contract job; re-run at the merge commit |
+| tasks | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
+| tasks | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
+| DMs and privacy | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | secure_private and private_denied nodes in the aggregate run; head has a failing Contract job; re-run at the merge commit |
+| DMs and privacy | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; zero group I/O asserted; head has a failing Contract job; re-run at the merge commit |
+| DMs and privacy | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; zero group I/O asserted; head has a failing Contract job; re-run at the merge commit |
 | DMs and privacy | Native | Windows | pass | msg-62860, msg-62864 | main `afc9791f` | simulated | Both private pairs pass; single host, synthetic sessions, no live transport |
-| DMs and privacy | Native | Windows | pass | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Pre-merge: private tests 12/12 under cp936 with utf8_mode=0 |
+| DMs and privacy | Native | Windows | pending-merge | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Pre-merge: private tests 12/12 under cp936 with utf8_mode=0; unmerged head, re-run at the merge commit |
 | DMs and privacy | Slack | Windows | blocked | msg-62860, msg-62864 | main `afc9791f` | simulated | Stock release set 5 passed, 13 failed; authority startup WinError 10106; rerun after #454 |
 | DMs and privacy | Feishu | Windows | blocked | msg-62860, msg-62864 | main `afc9791f` | simulated | Same 13 stock failures; the fixture child lacks SYSTEMROOT |
 | DMs and privacy | Slack | Windows | gap | msg-62860 | main `afc9791f` | simulated | Diagnostic only: 10/10 with a widened environment; not evidence |
@@ -57,43 +57,48 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-62922, and `docs/a
 | retries | Feishu | Windows | pass | msg-62806, msg-62799 | main `afc9791f` | simulated | Same transport retry cases; synthetic transports only |
 | retries | Slack | Windows | blocked | msg-62806 | main `afc9791f` | simulated | The original designated-window fixture fails with WinError 3 on `/tmp`; a temporary copy passed 2; fixture failure, rerun after #454 |
 | retries | Feishu | Windows | blocked | msg-62806 | main `afc9791f` | simulated | Same original-fixture failure; fixed in PR #454; fixture failure, rerun after #454 |
-| retries | Slack | Windows | pass | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Window Slack 100 passed; no duplicate post after a lost receipt |
-| retries | Feishu | Windows | pass | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Window Feishu 50 passed; no duplicate post after a lost receipt |
-| retries | Slack | CI/Linux | fail | msg-62912, msg-62915 | PR #441 `3c70e199`, unmerged | simulated | Contract job: `test_designated_window[slack-100]` expected cursor 0 and got 1; hex-ts fixture hypothesis unconfirmed |
-| faults | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | All 48 transport nodes in the aggregate `--release` run of 125; head has a failing Contract job; re-run at the merge commit |
-| faults | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; no live provider or real rate limit; head has a failing Contract job; re-run at the merge commit |
-| faults | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; no live provider or real rate limit; head has a failing Contract job; re-run at the merge commit |
-| faults | Native | Windows | pass | msg-62871, msg-62872 | main `afc9791f` | simulated | `test_faults.py` unmodified 9/9, MockTransport only; expires when #448 merges |
-| faults | Slack | Windows | pass | msg-62871, msg-62873 | main `afc9791f` | simulated | 9/9: disconnect, duplicate_history, dropped_ack, restart_retry, revoked, concurrent_read |
-| faults | Feishu | Windows | pass | msg-62871, msg-62873 | main `afc9791f` | simulated | 9/9; restart replays the receipt with zero reposts |
+| retries | Slack | Windows | pending-merge | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Window Slack 100 passed; no duplicate post after a lost receipt; unmerged head, re-run at the merge commit |
+| retries | Feishu | Windows | pending-merge | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Window Feishu 50 passed; no duplicate post after a lost receipt; unmerged head, re-run at the merge commit |
+| retries | Slack | CI/Linux | fail | msg-62912, msg-62915 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Contract job: `test_designated_window[slack-100]` expected cursor 0 and got 1; hex-ts fixture hypothesis unconfirmed |
+| faults | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | All 48 transport nodes in the aggregate `--release` run of 125; head has a failing Contract job; re-run at the merge commit |
+| faults | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; no live provider or real rate limit; head has a failing Contract job; re-run at the merge commit |
+| faults | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; no live provider or real rate limit; head has a failing Contract job; re-run at the merge commit |
 | faults | Native | Windows | gap | msg-62873, msg-62875 | main `afc9791f` | simulated | disconnect and restart_retry are valid at afc9791f only; #448 moves Native to not_sent/outcome_unknown |
 | faults | Native | Windows | gap | msg-62872 | main `afc9791f` | simulated | Native faults cover Client retry and reservation only; Server-side dedup is not exercised |
 | ordering | Native | macOS | gap | msg-62832, msg-62843 | main `afc9791f` | simulated | No native ordering evidence kind; the #417 fixture is required |
 | ordering | Native | Windows | gap | msg-62832, msg-62843 | main `afc9791f` | simulated | Same named gap; must not be reported as parity |
-| ordering | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Standalone gate 77 passed, including early_end_without_head; head has a failing Contract job; re-run at the merge commit |
+| ordering | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Standalone gate 77 passed, including early_end_without_head; head has a failing Contract job; re-run at the merge commit |
 | ordering | Slack | Windows | pass | msg-62799 | main `afc9791f` | simulated | 25 external ordering cases; synthetic transports, subprocess and external network blocked |
 | ordering | Slack | macOS | gap | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | The `latest`/`inclusive` walk is unverified against the vendor reference; fixtures pin behaviour only |
 | ordering | Slack | Windows | gap | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | Same vendor-semantics gap; no recorded real response |
 | ordering | Feishu | macOS | n/a | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | The adapter declares `order none`; status reports ordering unsupported |
 | ordering | Feishu | Windows | n/a | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | Same declaration; the gate's Feishu cells pin the best-effort head, not an ordering claim |
 | recovery | Native | macOS | pass | msg-62761 | main `ab08a125` | simulated | `test_release_crash_recovery` 6 passed with `env -i` and a throwaway HOME |
-| recovery | Native | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | migration and crash_recovery cells inside the aggregate run; per-cell not itemized; head has a failing Contract job; re-run at the merge commit |
-| recovery | Slack | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
-| recovery | Feishu | macOS | pending-merge | msg-62828 | PR #441 `3c70e199`, unmerged | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
+| recovery | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | migration and crash_recovery cells inside the aggregate run; per-cell not itemized; head has a failing Contract job; re-run at the merge commit |
+| recovery | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
+| recovery | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; head has a failing Contract job; re-run at the merge commit |
 | recovery | Native | macOS | gap | msg-62837, msg-62901 | main `afc9791f` | simulated | The durable room-command queue has no owner abandon or resolve command; blocked rows stay blocked |
 | recovery | Native | Windows | gap | parity-evidence.md | main `7e118cf3` | simulated | The native fault composition is a Mailbox test fixture; production native does not use the Mailbox |
 | connection setup | Native | Windows | fail | msg-62765 | main `8e075a07` | simulated | `settings.cjs` second waiter returns a stopped endpoint; stale returns 0/1/3 for N=1,2,4 |
-| connection setup | Native | Windows | pass | msg-62779, msg-62809 | PR #446 `a3541d8b`, unmerged | simulated | Rerun: 0/0/0 stale returns, all switched callers rejected, one launch per case |
-| connection setup | Native | Windows | pass | msg-62771, msg-62783 | PR #446 `a3541d8b`, unmerged | simulated | 110 Node and 18 Python isolated; no packaged Electron, real safeStorage, live credentials or cross-host |
+| connection setup | Native | Windows | pending-merge | msg-62779, msg-62809 | PR #446 `a3541d8b`, unmerged | simulated | Rerun: 0/0/0 stale returns, all switched callers rejected, one launch per case; unmerged head, re-run at the merge commit |
+| connection setup | Native | Windows | pending-merge | msg-62771, msg-62783 | PR #446 `a3541d8b`, unmerged | simulated | 110 Node and 18 Python isolated; no packaged Electron, real safeStorage, live credentials or cross-host; unmerged head, re-run at the merge commit |
 | connection setup | Native | Windows | gap | msg-62901, msg-62749 | main `8e075a07` | simulated | Simulated only until an installed #41 build runs it; saved-profile recovery and real helper operation untested |
 | connection setup | Native | macOS | blocked | msg-62753, msg-62773 | main `afc9791f` | none | No approved isolated macOS environment or matrix; App 0.4.1 excluded; the Haowen lane has not started |
 
 | wake | Native | macOS, Windows | gap | #48, msg-62947 | main `7e118cf3` | none | The DSH bridge detects an unserved session by matching controller error text; no typed signal exists yet; external dependency |
-| connection setup | Native | macOS | blocked | msg-62956 | main `7e118cf3` | none | `tests/system/test_cross_component.py` fails when a system HTTP proxy is set: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`; fixture bug, the product's loopback clients already set it; test-only fix under #360 |
-| faults | Native | Windows | pending-merge | msg-62932, msg-62937, msg-62942, msg-62954 | PR #448 `631285ac`, unmerged | simulated | The malformed-401 mapping found at b820b604 (not_registered, a second operation ID, two rooms on unkeyed create_room) is fixed; the unkeyed create_room regression is still required before agreement |
-| retries | Native | Windows | pending-merge | msg-62963 | PR #448 `631285ac`, unmerged | simulated | Junfei Lead's durable oracle: 24/24 across 8 command kinds; a malformed 401, 403 or 503 after commit gives command_outcome_unknown, one operation ID and one effect; separate PR evidence, not a merged gate run |
+| harness (cross-component) | Native | macOS | blocked | msg-62956 | main `7e118cf3` | none | `tests/system/test_cross_component.py::test_register_room_message_notice_ack` fails when a system HTTP proxy is set: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`; fixture bug, the product's loopback clients already set it; test-only fix pending |
+| faults | Native | Windows | pending-merge | msg-62932, msg-62937, msg-62942, msg-62973, msg-62977 | PR #448 `ae58a346`, unmerged | simulated | The malformed-401 mapping found at b820b604 is fixed and both reviewers agree on the code; residual: publish_board and the membership kinds have independent probe evidence only, no checked-in durable case (msg-62974) |
+| retries | Native | Windows | pending-merge | msg-62977, msg-62982 | PR #448 `ae58a346`, unmerged | simulated | Junfei Lead's durable oracle at this head: 32/32 plus 12/12 membership = 44/44 across 11 command kinds; command_outcome_unknown, one operation ID and one effect; separate PR evidence, not a merged gate run |
 | release gate | all | macOS | pass | msg-62944 | main `afc9791f` | simulated | Local isolated run: `run_matrix.py --release` 123 passed (48 transport + 27 ordering + 48 release); not a CI job |
 | release gate | all | CI/Linux | gap | parity-evidence.md L83 | main `7e118cf3` | none | Release CI job on main: none yet; a parity claim requires a passing release CI job invoking the runner with `--release` |
+
+| faults | Native | Windows | pass | msg-63001, msg-63017 | main `7e118cf3` | simulated | Transport 7/7; part of the default `run_matrix` run of 75/75 (48 transport + 27 ordering) |
+| faults | Slack | Windows | pass | msg-63001, msg-63017 | main `7e118cf3` | simulated | Transport 7/7; same default run of 75/75 |
+| faults | Feishu | Windows | pass | msg-63001, msg-63017 | main `7e118cf3` | simulated | Transport 7/7; same default run of 75/75 |
+| ordering | Slack | Windows | pass | msg-63001, msg-63017 | main `7e118cf3` | simulated | Ordering Slack 15/15 |
+| ordering | Feishu | Windows | n/a | msg-63001, msg-63017 | main `7e118cf3` | simulated | 10/10 under `order none`; n/a by declaration |
+| faults | all | macOS | pending-merge | msg-63005 | PR #448 `ae58a346`, unmerged | simulated | test_faults 27/27 (9 per backend); Native NS-20J 1/1 and upstream send errors 72/72; the macOS requirement for #448 is met |
+| faults | all | Windows | pending-merge | msg-63018 | PR #448 `ae58a346`, unmerged | simulated | Junfei Lead's rerun of the same 124 tests: faults 27/27, upstream send errors 72/72, room commands 25/25; count once; NS-20J not run on Windows |
 
 ## Cells with no evidence
 
@@ -129,7 +134,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 16. **Single-page recovery only**: #45 and #434 leave no deep scan or automatic cross-page recovery, reported as a design gap (msg-62742, msg-62793).
 17. **Slack `has_more` in oldest/latest form is unconfirmed**; only a 3+3 row inclusive-overlap check exists, with no large walk or concurrency stability (msg-62740).
 18. **CLI adapters** `SlackCLI` and `FeishuProfile` are not covered by the gate and carry no parity claim (parity-evidence.md).
-19. **Three `test_windows_native` failures** are pre-existing at `2f78977b` and `afc9791f`, and the isolation guard's end-to-end cases are POSIX-only (msg-62739, msg-62740, msg-62761).
+19. **Isolation recipes must use a short TMPDIR on macOS**: a long isolated TMPDIR exceeds the macOS AF_UNIX path limit and made three `test_windows_native` tests fail; they give 5/5 with a short TMPDIR (msg-63007) and 5/5 on Windows at `7e118cf3` (msg-63001). Harness-only, no product gap and no overlap with #453 (see #440). The isolation guard's end-to-end cases remain POSIX-only (msg-62739, msg-62740, msg-62761).
 20. **WSL launcher sessions assertion** fails on macOS 27.2.1 at `afc9791f` and `06466e8f`; issue #453 is labelled `agent/human-only` (msg-62896).
 21. **cp936 boundary reads**: `tests/test_boundaries.py` under cp936 with utf8_mode=0 gave 8 failed and 7 passed at `8e075a07`; PR #447 merged; main is now `7e118cf3` (msg-62751).
 22. **macOS system tests need a proxy fixture fix**: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`, so a system HTTP proxy turns loopback calls into 502; the product's loopback clients already set it. Fixture bug, not product (msg-62950, msg-62956).
@@ -141,6 +146,11 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 3. Rows at PR heads (#441, #446, #448, #452, #454) are not main. The lead's merge order is #447, then #446, then #426; after #426 lands, the stock Windows rerun replaces the 5/13 result.
 4. The macOS connection-setup lane (Haowen, #46) had not started when this draft was written.
 5. The room's 125 at `3c70e199` is two more than 48 + 27 + 48 = 123, which Haowen's macOS run at `afc9791f` reports (msg-62944). The room does not itemize the two extra nodes at `3c70e199`.
+
+## Run notes
+
+- `test_windows_native`: pass on both OSes; macOS needs a short TMPDIR for AF_UNIX (msg-63009). The three earlier failures were not reproduced at the later revision (msg-63002).
+- Rule for macOS isolated runs: use `TMPDIR=$(mktemp -d /tmp/tu.XXXX)`.
 
 ## Cells awaiting the 20:30 matrix
 
