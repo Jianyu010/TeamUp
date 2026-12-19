@@ -1,7 +1,8 @@
-const { app, BrowserWindow, dialog, Menu, protocol, session } = require("electron");
+const { app, BrowserWindow, dialog, Menu, protocol, safeStorage, session } = require("electron");
 const { join } = require("node:path");
 const { mkdirSync } = require("node:fs");
-const { CONSOLE_URL, createConsoleHandler } = require("./console-protocol.cjs");
+const { CONSOLE_URL } = require("./console-protocol.cjs");
+const { nativeSettings, connectionHandler } = require("./native-settings.cjs");
 const { ProfileCatalog } = require("./profile-catalog.cjs");
 const { NativeClients } = require("./native-client.cjs");
 const { Workspaces } = require("./workspaces.cjs");
@@ -29,12 +30,19 @@ let window;
 let opening;
 
 async function openConsole() {
+  const manager = require(app.isPackaged ? "./settings.cjs" : "../../shared/desktop/settings.cjs");
+  const settings = await nativeSettings({
+    manager, directory: userData, storage: safeStorage,
+    executable, python: process.env.TEAMUP_DESKTOP_PYTHON,
+    restart: () => { app.relaunch(); app.quit(); },
+  });
+  app.once("before-quit", () => settings.stop());
   const consoleSession = session.fromPartition("teamup-native-unified");
   consoleSession.setPermissionCheckHandler(() => false);
   consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   if (await consoleSession.protocol.isProtocolHandled("teamup")) consoleSession.protocol.unhandle("teamup");
-  consoleSession.protocol.handle("teamup", createConsoleHandler(assets, () => null, () => {},
-    (request, target) => workspaces.handle(request, target)));
+  consoleSession.protocol.handle("teamup",
+    connectionHandler(assets, settings, workspaces));
   const win = new BrowserWindow({ title: "TeamUp", width: 1280, height: 860, minWidth: 720, minHeight: 520,
     show: false, icon: join(assets, "jet-pair.png"),
     webPreferences: { session: consoleSession, sandbox: true, contextIsolation: true, nodeIntegration: false } });
@@ -43,7 +51,7 @@ async function openConsole() {
   win.webContents.on("will-navigate", event => event.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.once("ready-to-show", () => win.show());
-  await win.loadURL(CONSOLE_URL + "#no-host-settings");
+  await win.loadURL(CONSOLE_URL);
 }
 
 function showConsole() {

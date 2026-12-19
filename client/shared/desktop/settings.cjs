@@ -10,12 +10,12 @@ const {isDeepStrictEqual} = require("node:util");
 const origin = "teamup://console";
 const limit = 65536;
 
-function runHelper(command, request) {
+function runHelper(command, request, environment) {
   return new Promise((resolve, reject) => {
     const persistent = request.op === "serve";
     const child = spawn(command[0], command.slice(1), {
       windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: persistent ? 0 : 115000,
-      env: {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
+      env: environment ?? {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
     });
     let result = "";
     if (persistent) {
@@ -111,8 +111,8 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   }
   async function launch() {
     if (current.mode !== "chat" || switching) throw new Error("Invalid connection");
+    const epoch = generation;
     if (!runtime) {
-      const epoch = generation;
       const pending = invoke({op:"serve", name:current.name, installation:current.installation ?? current.id,
         provider:current.provider, values:{...current.fields, credential:unseal(current)}});
       runtime = pending;
@@ -125,7 +125,10 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
         throw error;
       }
     }
-    return (await runtime).endpoint;
+    // A second reader may already be awaiting this handshake when stop runs.
+    const {endpoint} = await runtime;
+    if (epoch !== generation) throw new Error("Connection closed");
+    return endpoint;
   }
 
   async function apply(input) {
