@@ -78,14 +78,42 @@ ROOM_COMMAND_KINDS = (
     "join_task",
     "record_task_progress",
     "finish_task",
+    "handoff_leadership",
+    "confirm_room_leadership",
+    "invite",
+    "accept_invitation",
+    "revoke_invitation",
 )
 _BOARD_COMMANDS = {
     "send_message", "create_task", "join_task", "record_task_progress", "finish_task"
 }
 _LEADER_COMMANDS = {"remove_member", "publish_board"}
+_INVITER_COMMANDS = {"invite", "revoke_invitation"}
+_JOIN_COMMANDS = {"join_room", "accept_invitation"}
 _COMMAND_RECEIPT_FIELDS = {
-    "room_id", "membership_id", "member_id", "version", "message_id",
-    "task_id", "departure_event_id",
+    **{
+        kind: {
+            "room_id", "membership_id", "member_id", "version", "message_id",
+            "task_id", "departure_event_id",
+        }
+        for kind in (
+            "create_room", "join_room", "leave_room", "remove_member",
+            "publish_board", "acknowledge_board", "send_message", "create_task",
+            "join_task", "record_task_progress", "finish_task",
+        )
+    },
+    "accept_invitation": {"room_id", "membership_id"},
+    "handoff_leadership": {
+        "room_id", "leader_member_id", "leadership_epoch", "pending", "left"
+    },
+    "confirm_room_leadership": {"room_id"},
+    "invite": {
+        "room_id", "invitation_id", "message_id", "dm_id", "expires_at", "status"
+    },
+    "revoke_invitation": {
+        "room_id", "invitation_id", "invitee_member_id", "issuer_member_id",
+        "status", "created_at", "expires_at",
+    },
 }
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PRIVATE_GRACE_MICROS = 24 * 3600 * 1_000_000
@@ -5546,7 +5574,11 @@ class Collaboration:
                 "server_generation": server_generation,
                 "receipt": {
                     "kind": kind,
-                    **{key: value for key, value in result.items() if key in _COMMAND_RECEIPT_FIELDS},
+                    **{
+                        key: value
+                        for key, value in result.items()
+                        if key in _COMMAND_RECEIPT_FIELDS.get(kind, set())
+                    },
                 },
             }
             connection.execute(
@@ -5571,6 +5603,8 @@ class Collaboration:
             fields["addressed_member_ids"] = sorted(fields.get("addressed_member_ids") or ())
         if kind == "join_room":
             fields.pop("invitation_token", None)
+        if kind == "accept_invitation":
+            fields.pop("invitation_token", None)
         return fields
 
     def _authorize_room_command(
@@ -5579,7 +5613,7 @@ class Collaboration:
     ) -> sqlite3.Row | None:
         if kind not in ROOM_COMMAND_KINDS or (room_id is None) != (kind == "create_room"):
             raise CollaborationError("invalid_request")
-        if recovered is not None and kind in {"create_room", "join_room"}:
+        if recovered is not None and kind in {"create_room", "join_room", "accept_invitation"}:
             receipt = recovered["receipt"]
             current = _room_member(connection, receipt["room_id"], member_id, active=True)
             if current["membership_id"] != receipt["membership_id"]:
@@ -5587,7 +5621,7 @@ class Collaboration:
             return current
         if room_id is None:
             return None
-        if kind == "join_room":
+        if kind in _JOIN_COMMANDS:
             self._joinable_room(connection, room_id, member_id)
             return None
         if kind == "leave_room" and recovered is not None:
@@ -5596,6 +5630,8 @@ class Collaboration:
         if room["membership_id"] != parameters["membership_id"]:
             raise CollaborationError("membership_changed")
         if kind in _LEADER_COMMANDS and not _has_room_leadership(connection, room_id, member_id):
+            raise CollaborationError("forbidden")
+        if kind in _INVITER_COMMANDS and not _can_invite_to_room(connection, room_id, member_id):
             raise CollaborationError("forbidden")
         if "task_id" in parameters:
             _authorized_task(connection, token, room_id, parameters["task_id"], active=True)
@@ -5615,6 +5651,10 @@ class Collaboration:
         if room_id is None:
             return
         if kind == "join_room":
+            if _membership_revision(connection, room_id, member_id) != parameters["membership_revision"]:
+                raise CollaborationError("membership_changed")
+            return
+        if kind == "accept_invitation":
             if _membership_revision(connection, room_id, member_id) != parameters["membership_revision"]:
                 raise CollaborationError("membership_changed")
             return
@@ -5645,6 +5685,47 @@ class Collaboration:
                 invitation_token=fields.get("invitation_token"),
             )
             return {**result, "membership_id": self._new_command_membership(token, room_id)}
+        if kind == "accept_invitation":
+            result = self.join_room(
+                token,
+                room_id,
+                invitation_id=fields.get("invitation_id"),
+                invitation_token=fields.get("invitation_token"),
+            )
+            return {**result, "membership_id": self._new_command_membership(token, room_id)}
+        if kind == "handoff_leadership":
+            fields.pop("membership_id")
+            return self.handoff_room_leadership(
+                token,
+                room_id,
+                fields.pop("leadership_epoch"),
+                fields.pop("mode"),
+                member_id=fields.pop("target_member_id", None),
+                membership_id=fields.pop("target_membership_id", None),
+                leave=fields.pop("leave", False),
+            )
+        if kind == "confirm_room_leadership":
+            fields.pop("membership_id")
+            return self.confirm_room_leadership(
+                token, room_id, fields.pop("leadership_epoch")
+            )
+        if kind == "invite":
+            fields.pop("membership_id")
+            return {
+                **self.invite_to_room(
+                    token,
+                    room_id,
+                    fields.pop("member_id"),
+                    fields.pop("client_request_id"),
+                    issue_token=fields.pop("issue_token", False),
+                ),
+                "room_id": room_id,
+            }
+        if kind == "revoke_invitation":
+            fields.pop("membership_id")
+            return self.revoke_room_invitation(
+                token, room_id, fields.pop("invitation_id")
+            )
         membership_id = fields.pop("membership_id")
         if kind == "leave_room":
             return self.leave_room(token, room_id, membership_id=membership_id, **fields)

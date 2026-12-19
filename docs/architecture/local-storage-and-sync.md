@@ -97,6 +97,11 @@ Proposed transport is `POST /v1/room-commands` with the member bearer. A request
 | `publish_board`, `acknowledge_board` | Current actor membership ID and the Board version the edit was based on or the member actually read. Publication includes both Board sections and the expected leadership epoch. The existing explicit Board fetch remains the prerequisite for acknowledgment. |
 | `send_message` | Current actor membership ID, expected Board version, existing message retry key, text, and mention targets. |
 | `create_task`, `join_task`, `record_task_progress`, `finish_task` | Current actor membership ID, expected Board version, and existing task parameters and retry keys where defined. Collaboration enforces task visibility, participation, and terminal state. Concurrent eligible joins and independent progress can commit. A new progress command after finish conflicts. |
+| `handoff_leadership` | Current actor membership ID, `leadership_epoch`, `mode`, and for `choose` the target member and target membership IDs; `leave` is optional. The existing handoff rules and epoch CAS apply. |
+| `confirm_room_leadership` | Current actor membership ID and `leadership_epoch`. The existing confirm path returns its usual `conflict` through the command. |
+| `invite` | Current actor membership ID, target member ID, `client_request_id`, and optional `issue_token`. `issue_token: true` is refused with `invitation_token_retired`; no new member-bound token is issued. |
+| `accept_invitation` | Expected membership revision plus the existing `invitation_id`/`invitation_token` form. Dispatch is the existing private-room join path. |
+| `revoke_invitation` | Current actor membership ID and `invitation_id`. The existing leader/deputy invitation rules apply. |
 
 For example, a pending send records the exact Board and membership observed when the Client accepted the intent.
 

@@ -603,6 +603,10 @@ class ConsoleReader:
         if getattr(self._lifecycle, "secure_private", True) is not True and (
             "invitations" in path.split("/") or (body or {}).get("visibility") == "private"
             or {"invitation_token", "invitation_id"} & (body or {}).keys()
+            or (
+                command is not None
+                and command[0] in {"invite_to_room", "revoke_room_invitation"}
+            )
         ):
             raise ClientError("private_transport_unavailable", "Private operations are disabled.")
         async with self._reads:
@@ -616,6 +620,11 @@ class ConsoleReader:
                 )
                 if response is not None:
                     return response
+                if not path:
+                    raise ClientError(
+                        "unsupported_capability",
+                        f"The Server does not advertise the durable {method} command; upgrade the Server.",
+                    )
                 session = self._current(identity)
                 if session is None:
                     raise ClientError("not_found", "Local session is unavailable")
@@ -1198,8 +1207,16 @@ class ConsoleReader:
     async def focused_room_write(
         self, identity: str, room_id: str, operation: str, body: dict
     ) -> dict:
+        commands = {
+            "invite_to_room": ("invite_to_room", {"room_id": room_id}),
+            "handoff_room_leadership": (
+                "handoff_room_leadership", {"room_id": room_id}
+            ),
+        }
+        command = commands.get(operation)
+        path = "" if command is not None else f"/rooms/{room_id}/{operation}"
         try:
-            result = await self._write(identity, f"/rooms/{room_id}/{operation}", body)
+            result = await self._write(identity, path, body, command=command)
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}
@@ -1209,7 +1226,13 @@ class ConsoleReader:
     ) -> dict:
         try:
             result = await self._write(
-                identity, f"/rooms/{room_id}/invitations/{invitation_id}/revoke", {}
+                identity,
+                "",
+                {},
+                command=(
+                    "revoke_room_invitation",
+                    {"room_id": room_id, "invitation_id": invitation_id},
+                ),
             )
         except ClientError as exc:
             return {"state": exc.code}
@@ -1219,7 +1242,12 @@ class ConsoleReader:
         self, identity: str, room_id: str, body: dict
     ) -> dict:
         try:
-            result = await self._write(identity, f"/rooms/{room_id}/join", body)
+            result = await self._write(
+                identity,
+                "",
+                body,
+                command=("join_room", {"room_id": room_id}),
+            )
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}

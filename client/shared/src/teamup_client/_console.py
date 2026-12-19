@@ -86,9 +86,9 @@ FOCUSED_ROOM_READS = {
 }
 FOCUSED_ROOM_WRITES = {
     "/api/child-rooms": "children",
-    "/api/room-invitations": "invitations",
+    "/api/room-invitations": "invite_to_room",
     "/api/room-lease": "lease/extend",
-    "/api/room-leadership": "leadership/handoff",
+    "/api/room-leadership": "handoff_room_leadership",
     "/api/room-deputy": "leadership/deputy",
     "/api/room-trusted-pool/proposals": "trusted-pool/proposals",
 }
