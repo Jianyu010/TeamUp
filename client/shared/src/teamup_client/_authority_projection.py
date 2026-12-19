@@ -118,7 +118,6 @@ class Projection:
         self._lock = asyncio.Lock()
         self._available = True
         self._intent = 0
-        self._provider_delay = 0.0
         private_directory(state_path)
         path = state_path / "projection.sqlite3"
         try:
@@ -165,11 +164,6 @@ class Projection:
         """Whether a pass currently holds the lock, so a timer can coalesce."""
         return self._lock.locked()
 
-    def note_provider_delay(self, seconds: float) -> None:
-        """A longer provider delay wins over the local backoff for this row."""
-        if isinstance(seconds, (int, float)) and seconds > 0:
-            self._provider_delay = max(self._provider_delay, float(seconds))
-
     def _state(self) -> sqlite3.Row:
         return self._db.execute("SELECT * FROM projection WHERE singleton=1").fetchone()
 
@@ -188,7 +182,6 @@ class Projection:
             return None
         attempts = max(int(row["reconcile_attempts"] or 0) - 1, 0)
         delay = min(RETRY_BASE_SECONDS * 2**attempts, RETRY_MAX_SECONDS)
-        delay = max(delay, self._provider_delay)
         return _stamp(base + timedelta(seconds=delay))
 
     def _evidence(self, row: sqlite3.Row) -> dict | None:
@@ -264,7 +257,6 @@ class Projection:
             raise ValueError("No matching abandonable projection")
         self._advance(message_id, reason="owner_abandon")
         self._available = True
-        self._provider_delay = 0.0
         return self.status()
 
     def _advance(self, message_id: int, *, reason: str | None = None) -> None:
@@ -343,6 +335,25 @@ class Projection:
             return frozenset(code for code in declared if isinstance(code, str))
         return frozenset()
 
+    def _still_authorized(self, row: sqlite3.Row) -> bool:
+        """Recheck core authority and row eligibility after awaited provider I/O."""
+        try:
+            following = self._core.next_public_projection(
+                self._token, self.room_id, row["cursor"]
+            )
+        except CollaborationError as exc:
+            self._note_attempt(f"authority_{exc.code}")
+            return False
+        pending = row["pending"]
+        if following is not None and pending is not None and following["message_id"] != pending:
+            self._fence()
+        current = self._state()
+        return (
+            current["pending"] == pending
+            and current["operation"] == row["operation"]
+            and current["attempts"] == row["attempts"]
+        )
+
     async def _reconcile(self, row: sqlite3.Row, *, before_post: bool = False) -> None:
         await self._provider.authorize()
         if self._provider.author_id != self._author:
@@ -356,6 +367,10 @@ class Projection:
                 # The foreign-writer check could not run: never post on an unread page.
                 raise
             # A page error is not a miss: the row stays uncertain with a reason.
+            return
+        if not self._still_authorized(row):
+            # Authority or eligibility changed during the awaited read. Keep the
+            # pending row and the cursor, and record nothing that would confirm it.
             return
         pairs = self._attempt_pairs(row)
         operations = {operation for operation, _ in pairs}
@@ -392,7 +407,6 @@ class Projection:
             # Revalidate after the awaited read; another pass owns the row now.
             return
         self._advance(row["pending"])
-        self._provider_delay = 0.0
 
     async def _post(self, message_id: int, operation: str, text: str) -> None:
         digest = sha256(text.encode()).digest()
@@ -430,7 +444,6 @@ class Projection:
                 self._db.execute("UPDATE projection SET reason_code=?", ("outcome_unknown",))
             raise ProviderError("outcome_unknown")
         self._advance(message_id)
-        self._provider_delay = 0.0
 
     async def _pass(self, post: bool) -> None:
         checked_writer = False

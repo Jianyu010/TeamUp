@@ -491,3 +491,54 @@ def test_timer_races_the_mapped_send_path(profile):
         assert projection.status()["state"] == "ready"
     finally:
         projection.close()
+
+
+def test_authority_revoked_during_the_read_preserves_pending_and_cursor(profile):
+    wire, start, send, core, token, room, _state_path = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    original = wire.read_changes
+
+    async def revoke_then_read(cursor):
+        page = await original(cursor)
+        core.leave_room(token, room)
+        return page
+
+    wire.read_changes = revoke_then_read
+    try:
+        status = asyncio.run(projection.flush(post=False))
+        assert status["pending"] == message_id, "revocation must preserve the pending row"
+        assert status["cursor"] == 0, "revocation must preserve the cursor"
+        assert status["marker_in_page"] is None, "a revoked read confirms nothing"
+        assert len(wire.posts) == 1
+    finally:
+        projection.close()
+
+
+def test_startup_miss_then_timer_only_hit(profile):
+    wire, start, send, core, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    upstream = host_upstream(projection, core)
+    delivered = list(wire.events)
+    wire.events.clear()
+
+    async def scenario():
+        await upstream.start_reconciliation(_test_retry_interval=0.05)
+        await asyncio.wait_for(upstream.startup_complete.wait(), 5)
+        status = projection.status()
+        assert status["pending"] == message_id
+        assert status["marker_in_page"] is False
+        assert len(wire.posts) == 1
+
+        wire.events.extend(delivered)
+        deadline = monotonic() + 5
+        while monotonic() < deadline and projection.status()["pending"] is not None:
+            await asyncio.sleep(0.02)
+        status = projection.status()
+        assert status["pending"] is None and status["cursor"] == message_id
+        assert len(wire.posts) == 1, "the timer pass only confirms"
+        await upstream.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        projection.close()
