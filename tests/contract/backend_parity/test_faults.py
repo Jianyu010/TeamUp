@@ -324,6 +324,14 @@ class DurableWire:
                 content=b'{"error":{"code":"internal_error","message":"proxy"}}',
                 headers={"content-type": "application/json"},
             )
+        if self.mode in {"malformed_401", "html_403", "html_503"}:
+            self.accepted.append(body)
+            status = {"malformed_401": 401, "html_403": 403, "html_503": 503}[self.mode]
+            return httpx.Response(
+                status,
+                content=b"<html>proxy error</html>",
+                headers={"content-type": "text/html"},
+            )
         if self.mode == "recover":
             original = self.accepted[0]
             assert body["operation_id"] == original["operation_id"]
@@ -1105,6 +1113,48 @@ async def check_native_restart_retry():
 
     await scenario("server_500", "command_outcome_unknown", REQUEST + "-500",
                    check=server_500_stays_unknown_not_rejected)
+
+    async def malformed_status_sequence(mode):
+        # Exact oracle: commit, malformed HTTP status, reopen, retry_pending,
+        # then explicit same-key send. Same operation ID, no reconnect replay,
+        # and the upstream sees only that one ID.
+        message = TextMessage(NATIVE_ROOM, REQUEST + "-status", TEXT)
+        wire = DurableWire(mode)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "client.sock"
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+
+                    def submit(params, commands=commands):
+                        return commands.execute(binding, "send_message", params)
+
+                    sender = NativeSender(at.server.request, SECRET, submit, None)
+                    with pytest.raises(ClientError) as failed:
+                        await sender.send_message(message)
+                    assert failed.value.code == "command_outcome_unknown"
+                    assert len(wire.posts) == 1
+                    assert len(wire.accepted) == 1
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+
+                    def submit(params, commands=commands):
+                        return commands.execute(binding, "send_message", params)
+
+                    await commands.retry_pending(binding)
+                    assert len(wire.posts) == 1, "no automatic reconnect replay"
+                    wire.mode = "recover"
+                    restarted = NativeSender(at.server.request, SECRET, submit, None)
+                    result = await restarted.send_message(message)
+                    assert [post["operation_id"] for post in wire.posts] == [
+                        wire.posts[0]["operation_id"]
+                    ] * 2
+                    assert len(wire.accepted) == 1
+                    assert result["client_message_id"] == message.request_id
+
+    for mode in ("malformed_401", "html_403", "html_503"):
+        await malformed_status_sequence(mode)
 
 
 async def check_revoked(provider):

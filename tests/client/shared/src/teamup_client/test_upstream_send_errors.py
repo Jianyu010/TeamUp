@@ -165,7 +165,31 @@ def test_non_4xx_or_undefined_code_never_becomes_a_definite_send_rejection(
     asyncio.run(_check_status(status, body, "outcome_unknown"))
 
 
+@pytest.mark.parametrize("path", SEND_PATHS)
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"<html>proxy unauthorized</html>", b'{"error":{"code":"made_up","message":"x"}}'],
+)
+def test_malformed_401_is_unknown_for_every_send_path(path, content):
+    asyncio.run(_check_path_status(path, 401, content, "outcome_unknown"))
+
+
+@pytest.mark.parametrize("path", SEND_PATHS)
+def test_valid_unauthorized_401_envelope_is_not_registered_on_every_send_path(path):
+    body = b'{"error":{"code":"unauthorized","message":"credential rejected"}}'
+    asyncio.run(_check_path_status(path, 401, body, "not_registered"))
+
+
+@pytest.mark.parametrize("path", SEND_PATHS)
+def test_html_403_is_unknown_for_every_send_path(path):
+    asyncio.run(_check_path_status(path, 403, b"<html>proxy denied</html>", "outcome_unknown"))
+
+
 async def _check_status(status, body, expected_code):
+    await _check_path_status(f"/rooms/{ROOM}/messages", status, body, expected_code)
+
+
+async def _check_path_status(path, status, body, expected_code):
     async def handler(request):
         content_type = (
             "application/json" if body.lstrip().startswith(b"{") else "text/html"
@@ -176,7 +200,7 @@ async def _check_status(status, body, expected_code):
     async with http:
         with pytest.raises(ClientError) as failed:
             await server.request(
-                "POST", f"/rooms/{ROOM}/messages", "token",
+                "POST", path, "token",
                 body={"client_message_id": "r1", "text": "x"},
             )
     assert failed.value.code == expected_code

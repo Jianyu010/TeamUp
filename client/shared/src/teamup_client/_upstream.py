@@ -107,19 +107,19 @@ _SERVER_SEND_REJECTIONS = frozenset({
 def _send_status_error(response, *, member_auth):
     """Pass through only a defined 4xx Server rejection; anything else is unknown."""
     status = response.status_code
-    if member_auth and status == 401:
-        return ClientError(
-            "not_registered", "This binding has not registered with TeamUp"
-        )
     if not 400 <= status < 500:
         return outcome_unknown()
     try:
         code = decode_json(response.content)["error"]["code"]
     except (KeyError, TypeError, ValueError, RecursionError):
         return outcome_unknown()
-    if isinstance(code, str) and code in _SERVER_SEND_REJECTIONS:
-        return ClientError(code, ERROR_MESSAGES.get(code, "Server rejected the request"))
-    return outcome_unknown()
+    if not (isinstance(code, str) and code in _SERVER_SEND_REJECTIONS):
+        return outcome_unknown()
+    if member_auth and status == 401:
+        return ClientError(
+            "not_registered", "This binding has not registered with TeamUp"
+        )
+    return ClientError(code, ERROR_MESSAGES.get(code, "Server rejected the request"))
 
 
 def _status_error(response, *, member_auth):
