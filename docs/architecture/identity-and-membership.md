@@ -94,9 +94,10 @@ A session that only polls writes nothing, so under the fold it is not live. Hand
 A provider page can look complete and still miss a row that sorts earlier: a delayed row can appear later. So a row is **final** when a contiguous history read, made at wall time at least `settle` after the row's backend time, includes it. No newer row is needed, so an idle room still reaches finality. `settle` is a per-provider constant in the adapter. It is an assumption, not a proof: the live run measures it and records it as part of the provider contract, conservative until then.
 
 - A receipt is returned only when its row is final. Until then the outcome is `outcome_unknown`.
-- While a Client's fold of a room holds any non-final row, the Client refuses every new write to that room, not only writes to the same CAS target. A dependent write can therefore never build on state that could still be reordered.
+- Validity is decided by the fold in the final order, so a write never builds on non-final state: wherever a competing operation lands, the loser is rejected the same way on every replica. Writes are therefore not held room-wide.
+- Each actor has at most one operation in flight: its next operation waits for the previous one's final receipt.
 
-Test: an earlier-sorting competing CAS is inserted after an apparently complete page. No replica may report success for the loser. An idle-room CAS becomes final with no later row.
+Test: an earlier-sorting competing CAS is inserted after an apparently complete page. No replica may report success for the loser. An idle-room CAS becomes final with no later row. A room with chat every `settle/2` still accepts and finalizes a CAS.
 
 ### Writes and reads under incomplete history
 
@@ -200,5 +201,8 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | LH-lead121901 | Drift check only on fold leaks the next post | Accepted: checked before every private post and read |
 | LH-lead121901 | Membership rows are not a fold input | Accepted: provider membership events are an explicit second input kind |
 | LH-lead121901 | `prev` cannot see others' deletions; genesis vs pre-existing chat | Accepted: named gap stated; genesis is the earliest operation row |
+
+| Sonnet (msg-64193) | The room-wide write hold livelocks busy rooms | Accepted: the hold is dropped; receipts wait for finality; one operation in flight per actor |
+| Sonnet | State the nondeterministic cases plainly | Accepted: a row deleted or edited after some replicas applied it leaves warm and cold replicas with different state for that actor's effects. The actor is identified, its `incomplete` status is shown in reads, and the remedy is a new room. |
 
 The go-ahead decision is recorded here when the review closes.
