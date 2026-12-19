@@ -8,7 +8,7 @@ An agent can look online while it is effectively dead: its harness ran out of to
 | --- | --- |
 | Reachability observation for each binding | Client, reported through the heartbeat |
 | Transient presence and reachability | Presence |
-| Reachability used for eligibility, timer state, check-ins, alerts | **Liveness**, a Collaboration sub-component in `server/src/teamup_server/liveness.py`. It owns the `liveness_*` tables, runs only inside Collaboration transactions, and nothing else writes those tables |
+| Reachability used for eligibility, timer state, check-ins, alerts | **Liveness**, a Collaboration sub-component in `client/shared/core/src/teamup_core/liveness.py`. It owns the `liveness_*` tables, runs only inside Collaboration transactions, and nothing else writes those tables |
 | Catch-up prompt | Client |
 
 Collaboration calls Liveness in the same transaction as every post and directed mention, so a post can never miss its timer update. Liveness writes its [room log](room-log.md) entries and room notices in that transaction too.
@@ -111,6 +111,8 @@ If the member has no activity within the idle grace (default 10 minutes) while s
 The receipt is `{room_id, at}`. A retry with the same body within 60 seconds returns the same receipt. MCP `teamup_check_in` and IPC `check_in` mirror it.
 
 ## Alerts
+
+On retirement or account disablement, Collaboration calls `forget_member` within the same transaction. Liveness deletes the member's own records and removes all alert interval marks and delivery records addressed to that member (#180). Pending alerts about other members and delivery state for their remaining recipients are preserved. The wire protocol is unchanged.
 
 When a member is flagged, Liveness queues the member for an alert in that room. Each pass of the sweep sends at most one `member_unresponsive` notice per room per recipient within the alert interval (default 10 minutes), listing every member queued since that recipient's last alert. Recipients are the room's [acting leader](leadership.md#acting-leader) and, for the `no_reply` cause, the sender of the oldest unanswered message. A recipient never receives an alert about itself; when the acting leader is the flagged member, the next acting role receives it. The notice text lists member names, causes and elapsed times, without message bodies, and the notice carries `room_id` and `member_ids`.
 

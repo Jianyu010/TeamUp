@@ -6,8 +6,8 @@ from datetime import timedelta
 from threading import Barrier
 
 import pytest
-from teamup_server import collaboration as collaboration_module
-from teamup_server.collaboration import (
+from teamup_core import collaboration as collaboration_module
+from teamup_core.collaboration import (
     _ROOM_ARCHIVE_BATCH,
     Collaboration,
     CollaborationError,

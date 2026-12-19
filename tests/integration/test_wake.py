@@ -508,7 +508,9 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
                     first_notices = (await tool(first, "notifications"))[
                         "notifications"
                     ]
-                    assert {n["message_id"] for n in first_notices} == {
+                    arrived, = [n for n in first_notices if n.get("kind") == "member_joined"]
+                    assert arrived["member_id"] == two["member_id"]
+                    assert {n["message_id"] for n in first_notices if n != arrived} == {
                         ping["message_id"],
                         private["message_id"],
                     }

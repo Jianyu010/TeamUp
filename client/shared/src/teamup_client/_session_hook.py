@@ -44,6 +44,11 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
     except (OSError, ValueError, RecursionError):
         return
     hook_name = event.get("hook_event_name") if isinstance(event, dict) else None
+    native = kind == "antigravity" and isinstance(event, dict) and "hookEventName" in event
+    if native:
+        if hook_name is not None and hook_name != event["hookEventName"]:
+            return
+        hook_name = event["hookEventName"]
     if hook_name not in (
         "SessionStart",
         "UserPromptSubmit",
@@ -53,11 +58,23 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
         "interrupt",
     ):
         return
-    if not _workspace_contains(workspace, event.get("cwd")):
+    if native:
+        paths = event.get("workspacePaths")
+        if not isinstance(paths, list) or not paths or not all(
+            _workspace_contains(workspace, path) for path in paths
+        ):
+            return
+    elif not _workspace_contains(workspace, event.get("cwd")):
         return
     session_id = event.get("session_id")
-    if session_id is None and kind == "antigravity":
-        session_id = event.get("conversation_id")
+    if kind == "antigravity":
+        keys = ("session_id", "conversation_id", "conversationId")
+        ids = [event[key] for key in keys if event.get(key) is not None]
+        if (native and not is_uuid(event.get("conversationId"))) or not all(map(is_uuid, ids)):
+            return
+        if len({value.lower() for value in ids}) != 1:
+            return
+        session_id = ids[0]
     if is_uuid(session_id):
         suffix = session_id[-8:].lower()
     elif kind == "claude-code" and is_string(session_id, limit=128):

@@ -8,6 +8,16 @@ function identifier(profile, local, member = '', retired = false) {
 function reply(value, status = 200) { return Response.json(value, { status, headers }); }
 function number(value) { try { return BigInt(value ?? 0); } catch { return 0n; } }
 const slowScopedReads = new Set(['/api/room', '/api/room-members', '/api/room-board', '/api/tasks', '/api/task-events', '/api/room-archive', '/api/retired']);
+// Read-only DM index and transcript reads (client-console.md#direct-messages-read-only).
+const dmReads = new Set(['/api/dms', '/api/dm-messages']);
+// A projected session repeats its own source advertisement and nothing more.
+// The shell never synthesizes DM eligibility, for a session or for the Workspace.
+function projectedSession(session, id) {
+  const projected = {...session, id};
+  if (session.dm_index === true) projected.dm_index = true;
+  else delete projected.dm_index;
+  return projected;
+}
 function discard(response) {
   try { void response?.body?.cancel().catch(() => {}); } catch { /* Already consumed or locked. */ }
 }
@@ -202,7 +212,7 @@ class Workspaces {
         const id = identifier(profile, session.id, session.member_id ?? '');
         localIds.set(session.id, id);
         routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, memberships:new Map(), retired:false});
-        sessions.push({...session,id});
+        sessions.push(projectedSession(session, id));
       }
       const retiredCounts = new Map();
       for (const entry of snapshot.retired_sessions ?? []) retiredCounts.set(entry.id, (retiredCounts.get(entry.id) ?? 0) + 1);
@@ -210,7 +220,7 @@ class Workspaces {
         if (typeof entry.id !== 'string' || retiredCounts.get(entry.id) !== 1) continue;
         const id = identifier(profile, entry.id, entry.member_id ?? '', true);
         routes.set(id, {profile,local:entry.id,member:entry.member_id ?? null,epoch:snapshot.room_history_epoch,memberships:new Map(),retired:true});
-        retired.push({...entry,id});
+        retired.push(projectedSession(entry, id));
       }
       const membershipIndex = indexMemberships(snapshot);
       for (const room of snapshot.rooms) {
@@ -272,6 +282,9 @@ class Workspaces {
     const signal = request.method === 'GET'
       ? AbortSignal.any([request.signal, AbortSignal.timeout(slowScopedReads.has(target.pathname) ? this.slowScopedTimeout : this.scopedTimeout)])
       : request.signal;
+    // The DM view has no composer, no conversation creation and no send.
+    const dmRead = request.method === 'GET' && dmReads.has(target.pathname);
+    if (dmReads.has(target.pathname) && !dmRead) return failure(404,'not_found');
     const scopedRequest = request.method === 'GET' ? new Request(request, {signal}) : request;
     const session = target.searchParams.get('session');
     const route = this.routes.get(session);
@@ -292,6 +305,8 @@ class Workspaces {
       if (this.routes.get(session) === route) this.routes.delete(session);
       return failure(409,'membership_changed');
     }
+    // Only the exact source session that still serves the index can answer a DM read.
+    if (dmRead && current.dm_index !== true) return failure(404,'not_found');
     const room = route.retired ? null : target.searchParams.get('room');
     const membership = snapshot => {
       if (!room) return null;
@@ -338,6 +353,7 @@ class Workspaces {
           freshSnapshot.expected_actor_supported !== true || typeof freshSnapshot.room_history_epoch !== 'string' ||
           !freshSnapshot.room_history_epoch || freshSnapshot.room_history_epoch !== route.epoch ||
           !actor || (!route.retired && actor.state !== 'ready') || actor.member_id !== route.member ||
+          (dmRead && actor.dm_index !== true) ||
           (room && (freshMembership === ambiguousMembership ||
                     route.memberships.get(room) === ambiguousMembership ||
                     freshMembership !== (route.memberships.get(room) ?? null)))) {

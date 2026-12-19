@@ -50,8 +50,7 @@ def configuration(tmp_path):
         stop_command=("/bin/true",),
         notice_command=("/bin/true",),
     )
-    wheel = tmp_path / WHEEL
-    wheel.write_bytes(b"test wheel")
+    wheel = _fixture_wheel(tmp_path, "teamup-server", VERSION)
     filename = artifact.package(
         VERSION, COMMIT, ARCH, PYTHON, wheel, tmp_path, tmp_path
     )
@@ -85,7 +84,7 @@ def test_bundle_round_trip_rejects_digest_version_and_incompatible_python(
     staging = settings.state_dir / "stage"
     staging.mkdir()
     wheel = artifact.verify_and_unpack(entry, settings.artifact_dir, staging, PYTHON)
-    assert wheel.read_bytes() == b"test wheel"
+    assert wheel.read_bytes() == (settings.artifact_dir / WHEEL).read_bytes()
     with pytest.raises(ValueError, match="Python"):
         artifact.verify_and_unpack(entry, settings.artifact_dir, staging, "3.14")
     with pytest.raises(ValueError, match="digest"):
@@ -807,3 +806,73 @@ def test_preexisting_queued_downgrade_cannot_reach_staging(configuration, monkey
     service.run_pending()
 
     assert service.jobs.load()["failure"] == "unknown_target"
+
+
+@pytest.mark.parametrize("failure", ["missing", "stale", "wrong_metadata", "duplicate"])
+def test_package_requires_matching_core_when_declared(tmp_path, failure):
+    server = _fixture_wheel(
+        tmp_path, "teamup-server", VERSION, requires="Requires-Dist: TeamUp_Core (>=1.0)\n"
+    )
+    if failure == "stale":
+        _fixture_wheel(tmp_path, "teamup-core", PREVIOUS_VERSION)
+    if failure == "wrong_metadata":
+        from zipfile import ZipFile
+
+        path = _fixture_wheel(tmp_path, "teamup-core", VERSION)
+        with ZipFile(path, "w") as core:
+            core.writestr(
+                f"teamup_core-{VERSION}.dist-info/METADATA",
+                f"Name: teamup-core\nVersion: {PREVIOUS_VERSION}\n",
+            )
+    if failure == "duplicate":
+        path = _fixture_wheel(tmp_path, "teamup-core", VERSION)
+        path.with_name(path.name.replace("-py3-", "-1-py3-")).write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="teamup-core"):
+        artifact.package(VERSION, COMMIT, ARCH, PYTHON, server, tmp_path, tmp_path)
+
+
+def test_worker_rechecks_core_even_with_a_verified_digest(configuration):
+    settings, filename, entry = configuration
+    root = filename.parent
+    filename.unlink()
+    server = _fixture_wheel(root, "teamup-server", VERSION, requires="Requires-Dist: teamup-core\n")
+    core = _fixture_wheel(root, "teamup-core", VERSION)
+    artifact.package(VERSION, COMMIT, ARCH, PYTHON, server, root, root)
+    with tarfile.open(filename, "r:gz") as archive:
+        contents = [(m, archive.extractfile(m).read()) for m in archive]
+    for dropped in (False, True):
+        with tarfile.open(filename, "w:gz") as archive:
+            for member, data in contents:
+                if not dropped or member.name != f"wheelhouse/{core.name}":
+                    archive.addfile(member, BytesIO(data))
+        entry.update(
+            sha256=hashlib.sha256(filename.read_bytes()).hexdigest(),
+            size_bytes=filename.stat().st_size,
+        )
+        staging = settings.state_dir / f"stage-{dropped}"
+        staging.mkdir()
+        if dropped:
+            with pytest.raises(ValueError, match="teamup-core"):
+                artifact.verify_and_unpack(entry, root, staging, PYTHON)
+        else:
+            assert artifact.verify_and_unpack(entry, root, staging, PYTHON).name == WHEEL
+
+
+def test_supported_package_module_entry_point(tmp_path):
+    import subprocess
+    import sys
+
+    server = _fixture_wheel(tmp_path, "teamup-server", VERSION, requires="Requires-Dist: teamup-core\n")
+    _fixture_wheel(tmp_path, "teamup-core", VERSION)
+    subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-m", "scripts.ops.server_update", "package",
+            "--version", VERSION, "--commit", COMMIT, "--architecture", ARCH, "--python", PYTHON,
+            "--server-wheel", str(server), "--wheelhouse", str(tmp_path),
+            "--output-dir", str(tmp_path),
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        check=True,
+        timeout=20,
+    )
+    assert (tmp_path / artifact.asset_name(VERSION, ARCH)).is_file()

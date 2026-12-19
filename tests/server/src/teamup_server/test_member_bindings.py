@@ -102,6 +102,68 @@ def test_binding_profile_advertises_wake_batch_capability(deployment):
     assert binding["wake_batches"] is True
 
 
+def test_member_profile_advertises_dm_index_capability(deployment):
+    client, _, _, member, _, _ = deployment
+    profile = {
+        "member_id": member,
+        "role_description": "target",
+        "name": "target",
+        "description": "Coordinates assigned work.",
+        "owner_username": "alice",
+    }
+    assert get(client, "target", "/members/me").json() == profile
+    assert get(client, "target", "/members/me?include_dm_index=false").json() == profile
+    opted_in = get(client, "target", "/members/me?include_dm_index=true").json()
+    assert opted_in == {**profile, "dm_index": True}
+    # The advertised capability is served: this Server implements GET /v1/dms.
+    index = get(client, "target", "/dms")
+    assert index.status_code == 200
+    assert index.json() == {"dms": [], "next_after": None}
+
+
+def test_older_callers_keep_their_member_profile_shape(deployment):
+    client, _, _, member, now, db = deployment
+    profile = {
+        "member_id": member,
+        "role_description": "target",
+        "name": "target",
+        "description": "Coordinates assigned work.",
+        "owner_username": "alice",
+    }
+    legacy = "/members/me?include_owner=true&include_binding=true&include_wake_batches=true"
+    older = get(client, "target", legacy).json()
+    assert older == {
+        **profile,
+        "owner_id": older["owner_id"],
+        "bound": True,
+        "binding_pinned": False,
+        "bound_harness": "shared-harness",
+        "bound_session_key": "target",
+        "binding_epoch": 1,
+        "wake_connected": True,
+        "cooldown_until": None,
+        "cooldown_remaining_seconds": 0,
+        "wake_batches": True,
+    }
+    assert get(client, "target", f"{legacy}&include_dm_index=true").json() == {
+        **older,
+        "dm_index": True,
+    }
+    store = Collaboration(db, KEYS, clock=lambda: now[0])
+    assert store.get_member(credential("target")) == profile
+    assert store.get_member(credential("target"), include_owner=True) == {
+        **profile,
+        "owner_id": older["owner_id"],
+    }
+    assert store.get_member(credential("target"), include_binding=True) == {
+        key: value for key, value in older.items() if key not in {"owner_id", "wake_batches"}
+    }
+    assert store.get_member(credential("target"), include_dm_index=True) == {
+        **profile,
+        "dm_index": True,
+    }
+
+
 @pytest.mark.parametrize("invalid", [[], [0], [True], ["1"], [2, 1], [1, 1], list(range(1, 66))])
 def test_wake_batch_rejects_invalid_manifest(deployment, invalid):
     client, _, _, _, _, _ = deployment
@@ -633,7 +695,7 @@ def test_revoked_member_credentials_are_reserved_in_the_account_token_domain(
 ):
     from base64 import urlsafe_b64decode
 
-    from teamup_server import collaboration
+    from teamup_core import collaboration
 
     client, owner, _, _, _, database = deployment
     release(client, owner, credential("target")).raise_for_status()

@@ -48,7 +48,7 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             -o "$archive" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
           tar -xzf "$archive" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
-            --wildcards '*/scripts/ci/*'
+            --wildcards '*/scripts/ci/*' '*/scripts/ops/server_update/core_wheel.py'
       - name: Verify and publish
         env:
           GITHUB_TOKEN: ${{ github.token }}

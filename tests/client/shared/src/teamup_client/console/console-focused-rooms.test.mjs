@@ -425,6 +425,7 @@ test("a leader invites a teammate from the existing team query", async (t) => {
     ["/api/room-invitations", {room: "room", session: "leader-session"}, "dana"],
     ["/api/room-invitations", {room: "room", session: "leader-session"}, "dana"],
   ]);
+  assert.equal(writes[0][2].issue_token, undefined);
   assert.equal(writes[0][2].client_request_id, writes[1][2].client_request_id);
   assert.match(view.text("focus-status"), /Invitation sent to Sam \(dana\)/);
   assert.equal(member.value, "dana");
@@ -728,6 +729,8 @@ test("Invite drawer supports copy-once token clearing and revoking pending invit
   // Issue invitation with one-time token, then copy-once clears it immediately.
   view.get("focus-invite-issue-token").checked = true;
   await view.get("focus-invite-form").submit();
+  assert.equal(view.writes()[1][2].issue_token, true);
+  assert.equal(view.get("focus-invite-issue-token").checked, false);
   assert.equal(view.get("focus-invite-token-box").hidden, false);
   assert.equal(view.text("focus-invite-token-value"), "secret-one-time-tok");
   await view.get("focus-invite-copy-token").click();

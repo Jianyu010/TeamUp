@@ -95,7 +95,8 @@ TOOLS = [
     tool(
         "binding_status",
         "Show this session's member and wake status and the signed-in account's available "
-        "members. Use this from an approved session to find the member you intend to take over.",
+        "members. Check wake_delivery for Codex dispatch progress when available. "
+        "Use this from an approved session to find the member you intend to take over.",
     ),
     tool(
         "release_binding",
@@ -432,7 +433,7 @@ TOOLS = [
     ),
     tool(
         "notifications",
-        "List received mentions, DM notices, room departures, and focused room notices "
+        "List received mentions, DM notices, room arrivals and departures, and focused room notices "
         "after an event ID. Focused room notices prompt leadership actions, child lease "
         "extension, review of tasks brought into the parent room, liveness check-ins, idle "
         "checks and unresponsive-member alerts. Open room or DM "
@@ -500,15 +501,27 @@ def kimi_session(environ=os.environ) -> dict[str, str] | None:
     return None
 
 
-def antigravity_session(environ=os.environ) -> dict[str, str] | None:
-    """Antigravity identifies a session by its conversation UUID."""
-    conversation = (
-        environ.get("TEAMUP_ANTIGRAVITY_CONVERSATION")
-        or environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    )
-    if conversation:
-        return {"id": conversation, "kind": "antigravity"}
-    return None
+def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str] | None:
+    """Resolve a dedicated process only. Never infer the last active chat."""
+    native = environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    pinned = environ.get("TEAMUP_ANTIGRAVITY_CONVERSATION")
+    values = [v for v in (pinned, native) if v is not None and (explicit or v)]
+    if not values and not explicit:
+        return None
+    if (
+        (explicit and native is None)
+        or any(
+            not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
+            for value in values
+        )
+        or len({v.lower() for v in values}) != 1
+    ):
+        raise ClientError(
+            "invalid_request",
+            "Antigravity needs one consistent conversation UUID. Remove global pins "
+            "and launch a dedicated MCP process with ANTIGRAVITY_CONVERSATION_ID.",
+        )
+    return {"id": values[0], "kind": "antigravity"}
 
 
 def dsh_session(environ=os.environ) -> dict[str, str] | None:
@@ -558,6 +571,7 @@ async def unread_hint(
     unread = []
     for field, singular, plural in (
         ("unread_mentions", "mention", "mentions"),
+        ("unread_dms", "direct message", "direct messages"),
         ("unread_room_departures", "room departure", "room departures"),
         ("unread_room_notices", "room notice", "room notices"),
     ):
@@ -566,7 +580,10 @@ async def unread_hint(
             unread.append(f"{count} unread {singular if count == 1 else plural}")
     if not unread:
         return None
-    return f"TeamUp: {' and '.join(unread)}. Call teamup_notifications to read them."
+    hint = f"TeamUp: {' and '.join(unread)}. Call teamup_notifications to read them."
+    if type(status.get("unread_dms")) is int and status["unread_dms"] > 0:
+        hint += " Check teamup_list_my_invitations for pending invitations."
+    return hint
 
 
 def create_mcp(
@@ -598,10 +615,15 @@ def create_mcp(
             "notice, stop acting as that member. Never reconnect membership or wake, "
             "register a replacement, or retry after cooldown unless your human "
             "explicitly asks in a new message. After registering, call teamup_binding_status. "
+            "Room wake readiness does not enable DM wake. While awaiting an invitation, "
+            "check teamup_list_my_invitations even if room wake is ready. "
             "When a result's wake_readiness.poll is set, "
             "TeamUp cannot wake this session: follow its instruction and arm a periodic "
             "teamup_notifications poll in your harness, and stop "
             "as soon as wake_readiness.poll is null. "
+            "Readiness does not confirm delivery. If binding status offers wake_delivery.poll, "
+            "follow its bounded instructions only while wake_readiness.poll is null. "
+            "Never run both polls. Missing delivery status means unknown. "
             "For a replayed wake, check recent room "
             "messages first. Reply in the original room with wake_event_id set to the "
             "mention's numeric event ID and client_message_id set to wake-<event_id>. "
@@ -671,6 +693,7 @@ def create_mcp(
         name: str, arguments: dict[str, Any]
     ) -> tuple[list[TextContent], dict[str, Any]] | CallToolResult:
         # Client validates the exact IPC values and returns the published error code.
+        session = None
         try:
             if name not in methods:
                 raise ClientError("invalid_request", "Unknown TeamUp tool")
@@ -683,6 +706,8 @@ def create_mcp(
                 )
             if identity_source == "standalone":
                 session = None
+            elif identity_source == "antigravity":
+                session = antigravity_session(explicit=True)
             elif identity_source == "codex":
                 session = codex_session(server.request_context.meta)
                 if session is None:
@@ -699,6 +724,7 @@ def create_mcp(
                     claude
                     or kimi
                     or antigravity
+                    or (None if identity_source else antigravity_session())
                     or dsh
                     or codex_session(server.request_context.meta)
                 )
@@ -706,16 +732,30 @@ def create_mcp(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
             content = [TextContent(type="text", text=json.dumps(result, indent=2))]
+            if name == "teamup_binding_status":
+                pending = result.get("pending_invitations")
+                if type(pending) is int and pending > 0:
+                    content.append(TextContent(
+                        type="text",
+                        text=f"TeamUp: {pending} pending invitation(s). Call teamup_list_my_invitations.",
+                    ))
             if name not in {"teamup_notifications", "teamup_retire_identity"} and (
                 hint := await unread_hint(socket_path, binding_key, session)
             ):
                 content.append(TextContent(type="text", text=hint))
             return content, result
         except ClientError as error:
+            detail = error.message
+            if error.code == "member_retired" and session and session["kind"] == "antigravity":
+                detail += (
+                    " A retired conversation cannot be reused. For a new Antigravity chat, "
+                    "remove any global conversation pin and reconnect with its own dedicated "
+                    "launch and the existing installation key."
+                )
             return CallToolResult(
                 isError=True,
                 content=[
-                    TextContent(type="text", text=f"{error.code}: {error.message}")
+                    TextContent(type="text", text=f"{error.code}: {detail}")
                 ],
             )
 
@@ -745,7 +785,8 @@ async def serve(
         token = os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
         kimi = antigravity = dsh = None
         require_claude_session = True
-    elif identity_source == "codex":
+    elif identity_source in ("codex", "antigravity"):
+        # Dedicated launch modes isolate their source.
         # Native Codex: identity comes only from the thread ID supplied with
         # each tool call. Calls without one fail in invoke.
         claude = address = token = None
@@ -757,7 +798,7 @@ async def serve(
         address = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_SOCKET")
         token = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
         kimi = None if zcode else kimi_session()
-        antigravity = None if zcode else antigravity_session()
+        antigravity = None  # Validate at tool call time to return actionable errors.
         dsh = None if zcode else dsh_session()
         require_claude_session = not zcode and bool(
             os.getenv("CLAUDECODE") or address or token
@@ -790,7 +831,7 @@ async def serve(
                 await holder
 
 
-IDENTITY_SOURCES = ("standalone", "claude-code", "codex")
+IDENTITY_SOURCES = ("standalone", "claude-code", "codex", "antigravity")
 
 
 def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
@@ -810,7 +851,7 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
             help=(
                 "Declare where this process's harness identity comes from: "
                 "'standalone' for scripted peers, which ignores inherited harness "
-                "environment and skips native wake attachment; 'claude-code' or "
+                "environment and skips native wake attachment; 'antigravity', 'claude-code' or "
                 "'codex' for native harness sessions, which fail clearly when the "
                 "identity is missing instead of falling back to another source. "
                 "Omit to keep the existing autodetection behavior."

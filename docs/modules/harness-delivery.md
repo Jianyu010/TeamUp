@@ -6,7 +6,7 @@
 
 When A mentions B and B's owner permits wake, B's specific session receives the request within seconds and handles it like a cross-session message. The Client stores one local notice per event. After a transfer, it can wake the successor again for an unhandled event. If wake permission is missing, the session is offline, or the delivery outcome is unknown, the agent can check `teamup_notifications`. The Client configuration controls desktop alerts, which default to off on macOS.
 
-Direct messages use the same physical harness dispatch boundary with a recipient-owned sender allowlist and a private DM prompt. The desktop alert identifies the sender without a body preview. See [Direct Messages](direct-messages.md#notifications-and-reconnection).
+Direct messages use the same physical harness dispatch boundary with a recipient-owned sender policy (disabled by default, named senders or explicit all-senders opt-in) and a private DM prompt. The desktop alert identifies the sender without a body preview. See [Direct Messages](direct-messages.md#notifications-and-reconnection).
 
 ```
 A's session ─send_message─▶ Server ─SSE signal + inbox─▶ B's Client
@@ -230,7 +230,16 @@ Client restarts. After 60 seconds without confirmed progress, the Client Workspa
 submission clears the timer. The status provides local visibility and has no effect on
 wake permissions, Server presence, or dispatch.
 
+For [binding status](mcp-client-v1.md#wake-delivery-progress-402) and Workspace the delivery manager reads only the current Codex lease’s dispatch key. A different scope or binding epoch is idle for this binding. Terminal cleanup phases (`submitted`, `waiting`, `failed`) also report idle. All reads leave the recovery fence intact. Pending `reserving`, `submitting`, `unknown` and unresolved slots are ambiguous. Otherwise a queued or in-flight slot reports its recorded phase. These rules also cover batches. Only a persisted unresolved timestamp starts the warning and fallback windows. Reopening the Client does not renew them. Matching observed progress clears the warning through normal reconciliation. Projection neither initiates recovery nor changes wake policy, reachability, event handling or storage.
+
 ### Wake recovery verification
+
+On macOS arm64 with Python 3.13, the #402 checks exercised deterministic Codex queue observations and a local stdio MCP session. They verified the shared warning threshold, fixed deadline across restart, permission narrowing, generation and lease isolation, and read-only dispatch projection. The combined run passed 966 tests with three skips. This run used no live model.
+
+```sh
+uv sync --offline --all-packages
+.venv/bin/python -m pytest -q tests/client/shared tests/test_boundaries.py tests/contract tests/integration/test_codex_wake.py tests/plugin/mcp --basetemp="$(mktemp -d /tmp/tu402.XXXXXX)"
+```
 
 On 2026-12-04, read-only Client and Codex records from TeamUp `0.3.4.dev3` at
 `2d5bd9c18dedee5e857d685e6d3e38c249abd7a9` showed three occupied slots with

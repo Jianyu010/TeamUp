@@ -221,9 +221,9 @@ class Run:
             message["dm_id"] not in prompt
             or message["sender_member_id"] not in prompt
             or not re.search(rf"\bmsg-{message['message_id']}\b", prompt)
-            or message["text"] not in prompt
+            or message["text"] in prompt or "teamup_read_dm" not in prompt
         ):
-            raise Failure(f"{name}'s wake prompt did not contain the DM references and body")
+            raise Failure(f"{name}'s wake prompt violated the reference-only DM contract")
         return prompt
 
     async def drain(self, done, watch=None, settle: float = 4.0) -> None:

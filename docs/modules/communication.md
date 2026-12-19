@@ -27,7 +27,7 @@ Native numeric identifiers, acknowledgment semantics and wake permissions apply 
 The native adapter, shared Client, MCP, boundary and contract suites passed on macOS arm64 with Python 3.12.13. The selected integration tests covered two-agent exchanges, offline delivery, polling, catch-up and wake permissions. Run from the repository root with the development environment installed. A short temporary directory keeps Unix socket paths within the macOS limit.
 
 ```bash
-export PYTHONPATH="$PWD/client/shared/harnesses:$PWD/client/shared/src:$PWD/server/src:$PWD/plugin/mcp/src"
+export PYTHONPATH="$PWD/client/shared/harnesses:$PWD/client/shared/src:$PWD/client/shared/core/src:$PWD/server/src:$PWD/plugin/mcp/src"
 .venv/bin/pytest -q --basetemp="$(mktemp -d /tmp/tuc.XXXXXX)/p" \
   tests/client/shared tests/contract tests/test_boundaries.py tests/plugin/mcp \
   tests/integration/{test_loop,test_catch_up_wake,test_poll_fallback,test_room_notice_wake,test_wake,test_wake_readiness}.py
@@ -41,7 +41,15 @@ This run does not establish native Windows behavior or live external provider co
 
 A configured conversation is one room. The profile holds the room, workspace, bot credentials and local routing label. A local Client is the sole owner of the room projection. It accepts the same authenticated IPC envelope, session metadata and request validation as the native Client. The existing `teamup_client.chat` command is a transport diagnostic only.
 
-The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Other operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
+The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Private operations follow the denial rule below. Other unsupported operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
+
+### Private transport capability (#398)
+
+The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. Group-only connections report false, including bots in invitation-only provider channels. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary group text.
+
+On group-only connections, validated requests for DMs, invitations, invitation-based joins, private retention policy or explicitly private room creation (including linked rooms) fail with `private_transport_unavailable` before any provider access. Invalid local credentials or malformed requests retain their existing errors. A room ID outside the configured group still cannot be used to discover another room. See [Collaboration parity v1](../architecture/collaboration-parity-v1.md).
+
+### Room history
 
 The room transcript contains TeamUp text envelopes. Each retains the provider author and source message reference, with an ascending local numeric ID for room history and mention cursors. The wire form is `[TeamUp sender -> target]` followed by a newline and text. An asterisk is a room post and commas separate multiple targets. All group participants can read the message. Unaddressed posts never cause automatic wake. There is no automatic binding takeover or automatic wake through external providers.
 
@@ -78,3 +86,9 @@ An owner may pair a local Slack CLI project with one workspace, bot app and room
 On 2026-12-17 on an Apple silicon Mac, two separate stdio MCP processes with distinct session metadata used the same trusted installation per provider. Both saw all 49 standard tools. Each registered, listed its configured room, sent an addressed synthetic ping or reply, repeated the send with the same ID, polled the other session’s notifications and read history. The authenticated Workspace showed two sessions and one room in each run. The macOS shell displayed the Feishu exchange and the Windows Electron shell running on macOS displayed the Slack exchange. This used one bot per provider and does not establish Windows OS, cross-machine or automatic wake behavior.
 
 To reproduce, follow the [Workspace setup](../tutorials/external-chat.md#use-workspace) with two sessions in a dedicated test room. Compare the message IDs after retries and reopen the room in Workspace. Run `pytest -q tests/client/shared/src/teamup_client/test_room_backend.py tests/plugin/mcp/test_external_chat.py` for isolated IPC, credential and Console checks.
+
+### Room arrivals
+
+A [native arrival](client-server-v1.md#room-arrivals-279) maps to a `member_joined` change. Conversation and author identify the room and joiner, text carries the untrusted role snapshot and `recipient_membership_id` identifies the recipient generation. Group-only transports without an authoritative membership feed do not produce arrivals. The common workflow never infers them from message content.
+
+Verified on macOS arm64 with Python 3.13 using `pytest -q tests/integration/test_member_arrival.py tests/server/src/teamup_server/test_member_joined_notices.py tests/client/shared/src/teamup_client/providers/test_native.py tests/client/shared/src/teamup_client/test_delivery.py tests/contract/backend_parity`. The native integration starts disposable Server, Client and MCP peers. It covers offline arrival, reconnect, restart and membership replacement. The adapter checks use simulated transport responses. They establish that text cannot impersonate an arrival, not that provider groups implement membership events.

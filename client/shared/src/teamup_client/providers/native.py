@@ -1,5 +1,6 @@
 """TeamUp Server mapping for room sends, inbox delivery and live signals."""
 
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -84,6 +85,18 @@ def _change(event: dict, after: int) -> Change[int]:
     ):
         raise unavailable()
     kind = event.get("kind")
+    if kind == "member_joined":
+        generation = event.get("recipient_membership_id")
+        if not (
+            is_uuid(event.get("room_id")) and is_uuid(event.get("member_id"))
+            and is_string(event.get("role_description"), limit=200)
+            and isinstance(generation, str) and re.fullmatch("[a-f0-9]{32}", generation)
+        ):
+            raise unavailable()
+        return Change(
+            event["event_id"], kind, event["room_id"], author=event["member_id"],
+            text=event["role_description"], recipient_membership_id=generation,
+        )
     if kind == "room_left":
         if not is_uuid(event.get("room_id")):
             raise unavailable()
@@ -120,7 +133,7 @@ class NativeInbox(ChangeReader[int, int], Acknowledgments[int]):
     def __init__(self, request: Request, token: str):
         self._request = request
         self._token = token
-        self._kinds = "message,mention,dm,room_left"
+        self._kinds = "message,mention,dm,room_left,member_joined"
 
     async def read_changes(self, checkpoint: int | None) -> Page[int, int]:
         after = checkpoint or 0
@@ -135,10 +148,10 @@ class NativeInbox(ChangeReader[int, int], Acknowledgments[int]):
                 break
             except ClientError as exc:
                 if exc.code != "invalid_request" or not self._kinds.endswith(
-                    ",room_left"
+                    (",member_joined", ",room_left")
                 ):
                     raise
-                self._kinds = "message,mention,dm"
+                self._kinds = self._kinds.rsplit(",", 1)[0]
         events = page.get("events")
         if not isinstance(events, list) or len(events) > _LIMIT:
             raise unavailable()

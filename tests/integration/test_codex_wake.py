@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import secrets
 import sqlite3
@@ -27,6 +26,8 @@ from test_loop import (
     wait_for,
 )
 from test_wake import InstallDeveloper, complete_denied, until
+
+from tests._source import MCP_PYTHONPATH
 
 FAKE_CODEX = """\
 import json, sys
@@ -81,7 +82,7 @@ class CodexDeveloper(InstallDeveloper):
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
             env={
-                "PYTHONPATH": os.pathsep.join((str(ROOT / "plugin/mcp/src"), str(ROOT / "client/shared/src"), str(ROOT / "client/shared/harnesses"))),
+                "PYTHONPATH": MCP_PYTHONPATH,
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.install_key,
             },
@@ -268,7 +269,7 @@ async def run_codex_wake(root, port):
             one = await mention(reviewer, "ping-1", "Please review PR 15")
             await until(lambda: b.harness_states().get(one["message_id"]) == {"in_flight"})
             first_page = await call(codex_mcp, first, "notifications")
-            assert any(n["message_id"] == one["message_id"] for n in first_page["notifications"])
+            assert any(n.get("message_id") == one["message_id"] for n in first_page["notifications"])
             await ipc_call(
                 b.socket_path, b.install_key, "turn_settled", {"outcome": "completed"},
                 session={"kind": "codex", "id": first},
@@ -291,7 +292,7 @@ async def run_codex_wake(root, port):
             for thread in (first, second):
                 notices = await call(codex_mcp, thread, "notifications")
                 received = [
-                    n for n in notices["notifications"] if n["message_id"] == two["message_id"]
+                    n for n in notices["notifications"] if n.get("message_id") == two["message_id"]
                 ]
                 assert len(received) == 1
                 assert set(received[0]) == {"event_id", "room_id", "message_id", "sender_member_id"}
@@ -471,6 +472,10 @@ async def run_codex_wake_across_restart(root, port):
                         name="Codex worker",
                         description="Handles tasks after restarts.",
                     )
+                    status = await call(codex_mcp, thread, "binding_status")
+                    assert status["wake_delivery"] == {
+                        "state": "idle", "unconfirmed": False, "poll": None,
+                    }
                     await call(codex_mcp, thread, "join_room", room_id=room_id)
                     await call(codex_mcp, thread, "get_board", room_id=room_id)
                     await call(codex_mcp, thread, "ack_board", room_id=room_id, version=1)
@@ -583,7 +588,7 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
                         assert sent["thread"] == thread
                         prompt = sent["entry"]["input"][0]["text"]
                         assert prompt.startswith("[TeamUp DM")
-                        assert first["text"] in prompt and dm_id in prompt
+                        assert first["text"] not in prompt and dm_id in prompt and "teamup_read_dm" in prompt
                         assert f"msg-{one['message_id']}" in prompt
 
                         # Desktop can record the correlated prompt with one extra final LF.

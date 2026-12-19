@@ -252,7 +252,13 @@ class Coordinator:
             self.delivery.remember_members(session.scope, [profile])
             return profile
         if method == "binding_status":
-            return await self.bindings.binding_status(session, self.lifecycle.sync_retirement)
+            status = await self.bindings.binding_status(session, self.lifecycle.sync_retirement)
+            # Stay in the same synchronous turn as the verified binding snapshot.
+            delivery = (
+                self.delivery.wake_delivery(session.identity, status["wake_readiness"])
+                if status["state"] == "bound" else None
+            )
+            return {**status, "secure_private": True, "wake_delivery": delivery}
         if method == "connect_binding":
             return await self.bindings.connect_binding(session, sync_retirement=self.lifecycle.sync_retirement, **params)
         if method == "release_binding":
@@ -272,16 +278,23 @@ class Coordinator:
                 await self.delivery.complete_mentions(session, event_ids)
             await self.delivery.sync_notifications(session)
             self.bindings.require_binding(session, revision)
+            arrivals = await self.delivery.readable_arrivals(session)
+            self.bindings.require_binding(session, revision)
             self.bindings.note_poll(session)
             codex_thread = (
                 session_ref["id"] if session_ref is not None and session_ref["kind"] == "codex" else None
             )
             return self.delivery.read_notifications(
                 session, params.get("after", 0), params.get("limit", 50), codex_thread=codex_thread,
-                rooms=self.bindings.poll_rooms(session),
+                rooms=self.bindings.poll_rooms(session), arrivals=arrivals,
             )
         if method == "mention_status":
-            return self.delivery.unread_status(session.scope)
+            arrivals = await self.delivery.readable_arrivals(session, unread_only=True)
+            self.bindings.require_binding(session, revision)
+            allowed_rooms = self.bindings.poll_rooms(session)
+            if allowed_rooms is not None:
+                arrivals = {pair for pair in arrivals if pair[0].lower() in allowed_rooms}
+            return self.delivery.unread_status(session.scope, arrivals)
         if method == "turn_settled":
             self.delivery.note_session_activity(session, method, params)
             return {"accepted": True}
@@ -374,7 +387,10 @@ class Coordinator:
         if operation is None or not valid_params(operation, params):
             raise ClientError("invalid_request", "Invalid owner method or parameters")
         if method == "sessions":
-            return {"sessions": self.lifecycle.session_report()}
+            report = {"sessions": self.lifecycle.session_report()}
+            if warning := self.bindings.launcher_warning():
+                report["launcher_warning"] = warning
+            return report
         identity = (params["harness_instance_id"], params["session_key"])
         if retired := self.bindings.retired.get(identity):
             if method == "retire_session" and self.lifecycle.visible_retired(retired):
@@ -402,7 +418,9 @@ class Coordinator:
                 owner_override=params.get("owner_override", False),
             )
         if method == "set_dm_wake":
-            return self.bindings.set_dm_wake_permissions(session, params["senders"])
+            return self.bindings.set_dm_wake_permissions(
+                session, params["senders"], all_senders=params.get("all_senders", False)
+            )
         return self.bindings.set_wake_permissions(identity, params["rooms"], params["senders"])
 
     async def _session_action(self, identity, room_id, membership_id=None):
@@ -564,6 +582,15 @@ class Coordinator:
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
         return self.bindings.console_sessions()
+
+    def console_secure_private(self, session_id: str) -> bool:
+        """The private path that `binding_status.secure_private` reports for a Console session.
+
+        This Coordinator answers `secure_private: True` only for the native
+        sessions it currently serves; anything else, including a session it no
+        longer serves, has no confirmed private path for a Console read.
+        """
+        return any(session.id == session_id for session in self.bindings.console_sessions())
 
     def console_wake_unconfirmed(self, session_id: str) -> bool:
         session = self.bindings.console_session(session_id)

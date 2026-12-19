@@ -23,7 +23,7 @@ def test_workspace_session_renewal(tmp_path, monkeypatch, scenario):
         elapsed = 0
         online = True
         plain_login_opted_in = []
-        monkeypatch.setattr("teamup_server.collaboration.time", lambda: now)
+        monkeypatch.setattr("teamup_core.collaboration.time", lambda: now)
         monkeypatch.setattr("teamup_client._upstream.monotonic", lambda: elapsed)
         db = tmp_path / "teamup.db"
         password = "Workspace test password"

@@ -1,15 +1,18 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from hashlib import sha256
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from teamup_server.collaboration import Collaboration
 from test_contract import (
+    KEYS,
     api,
     assert_utc_timestamp,
     auth,
@@ -58,6 +61,92 @@ def dm_events(client, label, kinds="message,mention,dm"):
     response = get(client, label, f"/inbox{query}")
     assert response.status_code == 200
     return response.json()["events"]
+
+
+_INDEX_FIELDS = {
+    "dm_id",
+    "peer_member_id",
+    "retained_message_count",
+    "latest_message_id",
+    "latest_message_at",
+    "expired_through_message_id",
+}
+
+# Reading the index may not touch a conversation, a message, a delivery, a
+# notice, an allocated ID or any Board receipt.
+_INDEX_TABLES = (
+    "dms",
+    "messages",
+    "inbox_events",
+    "room_control_notices",
+    "id_counters",
+    "room_members",
+    "rooms",
+)
+
+
+def dm_index(client, label, query=""):
+    return get(client, label, f"/dms{query}")
+
+
+def stored_state(db_path):
+    with closing(sqlite3.connect(db_path)) as connection:
+        return {
+            table: connection.execute(f"SELECT * FROM {table}").fetchall()
+            for table in _INDEX_TABLES
+        }
+
+
+def committed_index(db_path, member_id):
+    """The index one participant must see, computed from the committed rows."""
+    with closing(sqlite3.connect(db_path)) as connection:
+        conversations = connection.execute(
+            "SELECT dm_id, member_low, member_high, expired_through_message_id FROM dms"
+        ).fetchall()
+        messages = connection.execute(
+            "SELECT dm_id, message_id, created_at FROM messages WHERE dm_id IS NOT NULL"
+        ).fetchall()
+    retained: dict[str, list[tuple[int, str | None]]] = {}
+    for dm_id, message_id, created_at in messages:
+        retained.setdefault(dm_id, []).append((message_id, created_at))
+    index = {}
+    for dm_id, member_low, member_high, watermark in conversations:
+        if member_id not in (member_low, member_high):
+            continue
+        rows = sorted(retained.get(dm_id, []))
+        index[dm_id] = {
+            "dm_id": dm_id,
+            "peer_member_id": member_high if member_low == member_id else member_low,
+            "retained_message_count": len(rows),
+            "latest_message_id": rows[-1][0] if rows else None,
+            "latest_message_at": rows[-1][1] if rows else None,
+            "expired_through_message_id": watermark,
+        }
+    return index
+
+
+class HeldIndexRead(Collaboration):
+    """A test double that keeps one index read transaction open until released.
+
+    The index must never hold the write lock, so a cleanup batch has to commit
+    while a page read is still open. The double signals once the read body has
+    run inside its transaction and then waits, which lets the test time the
+    competing cleanup write against a read that is provably still open.
+    """
+
+    def __init__(self, db_path, keys):
+        self.inside = Event()
+        self.release = Event()
+        self.hold = False
+        super().__init__(db_path, keys)
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        with super()._transaction(write=write) as connection:
+            yield connection
+            if self.hold and not write:
+                self.inside.set()
+                assert self.release.wait(timeout=30)
 
 
 def test_open_dm_is_idempotent_symmetric_and_stores_one_row(tmp_path):
@@ -489,6 +578,7 @@ def test_inbox_kinds_validate_subsets_and_keep_legacy_paging(tmp_path):
             "messages": [plain, at]
         }
 
+        assert dm_events(client, "target", kinds="message,mention,dm,member_joined") == events
         for kinds in (
             "",
             "dmx",
@@ -499,7 +589,7 @@ def test_inbox_kinds_validate_subsets_and_keep_legacy_paging(tmp_path):
             "message, dm",
             "DM",
             "message;mention",
-            "message,mention,dm,member_joined",
+            "message,mention,dm,invalid_kind",
         ):
             error(
                 get(client, "target", f"/inbox?kinds={quote(kinds)}"),
@@ -763,3 +853,559 @@ def test_v3_upgrade_keeps_room_state_and_shares_allocators_with_dm(tmp_path):
         assert get(client, "late", f"{room_path}/messages").json() == {
             "messages": [*history, room_next.json()]
         }
+
+
+def test_dm_index_lists_only_the_callers_own_conversations(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client)
+        assert enroll(client, "outsider").status_code == 200
+        sender = member(client, "sender")
+        target = member(client, "target")
+        reader = member(client, "reader")
+
+        first = open_dm(client, "sender", target).json()["dm_id"]
+        second = open_dm(client, "target", reader).json()["dm_id"]
+        sent = dm_send(client, "sender", first, "dm-1", "first private").json()
+        reply = dm_send(client, "target", first, "dm-2", "second private").json()
+        assert sent["message_id"] < reply["message_id"]
+        before = stored_state(db_path)
+
+        listed = dm_index(client, "sender")
+        assert listed.status_code == 200, listed.text
+        assert listed.headers["cache-control"] == "no-store"
+        assert listed.json() == {
+            "dms": [
+                {
+                    "dm_id": first,
+                    "peer_member_id": target,
+                    "retained_message_count": 2,
+                    "latest_message_id": reply["message_id"],
+                    "latest_message_at": reply["created_at"],
+                    "expired_through_message_id": None,
+                }
+            ],
+            "next_after": None,
+        }
+        assert_utc_timestamp(reply["created_at"])
+
+        by_dm = {
+            entry["dm_id"]: entry
+            for entry in dm_index(client, "target", "?limit=100").json()["dms"]
+        }
+        assert set(by_dm) == {first, second}
+        assert by_dm[first] == {
+            "dm_id": first,
+            "peer_member_id": sender,
+            "retained_message_count": 2,
+            "latest_message_id": reply["message_id"],
+            "latest_message_at": reply["created_at"],
+            "expired_through_message_id": None,
+        }
+        assert by_dm[second] == {
+            "dm_id": second,
+            "peer_member_id": reader,
+            "retained_message_count": 0,
+            "latest_message_id": None,
+            "latest_message_at": None,
+            "expired_through_message_id": None,
+        }
+        assert [
+            entry["dm_id"] for entry in dm_index(client, "reader").json()["dms"]
+        ] == [second]
+
+        # A member with no conversation gets an empty list, never a 404.
+        empty = dm_index(client, "outsider")
+        assert empty.status_code == 200, empty.text
+        assert empty.headers["cache-control"] == "no-store"
+        assert empty.json() == {"dms": [], "next_after": None}
+
+        # A third member, a random conversation and a foreign cursor are one 404.
+        foreign = dm_index(client, "reader", f"?after={first}")
+        unknown = dm_index(client, "reader", f"?after={uuid4()}")
+        error(foreign, 404, "not_found")
+        error(unknown, 404, "not_found")
+        assert foreign.json() == unknown.json()
+        blocked = dm_read(client, "reader", first)
+        missing = dm_read(client, "reader", str(uuid4()))
+        error(blocked, 404, "not_found")
+        error(missing, 404, "not_found")
+        assert blocked.json() == missing.json() == foreign.json()
+        # A participant cannot page from a conversation it does not own either.
+        own_foreign = dm_index(client, "sender", f"?after={second}")
+        own_unknown = dm_index(client, "sender", f"?after={uuid4()}")
+        error(own_foreign, 404, "not_found")
+        error(own_unknown, 404, "not_found")
+        assert own_foreign.json() == own_unknown.json() == foreign.json()
+
+        # A request body is rejected and an anonymous caller is unauthorized.
+        error(
+            client.request(
+                "GET", "/v1/dms", headers=auth(credential("sender")), content=b"{}"
+            ),
+            422,
+            "invalid_request",
+        )
+        error(client.get("/v1/dms"), 401, "unauthorized")
+
+        # The reads created no conversation, message, event, notice or receipt.
+        assert stored_state(db_path) == before
+        with closing(sqlite3.connect(db_path)) as connection:
+            pairs = connection.execute(
+                "SELECT member_low, member_high FROM dms"
+            ).fetchall()
+        assert sorted(pairs) == sorted(
+            [
+                (min(sender, target), max(sender, target)),
+                (min(target, reader), max(target, reader)),
+            ]
+        )
+
+
+def test_dm_index_validates_the_cursor_and_the_limit(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client, labels=("sender", "target"))
+        target = member(client, "target")
+        dm_id = open_dm(client, "sender", target).json()["dm_id"]
+        entry = {
+            "dm_id": dm_id,
+            "peer_member_id": target,
+            "retained_message_count": 0,
+            "latest_message_id": None,
+            "latest_message_at": None,
+            "expired_through_message_id": None,
+        }
+
+        for query in (
+            "?after=not-a-uuid",
+            f"?after={dm_id[:-1]}",
+            "?after=0",
+            "?limit=0",
+            "?limit=101",
+            "?limit=-1",
+            "?limit=abc",
+        ):
+            error(dm_index(client, "sender", query), 422, "invalid_request")
+
+        # Callers omit absent parameters; the cursor is an exclusive lower bound
+        # and the existing UUID validator normalizes the hyphenated form.
+        assert dm_index(client, "sender").json() == {"dms": [entry], "next_after": None}
+        assert dm_index(client, "sender", "?limit=1").json() == {
+            "dms": [entry],
+            "next_after": None,
+        }
+        assert dm_index(client, "sender", f"?after={dm_id}").json() == {
+            "dms": [],
+            "next_after": None,
+        }
+        assert dm_index(client, "sender", f"?after={dm_id.upper()}").json() == {
+            "dms": [],
+            "next_after": None,
+        }
+
+
+def test_dm_index_pages_without_gaps_or_duplicates_and_reauthorizes_each_page(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client)
+        peers = []
+        for number in range(101):
+            label = f"peer-{number:03d}"
+            assert enroll(client, label, owner="bob").status_code == 200
+            peers.append(member(client, label))
+        opened = [open_dm(client, "sender", peer).json()["dm_id"] for peer in peers]
+        assert len(set(opened)) == 101
+        ordered = sorted(opened)
+
+        # The default page holds 50 conversations and the maximum holds 100.
+        default_page = dm_index(client, "sender")
+        assert default_page.status_code == 200, default_page.text
+        assert [entry["dm_id"] for entry in default_page.json()["dms"]] == ordered[:50]
+        assert default_page.json()["next_after"] == ordered[49]
+        largest = dm_index(client, "sender", "?limit=100").json()
+        assert [entry["dm_id"] for entry in largest["dms"]] == ordered[:100]
+        assert largest["next_after"] == ordered[99]
+        error(dm_index(client, "sender", "?limit=101"), 422, "invalid_request")
+        error(dm_index(client, "sender", "?limit=0"), 422, "invalid_request")
+
+        walked, cursor = [], None
+        while True:
+            query = "?limit=25" if cursor is None else f"?after={cursor}&limit=25"
+            page = dm_index(client, "sender", query)
+            assert page.status_code == 200, page.text
+            body = page.json()
+            ids = [entry["dm_id"] for entry in body["dms"]]
+            assert ids == sorted(ids)
+            for entry in body["dms"]:
+                assert set(entry) == _INDEX_FIELDS
+                assert entry["peer_member_id"] in peers
+                assert entry["retained_message_count"] == 0
+                assert entry["latest_message_id"] is None
+                assert entry["latest_message_at"] is None
+                assert entry["expired_through_message_id"] is None
+            if cursor is not None:
+                # Every page re-runs the participation check for its own cursor.
+                error(dm_index(client, "reader", query), 404, "not_found")
+            walked.extend(ids)
+            if body["next_after"] is None:
+                break
+            assert body["next_after"] == ids[-1]
+            cursor = body["next_after"]
+        assert walked == ordered
+        assert len(set(walked)) == len(walked)
+
+
+def test_dm_index_fails_closed_when_the_caller_loses_access(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client)
+        reader = member(client, "reader")
+        first = open_dm(client, "sender", member(client, "target")).json()["dm_id"]
+        other = open_dm(client, "sender", reader).json()["dm_id"]
+        kept = dm_send(client, "sender", first, "dm-1", "kept private").json()
+
+        # A retired caller loses the index, its own cursor and the direct read.
+        assert post(client, "reader", "/members/me/retire").status_code == 200
+        error(dm_index(client, "reader"), 401, "unauthorized")
+        error(dm_index(client, "reader", f"?after={other}"), 401, "unauthorized")
+        error(dm_read(client, "reader", other), 401, "unauthorized")
+
+        # A retired or disabled peer never hides the stored conversation.
+        admin(db_path, "disable", "bob")
+        error(dm_index(client, "target"), 401, "unauthorized")
+        still = {
+            entry["dm_id"]: entry
+            for entry in dm_index(client, "sender", "?limit=100").json()["dms"]
+        }
+        assert set(still) == {first, other}
+        assert still[first]["retained_message_count"] == 1
+        assert still[first]["latest_message_id"] == kept["message_id"]
+        assert still[first]["latest_message_at"] == kept["created_at"]
+        assert still[other]["peer_member_id"] == reader
+
+        # A disabled account fails closed for the same cursor and a direct read.
+        admin(db_path, "disable", "alice")
+        error(dm_index(client, "sender"), 401, "unauthorized")
+        error(dm_index(client, "sender", f"?after={first}"), 401, "unauthorized")
+        error(dm_read(client, "sender", first), 401, "unauthorized")
+
+
+def test_dm_index_reports_retained_rows_and_legacy_watermarks(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client)
+        sender = member(client, "sender")
+        peers = {}
+        for label in ("target", "reader", "outsider", "fourth", "fifth"):
+            if label not in ("target", "reader"):
+                assert enroll(client, label, owner="bob").status_code == 200
+            peers[label] = member(client, label)
+        expired = open_dm(client, "sender", peers["target"]).json()["dm_id"]
+        partly = open_dm(client, "sender", peers["reader"]).json()["dm_id"]
+        gone = open_dm(client, "sender", peers["outsider"]).json()["dm_id"]
+        untouched = open_dm(client, "sender", peers["fourth"]).json()["dm_id"]
+        silent = open_dm(client, "sender", peers["fifth"]).json()["dm_id"]
+
+        old = dm_send(client, "sender", expired, "old", "expired private").json()
+        kept = dm_send(client, "target", expired, "kept", "retained private").json()
+        dropped = dm_send(client, "sender", partly, "dropped", "dropped private").json()
+        survivor = dm_send(client, "reader", partly, "survivor", "kept too").json()
+        only = dm_send(client, "sender", gone, "only", "only private").json()
+        fresh = dm_send(client, "sender", untouched, "fresh", "never expired").json()
+        stored_ids = [
+            message["message_id"]
+            for message in (old, kept, dropped, survivor, only, fresh)
+        ]
+        legacy_id = max(stored_ids) + 1
+
+    # A legacy retention state: the expired rows are gone, each watermark
+    # records the highest deleted ID, and one retained row has no timestamp.
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        expired_ids = (old["message_id"], dropped["message_id"], only["message_id"])
+        connection.execute(
+            f"DELETE FROM inbox_events WHERE message_id IN ({','.join('?' * 3)})",
+            expired_ids,
+        )
+        connection.execute(
+            f"DELETE FROM messages WHERE message_id IN ({','.join('?' * 3)})",
+            expired_ids,
+        )
+        connection.executemany(
+            "UPDATE dms SET expired_through_message_id = ? WHERE dm_id = ?",
+            [
+                (old["message_id"], expired),
+                (dropped["message_id"], partly),
+                (only["message_id"], gone),
+            ],
+        )
+        connection.execute(
+            """
+            INSERT INTO messages (
+                message_id, room_id, dm_id, sender_member_id, client_message_id,
+                text, mention_member_id, created_at
+            ) VALUES (?, NULL, ?, ?, 'legacy-null', 'no timestamp', NULL, NULL)
+            """,
+            (legacy_id, expired, sender),
+        )
+        connection.execute(
+            "UPDATE id_counters SET last_id = ? WHERE counter = 'message_id'",
+            (legacy_id,),
+        )
+
+    with api(db_path) as client:
+        listed = {
+            entry["dm_id"]: entry
+            for entry in dm_index(client, "sender", "?limit=100").json()["dms"]
+        }
+        assert listed == {
+            expired: {
+                "dm_id": expired,
+                "peer_member_id": peers["target"],
+                "retained_message_count": 2,
+                "latest_message_id": legacy_id,
+                "latest_message_at": None,
+                "expired_through_message_id": old["message_id"],
+            },
+            partly: {
+                "dm_id": partly,
+                "peer_member_id": peers["reader"],
+                "retained_message_count": 1,
+                "latest_message_id": survivor["message_id"],
+                "latest_message_at": survivor["created_at"],
+                "expired_through_message_id": dropped["message_id"],
+            },
+            gone: {
+                "dm_id": gone,
+                "peer_member_id": peers["outsider"],
+                "retained_message_count": 0,
+                "latest_message_id": None,
+                "latest_message_at": None,
+                "expired_through_message_id": only["message_id"],
+            },
+            untouched: {
+                "dm_id": untouched,
+                "peer_member_id": peers["fourth"],
+                "retained_message_count": 1,
+                "latest_message_id": fresh["message_id"],
+                "latest_message_at": fresh["created_at"],
+                "expired_through_message_id": None,
+            },
+            silent: {
+                "dm_id": silent,
+                "peer_member_id": peers["fifth"],
+                "retained_message_count": 0,
+                "latest_message_id": None,
+                "latest_message_at": None,
+                "expired_through_message_id": None,
+            },
+        }
+        page = dm_index(client, "sender").json()["dms"]
+        assert [entry["dm_id"] for entry in page] == sorted(listed)
+        # The entry describes retained rows only, exactly like the direct read.
+        history = dm_read(client, "sender", expired).json()
+        assert [message["message_id"] for message in history["messages"]] == [
+            kept["message_id"],
+            legacy_id,
+        ]
+        assert history["expired_through_message_id"] == old["message_id"]
+        assert history["messages"][-1]["created_at"] is None
+        assert dm_read(client, "sender", gone).json() == {
+            "messages": [],
+            "expired_through_message_id": only["message_id"],
+            "history_truncated": True,
+        }
+        assert listed == committed_index(db_path, sender)
+
+
+def test_dm_index_stays_consistent_while_sends_opens_and_cleanup_interleave(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client)
+        sender = member(client, "sender")
+        target = member(client, "target")
+        reader = member(client, "reader")
+        extra = []
+        for number in range(4):
+            label = f"peer-{number}"
+            assert enroll(client, label, owner="bob").status_code == 200
+            extra.append(member(client, label))
+        main_dm = open_dm(client, "sender", target).json()["dm_id"]
+        side_dm = open_dm(client, "sender", reader).json()["dm_id"]
+        aged = [
+            dm_send(client, "sender", main_dm, "aged-main", "aged private").json(),
+            dm_send(client, "target", main_dm, "aged-reply", "aged reply").json(),
+            dm_send(client, "sender", side_dm, "aged-side", "aged side").json(),
+        ]
+    # Only the aged rows are due, so the cleanup batch deletes exactly those.
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute(
+            "UPDATE messages SET created_at = '2020-01-01T00:00:00Z' "
+            "WHERE dm_id IS NOT NULL"
+        )
+    cutoff = datetime(2020, 1, 2, tzinfo=UTC)
+
+    with api(db_path) as client:
+        cleaner = Collaboration(db_path, KEYS)
+        failures = []
+
+        def send_live():
+            sent_ids = []
+            for number in range(12):
+                response = dm_send(
+                    client, "sender", main_dm, f"live-{number}", f"live {number}"
+                )
+                if response.status_code != 200:
+                    failures.append(response.text)
+                    continue
+                sent_ids.append(response.json()["message_id"])
+            return sent_ids
+
+        def open_live():
+            opened = []
+            for peer in extra:
+                response = open_dm(client, "sender", peer)
+                if response.status_code != 200:
+                    failures.append(response.text)
+                    continue
+                opened.append(response.json()["dm_id"])
+            return opened
+
+        def clean():
+            deleted = 0
+            for _ in range(8):
+                count, more = cleaner.expire_due_dms(cutoff)
+                deleted += count
+                if not more:
+                    break
+            return deleted
+
+        def page():
+            for _ in range(6):
+                cursor, walked = None, []
+                while True:
+                    query = "?limit=2" if cursor is None else f"?after={cursor}&limit=2"
+                    response = dm_index(client, "sender", query)
+                    assert response.status_code == 200, response.text
+                    body = response.json()
+                    ids = [entry["dm_id"] for entry in body["dms"]]
+                    assert ids == sorted(ids)
+                    assert len(set(ids)) == len(ids)
+                    for entry in body["dms"]:
+                        assert set(entry) == _INDEX_FIELDS
+                        latest = entry["latest_message_id"]
+                        watermark = entry["expired_through_message_id"]
+                        if entry["retained_message_count"] == 0:
+                            assert latest is None
+                            assert entry["latest_message_at"] is None
+                        else:
+                            assert latest is not None
+                            assert entry["latest_message_at"] is not None
+                        if latest is not None and watermark is not None:
+                            assert latest > watermark
+                    walked.extend(ids)
+                    if body["next_after"] is None:
+                        break
+                    assert body["next_after"] == ids[-1]
+                    cursor = body["next_after"]
+                assert walked == sorted(set(walked))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [
+                pool.submit(send_live),
+                pool.submit(open_live),
+                pool.submit(clean),
+                pool.submit(page),
+            ]
+            sent_ids, opened, deleted, _ = [
+                future.result(timeout=60) for future in futures
+            ]
+        assert failures == []
+        assert deleted == len(aged)
+        assert len(opened) == len(extra)
+
+    # After a restart the values match the committed rows.
+    with api(db_path) as client:
+        listed = {}
+        cursor = None
+        while True:
+            query = "?limit=100" if cursor is None else f"?after={cursor}&limit=100"
+            body = dm_index(client, "sender", query).json()
+            listed.update({entry["dm_id"]: entry for entry in body["dms"]})
+            if body["next_after"] is None:
+                break
+            cursor = body["next_after"]
+        assert set(listed) == {main_dm, side_dm, *opened}
+        assert listed == committed_index(db_path, sender)
+        assert listed[main_dm]["retained_message_count"] == len(sent_ids)
+        assert listed[main_dm]["latest_message_id"] == max(sent_ids)
+        assert listed[main_dm]["expired_through_message_id"] == max(
+            aged[0]["message_id"], aged[1]["message_id"]
+        )
+        assert listed[side_dm] == {
+            "dm_id": side_dm,
+            "peer_member_id": reader,
+            "retained_message_count": 0,
+            "latest_message_id": None,
+            "latest_message_at": None,
+            "expired_through_message_id": aged[2]["message_id"],
+        }
+
+
+def test_dm_index_reads_never_block_the_cleanup_write(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with api(db_path) as client:
+        enroll_team(client, labels=("sender", "target"))
+        sender = member(client, "sender")
+        target = member(client, "target")
+        dm_id = open_dm(client, "sender", target).json()["dm_id"]
+        aged = dm_send(client, "sender", dm_id, "aged", "aged private").json()
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute(
+            "UPDATE messages SET created_at = '2020-01-01T00:00:00Z' "
+            "WHERE dm_id IS NOT NULL"
+        )
+    cutoff = datetime(2020, 1, 2, tzinfo=UTC)
+
+    cleaner = Collaboration(db_path, KEYS)
+    holder = HeldIndexRead(db_path, KEYS)
+    holder.hold = True
+    page = {}
+
+    def read_page():
+        page["index"] = holder.list_dms(credential("sender"), None, 50)
+
+    reader = Thread(target=read_page, daemon=True)
+    reader.start()
+    assert holder.inside.wait(timeout=30)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # The cleanup write commits while the index read is still open.
+        assert pool.submit(cleaner.expire_due_dms, cutoff).result(timeout=30) == (
+            1,
+            False,
+        )
+    holder.release.set()
+    reader.join(timeout=30)
+    assert not reader.is_alive()
+    # The page keeps the snapshot it read and reports the pre-cleanup state.
+    assert page["index"] == {
+        "dms": [
+            {
+                "dm_id": dm_id,
+                "peer_member_id": target,
+                "retained_message_count": 1,
+                "latest_message_id": aged["message_id"],
+                "latest_message_at": "2020-01-01T00:00:00Z",
+                "expired_through_message_id": None,
+            }
+        ],
+        "next_after": None,
+    }
+    assert committed_index(db_path, sender)[dm_id] == {
+        "dm_id": dm_id,
+        "peer_member_id": target,
+        "retained_message_count": 0,
+        "latest_message_id": None,
+        "latest_message_at": None,
+        "expired_through_message_id": aged["message_id"],
+    }

@@ -6,6 +6,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
+    "teamup_core": ROOT / "client/shared/core/src/teamup_core",
     "teamup_server": ROOT / "server/src/teamup_server",
     "teamup_client": ROOT / "client/shared/src/teamup_client",
     "teamup_harnesses": ROOT / "client/shared/harnesses/teamup_harnesses",
@@ -29,6 +30,42 @@ def imports(path, package_root):
             yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
+def allowed_core_import(package, path, imported):
+    if package == "teamup_client":
+        relative = path.relative_to(PACKAGES[package])
+        return "providers" not in relative.parts and imported in {
+            "teamup_core.Collaboration", "teamup_core.CollaborationError",
+            "teamup_core.LivenessPolicy",
+        }
+    if package == "teamup_server" and path.parent == PACKAGES[package] and path.stem in {
+        "collaboration", "liveness", "ops_metrics", "reconciliation_ledger",
+    }:
+        facade = f"teamup_core.{path.stem}"
+        if imported == facade:
+            return True
+        name = imported.removeprefix(facade + ".")
+        return name != imported and name.isidentifier() and not name.startswith("_")
+    return False
+
+
+def test_native_facade_reexports_the_shared_authority():
+    from teamup_core import Collaboration, CollaborationError
+    from teamup_server import collaboration as native
+
+    assert native.Collaboration is Collaboration
+    assert native.CollaborationError is CollaborationError
+
+
+def test_core_imports_require_public_host_boundaries():
+    client = PACKAGES["teamup_client"]
+    facade = PACKAGES["teamup_server"] / "collaboration.py"
+    public = "teamup_core.Collaboration"
+    assert allowed_core_import("teamup_client", client / "main.py", public)
+    assert not allowed_core_import("teamup_client", client / "providers/native.py", public)
+    assert not allowed_core_import("teamup_client", client / "main.py", "teamup_core._room_changes")
+    assert not allowed_core_import("teamup_server", facade, "teamup_core.collaboration._SCHEMA")
+
+
 def test_production_imports_follow_published_package_boundaries():
     for package, directory in PACKAGES.items():
         files = list(directory.rglob("*.py"))
@@ -38,7 +75,8 @@ def test_production_imports_follow_published_package_boundaries():
                 target, _, _ = imported.partition(".")
                 if target in PACKAGES and target != package:
                     allowed = (
-                        (
+                        (target == "teamup_core" and allowed_core_import(package, path, imported))
+                        or (
                             package == "teamup_mcp"
                             and (
                                 imported == "teamup_client.ipc"
@@ -60,15 +98,13 @@ def test_production_imports_follow_published_package_boundaries():
                     )
                     assert allowed, (path, imported)
                 if target == "sqlite3" and package == "teamup_server":
-                    assert (
-                        path.stem in {"collaboration", "_room_changes"}
-                        or "collaboration" in path.parts
-                        or path.parent == directory / "maintenance_notices"
-                    ), path
-                if imported == "teamup_server._room_changes" or imported.startswith(
-                    "teamup_server._room_changes."
+                    assert path.parent == directory / "maintenance_notices", path
+                if target == "sqlite3" and package == "teamup_core":
+                    assert path.stem in {"collaboration", "_room_changes"}, path
+                if imported == "teamup_core._room_changes" or imported.startswith(
+                    "teamup_core._room_changes."
                 ):
-                    assert package == "teamup_server" and path.stem == "collaboration", (
+                    assert package == "teamup_core" and path.stem == "collaboration", (
                         path,
                         imported,
                     )
@@ -157,6 +193,7 @@ def test_client_binding_and_queue_tables_belong_to_the_notice_store():
     tables = {
         "codex_attempt_numbers", "codex_dispatch_slots", "member_canonical_scopes",
         "member_wake_permissions", "pending_member_binds", "session_member_bindings",
+        "room_arrival_notices",
     }
     for path in directory.rglob("*.py"):
         if path.stem == "_notices":
@@ -190,8 +227,79 @@ def test_communication_providers_are_isolated():
                 }, (relative, imported)
 
 
+def test_group_only_providers_never_reach_the_coordinator():
+    """Only the native composition root serves Console sessions.
+
+    `console_secure_private` is an explicit source only while the group-only
+    provider path never constructs or serves a Coordinator or ConsoleReader
+    (client-console.md#direct-messages-read-only).
+    """
+    directory = PACKAGES["teamup_client"]
+    provider_side = {
+        Path("_room_backend.py"), Path("_external.py"), Path("chat.py"),
+        Path("communication.py"),
+        # Every provider module is covered by default, including a new one.
+        *(item.relative_to(directory) for item in sorted((directory / "providers").glob("*.py"))),
+    }
+    pure_console_helpers = {"installed_client_version", "transcript_page"}
+    constructed = set()
+    for path in directory.rglob("*.py"):
+        relative = path.relative_to(directory)
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.id if isinstance(node.func, ast.Name) else (
+                node.func.attr if isinstance(node.func, ast.Attribute) else None
+            )
+            if name in {"Coordinator", "ConsoleReader"}:
+                constructed.add((relative, name))
+        if relative not in provider_side:
+            continue
+        for imported in imports(path, directory):
+            module, _, member = imported.rpartition(".")
+            assert module.rsplit(".", 1)[-1] != "_coordinator", (relative, imported)
+            if module.rsplit(".", 1)[-1] == "_console_data" and member:
+                assert member in pure_console_helpers, (relative, imported)
+    assert constructed == {
+        (Path("main.py"), "Coordinator"),
+        (Path("main.py"), "ConsoleReader"),
+    }, constructed
+
+
 def test_inbox_workflow_does_not_decode_server_frames_or_routes():
     path = PACKAGES["teamup_client"] / "_inbox.py"
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             assert not node.value.startswith(("/inbox", "event:", "data:")), node.lineno
+
+
+def test_native_liveness_preserves_named_and_wildcard_exports():
+    from teamup_core import liveness
+    from teamup_server import liveness as native
+
+    assert native.__all__ == liveness.__all__
+    for name in [
+        *native.__all__, "CHECK_IN_RETRY_MICROS", "SCHEMA", "SWEEP_BATCH", "Connection", "Presence",
+    ]:
+        assert getattr(native, name) is getattr(liveness, name)
+
+
+@pytest.mark.parametrize("module", ["collaboration", "ops_metrics", "reconciliation_ledger"])
+def test_native_authority_facades_preserve_module_definitions(module):
+    from importlib import import_module
+
+    original = import_module(f"teamup_core.{module}")
+    facade = import_module(f"teamup_server.{module}")
+    source = PACKAGES["teamup_core"] / f"{module}.py"
+    for node in ast.parse(source.read_text()).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = node.name
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        elif isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
+            name = node.name.id
+        else:
+            continue
+        if not name.startswith("_"):
+            assert name in facade.__all__
+            assert getattr(facade, name) is getattr(original, name)

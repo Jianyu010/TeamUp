@@ -230,6 +230,79 @@ class Rig:
         return await self.manager._hand_off("token", self.session, notice(event))
 
 
+READY = {"state": "ready", "poll": None, "rooms": None}
+
+
+@pytest.mark.parametrize("phase", [
+    "reserving", "submitting", "unknown", "queued", "in_flight", "submitted", "waiting", "failed",
+])
+def test_codex_delivery_phase_projection_is_read_only(phase):
+    with closing(sqlite3.connect(":memory:")) as db:
+        store = NoticeStore(db)
+        rig = Rig(store)
+        slot = store.begin_dispatch_slot("thread", "scope", 1, "dm", 10, False)
+        store.update_dispatch_slot("thread", slot, phase, "private-receipt")
+        writes = db.total_changes
+        state = {
+            "submitted": "idle", "waiting": "idle", "failed": "idle",
+            "queued": "queued", "in_flight": "in_flight",
+        }.get(phase, "ambiguous")
+        assert rig.manager.wake_delivery(IDENTITY, READY) == {
+            "state": state, "unconfirmed": False, "poll": None,
+        }
+        assert not rig.manager.wake_unconfirmed(IDENTITY)
+        assert not rig.server.actions and not rig.queue.sent
+        assert db.total_changes == writes
+
+
+def test_codex_delivery_warning_window_and_handoff():
+    now = 159.99
+    with closing(sqlite3.connect(":memory:")) as db:
+        store = NoticeStore(db)
+        rig = Rig(store, clock=lambda: now)
+        manager = rig.manager
+        target = rig.view.target
+        idle = {"state": "idle", "unconfirmed": False, "poll": None}
+        assert manager.wake_delivery(IDENTITY, READY) == idle
+        slot = store.begin_dispatch_slot("thread", "scope", 1, "mention", 40, True)
+        store.update_dispatch_slot("thread", slot, "queued", "sensitive-submission")
+        store.note_dispatch_wait("thread", slot, 100)
+        writes = db.total_changes
+        assert manager.wake_delivery(IDENTITY, READY) == {
+            "state": "ambiguous", "unconfirmed": False, "poll": None,
+        }
+        now = 160
+        assert manager.wake_unconfirmed(IDENTITY)
+        result = manager.wake_delivery(IDENTITY, READY)
+        poll = result["poll"]
+        assert result == {"state": "ambiguous", "unconfirmed": True, "poll": poll}
+        assert set(poll) == {"instruction", "interval_seconds", "until"}
+        assert poll["interval_seconds"] == 60
+        assert poll["until"] == "1970-01-01T00:11:40Z"
+        assert "teamup_binding_status" in poll["instruction"]
+        assert "sensitive-submission" not in str(result)
+        for override in ({"rooms": [ROOM]}, {"state": "restricted"}, {"state": "disabled"},
+                         {"poll": {"interval_seconds": 60}}):
+            assert manager.wake_delivery(IDENTITY, READY | override)["poll"] is None
+        now = 699.9
+        assert manager.wake_delivery(IDENTITY, READY) == result
+        now = 700
+        assert manager.wake_delivery(IDENTITY, READY) == {**result, "poll": None}
+        for changed in ({"binding_epoch": 2}, {"scope": "successor"}, {"lease": Lease("codex", "other")}):
+            rig.view.target = replace(target, **changed)
+            assert manager.wake_delivery(IDENTITY, READY) == idle
+            assert not manager.wake_unconfirmed(IDENTITY)
+        for lease in (None, Lease("claude-code", "thread")):
+            rig.view.target = replace(target, lease=lease)
+            assert manager.wake_delivery(IDENTITY, READY) is None
+        assert db.total_changes == writes
+        rig.view.target = target
+        slot = store.dispatch_slot("thread")
+        manager._keep_dispatch_slot("thread", slot, "queued")
+        assert manager.wake_delivery(IDENTITY, READY)["state"] == "queued"
+        assert not manager.wake_unconfirmed(IDENTITY)
+
+
 @pytest.fixture
 def wake_history(monkeypatch, tmp_path):
     thread = str(UUID(int=4))
@@ -450,6 +523,9 @@ def test_unproven_batch_stays_fenced_and_visible_after_restart(tmp_path, wake_hi
             store = NoticeStore(db)
             rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: clock + 61)
             assert rig.manager.wake_unconfirmed(rig.session.identity)
+            delivery = rig.manager.wake_delivery(IDENTITY, READY)
+            assert delivery["state"] == "ambiguous"
+            assert delivery["poll"]["until"] == "1970-01-01T00:11:40Z"
             assert await rig.manager._settle_in_flight(rig.session)
             assert (await rig.hand_off(31))[0] == "busy"
             assert not harness.adds
@@ -1486,4 +1562,93 @@ def test_one_shot_keeps_each_room_board_and_global_order(monkeypatch, tmp_path):
             assert text.index('Event: 1,') < text.index('Event: 2,') < text.index('Event: 3,')
             assert 'Room board v9:' in text and 'other-rules' in text and 'other-protocol' in text
             assert text.count('Room board v1:') == 2
+    asyncio.run(run())
+
+
+def test_arrivals_reauthorize_board_and_generation_without_losing_cursor(tmp_path):
+    async def run():
+        generation = "a" * 32
+        row = {
+            "event_id": 1, "kind": "member_joined", "room_id": ROOM,
+            "member_id": SENDER, "role_description": "Peer",
+        }
+        room = {
+            "room_id": ROOM, "membership_id": generation, "arrival_readable": True,
+            "acked_board_version": 1, "current_board_version": 1,
+        }
+        online = False
+
+        async def request(method, path, token, *, query):
+            assert (method, path, token, query) == ("GET", "/rooms", "token", {"include_membership": "true"})
+            if not online:
+                raise ClientError("unavailable", "offline")
+            return {"rooms": [room]}
+
+        path = tmp_path / "notices"
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            store.record_arrival("scope", generation, row)
+            store.record_arrival("scope", generation, row)
+            store.record_departure("scope", 2, ROOM)
+            rig = Rig(store, server=SimpleNamespace(request=request))
+            permitted = await rig.manager.readable_arrivals(rig.session)
+            assert not permitted
+            assert rig.manager.unread_status("scope", permitted).get("unread_room_notices", 0) == 0
+            page = rig.manager.read_notifications(rig.session, 0, 1, arrivals=permitted)
+            assert [item["event_id"] for item in page["notifications"]] == [2]
+
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, server=SimpleNamespace(request=request))
+            manager, session = rig.manager, rig.session
+            online = True
+            room["current_board_version"] = 2
+            assert not await manager.readable_arrivals(session)
+            room["acked_board_version"] = 2
+            room["arrival_readable"] = False
+            assert not await manager.readable_arrivals(session)
+            room["arrival_readable"] = True
+            allowed = await manager.readable_arrivals(session)
+            assert manager.unread_status("scope", allowed)["unread_room_notices"] == 1
+            filtered = manager.read_notifications(session, 2, 10, rooms=frozenset(), arrivals=allowed)
+            assert filtered["notifications"] == []
+            assert manager.read_notifications(session, 2, 10, arrivals=allowed)["notifications"] == [row]
+            assert manager.read_notifications(session, 2, 10, arrivals=allowed)["notifications"] == []
+            assert manager.unread_status("scope", allowed) == {"unread_mentions": 0}
+            assert store.next_pending("scope") is None
+            room["membership_id"] = "b" * 32
+            assert not await manager.readable_arrivals(session)
+            assert not store.arrival_generations("scope", unread_only=False)
+
+    asyncio.run(run())
+
+
+def test_arrivals_withheld_during_rebind_or_ambiguous_membership(tmp_path):
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "arrivals")) as db:
+            store = NoticeStore(db)
+            store.record_arrival(
+                "scope", "a" * 32,
+                {"kind": "member_joined", "room_id": ROOM, "event_id": 4,
+                     "member_id": SENDER, "role_description": "Tester"},
+            )
+            view = BindingView()
+            fits = {"room_id": ROOM, "membership_id": "a" * 32, "arrival_readable": True,
+                        "acked_board_version": 1, "current_board_version": 1}
+            changed = False
+
+            async def request(*args, **kwargs):
+                if changed:
+                    view.target = replace(view.target, revision=view.target.revision + 1)
+                    return {"rooms": []}
+                return {"rooms": [fits, fits | {"membership_id": "b" * 32}]}
+
+            rig = Rig(store, server=SimpleNamespace(request=request), view=view)
+            assert not await rig.manager.readable_arrivals(rig.session)
+            changed = True
+            with pytest.raises(ClientError) as failure:
+                await rig.manager.readable_arrivals(rig.session)
+            assert failure.value.code == "binding_changed"
+            assert store.arrival_generations("scope", unread_only=False) == {(ROOM, "a" * 32)}
+
     asyncio.run(run())

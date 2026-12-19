@@ -9,6 +9,14 @@ uv sync --locked --all-packages --python 3.12
 uv run --no-sync pytest -q tests/integration/test_loop.py
 ```
 
+A successful run ends with this summary (elapsed time omitted):
+
+```text
+4 passed
+```
+
+If pytest collects no tests, check that you’re in the repository root and that `tests/integration/test_loop.py` exists there.
+
 The protocol acceptance test starts a loopback Server, two independent Clients, and two real MCP stdio sessions. It checks room Board acknowledgments, messaging, online @mention notifications, offline catch-up, and deduplication. To try a real collaboration workflow, follow the [three-agent tutorial](../tutorials/agent-collaboration.md). The test keeps its SQLite database and credentials in the system temporary directory.
 
 ## Start the Server

@@ -69,6 +69,7 @@ STATIC = {
     "/console-updates.mjs": ("console-updates.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
+    "/console-dms.mjs": ("console-dms.mjs", "text/javascript; charset=utf-8"),
     "/console-members.js": ("console-members.js", "text/javascript; charset=utf-8"),
     "/console-board.js": ("console-board.js", "text/javascript; charset=utf-8"),
     "/console-tasks.js": ("console-tasks.js", "text/javascript; charset=utf-8"),
@@ -110,6 +111,7 @@ class ConsoleSession:
         self.cache = offline_cache
         self._clock = clock
         self._no_grant_max_view_age = no_grant_max_view_age
+        self._connection = None
         self.connection = "live" if reader is not None else "connecting"
         self._account = None
         self._account_verified_at = None
@@ -146,6 +148,21 @@ class ConsoleSession:
             await self.managed_connection.shutdown()
         await self.close()
         return {"state": "stopping"}
+
+    @property
+    def connection(self):
+        return getattr(self, "_connection", None)
+
+    @connection.setter
+    def connection(self, phase):
+        previous = getattr(self, "_connection", None)
+        self._connection = phase
+        if phase != previous:
+            # A connection-phase change is a reconnect: negotiated per-session
+            # capabilities must be confirmed again before they are advertised.
+            note = getattr(self.reader, "note_connection_change", None)
+            if note is not None:
+                note()
 
     async def connection_status(self):
         return self.managed_connection.status()
@@ -1773,6 +1790,31 @@ class Handler(BaseHTTPRequestHandler):
             if set(params) != {"session", "room"} or not is_uuid(params["room"]):
                 raise ValueError
             return self._reader.room_members(params["session"], params["room"])
+        if path == "/api/dms":
+            if not {"session", "expected_member"} <= params.keys() <= {
+                "session", "expected_member", "after", "limit",
+            }:
+                raise ValueError
+            after = params.get("after")
+            if after is not None and not is_uuid(after):
+                raise ValueError
+            if not is_uuid(params["expected_member"]):
+                raise ValueError
+            return self._reader.list_direct_messages(
+                params["session"], params["expected_member"],
+                after=after, limit=self._dm_limit(params),
+            )
+        if path == "/api/dm-messages":
+            if not {"session", "dm", "expected_member"} <= params.keys() <= {
+                "session", "dm", "expected_member", "after", "limit",
+            }:
+                raise ValueError
+            if not is_uuid(params["dm"]) or not is_uuid(params["expected_member"]):
+                raise ValueError
+            return self._reader.direct_message_transcript(
+                params["session"], params["dm"], params["expected_member"],
+                after=self._dm_after(params), limit=self._dm_limit(params),
+            )
         if path == "/api/my-invitations":
             if set(params) != {"session"} or not self._hex_id(params["session"], 64):
                 raise ValueError
@@ -1942,6 +1984,32 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 <= after < MAX_BEFORE:
             raise ValueError
         return after
+
+    @staticmethod
+    def _dm_after(params):
+        """The transcript cursor is a message ID; absent means the first page."""
+        if "after" not in params:
+            return None
+        value = params["after"]
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError
+        after = int(value)
+        if not 0 <= after < MAX_BEFORE:
+            raise ValueError
+        return after
+
+    @staticmethod
+    def _dm_limit(params):
+        """A DM page limit is 1..100 upstream; absent keeps the Server default."""
+        if "limit" not in params:
+            return None
+        value = params["limit"]
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError
+        limit = int(value)
+        if not 1 <= limit <= ROOM_PAGE_LIMIT:
+            raise ValueError
+        return limit
 
 
 @asynccontextmanager

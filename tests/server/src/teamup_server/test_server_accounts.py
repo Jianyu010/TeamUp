@@ -15,7 +15,7 @@ from uuid import UUID
 
 import httpx
 import pytest
-from teamup_server import collaboration
+from teamup_core import collaboration
 from teamup_server.main import create_app
 from test_contract import (
     KEYS,

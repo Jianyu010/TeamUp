@@ -17,7 +17,8 @@ const build = { version: "0.3.2.dev43", architecture: "arm64" };
 const clientRuntime = {
   version: "0.3.2.dev43",
   architecture: "arm64",
-  imports: { teamup_client: true, teamup_mcp: true, teamup_server: false },
+  coreVersion: build.version,
+  imports: { teamup_core: true, teamup_client: true, teamup_mcp: true, teamup_server: false },
   ownCommands: ["teamup-client", "teamup-mcp"],
   distributionNames: ["teamup-client", "teamup-mcp"],
 };
@@ -34,6 +35,7 @@ test("artifact names carry the full version and target architecture", () => {
 
 test("the packaged Client agrees with the desktop and includes the MCP command", () => {
   assert.doesNotThrow(() => validateRuntimeReport(build, clientRuntime));
+  assert.throws(() => validateRuntimeReport(build, { ...clientRuntime, coreVersion: "0.1.0" }), /core/);
   assert.throws(
     () => validateRuntimeReport(build, { ...clientRuntime, version: "0.3.1" }),
     /version/,

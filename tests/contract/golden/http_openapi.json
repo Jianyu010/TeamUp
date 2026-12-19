@@ -1733,6 +1733,69 @@
       }
     },
     "/v1/dms": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Dms V1 Dms Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Dms"
+      },
       "post": {
         "parameters": [
           {
@@ -2515,6 +2578,16 @@
             "schema": {
               "default": false,
               "title": "Include Wake Batches",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_dm_index",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Dm Index",
               "type": "boolean"
             }
           },

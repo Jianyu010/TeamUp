@@ -18,6 +18,7 @@
       <nav id="client-nav" aria-label="Client navigation" hidden>
         <button type="button" id="workspace-nav" aria-pressed="true">Workspace</button>
         <button type="button" id="team-nav" aria-pressed="false">Team</button>
+        <button type="button" id="dm-nav" aria-pressed="false" hidden>Direct messages</button>
       </nav>
       <div class="chrome-status">
         <a id="admin-entry" target="_blank" rel="noopener noreferrer" hidden>Admin</a>
@@ -94,6 +95,20 @@
           <div class="nodes" id="rooms"></div>
         </div>
         <button type="button" id="open-room-archive">Archived rooms</button>
+      </section>
+
+      <section class="dm-panel" id="dm-panel" aria-labelledby="dm-title" hidden>
+        <h2 id="dm-title">Direct messages</h2>
+        <p id="dm-status" class="dm-status" role="status"></p>
+        <div class="scroll-frame" id="dm-scroll">
+          <div class="nodes" id="dm-list"></div>
+          <div class="nodes" id="dm-transcript" hidden></div>
+        </div>
+        <div class="dm-controls">
+          <button type="button" id="dm-back" hidden>‹ Conversations</button>
+          <button type="button" id="dm-list-more" hidden>More conversations</button>
+          <button type="button" id="dm-transcript-more" hidden>More messages</button>
+        </div>
       </section>
 
       <section class="detail scroll-frame" id="detail" aria-label="Room details" inert>
@@ -406,7 +421,8 @@
           <h3 id="focus-invite-title" class="sr-only">Invite members</h3>
           <form id="focus-invite-form">
             <label>Invitee <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
-            <label class="checkbox-label"><input type="checkbox" id="focus-invite-issue-token"> Issue one-time invitation token</label>
+            <label class="checkbox-label"><input type="checkbox" id="focus-invite-issue-token" aria-describedby="focus-invite-token-help"> Also generate a one-time invitation token</label>
+            <small id="focus-invite-token-help" class="muted">The invitee gets a DM either way. If checked, the token is shown once after sending.</small>
             <button type="submit" id="focus-invite" class="settings-primary-btn">Send invitation</button>
           </form>
           <div id="focus-invite-token-box" class="invite-token-box" hidden>

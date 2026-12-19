@@ -13,7 +13,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tests._source import CLIENT_PYTHONPATH, ROOT
+from tests._source import CLIENT_PYTHONPATH, ROOT, SERVER_PYTHONPATH
 
 WINDOWS_ENDPOINT = sys.platform == "win32"
 
@@ -84,7 +84,10 @@ def process(module, source, args, log, env=None):
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
             env=os.environ | {
-                "PYTHONPATH": CLIENT_PYTHONPATH if module == "teamup_client.main" else str(ROOT / source),
+                "PYTHONPATH": (
+                    CLIENT_PYTHONPATH if module == "teamup_client.main" else
+                    SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+                ),
             } | (env or {}),
             stdout=output,
             stderr=output,
@@ -542,15 +545,20 @@ async def run_dm_exchange(root, port):
                         "sender_member_id": alice["member_id"],
                     }
                     assert "text" not in notice
-                    # A DM notice never becomes a room mention: no desktop
-                    # reminder and no unread-mention hint on later tool calls.
+                    # No desktop wake without consent. An active agent still sees
+                    # a count-only DM reminder until it reads that notice.
                     await asyncio.sleep(1)
                     assert b.desktop_notices() == []
                     response = await agent_b.call_tool("teamup_find_members", {})
-                    assert len(response.content) == 1
+                    assert len(response.content) == 2
+                    assert response.content[1].text == (
+                        "TeamUp: 1 unread direct message. Call teamup_notifications to read them. "
+                        "Check teamup_list_my_invitations for pending invitations."
+                    )
                     assert (await tool(agent_b, "notifications"))["notifications"] == [
                         notice
                     ]
+                    assert len((await agent_b.call_tool("teamup_find_members", {})).content) == 1
                     assert await tool(
                         agent_b, "open_dm", member_id=alice["member_id"]
                     ) == {"dm_id": dm["dm_id"], "peer_member_id": alice["member_id"]}
@@ -677,10 +685,13 @@ async def run_focused_room_exchange(root, port):
             }
             receipt = await tool(leader, "invite_to_room", **invite)
             assert await tool(leader, "invite_to_room", **invite) == receipt
+            assert (await tool(peer, "binding_status"))["pending_invitations"] == 1
+            assert (await tool(leader, "binding_status"))["pending_invitations"] == 0
             assert await tool(peer, "list_rooms") == {"rooms": []}
             dm = (await tool(peer, "read_dm", dm_id=receipt["dm_id"]))["messages"]
             assert len(dm) == 1 and parent_id in dm[0]["text"]
             await tool(peer, "join_room", room_id=parent_id)
+            assert (await tool(peer, "binding_status"))["pending_invitations"] == 0
             bob.grant_wake(parent_id)
 
             create_child = {

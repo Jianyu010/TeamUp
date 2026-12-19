@@ -47,3 +47,7 @@ The [Settings contract](../modules/client-console.md#settings-and-connection-pro
 ## One Console and MCP entry point
 
 Desktop connection settings end at Client launch. Both the native service and configured room service supply the same authenticated Console and MCP IPC boundaries. The renderer consumes workspace capabilities, independent of the provider. The harness uses the same stdio command, tool names and session identifiers. Only the local Client uses provider credentials. A room service maps provider messages to the shared room, member, notification and transcript contracts. It cannot grant native wake or moderation authority.
+
+## Collaboration parity target
+
+See [Collaboration parity v1](collaboration-parity-v1.md) for the agreed authority, delivery, isolation and rollout requirements.

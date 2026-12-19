@@ -60,6 +60,8 @@ class ReleaseFixture:
         arch: str,
         *,
         missing_wheel: bool = False,
+        requires_core: bool = False,
+        core_version: str | None = None,
         invalid_wheel: bool = False,
         server_command: str | None = "teamup_server.main:main",
         dependency: tuple[str, str] | None = None,
@@ -155,6 +157,11 @@ class ReleaseFixture:
                             f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: teamup-server\nVersion: {version}\n\n".encode(),
                             f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
                         }
+                        if requires_core:
+                            files[f"{dist}/METADATA"] = (
+                                files[f"{dist}/METADATA"].rstrip()
+                                + b"\nRequires-Dist: teamup-core\n\n"
+                            )
                         if server_command is not None:
                             files[f"{dist}/entry_points.txt"] = (
                                 f"[console_scripts]\nteamup-server = {server_command}\n".encode()
@@ -171,6 +178,20 @@ class ReleaseFixture:
                     member = tarfile.TarInfo(f"wheelhouse/{wheel_name}")
                     member.size = len(wheel.getvalue())
                     archive.addfile(member, wheel)
+                if core_version:
+                    core_wheel = io.BytesIO()
+                    dist = f"teamup_core-{core_version}.dist-info"
+                    with zipfile.ZipFile(core_wheel, "w") as core_archive:
+                        core_archive.writestr(
+                            f"{dist}/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n\n",
+                        )
+                        core_archive.writestr(
+                            f"{dist}/METADATA", f"Name: teamup-core\nVersion: {core_version}\n\n",
+                        )
+                    member = tarfile.TarInfo(f"wheelhouse/teamup_core-{core_version}-py3-none-any.whl")
+                    member.size = len(core_wheel.getvalue())
+                    core_wheel.seek(0)
+                    archive.addfile(member, core_wheel)
                 if dependency:
                     filename_in_bundle, declared_tag = dependency
                     dependency_wheel = io.BytesIO()
@@ -634,3 +655,16 @@ def test_publishes_server_dependencies_for_the_pilot_target(
         releases.get_feed()["channels"]["stable"]["server"][0]["architecture"]
         == architecture
     )
+
+@pytest.mark.parametrize("core_version", [None, "1.2.2", "1.2.3"])
+def test_feed_requires_matching_core_for_new_servers(releases, core_version):
+    assert main(releases.release("1.2.2", "server", "x86_64")) == 0
+    head = releases.head
+    release = releases.release(
+        "1.2.3", "server", "x86_64", requires_core=True, core_version=core_version
+    )
+    if core_version == "1.2.3":
+        assert main(release) == 0
+    else:
+        assert main(release) == 1
+        assert releases.head == head

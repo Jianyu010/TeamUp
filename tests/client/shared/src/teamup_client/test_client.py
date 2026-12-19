@@ -1443,7 +1443,9 @@ def test_owner_methods_and_attach_reject_agent_credentials():
                         "invalid_request", socket, key, "sessions", {}, session
                     )
                     await expect("unauthorized", socket, "H" * 42 + "A", "sessions", {})
-                    assert await call(socket, owner, "sessions", {}) == {"sessions": []}
+                    report = await call(socket, owner, "sessions", {})
+                    assert report["sessions"] == []
+                    assert "TEAMUP_BINDING_KEY" in report["launcher_warning"]
                     # The first call parks the session for the owner.
                     await expect(
                         "session_pending", socket, key, "find_members", {}, session
@@ -1966,10 +1968,9 @@ def test_dm_notices_stay_out_of_desktop_wake_and_mention_counts():
                     )
                     await asyncio.sleep(0.5)
                     assert len(recorded(shown)) == 1
-                    # The unread count covers the mention only, and reading
-                    # just the DM notice leaves the mention pending.
+                    # Reading just the DM notice leaves the mention pending.
                     assert await call(socket, key, "mention_status", {}) == {
-                        "unread_mentions": 1
+                        "unread_mentions": 1, "unread_dms": 1
                     }
                     first = await call(socket, key, "notifications", {"limit": 1})
                     assert first["notifications"] == [dm_notice]
@@ -2240,7 +2241,7 @@ def test_old_server_leaves_normal_inbox_available(ignores_unknown_kinds):
                     await until(lambda: not upstream.events[token_a])
                     expected_kinds = "message,mention,dm"
                     if ignores_unknown_kinds:
-                        expected_kinds += ",room_left"
+                        expected_kinds += ",room_left,member_joined"
                     assert (
                         "GET",
                         "/v1/inbox",

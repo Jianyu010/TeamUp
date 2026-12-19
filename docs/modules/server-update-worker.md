@@ -46,13 +46,16 @@ On `rollback_failed`, retain the job directory and consult the service and worke
 
 ## Assemble a bundle on the target platform
 
-Use the trusted tagged checkout for the requested release. Run the following in a Linux environment with the target CPU and Python, using the same wheel platform baseline as the host. This example uses CPython 3.14 and x86_64. The lockfile export provides the hashes for dependency wheels.
+When the Server declares a `teamup-core` dependency, the wheelhouse must include exactly one core wheel. Its filename and distribution metadata must match the release version, including development suffixes. Package assembly, feed publication and the update worker enforce this before installation. Earlier Server wheels without the dependency remain supported.
+
+The packaging entry point is `python -m scripts.ops.server_update package` from the checkout root. The `artifact.py` module is an importable library and has no command-line entry point. Use the trusted tagged checkout for the requested release. Run the following in a Linux environment with the target CPU and Python, using the same wheel platform baseline as the host. This example uses CPython 3.14 and x86_64. The lockfile export provides the hashes for dependency wheels.
 
 ```sh
 build_dir="$(mktemp -d)"
 version="$(python3 -m scripts.ci.version --local --sha HEAD)"
 commit="$(git rev-parse HEAD)"
 uv build --wheel --out-dir "$build_dir/server" server
+uv build --wheel --out-dir "$build_dir/wheelhouse" client/shared/core
 uv export --frozen --no-emit-workspace --no-dev --package teamup-server \
   --format requirements-txt > "$build_dir/requirements.txt"
 uvx --python 3.14 --from pip pip download --only-binary=:all: --require-hashes \

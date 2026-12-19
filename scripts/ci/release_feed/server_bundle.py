@@ -17,6 +17,7 @@ from itertools import product
 from typing import BinaryIO
 
 from scripts.ci.release_feed.catalog import MAX_SERVER_BYTES, Asset, FeedError
+from scripts.ops.server_update.core_wheel import CoreWheelCheck
 
 MAX_MANIFEST_BYTES = 4096
 MAX_WHEEL_BYTES = 3 * MAX_SERVER_BYTES
@@ -200,6 +201,7 @@ def verify_server_bundle(package: BinaryIO, asset: Asset) -> None:
     """Verify a hashed archive's target and the wheelhouse layout expected by the host updater."""
     with tarfile.open(fileobj=package, mode="r|gz") as archive:
         expected = _server_wheel(archive, asset)
+        check = CoreWheelCheck(expected, asset.version)
         seen: set[str] = set()
         wheel_bytes = 0
         while (member := archive.next()) is not None:
@@ -225,7 +227,15 @@ def verify_server_bundle(package: BinaryIO, asset: Asset) -> None:
                 shutil.copyfileobj(contents, wheel)
                 wheel.seek(0)
                 _verify_wheel(wheel, name, asset, server=name == expected)
+                try:
+                    check.inspect(name, wheel)
+                except ValueError as exc:
+                    raise FeedError(str(exc)) from exc
         if expected not in seen:
             raise FeedError(
                 "Server release wheelhouse does not contain the Server wheel"
             )
+        try:
+            check.finish()
+        except ValueError as exc:
+            raise FeedError(str(exc)) from exc

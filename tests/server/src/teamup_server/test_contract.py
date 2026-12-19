@@ -22,6 +22,8 @@ import httpx
 import pytest
 from teamup_server.collaboration import Collaboration
 
+from tests._source import SERVER_PYTHONPATH
+
 
 def server_command(db_path, *extra):
     return [sys.executable, "-m", "teamup_server.main", "--db", str(db_path), *extra]
@@ -30,7 +32,7 @@ def server_command(db_path, *extra):
 def server_env():
     return {
         **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[4] / "server/src"),
+        "PYTHONPATH": SERVER_PYTHONPATH,
         "TEAMUP_ENROLLMENT_KEYS": json.dumps(KEYS),
     }
 
