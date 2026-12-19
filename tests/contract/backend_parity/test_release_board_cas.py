@@ -1,7 +1,6 @@
 """Board publish is an authenticated Console action. Agents read and ack via MCP."""
 
 import asyncio
-import os
 import subprocess
 import sys
 from contextlib import asynccontextmanager
@@ -9,6 +8,7 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import tool
 
@@ -27,7 +27,7 @@ async def native_endpoint(developer):
             "--config",
             str(developer.config_path),
         ],
-        env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         capture_output=True,
         text=True,
         check=True,
@@ -139,5 +139,9 @@ def test_v1(provider, case):
 
 @pytest.mark.parametrize("case", ["board_cas"])
 @pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Leadership handoff fixture requires asyncio.start_unix_server (AF_UNIX)",
+)
 def test_negative(provider, case):
     asyncio.run(exercise(provider, negative=True))

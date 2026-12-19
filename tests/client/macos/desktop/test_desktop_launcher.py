@@ -23,6 +23,9 @@ from urllib.parse import urlsplit
 import pytest
 from teamup_client.ipc import ClientError, call
 
+from tests._env import minimal_env
+from tests._source import CLIENT_PYTHONPATH
+
 LAUNCHER = Path(__file__).resolve().parents[4] / "client/macos/desktop/launch.py"
 
 
@@ -100,12 +103,12 @@ def test_desktop_launcher_attaches_to_headless_client(login_server, alternate_sp
             return subprocess.run(
                 [sys.executable, "-I", str(LAUNCHER), "--client", str(client),
                  "--config", str(path), "--state-dir", str(state)],
-                capture_output=True, text=True, timeout=30, check=False,
+                env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}), capture_output=True, text=True, timeout=30, check=False,
             )
 
         with subprocess.Popen(
             [str(client), "serve", "--config", str(headless_profile)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         ) as headless:
             try:
                 deadline = monotonic() + 5
@@ -192,6 +195,7 @@ def test_desktop_launcher_reuses_pending_and_active_session(login_server, monkey
             with reader, writer:
                 result = subprocess.run(
                     command,
+                    env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
                     stdout=writer,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -327,6 +331,7 @@ def test_legacy_launch_reports_server_unavailable_with_missing_ssh_forward():
                 "--state-dir",
                 str(state),
             ],
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
             capture_output=True,
             text=True,
             timeout=30,

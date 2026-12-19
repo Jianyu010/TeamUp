@@ -1,11 +1,12 @@
 import csv
 import io
-import os
 import shutil
 import subprocess
 import sys
 
 import pytest
+
+from tests._env import minimal_env
 
 
 def _acl(path, operation):
@@ -30,7 +31,7 @@ $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.Security
 if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $owner.Value -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow' -or ($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { exit 1 }
 if ($op -eq 'inherited' -and -not $rules[0].IsInherited) { exit 2 }
 """
-    env = {**os.environ, "TEAMUP_TEST_ACL_PATH": str(path), "TEAMUP_TEST_ACL_OP": operation}
+    env = minimal_env({"TEAMUP_TEST_ACL_PATH": str(path), "TEAMUP_TEST_ACL_OP": operation})
     executable = shutil.which("pwsh") or shutil.which("powershell.exe")
     assert executable, "PowerShell is required for Windows ACL checks"
     subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script], check=True, env=env)

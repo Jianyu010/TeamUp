@@ -17,6 +17,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._env import minimal_env
+from tests._source import CLIENT_PYTHONPATH
+
 LAUNCHER = Path(__file__).resolve().parents[4] / "client/windows-wsl/desktop/launch.py"
 
 
@@ -57,6 +60,7 @@ def test_desktop_launcher_reuses_client_through_private_socketpair():
             with reader, writer:
                 result = subprocess.run(
                     command,
+                    env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
                     stdout=writer,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -176,6 +180,7 @@ def test_launcher_reuses_pending_sign_in_and_activates_the_same_client(monkeypat
             with reader, writer:
                 result = subprocess.run(
                     command,
+                    env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
                     stdout=writer,
                     stderr=subprocess.PIPE,
                     text=True,

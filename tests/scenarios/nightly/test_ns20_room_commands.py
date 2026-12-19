@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+import time
 from hashlib import file_digest
 
 import pytest
@@ -246,11 +247,10 @@ def test_receipt_and_peer_write_share_the_catchup_path(stack):
 
     with stack.console(stack.first_reader) as console:
         session = console_session_id(console, reader)
-        wait_for(
-            lambda: len(stack.relay.calls(COMMANDS, "POST")) >= 2,
-            timeout=8,
-            what="automatic retry after Client reconnect",
-        )
+        # Reconnecting after an uncertain outcome never resends automatically;
+        # only the explicit same-key retry recovers the original receipt.
+        time.sleep(1.5)
+        assert len(stack.relay.calls(COMMANDS, "POST")) == 1
         committed = asyncio.run(asyncio.wait_for(send(), timeout=10))
         assert [row["text"] for row in api.history(writer, room)] == [
             seed["text"],

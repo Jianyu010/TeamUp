@@ -150,7 +150,7 @@ class RoomStore:
             """
             SELECT room_id, operation_id FROM room_commands
             WHERE actor = ? AND blocked = 0 AND rejection IS NULL
-                AND receipt IS NULL AND automatic_attempted = 0
+                AND receipt IS NULL AND attempts = 0 AND automatic_attempted = 0
             ORDER BY room_id LIMIT ?
             """,
             (scope.actor, limit),
@@ -220,6 +220,19 @@ class RoomStore:
             operation_id, scope.room_id, generation, membership_id, intent,
             None if blocked else json.loads(request), 0, blocked, None,
         )
+
+    def rollback_command_dispatch(self, operation_id: str) -> bool:
+        """Undo the sole dispatch attempt with one compare-and-set update."""
+        with self._db:
+            updated = self._db.execute(
+                """
+                UPDATE room_commands SET attempts = 0, automatic_attempted = 0
+                WHERE operation_id = ? AND attempts = 1 AND receipt IS NULL
+                    AND rejection IS NULL AND blocked = 0
+                """,
+                (operation_id,),
+            )
+        return updated.rowcount == 1
 
     def mark_command_dispatch(self, command: StoredCommand, *, automatic: bool = False) -> bool:
         with self._db:

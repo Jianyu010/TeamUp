@@ -26,6 +26,14 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._env import (
+    assert_isolated_drivers,
+    isolated_client_config,
+    minimal_env,
+)
+from tests._env import (
+    identity_source as identity_source_for,
+)
 from tests._source import CLIENT_SOURCES, MCP_SOURCES, ROOT, SERVER_SOURCES
 
 CLIENT_PACKAGE = "client/shared"
@@ -72,9 +80,11 @@ def tcp_ready(port):
         return False
 
 
-def run_process(argv, **kwargs):
+def run_process(argv, env=None, **kwargs):
     """Run a command to completion; callers inspect ``returncode`` themselves."""
-    return subprocess.run(argv, check=False, **kwargs)
+    return subprocess.run(
+        argv, check=False, env=minimal_env() if env is None else env, **kwargs
+    )
 
 
 def new_secret():
@@ -93,11 +103,13 @@ def command(tool, bin_dir=None):
     }
 
 
-def clean_env():
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    env.pop("VIRTUAL_ENV", None)
-    return env
+def clean_env(*, real_home=False):
+    """The environment for a spawned process: an allowlist, never the ambient one.
+
+    ``real_home=True`` keeps the real home for a tool that needs the user's
+    caches or configuration, such as ``uv`` and ``ssh``.
+    """
+    return minimal_env(real_home=real_home)
 
 
 # Installation ----------------------------------------------------------------
@@ -116,7 +128,7 @@ def create_venv(venv):
         [uv(), "venv", "--python", sys.executable, str(venv)],
         capture_output=True,
         text=True,
-        env=clean_env(),
+        env=clean_env(real_home=True),
         timeout=120,
     )
     assert created.returncode == 0, created.stderr[-1500:]
@@ -130,7 +142,7 @@ def pip_install(venv, requirements, *options):
         + [*options, *map(str, requirements)],
         capture_output=True,
         text=True,
-        env=clean_env(),
+        env=clean_env(real_home=True),
         timeout=600,
         cwd=ROOT,
     )
@@ -147,7 +159,7 @@ def build_wheels(out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plu
             [uv(), "build", "--wheel", "--out-dir", str(target), str(ROOT / package)],
             capture_output=True,
             text=True,
-            env=clean_env(),
+            env=clean_env(real_home=True),
             timeout=300,
             cwd=ROOT,
         )
@@ -357,6 +369,7 @@ class Api:
 
     def __init__(self, base, verify=True, **client_options):
         self.base = base
+        client_options.setdefault("trust_env", False)
         self.http = httpx.Client(
             base_url=base, verify=verify, timeout=30, **client_options
         )
@@ -563,6 +576,8 @@ class Developer:
         config["notify_command"] = (
             [sys.executable, "-c", RECORDER, str(self.desktop)] if notify else []
         )
+        config = isolated_client_config(config)
+        assert_isolated_drivers(config)
         self.config_path.touch(mode=0o600)
         self.config_path.write_text(json.dumps(config))
 
@@ -628,16 +643,20 @@ class Developer:
     @asynccontextmanager
     async def agent(self, index=0):
         argv, env = command("mcp", self.bin_dir)
+        harness = (
+            self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}
+        )
+        source = identity_source_for(harness)
         launch = StdioServerParameters(
             command=argv[0],
-            args=argv[1:],
+            args=[*argv[1:], *(["--identity-source", source] if source else [])],
             env=clean_env()
             | env
             | {
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.bindings[index]["binding_key"],
             }
-            | (self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}),
+            | harness,
         )
         async with (
             stdio_client(launch) as (reader, writer),

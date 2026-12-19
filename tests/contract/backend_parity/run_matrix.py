@@ -116,8 +116,11 @@ def required_nodes(case):
 
 
 # Test infrastructure outside this folder also participates in the audit.
+WINPROC_MODULE = "tests.integration._windows_server"
+WINPROC_IMPORTS = {"ctypes", "ctypes.wintypes"}
 HARNESS_MODULES = (
     "tests._source",
+    "tests._env",
     "tests.integration.test_loop",
     "tests.integration.test_wake",
     "tests.scenarios._stack",
@@ -176,11 +179,21 @@ ALLOWED_IMPORTS = {
     "teamup_client.main",
     "teamup_client.providers.feishu",
     "teamup_client.providers.slack",
+    "teamup_harnesses",
+    "teamup_harnesses.antigravity",
+    "teamup_harnesses.codex",
+    "teamup_harnesses.dsh",
+    "teamup_harnesses.kimi",
+    "teamup_harnesses.zcode",
     "teamup_server.collaboration",
     "teamup_server.main",
     *HARNESS_MODULES,
     *LOCAL_HELPERS,
 }
+
+
+# Audit the Windows helper without granting global permission to import it.
+HARNESS_MODULES += (WINPROC_MODULE,)
 
 
 # Only the standalone runtime tracer controls child process launch.
@@ -197,7 +210,7 @@ TRACE_IMPORTS = {
 LOCK_IMPORTS = {"fcntl", "msvcrt"}
 
 
-def prohibited_imports(code, *, integration=False, tracer=False, lock=False):
+def prohibited_imports(code, *, integration=False, tracer=False, scoped=()):
     """Require reviewed modules, independent of symbol spelling or aliases."""
     for node in ast.walk(ast.parse(code)):
         if isinstance(node, ast.Import):
@@ -219,9 +232,7 @@ def prohibited_imports(code, *, integration=False, tracer=False, lock=False):
                 continue
             if tracer and path in TRACE_IMPORTS:
                 continue
-            if lock and path in LOCK_IMPORTS:
-                continue
-            if path not in ALLOWED_IMPORTS:
+            if path not in ALLOWED_IMPORTS and path not in scoped:
                 yield path
 
 
@@ -272,9 +283,15 @@ def audit_sources():
             problems.add(f"{path.name} placeholder or copied twin {name}")
         integration = path in helpers and path.parent.name == "integration"
         tracer = path in {HERE / "witness.py", HERE / "test_witness.py"}
-        lock = path == HERE / "authority_peers.py"
+        scoped = ()
+        if path == HERE / "authority_peers.py":
+            scoped = LOCK_IMPORTS
+        elif path == root / "tests/integration/_windows_server.py":
+            scoped = WINPROC_IMPORTS
+        elif path == root / "tests/integration/test_loop.py":
+            scoped = (WINPROC_MODULE,)
         for forbidden in prohibited_imports(
-            code, integration=integration, tracer=tracer, lock=lock
+            code, integration=integration, tracer=tracer, scoped=scoped
         ):
             problems.add(f"{path.name} unapproved import {forbidden}")
     return problems

@@ -6,7 +6,12 @@ from dataclasses import replace
 
 import pytest
 from teamup_client._local import LocalError
-from teamup_client._room_store import RoomChange, RoomScope, open_room_store
+from teamup_client._room_store import (
+    CommandScope,
+    RoomChange,
+    RoomScope,
+    open_room_store,
+)
 
 
 @pytest.fixture
@@ -196,3 +201,35 @@ def test_windows_database_rejects_symlink(socket_path):
         pytest.skip(f"Windows cannot create symlinks: {error}")
     with pytest.raises(LocalError, match="private"), open_room_store(socket_path):
         pytest.fail("opened a symlink as a room database")
+
+
+def test_rollback_command_dispatch_is_a_compare_and_set_on_the_sole_attempt(socket_path):
+    scope = CommandScope("server", "account", "member", "room")
+    body = {
+        "operation_id": "op-1",
+        "kind": "send_message",
+        "parameters": {"room_id": "room", "client_message_id": "r1", "text": "x"},
+    }
+    with open_room_store(socket_path.with_name("sole.sock")) as store:
+        staged = store.stage_command(scope, "generation", "membership", "key", "intent", body)
+        assert staged is not None
+        current = store.find_command(scope, "send_message", "key", "intent")
+        assert store.mark_command_dispatch(current)
+        assert store.rollback_command_dispatch("op-1")
+        rolled = store.find_command(scope, "send_message", "key", "intent")
+        assert rolled.attempts == 0
+        assert store.rollback_command_dispatch("op-1") is False
+
+    with open_room_store(socket_path.with_name("concurrent.sock")) as store:
+        staged = store.stage_command(scope, "generation", "membership", "key", "intent", body)
+        assert staged is not None
+        first = store.find_command(scope, "send_message", "key", "intent")
+        assert store.mark_command_dispatch(first)
+        # A concurrent dispatcher or restart moved the attempt; the older owner
+        # cannot roll back an attempt it does not own.
+        second = store.find_command(scope, "send_message", "key", "intent")
+        assert second.attempts == 1
+        assert store.mark_command_dispatch(second)
+        assert store.rollback_command_dispatch("op-1") is False
+        current = store.find_command(scope, "send_message", "key", "intent")
+        assert current.attempts == 2

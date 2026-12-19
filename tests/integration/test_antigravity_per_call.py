@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import secrets
 import sys
 import tempfile
@@ -14,6 +13,7 @@ from teamup_client.ipc import ClientError, argument_digest, call
 from test_loop import available_port, process, tcp_is_ready, wait_for
 from test_wake import InstallDeveloper
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -66,7 +66,7 @@ def test_per_call_bridge():
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "PYTHONPATH": CLIENT_PYTHONPATH},
+                env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
             )
             out, err = await p.communicate(json.dumps(event).encode())
             assert p.returncode == 0 and not err

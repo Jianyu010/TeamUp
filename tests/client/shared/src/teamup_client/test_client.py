@@ -58,6 +58,7 @@ RECORDER = (
     "sys.exit(int(sys.argv[2] == 'fail mentioned you'))\n"
 )
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -86,6 +87,9 @@ class TeamupGateway:
         self.dm_history = []
         self.dm_expiry = None
         self.dm_open_error = None
+        self.dm_post_drop = False
+        self.close_after_member_read = False
+        self.server = None
         self.heartbeat_reply = None
         self.room_name = None
 
@@ -159,6 +163,9 @@ class TeamupGateway:
                 )
             elif path == "/v1/members/me":
                 await self.json_response(writer, self.registered[token])
+                if self.close_after_member_read:
+                    self.close_after_member_read = False
+                    self.server.close()
             elif path == "/v1/sync/capabilities":
                 await self.json_response(
                     writer, {"error": {"code": "not_found", "message": "Not found"}}, 404
@@ -227,6 +234,13 @@ class TeamupGateway:
             elif path == "/v1/dms" and method == "POST":
                 await self._open_dm(writer, token, body)
             elif path == f"/v1/dms/{DM}/messages" and method == "POST":
+                if self.dm_post_drop:
+                    # Abruptly close after receiving the request: the send may
+                    # have committed, so the Client must report outcome_unknown.
+                    writer.close()
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                    return
                 message = {
                     "message_id": len(self.dm_history) + 1,
                     "dm_id": DM,
@@ -311,19 +325,17 @@ class TeamupGateway:
 async def gateway():
     upstream = TeamupGateway()
     server = await asyncio.start_server(upstream.respond, "127.0.0.1", 0)
+    upstream.server = server
     async with server:
         yield upstream, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
 
 
 async def cli(*args, env=None, stderr=asyncio.subprocess.PIPE):
-    env = {
-        **(os.environ if env is None else env),
-        "PYTHONPATH": CLIENT_PYTHONPATH,
-    }
+    child_env = minimal_env({**(env or {}), "PYTHONPATH": CLIENT_PYTHONPATH})
     return await asyncio.create_subprocess_exec(
         *CLI,
         *args,
-        env=env,
+        env=child_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=stderr,
     )
@@ -1134,11 +1146,7 @@ def test_sse_backfill_persists_and_deduplicates_mentions_across_restarts():
                     printed = await asyncio.wait_for(second.stderr.readline(), 5)
                     assert json.loads(printed) == live_notice
                     await until(lambda: not upstream.events[token_a])
-                    env = {
-                        **os.environ,
-                        "TEAMUP_SOCKET": str(socket),
-                        "TEAMUP_BINDING_KEY": key_a,
-                    }
+                    env = {"TEAMUP_SOCKET": str(socket), "TEAMUP_BINDING_KEY": key_a}
                     process = await cli(
                         "notifications", "--after", "8", "--limit", "1", env=env
                     )
@@ -2200,6 +2208,58 @@ def test_dm_ipc_routing_credentials_and_error_passthrough():
     asyncio.run(scenario())
 
 
+def test_dm_ipc_send_transport_failures_distinguish_not_sent_and_unknown():
+    from teamup_client.ipc import ClientError, call
+
+    async def scenario():
+        with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as name:
+            async with gateway() as (upstream, server_url):
+                config, socket = write_config(Path(name), server_url)
+                token_a, token_b = (binding["member_token"] for binding in BINDINGS)
+                key_a, key_b = (binding["binding_key"] for binding in BINDINGS)
+                upstream.registered = {
+                    token: {"member_id": member, "role_description": "dev"}
+                    for token, member in zip((token_a, token_b), MEMBERS, strict=True)
+                }
+                async with daemon(config, socket):
+                    assert await call(
+                        socket, key_a, "open_dm", {"member_id": MEMBERS[1]}
+                    ) == {"dm_id": DM, "peer_member_id": MEMBERS[1]}
+                    upstream.dm_post_drop = True
+                    with pytest.raises(ClientError) as unknown:
+                        await call(
+                            socket,
+                            key_b,
+                            "send_dm",
+                            {"dm_id": DM, "client_message_id": "dm-lost", "text": "hello"},
+                        )
+                    assert unknown.value.code == "outcome_unknown"
+                    posts = [
+                        entry
+                        for entry in upstream.calls
+                        if entry[0] == "POST" and entry[1] == f"/v1/dms/{DM}/messages"
+                    ]
+                    assert len(posts) == 1, "no automatic retry after an unknown send"
+                    assert upstream.dm_history == []
+                    # Let the member verification read succeed, then refuse new
+                    # connections: a direct DM send that cannot connect before
+                    # writing is not_sent, while a read keeps unavailable.
+                    upstream.close_after_member_read = True
+                    with pytest.raises(ClientError) as refused:
+                        await call(
+                            socket,
+                            key_b,
+                            "send_dm",
+                            {"dm_id": DM, "client_message_id": "dm-refused", "text": "hello"},
+                        )
+                    assert refused.value.code == "not_sent"
+                    with pytest.raises(ClientError) as read_failed:
+                        await call(socket, key_a, "read_dm", {"dm_id": DM})
+                    assert read_failed.value.code == "unavailable"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("ignores_unknown_kinds", [True, False])
 def test_old_server_leaves_normal_inbox_available(ignores_unknown_kinds):
     from teamup_client.ipc import ClientError, call
@@ -2459,11 +2519,7 @@ def test_dm_notices_are_typed_deduped_acked_and_survive_restart():
                     assert await call(socket, key_a, "notifications", {}) == {
                         "notifications": expected
                     }
-                    env = {
-                        **os.environ,
-                        "TEAMUP_SOCKET": str(socket),
-                        "TEAMUP_BINDING_KEY": key_a,
-                    }
+                    env = {"TEAMUP_SOCKET": str(socket), "TEAMUP_BINDING_KEY": key_a}
                     process = await cli("notifications", env=env)
                     stdout, stderr = await process.communicate()
                     assert process.returncode == 0 and stderr == b""

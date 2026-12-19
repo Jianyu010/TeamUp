@@ -224,3 +224,27 @@ def test_release_hook_credits_only_confirmed_runtime_witness(monkeypatch, observ
     with pytest.raises(StopIteration if observed else AssertionError):
         next(wrapper)
     assert gate.witnessed == ({cell} if observed else set())
+
+
+def test_windows_process_imports_are_path_scoped(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    integration = tmp_path / "tests/integration"
+    integration.mkdir()
+    helper = "tests.integration._windows_server"
+    loop = "tests.integration.test_loop"
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", (helper, loop))
+    (integration / "_windows_server.py").write_text("import ctypes, ctypes.wintypes")
+    (integration / "test_loop.py").write_text(f"from {helper} import process_tree")
+    assert not audit_sources()
+    (folder / "test_release_probe.py").write_text(f"import ctypes, ctypes.wintypes, {helper}")
+    (integration / "test_loop.py").write_text("import ctypes")
+    assert audit_sources() == {
+        "test_loop.py unapproved import ctypes",
+        "test_release_probe.py unapproved import ctypes",
+        "test_release_probe.py unapproved import ctypes.wintypes",
+        f"test_release_probe.py unapproved import {helper}",
+    }
