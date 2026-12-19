@@ -1742,22 +1742,27 @@ def _assignment_message_text(task_number: int, eta: str | None) -> str:
     return text
 
 
+def _is_assignment_message(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    key = _ASSIGNMENT_MESSAGE_KEY.fullmatch(row["client_message_id"])
+    if key is None:
+        return False
+    assignment = connection.execute(
+        """
+        SELECT t.task_number, a.eta FROM tasks AS t JOIN task_assignments AS a USING (task_id)
+        WHERE t.task_id = ? AND t.room_id = ? AND t.creator_member_id = ?
+        """,
+        (key[1], row["room_id"], row["sender_member_id"]),
+    ).fetchone()
+    return assignment is not None and row["text"] == _assignment_message_text(*assignment)
+
+
 def _sync_history_message(connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
     message = _history_message(row)
     # Generated assignment keys encode an ID that the room transcript may not
     # disclose through another collection. Keep the retry key private to the
     # established writer and project a stable message-scoped key in the feed.
-    key = _ASSIGNMENT_MESSAGE_KEY.fullmatch(row["client_message_id"])
-    if key is not None:
-        assignment = connection.execute(
-            """
-            SELECT t.task_number, a.eta FROM tasks AS t JOIN task_assignments AS a USING (task_id)
-            WHERE t.task_id = ? AND t.room_id = ? AND t.creator_member_id = ?
-            """,
-            (key[1], row["room_id"], row["sender_member_id"]),
-        ).fetchone()
-        if assignment is not None and row["text"] == _assignment_message_text(*assignment):
-            message["client_message_id"] = f"task-assignment-message-{row['message_id']}"
+    if _is_assignment_message(connection, row):
+        message["client_message_id"] = f"task-assignment-message-{row['message_id']}"
     return message
 
 
@@ -2141,10 +2146,12 @@ class Collaboration:
         ordinary_backup_summary: str | None = None,
         reconciliation_ledger_path: str | Path | None = None,
         command_journal: CommandJournal | None = None,
+        projection_room_id: str | None = None,
     ):
         if command_journal is not None and reconciliation_ledger_path is not None:
             raise JournalError("Journal cannot cover an out-of-band ledger")
         self._journal = command_journal
+        self._projection_room_id = projection_room_id
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
                 "task_stall_after and task_reminder_interval are both required"
@@ -5627,6 +5634,14 @@ class Collaboration:
             "policy_digest": digest,
         }
 
+    def require_public_rooms_only(self) -> None:
+        """Check a quiescent single-writer deployment before public-only startup."""
+        with self._transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM rooms WHERE visibility = 'private' LIMIT 1"
+            ).fetchone():
+                raise CollaborationError("private_transport_unavailable")
+
     def private_retention_policy(self, token: str) -> dict:
         with self._transaction() as connection:
             try:
@@ -7359,6 +7374,8 @@ class Collaboration:
                         actor_member_id = mid
                         break
             if actor_member_id is None:
+                raise CollaborationError("forbidden")
+            if room_id == self._projection_room_id:
                 raise CollaborationError("forbidden")
             if room["policy_revision"] != policy_revision or room["visibility"] == visibility:
                 raise CollaborationError("conflict")
@@ -9526,6 +9543,10 @@ class Collaboration:
                 payload = entry.payload
                 if entry.kind == "private_room_closed":
                     rid = payload["room_id"]
+                    if self._projection_room_id is not None and rid == self._projection_room_id:
+                        raise ReconciliationLedgerError(
+                            "A private closure conflicts with the public projection pin"
+                        )
                     room = connection.execute(
                         "SELECT room_id, visibility, archived_at, production_expires_us, purged_at FROM rooms WHERE room_id = ?",
                         (rid,),
@@ -10444,6 +10465,23 @@ class Collaboration:
                     (watermark, dm_id),
                 )
             return len(due), more_due
+
+    def next_public_projection(self, token: str, room_id: str, after: int) -> dict | None:
+        """One authorized outbound row, omitting all control text and private identifiers."""
+        with self._transaction() as connection:
+            membership = _authorized_membership(connection, token, room_id, active=True)
+            if membership["visibility"] != "public":
+                raise CollaborationError("forbidden")
+            cursor = max(after, membership["joined_after"])
+            boundary = membership["expired_through_message_id"]
+            if boundary is not None and cursor < boundary:
+                raise CollaborationError("history_gap")
+            rows = _room_transcript(connection, room_id, after=cursor, limit=1)
+            if not rows:
+                return None
+            row = rows[0]
+            control = row["system_line"] is not None or _is_assignment_message(connection, row)
+            return {"message_id": row["message_id"], "text": None if control else row["text"]}
 
     def history(
         self,

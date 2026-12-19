@@ -11,11 +11,19 @@ import sqlite3
 import stat
 import sys
 import time
-from contextlib import AsyncExitStack, ExitStack, nullcontext, suppress
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from teamup_core import Collaboration, CollaborationError
 from teamup_harnesses import drivers
 from teamup_harnesses.antigravity import default_antigravity_command
 from teamup_harnesses.codex import default_codex_command
@@ -23,9 +31,12 @@ from teamup_harnesses.dsh import default_dsh_state
 from teamup_harnesses.kimi import default_kimi_state
 from teamup_harnesses.zcode import default_zcode_state
 
-from . import _headless_renewal
+from . import _designated, _headless_renewal
+from ._authority_projection import Projection
+from ._authority_upstream import LocalAuthorityUpstream
 from ._bindings import BindingManager
 from ._config import (
+    ClientConfig,
     ConfigError,
     append_install,
     canonical_profile_path,
@@ -50,12 +61,15 @@ from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
 from ._notices import open_store
 from ._protocol import is_string, is_uuid
+from ._provider_process import run_json_command, run_slack_command
 from ._room_commands import RoomCommands
 from ._room_store import open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
+from .chat import ADAPTERS
+from .communication import HistoryRoom, ProviderError
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -88,10 +102,11 @@ def build_coordinator(
 
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
-    renewal_secret: str | None = None, headless_secret: str | None = None,
+    renewal_secret: str | None = None, headless_secret: str | None = None, upstream=None,
 ):
     async with AsyncExitStack() as startup:
-        upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
+        if upstream is None:
+            upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
         if headless_secret is not None and config.account_token is not None:
             await startup.enter_async_context(_headless_renewal.renewing(
                 WorkspaceRenewal(upstream, config.account_token, headless_secret, required=True)
@@ -163,6 +178,108 @@ async def _activate_client(
         await startup.enter_async_context(coordinator.watching_inboxes())
         runtime.push_async_exit(startup.pop_all())
         return reader
+
+
+@dataclass(repr=False)
+class DesignatedClient:
+    config: ClientConfig
+    core: Collaboration
+    projection: Projection
+    room_id: str
+    db_path: Path
+    reader: ConsoleReader
+    console_url: str
+    owner: str
+
+
+async def _designated_transport(resources, name, fields):
+    run = {"slack": run_slack_command, "feishu": partial(run_json_command, "lark-cli")}
+    return await ADAPTERS[name].connect_room(resources, fields, run[name])
+
+
+@asynccontextmanager
+async def _projector(root, transport, clock=None, *, verify=True):
+    async with AsyncExitStack() as resources:
+        installation = resources.enter_context(_designated.locked_installation(root, clock=clock))
+        profile = installation.profile
+        fields = profile["fields"]
+        if transport is None:
+            transport = await _designated_transport(resources, profile["provider"], fields)
+        if verify:
+            await transport.authorize()
+            if transport.author_id != profile["author_id"]:
+                raise ProviderError("pin_mismatch")
+        projection = Projection(
+            installation.core, transport, root, room_id=profile["room_id"],
+            projection_id=profile["projection_id"],
+            group_id=fields["room"], deployment=profile["deployment"], epoch=profile["epoch"],
+            writer=profile["writer"], author_id=profile["author_id"], token=profile["projection_token"],
+        )
+        resources.callback(projection.close)
+        yield installation, projection
+
+
+@asynccontextmanager
+async def designated_client(
+    root: Path, *, transport: HistoryRoom | None = None, clock=None, notify_command=None,
+):
+    """Activate the same authenticated Client pipeline with an in-process authority."""
+    async with _projector(root, transport, clock) as (installation, projection):
+        secret = secrets.token_urlsafe(32)
+        config = installation.config(notify_command, renewal_secret=secret)
+        key = owner_key(config)
+        upstream = LocalAuthorityUpstream(
+            installation.core, secure_private=config.secure_private, projection=projection,
+        )
+        async with AsyncExitStack() as resources:
+            resources.push_async_callback(upstream.close)
+            desktop = await resources.enter_async_context(desktop_console(str(root)))
+            reader = await _activate_client(
+                resources, config, desktop, upstream=upstream, headless_secret=secret,
+            )
+            url = await resources.enter_async_context(serve_console(reader))
+            resources.enter_context(_designated.owner_grant(root, key))
+            yield DesignatedClient(
+                config, installation.core, projection, projection.room_id,
+                root / "authority.sqlite3", reader, url, key,
+            )
+
+
+async def _run_designated(args):
+    if args.command == "designated-init":
+        fields = _designated.read_private(args.fields)
+        if not fields.keys() <= {"room", "workspace", "profile", "credential"} or not all(
+            isinstance(v, str) for v in fields.values()
+        ):
+            raise ConfigError("Invalid designated provider settings")
+        if args.root.exists():
+            raise ConfigError("Choose a new authority directory")
+        async with AsyncExitStack() as resources:
+            transport = await _designated_transport(resources, args.provider, fields)
+            await transport.authorize()
+            if transport.author_id != args.author_id:
+                raise ProviderError("pin_mismatch")
+        _designated.provision(
+            args.root, provider=args.provider, fields=fields,
+            author_id=args.author_id, auto_approve=args.auto_approve,
+            secure_private=not args.disable_private,
+        )
+        print(args.root / "agent.json")
+    elif args.command == "designated-serve":
+        async with designated_client(args.root) as active:
+            print(active.console_url, flush=True)
+            await asyncio.Event().wait()
+    else:
+        async with _projector(args.root, None, verify=False) as (_, projection):
+            if args.command == "designated-status":
+                result = projection.status()
+                if args.audit_after is not None:
+                    result["audit"] = projection.audit(after=args.audit_after)
+            elif args.command == "designated-abandon":
+                result = projection.abandon(args.message_id)
+            else:
+                result = await projection.flush()
+            print(json.dumps(result))
 
 
 async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow_stop_for_update=False):
@@ -342,8 +459,11 @@ async def _console_endpoint(path):
 
 
 async def _owner(args):
-    config = read_config(args.config)
-    key = owner_key(config)
+    if args.config.is_dir():
+        socket_path, key = _designated.owner_endpoint(args.config)
+    else:
+        config = read_config(args.config)
+        socket_path, key = config.socket_path, owner_key(config)
     if key is None:
         raise ConfigError("Owner commands need account_token or enrollment_key")
     if args.command == "wake":
@@ -392,7 +512,7 @@ async def _owner(args):
         else:
             method = "decide_session"
             params["state"] = {"approve": "approved", "reject": "rejected"}[args.decision]
-    return await call(config.socket_path, key, method, params)
+    return await call(socket_path, key, method, params)
 
 
 async def _manage_member(args):
@@ -530,12 +650,34 @@ def main(argv=None):
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
+    for operation in ("init", "serve", "status", "flush", "abandon"):
+        authority = commands.add_parser(f"designated-{operation}")
+        authority.add_argument("--root", required=True, type=Path)
+        if operation == "init":
+            authority.add_argument("--provider", required=True, choices=tuple(ADAPTERS))
+            authority.add_argument("--fields", required=True, type=Path)
+            authority.add_argument("--author-id", required=True)
+            authority.add_argument("--auto-approve", action="store_true")
+            authority.add_argument("--disable-private", action="store_true")
+        elif operation == "status":
+            authority.add_argument("--audit-after", type=int)
+        elif operation == "abandon":
+            authority.add_argument("--message-id", type=int, required=True)
     args = parser.parse_args(argv)
     if args.command == "sessions" and not hasattr(args, "config"):
         sessions.error("the following arguments are required: --config")
 
     try:
-        if args.command == "init-binding":
+        if args.command.startswith("designated-"):
+            try:
+                asyncio.run(_run_designated(args))
+            except (ProviderError, CollaborationError) as exc:
+                raise ConfigError(f"Designated Client failed ({exc.code})") from None
+            except (ValueError, TypeError, KeyError):
+                raise ConfigError("Invalid designated settings or action") from None
+            except KeyboardInterrupt:
+                return 0
+        elif args.command == "init-binding":
             print(
                 json.dumps(
                     {

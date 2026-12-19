@@ -572,6 +572,10 @@ class ConsoleReader:
         self, session: ConsoleSession, path: str, query: dict | None = None,
         *, guard: Callable[[], None] | None = None,
     ):
+        if getattr(self._lifecycle, "secure_private", True) is not True and (
+            path == "/rooms/private-retention-policy" or path.endswith("/invitations")
+        ):
+            raise ClientError("private_transport_unavailable", "Private operations are disabled.")
         async with self._reads:
             if self._current(session.id) != session:
                 raise self._session_error(session.id, session.revision)
@@ -595,6 +599,11 @@ class ConsoleReader:
         self, identity: str, path: str, body: dict | None,
         *, command: tuple[str, dict] | None = None,
     ) -> dict:
+        if getattr(self._lifecycle, "secure_private", True) is not True and (
+            "invitations" in path.split("/") or (body or {}).get("visibility") == "private"
+            or {"invitation_token", "invitation_id"} & (body or {}).keys()
+        ):
+            raise ClientError("private_transport_unavailable", "Private operations are disabled.")
         async with self._reads:
             session = self._current(identity)
             if session is None:

@@ -64,12 +64,15 @@ class ClientConfig:
     codex_queue_tracking: bool | None = None
     codex_homes: tuple[str, ...] = ()
     zcode_state: str | None = None
+    secure_private: bool = True
 
     @property
     def remember_scope(self) -> str | None:
         if self.server_socket is None and not self.server_url.startswith("https://"):
             return None
         transport = f"{self.server_url}\0{self.server_socket or ''}"
+        if not self.secure_private:
+            transport += "\0public-only"
         if self.managed_ssh is not None:
             transport += f"\0{self.managed_ssh.host}\0{self.managed_ssh.remote_port}"
             if self.managed_ssh.ssh_port or self.managed_ssh.identity_file:
@@ -138,6 +141,7 @@ def _read(path):
         "console_port",
         "dsh_state",
         "zcode_state",
+        "secure_private",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -292,6 +296,9 @@ def _parse(path, data):
         or zcode_state and not Path(zcode_state).is_absolute()
     ):
         raise ConfigError("zcode_state must be an absolute path or an empty string")
+    secure_private = data.get("secure_private", True)
+    if type(secure_private) is not bool:
+        raise ConfigError("secure_private must be a boolean")
     return ClientConfig(
         server_url,
         socket_path,
@@ -311,6 +318,7 @@ def _parse(path, data):
         codex_queue_tracking,
         codex_homes,
         zcode_state,
+        secure_private=secure_private,
     )
 
 
