@@ -116,6 +116,9 @@ class Server:
                     }
                 )
                 receipt["message_id"] = message_id
+                receipt["membership_id"] = self.membership
+                receipt["member_id"] = MEMBER
+                receipt["version"] = self.version
             elif kind in {"create_task", "record_task_progress"}:
                 receipt["task_id"] = TASK
             elif kind == "join_room":
@@ -746,7 +749,6 @@ def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
                 "status": "revoked",
                 "created_at": "2026-12-19T00:00:00Z",
                 "expires_at": "2026-12-20T00:00:00Z",
-                "has_token": False,
             }
         else:
             receipt = {
@@ -841,3 +843,75 @@ def test_client_has_no_direct_handoff_or_invitation_write_routes():
                 node.args[0].value == "POST"
                 and node.args[1].value in forbidden_post_routes
             ), f"{path.name} still defines a direct POST {node.args[1].value}"
+
+
+def test_receipt_field_tables_match_and_hide_text_or_tokens():
+    from teamup_client._room_commands import RECEIPT_FIELDS
+    from teamup_core.collaboration import _COMMAND_RECEIPT_FIELDS
+
+    assert RECEIPT_FIELDS == _COMMAND_RECEIPT_FIELDS
+    old = {
+        "room_id", "membership_id", "member_id", "version", "message_id",
+        "task_id", "departure_event_id",
+    }
+    for kind in (
+        "create_room", "join_room", "leave_room", "remove_member",
+        "publish_board", "acknowledge_board", "send_message", "create_task",
+        "join_task", "record_task_progress", "finish_task",
+    ):
+        assert RECEIPT_FIELDS[kind] == old
+    for fields in RECEIPT_FIELDS.values():
+        assert "text" not in fields
+        assert not any(field.endswith("_token") for field in fields)
+
+
+def test_main_era_receipt_shapes_are_still_accepted():
+    from teamup_client._room_commands import RoomCommands
+    from teamup_client._room_store import StoredCommand
+
+    generation = "generation-1"
+    shapes = {
+        "create_room": ({"room_id": ROOM, "membership_id": "1" * 32}, {}),
+        "join_room": ({"room_id": ROOM, "membership_id": "1" * 32}, {}),
+        "leave_room": ({"room_id": ROOM, "departure_event_id": 7}, {}),
+        "remove_member": (
+            {"room_id": ROOM, "member_id": MEMBER, "departure_event_id": 7},
+            {"target_member_id": MEMBER},
+        ),
+        "publish_board": ({"room_id": ROOM, "version": 6}, {"version": 5}),
+        "acknowledge_board": ({"room_id": ROOM, "version": 5}, {"version": 5}),
+        "send_message": (
+            {
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "member_id": MEMBER,
+                "message_id": 42,
+            },
+            {},
+        ),
+        "create_task": ({"room_id": ROOM, "task_id": TASK}, {}),
+        "join_task": ({"room_id": ROOM, "task_id": TASK}, {}),
+        "record_task_progress": ({"room_id": ROOM, "task_id": TASK}, {}),
+        "finish_task": ({"room_id": ROOM, "task_id": TASK}, {}),
+    }
+    for kind, (receipt, parameters) in shapes.items():
+        command = StoredCommand(
+            operation_id="op",
+            room_id=ROOM,
+            generation=generation,
+            membership_id=None,
+            intent="",
+            request={"kind": kind, "parameters": parameters},
+            attempts=0,
+            blocked=False,
+            receipt=None,
+        )
+        result = {
+            "operation_id": "op",
+            "server_generation": generation,
+            "receipt": {"kind": kind, **receipt},
+        }
+        assert RoomCommands._validate_receipt(command, command.request, result) == {
+            "kind": kind,
+            **receipt,
+        }

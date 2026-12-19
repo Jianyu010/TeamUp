@@ -38,18 +38,18 @@ RETRY_KEYS = {
 }
 TASKS = {"create_task", "join_task", "record_task_progress", "finish_task"}
 RECEIPT_FIELDS = {
-    "create_room": {"room_id", "membership_id"},
-    "join_room": {"room_id", "membership_id"},
+    **{
+        kind: {
+            "room_id", "membership_id", "member_id", "version", "message_id",
+            "task_id", "departure_event_id",
+        }
+        for kind in (
+            "create_room", "join_room", "leave_room", "remove_member",
+            "publish_board", "acknowledge_board", "send_message", "create_task",
+            "join_task", "record_task_progress", "finish_task",
+        )
+    },
     "accept_invitation": {"room_id", "membership_id"},
-    "leave_room": {"room_id", "departure_event_id"},
-    "remove_member": {"room_id", "member_id", "departure_event_id"},
-    "publish_board": {"room_id", "version"},
-    "acknowledge_board": {"room_id", "version"},
-    "send_message": {"room_id", "message_id"},
-    "create_task": {"room_id", "task_id"},
-    "join_task": {"room_id", "task_id"},
-    "record_task_progress": {"room_id", "task_id"},
-    "finish_task": {"room_id", "task_id"},
     "handoff_leadership": {
         "room_id", "leader_member_id", "leadership_epoch", "pending", "left"
     },
@@ -59,7 +59,7 @@ RECEIPT_FIELDS = {
     },
     "revoke_invitation": {
         "room_id", "invitation_id", "invitee_member_id", "issuer_member_id",
-        "status", "created_at", "expires_at", "has_token",
+        "status", "created_at", "expires_at",
     },
 }
 ACCESS_LOST = {
