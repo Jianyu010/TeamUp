@@ -13,6 +13,7 @@
 | [可选 HTTPS 直连](team-https.zh-CN.md) | Caddy 终止 TLS、稳定 DNS、证书配对与源码分发的可选部署路径 |
 | [v1 试跑](quickstart.zh-CN.md) | Server、Client、MCP 安装和两会话验收 |
 | [客户端通信接口](communication.md) | 绑定身份后的发送、收件箱读取、变更信号和确认语义 |
+| [外部历史检查点与重放](history-checkpoint.md) | 外部房间历史的检查点、排序证据、head 规则、回看窗口、迟到行、重复与编辑、拒绝状态与重新基线、`order none` 以及按邮箱串行化的并发规则（#415、#398，英文契约） |
 | [Client–Server v1](client-server-v1.md) | HTTPS、SSE、认证、房间成员与策略、成员心跳、定向通知及错误语义 |
 | [Control Console](control-console.md) | 只读控制台：操作员鉴权、授权、静态托管与只读路由（rooms/roster/Timeline/Chats，stage 3） |
 | [会话历史、搜索与保留](conversation-history.md) | 房间历史策略、消息时间戳、历史反向分页、房间搜索与房间及私聊到期清理的 #6 增量契约（含控制台正文授权引用） |

@@ -15,7 +15,7 @@ Each operation runs for one authorized reader or sender within one configured wo
 
 ## Ordering evidence on Change and Page (#415)
 
-`Change` carries `order`, one of `contract_newest_first`, `timestamp` or `none`, and an optional normalized `ordered_at` that only a provider guaranteeing a timestamp supplies. `Page` carries the same declaration for the page it returns. Both default to `order none` for any adapter that does not declare evidence, so an existing adapter keeps working and claims no ordering, and page position is evidence only under `contract_newest_first`. The [history checkpoint and replay contract](history-checkpoint.md) defines the checkpoint, head, lookback window, late-row, duplicate, refusal and concurrency rules that consume these fields. Provider and caller owner agreement on this interface change is pending; no code changes until it is agreed.
+The evidence declaration is a property of the read call: `Page` carries `order`, one of `contract_newest_first`, `timestamp` or `none`, and each `Change` carries an optional `ordered_at`, an integer number of microseconds, that only a provider guaranteeing a timestamp supplies. The declaration defaults to `order none` for any adapter that does not declare evidence, so an existing adapter keeps working and claims no ordering, and page position is evidence only under `contract_newest_first`. The [history checkpoint and replay contract](history-checkpoint.md) defines the checkpoint, head, lookback window, late-row, duplicate, refusal and concurrency rules that consume these fields. Provider and caller owner agreement on this interface change is pending; no code changes until it is agreed.
 
 ## Native specialization
 

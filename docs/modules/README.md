@@ -13,6 +13,7 @@
 | [Optional direct HTTPS](team-https.md) | Optional deployment with Caddy TLS termination, stable DNS, certificate pairing, and source distribution |
 | [v1 quickstart](quickstart.md) | Server, Client, and MCP setup and two-session acceptance checks |
 | [Client communication interfaces](communication.md) | Bound send, inbox reads, change signals and acknowledgment semantics |
+| [External history checkpoint and replay](history-checkpoint.md) | Checkpoint, ordering evidence, head rule, lookback window, late rows, duplicates and edits, refusal state and re-baseline, `order none` and per-mailbox concurrency for external room history (#415, #398) |
 | [Client–Server v1](client-server-v1.md) | HTTPS, SSE, authentication, room membership and policies, heartbeats, directed notifications, and error semantics |
 | [Control Console](control-console.md) | Operator authentication, authorization, static hosting, and read-only routes for rooms, roster, Timeline, and Chats (stage 3) |
 | [Conversation history, search, and retention](conversation-history.md) | Contract additions for #6, covering room history policies, message timestamps, backward paging, room search, expiration of room messages and DMs, and references to console message-body authorization |

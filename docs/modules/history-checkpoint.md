@@ -8,8 +8,8 @@ The contract covers external providers only, that is the `Mailbox` composition i
 
 Three constraints hold across every decision below.
 
-- Existing group-only profiles stay functional. Registration, binding, posting, receipts and full-scan reads keep working on the adapters as configured.
-- An unsupported incremental mode is refused rather than claiming ordering. No adapter presents page position as evidence the provider does not promise.
+- Existing group-only profiles stay functional. Registration, binding, posting, receipts and reads keep working on the adapters as configured.
+- An adapter that cannot support ordered incremental sync makes no ordering claim. It keeps today's best-effort behaviour and the status output reports the status value `order_unsupported`, so no adapter presents page position as evidence the provider does not promise.
 - Native errors are unchanged. This contract adds no native error code and removes none.
 
 ## Contract paths
@@ -19,9 +19,10 @@ These paths are the implementation boundary for task #30. The fix implements thi
 | Path | Role |
 | --- | --- |
 | `docs/modules/history-checkpoint.md` | This contract: checkpoint, evidence, head, window, late rows, duplicates, refusals, `order none`, concurrency and display order |
-| `docs/modules/communication.md` | Public-interface change: `Change` and `Page` carry the ordering evidence fields and default to `order none` for any adapter that does not declare it |
+| `docs/modules/communication.md` | Public-interface change: the evidence declaration is a property of the read call on `Page`, each `Change` carries an optional `ordered_at`, and the declaration defaults to `order none` for any adapter that does not declare it |
 | `docs/architecture/collaboration-parity-v1.md` | Verification note for the ordering and replay cases |
 | `docs/architecture/parity-evidence.md` | Gate evidence note, including the `concurrent_read` row that changes with the implementation |
+| `docs/modules/README.md` and `docs/modules/README.zh-CN.md` | Module index rows for this contract |
 
 The implementation these paths govern is the `Mailbox` and the Slack and Feishu adapters named above. Provider and caller owner agreement on the public-interface change is pending; no code changes until it is agreed.
 
@@ -33,17 +34,17 @@ The adapter normalizes the provider reference to text, so the Slack `ts`, the Fe
 
 ## Ordering evidence
 
-Every `Change` carries `order`, one of `contract_newest_first`, `timestamp` or `none`, with an optional normalized `ordered_at` only where the provider guarantees one; page position is evidence only under `contract_newest_first`, and an adapter that declares nothing defaults to `none`.
+The evidence declaration is a property of the read call: each `Page` carries `order`, one of `contract_newest_first`, `timestamp` or `none`, and each `Change` carries an optional `ordered_at` only where the provider guarantees one; page position is evidence only under `contract_newest_first`, and a call that declares nothing defaults to `none`.
 
 - `contract_newest_first` means the provider contract promises that each page is newest first. Only then is the position of a row inside a page evidence.
-- `timestamp` means the provider guarantees a per-row timestamp and the adapter normalizes it into `ordered_at`, a number. The shared core compares numbers and never compares reference strings.
-- `none` means the adapter declares no evidence. It is the default for any adapter that does not declare evidence.
+- `timestamp` means the provider guarantees a per-row timestamp and the adapter normalizes it into `ordered_at`, an integer number of microseconds. The shared core compares integers and never compares reference strings.
+- `none` means the call declares no evidence. It is the default for any adapter that does not declare evidence.
 
 ## Head
 
-The head moves only to a row that is newer by evidence, never regresses, and an `order none` row cannot move it. The head compare-and-set stays, and a non-TeamUp row can still move it, as today.
+For a call that declares evidence, the head moves only to a row that is newer by evidence, never regresses, and an `order none` row cannot move it. The head compare-and-set stays, and a non-TeamUp row can still move it, as today.
 
-The compare-and-set is the existing check that the stored head still equals the value read at the start of the scan before the rows and the new head are written together. A row that does not parse as a TeamUp envelope is still eligible to move the head, which preserves current behavior.
+The compare-and-set is the existing check that the stored head still equals the value read at the start of the scan before the rows and the new head are written together. A row that does not parse as a TeamUp envelope is still eligible to move the head, which preserves current behavior. An `order none` row here is a row that carries no evidence inside a call that declares evidence, for example a row whose timestamp is missing. An adapter that declares no evidence is outside this rule and keeps today's best-effort head, as the `order none` section states.
 
 ## Lookback window
 
@@ -53,11 +54,11 @@ A window-edge test pins the boundary: a row just inside the window is inserted, 
 
 ## Late rows
 
-Within the window the scan continues past the stored head. A row older by evidence is inserted without moving the head and its mention is recorded, so late mentions are never lost. A row newer by evidence positioned behind the boundary is a detectable regression: refuse with `history_gap` or `invalid_page` and leave the cursor unchanged.
+Within the window the scan continues past the stored head. A row older by evidence is inserted without moving the head and its mention is recorded, so late mentions are never lost. A row newer by evidence positioned behind the boundary is a detectable regression: refuse with `history_gap` and leave the cursor unchanged.
 
 ## Missing timestamps
 
-A missing timestamp is not an error; the row carries `order none` unless the provider contract promises newest-first.
+A missing timestamp is not an error. The row carries no `ordered_at`, so it cannot move the head unless the call declares `contract_newest_first`.
 
 ## Ties
 
@@ -73,21 +74,23 @@ Content refresh is out of scope. The stored body is never replaced after the fir
 
 A refusal stores a state of code, reference and time that the status output surfaces, nothing auto-rebaselines, and the owner has exactly one explicit re-baseline action, which is itself tested.
 
-Every refusal otherwise leaves the cursor unchanged. The status output that already reports binding and unread state carries the stored refusal, so an owner can see why a conversation stopped advancing without reading provider payloads.
+The re-baseline action clears the refusal state and then rescans from the stored head, so every mention since the old head is delivered. It never skips a range, and if an owner chooses to skip, the skipped range is recorded in the status output.
+
+The re-baseline records the anomalous reference as acknowledged, so later scans skip it, and the status output shows the acknowledged references. That is how a sticky duplicate refusal ends: the refusal holds until the owner acts.
+
+A page is applied atomically. A refusal rolls back the whole page, applies no other row from it, and leaves the cursor unchanged.
 
 Display order follows the same decision. The Console shows the timeline by local sequence, which is arrival order and not chronological, and a late mention is delivered once and an earlier cursor does not mark it delivered. Because a late row receives a new, higher local sequence, a cursor already returned to a caller can never cover it, and the mention is delivered on the next read.
 
 ## `order none`
 
-An `order none` provider cannot support incremental sync: incremental mode is refused with the defined code `order_unsupported`, and no separate progress marker is introduced to work around it.
+For an adapter that declares no evidence, the contract keeps today's head-based incremental behaviour, explicitly labelled best-effort with no ordering claim, and the status output reports `ordering: unsupported`.
 
-An `order none` adapter never establishes and never advances the shared checkpoint, and the status output reports `ordering: unsupported`. No incremental mode is ever claimed.
+The `Mailbox` stores the first row of the first page as its head, exactly as it does today. That is not an ordering claim. Rows that arrive behind that head may be missed, which is the documented limitation of `order none` and the reason the late-row, head-regression and window rules do not apply to it.
 
-A sync on an `order none` adapter performs a full scan from the provider's beginning, applies rows with the existing reference dedupe, and records mentions. It never resumes from a stored checkpoint. A stored checkpoint, for example one left by an earlier version, is ignored and left untouched, so an existing group-only profile stays functional; the owner clears it with the re-baseline action when the adapter later declares evidence.
+When an adapter later declares evidence, the contract rules apply from the next sync after the owner's re-baseline.
 
-`order_unsupported` is the reported sync mode, meaning incremental mode is refused. It is not a refusal of the scan itself.
-
-A full scan is bounded by the adapter's page cap, and a conversation beyond it reports `history_gap`. That bound is a documented limitation of `order none`.
+The duplicate, edit, refusal-state, re-baseline, concurrency and display rules still apply to `order none`, because they need no ordering evidence.
 
 ## Provider declarations
 
@@ -99,11 +102,11 @@ The vendor page is <https://docs.slack.dev/reference/methods/conversations.histo
 
 The `oldest`/`latest` form carries a boundary fixture. With `latest` set at the stored head and `inclusive` true, the provider returns the head row itself, as the page's typical response with `latest` and `inclusive` specified shows, so the adapter must drop or dedupe that row. Switching the adapter requires a fixture that pins this inclusive-boundary behavior and shows that the head row is not inserted twice and that the head does not move.
 
-Slack `ts` is declared as timestamp evidence, normalized in the adapter to a number of decimal seconds with microsecond digits. The shared core never compares the reference strings. An edited Slack message keeps its `ts`, so a repeated reference with the same author is an edit under the duplicate rule and must not be refused.
+Slack `ts` is declared as timestamp evidence, normalized in the adapter to an integer number of microseconds from its decimal seconds with microsecond digits. The shared core never compares the reference strings. An edited Slack message keeps its `ts`, so a repeated reference with the same author is an edit under the duplicate rule and must not be refused.
 
 ### Feishu
 
-Feishu declares `order none`, so the status output reports `ordering: unsupported` and incremental mode is refused with `order_unsupported`. No Feishu ordering claim is made. The adapter sends `sort_type=ByCreateTimeDesc`, but the guarantee, the tie order and the `create_time` resolution are unverified, and the reference page could not be read; [Backend parity evidence](../architecture/parity-evidence.md) records what would change that.
+Feishu declares `order none`, so the status output reports `ordering: unsupported` and no ordering claim is made. The adapter sends `sort_type=ByCreateTimeDesc`, but the guarantee, the tie order and the `create_time` resolution are unverified, and the reference page could not be read; [Backend parity evidence](../architecture/parity-evidence.md) records what would change that.
 
 ## Concurrency
 
@@ -116,8 +119,8 @@ The merged gate case `concurrent_read` changes to: both syncs succeed, exactly o
 | Responsibility | Requirement |
 | --- | --- |
 | Reference type and normalization | The adapter states the provider reference type and normalizes it to text. The reference is opaque and is never compared for ordering. |
-| Newest-first promise | The adapter declares whether the provider contract promises newest-first pages. Silence means `none`. |
-| Timestamp normalization | Where the provider guarantees a timestamp, the adapter normalizes it into the numeric `ordered_at`. The shared core never parses a reference. |
+| Newest-first promise | The adapter declares, per call, whether the provider contract promises newest-first pages. Silence means `none`. |
+| Timestamp normalization | Where the provider guarantees a timestamp, the adapter normalizes it into `ordered_at`, an integer number of microseconds. The shared core never parses a reference. |
 | Page size and continuation meaning | The adapter states its page size and what a continuation token means, including whether a token can repeat or expire. |
 | Lookback window | The adapter declares the row count read behind the stored head, defaulting to one provider page. |
 | Authorization | Every read and post re-checks current authorization at the provider. Authorization is never inferred from a checkpoint, a display name or room content. |
@@ -125,14 +128,13 @@ The merged gate case `concurrent_read` changes to: both syncs succeed, exactly o
 
 ## Error codes
 
-The two new codes are proposals in this contract and need the same provider and caller owner agreement as the interface change.
+The new code `duplicate_reference` is a proposal in this contract and needs the same provider and caller owner agreement as the interface change. `order_unsupported` is the status value behind the `ordering: unsupported` report, not an error code; it never fails a sync.
 
 | Code | Raised when | Terminal or retried |
 | --- | --- | --- |
-| `history_gap` | The stored head is not found within the window, a continuation repeats or exceeds the page cap, or a row newer by evidence is positioned behind the boundary | Terminal. The cursor is unchanged and the refusal state is stored. An automatic retry repeats the same gap. |
-| `invalid_page` | A page is malformed, names another conversation, or contradicts the declared evidence | Terminal. The cursor is unchanged and the refusal state is stored. |
-| `order_unsupported` | The reported sync mode of an `order none` adapter, meaning incremental mode is refused | Terminal for incremental mode. It needs an adapter that declares evidence, never a retry. It is not a refusal of the scan itself. |
-| `duplicate_reference` | A stored reference reappears with a different author | Terminal. It is an anomaly that needs owner attention, not a retry. |
+| `history_gap` | The stored head is not found within the page cap and continuation, a continuation repeats or exceeds the page cap, or a row newer by evidence is positioned behind the boundary | Terminal. The page is rolled back, the cursor is unchanged and the refusal state is stored. An automatic retry repeats the same gap. |
+| `invalid_page` | A page is malformed, including a row for another conversation, or contradicts the declared evidence | Terminal. The page is rolled back, the cursor is unchanged and the refusal state is stored. |
+| `duplicate_reference` | A stored reference reappears with a different author | Terminal and sticky. It is an anomaly that needs the owner's re-baseline, not a retry. |
 | `concurrent_read` | The head compare-and-set fails after the loser's single retry | Retried once by the loser after re-reading the first page, then terminal for that call. |
 
 A history code is terminal while `unavailable` is retried, which is why moving the native repeated-id refusal needs #417 coordination and a compatibility note.
@@ -144,19 +146,21 @@ The preserved strict regression `tests/contract/backend_parity/test_reordered_hi
 New cases:
 
 - A late row after the boundary is inserted without moving the head, and its mention is recorded.
-- A row newer by evidence behind the boundary is refused with `history_gap` or `invalid_page`, and the cursor is unchanged.
+- A row newer by evidence behind the boundary is refused with `history_gap`, and the cursor is unchanged.
 - A head-regression attempt leaves the head where it was.
-- A missing-timestamp row carries `order none` and is not an error.
+- A burst larger than one page still finds the head.
+- A missing-timestamp row carries no `ordered_at` and is not an error.
+- Two Slack `ts` values that differ only in the last digit order correctly as integers.
 - A tie with different content orders by the declared tiebreak and does not move the head.
-- A duplicate reference with a different author is refused.
+- A duplicate reference with a different author is refused, and the refusal rolls back the whole page, applies no other row and leaves the cursor unchanged.
 - An edited row inside the window, on both providers, keeps the first-stored content, records an edit counter and refuses nothing.
 - The window edge: a row just inside is inserted and a row just outside is not.
-- The refusal-then-rebaseline path: the refusal state is stored and surfaced, and the single owner action clears it.
-- An `order none` provider fails closed on incremental mode: no checkpoint is established or advanced, and no ordering is claimed.
+- The refusal-then-rebaseline path: the refusal state is stored and surfaced, and the single owner action clears it, rescans from the stored head, records the anomalous reference as acknowledged and shows it in the status output.
+- An `order none` provider keeps today's best-effort head, claims no ordering and reports `ordering: unsupported`.
 - The concurrent-read retry: both syncs succeed, exactly one applies, one row per reference, head unchanged.
 - The Slack inclusive-boundary fixture: with `latest` at the stored head and `inclusive` true, the head row is not inserted twice and the head does not move.
 
-Existing cases that must stay green are the v1 transport set (`send`, `expired`, `throttle_retry`, `lost_ack`, `addressed`, `arrival_spoof`, `private_denial`) and the v2 fault cases that do not depend on ordering (`disconnect`, `duplicate_history`, `dropped_ack`, `restart_retry`, `revoked`, `private_send_no_leak`, `continuation_loop`). Two cases change with the implementation: `concurrent_read` changes as stated above, and `duplicate_ref_first_wins` changes because a different author is now refused rather than tolerated. The native variants of the duplicate and continuation cases stay on the adapter's own guard.
+Existing cases that must stay green are the v1 transport set (`send`, `expired`, `throttle_retry`, `lost_ack`, `addressed`, `arrival_spoof`, `private_denial`) and the v2 fault cases that do not depend on ordering (`disconnect`, `duplicate_history`, `dropped_ack`, `restart_retry`, `revoked`, `private_send_no_leak`, `continuation_loop`). Two cases change with the implementation: `concurrent_read` changes as stated above, and `duplicate_ref_first_wins` changes because a different author is now refused rather than tolerated; the changed case must assert that the refusal rolls back the whole page, applies no other row and leaves the cursor unchanged. The native variants of the duplicate and continuation cases stay on the adapter's own guard.
 
 ## Limitations
 
@@ -164,6 +168,6 @@ Existing cases that must stay green are the v1 transport set (`send`, `expired`,
 - The Feishu `sort_type` guarantee, tie order and `create_time` resolution are unverified, and the reference page could not be read.
 - No timestamp normalization exists in any adapter today; `ordered_at` is a contract field without an implementation.
 - The native `Mailbox` composition used by the parity fixtures is a fixture, not production native.
-- A full scan on an `order none` adapter is bounded by the adapter's page cap, and a conversation beyond it reports `history_gap`.
-- The preserved regression asserts a final local order that is chronological after a late row, which this contract does not promise, because local sequence is arrival order. When the case joins the gate, that chronological-order assertion is replaced by the contract rule that the local sequence is arrival order, while the no-duplicate, late-row-inserted and no-head-regression assertions stay.
+- An `order none` adapter may miss rows that arrive behind its best-effort head.
+- The preserved regression asserts a final local order that is chronological after a late row, which this contract does not promise, because local sequence is arrival order. When the case joins the gate, that chronological-order assertion is replaced by an assertion that the late row's local sequence is greater than the head row's, while the no-duplicate, late-row-inserted and no-head-regression assertions stay.
 - The preserved regression also parametrizes the native fixture, whose evidence would be the Server's event order. This contract adds no such evidence kind, so the native variant of the ordering case is left to the native owners with #417.
