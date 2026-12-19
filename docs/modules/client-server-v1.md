@@ -240,9 +240,9 @@ Member-bound invitation tokens (`issue_token`) are retired: new issuance fails w
 `invitation_token_retired`; previously issued tokens still redeem once through the
 named invitation API.
 
-New Clients submit handoff, confirm, invite, accept-invitation and revoke-invitation
-operations through the durable room-command queue. The Server must advertise those
-kinds in `GET /v1/sync/capabilities`. If a required kind is absent, the Client returns
+New Clients submit handoff, confirm, invite and revoke-invitation operations
+through the durable room-command queue. The Server must advertise those kinds in
+`GET /v1/sync/capabilities`. If a required kind is absent, the Client returns
 `unsupported_capability` naming the missing kind and asks the owner to upgrade the
 Server; there is no direct-endpoint fallback. Upgrade the Server before using these
 operations from a new Client.
