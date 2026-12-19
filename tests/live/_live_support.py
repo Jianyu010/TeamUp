@@ -89,7 +89,7 @@ def _shape(*parts):
     return re.compile("".join(parts))
 
 
-_SLACK_SHAPE = _shape("xo", "x", "[A-Za-z]-[A-Za-z0-9-]{10,}")
+_SLACK_SHAPE = _shape("xo", "x", "[A-Za-z]-[A-Za-z0-9_-]{10,}")
 _TENANT_SHAPE = _shape(r"\bt-", "[A-Za-z0-9_-]{16,}")
 _JWT_SHAPE = _shape(
     "ey",
@@ -284,8 +284,9 @@ def scrub_report(report):
     Exactly these paths are redacted, and each one has a sentinel test:
 
     - the longrepr of a failing assertion;
-    - the captured sections, which are what ``capstdout``, ``capstderr`` and
-      ``caplog`` read, so a printed, errored or logged credential is removed;
+    - the captured sections, which pytest builds from the global capture, so
+      a printed or errored credential is removed; an in-process ``caplog``
+      record is scrubbed earlier, by the log record factory;
     - the reason of a skip, whose longrepr keeps its three-part tuple shape.
 
     Nothing else in the report is touched.

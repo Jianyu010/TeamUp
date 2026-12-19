@@ -164,7 +164,10 @@ def live_state():
 
 @pytest.fixture(scope="session")
 def live_session(live_state):
-    """The paced live entry point, or a skip when the run is not enabled."""
+    """The live entry point, or a skip when the run is not enabled or not configured.
+
+    Pacing is enforced at the provider boundary, not by this fixture.
+    """
     if os.environ.get(LIVE_VARIABLE) != "1":
         pytest.skip(NOT_RUN_REASON)
     try:
