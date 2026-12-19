@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from tests._env import minimal_env
 from tests._source import ROOT
 from tests.live._live_support import (
     LIVE_LABEL,
@@ -307,15 +308,20 @@ def test_the_evidence_directory_and_file_are_private(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_the_evidence_record_states_the_privacy_it_can_promise(monkeypatch):
-    """The Windows branch is exercised on POSIX, by patching os.name."""
-    assert evidence_privacy() == "evidence directory mode 0700, record mode 0600"
-    record = EvidenceWriter(_HERE).build(sample_record())
-    assert record["evidence_privacy"] == evidence_privacy()
-    monkeypatch.setattr(os, "name", "nt")
-    assert evidence_privacy() == "evidence ACLs not restricted (Windows)"
-    record = EvidenceWriter(_HERE).build(sample_record())
-    assert record["evidence_privacy"] == "evidence ACLs not restricted (Windows)"
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        ("posix", "evidence directory mode 0700, record mode 0600"),
+        ("nt", "evidence ACLs not restricted (Windows)"),
+    ],
+)
+def test_the_evidence_record_states_the_privacy_it_can_promise(monkeypatch, platform, expected):
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "name", platform)
+        privacy = evidence_privacy()
+        record = EvidenceWriter(_HERE).build(sample_record())
+    assert privacy == expected
+    assert record["evidence_privacy"] == expected
 
 
 def test_the_evidence_record_reports_both_exact_redaction_modes():
@@ -532,36 +538,44 @@ def _fake_provider(calls, *, limit_auth=False):
     return _Transport
 
 
-def _run_probe(tmp_path, name, source, *options):
-    """Run one probe test file in a subprocess and return its whole output."""
+def _run_probe(
+    tmp_path, name, source, *options, credential=None, expected=pytest.ExitCode.TESTS_FAILED
+):
+    """Run an isolated failing or skipped test with one report hook."""
     probe = tmp_path / name
     probe.write_text(source, encoding="utf-8")
-    environment = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(tmp_path),
-        "LANG": "C.UTF-8",
+    extra = {
         "PYTHONPATH": str(ROOT),
+        "PYTHONUTF8": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
     }
+    if credential is None:
+        options = ("-p", "tests.live._report_plugin", *options)
+    else:
+        # Copy the real hook so pytest collects the probe under its _HERE.
+        (tmp_path / "conftest.py").write_bytes((_HERE / "conftest.py").read_bytes())
+        extra.update(_chat_environ(TEAMUP_CHAT_CREDENTIAL=credential))
+        extra["TEAMUP_LIVE_EVIDENCE_DIR"] = str(tmp_path / "evidence")
     completed = subprocess.run(
         [
             sys.executable,
             "-m",
             "pytest",
-            str(probe),
+            probe.name,
             "-q",
+            "--color=no",
             "-p",
             "no:cacheprovider",
-            "-p",
-            "tests.live._report_plugin",
             *options,
         ],
-        env=environment,
+        env=minimal_env(extra, home=tmp_path),
         capture_output=True,
-        text=True,
-        cwd=str(tmp_path),
+        encoding="utf-8",
+        cwd=tmp_path,
         timeout=180,
         check=False,
     )
+    assert completed.returncode == expected
     return completed.stdout + completed.stderr
 
 
@@ -661,42 +675,43 @@ def test_an_auth_call_takes_a_pacing_slot():
     assert elapsed >= 0.9 * pacer.send_interval
 
 
+def test_exact_match_scrubs_the_live_failure_report(tmp_path):
+    """Exercise the real live conftest with a credential no shape can catch."""
+    value = secrets.token_hex(8)
+    assert not contains_token_shape(value)
+    source = (
+        "import logging\n"
+        "import os\n"
+        "import sys\n"
+        "from tests.live._live_support import configuration\n"
+        "\n"
+        "def test_exact_failure():\n"
+        "    configuration()\n"
+        "    value = os.environ['TEAMUP_CHAT_CREDENTIAL']\n"
+        "    print('stdout=' + value)\n"
+        "    print('stderr=' + value, file=sys.stderr)\n"
+        "    logging.warning('log=%s', value)\n"
+        "    raise AssertionError('failure=' + value)\n"
+    )
+    # Use the only ungated module name. Never opt in to a live run.
+    output = _run_probe(
+        tmp_path, "test_live_redaction.py", source, "--tb=short", credential=value
+    )
+    assert "1 failed" in output
+    assert value not in output
+    for marker in ("failure", "stdout", "stderr", "log"):
+        assert f"{marker}={REDACTED}" in output
+
+
 def test_a_failing_assertion_never_prints_the_credential(tmp_path):
     """A failing assertion is scrubbed in pytest's own report."""
     value = sentinel()
-    probe = tmp_path / "test_probe_report.py"
-    probe.write_text(
+    source = (
         "def test_fails_with_the_credential():\n"
         f"    secret = {value!r}\n"
-        "    assert secret in 'nothing'\n",
-        encoding="utf-8",
+        "    assert secret in 'nothing'\n"
     )
-    environment = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(tmp_path),
-        "LANG": "C.UTF-8",
-        "PYTHONPATH": str(ROOT),
-    }
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            str(probe),
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-p",
-            "tests.live._report_plugin",
-        ],
-        env=environment,
-        capture_output=True,
-        text=True,
-        cwd=str(tmp_path),
-        timeout=180,
-        check=False,
-    )
-    output = completed.stdout + completed.stderr
+    output = _run_probe(tmp_path, "test_probe_report.py", source)
     assert "1 failed" in output
     assert value not in output
 
@@ -742,7 +757,9 @@ def test_a_skip_reason_is_scrubbed_and_keeps_its_tuple_shape(tmp_path):
         "def test_skips_with_the_credential():\n"
         f"    pytest.skip({('skipped because ' + value)!r})\n"
     )
-    output = _run_probe(tmp_path, "test_probe_skip.py", source, "-rs")
+    output = _run_probe(
+        tmp_path, "test_probe_skip.py", source, "-rs", expected=pytest.ExitCode.OK
+    )
     assert "1 skipped" in output
     assert REDACTED in output
     assert value not in output
@@ -781,11 +798,18 @@ def prefixed_sentinel(shape, head=16, middle=8, tail=8):
         value = "t-" + random_part
     elif shape == "bearer":
         value = "Bearer " + random_part
-    else:
+    elif shape == "jwt":
         # The random part is the last of the three segments, so a shape that
         # stops at the underscore still matches and leaves a tail behind.
         value = "ey" + "J" + _mixed(9) + "." + _mixed(9) + "." + random_part
+    else:
+        raise ValueError(f"unknown shape: {shape}")
     return value, random_part
+
+
+def test_prefixed_sentinel_rejects_unknown_shapes():
+    with pytest.raises(ValueError, match="unknown shape"):
+        prefixed_sentinel("unknown")
 
 
 def surviving_windows(random_part, output, size=6):
@@ -836,6 +860,9 @@ def test_no_window_of_an_underscored_token_survives_any_redaction_path(
     outputs["report scrub"] = f"{report.longrepr}\n{report.sections[0][1]}"
 
     record = EvidenceWriter(tmp_path).build({"probe": value, "nested": [value]})
+    assert "withheld" not in record
+    assert record["probe"] == REDACTED
+    assert record["nested"] == [REDACTED]
     outputs["evidence writer"] = json.dumps(record, ensure_ascii=False, sort_keys=True)
 
     for path, output in outputs.items():
