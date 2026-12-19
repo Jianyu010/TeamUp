@@ -116,6 +116,54 @@ metadata. These are documented limits, with no live delivery claim.
 
 The fold's local store is the cursor plus receipts, keyed `(room, account, member_key, op_id)`, with the canonical payload (kind, args, prev) compared on retry. It reuses `authority.py`'s transactional storage primitives only. `ReplicaLedger.apply` requires signed Server receipts and live authorization (`authority.py:278-292`), which provider rows cannot supply, so it stays Native-only. Ingestion is the provider's read ACL; actor checks run at the row's prefix; disclosure is rechecked at read time.
 
+### Fold driver and storage
+
+The Client fold driver consumes authenticated, ordered top-level history and
+membership events. It calls the named argument validator in
+`_authority_rooms` without going through bearer routing. The core owns
+command authorization, preconditions and dispatch. The driver never imports
+the Server or its HTTP models. Invalid arguments return `invalid_request`.
+A backend with no verified unique ordering cannot create a fold room.
+Creation returns `unsupported_capability` before posting.
+
+The identity of an account includes its workspace or tenant. A member ID is
+UUIDv5 over a framed tuple of provider, workspace or tenant, authenticated
+account and member key. The ID is guessable and cannot authenticate anyone.
+A named invitation may address this UUID before the first operation of the
+invitee. The accepting sender and member key must derive exactly that UUID.
+For generated IDs the driver supplies the room and operation ID explicitly,
+together with the scoped actor. The core adds purpose and counter.
+Only the fold clock supplies liveness.
+
+Authorization uses folded membership at the operation's position in the
+ordered prefix. A later leave cannot invalidate an earlier authorized
+operation. A later admission cannot validate a rejected operation.
+Provider membership events are ordered inputs. The current reader snapshot
+is only a drift check for private rooms. It cannot authorize a historical
+command. A known account awaiting removal stays blocked for private posts
+until its authenticated leave or kick event. A share attestation is the
+issuer's final mediated redemption row. Only the first valid claim in order
+creates an admission. The loser receives a private refusal through the
+mediator. No token or refusal text is posted to the room.
+
+Each room has a dedicated on-disk Collaboration database, written only by the
+fold. The Client reuses the SQLite transaction primitive in `authority.py`.
+The projection, scoped receipts, pending actors and cursor commit together.
+Each commit compares and swaps the stored cursor against the expected cursor.
+A racing writer that loses rolls back and rereads. A crash before commit
+leaves no partial operation. Restart replays it with the same receipt.
+Wake or DM effects are eligible for delivery only after commit and are keyed
+by the scoped operation. Replaying a receipt cannot emit them again.
+
+Initial bootstrap reads history from genesis. On restart resume at the stored
+cursor and verify continuity. Corrupt or incompatible fold storage requires
+discarding that derived database and bootstrapping from an empty one. Never
+migrate it in place. A Native database cannot be used as fold storage.
+A missing previously applied row on a warm replica triggers divergence.
+A cold replica can detect the same loss only through a missing predecessor.
+For loss and edits compare the specified refusal states across histories,
+without assuming byte-identical digests for different observed prefixes.
+
 ### Invitations and share tokens
 
 These are two separate mechanisms that complement each other, on every backend:
