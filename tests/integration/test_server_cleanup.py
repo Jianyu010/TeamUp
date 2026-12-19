@@ -53,14 +53,12 @@ def test_cleanup_keeps_both_failures():
         finally:
             raise cleanup
 
-    with pytest.raises(ExceptionGroup) as raised:
-        with native._preserve_failure(broken()):
-            raise original
+    with pytest.raises(ExceptionGroup) as raised, native._preserve_failure(broken()):
+        raise original
     assert raised.value.exceptions == (original, cleanup)
     assert original.__traceback__ is not None
-    with pytest.raises(PermissionError) as alone:
-        with native._preserve_failure(broken()):
-            pass
+    with pytest.raises(PermissionError) as alone, native._preserve_failure(broken()):
+        pass
     assert alone.value is cleanup
 
 
