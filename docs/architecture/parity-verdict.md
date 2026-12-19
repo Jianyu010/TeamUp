@@ -65,7 +65,7 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63752, and `docs/a
 | faults | Feishu | macOS | pending-merge | msg-62828 | PR #441 merged at `bbd39185` (main `37935ed7`); measured at `3c70e199` | simulated | Same aggregate run; no live provider or real rate limit; Contract job failed at 3c70e199; PR #441 merged at bbd39185; re-run at main pending |
 | faults | Native | Windows | gap | msg-62872 | main `afc9791f` | simulated | Native faults cover Client retry and reservation only; Server-side dedup is not exercised |
 | ordering | Native | macOS | n/a | PR #470, msg-63752 | main `8cdf260b` | simulated | Native ordering cells `native-late_row`, `native-duplicate_reference` and `native-reordered_history` exist (#470, issue #459); the adapter declares `order none`, so this is `n/a` by declaration; ordering coverage, not a parity claim |
-| ordering | Native | Windows | n/a | PR #470, msg-63752 | main `8cdf260b` | simulated | Native ordering cells `native-late_row`, `native-duplicate_reference` and `native-reordered_history` exist (#470, issue #459); the adapter declares `order none`, so this is `n/a` by declaration; ordering coverage, not a parity claim |
+| ordering | Native | Windows | n/a | PR #470, msg-63752, the #470 local Windows run (113/12/3) | main `8cdf260b` | simulated | Native ordering cells `native-late_row`, `native-duplicate_reference` and `native-reordered_history` exist (#470, issue #459); the adapter declares `order none`, so this is `n/a` by declaration; ordering coverage, not a parity claim; the cells ran in that local Windows run |
 | ordering | Slack | macOS | pending-merge | msg-62828 | PR #441 merged at `bbd39185` (main `37935ed7`); measured at `3c70e199` | simulated | Standalone gate 77 passed, including early_end_without_head; Contract job failed at 3c70e199; PR #441 merged at bbd39185; re-run at main pending |
 | ordering | Slack | Windows | pass | msg-62799 | main `afc9791f` | simulated | 25 external ordering cases; synthetic transports, subprocess and external network blocked |
 | ordering | Slack | macOS | gap | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | The `latest`/`inclusive` walk is unverified against the vendor reference; fixtures pin behaviour only |
@@ -83,21 +83,18 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63752, and `docs/a
 | connection setup | Native | Windows | pending-merge | msg-62771, msg-62783 | PR #446 `a3541d8b`, unmerged | simulated | 110 Node and 18 Python isolated; no packaged Electron, real safeStorage, live credentials or cross-host; unmerged head, re-run at the merge commit |
 | connection setup | Native | Windows | gap | msg-62901, msg-62749 | main `8e075a07` | simulated | Simulated only until an installed #41 build runs it; saved-profile recovery and real helper operation untested |
 | connection setup | Native | macOS | blocked | msg-62753, msg-62773 | main `afc9791f` | none | No approved isolated macOS environment or matrix; App 0.4.1 excluded; the Haowen lane has not started |
-
 | wake | Native | macOS, Windows | gap | #48, msg-62947 | main `7e118cf3` | none | The DSH bridge detects an unserved session by matching controller error text; no typed signal exists yet; external dependency |
 | harness (cross-component) | Native | macOS | blocked | msg-62956 | main `7e118cf3` | none | `tests/system/test_cross_component.py::test_register_room_message_notice_ack` fails when a system HTTP proxy is set: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`; fixture bug, the product's loopback clients already set it; test-only fix pending |
 | faults | Native | Windows | pass | msg-62932, msg-62937, msg-62942, msg-62973, msg-62977, msg-63044 | main `8302bc97` (PR #448, merged) | simulated | The malformed-401 mapping found at b820b604 is fixed and merged; residual: publish_board and the membership kinds have independent probe evidence only, no checked-in durable case (msg-62974) |
 | retries | Native | Windows | pass | msg-62977, msg-62982, msg-63044 | main `8302bc97` (PR #448, merged) | simulated | Junfei Lead's durable oracle: 32/32 plus 12/12 membership = 44/44 across 11 command kinds, one operation ID and one effect; the 44 probes are independent evidence, and publish_board and the membership kinds have no checked-in durable case |
 | release gate | all | macOS | pass | msg-62944 | main `afc9791f` | simulated | Local isolated run: `run_matrix.py --release` 123 passed (48 transport + 27 ordering + 48 release); not a CI job |
 | release gate | all | CI/Linux | gap | parity-evidence.md L86 | main `7e118cf3` | none | Release CI job on main: none yet; a parity claim requires a passing release CI job invoking the runner with `--release` |
-
 | faults | Native | Windows | pass | msg-63044 | main `8302bc97` | simulated | test_faults 27/27, Native 9/9; `test_v1[native-disconnect]` distinguishes not_sent from outcome_unknown and `test_v1[native-restart_retry]` covers command_not_sent, generation block, no automatic resend on unknown and same-operation recovery; MockTransport; transport was also 7/7 at `7e118cf3` (msg-63001, msg-63017) |
 | faults | Slack | Windows | pass | msg-63044 | main `8302bc97` | simulated | test_faults 27/27, Slack 9/9; MockTransport; transport was also 7/7 at `7e118cf3` (msg-63001, msg-63017) |
 | faults | Feishu | Windows | pass | msg-63044 | main `8302bc97` | simulated | test_faults 27/27, Feishu 9/9; MockTransport; transport was also 7/7 at `7e118cf3` (msg-63001, msg-63017) |
 | ordering | Slack | Windows | pass | msg-63001, msg-63017 | main `7e118cf3` | simulated | Ordering Slack 15/15 |
 | ordering | Feishu | Windows | n/a | msg-63001, msg-63017 | main `7e118cf3` | simulated | 10/10 under `order none`; n/a by declaration |
 | faults | all | macOS | pending-merge | msg-63005 | PR #448 `ae58a346` (now merged as `8302bc97`; not re-run there) | simulated | test_faults 27/27 (9 per backend); Native NS-20J 1/1 and upstream send errors 72/72; the macOS requirement for #448 is met |
-
 | retries | Native | Windows | pass | msg-63044 | main `8302bc97` | simulated | Server-side: `tests/server/src/teamup_server/test_room_commands_http.py::test_durable_send_checks_actor_and_replays_without_a_second_message` passed on a real loopback Server (wrong actor denied, same receipt, one reader-visible message); this partly addresses gap 3 |
 | retries | Native | Windows | gap | msg-63065, msg-63066 | main `8302bc97` | simulated | Client-Server lost reply (send_message, unkeyed create_room): 2/2, a real Server behind a dropping relay, restart and reopen, one operation ID, one effect; independent probe, not checked in |
 ## macOS acceptance matrix from #46 (P1+P2)
@@ -171,7 +168,6 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | Native | 23 | 8 | 1 |
 | Slack | 45 | 2 | 1 |
 | Feishu | 40 | 2 | 1 |
-
 | Module | Native | Slack | Feishu |
 | --- | --- | --- | --- |
 | transport | 7 pass | 7 pass | 7 pass |
@@ -241,7 +237,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 ## Resolved and open questions for the reviewers
 
 1. Resolved by reading: `parity-evidence.md` line 76 is conditional ("until those scenarios have executable coverage"), all eight `test_release_<case>.py` files are on main, and `run_matrix.py` fails `--release` only on missing, ordering, invalid or pending gaps. A 125-pass run is consistent with that sentence, not a contradiction. The parity claim itself needs a passing release CI job invoking the runner with `--release` (line 86); msg-62828 was a local macOS run at an unmerged head, so it is pre-merge evidence. See the "release gate" rows.
-2. Every Windows and macOS run in the room used `afc9791f`, which predates #447. Main is `7e118cf3`.
+2. The early Windows and macOS runs in the room used `afc9791f`, which predates #447; later runs are at `7e118cf3`, `8302bc97`, `1e0c4f04` and `8cdf260b`.
 3. Rows at PR heads (#441, #446, #448, #452, #454) are not main. The lead's merge order is #447, then #446, then #426; after #426 lands, the stock Windows rerun replaces the 5/13 result.
 4. Superseded: the macOS lane (#46) reported its P1+P2 matrix at `afc9791f` (msg-63056, msg-63057); the `7e118cf3` and `8302bc97` reruns were in progress when this draft was written.
 5. The room's 125 at `3c70e199` is two more than 48 + 27 + 48 = 123, which Haowen's macOS run at `afc9791f` reports (msg-62944). The room does not itemize the two extra nodes at `3c70e199`.
