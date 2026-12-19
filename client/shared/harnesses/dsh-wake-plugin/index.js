@@ -203,7 +203,7 @@ export function apply(ctx, config = {}) {
     : defaultStatePath();
   ctx.effect(() => {
     let bridge;
-    const ready = startWakeBridge(ctx.sessionController, { statePath })
+    const ready = startWakeBridge(ctx.sessionController, { statePath, logger: ctx.logger })
       .then((instance) => {
         bridge = instance;
       })

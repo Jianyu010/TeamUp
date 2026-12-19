@@ -65,6 +65,46 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
   }
 });
 
+test('the Cordis apply hook logs a refused wake through ctx.logger', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-apply-log-'));
+  const statePath = join(dir, 'teamup-wake.state.json');
+  const warnings = [];
+  let setup;
+  let dispose;
+  const context = {
+    sessionController: {
+      async prompt() {
+        throw new Error('session "other-session" does not exist');
+      },
+    },
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    effect(install) { setup = install(); },
+  };
+
+  try {
+    apply(context, { statePath });
+    dispose = await setup;
+    const deadline = Date.now() + 3000;
+    while (!existsSync(statePath) && Date.now() < deadline) {
+      await delay(10);
+    }
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    const response = await fetch(state.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${state.token}`,
+      },
+      body: JSON.stringify({ sessionId: 'other-session', text: 'secret mention text' }),
+    });
+    assert.equal(response.status, 404);
+    assert.deepEqual(warnings, ['[teamup-dsh-wake] refused a wake for a session it is not serving']);
+  } finally {
+    await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Cordis disposal during startup closes the wake listener and removes its state', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-wake-dispose-'));
   const statePath = join(dir, 'teamup-wake.state.json');
