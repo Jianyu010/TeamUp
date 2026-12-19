@@ -622,21 +622,15 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
         nonlocal ready, last, unexpected, interruption
         try:
             ready = asyncio.run(probe())
-        except Exception:  # noqa: BLE001 - sanitize unexpected failures at the thread boundary
-            unexpected = True
-            last = _ReadinessFailure.UNAVAILABLE
-        except BaseException as exc:  # noqa: BLE001 - never forward raw exceptions to threading.excepthook
-            # Recreate control signals outside the worker without their data or traceback.
-            if isinstance(exc, asyncio.CancelledError):
-                interruption = asyncio.CancelledError()
-            elif isinstance(exc, KeyboardInterrupt):
+        except BaseException as exc:  # noqa: BLE001 - sanitize failures at the thread boundary
+            if isinstance(exc, KeyboardInterrupt):
                 interruption = KeyboardInterrupt()
             elif isinstance(exc, SystemExit):
                 interruption = SystemExit(0 if exc.code is None or (type(exc.code) is int and exc.code == 0) else 1)
-            elif isinstance(exc, GeneratorExit):
-                interruption = GeneratorExit()
             else:
-                interruption = BaseException(_ReadinessFailure.UNAVAILABLE)
+                # Cancellation in the private loop must not cancel the caller's task.
+                unexpected = True
+                last = _ReadinessFailure.UNAVAILABLE
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()

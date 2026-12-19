@@ -268,10 +268,38 @@ def test_worker_signal_is_sanitized(tmp_path, monkeypatch, capsys, signal):
     with pytest.raises(BaseException) as caught:
         _wait_for_windows_client(path, None, Mock(), "fixture", 1)
     assert leaks == []
-    assert type(caught.value) is signal
+    expected = signal if signal in (KeyboardInterrupt, SystemExit) else AssertionError
+    assert type(caught.value) is expected
+    if expected is AssertionError:
+        assert str(caught.value) == "Client readiness failed: unavailable"
     assert caught.value.__context__ is caught.value.__cause__ is None
     assert sentinel not in "".join(traceback.format_exception(caught.value))
     assert sentinel not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize(
+    "signal", [asyncio.CancelledError, GeneratorExit, BaseException]
+)
+def test_private_probe_failure_keeps_caller_running(tmp_path, monkeypatch, signal):
+    path = tmp_path / "client.sock"
+    path.touch()
+
+    async def probe(*args):
+        raise signal("private probe")
+
+    async def caller():
+        task = asyncio.current_task()
+        assert task is not None
+        with pytest.raises(
+            AssertionError, match="^Client readiness failed: unavailable$"
+        ):
+            _wait_for_windows_client(path, None, Mock(), "fixture", 1)
+        await asyncio.sleep(0)
+        assert asyncio.current_task() is task
+        assert not task.cancelled() and task.cancelling() == 0
+
+    monkeypatch.setattr(ipc, "call", probe)
+    asyncio.run(caller())
 
 
 def test_posix_keeps_socket_predicate(monkeypatch, tmp_path):
