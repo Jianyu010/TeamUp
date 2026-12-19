@@ -633,10 +633,9 @@ class BoundaryPages:
             return auth_response("slack")
         assert path == "/api/conversations.history"
         assert params["oldest"] == "0" and params["inclusive"] == "true"
-        continuation = params.get("cursor") == "c1"
-        if continuation:
-            # The provider returns the head row again.
-            assert params["latest"] == self.pages["latest"]
+        # The walk is by `latest` alone: no request carries a cursor.
+        assert "cursor" not in params
+        continuation = params.get("latest") == self.pages["latest"]
         rows, more = self.pages["second" if continuation else "first"]
         self.reads += 1
         return httpx.Response(
@@ -675,7 +674,7 @@ async def check_slack_inclusive_boundary(provider):
                 assert mail.status()["refusal"] is None
                 # The adapter dropped the boundary row it had already delivered.
                 assert wire.requests[-1][2]["latest"] == HEAD
-                assert wire.requests[-1][2]["cursor"] == "c1"
+                assert "cursor" not in wire.requests[-1][2]
             finally:
                 mail.close()
 

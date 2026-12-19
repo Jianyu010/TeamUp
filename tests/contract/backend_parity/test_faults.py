@@ -390,11 +390,39 @@ class CursorWire:
             return httpx.Response(200, json={"events": events})
         cursor = "c1" if self.mode == "repeat" else f"c{self.reads}"
         if self.provider == "slack":
+            # Slack walks by `latest` alone and never sends a cursor: the
+            # repeat mode answers with the boundary row alone, and the cap mode
+            # answers with one older row per read.
+            latest = request.url.params.get("latest")
+            assert "cursor" not in request.url.params
+            if self.mode == "repeat":
+                rows = [
+                    {
+                        "type": "message",
+                        "ts": latest or "1700000000.999999",
+                        "text": "",
+                        "bot_id": "B1",
+                    }
+                ]
+            else:
+                rows = []
+                if latest:
+                    rows.append(
+                        {"type": "message", "ts": latest, "text": "", "bot_id": "B1"}
+                    )
+                rows.append(
+                    {
+                        "type": "message",
+                        "ts": f"1700000000.{999999 - self.reads:06d}",
+                        "text": "",
+                        "bot_id": "B1",
+                    }
+                )
             return httpx.Response(
                 200,
                 json={
                     "ok": True,
-                    "messages": [],
+                    "messages": rows,
                     "response_metadata": {"next_cursor": cursor},
                 },
             )

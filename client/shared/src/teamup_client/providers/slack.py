@@ -2,7 +2,6 @@
 
 import json
 from html import unescape
-from time import time
 
 import httpx
 
@@ -119,43 +118,22 @@ class Slack(HistoryRoom):
             raise ProviderError("outcome_unknown")
         return ref
 
-    @staticmethod
-    def _continuation(boundary: str | None, cursor: str) -> str:
-        """The opaque page token: the boundary read so far and Slack's cursor."""
-        return json.dumps([boundary, cursor])
-
-    @staticmethod
-    def _page_token(checkpoint: str) -> tuple[str | None, str | None]:
-        try:
-            token = json.loads(checkpoint)
-        except (TypeError, ValueError):
-            raise ProviderError("invalid_page") from None
-        if not isinstance(token, list) or len(token) != 2:
-            raise ProviderError("invalid_page")
-        boundary, cursor = token
-        if (boundary is not None and not isinstance(boundary, str)) or (
-            cursor is not None and not isinstance(cursor, str)
-        ):
-            raise ProviderError("invalid_page")
-        return boundary, cursor
-
     async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
         # Only the `oldest`/`latest` form contracts newest-first pages, so the
         # adapter reads that form and declares `contract_newest_first` for it.
+        # The walk is by `latest` alone: the first page omits `latest` and lets
+        # Slack apply its own default, every continuation asks for the rows
+        # behind the boundary the previous page ended on, and no request ever
+        # carries a cursor.
         params = {
             "channel": self.channel,
             "limit": str(_LIMIT),
             "oldest": "0",
-            "latest": f"{time():.6f}",
             "inclusive": "true",
         }
-        boundary = cursor = None
-        if checkpoint:
-            boundary, cursor = self._page_token(checkpoint)
-            if boundary:
-                params["latest"] = boundary
-        if cursor:
-            params["cursor"] = cursor
+        boundary = checkpoint or None
+        if boundary:
+            params["latest"] = boundary
         data = await self._call("conversations.history", params=params)
         rows = data.get("messages")
         meta = data.get("response_metadata", {})
@@ -168,6 +146,7 @@ class Slack(HistoryRoom):
             data.get("has_more") and not next_cursor
         ):
             raise ProviderError("history_gap")
+        more = bool(data.get("has_more")) or bool(next_cursor)
         changes = []
         newest = boundary
         for row in rows:
@@ -199,9 +178,22 @@ class Slack(HistoryRoom):
                     ordered_at=_microseconds(ref),
                 )
             )
+        if more and not newest:
+            # The provider offers more but the page gave no boundary to walk from.
+            raise ProviderError("history_gap")
+        if boundary is not None and more:
+            if not changes:
+                # The provider answered with the boundary row alone.
+                raise ProviderError("history_gap")
+            walked = _microseconds(newest) if newest else None
+            asked = _microseconds(boundary)
+            if walked is not None and asked is not None and walked >= asked:
+                # A non-decreasing `latest` is no progress behind the boundary
+                # the walk asked for.
+                raise ProviderError("history_gap")
         return Page(
             tuple(changes),
-            self._continuation(newest, next_cursor) if next_cursor else None,
+            newest if more else None,
             "contract_newest_first",
         )
 
