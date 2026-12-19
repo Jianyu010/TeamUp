@@ -94,12 +94,35 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
-This shell opens the shared renderer with the presentation-only
-`#no-host-settings` startup fragment. The desktop renderer hides Settings and
-additional connection options for this host because it does not implement the
-privileged Settings bridge; Client and Server versions remain visible. Other
-desktop hosts and browser credentials retain their existing startup behavior.
-The fragment grants no access and does not alter protocol authorization.
+#### Native Windows connection host (#442)
+
+The original selection opens the unified Windows Workspace. Shared Settings
+offers the installed Client's chat forms. Native server configuration stays
+with the existing profile owner. WSL and the MCP bridge remain separate.
+The dedicated permission-denied partition accepts Settings only at the exact
+`teamup://console/api/settings` URL from `teamup://console`. The host handles
+this request locally and never forwards it to a Client.
+
+The shared manager uses a native-only namespace even when WSL and native
+hosts share the same user data directory. Neither reads or overwrites the
+other catalog. Unavailable encryption visibly refuses a credential save with
+`secure_storage_unavailable`, without remembering it or writing plaintext.
+Saved credentials require OS encryption. Test never persists a profile.
+Failed saves preserve the selection. The Python runtime
+(absolute `TEAMUP_DESKTOP_PYTHON` or sibling `python.exe` of an absolute
+`TEAMUP_DESKTOP_CLIENT`, never a PATH lookup) receives helper requests on stdin
+only. Launch in isolated Python mode with an allowlisted environment that
+excludes Python override variables. If the interpreter is missing, a saved
+chat can still be deselected in favor of the original Workspace.
+Form values stay out of arguments, environment, logs and error dialogs.
+
+Selection relaunches the desktop. Only the desktop-owned chat helper ends
+with its pipe. A switch during startup ends the old helper and invalidates
+its pending endpoint for every waiting request, including concurrent reads.
+Existing native daemons, sockets, profiles and agent bindings
+remain untouched across switches. Chat requests use only the selected
+helper's validated loopback endpoint. On failure Settings remains available
+to select the original Workspace. Requests never fall back to another account.
 
 The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
 read rediscovers `client.json` in that directory and its immediate, non-linked
