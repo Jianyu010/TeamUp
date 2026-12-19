@@ -195,3 +195,36 @@ test('retired history gets the long read deadline without extending writes', asy
     assert.deepEqual(durations,[65000,20000,20000]);
   } finally {AbortSignal.timeout=original;}
 });
+
+test('member-scoped invitation, trusted-pool, and retention routes obey protocol method and origin checks', async () => {
+  const seen=[];
+  const handler=createConsoleHandler(consoleDir,()=>null,()=>{},async (request,target)=>{
+    seen.push([request.method,target.pathname,target.search]);
+    return Response.json({state:'ready'});
+  });
+  const local=(path,method='GET',origin='teamup://console')=>{
+    const request=new Request('teamup://console'+path,{method,headers:method==='POST'?{'Content-Type':'application/json'}:undefined,
+      body:method==='POST'?JSON.stringify({}):undefined});
+    Object.defineProperty(request,'initiatorOrigin',{value:origin});
+    return request;
+  };
+  const routes=[
+    ['GET','/api/my-invitations?session=actor'],
+    ['GET','/api/room-invitations?session=actor&room=room'],
+    ['GET','/api/room-trusted-pool?session=actor&room=room'],
+    ['GET','/api/private-retention-policy?session=actor'],
+    ['POST','/api/room-invitations/accept?session=actor&room=room&expected_member=member'],
+    ['POST','/api/room-invitations/revoke?session=actor&room=room&expected_member=member'],
+    ['POST','/api/room-trusted-pool/proposals?session=actor&room=room'],
+  ];
+  for(const [method,path] of routes) {
+    assert.equal((await handler(local(path,method))).status,200,path);
+  }
+  assert.deepEqual(seen,routes.map(([method,path])=>[method,new URL('teamup://console'+path).pathname,
+    new URL('teamup://console'+path).search]));
+  assert.equal((await handler(local(routes[4][1],'POST','https://untrusted.example'))).status,403);
+  assert.equal((await handler(local(routes[0][1],'GET','https://untrusted.example'))).status,403);
+  assert.equal((await handler(local('/api/my-invitations?session=actor','POST'))).status,404);
+  assert.equal((await handler(local('/api/room-invitations/accept?session=actor&room=room','GET'))).status,404);
+  assert.equal(seen.length,routes.length);
+});

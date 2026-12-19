@@ -28,16 +28,21 @@ const assets = new Map([
 // reads (client-console.md#direct-messages-read-only). Their full query,
 // including the required expected_member, travels unchanged to the selected
 // source Client.
+// Member-scoped invitation, trusted-pool and private-retention routes mirror
+// the macOS bridge. For invitation accept and revoke, the native router checks
+// expected_member and strips it before forwarding to the source Client.
 const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-count", "/api/task-events",
   "/api/child-rooms", "/api/room-leadership",
+  "/api/my-invitations", "/api/room-invitations", "/api/room-trusted-pool", "/api/private-retention-policy",
   "/api/dms", "/api/dm-messages",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
-  "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-lease", "/api/room-deputy",
+  "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/accept", "/api/room-invitations/revoke",
+  "/api/room-trusted-pool/proposals", "/api/room-lease", "/api/room-deputy",
 ]);
 const requestLimit = 128 * 1024;
 const slowReads = new Set([
