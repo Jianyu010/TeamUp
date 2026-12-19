@@ -2,13 +2,34 @@
 
 import json
 from html import unescape
+from time import time
 
 import httpx
 
 from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessage
 
+_LIMIT = 100
+
+
+def _microseconds(ts: str) -> int | None:
+    """Slack `ts` as an integer number of microseconds, or None.
+
+    Slack guarantees a sortable `ts`. A row whose `ts` cannot be read as decimal
+    seconds carries no timestamp, which is not an error: under
+    `contract_newest_first` its page position is still evidence.
+    """
+    if not ts.isascii():
+        return None
+    whole, dot, fraction = ts.partition(".")
+    if not whole.isdigit() or (dot and not fraction.isdigit()):
+        return None
+    return int(whole) * 1_000_000 + int(fraction.ljust(6, "0")[:6])
+
 
 class Slack(HistoryRoom):
+    # The rows this adapter reads behind the stored head, in rows.
+    lookback_window = _LIMIT
+
     def __init__(
         self, http: httpx.AsyncClient, token: str, workspace: str, channel: str
     ):
@@ -98,21 +119,57 @@ class Slack(HistoryRoom):
             raise ProviderError("outcome_unknown")
         return ref
 
+    @staticmethod
+    def _continuation(boundary: str | None, cursor: str) -> str:
+        """The opaque page token: the boundary read so far and Slack's cursor."""
+        return json.dumps([boundary, cursor])
+
+    @staticmethod
+    def _page_token(checkpoint: str) -> tuple[str | None, str | None]:
+        try:
+            token = json.loads(checkpoint)
+        except (TypeError, ValueError):
+            raise ProviderError("invalid_page") from None
+        if not isinstance(token, list) or len(token) != 2:
+            raise ProviderError("invalid_page")
+        boundary, cursor = token
+        if (boundary is not None and not isinstance(boundary, str)) or (
+            cursor is not None and not isinstance(cursor, str)
+        ):
+            raise ProviderError("invalid_page")
+        return boundary, cursor
+
     async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
-        params = {"channel": self.channel, "limit": "100"}
+        # Only the `oldest`/`latest` form contracts newest-first pages, so the
+        # adapter reads that form and declares `contract_newest_first` for it.
+        params = {
+            "channel": self.channel,
+            "limit": str(_LIMIT),
+            "oldest": "0",
+            "latest": f"{time():.6f}",
+            "inclusive": "true",
+        }
+        boundary = cursor = None
         if checkpoint:
-            params["cursor"] = checkpoint
+            boundary, cursor = self._page_token(checkpoint)
+            if boundary:
+                params["latest"] = boundary
+        if cursor:
+            params["cursor"] = cursor
         data = await self._call("conversations.history", params=params)
         rows = data.get("messages")
         meta = data.get("response_metadata", {})
         if not isinstance(rows, list) or not isinstance(meta, dict):
             raise ProviderError("invalid_page")
-        cursor = meta.get("next_cursor", "")
-        if cursor is None and not data.get("has_more"):
-            cursor = ""
-        if not isinstance(cursor, str) or (data.get("has_more") and not cursor):
+        next_cursor = meta.get("next_cursor", "")
+        if next_cursor is None and not data.get("has_more"):
+            next_cursor = ""
+        if not isinstance(next_cursor, str) or (
+            data.get("has_more") and not next_cursor
+        ):
             raise ProviderError("history_gap")
         changes = []
+        newest = boundary
         for row in rows:
             if (
                 not isinstance(row, dict)
@@ -120,11 +177,17 @@ class Slack(HistoryRoom):
                 or not row["ts"]
             ):
                 raise ProviderError("invalid_page")
+            ref = row["ts"]
+            newest = ref
+            if boundary is not None and ref == boundary:
+                # With `latest` at the boundary and `inclusive` true the provider
+                # returns the boundary row again. It was already delivered on
+                # the previous page of this chain, so it is dropped here.
+                continue
             author = row.get("bot_id") or row.get("user")
             text = row.get("text", "")
             if not isinstance(text, str):
                 raise ProviderError("invalid_page")
-            ref = row["ts"]
             changes.append(
                 Change(
                     ref,
@@ -133,9 +196,14 @@ class Slack(HistoryRoom):
                     ref,
                     author if isinstance(author, str) else None,
                     unescape(text) if row.get("type") == "message" else "",
+                    ordered_at=_microseconds(ref),
                 )
             )
-        return Page(tuple(changes), cursor or None)
+        return Page(
+            tuple(changes),
+            self._continuation(newest, next_cursor) if next_cursor else None,
+            "contract_newest_first",
+        )
 
 
 class SlackCLI(Slack):
