@@ -531,9 +531,43 @@ class _CommandTaskProgress(_CommandTask, _TaskProgress):
     pass
 
 
+class _CommandHandoff(_CommandMembership):
+    leadership_epoch: Annotated[int, Field(strict=True, gt=0)]
+    mode: Literal["choose", "auto", "defer"]
+    target_member_id: _Identifier | None = None
+    target_membership_id: Annotated[
+        str, StringConstraints(strict=True, pattern=_MEMBERSHIP_PATTERN)
+    ] | None = None
+    leave: Annotated[bool, Field(strict=True)] = False
+
+    @model_validator(mode="after")
+    def validate_choice(self) -> "_CommandHandoff":
+        if self.mode == "choose":
+            if self.target_member_id is None or self.target_membership_id is None:
+                raise ValueError("A chosen successor requires both member and membership IDs")
+        elif {"target_member_id", "target_membership_id"} & self.model_fields_set:
+            raise ValueError("Only choose mode accepts member and membership IDs")
+        return self
+
+
+class _CommandConfirm(_CommandMembership, _LeadershipEpoch):
+    pass
+
+
+class _CommandInvite(_CommandMembership):
+    member_id: _Identifier
+    client_request_id: _ShortText
+    issue_token: Annotated[bool, Field(strict=True)] = False
+
+
+class _CommandRevoke(_CommandMembership):
+    invitation_id: _Identifier
+
+
 _ROOM_COMMAND_PARAMETERS: dict[str, type[_Body]] = {
     "create_room": _Room,
     "join_room": _CommandJoin,
+    "accept_invitation": _CommandJoin,
     "leave_room": _CommandLeave,
     "remove_member": _CommandRemove,
     "publish_board": _CommandPublish,
@@ -543,15 +577,20 @@ _ROOM_COMMAND_PARAMETERS: dict[str, type[_Body]] = {
     "join_task": _CommandTask,
     "record_task_progress": _CommandTaskProgress,
     "finish_task": _CommandTask,
+    "handoff_leadership": _CommandHandoff,
+    "confirm_room_leadership": _CommandConfirm,
+    "invite": _CommandInvite,
+    "revoke_invitation": _CommandRevoke,
 }
 
 
 class _RoomCommand(_SyncRetirement):
     operation_id: _Identifier
     kind: Literal[
-        "create_room", "join_room", "leave_room", "remove_member", "publish_board",
-        "acknowledge_board", "send_message", "create_task", "join_task",
-        "record_task_progress", "finish_task",
+        "create_room", "join_room", "accept_invitation", "leave_room", "remove_member",
+        "publish_board", "acknowledge_board", "send_message", "create_task", "join_task",
+        "record_task_progress", "finish_task", "handoff_leadership",
+        "confirm_room_leadership", "invite", "revoke_invitation",
     ]
     room_id: _Identifier | None = None
     parameters: dict

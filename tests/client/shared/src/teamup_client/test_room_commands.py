@@ -688,3 +688,108 @@ def test_wake_reply_can_follow_an_ordinary_post_with_the_same_key(tmp_path, expl
         assert "wake_event_id" not in server.attempts[0]["parameters"]
         assert server.attempts[1]["parameters"].get("wake_event_id") == (42 if explicit else None)
     asyncio.run(scenario())
+
+
+def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
+    invitation = "00000000-0000-4000-8000-000000000004"
+    peer = "00000000-0000-4000-8000-000000000005"
+    dm = "00000000-0000-4000-8000-000000000006"
+    paths = []
+
+    async def request(method, path, token, *, query=None, body=None):
+        paths.append((method, path))
+        if (method, path) == ("GET", "/sync/capabilities"):
+            return {
+                "version": 1,
+                "server_generation": "generation-1",
+                "commands": ["invite", "revoke_invitation", "handoff_leadership"],
+            }
+        if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+            return {
+                "server_generation": "generation-1",
+                "member_id": MEMBER,
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "membership_revision": 1,
+            }
+        if (method, path) == ("GET", "/rooms"):
+            return {
+                "rooms": [
+                    {
+                        "room_id": ROOM,
+                        "membership_id": "1" * 32,
+                        "current_board_version": 1,
+                        "acked_board_version": 1,
+                    }
+                ]
+            }
+        assert (method, path) == ("POST", "/room-commands")
+        kind = body["kind"]
+        if kind == "invite":
+            receipt = {
+                "kind": kind,
+                "room_id": ROOM,
+                "message_id": 1,
+                "dm_id": dm,
+                "sender_member_id": MEMBER,
+                "client_message_id": "invite-1",
+                "text": "invite",
+                "created_at": "2026-12-19T00:00:00Z",
+                "invitation_id": invitation,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            }
+        elif kind == "revoke_invitation":
+            receipt = {
+                "kind": kind,
+                "room_id": ROOM,
+                "invitation_id": invitation,
+                "invitee_member_id": peer,
+                "issuer_member_id": MEMBER,
+                "status": "revoked",
+                "created_at": "2026-12-19T00:00:00Z",
+                "expires_at": "2026-12-20T00:00:00Z",
+                "has_token": False,
+            }
+        else:
+            receipt = {
+                "kind": kind,
+                "room_id": ROOM,
+                "leader_member_id": peer,
+                "leadership_epoch": 2,
+                "pending": False,
+                "left": False,
+            }
+        return {
+            "operation_id": body["operation_id"],
+            "server_generation": "generation-1",
+            "receipt": receipt,
+        }
+
+    async def scenario():
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = RoomCommands(store, request, lambda _binding: True)
+            invited = await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            )
+            assert invited["invitation_id"] == invitation
+            revoked = await client.execute(
+                Binding(),
+                "revoke_room_invitation",
+                {"room_id": ROOM, "invitation_id": invitation},
+            )
+            assert revoked["status"] == "revoked"
+            handed = await client.execute(
+                Binding(),
+                "handoff_room_leadership",
+                {"room_id": ROOM, "leadership_epoch": 1, "mode": "auto"},
+            )
+            assert handed["leadership_epoch"] == 2
+        assert all(path == "/room-commands" for method, path in paths if method == "POST")
+        assert not any("/invitations" in path or "leadership/handoff" in path for _, path in paths)
+
+    from teamup_client._room_commands import RoomCommands
+
+    asyncio.run(scenario())
