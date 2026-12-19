@@ -147,11 +147,11 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | real provider rate limits, real accounts, real history, cross-machine and Windows: NOT_RUN or BLOCKED; named gap 24 |
 
 | boards | Native | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
-| DMs and privacy | Native | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; plain-pytest supporting evidence, the gate status is the #51 C table |
+| DMs and privacy | Native | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; secure_private and private_denied at 2 pass per backend in the #51 C gate run; the plain-pytest 15 passed / 3 skipped run (msg-63450) is supporting evidence |
 | boards | Slack | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
-| DMs and privacy | Slack | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; plain-pytest supporting evidence, the gate status is the #51 C table |
+| DMs and privacy | Slack | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; secure_private and private_denied at 2 pass per backend in the #51 C gate run; the plain-pytest 15 passed / 3 skipped run (msg-63450) is supporting evidence |
 | boards | Feishu | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
-| DMs and privacy | Feishu | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; plain-pytest supporting evidence, the gate status is the #51 C table |
+| DMs and privacy | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; secure_private and private_denied at 2 pass per backend in the #51 C gate run; the plain-pytest 15 passed / 3 skipped run (msg-63450) is supporting evidence |
 ## Windows `--release` at main `1e0c4f04` (#51 C)
 
 Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only.
@@ -168,7 +168,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | faults | 9 pass | 9 pass | 9 pass |
 | ordering | no nodes | 15 pass | 10 pass, `order none` |
 | reordered_history | no nodes | 1 pass | 1 pass |
-| board_cas | 1 pass, 1 fail, 1 skip | 1 pass, 1 fail, 1 skip | 1 pass, 1 fail, 1 skip |
+| board_cas | 1 pass, 1 skip | 1 pass, 1 skip | 1 pass, 1 skip |
 | task_serialization | 2 pass | 2 pass | 2 pass |
 | secure_private | 2 pass | 2 pass | 2 pass |
 | private_denied | 2 pass | 2 pass | 2 pass |
