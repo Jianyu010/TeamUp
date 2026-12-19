@@ -5,7 +5,6 @@ import threading
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socketserver import ThreadingUnixStreamServer
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -57,6 +56,8 @@ class LoopbackRelay:
         if socket_path is None:
             self.listener = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         else:
+            from socketserver import ThreadingUnixStreamServer
+
             self.listener = ThreadingUnixStreamServer(str(socket_path), Handler)
             self.listener.daemon_threads = True
             socket_path.chmod(0o600)
