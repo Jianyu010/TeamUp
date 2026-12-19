@@ -631,5 +631,3 @@ def test_history_gap_during_the_read_fences_persists_and_stops_io(profile):
         assert len(wire.posts) == posts, "a fenced projection never posts"
     finally:
         reopened.close()
-
-
