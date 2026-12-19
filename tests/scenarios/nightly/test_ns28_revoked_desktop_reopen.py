@@ -43,6 +43,7 @@ def test_revoked_desktop_reopens_existing_pending_listener(ws, workspace_venv):
                 transport=httpx.HTTPTransport(uds=socket),
                 headers={"Authorization": f"Bearer {base.fragment}"},
                 timeout=20,
+                trust_env=False,
             ) as desktop:
                 grant = sign_in(desktop, stack)["offline_grant"]
                 live(desktop, grant)
