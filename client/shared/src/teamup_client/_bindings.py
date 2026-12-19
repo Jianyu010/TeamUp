@@ -25,7 +25,7 @@ from ._binding_types import (
     TransitionListener,
     WakeTarget,
 )
-from ._config import Binding, owner_key
+from ._config import Binding, ConfigError, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
@@ -135,6 +135,7 @@ class BindingManager:
         *,
         signed_in_console: bool = False,
         dsh_connect=None,
+        dsh_state_reader=None,
     ):
         self.server_url = config.server_url
         self.secure_private = (
@@ -162,6 +163,7 @@ class BindingManager:
         self._notices = notices
         self._dsh_state = getattr(config, "dsh_state", None)
         self._dsh_connect = dsh_connect
+        self._dsh_state_reader = dsh_state_reader
         self._notifier = notifier
         self._drivers = drivers
         self._static = {
@@ -1338,8 +1340,15 @@ class BindingManager:
         )
         lease = self.leases.get(session.identity)
         kind = lease.kind if lease is not None else getattr(session, "kind", None)
+        dsh_state = self._dsh_state
+        if self._dsh_state_reader is not None:
+            try:
+                # The same profile the connect writer updates, read at report time.
+                dsh_state = self._dsh_state_reader()
+            except (ConfigError, OSError, ValueError):
+                dsh_state = self._dsh_state
         override = dsh_driver_blocker(
-            kind, self._drivers.get("dsh") is not None, self._dsh_state
+            kind, self._drivers.get("dsh") is not None, dsh_state
         )
         if override is not None and readiness["blocker"] == "no_driver":
             # A DSH binding without a usable path names the reason and the fix.

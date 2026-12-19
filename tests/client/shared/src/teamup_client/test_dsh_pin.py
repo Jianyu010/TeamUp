@@ -95,3 +95,20 @@ def test_connect_hook_pins_clears_and_keeps_explicit(tmp_path, monkeypatch):
     data["dsh_state"] = "/tmp/explicit.json"
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     assert hook() == "/tmp/explicit.json"
+
+
+def test_state_reader_reflects_a_hand_edit_without_a_restart(tmp_path):
+    from teamup_client.main import _dsh_state_reader
+
+    path = profile(tmp_path)
+    read = _dsh_state_reader(path, Path(tmp_path) / "teamup.sock")
+    assert read() is None
+
+    data = json.loads(path.read_text())
+    data["dsh_state"] = ""
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    assert read() == ""
+
+    data["dsh_state"] = "/tmp/explicit.json"
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    assert read() == "/tmp/explicit.json"

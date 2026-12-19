@@ -78,11 +78,12 @@ from .providers.native import NativeInbox, NativeSender, NativeWatcher
 def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
-    dsh_connect=None,
+    dsh_connect=None, dsh_state_reader=None,
 ):
     bindings = BindingManager(
         config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
         dsh_connect=dsh_connect,
+        dsh_state_reader=dsh_state_reader,
     )
     delivery = DeliveryManager(
         bindings, upstream, notices, notice_output, notifier, drivers,
@@ -121,6 +122,16 @@ def _dsh_connect_hook(path, socket_path):
         return None
 
     return hook
+
+
+def _dsh_state_reader(path, socket_path):
+    """Read the profile's explicit dsh_state for binding status, without writing."""
+
+    def read():
+        config, _, _ = read_locked_profile(path, socket_path)
+        return config.dsh_state
+
+    return read
 
 
 def _migrate_dsh_pin(path, config, data, contents):
@@ -183,6 +194,11 @@ async def _activate_client(
             transport_ready=transport_ready,
             dsh_connect=(
                 _dsh_connect_hook(profile_path, config.socket_path)
+                if profile_path is not None
+                else None
+            ),
+            dsh_state_reader=(
+                _dsh_state_reader(profile_path, config.socket_path)
                 if profile_path is not None
                 else None
             ),
