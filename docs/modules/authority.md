@@ -30,3 +30,14 @@ On macOS arm64, Python 3.13.13, the following command passed 17 tests (nine ledg
 ```bash
 .venv/bin/python -m pytest -q tests/client/shared/src/teamup_client/test_authority.py tests/test_boundaries.py
 ```
+
+## Fold projection
+
+The published core entry `teamup_core.FoldProjection.apply_folded_command`
+skips bearer authentication for the Client fold driver only. The driver
+derives a member ID from the authenticated history sender and member key.
+The entry requires a dedicated fold database and an active transaction.
+It shares the internal member-scoped dispatch with Native after Native
+resolves the bearer. No Server, Gateway, MCP or IPC route may reference it.
+The boundary test restricts all callers outside the core to the fold driver.
+See [fold storage](../architecture/identity-and-membership.md#fold-driver-and-storage).

@@ -121,7 +121,7 @@ The fold's local store is the cursor plus receipts, keyed `(room, account, membe
 The Client fold driver consumes authenticated, ordered top-level history and
 membership events. It calls the named argument validator in
 `_authority_rooms` without going through bearer routing. The core owns
-command authorization, preconditions and dispatch. Native resolves the bearer first. Both routes use one internal member-ID dispatch on the existing connection. Existing command handlers join that transaction without opening another one. The driver never imports
+command authorization, preconditions and dispatch. Native resolves the bearer first. Both routes use one internal member-ID dispatch on the existing connection. Existing command handlers join that transaction without opening another one. The published [FoldProjection.apply_folded_command](../modules/authority.md#fold-projection) skips bearer authentication for the Client fold driver only. Boundary tests forbid calls from other components, including Server, Gateway, MCP and IPC. The driver never imports
 the Server or its HTTP models. Invalid arguments return `invalid_request`.
 A backend with no verified unique ordering cannot create a fold room.
 Creation returns `unsupported_capability` before posting.
