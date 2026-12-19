@@ -78,9 +78,11 @@ from .providers.native import NativeInbox, NativeSender, NativeWatcher
 def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
+    dsh_connect=None,
 ):
     bindings = BindingManager(
         config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
+        dsh_connect=dsh_connect,
     )
     delivery = DeliveryManager(
         bindings, upstream, notices, notice_output, notifier, drivers,
@@ -101,6 +103,26 @@ def build_coordinator(
     return coordinator
 
 
+def _dsh_connect_hook(path, socket_path):
+    """The one in-process writer of the DSH pin, used when a DSH session connects."""
+
+    def hook():
+        try:
+            config, data, contents = read_locked_profile(path, socket_path)
+        except ConfigError:
+            return None
+        if config.dsh_state is not None:
+            if config.dsh_state == "" and config.dsh_state_pinned is not None:
+                write_dsh_pin(path, data, contents, pinned=None, migrated=True)
+            return config.dsh_state
+        resolved = default_dsh_state()
+        if resolved and resolved != config.dsh_state_pinned:
+            write_dsh_pin(path, data, contents, pinned=resolved, migrated=True)
+        return None
+
+    return hook
+
+
 def _migrate_dsh_pin(path, config, data, contents):
     """Resolve and pin the DSH state path once, and record that it never repeats."""
     if (
@@ -117,6 +139,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, upstream=None,
+    profile_path=None,
 ):
     async with AsyncExitStack() as startup:
         if upstream is None:
@@ -158,6 +181,11 @@ async def _activate_client(
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
+            dsh_connect=(
+                _dsh_connect_hook(profile_path, config.socket_path)
+                if profile_path is not None
+                else None
+            ),
         )
         startup.push_async_callback(coordinator.delivery.close)
         room_sync = RoomSync(
@@ -377,6 +405,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
                                         transport_ready=transport_ready, renewal_secret=renewal_secret,
+                                        profile_path=path,
                                     )
 
                                 updated = await sign_in_profile(
@@ -388,7 +417,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     await activation.aclose()
                     reader = await _activate_client(
                         activation, updated, open_desktop, signed_in_console=True,
-                        transport_ready=transport_ready,
+                        transport_ready=transport_ready, profile_path=path,
                     )
                     return reader, updated.remember_scope
 
@@ -396,6 +425,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 reader = None if needs_login else await _activate_client(
                     activation, config, open_desktop, transport_ready=transport_ready,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
+                    profile_path=path,
                 )
                 if desktop:
                     endpoint = await open_desktop(

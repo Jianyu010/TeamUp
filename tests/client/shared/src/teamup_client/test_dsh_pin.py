@@ -1,6 +1,7 @@
 """Pinned DSH wake state: one-time migration, precedence and write safety."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -70,3 +71,27 @@ def test_pin_write_refuses_a_concurrent_change(tmp_path, monkeypatch):
     with pytest.raises(ConfigError):
         write_dsh_pin(path, json.loads(stale), stale, pinned="/tmp/bridge.json", migrated=True)
     assert json.loads(path.read_text())["console_port"] == 1234
+
+
+def test_connect_hook_pins_clears_and_keeps_explicit(tmp_path, monkeypatch):
+    from teamup_client.main import _dsh_connect_hook
+
+    path = profile(tmp_path)
+    monkeypatch.setattr("teamup_client.main.default_dsh_state", lambda: "/tmp/bridge.json")
+    hook = _dsh_connect_hook(path, Path(tmp_path) / "teamup.sock")
+
+    assert hook() is None
+    saved = json.loads(path.read_text())
+    assert saved["dsh_state_pinned"] == "/tmp/bridge.json"
+    assert saved["dsh_pin_migrated"] is True
+
+    data = json.loads(path.read_text())
+    data["dsh_state"] = ""
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    assert hook() == ""
+    assert "dsh_state_pinned" not in json.loads(path.read_text())
+
+    data = json.loads(path.read_text())
+    data["dsh_state"] = "/tmp/explicit.json"
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    assert hook() == "/tmp/explicit.json"
