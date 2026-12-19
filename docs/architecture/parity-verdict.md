@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft.** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63067; later results land in follow-up PRs. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63450. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-63067, and `docs/architecture/parity-evidence.md`. Main is `8302bc97` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-63450, and `docs/architecture/parity-evidence.md`. Main is `1e0c4f04` at the time of writing.
 
 ## How to read a row
 
@@ -32,8 +32,8 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63067, and `docs/a
 | boards | Native | Windows | pass | msg-62860, msg-62864 | main `afc9791f` | simulated | Positive board CAS passes; single host, synthetic sessions |
 | boards | Native | Windows | gap | msg-62860, msg-62864 | main `afc9791f` | simulated | Negative CAS needs AF_UNIX, which Windows lacks; covered on macOS only |
 | boards | Native | Windows | pending-merge | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Pre-merge: positive CAS 3/3; the three handoff CAS cases skip for AF_UNIX; unmerged head, re-run at the merge commit |
-| boards | Slack | Windows | blocked | msg-62860 | main `afc9791f` | simulated | Positive CAS is among 13 stock fixture failures (WinError 10106); rerun after #454 |
-| boards | Feishu | Windows | blocked | msg-62860 | main `afc9791f` | simulated | Same fixture block; no product failure claimed |
+| boards | Slack | Windows | blocked | msg-62860 | main `afc9791f` | simulated | Positive CAS is among 13 stock fixture failures (WinError 10106); rerun after #454; superseded by the main `1e0c4f04` rows (msg-63450) |
+| boards | Feishu | Windows | blocked | msg-62860 | main `afc9791f` | simulated | Same fixture block; no product failure claimed; superseded by the main `1e0c4f04` rows (msg-63450) |
 | tasks | Native | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | task_serialization nodes in the aggregate run; Contract job failed at 3c70e199; re-run at the merge commit |
 | tasks | Slack | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; Contract job failed at 3c70e199; re-run at the merge commit |
 | tasks | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; per-cell counts not itemized; Contract job failed at 3c70e199; re-run at the merge commit |
@@ -42,8 +42,8 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63067, and `docs/a
 | DMs and privacy | Feishu | macOS | pending-merge | msg-62828 | PR #441 `a28d8ca7`, unmerged (measured at `3c70e199`; fixture fix pushed, lock follow-up pending) | simulated | Same aggregate run; zero group I/O asserted; Contract job failed at 3c70e199; re-run at the merge commit |
 | DMs and privacy | Native | Windows | pass | msg-62860, msg-62864 | main `afc9791f` | simulated | Both private pairs pass; single host, synthetic sessions, no live transport |
 | DMs and privacy | Native | Windows | pending-merge | msg-62913 | PR #454 `3c7fb5f9`, unmerged | simulated | Pre-merge: private tests 12/12 under cp936 with utf8_mode=0; unmerged head, re-run at the merge commit |
-| DMs and privacy | Slack | Windows | blocked | msg-62860, msg-62864 | main `afc9791f` | simulated | Stock release set 5 passed, 13 failed; authority startup WinError 10106; rerun after #454 |
-| DMs and privacy | Feishu | Windows | blocked | msg-62860, msg-62864 | main `afc9791f` | simulated | Same 13 stock failures; the fixture child lacks SYSTEMROOT |
+| DMs and privacy | Slack | Windows | blocked | msg-62860, msg-62864 | main `afc9791f` | simulated | Stock release set 5 passed, 13 failed; authority startup WinError 10106; rerun after #454; superseded by the main `1e0c4f04` rows (msg-63450) |
+| DMs and privacy | Feishu | Windows | blocked | msg-62860, msg-62864 | main `afc9791f` | simulated | Same 13 stock failures; the fixture child lacks SYSTEMROOT; superseded by the main `1e0c4f04` rows (msg-63450) |
 | DMs and privacy | Slack | Windows | gap | msg-62860 | main `afc9791f` | simulated | Diagnostic only: 10/10 with a widened environment; not evidence |
 | DMs and privacy | Feishu | Windows | gap | msg-62860 | main `afc9791f` | simulated | Same diagnostic run; not evidence |
 | wake | Native | macOS | gap | msg-62740, msg-62743 | main `afc9791f` | none | Both macOS workers report no wake-delivery parity evidence |
@@ -146,6 +146,12 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | DMs and privacy | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | live secure path blocked; named gap 24 |
 | faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | real provider rate limits, real accounts, real history, cross-machine and Windows: NOT_RUN or BLOCKED; named gap 24 |
 
+| boards | Native | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B) |
+| DMs and privacy | Native | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence |
+| boards | Slack | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B) |
+| DMs and privacy | Slack | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence |
+| boards | Feishu | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B) |
+| DMs and privacy | Feishu | Windows | pass | msg-63450 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence |
 ## Cells with no evidence
 
 These cells have no row above. They are `gap` by absence, not `pass`.
@@ -184,7 +190,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 20. **WSL launcher sessions assertion** fails on macOS 27.2.1 at `afc9791f` and `06466e8f`; issue #453 is labelled `agent/human-only` (msg-62896).
 21. **cp936 boundary reads**: `tests/test_boundaries.py` under cp936 with utf8_mode=0 gave 8 failed and 7 passed at `8e075a07`; PR #447 merged; main is now `7e118cf3` (msg-62751).
 22. **macOS system tests need a proxy fixture fix**: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`, so a system HTTP proxy turns loopback calls into 502; the product's loopback clients already set it. Fixture bug, not product (msg-62950, msg-62956).
-23. **Native targeted wake with two sibling sessions both wake-eligible: NOT_RUN.** No dedicated case exists; assigned to Junfei Worker2 (msg-63060, msg-63062).
+23. **Closed on macOS** by #461, merged at `368e90b7`; it was NOT_RUN before (msg-63060, msg-63062).
 24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
 
 ## Resolved and open questions for the reviewers
@@ -199,6 +205,13 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 
 - `test_windows_native`: pass on both OSes; macOS needs a short TMPDIR for AF_UNIX (msg-63009). The three earlier failures were a long-TMPDIR artifact; 5/5 with a short TMPDIR (msg-63007).
 - Rule for macOS isolated runs: use `TMPDIR=$(mktemp -d /tmp/tu.XXXX)`.
+
+## Windows `--release` and cleanup
+
+- A, harness-only, fixed at `09c70106` (PR #463): `tests/scenarios/_room_sync.py` imported `ThreadingUnixStreamServer` at module load, so identity_and_replay, migration and crash_recovery failed collection on Windows. The import moved into the `else:` branch of `LoopbackRelay.__init__`; no POSIX behavior change. The per-module Windows `--release` results decide which cells now pass.
+- B, product-dependent named gap: "Windows wake_and_invitations and board_cas[native-negative]: BLOCKED, the product claude-code wake driver is AF_UNIX-only; Windows wake evidence depends on the Windows wake path (#432 DSH)". No skip: these cells run and fail visibly.
+- Windows cleanup (WinError 32) fixed at `1e0c4f04` (PR #465). Its value is a truthful error, not a pass; `board_cas[native-negative]` stays blocked by gap B.
+- Gap 23 (two eligible sibling sessions) is closed on macOS by #461, merged at `368e90b7`.
 
 ## Cells awaiting the 20:30 matrix
 
