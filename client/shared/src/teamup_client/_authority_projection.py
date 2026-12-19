@@ -153,12 +153,6 @@ class Projection:
                     self._db.execute("UPDATE projection SET pin=?", (pin,))
                 elif row["pin"] != pin:
                     raise ProviderError("pin_mismatch")
-                if row["pending"] is not None and row["pending_since"] is None:
-                    # A legacy row records its first observation, never a send time.
-                    self._db.execute(
-                        "UPDATE projection SET pending_since=?, reason_code=?",
-                        (_now(), "legacy_baseline"),
-                    )
         except BaseException:
             self.close()
             raise
@@ -295,6 +289,14 @@ class Projection:
         with self._db:
             self._db.execute("UPDATE projection SET fenced=1")
         raise ProviderError("pin_mismatch")
+
+    def _record_baseline(self) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE projection SET pending_since=?, reason_code=COALESCE(reason_code, ?) "
+                "WHERE singleton=1 AND pending_since IS NULL",
+                (_now(), "legacy_baseline"),
+            )
 
     def _note_attempt(self, reason: str | None) -> None:
         with self._db:
@@ -441,6 +443,10 @@ class Projection:
                     self._token, self.room_id, row["cursor"]
                 )
                 if row["pending"] is not None:
+                    if row["pending_since"] is None:
+                        # A legacy row records its first observation, never a send time.
+                        self._record_baseline()
+                        row = self._state()
                     if message is not None and message["message_id"] != row["pending"]:
                         self._fence()
                     # An authorized None or a matching pending row may reconcile.

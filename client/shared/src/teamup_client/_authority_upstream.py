@@ -211,11 +211,15 @@ class LocalAuthorityUpstream:
         self._closing = False
         self._active: set[asyncio.Future] = set()
         self._reconcile_task: asyncio.Task | None = None
+        self._retry_interval: float | None = None
+        # Set once the startup reconciliation pass has finished, cancelled or not.
+        self.startup_complete = asyncio.Event()
 
-    async def start_reconciliation(self) -> None:
+    async def start_reconciliation(self, *, retry_interval: float | None = None) -> None:
         """Host-owned startup check and retry timer. Reconciliation-only."""
         if self._projection is None or self._reconcile_task is not None:
             return
+        self._retry_interval = retry_interval
         self._reconcile_task = asyncio.create_task(self._reconcile_loop())
 
     async def reconciliation_tick(self) -> dict | None:
@@ -228,6 +232,8 @@ class LocalAuthorityUpstream:
         return await self._projection.flush(post=False)
 
     def _retry_wait(self) -> float:
+        if self._retry_interval is not None:
+            return self._retry_interval
         status = self._projection.status()
         moment = status.get("next_retry_at")
         if isinstance(moment, str):
@@ -239,6 +245,7 @@ class LocalAuthorityUpstream:
         return RETRY_BASE_SECONDS
 
     async def _reconcile_loop(self) -> None:
+        first = True
         while not self._closing:
             try:
                 await self.reconciliation_tick()
@@ -246,6 +253,10 @@ class LocalAuthorityUpstream:
                 raise
             except (ProviderError, OSError, sqlite3.Error):
                 pass
+            finally:
+                if first:
+                    self.startup_complete.set()
+                    first = False
             await asyncio.sleep(self._retry_wait() if self._projection else RETRY_BASE_SECONDS)
 
     def _finished(self, future):
@@ -271,12 +282,13 @@ class LocalAuthorityUpstream:
 
     async def close(self) -> None:
         """Seal admission and retain the installation lock until all writers stop."""
+        self._closing = True
         task, self._reconcile_task = self._reconcile_task, None
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-        self._closing = True
+        self.startup_complete.set()
         if not self._active:
             return
         pending = asyncio.gather(*self._active, return_exceptions=True)

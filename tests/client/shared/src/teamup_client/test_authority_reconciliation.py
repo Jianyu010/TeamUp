@@ -3,6 +3,7 @@
 import asyncio
 import secrets
 import sqlite3
+from time import monotonic
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -229,7 +230,7 @@ def test_mapped_send_racing_a_timer_posts_once(profile):
         projection.close()
 
 
-def test_evidence_survives_restart_and_legacy_rows_get_a_baseline(profile):
+def test_evidence_survives_restart_and_status_never_records_a_baseline(profile):
     wire, start, send, _core, _token, _room, state_path = profile
     message_id, projection = uncertain_pending(wire, start, send)
     wire.events.clear()
@@ -246,13 +247,61 @@ def test_evidence_survives_restart_and_legacy_rows_get_a_baseline(profile):
     reopened.close()
 
     with sqlite3.connect(state_path / "projection.sqlite3") as db:
-        db.execute("UPDATE projection SET pending_since=NULL")
+        db.execute("UPDATE projection SET pending_since=NULL, reason_code=NULL")
+    reads = wire.reads
     legacy = start()
     status = legacy.status()
     assert status["pending"] == message_id
-    assert status["pending_since"], "a legacy row records a first observation"
-    assert status["reason_code"] == "legacy_baseline"
+    assert status["pending_since"] is None, "status never initializes a legacy row"
+    assert status["pending_age_seconds"] is None
+    assert wire.reads == reads
+    # The first authorized pass records the first observation, never a send time.
+    asyncio.run(legacy.flush(post=False))
+    recorded = legacy.status()
+    assert recorded["pending_since"], "the first pass records the baseline"
+    # The reason code keeps describing the latest observation.
+    assert recorded["reason_code"] == "marker_absent"
     legacy.close()
+
+
+def test_status_makes_no_provider_calls_and_writes_nothing(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    _message_id, projection = uncertain_pending(wire, start, send)
+    with sqlite3.connect(state_path / "projection.sqlite3") as db:
+        db.execute("UPDATE projection SET pending_since=NULL")
+    reads = wire.reads
+    with sqlite3.connect(state_path / "projection.sqlite3") as db:
+        db.row_factory = sqlite3.Row
+        before = dict(db.execute("SELECT * FROM projection").fetchone())
+    projection.status()
+    projection.status()
+    with sqlite3.connect(state_path / "projection.sqlite3") as db:
+        db.row_factory = sqlite3.Row
+        after = dict(db.execute("SELECT * FROM projection").fetchone())
+    assert before == after
+    assert wire.reads == reads
+    projection.close()
+
+
+def test_abandoning_a_stalled_row_audits_and_posts_nothing(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        wire.events.clear()
+        asyncio.run(projection.flush(post=False))
+        backdate(state_path, STALL_AFTER_SECONDS + 1)
+        assert projection.status()["state"] == "stalled"
+        posts = len(wire.posts)
+
+        status = projection.abandon(message_id)
+        assert status["pending"] is None and status["state"] == "ready"
+        assert len(wire.posts) == posts, "abandonment never reposts"
+        (decision,) = projection.audit()
+        assert decision["decision"] == "abandoned"
+        assert decision["role"] == "profile_owner"
+        assert decision["reason"] == "owner_abandon"
+    finally:
+        projection.close()
 
 
 def test_clock_rollback_clamps_the_age(profile):
@@ -386,5 +435,59 @@ def test_timer_tick_racing_an_owner_flush_posts_once(profile):
         assert len(wire.posts) == 1, "no lost request and no duplicate"
         assert projection.status()["state"] == "ready"
         assert projection.status()["cursor"] == message_id
+    finally:
+        projection.close()
+
+
+def test_host_loop_confirms_a_quiet_room_without_a_tick_or_send(profile):
+    wire, start, send, core, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    upstream = host_upstream(projection, core)
+
+    async def scenario():
+        await upstream.start_reconciliation(retry_interval=0.05)
+        deadline = monotonic() + 5
+        while monotonic() < deadline and projection.status()["pending"] is not None:
+            await asyncio.sleep(0.02)
+        status = projection.status()
+        assert status["pending"] is None and status["cursor"] == message_id
+        assert len(wire.posts) == 1, "the loop confirms without posting"
+        await upstream.close()
+        assert upstream._reconcile_task is None
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        projection.close()
+
+
+def test_timer_races_the_mapped_send_path(profile):
+    wire, start, send, core, token, room, _state_path = profile
+    _message_id, projection = uncertain_pending(wire, start, send)
+    upstream = host_upstream(projection, core)
+
+    async def scenario():
+        release = asyncio.Event()
+        wire.hold = release.wait()
+        tick = asyncio.create_task(upstream.reconciliation_tick())
+        await asyncio.sleep(0.05)
+        foreground = asyncio.create_task(
+            upstream.request(
+                "POST",
+                f"/rooms/{room}/messages",
+                token,
+                body={"client_message_id": "mapped-1", "text": "second"},
+            )
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+        wire.hold = None
+        await asyncio.gather(tick, foreground)
+
+    try:
+        asyncio.run(scenario())
+        assert len(wire.posts) == 2, "the mapped send is neither lost nor duplicated"
+        assert wire.posts[-1].text.endswith("\nsecond")
+        assert projection.status()["state"] == "ready"
     finally:
         projection.close()
