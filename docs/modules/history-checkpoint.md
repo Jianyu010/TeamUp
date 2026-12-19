@@ -9,7 +9,7 @@ The contract covers external providers only, that is the `Mailbox` composition i
 Three constraints hold across every decision below.
 
 - Existing group-only profiles stay functional. Registration, binding, posting, receipts and reads keep working on the adapters as configured.
-- An adapter that cannot support ordered incremental sync makes no ordering claim. It keeps today's best-effort behaviour and the status output reports the status value `order_unsupported`, so no adapter presents page position as evidence the provider does not promise.
+- An adapter that cannot support ordered incremental sync makes no ordering claim. It keeps today's best-effort behaviour and the status output reports `ordering: unsupported`, so no adapter presents page position as evidence the provider does not promise.
 - Native errors are unchanged. This contract adds no native error code and removes none.
 
 ## Contract paths
@@ -74,11 +74,11 @@ Content refresh is out of scope. The stored body is never replaced after the fir
 
 A refusal stores a state of code, reference and time that the status output surfaces, nothing auto-rebaselines, and the owner has exactly one explicit re-baseline action, which is itself tested.
 
-The re-baseline action clears the refusal state and then rescans from the stored head, so every mention since the old head is delivered. It never skips a range, and if an owner chooses to skip, the skipped range is recorded in the status output.
+The re-baseline action clears the refusal state and then rescans from the stored head, so every mention since the old head is delivered. For `duplicate_reference` and for a row newer by evidence positioned behind the boundary, it acknowledges the anomalous reference, so later scans skip it. For a stored head that is no longer found, the owner chooses the explicit skip mode, which moves to the provider's current newest row and records the skipped range in the status output. Skip is a parameter of this one action, not a second action.
 
-The re-baseline records the anomalous reference as acknowledged, so later scans skip it, and the status output shows the acknowledged references. That is how a sticky duplicate refusal ends: the refusal holds until the owner acts.
+The status output shows the acknowledged references, and that is how a sticky duplicate refusal ends: the refusal holds until the owner acts.
 
-A page is applied atomically. A refusal rolls back the whole page, applies no other row from it, and leaves the cursor unchanged.
+A page is applied atomically. A refusal rolls back the whole page, applies no other row from it, and leaves the cursor unchanged. The refusal state is written in its own transaction after the rollback, so the state survives it.
 
 Display order follows the same decision. The Console shows the timeline by local sequence, which is arrival order and not chronological, and a late mention is delivered once and an earlier cursor does not mark it delivered. Because a late row receives a new, higher local sequence, a cursor already returned to a caller can never cover it, and the mention is delivered on the next read.
 
@@ -128,7 +128,7 @@ The merged gate case `concurrent_read` changes to: both syncs succeed, exactly o
 
 ## Error codes
 
-The new code `duplicate_reference` is a proposal in this contract and needs the same provider and caller owner agreement as the interface change. `order_unsupported` is the status value behind the `ordering: unsupported` report, not an error code; it never fails a sync.
+The new code `duplicate_reference` is a proposal in this contract and needs the same provider and caller owner agreement as the interface change. The status field `ordering: unsupported` is not an error code; it never fails a sync.
 
 | Code | Raised when | Terminal or retried |
 | --- | --- | --- |
@@ -156,6 +156,8 @@ New cases:
 - An edited row inside the window, on both providers, keeps the first-stored content, records an edit counter and refuses nothing.
 - The window edge: a row just inside is inserted and a row just outside is not.
 - The refusal-then-rebaseline path: the refusal state is stored and surfaced, and the single owner action clears it, rescans from the stored head, records the anomalous reference as acknowledged and shows it in the status output.
+- The explicit skip mode of that same action: for a stored head that is no longer found, it moves to the provider's current newest row and records the skipped range in the status output.
+- The refusal state is written in its own transaction after the rollback and persists across a restart.
 - An `order none` provider keeps today's best-effort head, claims no ordering and reports `ordering: unsupported`.
 - The concurrent-read retry: both syncs succeed, exactly one applies, one row per reference, head unchanged.
 - The Slack inclusive-boundary fixture: with `latest` at the stored head and `inclusive` true, the head row is not inserted twice and the head does not move.
