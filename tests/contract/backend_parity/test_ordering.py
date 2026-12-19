@@ -420,6 +420,8 @@ async def native_upstream(config, wire):
         kwargs["transport"] = httpx.MockTransport(wire.http)
         return real_async_client(*args, **kwargs)
 
+    # The gate runs serially; this module-wide httpx.AsyncClient patch is
+    # restored on exit, so a future parallel gate must isolate it per worker.
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(httpx, "AsyncClient", factory)
         async with connect(config) as upstream:
