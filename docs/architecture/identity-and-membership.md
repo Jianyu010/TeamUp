@@ -140,7 +140,18 @@ ordered prefix. A later leave cannot invalidate an earlier authorized
 operation. A later admission cannot validate a rejected operation.
 Provider membership events are ordered inputs. The current reader snapshot
 is only a drift check for private rooms. It cannot authorize a historical
-command. A known account awaiting removal stays blocked for private posts
+command.
+
+For an unknown private reader, pin the ACL snapshot time S on the backend
+clock. While history has a gap or the replica has yet to finalize and apply
+the prefix through S (including rows at S), deny private reads and posts with
+`private_sync_pending`. Return no room data. Later traffic cannot move that
+cutoff. At that prefix, a matching admission clears the hold automatically.
+An unexplained reader, including a losing share claimant, causes permanent
+drift and an owner notice. A complete prefix with no new operation still
+requires the same reader check. No provisional access is granted.
+
+A known account awaiting removal stays blocked for private posts
 until its authenticated leave or kick event. A share attestation is the
 issuer's final mediated redemption row. Only the first valid claim in order
 creates an admission. The loser receives a private refusal through the
