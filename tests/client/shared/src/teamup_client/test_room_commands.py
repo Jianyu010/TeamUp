@@ -797,15 +797,46 @@ def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
 
 
 def test_client_has_no_direct_handoff_or_invitation_write_routes():
-    root = Path(__file__).resolve().parent
-    forbidden = (
+    import ast
+
+    import teamup_client
+
+    root = Path(teamup_client.__file__).resolve().parent
+    allowed = {
+        "_room_commands.py",
+        "_authority_inbox.py",
+        "_authority_rooms.py",
+        "_authority_upstream.py",
+    }
+    forbidden_literals = (
         "/leadership/handoff",
         "/leadership/confirm",
         "/invitations/{invitation_id}/revoke",
     )
-    for path in root.glob("*.py"):
-        if path.resolve() == Path(__file__).resolve():
+    forbidden_post_routes = {
+        "/rooms/{room_id}/invitations",
+        "/rooms/{room_id}/leadership/handoff",
+        "/rooms/{room_id}/leadership/confirm",
+        "/rooms/{room_id}/invitations/{invitation_id}/revoke",
+    }
+    for path in root.rglob("*.py"):
+        if path.name in allowed:
             continue
         text = path.read_text(encoding="utf-8")
-        for route in forbidden:
+        for route in forbidden_literals:
             assert route not in text, f"{path.name} still defines {route}"
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "Operation"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[1], ast.Constant)
+            ):
+                continue
+            assert not (
+                node.args[0].value == "POST"
+                and node.args[1].value in forbidden_post_routes
+            ), f"{path.name} still defines a direct POST {node.args[1].value}"
