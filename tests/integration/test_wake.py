@@ -183,6 +183,9 @@ async def check_sibling_wakes(sender, room_id, developer, siblings):
             auth, user = frames[-1]
             assert auth == {"type": "auth", "token": session.token}
             content = user["message"]["content"]
+            assert content.count("\nEvent: ") == 1
+            assert content.count('client_message_id "wake-') == 1
+            assert content.count("wake_event_id ") == 1
             assert f"Event: {event_id}, message msg-{sent['message_id']}\n" in content
             assert f'client_message_id "wake-{event_id}" and wake_event_id {event_id}.' in content
             assert f"Message:\n{text}\n" in content
