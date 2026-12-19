@@ -226,6 +226,41 @@ def test_shared_launchers_drop_the_ambient_environment(poison, root):
     assert_isolated_home(child, real)
 
 
+def test_mcp_sdk_launch_keeps_the_explicit_environment(root, monkeypatch):
+    """The child keeps the explicit environment after the SDK merges its default."""
+    import mcp.client.stdio as mcp_stdio
+    from mcp import StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    target = root / "mcp-child-env.json"
+    # If the SDK merged its default environment, the child would inherit this one.
+    monkeypatch.setattr(
+        mcp_stdio,
+        "get_default_environment",
+        lambda: {name: value for name, value in os.environ.items()},
+    )
+    explicit = minimal_env({"PYTHONPATH": str(ROOT)})
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "tests._echo_env", str(target)],
+        env=explicit,
+    )
+
+    async def run():
+        async with stdio_client(params):
+            await until(target.exists)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    child = json.loads(target.read_text())
+    assert not set(child) & set(AMBIENT_DENY)
+    assert_isolated_home(child, real_home_values())
+    # The SDK merges its default environment under the explicit one; the
+    # explicit home must still win in the child.
+    for key in HOME_KEYS:
+        assert child.get(key) == explicit[key]
+    assert child["PYTHONPATH"] == str(ROOT)
+
+
 def test_home_comparisons_hold_with_a_userprofile_only_real_home(monkeypatch, tmp_path):
     """A real home that only has USERPROFILE, as on Windows."""
     import tests._env as env_module
