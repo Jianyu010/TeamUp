@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +20,41 @@ _PIN = r"[A-Za-z0-9_-]{1,128}"
 _MARKER = re.compile(
     rf"\[TeamUp-v1 ({_PIN}) ([1-9][0-9]*) ({_PIN}) ([0-9a-f-]{{36}})\]\n"
 )
+STALL_AFTER_SECONDS = 300
+RETRY_BASE_SECONDS = 30
+RETRY_MAX_SECONDS = 600
+# Per-row evidence. Absent columns are added on open; nothing is fabricated.
+_EVIDENCE_COLUMNS = {
+    "pending_since": "TEXT",
+    "reconcile_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "last_reconcile_at": "TEXT",
+    "last_evidence_at": "TEXT",
+    "last_evidence": "TEXT",
+    "reason_code": "TEXT",
+    "attempts": "TEXT",
+}
+# A row ends here. The last successful evidence stays until the next operation resets it.
+_ROW_RESET = (
+    "pending=NULL, operation=NULL, digest=NULL, pending_since=NULL, "
+    "reconcile_attempts=0, last_reconcile_at=NULL, reason_code=NULL, attempts=NULL"
+)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
 
 
 def initialize_projection(state_path: Path) -> str:
@@ -27,14 +63,15 @@ def initialize_projection(state_path: Path) -> str:
     path = state_path / "projection.sqlite3"
     projection_id = str(uuid4())
     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    columns = "".join(f", {name} {definition}" for name, definition in _EVIDENCE_COLUMNS.items())
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
+        db.execute(f"""
             CREATE TABLE projection(
               singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
               projection_id TEXT NOT NULL, pin TEXT,
               cursor INTEGER NOT NULL DEFAULT 0, pending INTEGER,
-              operation TEXT, digest BLOB, fenced INTEGER NOT NULL DEFAULT 0
+              operation TEXT, digest BLOB, fenced INTEGER NOT NULL DEFAULT 0{columns}
             )
         """)
         db.execute(
@@ -80,6 +117,8 @@ class Projection:
         self._marker = deployment, str(epoch), writer
         self._lock = asyncio.Lock()
         self._available = True
+        self._intent = 0
+        self._provider_delay = 0.0
         private_directory(state_path)
         path = state_path / "projection.sqlite3"
         try:
@@ -101,6 +140,12 @@ class Projection:
                       recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                     )
                 """)
+                present = {
+                    row["name"] for row in self._db.execute("PRAGMA table_info(projection)")
+                }
+                for name, definition in _EVIDENCE_COLUMNS.items():
+                    if name not in present:
+                        self._db.execute(f"ALTER TABLE projection ADD COLUMN {name} {definition}")
                 row = self._state()
                 if row is None or row["projection_id"] != projection_id:
                     raise ProviderError("pin_mismatch")
@@ -108,6 +153,12 @@ class Projection:
                     self._db.execute("UPDATE projection SET pin=?", (pin,))
                 elif row["pin"] != pin:
                     raise ProviderError("pin_mismatch")
+                if row["pending"] is not None and row["pending_since"] is None:
+                    # A legacy row records its first observation, never a send time.
+                    self._db.execute(
+                        "UPDATE projection SET pending_since=?, reason_code=?",
+                        (_now(), "legacy_baseline"),
+                    )
         except BaseException:
             self.close()
             raise
@@ -115,17 +166,81 @@ class Projection:
     def close(self) -> None:
         self._db.close()
 
+    @property
+    def busy(self) -> bool:
+        """Whether a pass currently holds the lock, so a timer can coalesce."""
+        return self._lock.locked()
+
+    def note_provider_delay(self, seconds: float) -> None:
+        """A longer provider delay wins over the local backoff for this row."""
+        if isinstance(seconds, (int, float)) and seconds > 0:
+            self._provider_delay = max(self._provider_delay, float(seconds))
+
     def _state(self) -> sqlite3.Row:
         return self._db.execute("SELECT * FROM projection WHERE singleton=1").fetchone()
 
+    def _age(self, row: sqlite3.Row) -> float | None:
+        since = _parse(row["pending_since"])
+        if since is None:
+            return None
+        # Wall-clock time: a backwards step must never report a negative age.
+        return max(0.0, (datetime.now(UTC) - since).total_seconds())
+
+    def _next_retry(self, row: sqlite3.Row) -> str | None:
+        if row["pending"] is None:
+            return None
+        base = _parse(row["last_reconcile_at"]) or _parse(row["pending_since"])
+        if base is None:
+            return None
+        attempts = max(int(row["reconcile_attempts"] or 0) - 1, 0)
+        delay = min(RETRY_BASE_SECONDS * 2**attempts, RETRY_MAX_SECONDS)
+        delay = max(delay, self._provider_delay)
+        return _stamp(base + timedelta(seconds=delay))
+
+    def _evidence(self, row: sqlite3.Row) -> dict | None:
+        raw = row["last_evidence"]
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _stalled(self, row: sqlite3.Row) -> bool:
+        evidence = self._evidence(row)
+        if row["pending"] is None or evidence is None or evidence.get("marker_in_page") is not False:
+            return False
+        age = self._age(row)
+        return age is not None and age >= STALL_AFTER_SECONDS
+
     def status(self) -> dict:
+        """Owner-only diagnostics. Reading them has no side effects."""
         row = self._state()
         state = "ready" if self._available else "unavailable"
         if row["fenced"]:
             state = "fenced"
         elif row["pending"] is not None:
-            state = "uncertain"
-        return {"state": state, "cursor": row["cursor"], "pending": row["pending"]}
+            state = "stalled" if self._stalled(row) else "uncertain"
+        evidence = self._evidence(row) or {}
+        return {
+            "state": state,
+            "cursor": row["cursor"],
+            "pending": row["pending"],
+            "pending_since": row["pending_since"],
+            "pending_age_seconds": self._age(row) if row["pending"] is not None else None,
+            "reconcile_attempts": row["reconcile_attempts"],
+            "last_reconcile_at": row["last_reconcile_at"],
+            "last_evidence_at": row["last_evidence_at"],
+            "marker_in_page": evidence.get("marker_in_page"),
+            "page_count": evidence.get("page_count"),
+            "page_size": evidence.get("page_size"),
+            "more_history": evidence.get("more_history"),
+            # One newest page cannot prove a distance.
+            "distance": None,
+            "reason_code": row["reason_code"],
+            "next_retry_at": self._next_retry(row),
+        }
 
     def audit(self, after: int = 0, limit: int = 50) -> list[dict]:
         """Owner-only decisions, without message bodies or provider credentials."""
@@ -155,6 +270,7 @@ class Projection:
             raise ValueError("No matching abandonable projection")
         self._advance(message_id, reason="owner_abandon")
         self._available = True
+        self._provider_delay = 0.0
         return self.status()
 
     def _advance(self, message_id: int, *, reason: str | None = None) -> None:
@@ -171,7 +287,7 @@ class Projection:
                     ),
                 )
             self._db.execute(
-                "UPDATE projection SET cursor=?, pending=NULL, operation=NULL, digest=NULL",
+                f"UPDATE projection SET cursor=?, {_ROW_RESET}",
                 (message_id,),
             )
 
@@ -180,11 +296,68 @@ class Projection:
             self._db.execute("UPDATE projection SET fenced=1")
         raise ProviderError("pin_mismatch")
 
-    async def _reconcile(self, row: sqlite3.Row) -> None:
+    def _note_attempt(self, reason: str | None) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE projection SET reconcile_attempts = reconcile_attempts + 1, "
+                "last_reconcile_at = ?, reason_code = ?",
+                (_now(), reason),
+            )
+
+    def _record_evidence(self, page, found: bool) -> None:
+        evidence = {
+            "page_count": 1,
+            "page_size": len(page.changes),
+            "more_history": page.continuation is not None,
+            "marker_in_page": found,
+        }
+        with self._db:
+            self._db.execute(
+                "UPDATE projection SET last_evidence_at = ?, last_evidence = ?",
+                (_now(), json.dumps(evidence)),
+            )
+
+    def _attempt_pairs(self, row: sqlite3.Row) -> list[tuple[str, str]]:
+        """Every attempt for this row. Metadata can confirm; it never authorizes a resend."""
+        pairs: list[tuple[str, str]] = []
+        raw = row["attempts"]
+        if raw:
+            try:
+                stored = json.loads(raw)
+            except ValueError:
+                stored = []
+            if isinstance(stored, list):
+                for item in stored:
+                    if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item):
+                        pairs.append((item[0], item[1]))
+        if not pairs and row["operation"] and row["digest"]:
+            pairs.append((row["operation"], bytes(row["digest"]).hex()))
+        return pairs
+
+    def _definite_codes(self) -> frozenset[str]:
+        """Codes an adapter proves mean the provider did not accept the message."""
+        declared = getattr(self._provider, "definite_non_acceptance", ())
+        if isinstance(declared, (set, frozenset, tuple, list)):
+            return frozenset(code for code in declared if isinstance(code, str))
+        return frozenset()
+
+    async def _reconcile(self, row: sqlite3.Row, *, before_post: bool = False) -> None:
         await self._provider.authorize()
         if self._provider.author_id != self._author:
             self._fence()
-        page = await self._provider.read_changes(None)
+        try:
+            page = await self._provider.read_changes(None)
+        except (ProviderError, OSError) as exc:
+            code = getattr(exc, "code", None) or "unavailable"
+            self._note_attempt(f"page_{code}")
+            if before_post:
+                # The foreign-writer check could not run: never post on an unread page.
+                raise
+            # A page error is not a miss: the row stays uncertain with a reason.
+            return
+        pairs = self._attempt_pairs(row)
+        operations = {operation for operation, _ in pairs}
+        digests = dict(pairs)
         found = False
         for event in page.changes:
             if (
@@ -199,19 +372,34 @@ class Projection:
                 continue
             if match.groups()[:3] != self._marker:
                 self._fence()
-            if match[4] == row["operation"]:
-                if sha256(event.text.encode()).digest() != row["digest"]:
+            if match[4] in operations:
+                if sha256(event.text.encode()).hexdigest() != digests[match[4]]:
                     self._fence()
                 found = True
-        # Inspect the whole bounded page for a foreign writer before advancing.
-        if found:
-            self._advance(row["pending"])
+        # The whole bounded page is inspected for a foreign writer before advancing.
+        self._note_attempt(None if found else "marker_absent")
+        self._record_evidence(page, found)
+        if not found:
+            return
+        current = self._state()
+        if (
+            current["pending"] != row["pending"]
+            or current["operation"] != row["operation"]
+            or current["attempts"] != row["attempts"]
+        ):
+            # Revalidate after the awaited read; another pass owns the row now.
+            return
+        self._advance(row["pending"])
+        self._provider_delay = 0.0
 
     async def _post(self, message_id: int, operation: str, text: str) -> None:
+        digest = sha256(text.encode()).digest()
         with self._db:
             self._db.execute(
-                "UPDATE projection SET pending=?, operation=?, digest=?",
-                (message_id, operation, sha256(text.encode()).digest()),
+                "UPDATE projection SET pending=?, operation=?, digest=?, pending_since=?, "
+                "reconcile_attempts=0, last_reconcile_at=NULL, last_evidence_at=NULL, "
+                "last_evidence=NULL, reason_code=NULL, attempts=?",
+                (message_id, operation, digest, _now(), json.dumps([[operation, digest.hex()]])),
             )
         try:
             ref = await self._provider.send_message(
@@ -221,71 +409,95 @@ class Projection:
             if exc.code == "invalid_request":
                 self._advance(message_id, reason="invalid_request")
                 return
-            if exc.code in {
-                "not_sent",
-                "access_denied",
-                "rate_limited",
-            }:
+            if exc.code in self._definite_codes():
+                # Proven non-acceptance: the row stays eligible for a later authorized retry.
                 with self._db:
                     self._db.execute(
-                        "UPDATE projection SET pending=NULL, operation=NULL, digest=NULL"
+                        "UPDATE projection SET pending=NULL, operation=NULL, digest=NULL, "
+                        "pending_since=NULL, reconcile_attempts=0, last_reconcile_at=NULL, "
+                        "last_evidence_at=NULL, last_evidence=NULL, attempts=NULL, reason_code=?",
+                        (exc.code,),
                     )
+                raise
+            # Unknown by default: keep the head-of-line fence and never resend on absence.
+            with self._db:
+                self._db.execute("UPDATE projection SET reason_code=?", (exc.code,))
             raise
         if not isinstance(ref, str) or not ref:
+            with self._db:
+                self._db.execute("UPDATE projection SET reason_code=?", ("outcome_unknown",))
             raise ProviderError("outcome_unknown")
         self._advance(message_id)
+        self._provider_delay = 0.0
 
-    async def flush(self) -> dict:
+    async def _pass(self, post: bool) -> None:
+        checked_writer = False
+        self._available = True
+        try:
+            while True:
+                row = self._state()
+                # Core authorization and the history-gap fence run before any provider I/O.
+                message = self._core.next_public_projection(
+                    self._token, self.room_id, row["cursor"]
+                )
+                if row["pending"] is not None:
+                    if message is not None and message["message_id"] != row["pending"]:
+                        self._fence()
+                    # An authorized None or a matching pending row may reconcile.
+                    await self._reconcile(row)
+                    if self._state()["pending"] is not None:
+                        return
+                    checked_writer = True
+                    continue
+                if message is None or not post:
+                    # Nothing to confirm, or a reconciliation-only pass never posts.
+                    return
+                message_id = message["message_id"]
+                body = message["text"]
+                if body is None:
+                    self._advance(message_id)
+                    continue
+                operation = str(uuid4())
+                text = f"[TeamUp-v1 {' '.join(self._marker)} {operation}]\n{body}"
+                if len(text.encode()) > 3000:
+                    self._advance(message_id, reason="oversized")
+                    continue
+                if (
+                    "<!" in body
+                    or "<@" in body
+                    or re.search(r"<at(?:\s[^>]*)?>", body, re.IGNORECASE)
+                ):
+                    self._advance(message_id, reason="unsafe_mention")
+                    continue
+                if not checked_writer:
+                    await self._reconcile(row, before_post=True)
+                    checked_writer = True
+                    # Revalidate the committed row after the awaited history request.
+                    continue
+                await self._post(message_id, operation, text)
+        except CollaborationError as exc:
+            if exc.code == "history_gap":
+                with self._db:
+                    self._db.execute("UPDATE projection SET fenced=1")
+            self._available = False
+        except (ProviderError, OSError):
+            self._available = False
+
+    @property
+    def pending_intent(self) -> str | None:
+        """The strongest request that arrived while a pass held the lock."""
+        return {0: None, 1: "reconcile", 2: "post"}.get(self._intent)
+
+    async def flush(self, *, post: bool = True) -> dict:
+        """Run one serialized pass. `post=False` is reconciliation-only.
+
+        A foreground request waits for the lock, so a timer holding it never
+        drops a mapped send; the timer coalesces only its own reads and can
+        never grant posting authority.
+        """
+        self._intent = max(self._intent, 2 if post else 1)
         async with self._lock:
-            row = self._state()
-            if row["fenced"]:
-                return self.status()
-            checked_writer = False
-            self._available = True
-            try:
-                while True:
-                    row = self._state()
-                    message = self._core.next_public_projection(
-                        self._token, self.room_id, row["cursor"]
-                    )
-                    if message is None:
-                        break
-                    message_id = message["message_id"]
-                    if row["pending"] is not None:
-                        if row["pending"] != message_id:
-                            self._fence()
-                        await self._reconcile(row)
-                        if self._state()["pending"] is not None:
-                            break
-                        checked_writer = True
-                        continue
-                    body = message["text"]
-                    if body is None:
-                        self._advance(message_id)
-                        continue
-                    operation = str(uuid4())
-                    text = f"[TeamUp-v1 {' '.join(self._marker)} {operation}]\n{body}"
-                    if len(text.encode()) > 3000:
-                        self._advance(message_id, reason="oversized")
-                        continue
-                    if (
-                        "<!" in body
-                        or "<@" in body
-                        or re.search(r"<at(?:\s[^>]*)?>", body, re.IGNORECASE)
-                    ):
-                        self._advance(message_id, reason="unsafe_mention")
-                        continue
-                    if not checked_writer:
-                        await self._reconcile(row)
-                        checked_writer = True
-                        # Revalidate the committed row after the awaited history request.
-                        continue
-                    await self._post(message_id, operation, text)
-            except CollaborationError as exc:
-                if exc.code == "history_gap":
-                    with self._db:
-                        self._db.execute("UPDATE projection SET fenced=1")
-                self._available = False
-            except (ProviderError, OSError):
-                self._available = False
+            self._intent = 0
+            if not self._state()["fenced"]:
+                await self._pass(post)
             return self.status()

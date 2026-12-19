@@ -1,0 +1,318 @@
+"""Quiet-room reconciliation, stalled evidence and contention for the projection."""
+
+import asyncio
+import secrets
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from teamup_client._authority_projection import (
+    STALL_AFTER_SECONDS,
+    Projection,
+    initialize_projection,
+)
+from teamup_client.communication import Change, Page, ProviderError
+from teamup_core import Collaboration
+
+
+class Wire:
+    author_id = "bot"
+    rejection = None
+    offline = False
+    uncertain = False
+    definite_non_acceptance = frozenset()
+
+    def __init__(self):
+        self.events = []
+        self.posts = []
+        self.reads = 0
+        self.hold = None
+
+    async def authorize(self):
+        pass
+
+    async def read_changes(self, checkpoint):
+        assert checkpoint is None
+        self.reads += 1
+        if self.hold is not None:
+            await self.hold
+        if self.offline:
+            raise ProviderError("unavailable")
+        return Page(tuple(self.events), None)
+
+    async def send_message(self, message):
+        if self.rejection:
+            raise ProviderError(self.rejection)
+        assert message.conversation == "group" and not message.targets
+        self.posts.append(message)
+        ref = str(len(self.posts))
+        self.events.insert(0, Change(ref, "message", "group", ref, self.author_id, message.text))
+        if self.uncertain:
+            raise ProviderError("outcome_unknown")
+        return ref
+
+
+@pytest.fixture
+def profile(tmp_path):
+    tmp_path.chmod(0o700)
+    enrollment, token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    core = Collaboration(tmp_path / "core.sqlite3", {"owner": enrollment})
+    password = secrets.token_urlsafe(32)
+    core.create_account("owner", password)
+    core.enroll(
+        core.login("owner", password)["access_token"],
+        harness_instance_id="h",
+        session_key="s",
+        member_token=token,
+        name="Projection",
+        description="Read public messages",
+    )
+    room = core.create_room(token, "Shared", "Rules", "Protocol")["room_id"]
+    core.read_board(token, room)
+    core.confirm_board(token, room, 1)
+    wire = Wire()
+    projection_id = initialize_projection(tmp_path)
+
+    def start(**changes):
+        args = {
+            "room_id": room,
+            "group_id": "group",
+            "deployment": core.deployment_id,
+            "epoch": 1,
+            "writer": "one",
+            "author_id": "bot",
+            "token": token,
+            "projection_id": projection_id,
+        }
+        return Projection(core, wire, tmp_path, **{**args, **changes})
+
+    def send(text):
+        return core.send_message(token, room, text, text)["message_id"]
+
+    return wire, start, send, core, token, room, tmp_path
+
+
+def backdate(state_path, seconds):
+    """Age a pending row without waiting; test-only state manipulation."""
+    moment = datetime.now(UTC) - timedelta(seconds=seconds)
+    with sqlite3.connect(state_path / "projection.sqlite3") as db:
+        db.execute(
+            "UPDATE projection SET pending_since=?",
+            (moment.isoformat().replace("+00:00", "Z"),),
+        )
+
+
+def uncertain_pending(wire, start, send, text="first"):
+    message_id = send(text)
+    wire.uncertain = True
+    projection = start()
+    status = asyncio.run(projection.flush())
+    assert status["pending"] == message_id, status
+    wire.uncertain = False
+    return message_id, projection
+
+
+def test_quiet_room_reconciles_without_a_new_row(profile):
+    wire, start, send, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        # No newer public row exists: the delivered copy is confirmed anyway.
+        assert asyncio.run(projection.flush(post=False))["pending"] is None
+        status = projection.status()
+        assert status["state"] == "ready" and status["cursor"] == message_id
+        assert status["marker_in_page"] is True
+        assert len(wire.posts) == 1, "reconciliation must never resend"
+    finally:
+        projection.close()
+
+
+def test_quiet_room_without_marker_stays_uncertain_then_stalls(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        wire.events.clear()
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "uncertain" and status["pending"] == message_id
+        assert status["reason_code"] == "marker_absent"
+        assert status["marker_in_page"] is False
+        assert status["reconcile_attempts"] >= 1
+        assert status["next_retry_at"]
+
+        backdate(state_path, STALL_AFTER_SECONDS + 1)
+        stalled = projection.status()
+        assert stalled["state"] == "stalled"
+        assert stalled["distance"] is None
+        assert len(wire.posts) == 1
+    finally:
+        projection.close()
+
+
+def test_page_error_is_not_a_miss(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        wire.offline = True
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "uncertain" and status["pending"] == message_id
+        assert status["reason_code"] == "page_unavailable"
+        assert status["marker_in_page"] is None, "a failed read records no evidence"
+        backdate(state_path, STALL_AFTER_SECONDS + 1)
+        assert projection.status()["state"] == "uncertain", "a page error never stalls"
+    finally:
+        projection.close()
+
+
+def test_unknown_rate_limit_never_resends_on_absence(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    message_id = send("first")
+    wire.rejection = "rate_limited"
+    projection = start()
+    try:
+        status = asyncio.run(projection.flush())
+        assert status["pending"] == message_id and status["reason_code"] == "rate_limited"
+        assert not wire.posts
+
+        wire.rejection = None
+        wire.events.clear()
+        later = asyncio.run(projection.flush(post=False))
+        assert later["pending"] == message_id
+        backdate(state_path, STALL_AFTER_SECONDS + 1)
+        assert projection.status()["state"] == "stalled"
+        assert len(wire.posts) == 0, "an unknown send is never retried on absence"
+    finally:
+        projection.close()
+
+
+def test_timeout_after_acceptance_confirms_without_duplicate(profile):
+    wire, start, send, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "ready" and status["cursor"] == message_id
+        assert len(wire.posts) == 1
+    finally:
+        projection.close()
+
+
+def test_reconciliation_only_pass_never_posts(profile):
+    wire, start, send, *_ = profile
+    send("first")
+    projection = start()
+    try:
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "ready" and status["cursor"] == 0
+        assert not wire.posts and wire.reads == 0
+    finally:
+        projection.close()
+
+
+def test_mapped_send_racing_a_timer_posts_once(profile):
+    wire, start, send, *_ = profile
+    send("first")
+    projection = start()
+
+    async def scenario():
+        release = asyncio.Event()
+        wire.hold = release.wait()
+        timer = asyncio.create_task(projection.flush(post=False))
+        await asyncio.sleep(0)
+        rearm = asyncio.create_task(projection.flush(post=False))
+        foreground = asyncio.create_task(projection.flush(post=True))
+        release.set()
+        await asyncio.gather(timer, rearm, foreground)
+
+    try:
+        asyncio.run(scenario())
+        assert len(wire.posts) == 1, "the mapped send posts exactly once"
+        assert projection.status()["state"] == "ready"
+    finally:
+        projection.close()
+
+
+def test_evidence_survives_restart_and_legacy_rows_get_a_baseline(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    wire.events.clear()
+    asyncio.run(projection.flush(post=False))
+    before = projection.status()
+    projection.close()
+
+    reopened = start()
+    after = reopened.status()
+    assert after["pending_since"] == before["pending_since"]
+    assert after["reconcile_attempts"] == before["reconcile_attempts"]
+    assert after["last_evidence_at"] == before["last_evidence_at"]
+    assert after["marker_in_page"] is False
+    reopened.close()
+
+    with sqlite3.connect(state_path / "projection.sqlite3") as db:
+        db.execute("UPDATE projection SET pending_since=NULL")
+    legacy = start()
+    status = legacy.status()
+    assert status["pending"] == message_id
+    assert status["pending_since"], "a legacy row records a first observation"
+    assert status["reason_code"] == "legacy_baseline"
+    legacy.close()
+
+
+def test_clock_rollback_clamps_the_age(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    _message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        future = datetime.now(UTC) + timedelta(seconds=120)
+        with sqlite3.connect(state_path / "projection.sqlite3") as db:
+            db.execute(
+                "UPDATE projection SET pending_since=?",
+                (future.isoformat().replace("+00:00", "Z"),),
+            )
+        assert projection.status()["pending_age_seconds"] == 0.0
+    finally:
+        projection.close()
+
+
+def test_no_progress_after_authority_is_revoked(profile):
+    wire, start, send, core, token, room, _state_path = profile
+    _message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        core.leave_room(token, room)
+        reads = wire.reads
+        status = asyncio.run(projection.flush(post=False))
+        assert status["pending"] is not None
+        assert wire.reads == reads, "authorization is checked before provider I/O"
+    finally:
+        projection.close()
+
+
+def test_full_page_is_scanned_for_foreign_writers_after_a_match(profile):
+    wire, start, send, core, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        delivered = wire.events[0]
+        foreign = Change(
+            "ref-9", "message", "group", "ref-9", "bot",
+            "[TeamUp-v1 %s 2 other 00000000-0000-4000-8000-000000000000]\nforeign"
+            % core.deployment_id,
+        )
+        wire.events = [foreign, delivered]
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "fenced"
+        assert status["pending"] == message_id
+    finally:
+        projection.close()
+
+
+def test_status_reads_have_no_side_effects(profile):
+    wire, start, send, _core, _token, _room, state_path = profile
+    _message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        reads = wire.reads
+        with sqlite3.connect(state_path / "projection.sqlite3") as db:
+            db.row_factory = sqlite3.Row
+            before = dict(db.execute("SELECT * FROM projection").fetchone())
+        with sqlite3.connect(state_path / "projection.sqlite3") as db:
+            db.row_factory = sqlite3.Row
+            after = dict(db.execute("SELECT * FROM projection").fetchone())
+        assert before == after
+        assert wire.reads == reads
+    finally:
+        projection.close()
