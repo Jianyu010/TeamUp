@@ -43,12 +43,12 @@ Everything else is TeamUp logic: members, roster, roles, invitations, leadership
 
 - **Between accounts:** enforced on every backend, by the backend's authentication plus rule 2.
 - **Between members of one account:** on Native, enforced by per-member tokens, unchanged. On Slack and Feishu, members of one account share the account's credential, so **any holder of that credential can act as any member of that account.** Member-level authorization there holds only between cooperative Clients. It is never claimed as security evidence. It is the same person's sessions.
-- **Confidentiality:** the backend's read ACL is the only source of truth for who can read. The fold only requests changes to it. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients. Provider admins, and on Slack ordinary channel members, can add readers outside TeamUp. So on each fold, a Client compares the channel's member list with the room's roster, and any reader the roster does not know puts the room in `diverged`, with an owner notice.
+- **Confidentiality:** the backend's read ACL is the only source of truth for who can read. The fold only requests changes to it. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients. Provider admins, and on Slack ordinary channel members, can add readers outside TeamUp. So for a **private** room, on each fold, a Client compares the channel's member list with the room's roster, and any reader the roster does not know puts the room in `diverged`, with an owner notice. Public rooms have no drift check: open join means unknown readers are expected.
 - **Admission:** a public room is open to any account that can post in its channel, which is the owner's model: anyone may join, and nobody may impersonate. A private room admits an account only through `invite`, then `accept_invitation`. A direct message is a two-member private room.
 
 ## Operations as a replicated log
 
-Room-changing operations already exist as durable commands (`_room_commands.KINDS`, `:17-29`): create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress and finish_task. Handoff joins this set. The Native Server receives these over `/v1/room-commands`. On Slack and Feishu, the Client posts the same command as a message whose text is a versioned envelope:
+Room-changing operations already exist as durable commands; the v1 set is listed under Operation set (v1) (`_room_commands.KINDS`, `:17-29`): create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress and finish_task. Handoff joins this set. The Native Server receives these over `/v1/room-commands`. On Slack and Feishu, the Client posts the same command as a message whose text is a versioned envelope:
 
 ```
 teamup-op v1 <base64url(JSON)>
@@ -58,7 +58,7 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 - The account is **not** in the envelope. The fold takes it from the row's authenticated sender.
 - The idempotency key is `(room, account, member_key, op_id)`. The same key with the same payload returns the original receipt. The same key with a different payload is `idempotency_conflict`. A different account or member never sees another actor's receipt. `authority.Command.actor` is `account:member_key`.
 - The encoded envelope is checked against the strictest provider message limit before posting. If it is too large, the Client returns `too_large` and posts nothing. A row that fails to parse is never an operation, and no submitter is ever waiting on one.
-- `prev` is the `op_id` of the submitter's last applied operation. It is not a state digest, so concurrent writers never false-alarm. A replica that meets a `prev` it never folded has a missing row, for example deleted or purged before this replica read it, and marks the room `incomplete`. That catches silent deletion without checkpoints.
+- `prev` is the `op_id` of the **same actor's** previous operation, or null for its first. Each actor submits one operation at a time. A replica that meets a `prev` it has not folded for that actor marks **only that actor** `incomplete`: that actor's later operations are held, and every other actor keeps folding. A forged `prev` therefore hurts only the forger. A deleted row is detected at its author's next operation. A deleted row whose author never posts again is a named gap.
 - Only top-level rows are operations. Thread replies are not, because Slack `conversations.history` omits them.
 
 ### The fold
@@ -97,7 +97,7 @@ A provider page can look complete and still miss a row that sorts earlier: Feish
 
 - **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id`, at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
 - **Gap.** If history has a gap (a `history_gap` or a reordered page), the Client stops folding at the last contiguous row and refuses new writes with `catching_up` until the gap closes. The existing ordering tests (`slack_ts_last_digit`, `head_on_second_page`, `late_row`, `reordered_history`) become authorization tests.
-- **Edits.** A row the provider marks as edited is never an operation, on every replica, because the flag is visible to all.
+- **Edits.** An operation's effect is fixed at first parse. A row the provider marks as edited is treated as tampering by its author, the same way on every replica, warm or cold: that actor is marked `incomplete` and its later operations are held, with an owner notice naming the account. A cold replica does not apply the edited text. The edited row's earlier effect on warm replicas is a named, attributable gap. Clients never edit operation rows.
 - **Deletion of an applied operation row.** A Client that has applied a row that later disappears marks the room `diverged`: reads continue, writes are refused, and the owner is told. There is no re-anchor in v1. Recovery is a new room. No silent re-fold.
 - **Bootstrap.** A fold starts from the room's genesis row (`create_room`). If the earliest readable row is not genesis, because of retention, history visibility or paging limits, the room is `incomplete` for that Client: read-only, writes refused. v1 requires providers configured so that members can read the full history. Checkpoints are out of scope.
 
@@ -142,15 +142,15 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Two Clients race the same CAS (handoff and board publish): exactly one wins, and both report the same receipt.
 - A Client offline across a handoff rejoins, folds and converges to the same epoch.
 - An operation whose envelope names a member of another account is rejected by the fold.
-- A row edited or deleted after it was applied puts the room in `diverged`, and writes are refused.
+- An edited operation row marks its author `incomplete` on warm and cold replicas alike. Other actors keep folding.
 - A history gap leads to `catching_up`, writes are refused, and once the gap closes the room converges.
 - A revoked account cannot read a private room: the backend refuses, and the fold rejects its later operations.
 - Same account, two sessions, only session A invited: on Native, B is refused. On Slack, a cooperative Client refuses B; this is a policy test, not security evidence.
 - Bootstrap: a Client whose earliest readable row is not genesis reports `incomplete` and refuses writes.
 - Idempotency: the same key with another payload is `idempotency_conflict`; another account reusing an `op_id` gets its own result, never the first actor's receipt.
 - Size: an oversized operation returns `too_large` and posts nothing.
-- Reader drift: a reader added directly in Slack outside TeamUp puts the room in `diverged`, with an owner notice.
-- Missing row: a replica that joins after an applied row was deleted reaches `incomplete` at the first operation whose `prev` it never folded.
+- Reader drift (private rooms only): a reader added directly in Slack outside TeamUp puts the room in `diverged`, with an owner notice.
+- Missing row: a replica that joins after an applied row was deleted marks that author `incomplete` at the author's next operation. A bogus `prev` freezes neither the room nor other actors.
 - Thread reply: an envelope posted as a thread reply is ignored by every replica.
 - Determinism: replaying recorded histories on two replicas gives identical state digests.
 - Liveness boundary: handoff at 44 s, 45 s and 46 s since the successor's last operation gives the same epoch on cold and warm replicas.
@@ -184,5 +184,7 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | Sonnet | Invitations and handoff missing from KINDS | Accepted (step 2) |
 | Sonnet | Time rules and the `:11664` wall clock | Accepted |
 | Sonnet | Thread replies, canonical account, monotonic clock, ID counter, size, DMs, bot unit | Accepted |
+
+| Sonnet (msg-64182/64183) | Drift check freezes public rooms; a forged `prev` freezes a room; edit rules contradict | Accepted: drift check for private rooms only; `prev` per actor, with `incomplete` scoped to that actor; edits attributed to their author, the same on warm and cold replicas |
 
 The go-ahead decision is recorded here when the review closes.
