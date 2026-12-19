@@ -778,11 +778,17 @@ def create_mcp(
         except ClientError as error:
             detail = error.message
             if error.code == "member_retired" and session and session["kind"] == "antigravity":
-                detail += (
-                    " A retired conversation cannot be reused. For a new Antigravity chat, "
-                    "remove any global conversation pin and reconnect with its own dedicated "
-                    "launch and the existing installation key."
-                )
+                if identity_source == "antigravity-per-call":
+                    detail += (
+                        " A retired conversation cannot be reused. Start a fresh Antigravity "
+                        "conversation on the same shared launcher."
+                    )
+                else:
+                    detail += (
+                        " A retired conversation cannot be reused. For a new Antigravity chat, "
+                        "remove any global conversation pin and reconnect with its own dedicated "
+                        "launch and the existing installation key."
+                    )
             return CallToolResult(
                 isError=True,
                 content=[

@@ -196,3 +196,4 @@ wrong installation, tool or payload, return `invalid_request` with
 `Invalid Antigravity authorization`. Timing is outside this guarantee.
 Normal enrollment, approval and retirement still apply after redemption.
 A ticket never approves a conversation or revives a retired identity.
+After retirement, start a fresh conversation on the same shared launcher.

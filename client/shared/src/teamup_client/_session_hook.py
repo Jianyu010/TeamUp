@@ -141,7 +141,7 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
                 return {}
             tool = args["ToolName"]
             args = args["Arguments"]
-        elif name.startswith(prefix):
+        elif name.startswith(prefix + "teamup_"):
             tool = name[len(prefix):]
         else:
             return {}

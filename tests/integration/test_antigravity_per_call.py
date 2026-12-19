@@ -97,6 +97,13 @@ def test_per_call_bridge():
                     name = "teamup_register"
                     args = {"name": "Reviewer", "description": "Testing 🚀"}
                     assert await hook(first, name, args, target="other") == {}
+                    for lazy in (False, True):
+                        assert (
+                            await hook(
+                                first, "read", {}, lazy=lazy, target="agtest_extra"
+                            )
+                            == {}
+                        )
                     assert (
                         await hook(
                             first, name, args | {"teamup_authorization": "forged"}
@@ -155,6 +162,8 @@ def test_per_call_bridge():
                     ).isError
                     stale = await mcp.call_tool(name, await hook(first, name, args))
                     assert stale.isError and "member_retired" in stale.content[0].text
+                    assert "same shared launcher" in stale.content[0].text
+                    assert "dedicated launch" not in stale.content[0].text
                     assert not (
                         await mcp.call_tool(name, await hook(second, name, args))
                     ).isError
