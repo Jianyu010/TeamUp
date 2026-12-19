@@ -109,9 +109,34 @@ def test_per_call_bridge():
                             first, name, args | {"teamup_authorization": "forged"}
                         )
                     )["decision"] == "deny"
+                    for invalid in (False, None, {"text": "metadata"}):
+                        assert (
+                            await hook(first, name, args | {"toolSummary": invalid})
+                        )["decision"] == "deny"
+                    for lazy, payload in (
+                        (True, {"toolSummary": "lazy value"}),
+                        (False, {"nested": {"toolSummary": "nested value"}}),
+                    ):
+                        injected = await hook(first, name, payload, lazy=lazy)
+                        ticket = injected.pop("teamup_authorization")
+                        assert injected == payload
+                        receipt = await call(
+                            dev.socket_path,
+                            dev.install_key,
+                            "antigravity_redeem_ticket",
+                            {
+                                "ticket": ticket,
+                                "tool": name,
+                                "payload_digest": argument_digest(payload),
+                            },
+                        )
+                        assert receipt["conversation"] == first
                     a, b = await asyncio.gather(
-                        hook(first, name, args), hook(second, name, args, lazy=True)
+                        hook(first, name, args | {"toolSummary": "Register an agent"}),
+                        hook(second, name, args, lazy=True),
                     )
+                    # Emulate Desktop dropping its eager summary on the wire.
+                    a.pop("toolSummary")
                     assert a != b
                     async with dev.agent(
                         {"TEAMUP_BINDING_KEY": pending_key},
@@ -131,7 +156,11 @@ def test_per_call_bridge():
                             and "session_pending" in unapproved.content[0].text
                         )
 
-                    for bad in (args, a | {"name": "Different"}):
+                    for bad in (
+                        args,
+                        a | {"name": "Different"},
+                        a | {"toolSummary": "wire field"},
+                    ):
                         error = await mcp.call_tool(name, bad)
                         assert (
                             error.isError

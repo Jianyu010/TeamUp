@@ -177,6 +177,12 @@ Match eager `mcp_<NAME>_teamup_<operation>` and lazy `call_mcp_tool` with exact
 matching request requires the configured workspace, a native conversation
 UUID and tool call ID. Never accept a pre-populated reserved field.
 
+In this profile Antigravity Desktop may add a string `toolSummary` to the outer
+eager hook arguments and omit it on the MCP wire. The hook excludes only that
+host metadata from the digest and denies a non-string value. Nested values
+and the entire lazy `Arguments` object remain covered. MCP always digests
+all received arguments except the reserved ticket. No fallback digest is tried.
+
 Both ends use `teamup_client.ipc.argument_digest` over the parsed argument
 object. Use Python JSON sorted by Unicode code point, separators comma and
 colon without whitespace, ensure_ascii=False, UTF-8, no Unicode normalization,

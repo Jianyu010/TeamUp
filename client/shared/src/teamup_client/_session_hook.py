@@ -143,6 +143,11 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
             args = args["Arguments"]
         elif name.startswith(prefix + "teamup_"):
             tool = name[len(prefix):]
+            # Desktop drops this outer eager-only metadata before MCP dispatch.
+            if isinstance(args, dict) and "toolSummary" in args:
+                if not isinstance(args["toolSummary"], str):
+                    raise ValueError
+                args = {key: value for key, value in args.items() if key != "toolSummary"}
         else:
             return {}
 
