@@ -33,6 +33,7 @@ from tests.live._live_support import (
     RedactingFormatter,
     configuration,
     contains_token_shape,
+    exact_redaction_evidence,
     evidence_privacy,
     identity_label,
     instrumented,
@@ -386,3 +387,38 @@ def test_instrumented_restores_the_product_globals():
         assert chat.run_slack_command is not before[3]
     after = (slack.httpx, feishu.httpx, chat.run_json_command, chat.run_slack_command)
     assert after == before
+
+
+def test_the_note_is_conditional_when_a_credential_is_too_short():
+    """A short credential is not exact-matched, and the note says so."""
+    short = "".join(secrets.choice("0123456789abcdef") for _ in range(6))
+    assert not contains_token_shape(short)
+    environ = {
+        "TEAMUP_CHAT_PROVIDER": "slack",
+        "TEAMUP_CHAT_WORKSPACE": "TTEAMUP",
+        "TEAMUP_CHAT_ROOM": "CTEAMUP",
+        "TEAMUP_CHAT_AGENT": "live",
+        "TEAMUP_CHAT_CREDENTIAL": short,
+    }
+    configuration(environ)
+    try:
+        field = exact_redaction_evidence(environ)
+        assert field["mode"] == "credential"
+        assert field["values"] == 0
+        assert field["note"] == (
+            "credential shorter than 8 characters; not exact-matched, shape-only"
+        )
+        assert short not in json.dumps(field, ensure_ascii=False, sort_keys=True)
+    finally:
+        REDACTOR.clear()
+    secret = secrets.token_hex(16)
+    environ["TEAMUP_CHAT_CREDENTIAL"] = secret
+    configuration(environ)
+    try:
+        field = exact_redaction_evidence(environ)
+        assert field["mode"] == "credential"
+        assert field["values"] == 1
+        assert field["note"] == "exact-value redaction covers the credential variable"
+        assert secret not in json.dumps(field, ensure_ascii=False, sort_keys=True)
+    finally:
+        REDACTOR.clear()

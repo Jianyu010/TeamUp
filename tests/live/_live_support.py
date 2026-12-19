@@ -367,6 +367,11 @@ def exact_redaction_evidence(environ=None):
     if _present(environ, CREDENTIAL_VARIABLES[0]):
         mode = "credential"
         note = "exact-value redaction covers the credential variable"
+        if REDACTOR.count() == 0:
+            note = (
+                "credential shorter than 8 characters; not exact-matched, "
+                "shape-only"
+            )
     elif any(_present(environ, name) for name in CREDENTIAL_VARIABLES[1:]):
         mode = "profile"
         note = (
