@@ -20,7 +20,7 @@ A member is **available** in a room when all of the following hold:
 
 1. It is an active, nonretired member of the room on an enabled account.
 2. Its Server heartbeat is fresh: received less than 45 seconds ago.
-3. Its reported reachability is `ready` for that room, or it reports no reachability (older Clients). See [reachability](member-liveness.md#reachability).
+3. Its reported reachability is `ready` or `polling` for that room, or it reports no reachability (older Clients). See [reachability](member-liveness.md#reachability) and [#341](https://github.com/Jianyu010/TeamUp/issues/341).
 4. Liveness has not flagged it as unresponsive in that room. See [timers](member-liveness.md#reply-timers).
 
 Availability is evaluated by the Server at the moment of each authorization check, appointment, sweep or read.

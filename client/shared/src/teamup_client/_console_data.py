@@ -598,6 +598,7 @@ class ConsoleReader:
     async def _write(
         self, identity: str, path: str, body: dict | None,
         *, command: tuple[str, dict] | None = None,
+        guard: Callable[[], None] | None = None,
     ) -> dict:
         if getattr(self._lifecycle, "secure_private", True) is not True and (
             "invitations" in path.split("/") or (body or {}).get("visibility") == "private"
@@ -618,6 +619,8 @@ class ConsoleReader:
                 session = self._current(identity)
                 if session is None:
                     raise ClientError("not_found", "Local session is unavailable")
+            if guard is not None:
+                guard()
             result = await self._request("POST", path, session.token, body=body)
             if self._current(identity) != session:
                 raise ClientError("not_found", "Local session is unavailable")
@@ -663,8 +666,8 @@ class ConsoleReader:
             self._transport_faults,
         )
 
-    def _dm_queue_guard(self, session: ConsoleSession, expected_member: str | None):
-        """Re-confirm a private read after it waited on the Client's read limit.
+    def _private_queue_guard(self, session: ConsoleSession, expected_member: str | None):
+        """Re-confirm a private request after it waited on the Client's read limit.
 
         The read may have queued behind other reads, so the current session
         object, the expected member and the explicit secure private path are
@@ -706,7 +709,7 @@ class ConsoleReader:
             async with asyncio.timeout(DM_NEGOTIATION_SECONDS):
                 profile = await self._read(
                     session, "/members/me", {"include_dm_index": "true"},
-                    guard=self._dm_queue_guard(session, session.member_id),
+                    guard=self._private_queue_guard(session, session.member_id),
                 )
         except (ClientError, TimeoutError):
             # A failed discovery is not an answer: nothing is advertised and the
@@ -1231,7 +1234,7 @@ class ConsoleReader:
             return {"state": exc.code}
         return {"state": "ready", **result}
 
-    def _dm_scope(self, identity: str, expected_member: str):
+    def _private_scope(self, identity: str, expected_member: str):
         """Resolve the selected session for the member the view rendered for.
 
         Returns the session, or the answer that ends the read without any
@@ -1253,8 +1256,8 @@ class ConsoleReader:
             return {"state": "private_transport_unavailable"}
         return session
 
-    def _dm_failure(self, identity: str, expected_member: str, error: ClientError) -> dict:
-        """Classify a failed DM read against the member the view rendered for."""
+    def _private_failure(self, identity: str, expected_member: str, error: ClientError) -> dict:
+        """Classify a failed private request against the member the view rendered for."""
         try:
             current = self._current(identity)
         except ClientError as guard:
@@ -1263,8 +1266,8 @@ class ConsoleReader:
             return {"state": "member_identity_changed"}
         return {"state": error.code}
 
-    def _dm_after_read(self, identity: str, expected_member: str) -> dict | None:
-        """Re-check the expected member and the secure path after the upstream read."""
+    def _private_after_request(self, identity: str, expected_member: str) -> dict | None:
+        """Re-check the expected member and the secure path after the upstream request."""
         try:
             current = self._current(identity)
         except ClientError as guard:
@@ -1277,6 +1280,34 @@ class ConsoleReader:
             return {"state": "private_transport_unavailable"}
         return None
 
+    async def room_shares(
+        self, identity: str, expected_member: str, room_id: str, body: dict | None = None,
+    ) -> dict:
+        """Relay private share requests directly, without durable command storage."""
+        if getattr(self._lifecycle, "secure_private", None) is not True:
+            return {"state": "private_transport_unavailable"}
+        session = self._private_scope(identity, expected_member)
+        if isinstance(session, dict):
+            return session
+        guard = self._private_queue_guard(session, expected_member)
+        path = f"/rooms/{room_id}/share-tokens"
+        try:
+            if body is None:
+                result = await self._read(session, path, guard=guard)
+            else:
+                if "share_id" in body:
+                    path += f"/{body['share_id']}/revoke"
+                    body = {}
+                elif "share_token" in body:
+                    path += "/redeem"
+                result = await self._write(identity, path, body, guard=guard)
+        except ClientError as exc:
+            return self._private_failure(identity, expected_member, exc)
+        denied = self._private_after_request(identity, expected_member)
+        if denied is not None:
+            return denied
+        return {"state": "ready", **result}
+
     async def list_direct_messages(
         self, identity: str, expected_member: str, *,
         after: str | None = None, limit: int | None = None,
@@ -1287,7 +1318,7 @@ class ConsoleReader:
         the view rendered for, keeps no durable cache and passes no credential
         to the renderer.
         """
-        session = self._dm_scope(identity, expected_member)
+        session = self._private_scope(identity, expected_member)
         if isinstance(session, dict):
             return session
         query: dict = {}
@@ -1298,11 +1329,11 @@ class ConsoleReader:
         try:
             result = await self._read(
                 session, "/dms", query or None,
-                guard=self._dm_queue_guard(session, expected_member),
+                guard=self._private_queue_guard(session, expected_member),
             )
         except ClientError as exc:
-            return self._dm_failure(identity, expected_member, exc)
-        denied = self._dm_after_read(identity, expected_member)
+            return self._private_failure(identity, expected_member, exc)
+        denied = self._private_after_request(identity, expected_member)
         if denied is not None:
             return denied
         return {"state": "ready", **result}
@@ -1312,7 +1343,7 @@ class ConsoleReader:
         after: int | None = None, limit: int | None = None,
     ) -> dict:
         """Relay the authorized transcript read of one conversation (direct-messages.md)."""
-        session = self._dm_scope(identity, expected_member)
+        session = self._private_scope(identity, expected_member)
         if isinstance(session, dict):
             return session
         query: dict = {}
@@ -1323,11 +1354,11 @@ class ConsoleReader:
         try:
             result = await self._read(
                 session, f"/dms/{dm_id}/messages", query or None,
-                guard=self._dm_queue_guard(session, expected_member),
+                guard=self._private_queue_guard(session, expected_member),
             )
         except ClientError as exc:
-            return self._dm_failure(identity, expected_member, exc)
-        denied = self._dm_after_read(identity, expected_member)
+            return self._private_failure(identity, expected_member, exc)
+        denied = self._private_after_request(identity, expected_member)
         if denied is not None:
             return denied
         return {"state": "ready", **result}

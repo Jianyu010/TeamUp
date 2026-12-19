@@ -334,7 +334,7 @@ class RoomBackend:
         return {"matches" if method == "search_room" else "messages": messages}
 
     async def view(self, path, params):
-        if path in ("/api/dms", "/api/dm-messages"):
+        if path in ("/api/dms", "/api/dm-messages", "/api/room-share-tokens"):
             # A provider group has no secure private path. Reject the private
             # read before syncing history or attempting any group I/O.
             return {"state": "private_transport_unavailable"}

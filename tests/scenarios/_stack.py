@@ -539,6 +539,114 @@ class FakeHarness:
         }
 
 
+def _endpoint_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns
+
+
+class _ReadinessFailure:
+    # Closed diagnostics. Never include a path, server message or arbitrary IPC code.
+    MISSING = "no_endpoint"
+    STALE = "stale_endpoint"
+    CHANGED = "unstable_endpoint"
+    DENIED = "unauthorized"
+    UNAVAILABLE = "unavailable"
+    IDENTITY = "identity_changed_not_accepted"
+    HUNG = "call_hung"
+    EXITED = "process_exited"
+    ALLOWED = frozenset((MISSING, STALE, CHANGED, DENIED, UNAVAILABLE, IDENTITY, HUNG, EXITED))
+
+
+def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
+    from teamup_client.ipc import ClientError, call
+
+    now = time.monotonic
+    deadline = now() + timeout
+    last = _ReadinessFailure.MISSING
+    ready = False
+    unexpected = False
+    interruption = None
+
+    async def attempt():
+        nonlocal last
+        stamp = _endpoint_stamp(path)
+        if stamp is None:
+            return _ReadinessFailure.MISSING
+        if stamp == previous:
+            return _ReadinessFailure.STALE
+        remaining = deadline - now()
+        if remaining <= 0:
+            return last
+        # The join may expire before asyncio can deliver cancellation.
+        last = _ReadinessFailure.HUNG
+        async with asyncio.timeout(min(1, remaining)):
+            try:
+                await call(path, key, "binding_status", {})
+            except ClientError as error:
+                if error.code == "unauthorized":
+                    return _ReadinessFailure.DENIED
+                if error.code != "member_identity_changed":
+                    return _ReadinessFailure.UNAVAILABLE
+                if error.code not in accept:
+                    return _ReadinessFailure.IDENTITY
+        if stamp != _endpoint_stamp(path):
+            return _ReadinessFailure.CHANGED
+        return None
+
+    async def probe():
+        nonlocal last
+        while now() < deadline:
+            if not proc.alive():
+                last = _ReadinessFailure.EXITED
+                return False
+            try:
+                failure = await attempt()
+            except TimeoutError:
+                failure = _ReadinessFailure.HUNG
+            except OSError:
+                failure = _ReadinessFailure.UNAVAILABLE
+            if not proc.alive():
+                last = _ReadinessFailure.EXITED
+                return False
+            if failure is None:
+                return now() < deadline
+            last = failure
+            await asyncio.sleep(min(0.03, max(0, deadline - now())))
+        return False
+
+    # Scenario restarts can run inside an existing event loop.
+    def run():
+        nonlocal ready, last, unexpected, interruption
+        try:
+            ready = asyncio.run(probe())
+        except BaseException as exc:  # noqa: BLE001 - sanitize failures at the thread boundary
+            if isinstance(exc, KeyboardInterrupt):
+                interruption = KeyboardInterrupt()
+            elif isinstance(exc, SystemExit):
+                interruption = SystemExit(0 if exc.code is None or (type(exc.code) is int and exc.code == 0) else 1)
+            else:
+                # Cancellation in the private loop must not cancel the caller's task.
+                unexpected = True
+                last = _ReadinessFailure.UNAVAILABLE
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - now()))
+    if interruption is not None:
+        raise interruption from None
+    if worker.is_alive() or not ready:
+        if last not in _ReadinessFailure.ALLOWED:
+            last = _ReadinessFailure.UNAVAILABLE
+        if last == _ReadinessFailure.EXITED:
+            raise AssertionError(last)
+        if unexpected:
+            raise AssertionError(f"Client readiness failed: {last}")
+        raise AssertionError(f"Timed out after {timeout}s waiting for client socket: {last}")
+
+
 class Developer:
     """One developer machine: a private directory, config and Client daemon."""
 
@@ -628,11 +736,23 @@ class Developer:
     def log(self):
         return self.proc.log
 
-    def start(self):
+    def start(self, *, accept=()):
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
+        windows = sys.platform == "win32"
+        if windows:
+            if not self.bindings:
+                raise AssertionError(
+                    "Windows Client readiness needs a binding or a binding-free public IPC call"
+                )
+            previous = _endpoint_stamp(self.socket_path)
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
-        wait_for(self.socket_path.is_socket, self.proc, what="client socket")
+        if windows:
+            _wait_for_windows_client(
+                self.socket_path, previous, self.proc, self.binding_key, accept=accept
+            )
+        else:
+            wait_for(self.socket_path.is_socket, self.proc, what="client socket")
         return self
 
     def stop(self):

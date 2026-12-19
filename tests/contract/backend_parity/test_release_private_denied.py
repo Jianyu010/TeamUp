@@ -5,11 +5,29 @@ from uuid import uuid4
 
 import pytest
 
-from .private_release_helpers import peers_for, public_baseline, register, tool
+from .private_release_helpers import (
+    peers_for,
+    public_baseline,
+    register,
+    share_console,
+    tool,
+)
 
 
-async def denied(agent):
+async def denied(agent, peers, actor, offline):
     room, member, dm, invitation = (str(uuid4()) for _ in range(4))
+    async with share_console(peers, room) as request:
+        if hasattr(peers, "authority"):
+            peers.authority.offline = offline
+        for suffix, body in (
+            ("", None),
+            ("", {"client_request_id": str(uuid4())}),
+            ("/revoke", {"share_id": invitation}),
+            ("/redeem", {"share_token": f"tu1.{room}." + "a" * 43}),
+        ):
+            assert (await request(actor, suffix, body))[
+                "state"
+            ] == "private_transport_unavailable"
     requests = {
         "open_dm": {"member_id": member},
         "read_dm": {"dm_id": dm},
@@ -48,19 +66,18 @@ async def denied(agent):
 async def check(provider, offline):
     async with peers_for(provider, secure_private=False) as peers:
         lead = peers.a
-        await register(lead, "Lead")
+        actor = await register(lead, "Lead")
         status = await tool(lead, "binding_status")
         assert status["secure_private"] is False
         if provider != "native":
             before = await public_baseline(peers)
             peers.wire.offline = offline
-            await denied(lead)
+            await denied(lead, peers, actor, offline)
             assert peers.wire.requests == before
             return
         authority = peers.authority
         assert ("GET", "/v1/members/me") in authority.requests
-        authority.offline = offline
-        await denied(lead)
+        await denied(lead, peers, actor, offline)
         # Ignore background heartbeat and inbox synchronization, but never
         # permit a private request or a room command on this connection.
         assert not [
@@ -68,6 +85,7 @@ async def check(provider, offline):
             for method, path in authority.requests
             if path.startswith(("/v1/dms", "/v1/invitations", "/v1/room-commands"))
             or "/invitations" in path
+            or "/share-tokens" in path
             or "retention-policy" in path
             or (method == "POST" and path.startswith("/v1/rooms"))
         ]

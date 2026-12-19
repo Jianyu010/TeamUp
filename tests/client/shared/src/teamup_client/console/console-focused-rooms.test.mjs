@@ -698,7 +698,7 @@ test("can_manage_pool unlocks Add trusted user even when can_propose is false", 
   assert.match(view.text("focus-pool-hint"), /Right-click a trusted account/);
 });
 
-test("Invite drawer supports copy-once token clearing and revoking pending invitations", async (t) => {
+test("Invite drawer sends named invitations without a token and supports revoking them", async (t) => {
   let pending = [
     {invitation_id: "inv-1", invitee_member_id: "peer", invitee_name: "Sam", status: "pending", expires_at: future(60)},
   ];
@@ -728,16 +728,108 @@ test("Invite drawer supports copy-once token clearing and revoking pending invit
     {invitation_id: "inv-1"},
   ]);
 
-  // Issue invitation with one-time token, then copy-once clears it immediately.
-  view.get("focus-invite-issue-token").checked = true;
   await view.get("focus-invite-form").submit();
-  assert.equal(view.writes()[1][2].issue_token, true);
-  assert.equal(view.get("focus-invite-issue-token").checked, false);
-  assert.equal(view.get("focus-invite-token-box").hidden, false);
-  assert.equal(view.text("focus-invite-token-value"), "secret-one-time-tok");
-  await view.get("focus-invite-copy-token").click();
+  assert.equal(view.writes()[1][2].member_id, "peer");
+  assert.equal("issue_token" in view.writes()[1][2], false);
   assert.equal(view.get("focus-invite-token-box").hidden, true);
   assert.equal(view.text("focus-invite-token-value"), "");
+  assert.equal(view.get("focus-share-section").hidden, true);
+});
+
+const sharePath = "/api/room-share-tokens";
+const share = {share_id: "test-share", username: null, expires_at: future(60)};
+function sharePanel(t, issue = () => ({state: "ready", ...share, share_token: "test-secret"})) {
+  return panel(t, {
+    room: {...root, visibility: "private"},
+    respond(path, params, action) {
+      if (path === sharePath && !action) return {state: "ready", shares: []};
+      if (path === sharePath && action) return issue(action.body);
+      if (path === sharePath + "/revoke") return {state: "ready", revoked: true};
+      if (path === "/api/team") return {state: "ready", members: []};
+      return empty;
+    },
+  });
+}
+
+test("Private room can issue and revoke a share without any invitees or DMs", async (t) => {
+  const view = sharePanel(t);
+  await view.api.refresh({forceSettings: true});
+  assert.equal(view.get("focus-invite").disabled, true);
+  assert.equal(view.get("focus-share-section").hidden, false);
+  await view.get("focus-share-form").submit();
+  const query = {room: "room", session: "leader-session", expected_member: "lead"};
+  const id = view.writes()[0][2].client_request_id;
+  assert.ok(id);
+  assert.deepEqual(view.writes(), [[sharePath, query, {client_request_id: id}]]);
+  assert.equal(view.text("focus-invite-token-value"), "test-secret");
+  assert.equal(view.get("focus-share-create").disabled, true);
+  await view.get("focus-share-list").children[0].children[1].click();
+  assert.deepEqual(view.writes()[1], [sharePath + "/revoke", query, {share_id: share.share_id}]);
+  assert.equal(view.text("focus-invite-token-value"), "");
+  assert.equal(view.get("focus-share-pending").hidden, true);
+});
+
+test("A restricted token requires an account and clears only after a successful copy", async (t) => {
+  const view = sharePanel(t, ({username}) => ({state: "ready", ...share, username, share_token: "test-secret"}));
+  await view.api.refresh({forceSettings: true});
+  view.get("focus-share-audience").value = "account";
+  view.get("focus-share-audience").listeners.get("change")();
+  assert.equal(view.get("focus-share-username").disabled, false);
+  view.get("focus-share-username").value = "  ";
+  await view.get("focus-share-form").submit();
+  assert.deepEqual(view.writes(), []);
+  view.get("focus-share-username").value = "alice";
+  await view.get("focus-share-form").submit();
+  assert.equal(view.writes()[0][2].username, "alice");
+  assert.match(view.text("focus-share-list"), /alice/);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  });
+  const clipboard = {writeText: async () => { throw new Error("denied"); }};
+  Object.defineProperty(globalThis, "navigator", {configurable: true, value: {clipboard}});
+  await view.get("focus-invite-copy-token").click();
+  assert.equal(view.text("focus-invite-token-value"), "test-secret");
+  let copied;
+  clipboard.writeText = async (value) => { copied = value; };
+  await view.get("focus-invite-copy-token").click();
+  assert.equal(copied, "test-secret");
+  assert.equal(view.text("focus-invite-token-value"), "");
+  assert.equal(view.get("focus-invite-token-box").hidden, true);
+});
+
+test("Closing or switching authority discards a late share response", async (t) => {
+  for (const close of [true, false]) {
+    let resolve;
+    const view = sharePanel(t, () => new Promise((done) => { resolve = done; }));
+    await view.api.refresh({forceSettings: true});
+    const send = view.get("focus-share-form").submit();
+    if (close) view.api.clearOneTimeToken();
+    else {
+      view.state.actor = {...leader, member_id: "other"};
+      await view.api.refresh();
+    }
+    resolve({state: "ready", ...share, share_token: "late"});
+    await send;
+    assert.equal(view.text("focus-invite-token-value"), "");
+    assert.equal(view.get("focus-invite-token-box").hidden, true);
+  }
+});
+
+test("Share issuance retries use the same ID and never display a replay as a fresh token", async (t) => {
+  let first = true;
+  const view = sharePanel(t, () => {
+    if (!first) return {state: "ready", ...share};
+    first = false;
+    return {state: "unavailable"};
+  });
+  await view.api.refresh({forceSettings: true});
+  await view.get("focus-share-form").submit();
+  await view.get("focus-share-form").submit();
+  assert.deepEqual(view.writes()[0], view.writes()[1]);
+  assert.match(view.text("focus-share-status"), /already issued/);
+  assert.equal(view.get("focus-invite-token-box").hidden, true);
 });
 
 test("Room visibility switch to private with opt-in indefinite archive gets human approval first", async (t) => {

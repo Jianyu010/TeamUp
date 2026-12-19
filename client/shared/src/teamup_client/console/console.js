@@ -1,3 +1,4 @@
+import {roomShareDialog} from "/console-room-share.mjs";
 import {startSettings} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
@@ -200,6 +201,7 @@ function supports(capability) {
 }
 
 function renderCapabilities() {
+  roomShare.observe();
   for (const [id, capability] of [
     ["tasks-tab", "tasks"], ["focus-tab", "focused_rooms"], ["room-settings-btn", "room_settings"],
     ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
@@ -612,6 +614,19 @@ async function removeRoomMember(room, session, member) {
   }
   await refresh();
 }
+
+const roomShare = roomShareDialog({
+  get, renderSessionChoices, request: read, refresh,
+  workspace: () => state.workspace,
+  focused: () => state.focused,
+  available: () => !readOnly() && supports("room_settings"),
+  connectionName: async () => {
+    if (!desktop) return location.host;
+    if (state.workspace.native_shell) return "Current session connection";
+    const data = await read("/api/settings", {}, {body: {op: "list"}});
+    return data.profiles?.find(profile => profile.id === data.active)?.name;
+  },
+});
 
 const archiveDialog = get("room-archive-dialog");
 const archiveSession = get("room-archive-session");
@@ -1100,6 +1115,7 @@ function drawWires() {
 }
 
 function show(page) {
+  if (page !== "workspace") roomShare.reset();
   if (page !== "room") {
     leaveRoomChat();
     state.chat = null;
@@ -1590,6 +1606,7 @@ function setConnection(message, live) {
 }
 
 function changeAuthority() {
+  roomShare.reset();
   creationRetention.close();
   roomDenials.clear();
   authorityEpoch++;

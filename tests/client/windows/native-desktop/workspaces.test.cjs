@@ -823,7 +823,6 @@ test('retired history uses the slow scoped deadline',async()=>{
   };
   assert.equal((await waitFor(handler(request('/api/retired?session='+retired.id)),1000)).status,200);
 });
-
 test('member-scoped invitation and retention reads stay on the selected source session',async()=>{
   const profile={key:'account',name:'Account'};
   const snapshot={
@@ -916,4 +915,31 @@ test('invitation accept and revoke require the source session expected_member an
     assert.equal(query.has('expected_member'),false);
     assert.deepEqual(forwarded.body,body);
   }
+});
+test('room shares stay on the selected profile and reject a stale or ambiguous actor before forwarding', async () => {
+  const {handler, workspaces, calls, snapshots} = setup();
+  snapshots.get('worker').sessions[0].profile_name = 'Not authoritative';
+  snapshots.get('worker').rooms = []; // A recipient need not have joined or seen the room.
+  const worker = (await workspaces.workspace()).sessions.find(item => item.label === 'Worker');
+  assert.equal(worker.profile_name, 'Worker');
+  const base = '/api/room-share-tokens';
+  const query = '?session=' + worker.id + '&room=' + ROOM + '&expected_member=' + MEMBER_B;
+  for (const [method, suffix, body] of [
+    ['GET', ''], ['POST', '', {username: 'account', client_request_id: SUCCESSOR}],
+    ['POST', '/revoke', {share_id: SUCCESSOR}], ['POST', '/redeem', {share_token: 'synthetic'}],
+  ]) {
+    const path = base + suffix;
+    const result = await handler(request(path + query, method, body));
+    assert.equal((await result.json()).source, 'worker');
+    const last = calls.at(-1);
+    const {search, ...forwarded} = last;
+    assert.equal(new URLSearchParams(search).get('session'), 'same-local-id');
+    assert.deepEqual(forwarded, {profile: 'worker', path, method, body: body ?? null,
+      session: 'same-local-id', expectedMember: MEMBER_B});
+  }
+  const count = calls.length;
+  for (const stale of [query.replace(MEMBER_B, MEMBER_A), query + '&session=other', query + '&expected_member=' + MEMBER_A]) {
+    assert.equal((await handler(request(base + '/redeem' + stale, 'POST', {share_token: 'synthetic'}))).status, 409);
+  }
+  assert.equal(calls.length, count);
 });
