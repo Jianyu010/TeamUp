@@ -106,7 +106,8 @@ this request locally and never forwards it to a Client.
 The shared manager owns a separate native catalog under native user data.
 Saved credentials require OS encryption. Test never persists a profile.
 Failed saves preserve the selection. The Python runtime
-(`TEAMUP_DESKTOP_PYTHON` or `python.exe`) receives helper requests on stdin
+(absolute `TEAMUP_DESKTOP_PYTHON` or sibling `python.exe` of an absolute
+`TEAMUP_DESKTOP_CLIENT`, never a PATH lookup) receives helper requests on stdin
 only. Form values stay out of arguments, environment, logs and error dialogs.
 
 Selection relaunches the desktop. Only the desktop-owned chat helper ends
