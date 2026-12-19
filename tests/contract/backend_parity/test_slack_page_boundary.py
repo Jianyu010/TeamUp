@@ -60,8 +60,10 @@ def test_a_page_offering_more_needs_a_decimal_boundary():
 
     asyncio.run(exercise())
     # The unvalidated reference is never sent as `latest`, and the walk is by
-    # `latest` alone: no request carries a cursor.
+    # `latest` alone: no request carries a cursor. The refusal happens on the
+    # first page, so no second request follows it.
     assert requests
+    assert len(requests) == 1
     assert all("latest" not in params for params in requests)
     assert all("cursor" not in params for params in requests)
 

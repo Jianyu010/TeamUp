@@ -138,10 +138,14 @@ ALLOWED_IMPORTS = {
     "contextlib",
     "dataclasses",
     "datetime",
+    # The cross-process sequence lock of authority_peers.py: `fcntl.flock` on
+    # POSIX and `msvcrt.locking` on Windows, on the lock file beside the wire.
+    "fcntl",
     "hashlib",
     "http.server",
     "json",
     "math",
+    "msvcrt",
     "os",
     "pathlib",
     "pty",
