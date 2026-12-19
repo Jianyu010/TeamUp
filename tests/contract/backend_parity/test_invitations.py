@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from .private_release_helpers import (
-    accept,
+    board,
     invite,
     peers_for,
     private_room,
@@ -26,15 +26,17 @@ async def accept_once(lead, peer, room, member):
     pending = (await tool(peer, "list_my_invitations"))["invitations"]
     assert [item["invitation_id"] for item in pending] == [invitation]
     assert await membership_count(peer, room) == 0
-    await accept(peer, room, invitation)
+    fields = {
+        "room_id": room,
+        "invitation_id": invitation,
+        "client_request_id": "accept",
+    }
+    receipt = await tool(peer, "join_room", **fields)
+    await board(peer, room)
+    assert (await tool(peer, "binding_status"))["pending_invitations"] == 0
     assert await membership_count(peer, room) == 1
-    await tool(
-        peer,
-        "join_room",
-        room_id=room,
-        invitation_id=invitation,
-        client_request_id="accept",
-    )
+    replay = await tool(peer, "join_room", **fields)
+    assert replay == receipt
     assert await membership_count(peer, room) == 1
     assert not (await tool(peer, "list_my_invitations"))["invitations"]
 
