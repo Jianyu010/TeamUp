@@ -303,3 +303,48 @@ def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
 
     monkeypatch.setattr(run_matrix.pytest, "main", run)
     assert run_matrix.main() == (1 if skip_setup else 0)
+
+
+def test_main_reports_each_ordering_gap(monkeypatch, capsys):
+    from . import run_matrix
+
+    assert {name for name in vars(run_matrix) if name.startswith("ORDERING_")} == {
+        "ORDERING_PROVIDERS",
+        "ORDERING_NATIVE",
+        "ORDERING_SLACK_ONLY",
+        "ORDERING_FEISHU_ONLY",
+        "ORDERING_V1",
+    }
+    monkeypatch.setattr(sys, "argv", ["run_matrix", "--release"])
+    for name in list(vars(run_matrix)):
+        if name.startswith(("RELEASE_", "TRANSPORT_")):
+            monkeypatch.setattr(run_matrix, name, ())
+
+    # Keep the real provider mapping and distinguish each union input.
+    monkeypatch.setattr(
+        run_matrix,
+        "ORDERING_V1",
+        ("burst_finds_head", "slack_ts_last_digit", "head_on_second_page"),
+    )
+    monkeypatch.setattr(run_matrix, "ORDERING_SLACK_ONLY", ("slack_ts_last_digit",))
+    monkeypatch.setattr(run_matrix, "ORDERING_FEISHU_ONLY", ("head_on_second_page",))
+    monkeypatch.setattr(run_matrix, "ORDERING_NATIVE", ("late_row",))
+    monkeypatch.setattr(run_matrix, "audit_sources", set)
+
+    def no_evidence(args, *, plugins):
+        assert args == ["-q", str(source("burst_finds_head"))]
+        assert len(plugins) == 1 and isinstance(plugins[0], run_matrix.Evidence)
+        return 0
+
+    monkeypatch.setattr(run_matrix, "pytest", SimpleNamespace(main=no_evidence))
+    assert run_matrix.main() == 1
+    expected = [
+        "feishu/burst_finds_head",
+        "feishu/head_on_second_page",
+        "native/late_row",
+        "slack/burst_finds_head",
+        "slack/slack_ts_last_digit",
+    ]
+    assert capsys.readouterr().out.splitlines() == [
+        f"Missing ordering evidence: {expected}"
+    ]
