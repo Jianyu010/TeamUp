@@ -108,13 +108,99 @@ metadata. These are documented limits, with no live delivery claim.
 
 `fold(state, row) -> state'` is a pure function in `teamup_core`:
 
-0. The envelope version is pinned at genesis: `create_room` carries it, and every replica refuses to fold a room whose pinned version it does not support (`unsupported_version`, reads and writes refused). A row with another version in a pinned room is ignored the same way by every replica. Upgrades are a new room in v1.
+0. The envelope version is pinned at genesis: `create_room` carries it, and every replica refuses to fold a room whose pinned version it does not support (`unsupported_version`, reads and writes refused). A row with another version in a pinned room is ignored the same way by every replica. Each Client folds only under the pinned version, even if it also supports newer versions. Read the version prefix before decoding genesis. Upgrades are a new room in v1.
 1. The history adapter yields two kinds of input in backend order: **operation rows** (a parsed envelope) and **membership events** (the provider's own system rows for an account joining or leaving the channel, authenticated by the provider). A row that is neither is ordinary chat. Membership events feed only the read-ACL state: drift detection, and clearing `revoking`.
-2. `actor = (row.sender_account, envelope.member_key)`.
+2. An operation row whose authenticated sender maps to no TeamUp account is ordinary chat. Ignore it even if its envelope parses. This applies to unmapped humans, bots, administrators and system senders. A provider membership event is a separate input. For a mapped sender, `actor = (row.sender_account, envelope.member_key)`.
 3. Apply `kind` through **the same core function** the Server uses, with the clock set to the row's backend timestamp and new IDs derived from `op_id` (see Determinism).
 4. A rule failure (a stale epoch, a non-member or a forbidden action) is recorded as a rejection receipt for `op_id`, and the cursor advances atomically with no domain effect. A later valid row is unaffected. That is how the submitting session learns the outcome. CAS: the first valid operation in backend order wins, and every replica agrees because every replica folds the same order.
 
 The fold's local store is the cursor plus receipts, keyed `(room, account, member_key, op_id)`, with the canonical payload (kind, args, prev) compared on retry. It reuses `authority.py`'s transactional storage primitives only. `ReplicaLedger.apply` requires signed Server receipts and live authorization (`authority.py:278-292`), which provider rows cannot supply, so it stays Native-only. Ingestion is the provider's read ACL; actor checks run at the row's prefix; disclosure is rechecked at read time.
+
+### Fold driver and storage
+
+The Client fold driver consumes authenticated, ordered top-level history and
+membership events. It calls the named argument validator in
+`_authority_rooms` without going through bearer routing. The core owns
+command authorization, preconditions and dispatch. Native resolves the bearer first. Both routes use one internal member-ID dispatch on the existing connection. Existing command handlers join that transaction without opening another one. The published [FoldProjection.apply_folded_command](../modules/authority.md#fold-projection) skips bearer authentication for the Client fold driver only. Boundary tests forbid calls from other components, including Server, Gateway, MCP and IPC. The driver never imports
+the Server or its HTTP models. Invalid arguments return `invalid_request`.
+A backend with no verified unique ordering cannot create a fold room.
+Creation returns `unsupported_capability` before posting.
+
+The identity of an account includes its workspace or tenant. A member ID is
+UUIDv5 over a framed tuple of provider, workspace or tenant, authenticated
+account and member key. The ID is guessable and cannot authenticate anyone.
+A named invitation may address this UUID before the first operation of the
+invitee. The accepting sender and member key must derive exactly that UUID.
+For generated IDs the driver supplies the room and operation ID explicitly,
+together with the scoped actor. The core adds purpose and counter.
+Only the fold clock supplies liveness.
+
+Authorization uses folded membership at the operation's position in the
+ordered prefix. A later leave cannot invalidate an earlier authorized
+operation. A later admission cannot validate a rejected operation.
+Provider membership events are ordered inputs. The current reader snapshot
+is only a drift check for private rooms. It cannot authorize a historical
+command.
+
+Every reader list must carry its actual ACL snapshot time S on the backend
+clock. Each history fetch separately identifies the time through which it
+covers the prefix, including idle intervals. Never infer either time from
+the newest row. For an unknown private reader, pin S at first observation. While history has a gap or the replica has yet to finalize and apply
+the prefix through S (including rows at S), deny private reads and posts with
+`catching_up`. Return no room data. Later traffic cannot move that
+cutoff. At that prefix, a matching admission clears the hold automatically.
+An unexplained reader, including a losing share claimant, causes permanent
+drift and an owner notice. A complete prefix with no new operation still
+requires the same reader check. No provisional access is granted.
+
+A known account awaiting removal stays blocked for private posts
+until its authenticated leave or kick event. A share attestation is the
+issuer's final mediated redemption row. Only the first valid claim in order
+creates an admission. The loser receives a private refusal through the
+mediator. No token or refusal text is posted to the room.
+
+Store a dedicated on-disk Collaboration database under the reading account's
+Client profile, keyed by (provider, tenant, room, reading account). Only the
+fold writes it. Each reader uses only its own projection and must still have
+read access. Never share a projection between accounts on the same host.
+
+A folded `acknowledge_board` attests to a read of that version. The issuer
+must reject unread acknowledgments before posting. Replicas call core
+`read_board` then `confirm_board` in one savepoint, rolling back on mismatch.
+
+A rejected operation has a final receipt and is never reevaluated on replay.
+Write wake and DM outbox rows in the same commit and mark delivery separately.
+
+The Client reuses the SQLite transaction primitive in `authority.py`.
+The projection, scoped receipts, pending actors and cursor commit together.
+Each commit compares and swaps the stored cursor against the expected cursor.
+A racing writer that loses rolls back and rereads. A crash before commit
+leaves no partial operation. Restart replays it with the same receipt.
+Wake or DM effects are eligible for delivery only after commit and are keyed
+by the scoped operation. Replaying a receipt cannot emit them again.
+
+Initial bootstrap reads history from genesis. On restart resume at the stored
+cursor and verify continuity. Corrupt or incompatible fold storage requires
+discarding that derived database and bootstrapping from an empty one. Never
+migrate it in place. A Native database cannot be used as fold storage.
+A missing previously applied row on a warm replica triggers divergence.
+A cold replica can detect the same loss only through a missing predecessor.
+For loss and edits compare the specified refusal states across histories,
+without assuming byte-identical digests for different observed prefixes.
+
+#### Acceptance tests
+
+- Race two folders at one cursor and commit one effect with identical receipts.
+- Crash before commit and recover the same receipts and a single outbox effect.
+- Preserve an earlier authorized operation across a later leave.
+- Reject a premature operation even after a later join and replay.
+- Refuse invitation acceptance by the wrong member key.
+- Race two mediated redemptions and admit only the ordered winner.
+- Compare warm and cold handoffs at 44, 45 and 46 seconds.
+- Compare malformed arguments through the Gateway and the fold in a table test.
+- Audit Gateway constraints and reject even null target fields on non-choose handoffs.
+- Fold one room under two local accounts and deny the removed account access to the other projection.
+- Reject an unread local acknowledgment before posting and roll back a stale attested version.
 
 ### Invitations and share tokens
 
@@ -141,7 +227,7 @@ The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_r
 
 ### Time
 
-Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. The fold clock is `max(previous clock, row time)`, so it never runs backwards. Background expiry of idle state on providers is a named gap.
+Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. The fold clock is `max(previous clock, row time)`, so it never runs backwards. In an idle room an invitation stays pending until the fold clock advances. A read may display a wall-clock expiry hint without writing it. An acceptance after expiry is refused using the fold clock. Background expiry of idle state on providers is a named gap.
 
 ### Inputs a rule may read
 
@@ -150,7 +236,7 @@ A rule may read only the room state folded so far and the current row. Anything 
 - **Native:** the Server's presence table, as today.
 - **Fold:** "the member's last ordered operation is no older than the window at this row's backend time", computed from the folded prefix.
 
-A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
+A successor is eligible only at an age strictly less than 45 s, matching Native. At 44 s the member is eligible. At 45 s and 46 s the member is ineligible. A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
 
 ### Finality
 
