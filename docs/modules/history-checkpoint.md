@@ -4,7 +4,7 @@ This contract extends [Client communication interfaces](communication.md) for th
 
 ## Scope and constraints
 
-The contract covers external providers only, that is the `Mailbox` composition in [_external.py](../../client/shared/src/teamup_client/_external.py) over a `HistoryRoom` adapter from [communication.py](../../client/shared/src/teamup_client/communication.py). Native keeps its own adapter-level conformance cases and no `monotonic_sequence` evidence kind is added. Moving the native repeated-id refusal from `unavailable` to a defined history code changes a production error code, is out of scope here, and needs #417 coordination and a compatibility note, because `unavailable` is retried and a history code is terminal.
+The contract covers external providers only, that is the `Mailbox` composition in [_external.py](../../client/shared/src/teamup_client/_external.py) over a `HistoryRoom` adapter from [communication.py](../../client/shared/src/teamup_client/communication.py). Native keeps its own adapter-level conformance cases and no `monotonic_sequence` evidence kind is added. Issue #459 adds three Native supporting cells, recorded under the Native provider declaration below, for Native event-ID monotonicity and drain coverage with `order none`; they are not a Native ordering parity claim. Moving the native repeated-id refusal from `unavailable` to a defined history code changes a production error code, is out of scope here, and needs #417 coordination and a compatibility note, because `unavailable` is retried and a history code is terminal.
 
 Three constraints hold across every decision below.
 
@@ -124,6 +124,14 @@ Slack `ts` is declared as timestamp evidence, normalized in the adapter to an in
 
 Feishu declares `order none`, so the status output reports `ordering: unsupported` and no ordering claim is made. The adapter sends `sort_type=ByCreateTimeDesc`, but the guarantee, the tie order and the `create_time` resolution are unverified, and the reference page could not be read; [Backend parity evidence](../architecture/parity-evidence.md) records what would change that.
 
+### Native event-ID monotonicity and drain coverage, `order none`
+
+Native declares `order none`. The Server `/inbox` contract returns strictly increasing event IDs, and `NativeInbox` enforces `event_id > after` on every row: a repeated, non-increasing or malformed `event_id` is refused with `unavailable`, and the read returns nothing. `Page.order` stays `none` and `Change.ordered_at` stays `None`; no `monotonic_sequence` evidence kind is added and no Native production error code changes.
+
+The production consumer is the `main.py` wiring: `build_coordinator` builds the `Coordinator` with `NativeInbox` as its `inbox_reader`, and `Coordinator.watching_inboxes()` starts the drain. Native does not use the `Mailbox` composition. Issue #459 adds three supporting cells: the production-path drain cell `test_ordering.py::test_v1[native-late_row]`, the adapter-level duplicate-refusal cell `test_ordering.py::test_v1[native-duplicate_reference]`, and the strict adapter-level twin `test_reordered_history.py::test_v1[native-reordered_history]`. Their only fixture seams are `httpx.MockTransport` at the HTTP transport layer and a temporary notice store; they substitute neither `inbox_reader` nor `NativeInbox`. They support the verdict `n/a by declaration`, like Feishu, and make no Native ordering parity claim.
+
+Residual: `unavailable` is retryable. In the production watch loop a permanent Server ordering violation therefore retries with the coordinator's backoff, capped at 5 seconds, until the Server state changes or the process/profile restarts. Moving the guard to a terminal history code is a separate compatibility change and is not part of this contract.
+
 ## Concurrency
 
 Syncs are serialized per mailbox with a lock timeout and cancellation safety, the loser retries once after re-reading the first page, the cross-process guard (`BEGIN IMMEDIATE` plus the head compare-and-set) stays, and `concurrent_read` remains when the retry cannot proceed.
@@ -157,7 +165,7 @@ A history code is terminal while `unavailable` is retried, which is why moving t
 
 ## Tests
 
-The preserved strict regression `tests/contract/backend_parity/test_reordered_history.py`, held on branch `feat/415-reordered-history-regression`, joins the gate with the fix. It must never be marked skip, xfail or expected-failure.
+The preserved strict regression `tests/contract/backend_parity/test_reordered_history.py`, held on branch `feat/415-reordered-history-regression`, joins the gate with the fix. It must never be marked skip, xfail or expected-failure. Issue #459 adds the three Native supporting cells recorded under the Native provider declaration above; they are gate-counted under `ORDERING_V1` and make no parity claim.
 
 New cases:
 
@@ -188,4 +196,4 @@ Existing cases that must stay green are the v1 transport set (`send`, `expired`,
 - The native `Mailbox` composition used by the parity fixtures is a fixture, not production native.
 - An `order none` adapter may miss rows that arrive behind its best-effort head.
 - The preserved regression asserts a final local order that is chronological after a late row, which this contract does not promise, because local sequence is arrival order. When the case joins the gate, that chronological-order assertion is replaced by an assertion that the late row's local sequence is greater than the head row's, while the no-duplicate, late-row-inserted and no-head-regression assertions stay.
-- The preserved regression also parametrizes the native fixture, whose evidence would be the Server's event order. This contract adds no such evidence kind, so the native variant of the ordering case is left to the native owners with #417.
+- The preserved regression now has a Native cell (`test_reordered_history.py::test_v1[native-reordered_history]`, issue #459) on `NativeInbox.read_changes` directly: an ascending page is returned in event-ID order with `order none` and no `ordered_at`, and a reordered or repeated event ID is refused with `unavailable` with no partial changes. It adds no `monotonic_sequence` evidence kind and makes no Mailbox `history_gap` or `invalid_page` claim; it is supporting evidence for the `n/a by declaration` verdict.

@@ -35,6 +35,9 @@ Per provider, what E1 asserts:
   still holds because the Mailbox stores a row it has already read behind the
   stored head without moving that head, which is the documented best-effort
   behaviour of ``order none``.
+* native: the adapter declares ``order none``; the Native cell (issue #459)
+  asserts event-ID monotonicity directly on ``NativeInbox.read_changes``, not
+  Mailbox ordering evidence.
 
 A2 needs a negative twin, so the case runs both:
 
@@ -43,8 +46,13 @@ A2 needs a negative twin, so the case runs both:
 * (b) a row whose ordering evidence is absent entirely. It must raise the
   defined ``history_gap`` or ``invalid_page`` and must not be silently kept.
 
-The native variant is left to the native owners with #417: this contract adds no
-native ordering evidence kind.
+The Native variant (`native-reordered_history`, issue #459) is a direct
+``NativeInbox.read_changes`` supporting cell, not a Mailbox case: an ascending
+page is returned in event-ID order with ``order none`` and no ``ordered_at``; a
+reordered or repeated event ID is refused with ``unavailable`` and no partial
+changes, and no acknowledgment is sent. It asserts Native event-ID monotonicity,
+not ``history_gap`` or ``invalid_page``, and adds no native ordering evidence
+kind.
 """
 
 import asyncio
@@ -58,12 +66,15 @@ import httpx
 import pytest
 from teamup_client._external import Mailbox
 from teamup_client.communication import ProviderError
+from teamup_client.ipc import ClientError
+from teamup_client.main import NativeInbox
 from teamup_client.providers.feishu import Feishu
 from teamup_client.providers.slack import Slack
 
 from .run_matrix import ORDERING_PROVIDERS
 
 CASE = "reordered_history"
+PROVIDERS = (*ORDERING_PROVIDERS, "native")
 
 ROOM = "bound-room"
 SECRET = "synthetic-credential"
@@ -79,6 +90,70 @@ NEWEST_FIRST = {"slack": True, "feishu": False}
 BOUNDARY = "b"
 LATE = "l"
 UNORDERED = "u"
+
+NATIVE_ROOM = "00000000-0000-4000-8000-000000000003"
+NATIVE_AUTHOR = "00000000-0000-4000-8000-00000000000a"
+NATIVE_TOKEN = "C" * 42 + "A"
+
+
+def native_mention(event_id):
+    return {
+        "event_id": event_id,
+        "kind": "mention",
+        "message": {
+            "room_id": NATIVE_ROOM,
+            "message_id": event_id,
+            "sender_member_id": NATIVE_AUTHOR,
+            "text": f"mention {event_id}",
+        },
+    }
+
+
+class NativeInboxWire:
+    """Scripted `/inbox` payloads for the direct Native adapter twin."""
+
+    def __init__(self, payloads):
+        self.payloads = list(payloads)
+        self.reads = 0
+        self.acks = []
+
+    async def http(self, request):
+        path = request.url.path
+        if path == "/inbox":
+            payload = self.payloads[min(self.reads, len(self.payloads) - 1)]
+            self.reads += 1
+            return httpx.Response(200, json=payload)
+        if path == "/inbox/ack":
+            body = json.loads(request.content)
+            self.acks.extend(body["event_ids"])
+            return httpx.Response(200, json={"event_ids": body["event_ids"]})
+        if path.startswith("/inbox/") and path.endswith("/ack"):
+            self.acks.append(int(path.split("/")[2]))
+            return httpx.Response(200, json={})
+        raise AssertionError((request.method, path))
+
+
+@asynccontextmanager
+async def native_inbox(wire):
+    """The real `NativeInbox` over `httpx.MockTransport` at the HTTP layer."""
+    async with httpx.AsyncClient(
+        base_url="http://teamup.test", transport=httpx.MockTransport(wire.http)
+    ) as http:
+
+        async def request(method, path, token, *, query=None, body=None, **_):
+            assert token == NATIVE_TOKEN
+            response = await http.request(
+                method,
+                path,
+                headers={"Authorization": f"Bearer {token}"},
+                params=query,
+                json=body,
+            )
+            if response.status_code != 200:
+                raise ClientError("unavailable", "unexpected Native wire status")
+            return response.json()
+
+        yield NativeInbox(request, NATIVE_TOKEN)
 
 
 def wire_text(sender, target, body):
@@ -176,7 +251,45 @@ def head_of(mail):
     return row[0] if row else None
 
 
+async def check_native_reordered_history():
+    """Direct `NativeInbox.read_changes` twin: event-ID monotonicity, `order none`."""
+    wire = NativeInboxWire(
+        [
+            {"events": [native_mention(5), native_mention(6), native_mention(7)]},
+            {"events": [native_mention(10), native_mention(12), native_mention(11)]},
+            {"events": [native_mention(10), native_mention(10)]},
+            {"events": [native_mention(8), native_mention(9)]},
+        ]
+    )
+    async with native_inbox(wire) as inbox:
+        # (a) An ascending page is returned in event-ID order, with no ordered_at.
+        page = await inbox.read_changes(None)
+        assert [change.event_id for change in page.changes] == [5, 6, 7]
+        assert page.order == "none"
+        assert page.continuation is None
+        assert all(change.ordered_at is None for change in page.changes)
+        # (b) Negative twins: a reordered and a repeated event ID are refused
+        # with `unavailable`, no partial changes and no acknowledgment. No
+        # Mailbox history_gap or invalid_page claim is made.
+        for _ in range(2):
+            with pytest.raises(ClientError) as refused:
+                await inbox.read_changes(None)
+            assert refused.value.code == "unavailable"
+        assert wire.acks == []
+        # The refusal changed no adapter or drain state: a later valid page
+        # still succeeds with its own event IDs.
+        later = await inbox.read_changes(None)
+        assert [change.event_id for change in later.changes] == [8, 9]
+        assert later.order == "none"
+        assert later.continuation is None
+        assert all(change.ordered_at is None for change in later.changes)
+        assert wire.acks == []
+
+
 async def check_reordered_history(provider):
+    if provider == "native":
+        await check_native_reordered_history()
+        return
     boundary_ref, late_ref, unordered_ref = BOUNDARY, LATE, UNORDERED
     assert NEWEST_FIRST[provider] or provider == "feishu", (
         "E1 is only evidence while the provider contract promises newest-first"
@@ -261,6 +374,6 @@ async def exercise(provider, case):
 
 
 @pytest.mark.parametrize("case", [CASE])
-@pytest.mark.parametrize("provider", ORDERING_PROVIDERS)
+@pytest.mark.parametrize("provider", PROVIDERS)
 def test_v1(provider, case):
     asyncio.run(exercise(provider, case))
