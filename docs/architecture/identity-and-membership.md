@@ -108,9 +108,9 @@ metadata. These are documented limits, with no live delivery claim.
 
 `fold(state, row) -> state'` is a pure function in `teamup_core`:
 
-0. The envelope version is pinned at genesis: `create_room` carries it, and every replica refuses to fold a room whose pinned version it does not support (`unsupported_version`, reads and writes refused). A row with another version in a pinned room is ignored the same way by every replica. Upgrades are a new room in v1.
+0. The envelope version is pinned at genesis: `create_room` carries it, and every replica refuses to fold a room whose pinned version it does not support (`unsupported_version`, reads and writes refused). A row with another version in a pinned room is ignored the same way by every replica. Each Client folds only under the pinned version, even if it also supports newer versions. Read the version prefix before decoding genesis. Upgrades are a new room in v1.
 1. The history adapter yields two kinds of input in backend order: **operation rows** (a parsed envelope) and **membership events** (the provider's own system rows for an account joining or leaving the channel, authenticated by the provider). A row that is neither is ordinary chat. Membership events feed only the read-ACL state: drift detection, and clearing `revoking`.
-2. `actor = (row.sender_account, envelope.member_key)`.
+2. An operation row whose authenticated sender maps to no TeamUp account is ordinary chat. Ignore it even if its envelope parses. This applies to unmapped humans, bots, administrators and system senders. A provider membership event is a separate input. For a mapped sender, `actor = (row.sender_account, envelope.member_key)`.
 3. Apply `kind` through **the same core function** the Server uses, with the clock set to the row's backend timestamp and new IDs derived from `op_id` (see Determinism).
 4. A rule failure (a stale epoch, a non-member or a forbidden action) is recorded as a rejection receipt for `op_id`, and the cursor advances atomically with no domain effect. A later valid row is unaffected. That is how the submitting session learns the outcome. CAS: the first valid operation in backend order wins, and every replica agrees because every replica folds the same order.
 
@@ -141,7 +141,7 @@ The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_r
 
 ### Time
 
-Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. The fold clock is `max(previous clock, row time)`, so it never runs backwards. Background expiry of idle state on providers is a named gap.
+Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. The fold clock is `max(previous clock, row time)`, so it never runs backwards. In an idle room an invitation stays pending until the fold clock advances. A read may display a wall-clock expiry hint without writing it. An acceptance after expiry is refused using the fold clock. Background expiry of idle state on providers is a named gap.
 
 ### Inputs a rule may read
 
@@ -150,7 +150,7 @@ A rule may read only the room state folded so far and the current row. Anything 
 - **Native:** the Server's presence table, as today.
 - **Fold:** "the member's last ordered operation is no older than the window at this row's backend time", computed from the folded prefix.
 
-A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
+The liveness window includes exactly 45 seconds. A successor last active 44 or 45 seconds ago is eligible. At 46 seconds it is ineligible. A session that only polls writes nothing, so under the fold it is not live. Handoff to it is refused, and the successor must first post an ordered operation, for example `confirm_room_leadership`. Boundary tests at 44 s, exactly 45 s and 46 s, replayed cold and warm, must give identical epochs.
 
 ### Finality
 
