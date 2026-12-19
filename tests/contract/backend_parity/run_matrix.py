@@ -42,6 +42,14 @@ TRANSPORT_V2 = TRANSPORT_V1 + (
 # because Feishu declares `order none` and the late-row, head-regression and
 # window rules do not apply to it. The one case that needs the Feishu adapter's
 # own page size runs on Feishu alone.
+#
+# `early_end_without_head` is the D1(a) case of issue #439, promoted from the
+# adapter suite into the provider-independent set: it needs no declared evidence
+# and no provider-specific page shape, so the gate collects it for every
+# provider this module has an ordering boundary for. Its native cell is not
+# collected, because the ordering module has no native boundary and this
+# contract adds no native ordering evidence kind; it stays with the native
+# owners (#417).
 ORDERING_PROVIDERS = ("slack", "feishu")
 ORDERING_SLACK_ONLY = (
     "history_gap_behind_boundary",
@@ -70,6 +78,7 @@ ORDERING_V1 = (
     "slack_inclusive_boundary",
     "head_on_second_page",
     "reordered_history",
+    "early_end_without_head",
 )
 RELEASE_V1 = (
     "identity_and_replay",

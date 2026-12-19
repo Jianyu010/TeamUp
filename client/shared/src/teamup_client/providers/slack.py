@@ -201,12 +201,14 @@ class Slack(HistoryRoom):
                     ordered_at=_microseconds(ref),
                 )
             )
-        if more and not newest:
-            # The provider offers more but the page gave no boundary to walk from.
-            raise ProviderError("history_gap")
-        if more and _microseconds(newest) is None:
-            # The walk would have to send this reference as `latest`.
-            raise ProviderError("invalid_page")
+        if more:
+            if not newest:
+                # The provider offers more but the page gave no boundary to walk
+                # from.
+                raise ProviderError("history_gap")
+            if _microseconds(newest) is None:
+                # The walk would have to send this reference as `latest`.
+                raise ProviderError("invalid_page")
         if boundary is not None and more:
             if not changes:
                 # The provider answered with the boundary row alone.
