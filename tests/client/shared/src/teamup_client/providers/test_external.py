@@ -257,26 +257,52 @@ def test_known_connect_failure_allows_retry(workspace, tmp_path):
 
 
 @pytest.mark.parametrize("more", [False, True])
-def test_slack_null_cursor_only_allowed_on_final_page(more):
-    def respond(_):
-        return httpx.Response(
-            200,
-            json={
-                "ok": True,
-                "messages": [],
-                "has_more": more,
-                "response_metadata": {"next_cursor": None},
-            },
-        )
+def test_slack_null_cursor_never_vetoes_has_more(more):
+    """A null cursor is an unusable hint, never a refusal.
+
+    The empty page is refused because it gives no boundary to walk from, not
+    because the cursor is null: the same null cursor on a page that carries a
+    boundary continues the walk.
+    """
+
+    def respond(rows, has_more):
+        def handle(request):
+            assert request.url.path == "/api/conversations.history"
+            # The walk is by `latest` alone: no request ever carries a cursor.
+            assert "cursor" not in request.url.params
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": rows,
+                    "has_more": has_more,
+                    "response_metadata": {"next_cursor": None},
+                },
+            )
+
+        return handle
 
     async def case():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        empty = httpx.MockTransport(respond([], more))
+        async with httpx.AsyncClient(transport=empty) as http:
             room = Slack(http, "secret", "workspace", ROOM)
             if more:
+                # An empty page that advertises more has no boundary to walk
+                # from, which is the refusal: the null cursor is not.
                 with pytest.raises(ProviderError, match="history_gap"):
                     await room.read_changes(None)
             else:
                 assert (await room.read_changes(None)).continuation is None
+
+        boundary = "1700000000.000200"
+        rows = [{"type": "message", "ts": boundary, "text": "", "bot_id": "B1"}]
+        carried = httpx.MockTransport(respond(rows, True))
+        async with httpx.AsyncClient(transport=carried) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            page = await room.read_changes(None)
+            # The null cursor never vetoes `has_more` true.
+            assert [change.event_id for change in page.changes] == [boundary]
+            assert page.continuation == boundary
 
     asyncio.run(case())
 
@@ -885,3 +911,586 @@ def test_a_page_token_appears_only_on_a_continuation_read(provider):
             ]
 
     asyncio.run(case())
+
+
+# The Slack page decision table of issue #439. Every case runs the real adapter
+# over an injected transport boundary and, where the refusal or the head
+# matters, the real `Mailbox`.
+
+HEAD = "1700000000.000200"
+NEWER = "1700000000.000300"
+OLDER = "1700000000.000100"
+OLDEST = "1700000000.000050"
+
+
+def envelope(body):
+    """The header the Mailbox needs to store a row."""
+    return f"[TeamUp other -> pilot]\n{body}"
+
+
+def slack_rows(rows):
+    """(reference, body) pairs shaped the way Slack returns them."""
+    return provider_rows(Slack, [(ref, "B1", envelope(body)) for ref, body in rows])
+
+
+def slack_payload(rows, **fields):
+    """One raw `conversations.history` payload over the given rows."""
+    payload = {"ok": True, "messages": slack_rows(rows)}
+    payload.update(fields)
+    return payload
+
+
+def full_page(rows=100, start=900):
+    """A newest-first page of `rows` rows with strictly decreasing references."""
+    return [(f"1700000000.{start - index:06d}", f"row {index}") for index in range(rows)]
+
+
+class ScriptWire:
+    """Serve the scripted raw Slack payloads in read order, repeating the last."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.reads = 0
+        self.requests = []
+
+    def handle(self, request):
+        path = request.url.path
+        params = dict(request.url.params)
+        self.requests.append((request.method, path, params))
+        if path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+            )
+        assert path == "/api/conversations.history"
+        # The walk is by `latest` alone: no request ever carries a cursor.
+        assert "cursor" not in params
+        payload = self.pages[min(self.reads, len(self.pages) - 1)]
+        self.reads += 1
+        return httpx.Response(200, json=payload)
+
+
+async def with_slack(wire, case):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+        await case(Slack(http, "secret", "workspace", ROOM))
+
+
+async def with_mailbox(wire, directory, case):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+        room = Slack(http, "secret", "workspace", ROOM)
+        mail = Mailbox(room, directory / "history", "scope", ROOM, "pilot")
+        try:
+            await case(mail)
+        finally:
+            mail.close()
+
+
+def refs_of(mail):
+    return [row[1] for row in mail.timeline(limit=500)]
+
+
+PAGE_SIGNALS = [
+    (
+        "has_more true with an empty cursor",
+        {"has_more": True, "response_metadata": {"next_cursor": ""}},
+        "continues",
+    ),
+    (
+        "has_more true with an absent response_metadata",
+        {"has_more": True},
+        "continues",
+    ),
+    (
+        "has_more true with a null response_metadata",
+        {"has_more": True, "response_metadata": None},
+        "continues",
+    ),
+    (
+        "has_more true with a non-object response_metadata",
+        {"has_more": True, "response_metadata": "not-an-object"},
+        "continues",
+    ),
+    (
+        "has_more true with a non-string cursor",
+        {"has_more": True, "response_metadata": {"next_cursor": 12345}},
+        "continues",
+    ),
+    (
+        "has_more true with a null cursor",
+        {"has_more": True, "response_metadata": {"next_cursor": None}},
+        "continues",
+    ),
+    (
+        "has_more absent with a cursor hint",
+        {"response_metadata": {"next_cursor": "next"}},
+        "continues",
+    ),
+    (
+        "has_more null with a cursor hint",
+        {"has_more": None, "response_metadata": {"next_cursor": "next"}},
+        "continues",
+    ),
+    (
+        "has_more false with a non-empty cursor",
+        {"has_more": False, "response_metadata": {"next_cursor": "next"}},
+        "ends",
+    ),
+    (
+        "has_more false with an absent response_metadata",
+        {"has_more": False},
+        "ends",
+    ),
+    (
+        "has_more absent with an empty cursor",
+        {"response_metadata": {"next_cursor": ""}},
+        "ends",
+    ),
+    (
+        "has_more absent with a null cursor",
+        {"response_metadata": {"next_cursor": None}},
+        "ends",
+    ),
+    (
+        "has_more absent with a non-string cursor",
+        {"response_metadata": {"next_cursor": 12345}},
+        "ends",
+    ),
+    (
+        "has_more absent with a blank cursor",
+        {"response_metadata": {"next_cursor": "   "}},
+        "ends",
+    ),
+    (
+        "has_more absent with no response_metadata",
+        {},
+        "ends",
+    ),
+    (
+        "has_more null with a null response_metadata",
+        {"has_more": None, "response_metadata": None},
+        "ends",
+    ),
+    (
+        "has_more is the string true",
+        {"has_more": "true"},
+        "invalid_page",
+    ),
+    (
+        "has_more is the integer 1",
+        {"has_more": 1},
+        "invalid_page",
+    ),
+    (
+        "has_more is the integer 0",
+        {"has_more": 0},
+        "invalid_page",
+    ),
+    (
+        "has_more is the string false",
+        {"has_more": "false"},
+        "invalid_page",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "label,fields,outcome",
+    PAGE_SIGNALS,
+    ids=[label for label, _, _ in PAGE_SIGNALS],
+)
+def test_slack_page_signals_decide_the_walk(label, fields, outcome):
+    """The metadata matrix: `has_more` decides, the hints only hint."""
+    wire = ScriptWire([slack_payload([(NEWER, "newest"), (HEAD, "head")], **fields)])
+
+    async def case(room):
+        if outcome == "invalid_page":
+            with pytest.raises(ProviderError) as refused:
+                await room.read_changes(None)
+            assert refused.value.code == "invalid_page"
+            return
+        page = await room.read_changes(None)
+        assert [change.event_id for change in page.changes] == [NEWER, HEAD]
+        assert page.order == "contract_newest_first"
+        # The continuation token stays the boundary `ts`, never a cursor.
+        assert page.continuation == (HEAD if outcome == "continues" else None)
+        # No request ever carries a cursor.
+        assert "cursor" not in wire.requests[-1][2]
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_full_raw_page_without_signals_continues():
+    """A full raw page at the requested limit is treated as more."""
+    rows = full_page(100)
+    wire = ScriptWire([slack_payload(rows)])
+
+    async def case(room):
+        page = await room.read_changes(None)
+        assert len(page.changes) == 100
+        assert page.continuation == rows[-1][0]
+        assert "cursor" not in wire.requests[-1][2]
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_short_page_without_signals_ends_the_walk():
+    rows = full_page(99)
+    wire = ScriptWire([slack_payload(rows)])
+
+    async def case(room):
+        page = await room.read_changes(None)
+        assert len(page.changes) == 99
+        assert page.continuation is None
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_cursor_hint_is_never_sent():
+    """The cursor-only hint continues the walk and is never stored or sent."""
+    wire = ScriptWire(
+        [
+            slack_payload(
+                [(NEWER, "newest"), (HEAD, "head")],
+                response_metadata={"next_cursor": "provider-cursor"},
+            ),
+            slack_payload(
+                [(HEAD, "head"), (OLDER, "older")],
+                response_metadata={"next_cursor": ""},
+            ),
+        ]
+    )
+
+    async def case(room):
+        first = await room.read_changes(None)
+        assert first.continuation == HEAD
+        second = await room.read_changes(first.continuation)
+        # The boundary row the provider returned again is dropped.
+        assert [change.event_id for change in second.changes] == [OLDER]
+        assert second.continuation is None
+        # The continuation read carries the boundary `ts` and no cursor.
+        assert wire.requests[-1][2]["latest"] == HEAD
+        assert all("cursor" not in params for _, _, params in wire.requests)
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_page_advertising_more_needs_a_decimal_boundary():
+    """A page advertising more whose last `ts` is not decimal seconds."""
+    wire = ScriptWire(
+        [
+            {
+                "ok": True,
+                "messages": [
+                    {
+                        "type": "message",
+                        "ts": NEWER,
+                        "text": envelope("newest"),
+                        "bot_id": "B1",
+                    },
+                    {
+                        "type": "message",
+                        "ts": "not-a-ts",
+                        "text": envelope("older"),
+                        "bot_id": "B1",
+                    },
+                ],
+                "has_more": True,
+            }
+        ]
+    )
+
+    async def case(room):
+        with pytest.raises(ProviderError) as refused:
+            await room.read_changes(None)
+        assert refused.value.code == "invalid_page"
+        # The unvalidated reference is never sent as `latest`.
+        assert all("latest" not in params for _, _, params in wire.requests)
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_terminal_non_decimal_row_is_not_a_refusal():
+    """No continuation is required, so the row only carries no timestamp."""
+    wire = ScriptWire(
+        [
+            {
+                "ok": True,
+                "messages": [
+                    {
+                        "type": "message",
+                        "ts": "not-a-ts",
+                        "text": envelope("only"),
+                        "bot_id": "B1",
+                    }
+                ],
+                "has_more": False,
+            }
+        ]
+    )
+
+    async def case(room):
+        page = await room.read_changes(None)
+        assert [change.ordered_at for change in page.changes] == [None]
+        assert page.continuation is None
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_refuses_an_unvalidated_latest_before_the_request():
+    wire = ScriptWire([slack_payload([(NEWER, "newest")])])
+
+    async def case(room):
+        with pytest.raises(ProviderError) as refused:
+            await room.read_changes("not-a-ts")
+        assert refused.value.code == "invalid_page"
+        # No request was sent with the unvalidated reference.
+        assert wire.requests == []
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_walked_ts_that_does_not_advance_is_a_gap():
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")], has_more=True),
+            slack_payload([(HEAD, "head"), (NEWER, "newer")], has_more=True),
+        ]
+    )
+
+    async def case(room):
+        first = await room.read_changes(None)
+        assert first.continuation == HEAD
+        # The walked `ts` is not strictly older than the asked boundary.
+        with pytest.raises(ProviderError) as refused:
+            await room.read_changes(first.continuation)
+        assert refused.value.code == "history_gap"
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_terminal_page_holding_only_the_boundary_row_ends_the_walk():
+    """(c1) The full page continues; the boundary-only page ends the walk."""
+    page_one = full_page(99) + [(HEAD, "head")]
+    assert len(page_one) == 100
+    wire = ScriptWire([slack_payload(page_one), slack_payload([(HEAD, "head")])])
+
+    async def case(room):
+        first = await room.read_changes(None)
+        assert len(first.changes) == 100
+        # The full raw page carries no `has_more` and no cursor hint.
+        assert first.continuation == HEAD
+        second = await room.read_changes(first.continuation)
+        # The repeated boundary row is dropped and the short page ends the walk.
+        assert list(second.changes) == []
+        assert second.continuation is None
+        assert wire.requests[-1][2]["latest"] == HEAD
+        assert "cursor" not in wire.requests[-1][2]
+
+    asyncio.run(with_slack(wire, case))
+
+
+@pytest.mark.parametrize(
+    "fields", [{}, {"has_more": False}], ids=["no-signals", "has-more-false"]
+)
+def test_slack_d1_early_end_without_the_head_is_a_gap(tmp_path, fields):
+    """(a) Not more, and the stored head was not seen: `history_gap`."""
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")]),
+            slack_payload([(NEWER, "newer"), (OLDER, "older")], **fields),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        assert refs_of(mail) == [HEAD]
+        with pytest.raises(ProviderError) as refused:
+            await mail.synchronize()
+        assert refused.value.code == "history_gap"
+        # The head and the rows are unchanged: nothing was applied.
+        assert refs_of(mail) == [HEAD]
+        assert mail.status()["head"] == HEAD
+        refusal = mail.status()["refusal"]
+        assert refusal["code"] == "history_gap"
+        assert refusal["reference"] == HEAD
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
+
+
+def test_slack_d1_full_page_without_signals_reaches_the_head(tmp_path):
+    """(b) A full page with no signals continues and reaches the head."""
+    page_one = full_page(100)
+    boundary = page_one[-1][0]
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")]),
+            slack_payload(page_one),
+            slack_payload([(boundary, "boundary"), (HEAD, "head")]),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        assert refs_of(mail) == [HEAD]
+        await mail.synchronize()
+        assert mail.status()["refusal"] is None
+        refs = refs_of(mail)
+        assert len(refs) == 101
+        assert len(set(refs)) == 101
+        assert refs.count(HEAD) == 1
+        assert mail.status()["head"] == page_one[0][0]
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
+
+
+def test_slack_d1_terminal_boundary_only_page_after_a_full_page(tmp_path):
+    """(c1) The walk ends on the boundary-only page and the head was seen."""
+    page_one = full_page(99) + [(HEAD, "head")]
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")]),
+            slack_payload(page_one),
+            slack_payload([(HEAD, "head")]),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        assert refs_of(mail) == [HEAD]
+        await mail.synchronize()
+        assert mail.status()["refusal"] is None
+        refs = refs_of(mail)
+        assert len(refs) == 100
+        assert len(set(refs)) == 100
+        # The boundary row the provider returned again is not stored twice.
+        assert refs.count(HEAD) == 1
+        assert mail.status()["head"] == page_one[0][0]
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
+
+
+def test_slack_d1_terminal_boundary_only_page_without_the_head_is_a_gap(tmp_path):
+    """(c1) The same terminal page with the stored head never seen."""
+    page_one = full_page(100)
+    boundary = page_one[-1][0]
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")]),
+            slack_payload(page_one),
+            slack_payload([(boundary, "boundary")]),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        before = refs_of(mail)
+        assert before == [HEAD]
+        with pytest.raises(ProviderError) as refused:
+            await mail.synchronize()
+        assert refused.value.code == "history_gap"
+        # The head and the rows are unchanged: no partial insert.
+        assert refs_of(mail) == before
+        assert mail.status()["head"] == HEAD
+        assert mail.status()["refusal"]["reference"] == HEAD
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
+
+
+def test_slack_boundary_only_page_at_the_limit_is_no_progress(monkeypatch):
+    """(c2) at the adapter: the full-page inference calls the page more.
+
+    A raw page at the requested limit holding only the repeated boundary row is
+    a boundary-only page advertising more, so it is no progress and never a
+    silent continuation.
+    """
+    monkeypatch.setattr("teamup_client.providers.slack._LIMIT", 1)
+    wire = ScriptWire([slack_payload([(NEWER, "newer")])])
+
+    async def case(room):
+        first = await room.read_changes(None)
+        assert first.continuation == NEWER
+        with pytest.raises(ProviderError) as refused:
+            await room.read_changes(first.continuation)
+        assert refused.value.code == "history_gap"
+        # The fixture really ran at a requested limit of one row.
+        assert wire.requests[-1][2]["limit"] == "1"
+
+    asyncio.run(with_slack(wire, case))
+
+
+def test_slack_d1_boundary_only_page_at_the_limit_is_no_progress(tmp_path, monkeypatch):
+    """(c2) A raw page at the requested limit holding only the boundary row.
+
+    The full-page inference calls it more, so the case pins that it never
+    becomes a silent continuation: it is a boundary-only page advertising more,
+    which is no progress.
+    """
+    monkeypatch.setattr("teamup_client.providers.slack._LIMIT", 1)
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")]),
+            slack_payload([]),
+            slack_payload([(NEWER, "newer")]),
+            slack_payload([(NEWER, "newer")]),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        assert refs_of(mail) == [HEAD]
+        with pytest.raises(ProviderError) as refused:
+            await mail.synchronize()
+        assert refused.value.code == "history_gap"
+        # The head and the rows are unchanged and nothing was partially applied.
+        assert refs_of(mail) == [HEAD]
+        assert mail.status()["head"] == HEAD
+        refusal = mail.status()["refusal"]
+        assert refusal["code"] == "history_gap"
+        # The fixture really ran at a requested limit of one row.
+        assert wire.requests[-1][2]["limit"] == "1"
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
+
+
+def test_slack_page_two_drops_the_repeated_boundary_row(tmp_path):
+    wire = ScriptWire(
+        [
+            slack_payload([(NEWER, "newest"), (HEAD, "head")], has_more=True),
+            slack_payload(
+                [(HEAD, "head"), (OLDER, "older"), (OLDEST, "oldest")], has_more=False
+            ),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        refs = refs_of(mail)
+        # The boundary row the provider returned again is dropped, so it is
+        # stored exactly once and the rows behind it are stored once each.
+        assert refs == [OLDEST, OLDER, HEAD, NEWER]
+        assert refs.count(HEAD) == 1
+        assert mail.status()["refusal"] is None
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
+
+
+def test_slack_failure_leaves_the_head_and_the_rows_unchanged(tmp_path):
+    wire = ScriptWire(
+        [
+            slack_payload([(HEAD, "head")]),
+            slack_payload([(NEWER, "newer")], has_more="true"),
+        ]
+    )
+
+    async def case(mail):
+        await mail.synchronize()
+        before = refs_of(mail)
+        assert before == [HEAD]
+        with pytest.raises(ProviderError) as refused:
+            await mail.synchronize()
+        assert refused.value.code == "invalid_page"
+        # Nothing was applied and the head did not move.
+        assert refs_of(mail) == before
+        assert mail.status()["head"] == HEAD
+        assert mail.status()["refusal"]["code"] == "invalid_page"
+
+    asyncio.run(with_mailbox(wire, tmp_path, case))
