@@ -42,6 +42,14 @@ TRANSPORT_V2 = TRANSPORT_V1 + (
 # because Feishu declares `order none` and the late-row, head-regression and
 # window rules do not apply to it. The one case that needs the Feishu adapter's
 # own page size runs on Feishu alone.
+#
+# `early_end_without_head` is the D1(a) case of issue #439, promoted from the
+# adapter suite into the provider-independent set: it needs no declared evidence
+# and no provider-specific page shape, so the gate collects it for every
+# provider this module has an ordering boundary for. Its native cell is not
+# collected, because the ordering module has no native boundary and this
+# contract adds no native ordering evidence kind; it stays with the native
+# owners (#417).
 ORDERING_PROVIDERS = ("slack", "feishu")
 ORDERING_SLACK_ONLY = (
     "history_gap_behind_boundary",
@@ -70,6 +78,7 @@ ORDERING_V1 = (
     "slack_inclusive_boundary",
     "head_on_second_page",
     "reordered_history",
+    "early_end_without_head",
 )
 RELEASE_V1 = (
     "identity_and_replay",
@@ -197,6 +206,9 @@ TRACE_IMPORTS = {
     "tests.contract.backend_parity.witness",
 }
 
+# Only the cross-process sequence lock of authority_peers.py takes these.
+LOCK_IMPORTS = {"fcntl", "msvcrt"}
+
 
 def prohibited_imports(code, *, integration=False, tracer=False, scoped=()):
     """Require reviewed modules, independent of symbol spelling or aliases."""
@@ -272,7 +284,9 @@ def audit_sources():
         integration = path in helpers and path.parent.name == "integration"
         tracer = path in {HERE / "witness.py", HERE / "test_witness.py"}
         scoped = ()
-        if path == root / "tests/integration/_windows_server.py":
+        if path == HERE / "authority_peers.py":
+            scoped = LOCK_IMPORTS
+        elif path == root / "tests/integration/_windows_server.py":
             scoped = WINPROC_IMPORTS
         elif path == root / "tests/integration/test_loop.py":
             scoped = (WINPROC_MODULE,)
