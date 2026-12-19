@@ -1,5 +1,6 @@
 """A private room share is spent once. The resulting membership has no TTL."""
 
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -196,3 +197,45 @@ def test_ordinary_member_cannot_manage_shares(team):
         service.list_room_shares(peer, room)
     with pytest.raises(CollaborationError, match="forbidden"):
         service.revoke_room_share(peer, room, pending["share_id"])
+
+
+def test_share_admission_retires_pending_named_grants_including_ledger(team, tmp_path):
+    service, leader, room, _, bob, _, _ = team
+    claimant, member_id = enroll(service, bob, "Later")
+    grants = [
+        service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+        for _ in range(2)
+    ]
+    share = service.create_room_share(leader, room, str(uuid4()))
+    ledger = tmp_path / "decisions.jsonl"
+    service = Collaboration(
+        tmp_path / "shares.db", {}, clock=lambda: datetime(2026, 12, 19, tzinfo=UTC),
+        reconciliation_ledger_path=ledger,
+    )
+    service.redeem_room_share(claimant, room, share["share_token"])
+    assert service.list_my_invitations(claimant)["invitations"] == []
+    decisions = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert {
+        row["payload"]["invitation_id"] for row in decisions
+        if row["kind"] == "invitation_finalized" and row["payload"]["status"] == "revoked"
+    } == {grant["invitation_id"] for grant in grants}
+    service.leave_room(claimant, room)
+    for grant in grants:
+        with pytest.raises(CollaborationError, match="forbidden"):
+            service.join_room(claimant, room, invitation_token=grant["invitation_token"])
+
+
+def test_voluntary_departure_fences_older_shares_for_leaver_only(team):
+    service, leader, room, _, bob, _, reopen = team
+    leaver, member_id = enroll(service, bob, "Later")
+    other, _ = enroll(service, bob, "Other")
+    grant = service.invite_to_room(leader, room, member_id, str(uuid4()))
+    service.join_room(leaver, room, invitation_id=grant["invitation_id"])
+    old = service.create_room_share(leader, room, str(uuid4()))["share_token"]
+    service.leave_room(leaver, room)
+    service = reopen()
+    with pytest.raises(CollaborationError, match="forbidden"):
+        service.redeem_room_share(leaver, room, old)
+    assert service.redeem_room_share(other, room, old)["room_id"] == room
+    fresh = service.create_room_share(leader, room, str(uuid4()))["share_token"]
+    assert service.redeem_room_share(leaver, room, fresh)["room_id"] == room

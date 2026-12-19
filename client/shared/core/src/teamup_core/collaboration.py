@@ -8005,6 +8005,7 @@ class Collaboration:
                 "UPDATE room_shares SET claimed_by = ? WHERE share_id = ?",
                 (member_id, share["share_id"]),
             )
+            self._revoke_pending_grants(connection, room_id, member_id, None)
             self._apply_join(connection, room_id, member_id, None, now, notified)
         self._notify(notified)
         return receipt
@@ -8071,23 +8072,6 @@ class Collaboration:
                 connection, room_id, member_id, membership_id, notify=True,
                 reason="self" if remover == member_id else "removed", actor=remover,
             )
-            # Explicit removal also revokes all pending invitations to that member in the same transaction (#290).
-            if remover != member_id:
-                # Serialize against issuance even when both writes see the same clock.
-                connection.execute(
-                    """
-                    INSERT OR REPLACE INTO room_share_fences (room_id, member_id, blocked_through)
-                    SELECT ?, ?, COALESCE(MAX(sequence), 0) FROM room_shares WHERE room_id = ?
-                    """,
-                    (room_id, member_id, room_id),
-                )
-                connection.execute(
-                    """
-                    UPDATE room_invitations SET status = 'revoked', resolved_at = ?, revoked_by_member_id = ?
-                    WHERE room_id = ? AND invitee_member_id = ? AND status = 'pending'
-                    """,
-                    (_rfc3339(self._now_datetime()), remover, room_id, member_id),
-                )
             if event_id is not None:
                 notified.add(member_id)
             notified.update(self._reconcile_room_roles(
@@ -8099,6 +8083,30 @@ class Collaboration:
             "member_id": member_id,
             "departure_event_id": event_id,
         }
+
+    def _revoke_pending_grants(
+        self, connection: sqlite3.Connection, room_id: str, member_id: str, actor: str | None
+    ) -> None:
+        resolved_at = _rfc3339(self._now_datetime())
+        grants = connection.execute(
+            """
+            UPDATE room_invitations SET status = 'revoked', resolved_at = ?, revoked_by_member_id = ?
+            WHERE room_id = ? AND invitee_member_id = ? AND status = 'pending'
+            RETURNING invitation_id
+            """,
+            (resolved_at, actor, room_id, member_id),
+        ).fetchall()
+        for grant in grants:
+            self._record_ledger(
+                "invitation_finalized",
+                {
+                    "invitation_id": grant["invitation_id"],
+                    "room_id": room_id,
+                    "status": "revoked",
+                    "resolved_at": resolved_at,
+                },
+                resolved_at,
+            )
 
     def _end_room_membership(
         self,
@@ -8115,10 +8123,25 @@ class Collaboration:
             "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
             (room_id, member_id),
         ).fetchone()
+        if existing is not None and membership_id is not None and existing["membership_id"] != membership_id:
+            raise CollaborationError("membership_changed")
+        # Removal can also withdraw an invitation before a member has joined.
+        # A repeated voluntary leave must not invalidate a newly issued grant.
+        if reason == "removed" or (existing is not None and connection.execute(
+            "SELECT 1 FROM rooms WHERE room_id = ? AND visibility = 'private'", (room_id,)
+        ).fetchone()):
+            self._revoke_pending_grants(connection, room_id, member_id, actor)
+            # Serialize against issuance even when both writes see the same clock.
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO room_share_fences (room_id, member_id, blocked_through)
+                SELECT ?, member_id, COALESCE((SELECT MAX(sequence) FROM room_shares WHERE room_id = ?), 0)
+                FROM members WHERE member_id = ?
+                """,
+                (room_id, room_id, member_id),
+            )
         if existing is None:
             return None
-        if membership_id is not None and existing["membership_id"] != membership_id:
-            raise CollaborationError("membership_changed")
         connection.execute(
             "DELETE FROM room_members WHERE room_id = ? AND member_id = ?",
             (room_id, member_id),

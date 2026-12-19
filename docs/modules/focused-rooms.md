@@ -113,3 +113,11 @@ revoked shares return `forbidden`. A current participant claiming an unused shar
 receives `conflict`. A disabled caller receives `unauthorized`. Restore reconciliation
 invalidates outstanding shares so that restoring an old database cannot revive a
 spent token. This does not remove memberships recorded in the restored state.
+
+On share admission, Collaboration revokes every pending named grant for the
+claimant in this room in the same transaction and records the final decisions
+in the reconciliation ledger when configured. A private-room departure,
+including voluntary leave and leadership handoff with leave, fences all shares
+issued through that departure for this member and revokes any remaining pending
+named grants. A fresh grant is required to rejoin. The fence is specific to the
+departing member, so other eligible recipients can still claim an unused share.
