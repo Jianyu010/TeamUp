@@ -92,13 +92,31 @@ For an adapter that declares no evidence, the contract keeps today's head-based 
 
 ### Slack
 
-Slack declares `none` today, because the adapter calls `conversations.history` with a `cursor` and no sort parameter. The contract may declare `contract_newest_first` only for the `oldest`/`latest` form, so the adapter must switch to that form; the plain cursor form stays `order none`.
+Slack declares `contract_newest_first` for the `oldest`/`latest` form, which the adapter reads; the plain cursor form is not used and stays `order none`.
 
 The vendor page is <https://docs.slack.dev/reference/methods/conversations.history>, fetched 2026-12-19. Under **Pagination by time** it states: "The `messages` array contains up to 100 messages between the `oldest` and `latest` timestamps. The most recent messages in the time range are returned first." Under **Message types** it states: "All messages have both a `type` and a sortable `ts`". Under **Retrieving a single message** it states: "You'll need a message's `ts` value, uniquely identifying it within a conversation."
 
 The `oldest`/`latest` form carries a boundary fixture. With `latest` set at the stored head and `inclusive` true, the provider returns the head row itself, as the page's typical response with `latest` and `inclusive` specified shows, so the adapter must drop or dedupe that row. Switching the adapter requires a fixture that pins this inclusive-boundary behavior and shows that the head row is not inserted twice and that the head does not move.
 
-The adapter walks by `latest` alone with `inclusive` true: the first page omits `latest` and lets the provider apply its own default, every continuation sends `latest` at the boundary the previous page ended on, the adapter drops the boundary row the provider returns again, and no request ever carries a `cursor`. A page that makes no progress behind the boundary it asked for is refused with `history_gap`. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement to this paragraph and to the stale-sentence corrections in room msg-62415.
+The adapter walks by `latest` alone with `inclusive` true: the first page omits `latest` and lets the provider apply its own default, every continuation sends `latest` at the boundary the previous page ended on, and the boundary row the provider returns again is dropped or deduped. No request ever carries a `cursor`: the provider's `next_cursor` is never stored, never returned and never sent, and the continuation token stays the boundary `ts`. A page that makes no progress behind the boundary it asked for is refused with `history_gap`. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement to this paragraph and to the decision table below in room msg-62617, with the corrections in room msg-62618 and room msg-62624.
+
+| Page or walk condition | Decision |
+| --- | --- |
+| `has_more` is the boolean `true` | The walk continues, whatever `next_cursor` holds |
+| `has_more` is the boolean `false` | The walk ends, even with a non-empty `next_cursor` |
+| `has_more` is absent or null | It is read as absent, and the two hints below decide |
+| `has_more` is present and not a boolean, for example the string `"true"`, `0` or `1` | `invalid_page`, cursor unchanged |
+| `next_cursor` is absent, null, an empty string or a non-string non-null value | It never vetoes `has_more` true and never refuses a page |
+| `response_metadata` is absent, null or not an object | It carries no hint and never refuses a page |
+| `has_more` is absent and `next_cursor` is a valid non-blank string | A hint that more history exists, so the walk continues. The hint is never stored, never returned and never sent |
+| `has_more` is absent and the raw row count is at the requested limit | A full raw page, counted before the inclusive duplicate row is dropped, so the walk continues |
+| Not more, and the stored head was not seen | `history_gap`, head unchanged. The one exception is a first baseline with no stored head |
+| A boundary-only page that advertises more | `history_gap` |
+| A walked `ts` that is not strictly older than the asked boundary, or a page that does not advance | `history_gap`, head and references unchanged. The comparison reads integer microseconds and never a float |
+| A stored head not found within the page cap | `history_gap` |
+| A malformed page or row shape | `invalid_page`, cursor unchanged |
+| A page advertising more whose last `ts` is not decimal seconds | `invalid_page`, cursor unchanged. An unvalidated reference is never sent as `latest` |
+| A required continuation `ts`, or a supplied `latest`, that is not valid decimal seconds | `invalid_page`, cursor unchanged. An unvalidated reference is never sent as `latest` |
 
 Slack `ts` is declared as timestamp evidence, normalized in the adapter to an integer number of microseconds from its decimal seconds with microsecond digits. The shared core never compares the reference strings. An edited Slack message keeps its `ts`, so a repeated reference with the same author is an edit under the duplicate rule and must not be refused.
 
@@ -131,7 +149,7 @@ The new code `duplicate_reference` is agreed: the lead, as delegated lead for th
 | Code | Raised when | Terminal or retried |
 | --- | --- | --- |
 | `history_gap` | The stored head is not found within the page cap and continuation, a continuation repeats or exceeds the page cap, or a row newer by evidence is positioned behind the boundary | Terminal. The page is rolled back, the cursor is unchanged and the refusal state is stored. An automatic retry repeats the same gap. |
-| `invalid_page` | A page is malformed, including a row for another conversation, or contradicts the declared evidence | Terminal. The page is rolled back, the cursor is unchanged and the refusal state is stored. |
+| `invalid_page` | A page is malformed, including a row for another conversation, or contradicts the declared evidence. A missing or unusable hint field is not a malformed page. | Terminal. The page is rolled back, the cursor is unchanged and the refusal state is stored. |
 | `duplicate_reference` | A stored reference reappears with a different author | Terminal and sticky. It is an anomaly that needs the owner's re-baseline, not a retry. |
 | `concurrent_read` | The head compare-and-set fails after the loser's single retry | Retried once by the loser after re-reading the first page, then terminal for that call. |
 
