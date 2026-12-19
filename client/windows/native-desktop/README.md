@@ -13,6 +13,14 @@ below it, for example `%LOCALAPPDATA%/TeamUp/worker/client.json`. The shell
 attaches to these existing Clients; it does not enroll sessions, start a WSL
 Client, change bindings, or combine account credentials.
 
+Use Settings to test and save Slack or Feishu connections. Choose an absolute
+`TEAMUP_DESKTOP_CLIENT` with a sibling `python.exe` in the installed virtual
+environment, or set `TEAMUP_DESKTOP_PYTHON` to that interpreter's absolute path.
+The helper never searches PATH for Python. A missing helper leaves the unified
+Workspace available. Selecting the original profile returns to that Workspace.
+Switching closes the desktop-owned chat helper. It leaves existing native
+Client processes and their bindings in place.
+
 From this directory, with Node.js 22.12 or newer:
 
 ```powershell

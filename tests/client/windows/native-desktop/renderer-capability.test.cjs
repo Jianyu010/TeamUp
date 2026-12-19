@@ -41,11 +41,11 @@ test('only advertised native shell changes read deadlines and focus refresh',()=
 });
 
 
-test('native startup hides unsupported Settings but keeps versions and connection flow',()=>{
+test('native startup enables shared Settings and retains legacy fragment behavior',()=>{
   const renderer=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/console.js'),'utf8');
   const main=readFileSync(join(__dirname,'../../../../client/windows/native-desktop/main.cjs'),'utf8');
   const html=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/index.html'),'utf8');
-  assert.match(main, /loadURL\(CONSOLE_URL \+ "#no-host-settings"\)/);
+  assert.match(main, /loadURL\(CONSOLE_URL\)/);
   assert.match(html, /<button\b[^>]*id="open-settings"[^>]*\bhidden\b/);
   assert.match(html, /<button\b[^>]*id="setup-options"[^>]*\bhidden\b/);
   const start=renderer.lastIndexOf('if (desktop || key) {');
