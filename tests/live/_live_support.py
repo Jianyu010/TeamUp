@@ -281,10 +281,14 @@ class RedactingFormatter(logging.Formatter):
 def scrub_report(report):
     """Redact what pytest is about to print for one test.
 
-    A failing assertion can carry a credential in its repr and a captured
-    section can carry one in its text, so both are scrubbed before any
-    reporter renders them. ``capstdout``, ``capstderr`` and ``caplog`` read
-    the sections, so they follow, and a skip keeps its tuple shape.
+    Exactly these paths are redacted, and each one has a sentinel test:
+
+    - the longrepr of a failing assertion;
+    - the captured sections, which are what ``capstdout``, ``capstderr`` and
+      ``caplog`` read, so a printed, errored or logged credential is removed;
+    - the reason of a skip, whose longrepr keeps its three-part tuple shape.
+
+    Nothing else in the report is touched.
     """
     longrepr = getattr(report, "longrepr", None)
     if isinstance(longrepr, tuple):

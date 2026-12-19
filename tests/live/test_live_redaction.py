@@ -46,6 +46,7 @@ from tests.live._live_support import (
     instrumented,
     live_logger,
     machine_record,
+    scrub_report,
     utc_stamp,
 )
 
@@ -528,6 +529,39 @@ def _fake_provider(calls, *, limit_auth=False):
     return _Transport
 
 
+def _run_probe(tmp_path, name, source, *options):
+    """Run one probe test file in a subprocess and return its whole output."""
+    probe = tmp_path / name
+    probe.write_text(source, encoding="utf-8")
+    environment = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": str(ROOT),
+    }
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(probe),
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.live._report_plugin",
+            *options,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        timeout=180,
+        check=False,
+    )
+    return completed.stdout + completed.stderr
+
+
 def _canned_session(monkeypatch, calls, *, limit_auth=False):
     """A live session on the canned provider, with the chat variables set."""
     monkeypatch.setattr(
@@ -661,4 +695,51 @@ def test_a_failing_assertion_never_prints_the_credential(tmp_path):
     )
     output = completed.stdout + completed.stderr
     assert "1 failed" in output
+    assert value not in output
+
+
+def test_a_failing_test_never_prints_the_credential_in_its_sections(tmp_path):
+    """The captured stdout, stderr and log sections are scrubbed as well."""
+    value = sentinel()
+    source = (
+        "import logging\n"
+        "import sys\n"
+        "\n"
+        "\n"
+        "def test_fails_after_printing_the_credential():\n"
+        f"    secret = {value!r}\n"
+        "    print('printed ' + secret)\n"
+        "    print('errored ' + secret, file=sys.stderr)\n"
+        "    logging.getLogger('probe').warning('logged %s', secret)\n"
+        "    assert secret in 'nothing'\n"
+    )
+    output = _run_probe(tmp_path, "test_probe_sections.py", source)
+    assert "1 failed" in output
+    assert "Captured stdout" in output
+    assert value not in output
+
+
+def test_a_skip_reason_is_scrubbed_and_keeps_its_tuple_shape(tmp_path):
+    """A skip's reason is scrubbed, and its longrepr keeps the tuple shape."""
+    value = sentinel()
+    report = SimpleNamespace(
+        longrepr=("probe.py", 4, f"skipped because {value}"),
+        sections=[("Captured stdout", f"printed {value}")],
+    )
+    scrub_report(report)
+    assert isinstance(report.longrepr, tuple)
+    assert len(report.longrepr) == 3
+    assert report.longrepr[:2] == ("probe.py", 4)
+    assert value not in report.longrepr[2]
+
+    source = (
+        "import pytest\n"
+        "\n"
+        "\n"
+        "def test_skips_with_the_credential():\n"
+        f"    pytest.skip({('skipped because ' + value)!r})\n"
+    )
+    output = _run_probe(tmp_path, "test_probe_skip.py", source, "-rs")
+    assert "1 skipped" in output
+    assert REDACTED in output
     assert value not in output
