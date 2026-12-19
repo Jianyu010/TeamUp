@@ -42,7 +42,7 @@ class _State:
     revoking: list[str] = field(default_factory=list)
     admissions: dict[str, str] = field(default_factory=dict)
     holds: dict[str, int] = field(default_factory=dict)
-    snapshot_us: int = 0
+    history_through_us: int = 0
     unsettled_since: int | None = None
 
     def diverge(self, reason):
@@ -145,19 +145,23 @@ class Fold:
         # Do this before applying later rows: an admission after S cannot
         # explain why an account could already read at S.
         for account, cutoff in list(state.holds.items()):
-            if earliest is not None and earliest <= cutoff:
+            if state.history_through_us < cutoff or (
+                earliest is not None and earliest <= cutoff
+            ):
                 continue
             if account not in roster and account not in state.revoking:
                 state.diverge("unknown_reader")
                 state.notice = "unknown_reader"
             del state.holds[account]
 
-    def _acl(self, state, projection, readers):
+    def _acl(self, state, projection, readers, snapshot_us):
+        if type(snapshot_us) is not int:
+            raise ValueError("Expected ACL snapshot time")
         if not state.private:
             return None
         roster = set(projection.roster().values())
         for unknown in set(readers) - roster - set(state.revoking):
-            state.holds.setdefault(unknown, state.snapshot_us)
+            state.holds.setdefault(unknown, snapshot_us)
         if state.status != "catching_up":
             self._check_cutoffs(state, roster, state.unsettled_since)
         if state.notice == "unknown_reader":
@@ -172,14 +176,14 @@ class Fold:
             return "forbidden"
         return None
 
-    def _access(self, db, readers):
+    def _access(self, db, readers, snapshot_us):
         state = self._load(db)
         projection = FoldProjection(db, self._scope)
-        return state, self._acl(state, projection, readers), projection
+        return state, self._acl(state, projection, readers, snapshot_us), projection
 
-    def read(self, *, readers):
+    def read(self, *, readers, snapshot_us):
         with write_transaction(self._path) as db:
-            state, denied, projection = self._access(db, readers)
+            state, denied, projection = self._access(db, readers, snapshot_us)
             self._save(db, state, state.cursor)
             if denied or state.status == "unsupported_version":
                 return {"status": denied or state.status, "notice": state.notice}
@@ -197,12 +201,12 @@ class Fold:
             return {"error": "idempotency_conflict"}
         return json.loads(row[1])
 
-    def prepare(self, operation, *, readers, read_version=None):
+    def prepare(self, operation, *, readers, snapshot_us, read_version=None):
         """Reserve before posting. Only a new reservation returns wire text for delivery."""
         wire = envelope.encode(operation)
         member = self.member_id(self._reader, operation["member_key"])
         with write_transaction(self._path) as db:
-            state, denied, _ = self._access(db, readers)
+            state, denied, _ = self._access(db, readers, snapshot_us)
             self._save(db, state, state.cursor)
             if denied or state.status == "unsupported_version":
                 return {"error": denied or state.status}
@@ -243,9 +247,9 @@ class Fold:
             db.execute("INSERT INTO fold_pending VALUES(?,?)", (member, wire))
             return {"wire": wire, "error": "outcome_unknown"}
 
-    def outbox(self, *, readers, delivered=None):
+    def outbox(self, *, readers, snapshot_us, delivered=None):
         with write_transaction(self._path) as db:
-            state, denied, _ = self._access(db, readers)
+            state, denied, _ = self._access(db, readers, snapshot_us)
             self._save(db, state, state.cursor)
             if denied or state.status != "ready" or state.revoking:
                 return []
@@ -266,11 +270,17 @@ class Fold:
         rows: list[Row],
         *,
         readers,
-        snapshot_us=None,
+        snapshot_us: int,
+        history_through_us: int,
         gap=False,
         expected_cursor=None,
     ):
-        """Consume a full prefix. A gapped fetch supplies only the contiguous part."""
+        """Consume a complete prefix through a known backend time.
+
+        The ACL read has its own timestamp. History fetched before that
+        instant cannot settle an unknown reader. A gapped fetch supplies
+        only the contiguous part.
+        """
         now = self._timer()
         observed: dict[str, float] = {}
         with write_transaction(self._path) as db:
@@ -288,11 +298,9 @@ class Fold:
             ]
             if len(prior) != old:
                 raise ValueError("Broken fold prefix")
-            state.snapshot_us = (
-                snapshot_us
-                if snapshot_us is not None
-                else max((row.micros for row in rows), default=0)
-            )
+            if type(history_through_us) is not int:
+                raise ValueError("Expected history coverage time")
+            state.history_through_us = history_through_us
             # Backend timestamps may regress even though positions never do.
             suffix_min = [row.micros for row in rows]
             for i in reversed(range(len(rows) - 1)):
@@ -341,7 +349,7 @@ class Fold:
             state.unsettled_since = (
                 suffix_min[state.cursor] if state.cursor < len(rows) else None
             )
-            self._acl(state, projection, readers)
+            self._acl(state, projection, readers, snapshot_us)
             self._save(db, state, old)
         self._first = observed
         return state.status

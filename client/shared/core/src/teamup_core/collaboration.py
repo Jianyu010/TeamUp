@@ -1275,19 +1275,33 @@ def _username_digest(username: str) -> bytes:
     return sha256(username.encode("utf-8")).digest()
 
 
-# A resolved identity is valid only inside the command's own transaction.
-_dispatch_actor: ContextVar[tuple[sqlite3.Connection, str] | None] = ContextVar(
-    "dispatch_actor", default=None
-)
+@dataclass(frozen=True)
+class _ResolvedMember:
+    connection: sqlite3.Connection
+    record: sqlite3.Row
+
+
+type _Actor = str | _ResolvedMember
+
+
+def _member_by_id(connection: sqlite3.Connection, member_id: str) -> _ResolvedMember:
+    """Only a dispatcher with a verified identity may construct this reference."""
+    return _ResolvedMember(connection, _lookup_member(connection, "member_id", member_id, False))
 
 
 def _member(
-    connection: sqlite3.Connection, token: str, *, include_retired: bool = False
+    connection: sqlite3.Connection, token: _Actor, *, include_retired: bool = False
 ) -> sqlite3.Row:
-    actor = _dispatch_actor.get()
-    resolved = actor is not None and actor[0] is connection and token == ""
-    column = "member_id" if resolved else "token_digest"
-    value = actor[1] if resolved and actor is not None else _credential_digest(token)
+    if isinstance(token, _ResolvedMember):
+        if token.connection is not connection or not connection.in_transaction:
+            raise CollaborationError("unauthorized")
+        return token.record
+    return _lookup_member(connection, "token_digest", _credential_digest(token), include_retired)
+
+
+def _lookup_member(
+    connection: sqlite3.Connection, column: str, value: bytes | str | None, include_retired: bool,
+) -> sqlite3.Row:
     fields = f"{_MEMBER}, retired" if include_retired else _MEMBER
     record = connection.execute(
         f"""
@@ -1722,7 +1736,7 @@ def _require_current_board(authorization: sqlite3.Row) -> None:
 
 
 def _authorized_membership(
-    connection: sqlite3.Connection, token: str, room_id: str, *, active: bool = False
+    connection: sqlite3.Connection, token: _Actor, room_id: str, *, active: bool = False
 ) -> sqlite3.Row:
     member_id = _member(connection, token)["member_id"]
     membership = _room_member(connection, room_id, member_id, active=active)
@@ -2118,7 +2132,7 @@ def _task_projection(
 
 
 def _authorized_task(
-    connection: sqlite3.Connection, token: str, room_id: str, task_id: str, *, active: bool = False
+    connection: sqlite3.Connection, token: _Actor, room_id: str, task_id: str, *, active: bool = False
 ) -> tuple[str, sqlite3.Row]:
     member_id = _member(connection, token)["member_id"]
     membership = _room_member(connection, room_id, member_id, active=active)
@@ -3927,7 +3941,7 @@ class Collaboration:
                 account = connection.execute(
                     """
                     SELECT owner_id, password_digest FROM accounts
-                    WHERE username = ? AND disabled = 0
+                    WHERE username = ? AND disabled = 0 AND password_digest <> ''
                     """,
                     (username,),
                 ).fetchone()
@@ -5627,20 +5641,19 @@ class Collaboration:
     ) -> dict:
         connection = command.connection
         context = self._command_transaction.set(command)
-        actor = _dispatch_actor.set((connection, member_id))
         try:
+            actor = _member_by_id(connection, member_id)
             room = self._authorize_room_command(
-                connection, "", member_id, kind, room_id, parameters, None
+                connection, actor, member_id, kind, room_id, parameters, None
             )
             self._check_room_command_preconditions(
                 connection, member_id, kind, room_id, room, parameters
             )
             if (self._fold_db is not None and kind == "acknowledge_board" and room_id
-                    and self.read_board("", room_id)["version"] != parameters["version"]):
+                    and self.read_board(actor, room_id)["version"] != parameters["version"]):
                 raise CollaborationError("conflict")
-            return self._execute_room_command("", kind, room_id, parameters)
+            return self._execute_room_command(actor, kind, room_id, parameters)
         finally:
-            _dispatch_actor.reset(actor)
             self._command_transaction.reset(context)
 
     @staticmethod
@@ -5661,7 +5674,7 @@ class Collaboration:
         return fields
 
     def _authorize_room_command(
-        self, connection: sqlite3.Connection, token: str, member_id: str,
+        self, connection: sqlite3.Connection, token: _Actor, member_id: str,
         kind: str, room_id: str | None, parameters: dict, recovered: dict | None,
     ) -> sqlite3.Row | None:
         if kind not in ROOM_COMMAND_KINDS or (room_id is None) != (kind == "create_room"):
@@ -5723,7 +5736,7 @@ class Collaboration:
             raise CollaborationError("conflict")
 
     def _execute_room_command(
-        self, token: str, kind: str, room_id: str | None, parameters: dict
+        self, token: _Actor, kind: str, room_id: str | None, parameters: dict
     ) -> dict:
         fields = dict(parameters)
         if room_id is None:
@@ -5802,7 +5815,7 @@ class Collaboration:
         }
         return operations[kind](token, room_id, **fields)
 
-    def _new_command_membership(self, token: str, room_id: str) -> str:
+    def _new_command_membership(self, token: _Actor, room_id: str) -> str:
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
             return str(_room_member(connection, room_id, member_id)["membership_id"])
@@ -5897,7 +5910,7 @@ class Collaboration:
 
     def create_room(
         self,
-        token: str,
+        token: _Actor,
         name: str,
         rules: str | None,
         protocol: str | None,
@@ -6215,7 +6228,7 @@ class Collaboration:
 
     @staticmethod
     def _leadership_actor(
-        connection: sqlite3.Connection, token: str, room_id: str, epoch: int | None = None
+        connection: sqlite3.Connection, token: _Actor, room_id: str, epoch: int | None = None
     ) -> sqlite3.Row:
         actor = _member(connection, token)["member_id"]
         _room_member(connection, room_id, actor, active=True)
@@ -6467,7 +6480,7 @@ class Collaboration:
         return updated
 
     def handoff_room_leadership(
-        self, token: str, room_id: str, leadership_epoch: int, mode: str, *,
+        self, token: _Actor, room_id: str, leadership_epoch: int, mode: str, *,
         member_id: str | None = None, membership_id: str | None = None, leave: bool = False,
     ) -> dict:
         if (
@@ -6514,7 +6527,7 @@ class Collaboration:
         self._notify(notified)
         return self._leadership_receipt(state, left=left)
 
-    def confirm_room_leadership(self, token: str, room_id: str, leadership_epoch: int) -> dict:
+    def confirm_room_leadership(self, token: _Actor, room_id: str, leadership_epoch: int) -> dict:
         """Return the stale-challenge response through the existing authorization checks."""
         if type(leadership_epoch) is not int or leadership_epoch < 1:
             raise CollaborationError("invalid_request")
@@ -7874,7 +7887,7 @@ class Collaboration:
 
     def join_room(
         self,
-        token: str,
+        token: _Actor,
         room_id: str,
         *,
         invitation_id: str | None = None,
@@ -8057,7 +8070,7 @@ class Collaboration:
         )
 
     @staticmethod
-    def _share_issuer(connection: sqlite3.Connection, token: str, room_id: str) -> str:
+    def _share_issuer(connection: sqlite3.Connection, token: _Actor, room_id: str) -> str:
         actor = _member(connection, token)["member_id"]
         room = _room_member(connection, room_id, actor, active=True)
         if not _can_invite_to_room(connection, room_id, actor):
@@ -8148,7 +8161,7 @@ class Collaboration:
             )
             return {"shares": [self._share_metadata(*row) for row in rows]}
 
-    def revoke_room_share(self, token: str, room_id: str, share_id: str) -> dict:
+    def revoke_room_share(self, token: _Actor, room_id: str, share_id: str) -> dict:
         with self._transaction(write=True) as connection:
             self._share_issuer(connection, token, room_id)
             row = connection.execute(
@@ -8225,7 +8238,7 @@ class Collaboration:
 
     def leave_room(
         self,
-        token: str,
+        token: _Actor,
         room_id: str,
         *,
         notify: bool = False,
@@ -8261,7 +8274,7 @@ class Collaboration:
         )
 
     def remove_room_member(
-        self, token: str, room_id: str, member_id: str, membership_id: str
+        self, token: _Actor, room_id: str, member_id: str, membership_id: str
     ) -> dict:
         with self._transaction(write=True) as connection:
             actor = _member(connection, token)
@@ -10181,7 +10194,7 @@ class Collaboration:
         }
 
     def publish_board(
-        self, token: str, room_id: str, version: int, rules: str, protocol: str
+        self, token: _Actor, room_id: str, version: int, rules: str, protocol: str
     ) -> dict:
         with self._transaction(write=True) as connection:
             member = _member(connection, token)
@@ -10211,7 +10224,7 @@ class Collaboration:
             )
             return {**dict(board), "can_edit": True}
 
-    def read_board(self, token: str, room_id: str) -> dict:
+    def read_board(self, token: _Actor, room_id: str) -> dict:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             board = _room_member(connection, room_id, member_id)
@@ -10226,7 +10239,7 @@ class Collaboration:
                 **{key: board[key] for key in ("version", "rules", "protocol")},
             }
 
-    def confirm_board(self, token: str, room_id: str, version: int) -> None:
+    def confirm_board(self, token: _Actor, room_id: str, version: int) -> None:
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
             board = _room_member(connection, room_id, member_id)
@@ -10261,7 +10274,7 @@ class Collaboration:
 
     def send_message(
         self,
-        token: str,
+        token: _Actor,
         room_id: str,
         client_message_id: str,
         text: str,
@@ -10534,7 +10547,7 @@ class Collaboration:
 
     def invite_to_room(
         self,
-        token: str,
+        token: _Actor,
         room_id: str,
         member_id: str,
         client_request_id: str,
@@ -10672,7 +10685,7 @@ class Collaboration:
             ).fetchall()
             return {"invitations": [self._format_invitation(row, now_us) for row in rows]}
 
-    def revoke_room_invitation(self, token: str, room_id: str, invitation_id: str) -> dict:
+    def revoke_room_invitation(self, token: _Actor, room_id: str, invitation_id: str) -> dict:
         """Trusted leader or deputy revokes a pending invitation."""
         with self._transaction(write=True) as connection:
             actor = _member(connection, token)["member_id"]
@@ -10991,7 +11004,7 @@ class Collaboration:
 
     def create_task(
         self,
-        token: str,
+        token: _Actor,
         room_id: str,
         client_task_id: str,
         title: str,
@@ -11267,7 +11280,7 @@ class Collaboration:
             member_id, task = _authorized_task(connection, token, room_id, task_id)
             return self._projection(connection, task, member_id)
 
-    def join_task(self, token: str, room_id: str, task_id: str) -> dict:
+    def join_task(self, token: _Actor, room_id: str, task_id: str) -> dict:
         with self._transaction(write=True) as connection:
             member_id, task = _authorized_task(connection, token, room_id, task_id, active=True)
             addressed = connection.execute(
@@ -11325,7 +11338,7 @@ class Collaboration:
 
     def report_progress(
         self,
-        token: str,
+        token: _Actor,
         room_id: str,
         task_id: str,
         client_progress_id: str,
@@ -11392,7 +11405,7 @@ class Collaboration:
                 raise CollaborationError("not_found")
             return self._projection(connection, updated, member_id)
 
-    def finish_task(self, token: str, room_id: str, task_id: str) -> dict:
+    def finish_task(self, token: _Actor, room_id: str, task_id: str) -> dict:
         with self._transaction(write=True) as connection:
             member_id, task = _authorized_task(connection, token, room_id, task_id, active=True)
             participant = (
@@ -12470,7 +12483,7 @@ _FOLD_MARKER = 0x54464C31  # TFL1: a derived database, never a Native authority.
 class _FoldCore(Collaboration):
     def _ordered_live(self, member: str, now: int) -> bool:
         last = self.activity.get(member)
-        return last is not None and last >= now - _HEARTBEAT_MICROS
+        return last is not None and last > now - _HEARTBEAT_MICROS
 
     def __init__(self, db: sqlite3.Connection, scope: tuple[str, str, str]):
         self._fold_db = db
@@ -12535,33 +12548,30 @@ class _FoldProjection:
         room: str, kind: str, args: dict, claimant: str | None,
     ) -> dict:
         core, db = self._core, self._db
-        actor = _dispatch_actor.set((db, member))
-        try:
-            if kind == "revoke_share":
-                return core.revoke_room_share("", room, args["share_id"])
-            if kind == "create_share":
-                core._share_issuer(db, "", room)
-                digest = bytes.fromhex(args["token_hash"])
-                if db.execute("SELECT 1 FROM room_shares WHERE token_digest=?", (digest,)).fetchone():
-                    raise CollaborationError("conflict")
-                share_id = core._share_identifier()
-                expires = core.micros + _INVITATION_TTL_MICROS
-                core._insert_share(
-                    db, share_id, room, member, op_id, args.get("restricted_account"), digest, expires
-                )
-                return {"share_id": share_id}
-            row = db.execute(
-                """SELECT s.token_digest FROM room_shares s JOIN members m ON m.member_id=s.issuer
-                   WHERE s.share_id=? AND s.room_id=? AND m.owner_id=? AND s.claimed_by IS NULL""",
-                (args["share_id"], room, account),
-            ).fetchone()
-            if row is None or claimant is None or account not in self.roster().values():
-                raise CollaborationError("forbidden")
-            self._principal(claimant, args["redeemer_account"])
-            redeemer = db.execute("SELECT * FROM members WHERE member_id=?", (claimant,)).fetchone()
-            return core._claim_share(db, room, redeemer, row[0], command.recipients)
-        finally:
-            _dispatch_actor.reset(actor)
+        actor = _member_by_id(db, member)
+        if kind == "revoke_share":
+            return core.revoke_room_share(actor, room, args["share_id"])
+        if kind == "create_share":
+            core._share_issuer(db, actor, room)
+            digest = bytes.fromhex(args["token_hash"])
+            if db.execute("SELECT 1 FROM room_shares WHERE token_digest=?", (digest,)).fetchone():
+                raise CollaborationError("conflict")
+            share_id = core._share_identifier()
+            expires = core.micros + _INVITATION_TTL_MICROS
+            core._insert_share(
+                db, share_id, room, member, op_id, args.get("restricted_account"), digest, expires
+            )
+            return {"share_id": share_id}
+        row = db.execute(
+            """SELECT s.token_digest FROM room_shares s JOIN members m ON m.member_id=s.issuer
+               WHERE s.share_id=? AND s.room_id=? AND m.owner_id=? AND s.claimed_by IS NULL""",
+            (args["share_id"], room, account),
+        ).fetchone()
+        if row is None or claimant is None or account not in self.roster().values():
+            raise CollaborationError("forbidden")
+        self._principal(claimant, args["redeemer_account"])
+        redeemer = db.execute("SELECT * FROM members WHERE member_id=?", (claimant,)).fetchone()
+        return core._claim_share(db, room, redeemer, row[0], command.recipients)
 
     def apply_folded_command(
         self, *, member: str, account: str, op_id: str, kind: str, room: str | None,
