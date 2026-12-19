@@ -250,6 +250,25 @@ class DurableWire:
         self.posts = []
         self.accepted = []
 
+    @staticmethod
+    def receipt(body):
+        kind = body["kind"]
+        parameters = body["parameters"]
+        receipt = {"kind": kind, "room_id": NATIVE_ROOM}
+        if kind == "send_message":
+            receipt.update(
+                membership_id=MEMBERSHIP,
+                member_id=NATIVE_MEMBER,
+                message_id=42,
+            )
+        elif kind == "create_room":
+            receipt["membership_id"] = MEMBERSHIP
+        elif kind == "acknowledge_board":
+            receipt["version"] = parameters["version"]
+        elif kind in {"join_task", "finish_task"}:
+            receipt["task_id"] = parameters["task_id"]
+        return receipt
+
     async def http(self, request):
         method = request.method
         path = request.url.path
@@ -263,7 +282,13 @@ class DurableWire:
                 json={
                     "version": 1,
                     "server_generation": self.generation,
-                    "commands": ["send_message"],
+                    "commands": [
+                        "send_message",
+                        "create_room",
+                        "acknowledge_board",
+                        "join_task",
+                        "finish_task",
+                    ],
                 },
             )
         if method == "GET" and path.endswith("/membership-state"):
@@ -294,6 +319,21 @@ class DurableWire:
                         }
                     ]
                 },
+            )
+        if method == "GET" and path == f"/v1/rooms/{NATIVE_ROOM}":
+            return httpx.Response(
+                200,
+                json={
+                    "room_id": NATIVE_ROOM,
+                    "name": "Recovered room",
+                    "history_policy": "since_joining",
+                },
+            )
+        if method == "GET" and "/tasks/" in path:
+            task_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={"room_id": NATIVE_ROOM, "task_id": task_id, "title": "Task"},
             )
         if method == "GET" and path.endswith("/messages"):
             after = int(request.url.params["after"])
@@ -333,20 +373,25 @@ class DurableWire:
                 headers={"content-type": "text/html"},
             )
         if self.mode == "recover":
-            original = self.accepted[0]
-            assert body["operation_id"] == original["operation_id"]
+            matched = next(
+                (
+                    item
+                    for item in self.accepted
+                    if item["operation_id"] == body["operation_id"]
+                ),
+                None,
+            )
+            if matched is None:
+                # A fresh operation ID is a new commit, reproducing the
+                # duplicate-effect regression the oracle must catch.
+                self.accepted.append(body)
+                matched = body
             return httpx.Response(
                 200,
                 json={
                     "operation_id": body["operation_id"],
                     "server_generation": self.generation,
-                    "receipt": {
-                        "kind": "send_message",
-                        "room_id": NATIVE_ROOM,
-                        "membership_id": MEMBERSHIP,
-                        "member_id": NATIVE_MEMBER,
-                        "message_id": 42,
-                    },
+                    "receipt": self.receipt(matched),
                 },
             )
         self.accepted.append(body)
@@ -357,13 +402,7 @@ class DurableWire:
             json={
                 "operation_id": body["operation_id"],
                 "server_generation": self.generation,
-                "receipt": {
-                    "kind": "send_message",
-                    "room_id": NATIVE_ROOM,
-                    "membership_id": MEMBERSHIP,
-                    "member_id": NATIVE_MEMBER,
-                    "message_id": 42,
-                },
+                "receipt": self.receipt(body),
             },
         )
 
@@ -978,6 +1017,11 @@ async def check_restart_retry(provider):
                 third.close()
 
 
+def assert_equal(actual, expected, message=""):
+    if actual != expected:
+        raise AssertionError(f"{message}: {actual!r} != {expected!r}")
+
+
 async def check_native_restart_retry():
     """The native client-side reservation contract across a restart."""
     binding = ConfirmedBinding(
@@ -1155,6 +1199,70 @@ async def check_native_restart_retry():
 
     for mode in ("malformed_401", "html_403", "html_503"):
         await malformed_status_sequence(mode)
+
+    async def durable_status_sequence(mode, kind, params, validate):
+        # Unkeyed durable kinds have no client-side retry key, so a rejected
+        # first attempt would mint a new operation ID and a second effect.
+        wire = DurableWire(mode)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "client.sock"
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+                    with pytest.raises(ClientError) as failed:
+                        await commands.execute(binding, kind, params)
+                    assert failed.value.code == "command_outcome_unknown"
+                    assert len(wire.posts) == 1
+                    assert len(wire.accepted) == 1
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+                    await commands.retry_pending(binding)
+                    assert len(wire.posts) == 1, "no automatic reconnect replay"
+                    wire.mode = "recover"
+                    result = await commands.execute(binding, kind, params)
+                    assert [post["operation_id"] for post in wire.posts] == [
+                        wire.posts[0]["operation_id"]
+                    ] * 2
+                    assert len(wire.accepted) == 1
+                    validate(wire, result)
+
+    task_id = "00000000-0000-4000-8000-000000000004"
+    for mode in ("malformed_401", "html_403", "html_503"):
+        await durable_status_sequence(
+            mode,
+            "create_room",
+            {"name": "Recovered room", "rules": "r", "protocol": "p"},
+            lambda wire, result: (
+                assert_equal(result, {
+                    "room_id": NATIVE_ROOM,
+                    "name": "Recovered room",
+                    "history_policy": "since_joining",
+                }),
+                assert_equal(
+                    sum(1 for item in wire.accepted if item["kind"] == "create_room"),
+                    1,
+                    "the fake Server created exactly one room",
+                ),
+            ),
+        )
+    await durable_status_sequence(
+        "malformed_401",
+        "ack_board",
+        {"room_id": NATIVE_ROOM, "version": 1},
+        lambda _wire, result: assert_equal(result, {"version": 1}),
+    )
+    for kind in ("join_task", "finish_task"):
+        await durable_status_sequence(
+            "malformed_401",
+            kind,
+            {"room_id": NATIVE_ROOM, "task_id": task_id},
+            lambda _wire, result, task_id=task_id: assert_equal(result, {
+                "room_id": NATIVE_ROOM,
+                "task_id": task_id,
+                "title": "Task",
+            }),
+        )
 
 
 async def check_revoked(provider):

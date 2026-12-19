@@ -181,6 +181,12 @@ def test_valid_unauthorized_401_envelope_is_not_registered_on_every_send_path(pa
 
 
 @pytest.mark.parametrize("path", SEND_PATHS)
+def test_non_auth_defined_code_on_401_is_unknown_on_every_send_path(path):
+    body = b'{"error":{"code":"conflict","message":"not an auth rejection"}}'
+    asyncio.run(_check_path_status(path, 401, body, "outcome_unknown"))
+
+
+@pytest.mark.parametrize("path", SEND_PATHS)
 def test_html_403_is_unknown_for_every_send_path(path):
     asyncio.run(_check_path_status(path, 403, b"<html>proxy denied</html>", "outcome_unknown"))
 

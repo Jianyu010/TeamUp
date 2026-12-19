@@ -116,9 +116,11 @@ def _send_status_error(response, *, member_auth):
     if not (isinstance(code, str) and code in _SERVER_SEND_REJECTIONS):
         return outcome_unknown()
     if member_auth and status == 401:
-        return ClientError(
-            "not_registered", "This binding has not registered with TeamUp"
-        )
+        if code in {"unauthorized", "session_expired", "session_revoked"}:
+            return ClientError(
+                "not_registered", "This binding has not registered with TeamUp"
+            )
+        return outcome_unknown()
     return ClientError(code, ERROR_MESSAGES.get(code, "Server rejected the request"))
 
 
