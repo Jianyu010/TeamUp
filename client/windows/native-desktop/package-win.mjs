@@ -15,8 +15,9 @@ try {
   const source = join(staging, "app");
   await mkdir(source);
   await Promise.all([
-    ...["main.cjs", "console-protocol.cjs", "native-client.cjs", "profile-catalog.cjs", "workspaces.cjs", "package.json"].map((name) =>
+    ...["native-settings.cjs", "main.cjs", "console-protocol.cjs", "native-client.cjs", "profile-catalog.cjs", "workspaces.cjs", "package.json"].map((name) =>
       copyFile(join(desktop, name), join(source, name))),
+    copyFile(join(desktop, "../../shared/desktop/settings.cjs"), join(source, "settings.cjs")),
     cp(join(desktop, "../../shared/src/teamup_client/console"), join(source, "console"), { recursive: true }),
     copyFile(join(desktop, "../../../LICENSE"), join(source, "LICENSE")),
   ]);

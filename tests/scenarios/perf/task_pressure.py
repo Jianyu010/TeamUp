@@ -94,6 +94,7 @@ def http_client(server):
         verify=server.verify,
         limits=httpx.Limits(max_connections=64, max_keepalive_connections=64),
         timeout=30,
+        trust_env=False,
     )
 
 

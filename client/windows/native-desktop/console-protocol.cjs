@@ -148,9 +148,10 @@ async function forward(request, target, { port, token }, expectedMember = null) 
   });
 }
 
-function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, handleRequest = null) {
+function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, handleRequest = null, settings = null) {
   return async (request) => {
     const target = new URL(request.url);
+    if (settings && target.pathname === "/api/settings") return settings.handle(request);
     if (target.protocol !== "teamup:" || target.host !== "console" || target.username || target.password) {
       return failure(404, "not_found");
     }
