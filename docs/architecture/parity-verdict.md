@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63656. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63752. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-63656, and `docs/architecture/parity-evidence.md`. Main is `37935ed7` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-63752, and `docs/architecture/parity-evidence.md`. Main is `8cdf260b` at the time of writing.
 
 ## How to read a row
 
@@ -64,8 +64,8 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63656, and `docs/a
 | faults | Slack | macOS | pending-merge | msg-62828 | PR #441 merged at `bbd39185` (main `37935ed7`); measured at `3c70e199` | simulated | Same aggregate run; no live provider or real rate limit; Contract job failed at 3c70e199; PR #441 merged at bbd39185; re-run at main pending |
 | faults | Feishu | macOS | pending-merge | msg-62828 | PR #441 merged at `bbd39185` (main `37935ed7`); measured at `3c70e199` | simulated | Same aggregate run; no live provider or real rate limit; Contract job failed at 3c70e199; PR #441 merged at bbd39185; re-run at main pending |
 | faults | Native | Windows | gap | msg-62872 | main `afc9791f` | simulated | Native faults cover Client retry and reservation only; Server-side dedup is not exercised |
-| ordering | Native | macOS | gap | msg-63054, msg-63044, msg-63046 | main `8302bc97` | simulated | No `native-*` node exists in test_ordering; `ORDERING_PROVIDERS` is slack/feishu only; duplicate_history and duplicate_ref are fault guards, not ordering evidence; #417 stays a separate named gap |
-| ordering | Native | Windows | gap | msg-63054, msg-63044, msg-63046 | main `8302bc97` | simulated | No `native-*` node exists in test_ordering; `ORDERING_PROVIDERS` is slack/feishu only; duplicate_history and duplicate_ref are fault guards, not ordering evidence; #417 stays a separate named gap |
+| ordering | Native | macOS | n/a | PR #470, msg-63752 | main `8cdf260b` | simulated | Native ordering cells `native-late_row`, `native-duplicate_reference` and `native-reordered_history` exist (#470, issue #459); the adapter declares `order none`, so this is `n/a` by declaration; ordering coverage, not a parity claim |
+| ordering | Native | Windows | n/a | PR #470, msg-63752 | main `8cdf260b` | simulated | Native ordering cells `native-late_row`, `native-duplicate_reference` and `native-reordered_history` exist (#470, issue #459); the adapter declares `order none`, so this is `n/a` by declaration; ordering coverage, not a parity claim |
 | ordering | Slack | macOS | pending-merge | msg-62828 | PR #441 merged at `bbd39185` (main `37935ed7`); measured at `3c70e199` | simulated | Standalone gate 77 passed, including early_end_without_head; Contract job failed at 3c70e199; PR #441 merged at bbd39185; re-run at main pending |
 | ordering | Slack | Windows | pass | msg-62799 | main `afc9791f` | simulated | 25 external ordering cases; synthetic transports, subprocess and external network blocked |
 | ordering | Slack | macOS | gap | msg-62901, parity-evidence.md | main `7e118cf3` | simulated | The `latest`/`inclusive` walk is unverified against the vendor reference; fixtures pin behaviour only |
@@ -164,7 +164,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | tasks | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
 ## Windows `--release` measured at main `1e0c4f04` (#51 C)
 
-Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only. These counts were measured at `1e0c4f04` and have not been re-run at main `37935ed7`: #441 (merged at `bbd39185`) changed the node counts (ordering 27 to 29, standalone 75 to 77, release 123 to 125), and #468 merged after it.
+Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only. These counts were measured at `1e0c4f04` and have not been re-run at main `8cdf260b`: #441 changed the node counts (ordering 27 to 29, standalone 75 to 77, release 123 to 125) and #470 added the Native ordering cells, so at `8cdf260b` the counts are ordering 32, standalone 80 and release 128 (msg-63752).
 
 | Backend | Pass | Fail | Skip |
 | --- | --- | --- | --- |
@@ -211,7 +211,7 @@ These cells have no row above. They are `gap` by absence, not `pass`.
 
 Each gap names the evidence it came from. A gap is not a product failure unless the note says so.
 
-1. **Native ordering** is pending the #417 fixture; there is no native ordering evidence kind (msg-62832, msg-62843, msg-62899).
+1. **Native ordering** has cells at main `8cdf260b` (#470, issue #459): `native-late_row`, `native-duplicate_reference` and `native-reordered_history`. The adapter declares `order none`, so the rows are `n/a` by declaration; this is ordering coverage, not a parity claim (msg-63752).
 2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged, and #448 closes the Native send-outcome gap at `8302bc97` (msg-63044, msg-63046, msg-63055); the afc9791f-only limitation is retired.
 3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067). #468 merged at `37935ed7` with the end-to-end version (`teamup-client serve` and `ipc.call`, 4/4 on Windows and macOS, msg-63522, msg-63535). Gap 3 is closed for Native single-host simulated reply loss only; no live or multi-host claim (msg-63560).
 4. **AF_UNIX negative CAS is macOS-only**; Windows lacks AF_UNIX (msg-62860, msg-62864, msg-62899).

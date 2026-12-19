@@ -38,19 +38,23 @@ TRANSPORT_V2 = TRANSPORT_V1 + (
 #
 # The ordering evidence exists for the external adapters only: this contract adds
 # no native ordering evidence kind, so the native variant stays with the native
-# owners (#417). The cases that need declared evidence run on Slack alone,
-# because Feishu declares `order none` and the late-row, head-regression and
-# window rules do not apply to it. The one case that needs the Feishu adapter's
-# own page size runs on Feishu alone.
+# owners (#417). Issue #459 adds three Native supporting cells for Native event-ID
+# monotonicity and drain coverage, `order none`, over existing case names; they
+# support the `n/a by declaration` verdict and make no ordering parity claim.
+# The cases that need declared evidence run on Slack alone, because Feishu
+# declares `order none` and the late-row, head-regression and window rules do not
+# apply to it. The one case that needs the Feishu adapter's own page size runs
+# on Feishu alone.
 #
 # `early_end_without_head` is the D1(a) case of issue #439, promoted from the
 # adapter suite into the provider-independent set: it needs no declared evidence
 # and no provider-specific page shape, so the gate collects it for every
 # provider this module has an ordering boundary for. Its native cell is not
-# collected, because the ordering module has no native boundary and this
-# contract adds no native ordering evidence kind; it stays with the native
-# owners (#417).
+# collected: native ordering coverage is limited to the three supporting cells
+# of issue #459, because the ordering module has no native ordering evidence
+# kind.
 ORDERING_PROVIDERS = ("slack", "feishu")
+ORDERING_NATIVE = ("late_row", "duplicate_reference", "reordered_history")
 ORDERING_SLACK_ONLY = (
     "history_gap_behind_boundary",
     "head_regression",
@@ -396,15 +400,18 @@ def main():
         plugins=[evidence],
     )
     missing = evidence.gaps(TRANSPORT_V2)
-    ordering = evidence.gaps(
-        tuple(
-            case
-            for case in ORDERING_V1
-            if case not in ORDERING_SLACK_ONLY + ORDERING_FEISHU_ONLY
-        ),
-        ORDERING_PROVIDERS,
-    ) | evidence.gaps(ORDERING_SLACK_ONLY, ("slack",)) | evidence.gaps(
-        ORDERING_FEISHU_ONLY, ("feishu",)
+    ordering = (
+        evidence.gaps(
+            tuple(
+                case
+                for case in ORDERING_V1
+                if case not in ORDERING_SLACK_ONLY + ORDERING_FEISHU_ONLY
+            ),
+            ORDERING_PROVIDERS,
+        )
+        | evidence.gaps(ORDERING_SLACK_ONLY, ("slack",))
+        | evidence.gaps(ORDERING_FEISHU_ONLY, ("feishu",))
+        | evidence.gaps(ORDERING_NATIVE, ("native",))
     )
     pending = evidence.gaps(RELEASE_V1)
     if missing:
