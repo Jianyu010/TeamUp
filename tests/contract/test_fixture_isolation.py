@@ -178,26 +178,49 @@ def poison(root, monkeypatch):
     )
 
 
+def assert_isolated_home(env, real):
+    """No home variable of ``env`` points at the real home, for the keys that exist."""
+    for key in HOME_KEYS:
+        if key in real:
+            assert env.get(key) != real[key], f"{key} still points at the real home"
+
+
 def test_minimal_env_is_an_allowlist(poison):
+    real = real_home_values()
     env = minimal_env({"EXTRA": "1"})
     assert not set(env) & set(AMBIENT_DENY)
     assert set(env) <= set(BASE_KEYS) | set(HOME_KEYS) | {"EXTRA"}
-    assert env["HOME"] != os.environ["HOME"]
-    assert minimal_env(real_home=True)["HOME"] == real_home_values()["HOME"]
+    assert_isolated_home(env, real)
+    kept = minimal_env(real_home=True)
+    for key in HOME_KEYS:
+        if key in real:
+            assert kept[key] == real[key]
 
 
 def test_shared_launchers_drop_the_ambient_environment(poison, root):
     from tests.scenarios._stack import clean_env
 
+    real = real_home_values()
     assert not set(clean_env()) & set(AMBIENT_DENY)
-    assert clean_env()["HOME"] != os.environ["HOME"]
+    assert_isolated_home(clean_env(), real)
 
     log = root / "echo.json"
     with process("tests._echo_env", ".", [], log):
         wait_for(lambda: log.read_text().endswith("\n"))
     child = json.loads(log.read_text())
     assert not set(child) & set(AMBIENT_DENY)
-    assert child["HOME"] != os.environ["HOME"]
+    assert_isolated_home(child, real)
+
+
+def test_home_comparisons_hold_with_a_userprofile_only_real_home(monkeypatch, tmp_path):
+    """A real home that only has USERPROFILE, as on Windows."""
+    import tests._env as env_module
+
+    real = {"USERPROFILE": str(tmp_path / "real-user")}
+    monkeypatch.setattr(env_module, "_REAL_HOME", real)
+    assert env_module.real_home_values() == real
+    assert_isolated_home(env_module.minimal_env(), real)
+    assert env_module.minimal_env(real_home=True)["USERPROFILE"] == real["USERPROFILE"]
 
 
 def test_test_client_configs_construct_only_the_expected_drivers(poison, root):
@@ -334,13 +357,14 @@ def test_wakes_reach_only_the_fixture_endpoints(poison, root):
             assert poisoned_bridge.received == []
             assert poisoned_claude.connections == 0
             assert poisoned_client.connections == 0
-            # The fake sidecar can record: its silence is evidence only after this.
+            # Nothing launched the poisoned sidecar while the stack ran.
+            assert not poison.marker.exists()
+            # The fake records through the same exec path the driver would use.
             await asyncio.to_thread(
-                subprocess.run, [sys.executable, str(poison.agentapi)], check=True
+                subprocess.run, [str(poison.agentapi)], env=minimal_env(), check=True
             )
             assert poison.marker.exists()
             poison.marker.unlink()
-            assert not poison.marker.exists()
 
         with (
             process(
