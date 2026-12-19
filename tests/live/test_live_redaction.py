@@ -2,26 +2,38 @@
 
 This module is offline and ungated: it runs with no network and with
 ``TEAMUP_LIVE`` unset. The sentinel is built at runtime, so no token-shaped
-literal is written anywhere in this directory.
+literal is written anywhere in this directory. It also holds the harness's own
+boundaries: the provider globals it borrows are returned, and the evidence it
+writes stays private to the operator.
 """
 
+import asyncio
 import io
 import json
 import logging
 import secrets
+import stat
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from tests.live._live_support import (
     LIVE_LABEL,
     REDACTED,
+    REDACTOR,
     EvidenceWriter,
     LiveError,
+    LiveSession,
     LiveState,
     RateLimitStop,
+    Recorder,
     RedactingFormatter,
+    configuration,
     contains_token_shape,
     identity_label,
+    instrumented,
     live_logger,
     machine_record,
     utc_stamp,
@@ -172,3 +184,116 @@ def test_no_token_shaped_literal_in_the_live_sources():
         if contains_token_shape(path.read_text(encoding="utf-8"))
     ]
     assert not offenders, offenders
+
+
+def test_a_sentinel_exception_never_reaches_evidence_or_a_log(caplog, monkeypatch):
+    """The error path redacts the provider's own object, not only strings.
+
+    Returning a raw object would let a later ``json.dumps(default=str)`` print
+    the provider's text, token included.
+    """
+    value = sentinel()
+
+    class Detail:
+        def __str__(self):
+            return f"provider echoed {value}"
+
+    class ProviderFailure(Exception):
+        pass
+
+    failure = ProviderFailure(f"provider echoed {value}")
+    rendered = LiveError("probe", detail=Detail(), error=failure)
+    assert value not in json.dumps(rendered.evidence(), ensure_ascii=False, default=str)
+    assert isinstance(rendered.details["detail"], str)
+    assert isinstance(rendered.details["error"], str)
+
+    state = LiveState()
+    state.configure(
+        SimpleNamespace(
+            provider="slack",
+            workspace="workspace",
+            room="room",
+            agent="agent",
+            configured_by="TEAMUP_CHAT_CREDENTIAL",
+        ),
+        "labels",
+    )
+    session = LiveSession(state)
+    from teamup_client import chat
+
+    async def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(chat, "invoke", failing)
+    with caplog.at_level(logging.DEBUG, logger="teamup.live"):
+        with pytest.raises(LiveError) as caught:
+            asyncio.run(session.send(target="agent", text="probe", request_id="req"))
+        live_logger().error("the live path failed", exc_info=caught.value)
+    assert value not in json.dumps(
+        caught.value.evidence(), ensure_ascii=False, default=str
+    )
+    assert value not in caplog.text
+
+
+def test_a_credential_that_matches_no_shape_is_redacted_by_value(caplog):
+    """A lowercase hexadecimal secret matches no shape and is redacted by value."""
+    secret = secrets.token_hex(16)
+    assert not contains_token_shape(secret)
+    environ = {
+        "TEAMUP_CHAT_PROVIDER": "slack",
+        "TEAMUP_CHAT_WORKSPACE": "TTEAMUP",
+        "TEAMUP_CHAT_ROOM": "CTEAMUP",
+        "TEAMUP_CHAT_AGENT": "live",
+        "TEAMUP_CHAT_CREDENTIAL": secret,
+    }
+    configuration(environ)
+    try:
+        payload = sample_record()
+        payload["probe"] = f"echoed {secret}"
+        payload["nested"] = {"chat": [secret]}
+        record = EvidenceWriter(_HERE).build(payload)
+        assert secret not in json.dumps(
+            record, ensure_ascii=False, sort_keys=True, default=str
+        )
+        error = LiveError(f"probe {secret}", detail=secret)
+        assert secret not in json.dumps(
+            error.evidence(), ensure_ascii=False, default=str
+        )
+        logger = live_logger("teamup.live.value")
+        with caplog.at_level(logging.DEBUG, logger="teamup.live.value"):
+            logger.warning("probe %s", secret)
+        assert secret not in caplog.text
+    finally:
+        REDACTOR.clear()
+
+
+def test_a_sentinel_logged_by_httpx_never_reaches_capture(caplog):
+    """A record from another logger is redacted before any handler renders it."""
+    value = sentinel()
+    logger = logging.getLogger("httpx")
+    with caplog.at_level(logging.DEBUG, logger="httpx"):
+        logger.info("HTTP Request: GET https://example.invalid/ %s", value)
+        logger.debug("request headers %s", {"authorization": value})
+    assert caplog.records, "the record never reached the capture handler"
+    assert value not in caplog.text
+    assert REDACTED in caplog.text
+
+
+def test_the_evidence_directory_and_file_are_private(tmp_path):
+    directory = tmp_path / "evidence"
+    path = EvidenceWriter(directory).write(sample_record())
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_instrumented_restores_the_product_globals():
+    from teamup_client import chat
+    from teamup_client.providers import feishu, slack
+
+    before = (slack.httpx, feishu.httpx, chat.run_json_command, chat.run_slack_command)
+    with instrumented(Recorder()):
+        assert (slack.httpx, feishu.httpx) != before[:2]
+        assert chat.run_json_command is not before[2]
+        assert chat.run_slack_command is not before[3]
+    after = (slack.httpx, feishu.httpx, chat.run_json_command, chat.run_slack_command)
+    assert after == before

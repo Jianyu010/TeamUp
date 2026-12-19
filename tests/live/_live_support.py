@@ -122,8 +122,47 @@ def contains_token_shape(text):
     return any(shape.search(text) for shape in _TOKEN_SHAPES)
 
 
+# Exact credential values, loaded at configure time. They live in memory only,
+# are never stored and never logged, and they are applied before every shape so
+# that a credential which matches no shape still cannot leave the harness. A
+# shorter value is not a credential and would mangle every record.
+MIN_EXACT_LENGTH = 8
+
+
+class Redactor:
+    """The exact credential values of one run, applied before every shape."""
+
+    def __init__(self):
+        self._values = ()
+
+    def load(self, values):
+        self._values = tuple(
+            sorted(
+                {
+                    value.strip()
+                    for value in values
+                    if isinstance(value, str) and len(value.strip()) >= MIN_EXACT_LENGTH
+                },
+                key=len,
+                reverse=True,
+            )
+        )
+
+    def clear(self):
+        self._values = ()
+
+    def apply(self, text):
+        for value in self._values:
+            text = text.replace(value, REDACTED)
+        return text
+
+
+REDACTOR = Redactor()
+
+
 def scrub_text(text):
-    """Replace every token-shaped run in ``text``."""
+    """Replace every credential value, then every token-shaped run, in ``text``."""
+    text = REDACTOR.apply(text)
     for shape in _TOKEN_SHAPES:
         text = shape.sub(REDACTED, text)
     return text
@@ -141,7 +180,14 @@ def scrub(value):
         return scrubbed
     if isinstance(value, (list, tuple, set, frozenset)):
         return type(value)(scrub(item) for item in value)
-    return value
+    if value is None or isinstance(value, (bool, int, float)):
+        # A JSON-native scalar cannot carry a credential, and rendering it as
+        # text would turn every count, status and interval into a string.
+        return value
+    # Everything else, an exception or a URL included, is rendered and scrubbed.
+    # Returning the object itself would let a later ``json.dumps(default=str)``
+    # print the provider's own text.
+    return scrub_text(str(value))
 
 
 class LiveError(Exception):
@@ -191,17 +237,22 @@ class RateLimitStop(LiveError):
 _FORMATTER = logging.Formatter()
 
 
+def _redact_record(record):
+    record.msg = scrub(record.msg)
+    if record.args:
+        record.args = scrub(record.args)
+    if record.exc_info and not record.exc_text:
+        record.exc_text = scrub_text(_FORMATTER.formatException(record.exc_info))
+    elif record.exc_text:
+        record.exc_text = scrub_text(record.exc_text)
+    return record
+
+
 class RedactingFilter(logging.Filter):
     """Scrub a record before any handler, including pytest's own, sees it."""
 
     def filter(self, record):
-        record.msg = scrub(record.msg)
-        if record.args:
-            record.args = scrub(record.args)
-        if record.exc_info and not record.exc_text:
-            record.exc_text = scrub_text(_FORMATTER.formatException(record.exc_info))
-        elif record.exc_text:
-            record.exc_text = scrub_text(record.exc_text)
+        _redact_record(record)
         return True
 
 
@@ -219,8 +270,49 @@ def live_logger(name="teamup.live"):
     return logger
 
 
+@contextmanager
+def redacted_logging(names=("httpx", "httpcore")):
+    """Redact every record any handler can see, and quiet the HTTP loggers.
+
+    A filter on one logger covers only the records that logger creates, so a
+    record from ``httpx`` or from a provider module would still reach pytest's
+    capture handlers and its report sections. The record factory is the one
+    place every logger goes through, so a record is scrubbed before any
+    handler, including pytest's ``LogCaptureHandler``, can render it. The root
+    handlers take the filter as well, and the HTTP loggers are pinned to
+    WARNING so their request lines are not emitted at all.
+    """
+    previous_factory = logging.getLogRecordFactory()
+    previous_levels = {}
+    attached = []
+
+    def factory(*args, **kwargs):
+        return _redact_record(previous_factory(*args, **kwargs))
+
+    root = logging.getLogger()
+    try:
+        logging.setLogRecordFactory(factory)
+        for handler in list(root.handlers):
+            if not any(isinstance(item, RedactingFilter) for item in handler.filters):
+                redaction = RedactingFilter()
+                handler.addFilter(redaction)
+                attached.append((handler, redaction))
+        for name in names:
+            logger = logging.getLogger(name)
+            previous_levels[name] = logger.level
+            logger.setLevel(logging.WARNING)
+        yield
+    finally:
+        logging.setLogRecordFactory(previous_factory)
+        for handler, redaction in attached:
+            handler.removeFilter(redaction)
+        for name, level in previous_levels.items():
+            logging.getLogger(name).setLevel(level)
+
+
 # --------------------------------------------------------------------------
-# Configuration. Names and presence only; a credential value never lands here.
+# Configuration. The names and their presence decide the run; a credential
+# value is kept only as a redaction key and never lands in a record.
 # --------------------------------------------------------------------------
 
 
@@ -231,6 +323,10 @@ def _present(environ, name):
 def configuration(environ=None):
     """The live chat coordinates, or a ``LiveError`` naming what is missing."""
     environ = os.environ if environ is None else environ
+    # The composition root reads these values itself. The harness keeps them
+    # only as redaction keys, so a credential that matches no token shape still
+    # cannot reach a log, a record or an exception message.
+    REDACTOR.load(environ.get(name) for name in CREDENTIAL_VARIABLES)
     missing = [name for name in CHAT_VARIABLES if not _present(environ, name)]
     if missing:
         raise LiveError("live chat variables are missing", missing=missing)
@@ -814,13 +910,29 @@ class EvidenceWriter:
 
     def write(self, payload, *, moment=None):
         record = self.build(payload)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        # The evidence is private to the operator who ran the harness, so the
+        # directory is created 0700 and the record is created 0600.
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _restrict(self.directory, 0o700)
         path = self.directory / f"live.{compact_stamp(moment)}.json"
-        path.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True, default=str),
-            encoding="utf-8",
+        text = json.dumps(
+            record, ensure_ascii=False, indent=2, sort_keys=True, default=str
         )
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        _restrict(path, 0o600)
         return path
+
+
+def _restrict(path, mode):
+    """Apply ``mode`` when the umask or an earlier creation left it wider."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        # A directory this process does not own keeps the mode it was made
+        # with; the created record itself is always this process's own.
+        pass
 
 
 def evidence_directory(environ=None):

@@ -16,6 +16,7 @@ from tests.live._live_support import (
     LIVE_VARIABLE,
     NOT_RUN_REASON,
     REDACTION_MODULE,
+    REDACTOR,
     EvidenceWriter,
     LiveError,
     LiveSession,
@@ -27,6 +28,7 @@ from tests.live._live_support import (
     instrumented,
     live_logger,
     machine_record,
+    redacted_logging,
     utc_stamp,
 )
 
@@ -145,6 +147,9 @@ def pytest_sessionfinish(session, exitstatus):
         EvidenceWriter(evidence_directory()).write(record)
     except Exception as error:  # noqa: BLE001 - evidence never fails a run
         live_logger().warning("live evidence was not written: %s", error)
+    finally:
+        # The run is over: the credential values leave the process with it.
+        REDACTOR.clear()
 
 
 @pytest.fixture(scope="session")
@@ -165,6 +170,17 @@ def live_session(live_state):
     session = LiveSession(live_state)
     with instrumented(live_state.recorder):
         yield session
+
+
+@pytest.fixture(autouse=True)
+def _redacted_logging():
+    """Every record of this directory's tests is redacted before any handler.
+
+    The scope is this directory on purpose: a process-wide record factory
+    would also rewrite the logs of every other suite in the same run.
+    """
+    with redacted_logging():
+        yield
 
 
 @pytest.fixture(autouse=True)
