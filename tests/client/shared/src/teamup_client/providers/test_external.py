@@ -8,7 +8,7 @@ import pytest
 from teamup_client._external import Mailbox
 from teamup_client.communication import ProviderError
 from teamup_client.providers.feishu import Feishu
-from teamup_client.providers.slack import Slack
+from teamup_client.providers.slack import Slack, _microseconds
 
 ROOM = "private-test"
 
@@ -95,11 +95,36 @@ class Workspace:
         assert path == (
             "/api/conversations.history" if slack else "/open-apis/im/v1/messages"
         )
-        offset = int(query.get("cursor" if slack else "page_token", "0"))
-        page = self.rows[offset : offset + 1]
-        cursor = (
-            "1" if self.loop else str(offset + 1) if len(self.rows) > offset + 1 else ""
-        )
+        if slack:
+            # Slack walks by `latest` alone and never sends a cursor.
+            assert "cursor" not in query
+            latest = query.get("latest")
+            if self.loop:
+                # The repeat mode answers with the boundary row alone.
+                page = [row for row in self.rows if row["ts"] == latest] or self.rows[:1]
+                cursor = "1"
+            else:
+                behind = (
+                    self.rows
+                    if latest is None
+                    else [
+                        row
+                        for row in self.rows
+                        if _microseconds(row["ts"]) < _microseconds(latest)
+                    ]
+                )
+                page = behind[:1]
+                cursor = "next" if len(behind) > 1 else ""
+        else:
+            offset = int(query.get("page_token", "0"))
+            page = self.rows[offset : offset + 1]
+            cursor = (
+                "1"
+                if self.loop
+                else str(offset + 1)
+                if len(self.rows) > offset + 1
+                else ""
+            )
         return httpx.Response(
             200,
             json={
@@ -442,12 +467,13 @@ def test_slack_reads_the_time_range_form_and_declares_newest_first(tmp_path):
             page = await room.read_changes(None)
             assert page.order == "contract_newest_first"
             assert room.lookback_window == 100
-            # Only the `oldest`/`latest` form contracts newest-first pages.
+            # Only the `oldest`/`latest` form contracts newest-first pages. The
+            # first page omits `latest` and lets Slack apply its own default.
             _, path, params = wire.requests[-1]
             assert path == "/api/conversations.history"
             assert params["oldest"] == "0"
             assert params["inclusive"] == "true"
-            assert params["latest"].replace(".", "").isdigit()
+            assert "latest" not in params
             assert "cursor" not in params
             mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
             try:
@@ -545,11 +571,14 @@ class BoundaryWire:
             )
         assert path == "/api/conversations.history"
         assert params["oldest"] == "0" and params["inclusive"] == "true"
+        # The walk is by `latest` alone: no request carries a cursor.
+        assert "cursor" not in params
+        continuation = params.get("latest") == self.head
         rows = [
             {"type": "message", "ts": ref, "text": text, "bot_id": "B1"}
             for ref, text in (
                 [(self.head, "[TeamUp other -> pilot]\nhead")]
-                if params.get("cursor") != "next"
+                if not continuation
                 else [
                     (self.head, "[TeamUp other -> pilot]\nhead"),
                     (self.older, "[TeamUp other -> pilot]\nolder"),
@@ -562,7 +591,7 @@ class BoundaryWire:
                 "ok": True,
                 "messages": rows,
                 "response_metadata": {
-                    "next_cursor": "next" if params.get("cursor") != "next" else ""
+                    "next_cursor": "next" if not continuation else ""
                 },
             },
         )
@@ -577,11 +606,12 @@ def test_slack_inclusive_boundary_drops_the_head_row(tmp_path):
             room = Slack(http, "secret", "workspace", ROOM)
             first = await room.read_changes(None)
             assert [change.event_id for change in first.changes] == [head]
-            # The continuation read carries `latest` at the head the provider
-            # returned, and the provider answers with the head row again.
+            assert "latest" not in wire.requests[-1][2]
+            # The continuation read carries `latest` at the boundary the first
+            # page ended on, and the provider answers with that row again.
             second = await room.read_changes(first.continuation)
             assert wire.requests[-1][2]["latest"] == head
-            assert wire.requests[-1][2]["cursor"] == "next"
+            assert "cursor" not in wire.requests[-1][2]
             # The adapter drops the boundary row it already delivered.
             assert [change.event_id for change in second.changes] == [older]
 
@@ -597,6 +627,181 @@ def test_slack_inclusive_boundary_drops_the_head_row(tmp_path):
                 assert mail.status()["refusal"] is None
             finally:
                 mail.close()
+
+    asyncio.run(case())
+
+
+def test_slack_walks_three_pages_without_a_cursor(tmp_path):
+    """Three pages walked by `latest` alone, with the exact query per page."""
+    rows = provider_rows(
+        Slack,
+        [
+            ("1700000000.000300", "B1", "[TeamUp other -> pilot]\nnewest"),
+            ("1700000000.000200", "B1", "[TeamUp other -> pilot]\nmiddle"),
+            ("1700000000.000100", "B1", "[TeamUp other -> pilot]\noldest"),
+        ],
+    )
+
+    class Walk:
+        """Answer each page by walking `latest`, refusing any cursor."""
+
+        def __init__(self):
+            self.queries = []
+
+        def handle(self, request):
+            path = request.url.path
+            params = dict(request.url.params)
+            if path == "/api/auth.test":
+                return httpx.Response(
+                    200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+                )
+            assert path == "/api/conversations.history"
+            assert "cursor" not in params, "the adapter must never send a cursor"
+            self.queries.append(params)
+            latest = params.get("latest")
+            behind = [
+                row
+                for row in rows
+                if latest is None or _microseconds(row["ts"]) < _microseconds(latest)
+            ]
+            page = behind[:1]
+            # The provider answers inclusively: it returns the boundary row too.
+            if latest is not None:
+                page = [row for row in rows if row["ts"] == latest] + page
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": page,
+                    "has_more": len(behind) > 1,
+                    "response_metadata": {"next_cursor": "next" if len(behind) > 1 else ""},
+                },
+            )
+
+    wire = Walk()
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
+            try:
+                await mail.synchronize()
+                # No gap: the walk read all three pages.
+                assert mail.status()["refusal"] is None
+                assert [row[1] for row in mail.timeline(limit=10)] == [
+                    "1700000000.000100",
+                    "1700000000.000200",
+                    "1700000000.000300",
+                ]
+                assert mail.status()["head"] == "1700000000.000300"
+            finally:
+                mail.close()
+
+            # The exact query per page.
+            assert len(wire.queries) == 3
+            assert wire.queries[0] == {
+                "channel": ROOM,
+                "limit": "100",
+                "oldest": "0",
+                "inclusive": "true",
+            }
+            for query, boundary in zip(
+                wire.queries[1:],
+                ["1700000000.000300", "1700000000.000200"],
+            ):
+                assert query == {
+                    "channel": ROOM,
+                    "limit": "100",
+                    "oldest": "0",
+                    "inclusive": "true",
+                    "latest": boundary,
+                }
+
+    asyncio.run(case())
+
+
+def test_slack_refuses_a_boundary_only_page_that_makes_no_progress():
+    """A page holding only the boundary row cannot continue the walk."""
+    boundary = "1700000000.000200"
+
+    def respond(request):
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+            )
+        assert path == "/api/conversations.history"
+        assert "cursor" not in params
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": [
+                    {"type": "message", "ts": boundary, "text": "", "bot_id": "B1"}
+                ],
+                "has_more": True,
+                "response_metadata": {"next_cursor": "next"},
+            },
+        )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            first = await room.read_changes(None)
+            assert [change.event_id for change in first.changes] == [boundary]
+            # The continuation asks for the rows behind the boundary and the
+            # provider answers with the boundary row alone: no progress.
+            with pytest.raises(ProviderError, match="history_gap"):
+                await room.read_changes(first.continuation)
+
+    asyncio.run(case())
+
+
+def test_slack_ends_the_walk_on_the_last_page():
+    """The last page drops the boundary row and offers no continuation."""
+    boundary, older = "1700000000.000200", "1700000000.000100"
+
+    def respond(request):
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+            )
+        assert path == "/api/conversations.history"
+        assert "cursor" not in params
+        latest = params.get("latest")
+        rows = []
+        if latest:
+            rows.append(
+                {"type": "message", "ts": latest, "text": "", "bot_id": "B1"}
+            )
+            rows.append({"type": "message", "ts": older, "text": "", "bot_id": "B1"})
+        else:
+            rows.append(
+                {"type": "message", "ts": boundary, "text": "", "bot_id": "B1"}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": rows,
+                "has_more": latest is None,
+                "response_metadata": {"next_cursor": "next" if latest is None else ""},
+            },
+        )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            room = Slack(http, "secret", "workspace", ROOM)
+            first = await room.read_changes(None)
+            assert [change.event_id for change in first.changes] == [boundary]
+            assert first.continuation == boundary
+            last = await room.read_changes(first.continuation)
+            # The boundary row is dropped and the last page ends the walk.
+            assert [change.event_id for change in last.changes] == [older]
+            assert last.continuation is None
 
     asyncio.run(case())
 

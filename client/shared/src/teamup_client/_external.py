@@ -289,8 +289,9 @@ class Mailbox:
                     stop = True
                     break
             if stop or (declared == "none" and boundary_at is not None):
-                # `order none` keeps today's scan: it stops at the stored head
-                # and stores only the rows it has already read on that page.
+                # `order none` keeps today's head: the scan does not continue
+                # past the stored head, and the rows it has already read behind
+                # the head on the head's page are stored.
                 break
             cursor = page.continuation
             if cursor is None:
@@ -532,7 +533,12 @@ class Mailbox:
             await self._skip()
 
     def status(self) -> dict:
-        """The stored refusal state, acknowledgements, skipped range and ordering."""
+        """The stored refusal state, acknowledgements, skipped range and ordering.
+
+        `ordering` is the declaration of the last applied page: a no-op sync
+        returns before the transaction, so a declaration that changed without
+        new rows is recorded on the next applied page.
+        """
         declared = self._declared()
         refusal = self.db.execute("SELECT code,ref,time FROM history_refusal").fetchone()
         skipped = self.db.execute(

@@ -24,7 +24,7 @@ These paths are the implementation boundary for task #30. The fix implements thi
 | `docs/architecture/parity-evidence.md` | Gate evidence note, including the `concurrent_read` row that changes with the implementation |
 | `docs/modules/README.md` and `docs/modules/README.zh-CN.md` | Module index rows for this contract |
 
-The implementation these paths govern is the `Mailbox` and the Slack and Feishu adapters named above. Provider and caller owner agreement on the public-interface change is pending; no code changes until it is agreed.
+The implementation these paths govern is the `Mailbox` and the Slack and Feishu adapters named above. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement to the public-interface change in room msg-62336 and to the refusal wording in room msg-62395.
 
 ## Checkpoint
 
@@ -86,13 +86,7 @@ Display order follows the same decision. The Console shows the timeline by local
 
 ## `order none`
 
-For an adapter that declares no evidence, the contract keeps today's head-based incremental behaviour, explicitly labelled best-effort with no ordering claim, and the status output reports `ordering: unsupported`.
-
-The `Mailbox` stores the first row of the first page as its head, exactly as it does today. That is not an ordering claim. Rows that arrive behind that head may be missed, which is the documented limitation of `order none` and the reason the late-row, head-regression and window rules do not apply to it.
-
-When an adapter later declares evidence, the contract rules apply from the next sync after the owner's re-baseline.
-
-The duplicate, edit, refusal-state, re-baseline, concurrency and display rules still apply to `order none`, because they need no ordering evidence.
+For an adapter that declares no evidence, the contract keeps today's head-based incremental behaviour, explicitly labelled best-effort with no ordering claim, and the status output reports `ordering: unsupported`. The `Mailbox` stores the first row of the first page as its head, exactly as it does today. The scan reads that page and stores the rows it has already read behind the head on the head's page, so a duplicate or an edit among them is handled by the duplicate and edit rules; it does not continue past the stored head, so rows on later pages are not seen. That is not an ordering claim. Rows that arrive behind that head on a later page may be missed, which is the documented limitation of `order none` and the reason the late-row, head-regression and window rules do not apply to it. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement to this amended text in room msg-62415.
 
 ## Provider declarations
 
@@ -103,6 +97,8 @@ Slack declares `none` today, because the adapter calls `conversations.history` w
 The vendor page is <https://docs.slack.dev/reference/methods/conversations.history>, fetched 2026-12-19. Under **Pagination by time** it states: "The `messages` array contains up to 100 messages between the `oldest` and `latest` timestamps. The most recent messages in the time range are returned first." Under **Message types** it states: "All messages have both a `type` and a sortable `ts`". Under **Retrieving a single message** it states: "You'll need a message's `ts` value, uniquely identifying it within a conversation."
 
 The `oldest`/`latest` form carries a boundary fixture. With `latest` set at the stored head and `inclusive` true, the provider returns the head row itself, as the page's typical response with `latest` and `inclusive` specified shows, so the adapter must drop or dedupe that row. Switching the adapter requires a fixture that pins this inclusive-boundary behavior and shows that the head row is not inserted twice and that the head does not move.
+
+The adapter walks by `latest` alone with `inclusive` true: the first page omits `latest` and lets the provider apply its own default, every continuation sends `latest` at the boundary the previous page ended on, the adapter drops the boundary row the provider returns again, and no request ever carries a `cursor`. A page that makes no progress behind the boundary it asked for is refused with `history_gap`. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement to this paragraph and to the stale-sentence corrections in room msg-62415.
 
 Slack `ts` is declared as timestamp evidence, normalized in the adapter to an integer number of microseconds from its decimal seconds with microsecond digits. The shared core never compares the reference strings. An edited Slack message keeps its `ts`, so a repeated reference with the same author is an edit under the duplicate rule and must not be refused.
 
@@ -170,7 +166,7 @@ Existing cases that must stay green are the v1 transport set (`send`, `expired`,
 
 - Slack newest-first is uncontracted for the plain cursor form, and cursor stability across reads is unknown.
 - The Feishu `sort_type` guarantee, tie order and `create_time` resolution are unverified, and the reference page could not be read.
-- No timestamp normalization exists in any adapter today; `ordered_at` is a contract field without an implementation.
+- The Slack adapter normalizes `ts` into `ordered_at` as an integer number of microseconds; the Feishu adapter declares `order none` and carries no timestamp.
 - The native `Mailbox` composition used by the parity fixtures is a fixture, not production native.
 - An `order none` adapter may miss rows that arrive behind its best-effort head.
 - The preserved regression asserts a final local order that is chronological after a late row, which this contract does not promise, because local sequence is arrival order. When the case joins the gate, that chronological-order assertion is replaced by an assertion that the late row's local sequence is greater than the head row's, while the no-duplicate, late-row-inserted and no-head-regression assertions stay.
