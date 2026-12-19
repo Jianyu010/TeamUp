@@ -22,7 +22,8 @@ The designated host owns a startup check and a retry timer. Both are single-flig
 - Under contention the timer coalesces its own reads, but a foreground flush request is preserved. The coalesced intent records the strongest request: post-capable only when it came from a mapped send or an explicit owner flush, otherwise reconciliation-only. A flag set only by the timer or the startup check can never post.
 - When the timer holds the lock, the waiting foreground path runs after release, revalidates authority and pending state, and posts exactly once only if the row is still eligible.
 - Shutdown stops the timer, drains accepted work and then closes the projection.
-- Core authorization and the history-gap and mismatch fences run before any provider I/O. Only an authorized `None` or a matching pending row may reconcile. The row is revalidated after awaited I/O and before advancing.
+- Core authorization and the history-gap and mismatch fences run before any provider I/O. Only an authorized `None` or a matching pending row may reconcile. The row is revalidated after awaited I/O and before advancing, and a history gap found there fences immediately.
+- Residual cross-database race: core calls from other requests run on executor threads, so a revocation can commit between that revalidation and the local advance. The projection cannot hold a core transaction across its own database, so the window is synchronous and small; it can only confirm a copy that already landed, and the next pass refuses.
 
 ## Stalled rows, evidence and owner status
 

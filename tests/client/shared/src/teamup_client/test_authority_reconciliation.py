@@ -13,7 +13,7 @@ from teamup_client._authority_projection import (
     initialize_projection,
 )
 from teamup_client.communication import Change, Page, ProviderError
-from teamup_core import Collaboration
+from teamup_core import Collaboration, CollaborationError
 
 
 class Wire:
@@ -556,4 +556,28 @@ def test_advance_is_conditional_on_the_exact_row(profile):
         assert projection._advance(message_id, expect=exact) is True
         assert projection.status()["pending"] is None
     finally:
+        projection.close()
+
+
+def test_history_gap_found_after_the_read_fences_immediately(profile):
+    wire, start, send, core, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    original = core.next_public_projection
+    calls = {"count": 0}
+
+    def flaky(token, room_id, after):
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise CollaborationError("history_gap")
+        return original(token, room_id, after)
+
+    core.next_public_projection = flaky
+    try:
+        status = asyncio.run(projection.flush(post=False))
+        assert status["state"] == "fenced"
+        assert status["pending"] == message_id
+        assert status["cursor"] == 0
+        assert len(wire.posts) == 1
+    finally:
+        core.next_public_projection = original
         projection.close()

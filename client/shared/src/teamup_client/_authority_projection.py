@@ -353,8 +353,10 @@ class Projection:
                 self._token, self.room_id, row["cursor"]
             )
         except CollaborationError as exc:
+            # Record the reason, then let the pass classify it: a history gap
+            # fences immediately, exactly as one found before the read does.
             self._note_attempt(f"authority_{exc.code}")
-            return False
+            raise
         pending = row["pending"]
         if following is not None and pending is not None and following["message_id"] != pending:
             self._fence()
