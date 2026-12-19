@@ -542,3 +542,18 @@ def test_startup_miss_then_timer_only_hit(profile):
         asyncio.run(scenario())
     finally:
         projection.close()
+
+
+def test_advance_is_conditional_on_the_exact_row(profile):
+    wire, start, send, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    try:
+        row = projection._state()
+        stale = (row["pending"], row["operation"], "[]")
+        assert projection._advance(message_id, expect=stale) is False
+        assert projection.status()["pending"] == message_id, "a stale row is never overwritten"
+        exact = (row["pending"], row["operation"], row["attempts"])
+        assert projection._advance(message_id, expect=exact) is True
+        assert projection.status()["pending"] is None
+    finally:
+        projection.close()

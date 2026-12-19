@@ -259,7 +259,10 @@ class Projection:
         self._available = True
         return self.status()
 
-    def _advance(self, message_id: int, *, reason: str | None = None) -> None:
+    def _advance(
+        self, message_id: int, *, reason: str | None = None, expect: tuple | None = None
+    ) -> bool:
+        """Advance the cursor in one transaction, optionally only for an exact row."""
         with self._db:
             if reason is not None:
                 abandoned = reason == "owner_abandon"
@@ -272,10 +275,18 @@ class Projection:
                         reason,
                     ),
                 )
-            self._db.execute(
-                f"UPDATE projection SET cursor=?, {_ROW_RESET}",
-                (message_id,),
-            )
+            if expect is None:
+                applied = self._db.execute(
+                    f"UPDATE projection SET cursor=?, {_ROW_RESET}", (message_id,)
+                )
+            else:
+                # Compare-and-set: a concurrent change must never be overwritten.
+                applied = self._db.execute(
+                    f"UPDATE projection SET cursor=?, {_ROW_RESET} "
+                    "WHERE singleton=1 AND pending IS ? AND operation IS ? AND attempts IS ?",
+                    (message_id, *expect),
+                )
+            return applied.rowcount == 1
 
     def _fence(self) -> None:
         with self._db:
@@ -399,14 +410,11 @@ class Projection:
         if not found:
             return
         current = self._state()
-        if (
-            current["pending"] != row["pending"]
-            or current["operation"] != row["operation"]
-            or current["attempts"] != row["attempts"]
-        ):
-            # Revalidate after the awaited read; another pass owns the row now.
+        expect = (row["pending"], row["operation"], row["attempts"])
+        if (current["pending"], current["operation"], current["attempts"]) != expect:
+            # Another pass owns the row now.
             return
-        self._advance(row["pending"])
+        self._advance(row["pending"], expect=expect)
 
     async def _post(self, message_id: int, operation: str, text: str) -> None:
         digest = sha256(text.encode()).digest()
