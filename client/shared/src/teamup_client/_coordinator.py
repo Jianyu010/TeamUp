@@ -400,7 +400,12 @@ class Coordinator:
             fields.pop("client_request_id", None)
         if durable:
             result = await self._dispatch_room_command(session, method, params)
-            if result is None:
+            if result is None and method in {
+                "handoff_room_leadership",
+                "confirm_room_leadership",
+                "invite_to_room",
+                "revoke_room_invitation",
+            }:
                 raise ClientError(
                     "unsupported_capability",
                     f"The Server does not advertise the durable {method} command; upgrade the Server.",
