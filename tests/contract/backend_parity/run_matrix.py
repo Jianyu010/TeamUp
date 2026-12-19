@@ -107,6 +107,8 @@ def required_nodes(case):
 
 
 # Test infrastructure outside this folder also participates in the audit.
+WINPROC_MODULE = "tests.integration._windows_server"
+WINPROC_IMPORTS = {"ctypes", "ctypes.wintypes"}
 HARNESS_MODULES = (
     "tests._source",
     "tests._env",
@@ -181,6 +183,10 @@ ALLOWED_IMPORTS = {
 }
 
 
+# Audit the Windows helper without granting global permission to import it.
+HARNESS_MODULES += (WINPROC_MODULE,)
+
+
 # Only the standalone runtime tracer controls child process launch.
 TRACE_IMPORTS = {
     "inspect",
@@ -192,7 +198,7 @@ TRACE_IMPORTS = {
 }
 
 
-def prohibited_imports(code, *, integration=False, tracer=False):
+def prohibited_imports(code, *, integration=False, tracer=False, scoped=()):
     """Require reviewed modules, independent of symbol spelling or aliases."""
     for node in ast.walk(ast.parse(code)):
         if isinstance(node, ast.Import):
@@ -214,7 +220,7 @@ def prohibited_imports(code, *, integration=False, tracer=False):
                 continue
             if tracer and path in TRACE_IMPORTS:
                 continue
-            if path not in ALLOWED_IMPORTS:
+            if path not in ALLOWED_IMPORTS and path not in scoped:
                 yield path
 
 
@@ -265,8 +271,13 @@ def audit_sources():
             problems.add(f"{path.name} placeholder or copied twin {name}")
         integration = path in helpers and path.parent.name == "integration"
         tracer = path in {HERE / "witness.py", HERE / "test_witness.py"}
+        scoped = ()
+        if path == root / "tests/integration/_windows_server.py":
+            scoped = WINPROC_IMPORTS
+        elif path == root / "tests/integration/test_loop.py":
+            scoped = (WINPROC_MODULE,)
         for forbidden in prohibited_imports(
-            code, integration=integration, tracer=tracer
+            code, integration=integration, tracer=tracer, scoped=scoped
         ):
             problems.add(f"{path.name} unapproved import {forbidden}")
     return problems

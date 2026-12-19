@@ -1,7 +1,7 @@
 import json
 import socket
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 
 from test_codex_registration import create_workspace_escape
@@ -52,6 +52,7 @@ def test_launch_ignores_stale_endpoint_before_start(tmp_path, monkeypatch):
         assert endpoint.exists()
         return Child()
     monkeypatch.setattr("test_loop.subprocess.Popen", start)
+    monkeypatch.setattr("test_loop._windows_tree", lambda *a, **kw: nullcontext(start(*a, **kw)))
     try:
         with process("teamup_client.main", "client/shared/src", ["serve", "--config", config], tmp_path / "log") as child:
             assert not client_is_ready(endpoint, child)

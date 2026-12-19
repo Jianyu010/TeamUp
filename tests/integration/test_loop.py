@@ -80,6 +80,12 @@ def client_is_ready(path, child=None):
         return False
 
 
+def _windows_tree(*args, **kwargs):
+    from tests.integration._windows_server import process_tree
+
+    return process_tree(*args, **kwargs)
+
+
 @contextmanager
 def process(module, source, args, log, env=None, home=None):
     previous_endpoint = None
@@ -88,6 +94,29 @@ def process(module, source, args, log, env=None, home=None):
         endpoint = Path(json.loads(config.read_text(encoding="utf-8"))["socket_path"])
         previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
+        if sys.platform == "win32":
+            with _windows_tree(
+                [sys.executable, "-m", module, *map(str, args)],
+                cwd=ROOT,
+                env=minimal_env(
+                    {
+                        "PYTHONPATH": (
+                            CLIENT_PYTHONPATH if module == "teamup_client.main" else
+                            SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+                        ),
+                    } | (env or {}),
+                    home=home,
+                ),
+                stdout=output,
+                stderr=output,
+            ) as child:
+                child.previous_endpoint = previous_endpoint
+                try:
+                    yield child
+                except BaseException:
+                    sys.stderr.write(log.read_text(errors="replace"))
+                    raise
+            return
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
