@@ -339,3 +339,130 @@ def test_slack_cli_requires_the_paired_app_and_workspace():
 
     asyncio.run(case())
     assert calls == ["auth.test"]
+
+
+class HistoryWire:
+    """Serve prepared provider pages, one per read, over the real adapter."""
+
+    def __init__(self, provider, pages):
+        self.provider = provider
+        self.pages = pages
+        self.reads = 0
+
+    def handle(self, request):
+        slack = self.provider is Slack
+        path = request.url.path
+        if path == "/open-apis/auth/v3/tenant_access_token/internal":
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "tenant", "expire": 3600}
+            )
+        if path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+            )
+        rows, more = self.pages[min(self.reads, len(self.pages) - 1)]
+        self.reads += 1
+        if slack:
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": rows,
+                    "response_metadata": {"next_cursor": "next" if more else ""},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "items": rows,
+                    "page_token": "next" if more else "",
+                    "has_more": more,
+                },
+            },
+        )
+
+
+def provider_rows(provider, rows):
+    if provider is Slack:
+        return [
+            {"type": "message", "ts": ref, "text": text, "bot_id": author}
+            for ref, author, text in rows
+        ]
+    return [
+        {
+            "message_id": ref,
+            "chat_id": ROOM,
+            "sender": {"id": author},
+            "msg_type": "text",
+            "body": {"content": json.dumps({"text": text})},
+        }
+        for ref, author, text in rows
+    ]
+
+
+@pytest.mark.parametrize("provider", [Slack, Feishu], ids=["slack", "feishu"])
+def test_adapters_declare_no_ordering_evidence(tmp_path, provider):
+    wire = HistoryWire(provider, [(provider_rows(provider, [("1", "B1", "hello")]), False)])
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            room = provider(http, "secret", "workspace", ROOM)
+            page = await room.read_changes(None)
+            assert page.order == "none"
+            assert [change.ordered_at for change in page.changes] == [None]
+            mail = Mailbox(room, tmp_path / "history", "scope", ROOM, "pilot")
+            try:
+                await mail.synchronize()
+                assert mail.status()["ordering"] == "unsupported"
+            finally:
+                mail.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("provider", [Slack, Feishu], ids=["slack", "feishu"])
+def test_duplicate_reference_with_a_different_author_rolls_back_the_page(
+    tmp_path, provider
+):
+    hello = "[TeamUp other -> pilot]\nhello"
+    wire = HistoryWire(
+        provider,
+        [
+            (provider_rows(provider, [("1", "B1", hello)]), False),
+            (
+                provider_rows(
+                    provider,
+                    [("1", "B1", hello), ("1", "B2", hello), ("2", "B1", hello)],
+                ),
+                False,
+            ),
+        ],
+    )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as http:
+            mail = Mailbox(
+                provider(http, "secret", "workspace", ROOM),
+                tmp_path / "history",
+                "scope",
+                ROOM,
+                "pilot",
+            )
+            try:
+                await mail.synchronize()
+                assert [row[1] for row in mail.timeline(limit=10)] == ["1"]
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                assert refused.value.code == "duplicate_reference"
+                # The whole page rolled back and the cursor is unchanged.
+                assert [row[1] for row in mail.timeline(limit=10)] == ["1"]
+                assert mail.status()["head"] == "1"
+                refusal = mail.status()["refusal"]
+                assert refusal["code"] == "duplicate_reference"
+                assert refusal["reference"] == "1"
+            finally:
+                mail.close()
+
+    asyncio.run(case())
