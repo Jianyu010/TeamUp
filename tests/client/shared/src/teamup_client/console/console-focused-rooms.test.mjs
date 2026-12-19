@@ -1049,8 +1049,8 @@ test("invitation actions add expected_member only for native_shell and keep the 
       },
     });
     await view.api.refresh({forceSettings: true});
-    // A stale render after a session switch still carries this scope's member.
-    if (nativeShell) view.state.actor = {...leader, member_id: "changed-member"};
+    // A stale render after a session switch still carries this scope's session and member.
+    if (nativeShell) view.state.actor = peer;
     const [invRow] = view.get("focus-invite-pending-list").children;
     const revokeBtn = invRow.children.find((c) => c.textContent === "Revoke");
     await revokeBtn.click();

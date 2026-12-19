@@ -1111,13 +1111,14 @@ export function focusedRoomPanel(context) {
     const room = context.room();
     const actor = context.actor();
     if (busy || !scope || !room || !actor) return;
+    const scopeActor = scope.actor;
     const scopeMember = scope.member;
     const nativeShell = context.nativeShell?.() === true;
     await write({
       working: "Revoking invitation…",
       statusTarget: inviteStatus,
       run: () => request(invitationRevokePath,
-        invitationActionParams({room: room.id, session: actor.id}, scopeMember, nativeShell), {
+        invitationActionParams({room: room.id, session: scopeActor}, scopeMember, nativeShell), {
           body: {invitation_id: invitationId},
         }),
       done: async () => {
