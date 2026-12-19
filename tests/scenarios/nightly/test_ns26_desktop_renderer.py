@@ -334,7 +334,7 @@ def test_room_settings_choice_labels():
         drawer = html[html.index('<aside id="room-settings-drawer"'):]
         page.set_content(drawer[:drawer.index("</aside>") + len("</aside>")])
         page.add_style_tag(path=str(ASSETS / "console.css"))
-        for control in ("focus-invite-issue-token", "visibility-retention-default"):
+        for control in ("visibility-retention-indefinite", "visibility-retention-default"):
             field = page.locator(f"#{control}")
             field.evaluate("""input => {
               for (let el = input; el; el = el.parentElement) el.hidden = false;
@@ -351,7 +351,9 @@ def test_room_settings_choice_labels():
                     text.left - box.right < 16 && text.top < box.bottom &&
                     text.bottom > box.top && label.scrollWidth <= label.clientWidth;
                 }"""), (control, width)
-        token = page.get_by_role("checkbox", name="Also generate a one-time invitation token")
-        expect(token).not_to_be_checked()
-        page.get_by_text("Also generate a one-time invitation token", exact=True).click()
-        expect(token).to_be_checked()
+        direct = page.locator("#focus-invite-form")
+        expect(direct.locator('input[type="checkbox"]')).to_have_count(0)
+        expect(direct.locator("#focus-invite-member")).to_have_count(1)
+        share = page.locator("#focus-share-form")
+        expect(share.locator("#focus-share-audience")).to_have_count(1)
+        expect(share.locator("#focus-invite-member")).to_have_count(0)
