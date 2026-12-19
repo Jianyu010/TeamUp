@@ -166,7 +166,15 @@ class NativeRoom:
         return await self._inbox.read_changes(checkpoint)
 
     async def send_message(self, message):
-        return await self._sender.send_message(message)
+        try:
+            receipt = await self._sender.send_message(message)
+        except ClientError as exc:
+            # Fixture-only translation: the production Native adapter raises
+            # ClientError while the external Mailbox contract uses ProviderError.
+            raise ProviderError(exc.code) from None
+        # Give the external Mailbox a canonical text receipt; it stores text
+        # unchanged and production Native never goes through the Mailbox.
+        return json.dumps(receipt, sort_keys=True, separators=(",", ":"))
 
 
 @asynccontextmanager
@@ -661,7 +669,7 @@ async def check_disconnect(provider):
                 )
                 try:
                     native = provider == "native"
-                    with pytest.raises(ClientError if native else ProviderError) as failed:
+                    with pytest.raises(ProviderError) as failed:
                         await mail.send(PEER, TEXT, request_id)
                     # Proven non-transmission is not_sent everywhere; a lost reply is
                     # outcome_unknown everywhere. Native uses the same vocabulary.
@@ -680,7 +688,13 @@ async def check_disconnect(provider):
                         # carries the same client request id and posts once.
                         receipt = await mail.send(PEER, TEXT, request_id)
                         if native:
-                            assert receipt == {"message_id": {"message_id": 42}}
+                            assert receipt == {
+                                "message_id": json.dumps(
+                                    {"message_id": 42},
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                )
+                            }
                         else:
                             assert receipt == {"message_id": "42"}
                         assert len(wire.attempts) == 2
@@ -1105,7 +1119,7 @@ async def check_revoked(provider):
                 )
                 try:
                     native = provider == "native"
-                    with pytest.raises(ClientError if native else ProviderError) as failed:
+                    with pytest.raises(ProviderError) as failed:
                         await mail.send(PEER, TEXT, REQUEST)
                     # Native maps a rejected member credential to not_registered;
                     # the group adapters map a revoked app to access_denied.

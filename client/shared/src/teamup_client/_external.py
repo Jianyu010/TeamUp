@@ -1,7 +1,6 @@
 """Durable room history and delivery for one preconfigured external conversation."""
 
 import asyncio
-import json
 import re
 import sqlite3
 from hashlib import sha256
@@ -11,7 +10,6 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, uuid5
 
 from .communication import Change, HistoryRoom, ProviderError, TextMessage
-from .ipc import ClientError
 
 _LABEL = r"[A-Za-z0-9_-]{1,32}"
 _TARGETS = rf"(?:\*|{_LABEL}(?:,{_LABEL}){{0,15}})"
@@ -77,9 +75,6 @@ class Mailbox:
             CREATE TABLE IF NOT EXISTS outgoing (
                 request TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT
             );
-            CREATE TABLE IF NOT EXISTS outgoing_format (
-                request TEXT PRIMARY KEY, format TEXT NOT NULL CHECK(format IN ('text','json'))
-            );
             CREATE TABLE IF NOT EXISTS incoming (
                 seq INTEGER PRIMARY KEY, ref TEXT UNIQUE, author TEXT, label TEXT, body TEXT
             );
@@ -118,17 +113,6 @@ class Mailbox:
         }:
             self.db.execute("ALTER TABLE timeline ADD COLUMN digest TEXT")
             self.db.commit()
-        # Rows written before receipt_format existed were decoded by prefix
-        # sniffing; migrate them atomically into the separate format table so a
-        # crash can never leave a JSON receipt reading as plain text.
-        with self.db:
-            self.db.execute(
-                """
-                INSERT OR IGNORE INTO outgoing_format (request, format)
-                SELECT request, 'json' FROM outgoing
-                WHERE receipt IS NOT NULL AND substr(receipt, 1, 1) IN ('{', '[')
-                """
-            )
 
     def close(self) -> None:
         self.db.close()
@@ -157,7 +141,7 @@ class Mailbox:
         await self.provider.authorize()
         with self.db:
             inserted = self.db.execute(
-                "INSERT OR IGNORE INTO outgoing (request, digest, receipt) VALUES(?,?,NULL)", (key, digest)
+                "INSERT OR IGNORE INTO outgoing VALUES(?,?,NULL)", (key, digest)
             )
             if not inserted.rowcount:
                 previous, receipt = self.db.execute(
@@ -167,22 +151,14 @@ class Mailbox:
                     raise ProviderError("conflict")
                 if receipt is None:
                     raise ProviderError("outcome_unknown")
-                row = self.db.execute(
-                    "SELECT format FROM outgoing_format WHERE request=?", (key,)
-                ).fetchone()
-                receipt_format = row[0] if row is not None else "text"
-                return {
-                    "message_id": (
-                        json.loads(receipt) if receipt_format == "json" else receipt
-                    )
-                }
+                return {"message_id": receipt}
         try:
             receipt = await self.provider.send_message(
                 TextMessage(self.room, key, wire)
             )
         except (ValueError, TypeError):
             raise ProviderError("outcome_unknown") from None
-        except (ProviderError, ClientError) as exc:
+        except ProviderError as exc:
             if exc.code in (
                 "access_denied",
                 "rate_limited",
@@ -192,22 +168,9 @@ class Mailbox:
                 with self.db:
                     self.db.execute("DELETE FROM outgoing WHERE request=?", (key,))
             raise
-        receipt_format = "text" if isinstance(receipt, str) else "json"
-        stored = (
-            receipt
-            if isinstance(receipt, str)
-            else json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        )
         with self.db:
             self.db.execute(
-                "UPDATE outgoing SET receipt=? WHERE request=?", (stored, key)
-            )
-            self.db.execute(
-                """
-                INSERT INTO outgoing_format (request, format) VALUES (?, ?)
-                ON CONFLICT(request) DO UPDATE SET format=excluded.format
-                """,
-                (key, receipt_format),
+                "UPDATE outgoing SET receipt=? WHERE request=?", (receipt, key)
             )
         return {"message_id": receipt}
 
