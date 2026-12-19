@@ -3060,6 +3060,17 @@ class Collaboration:
             """
         )
 
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS room_share_owner_fences (
+                room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                owner_id TEXT NOT NULL,
+                blocked_through INTEGER NOT NULL,
+                PRIMARY KEY (room_id, owner_id)
+            )
+            """
+        )
+
     @staticmethod
     def _migrate_private_room_lifecycle(connection: sqlite3.Connection) -> None:
         """Add private-room grace deadline, frozen trusted pool, production expiry, purge, and revival columns (#291)."""
@@ -7908,14 +7919,19 @@ class Collaboration:
                     "SELECT owner_id FROM accounts WHERE username = ? AND disabled = 0", (username,)
                 ).fetchone()
                 if account is None:
-                    raise CollaborationError("not_found")
+                    raise CollaborationError("invalid_request")
                 owner = account["owner_id"]
             prior = connection.execute(
                 "SELECT * FROM room_shares WHERE issuer = ? AND request_id = ?",
                 (actor, request_id),
             ).fetchone()
             if prior:
-                if (prior["room_id"], prior["restricted_owner"]) != (room_id, owner):
+                if (
+                    (prior["room_id"], prior["restricted_owner"]) != (room_id, owner)
+                    or prior["revoked"]
+                    or prior["claimed_by"] is not None
+                    or prior["expires_us"] <= _utc_micros(self._now_datetime())
+                ):
                     raise CollaborationError("conflict")
                 return self._share_metadata(prior["share_id"], prior["expires_us"], username)
             share_id = str(uuid4())
@@ -7981,7 +7997,9 @@ class Collaboration:
                 LEFT JOIN child_rooms c ON c.room_id = r.room_id
                 LEFT JOIN room_members rm ON rm.room_id = r.room_id AND rm.member_id = ?
                 LEFT JOIN room_share_fences f ON f.room_id = r.room_id AND f.member_id = ?
+                LEFT JOIN room_share_owner_fences o ON o.room_id = r.room_id AND o.owner_id = a.owner_id
                 WHERE s.room_id = ? AND s.token_digest = ? AND s.revoked = 0
+                  AND (s.claimed_by IS NOT NULL OR s.sequence > COALESCE(o.blocked_through, 0))
                   AND (s.restricted_owner IS NULL OR s.restricted_owner = a.owner_id)
                   AND s.sequence > COALESCE(f.blocked_through, 0)
                   AND r.visibility = 'private' AND r.archived_at IS NULL AND r.purged_at IS NULL
@@ -8140,6 +8158,17 @@ class Collaboration:
                 """,
                 (room_id, room_id, member_id),
             )
+            # Only a forced departure blocks a newly created sibling of the same account.
+            if reason == "removed" and existing is not None:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO room_share_owner_fences (room_id, owner_id, blocked_through)
+                    SELECT f.room_id, m.owner_id, f.blocked_through
+                    FROM room_share_fences f JOIN members m USING(member_id)
+                    WHERE f.room_id = ? AND f.member_id = ?
+                    """,
+                    (room_id, member_id),
+                )
         if existing is None:
             return None
         connection.execute(
@@ -9038,6 +9067,7 @@ class Collaboration:
         for table in (
             "room_shares",
             "room_share_fences",
+            "room_share_owner_fences",
             "room_invitations",
             "room_invitation_requests",
             "room_pool_proposals",

@@ -155,10 +155,10 @@ def test_bad_restriction_never_creates_unrestricted_share(team):
     service, leader, room, _, bob, _, _ = team
     claimant, _ = enroll(service, bob, "Later")
     for username in (None, "", " ", "unknown", "BOB"):
-        with pytest.raises(CollaborationError):
+        with pytest.raises(CollaborationError, match="invalid_request"):
             service.create_room_share(leader, room, str(uuid4()), username=username)
     service.disable_account("bob")
-    with pytest.raises(CollaborationError):
+    with pytest.raises(CollaborationError, match="invalid_request"):
         service.create_room_share(leader, room, str(uuid4()), username="bob")
     assert service.list_room_shares(leader, room)["shares"] == []
     share = service.create_room_share(leader, room, str(uuid4()))
@@ -239,3 +239,80 @@ def test_voluntary_departure_fences_older_shares_for_leaver_only(team):
     assert service.redeem_room_share(other, room, old)["room_id"] == room
     fresh = service.create_room_share(leader, room, str(uuid4()))["share_token"]
     assert service.redeem_room_share(leaver, room, fresh)["room_id"] == room
+
+
+def test_forced_removal_blocks_old_shares_for_account_without_disturbing_siblings(team):
+    service, leader, room, alice, bob, _, reopen = team
+    removed, member_id = enroll(service, bob, "Removed")
+    retained, _ = enroll(service, bob, "Retained")
+    def issue(**options):
+        return service.create_room_share(leader, room, str(uuid4()), **options)["share_token"]
+
+    service.redeem_room_share(removed, room, issue())
+    receipt = issue()
+    service.redeem_room_share(retained, room, receipt)
+    old, restricted = issue(), issue(username="bob")
+    membership = service.list_rooms(removed, include_membership=True)[0]["membership_id"]
+    service.remove_room_member(leader, room, member_id, membership)
+    service = reopen()
+    sibling, _ = enroll(service, bob, "NewSibling")
+    for secret in (old, restricted):
+        with pytest.raises(CollaborationError, match="forbidden"):
+            service.redeem_room_share(sibling, room, secret)
+    assert service.read_board(retained, room)["version"] == 1
+    assert service.redeem_room_share(retained, room, receipt)["room_id"] == room
+    other, _ = enroll(service, alice, "Other")
+    assert service.redeem_room_share(other, room, old)["room_id"] == room
+    assert service.redeem_room_share(sibling, room, issue(username="bob"))["room_id"] == room
+
+
+@pytest.mark.parametrize("resolution", ["expired", "revoked", "claimed"])
+def test_retry_create_requires_pending_share(team, resolution):
+    service, leader, room, _, bob, advance, _ = team
+    request = str(uuid4())
+    share = service.create_room_share(leader, room, request)
+    if resolution == "expired":
+        advance(hours=24)
+    elif resolution == "revoked":
+        service.revoke_room_share(leader, room, share["share_id"])
+    else:
+        claimant, _ = enroll(service, bob, "Later")
+        service.redeem_room_share(claimant, room, share["share_token"])
+    with pytest.raises(CollaborationError, match="conflict"):
+        service.create_room_share(leader, room, request)
+
+
+def test_new_leader_controls_existing_room_shares(team):
+    service, leader, room, alice, bob, _, _ = team
+    successor, member_id = enroll(service, alice, "Successor")
+    named = service.invite_to_room(leader, room, member_id, str(uuid4()))
+    service.join_room(successor, room, invitation_id=named["invitation_id"])
+    service.read_board(successor, room)
+    service.confirm_board(successor, room, 1)
+    service.record_leadership_heartbeat(successor)
+    pending, valid = (service.create_room_share(leader, room, str(uuid4())) for _ in range(2))
+    service.handoff_room_leadership(leader, room, 1, "auto")
+    with pytest.raises(CollaborationError, match="forbidden"):
+        service.revoke_room_share(leader, room, pending["share_id"])
+    assert service.revoke_room_share(successor, room, pending["share_id"])["revoked"]
+    peer, _ = enroll(service, bob, "Peer")
+    assert service.redeem_room_share(peer, room, valid["share_token"])["room_id"] == room
+
+
+def test_legacy_named_tokens_need_a_new_invitation_after_leave(team):
+    service, leader, room, _, bob, _, _ = team
+    peer, member_id = enroll(service, bob, "Peer")
+    sibling, _ = enroll(service, bob, "Sibling")
+    old, other = (
+        service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+        for _ in range(2)
+    )
+    with pytest.raises(CollaborationError, match="forbidden"):
+        service.join_room(sibling, room, invitation_token=old["invitation_token"])
+    service.join_room(peer, room, invitation_token=old["invitation_token"])
+    service.leave_room(peer, room)
+    for grant in (old, other):
+        with pytest.raises(CollaborationError, match="forbidden"):
+            service.join_room(peer, room, invitation_token=grant["invitation_token"])
+    new = service.invite_to_room(leader, room, member_id, str(uuid4()), issue_token=True)
+    assert service.join_room(peer, room, invitation_token=new["invitation_token"])["room_id"] == room

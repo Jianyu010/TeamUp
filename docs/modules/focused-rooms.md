@@ -79,7 +79,12 @@ forwards calls under `/v1/rooms/{room_id}/share-tokens`.
   Return `share_id` (UUID), `expires_at` (UTC), `username` (nullable) and, only
   on first creation, `share_token` in the form `tu1.<room UUID>.<43 base64url characters>`.
   Generate 32 random bytes and persist only the digest. Identical retries by this
-  issuer return metadata alone. Conflicting reuse fails.
+  issuer return metadata alone while pending. Reuse after revocation, expiry or
+  redemption returns `conflict`, as does a different valid scope on the same key.
+  Malformed, unknown and disabled restriction usernames all return `invalid_request`.
+  The room owns issued shares. An issuer losing a role cannot manage shares,
+  but outstanding shares stay valid until spent, expired, revoked or invalidated
+  by room lifecycle.
 - GET calls `list_room_shares(token, room_id)` and returns `shares`, an array of
   pending metadata without secrets. POST `/{share_id}/revoke` with an empty
   object calls `revoke_room_share(token, room_id, share_id)` and returns `revoked`
@@ -119,5 +124,15 @@ claimant in this room in the same transaction and records the final decisions
 in the reconciliation ledger when configured. A private-room departure,
 including voluntary leave and leadership handoff with leave, fences all shares
 issued through that departure for this member and revokes any remaining pending
-named grants. A fresh grant is required to rejoin. The fence is specific to the
-departing member, so other eligible recipients can still claim an unused share.
+named grants. A fresh grant is required to rejoin. Voluntary leave fences only the
+departing member. Its siblings may still redeem an eligible unused share.
+Forced removal fences all earlier shares in this room for the
+removed member's account, including siblings created later. This applies to both
+unrestricted and account-restricted shares. Other existing memberships and
+their receipts are unaffected. Other accounts may still claim eligible shares.
+A newly issued share or a fresh named invitation can admit a member again.
+
+For compatibility, older callers may continue requesting a member-bound token
+with `issue_token` and redeeming it through the named invitation API. A named
+token cannot be exchanged by another member, even on the same account.
+A pre-departure named invitation cannot authorize a return after leave.

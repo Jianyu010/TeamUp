@@ -130,6 +130,7 @@ def test_schema_room_dependencies_are_covered_by_purge(tmp_path: Path) -> None:
         "room_invitation_requests",
         "room_shares",
         "room_share_fences",
+        "room_share_owner_fences",
         "room_pool_proposals",
         "room_trusted_pool",
         "room_leadership",
