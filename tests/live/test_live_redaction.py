@@ -566,7 +566,11 @@ def test_the_forged_replay_cell_claims_no_send_and_says_why(monkeypatch):
         sends = sum(1 for path in calls if path.endswith("/chat.postMessage"))
         auths = sum(1 for path in calls if path.endswith("/auth.test"))
         assert sends == state.recorder.count("send")
-        assert auths >= 2
+        # Each chat.invoke builds a fresh provider and authorizes once, so the
+        # count is one per invoke and is deterministic for this canned flow:
+        # two in the cell (_identity_and_replay), one for this test's own
+        # send, and one for the forged replay. Pinned exactly, not ">=".
+        assert auths == 4
         record = EvidenceWriter(_HERE).build(machine_record(state))
         assert record["provider_calls"]["send_calls"] == sends
         assert record["provider_calls"]["auth_calls"] == auths
