@@ -26,7 +26,7 @@ class SSHFixture:
             subprocess.run(
                 ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
                 check=True,
-                env=clean_env(),
+                env=clean_env(real_home=True),
                 timeout=15,
             )
         authorized_keys = root / "authorized_keys"

@@ -13,6 +13,7 @@ This protocol applies to all developers and agents. See [AGENTS.md](../../AGENTS
 - Put the cross-platform Client runtime and static console assets in `client/shared/`. Put harness adapters in `client/shared/harnesses/`, including OS-specific discovery and helpers for each harness. TeamUp launchers and installers belong to their respective platform directories, including `client/windows-wsl/` for the WSL-dependent Windows client.
 - Put tests and test-only assets in the repository's top-level `tests/` directory. For tests of a single component, mirror the source tree. For example, `client/macos/desktop/` maps to `tests/client/macos/desktop/`, and `server/src/teamup_server/` maps to `tests/server/src/teamup_server/`.
 - Organize cross-component integration, system, contract, installation, and scenario tests by suite under `tests/`.
+- Start every test process with the explicit, minimal environment built by `tests/_env.py`: an allowlist of the ambient environment plus explicit extras, with an isolated `HOME` unless a fixture names the real one. Never pass the ambient environment to a process. Write every test Client configuration through the same module, which disables the discoverable harness drivers and asserts the driver kinds the Client constructs, so that no fixture reaches a live harness destination. `tests/contract/test_fixture_isolation.py` and the source check in `tests/test_boundaries.py` enforce both rules.
 
 ## Verification and status
 

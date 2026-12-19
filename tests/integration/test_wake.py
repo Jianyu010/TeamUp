@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import secrets
 import sqlite3
 import subprocess
@@ -23,6 +22,7 @@ from test_loop import (
     wait_for,
 )
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -81,7 +81,7 @@ class InstallDeveloper(Developer):
         result = subprocess.run(
             [sys.executable, "-m", "teamup_client.main", *args],
             cwd=ROOT,
-            env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
             capture_output=True,
             text=True,
             check=False,

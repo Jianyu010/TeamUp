@@ -231,6 +231,7 @@ async def designated_client(
         upstream = LocalAuthorityUpstream(
             installation.core, secure_private=config.secure_private, projection=projection,
         )
+        await upstream.start_reconciliation()
         async with AsyncExitStack() as resources:
             resources.push_async_callback(upstream.close)
             desktop = await resources.enter_async_context(desktop_console(str(root)))
