@@ -84,9 +84,9 @@ These are two separate mechanisms that complement each other, on every backend:
 | Secret | None: the member accepts as itself | A single-use token, returned only to its issuer, who delivers it by any outside channel |
 | Outcome | Accepted, declined or revoked | Redeemed once, then spent; or revoked |
 
-A share token has nothing to do with invitations or identities: it is a one-time right to join one room. On Native this is `room_shares` (#426). The old `invite_to_room(issue_token=True)` mixes the two mechanisms and is retired once share tokens land.
+A share token has nothing to do with invitations or identities: it is a one-time right to join one **private** room. Public rooms are open to join, so they have no shares. The token has at least 128 bits of entropy (32 random bytes), so its posted hash cannot be brute-forced. On Native this is `room_shares` (#426). The old `invite_to_room(issue_token=True)` mixes the two mechanisms and is retired once share tokens land.
 
-On providers, the **issuer's Client** generates the token, never the fold. `create_share` carries only `hash(token)`, plus the optional account restriction. `redeem_share` carries the token itself. Every replica checks the hash, that the share is unspent and unrevoked, and the redeemer's authenticated account if one was named. The first valid redemption in backend order wins. Revealing the token at redemption is harmless, because that same operation spends it. In a private room the redeemer is not yet a channel member, so it redeems through the room's public entry point (a direct message to the issuer's bot), and a member with add rights completes the provider-level add after the fold accepts the redemption.
+On providers, the **issuer's Client** generates the token, never the fold, and `create_share` carries only `hash(token)` plus the optional account restriction. The redeemer is not yet in the private channel, so redemption is **mediated**. The redeemer sends the token to the issuer's bot by direct message. A mediator, which is the issuer or any member with add rights and must be online, checks the token against the hash and the direct message's authenticated sender against any account restriction. It then posts `redeem_share {share_id, redeemer_account}` in the room channel as its own operation. Replicas fold that in channel order: the first redemption of a share wins, and later ones are rejected. Replicas trust the mediator's account attestation, just as they trust the member who performs the provider-level add, which the mediator then does. The channel never holds the token, only its hash and the audited redemption.
 
 ### Operation set (v1)
 
@@ -177,7 +177,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Missing row: a replica that joins after an applied row was deleted marks that author `incomplete` at the author's next operation. A bogus `prev` freezes neither the room nor other actors.
 - Thread reply: an envelope posted as a thread reply is ignored by every replica.
 - Invite: a fold-applied invite yields an identical state digest on two replicas and no bearer token.
-- Share: a token restricted to account A is refused for account B; two concurrent redemptions give exactly one winner on every replica; a redeemed or revoked share cannot be redeemed again; history contains only the hash until redemption.
+- Share: a token restricted to account A is refused for account B; two concurrent redemptions give exactly one winner on every replica; a redeemed or revoked share cannot be redeemed again; history never contains the token. Two mediated redemptions of one share, by different mediators, give one winner in channel order.
 - Version: a room pinned at v1 refuses a v2 row the same way on every replica.
 - Rejection then valid row: a forbidden row followed by a valid board change, replayed cold and warm, ends in the same state.
 - Edited removal: an edited `remove_member` row makes the room `diverged` on warm and cold replicas alike.
