@@ -248,6 +248,8 @@ def test_a_credential_that_matches_no_shape_is_redacted_by_value(caplog):
     }
     configuration(environ)
     try:
+        assert secret not in repr(REDACTOR)
+        assert secret not in str(REDACTOR)
         payload = sample_record()
         payload["probe"] = f"echoed {secret}"
         payload["nested"] = {"chat": [secret]}
