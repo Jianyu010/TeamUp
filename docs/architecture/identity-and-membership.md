@@ -59,7 +59,7 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 - The idempotency key is `(room, account, member_key, op_id)`. The same key with the same payload returns the original receipt. The same key with a different payload is `idempotency_conflict`. A different account or member never sees another actor's receipt. `authority.Command.actor` is `account:member_key`.
 - The encoded envelope is checked against the strictest provider message limit before posting. If it is too large, the Client returns `too_large` and posts nothing. A row that fails to parse is never an operation, and no submitter is ever waiting on one.
 - `prev` is the `op_id` of the **same actor's** previous operation, or null for its first. Each actor submits one operation at a time. A replica that meets a `prev` it has not folded for that actor marks **only that actor** `incomplete`: that actor's later operations are held, and every other actor keeps folding. A forged `prev` therefore hurts only the forger. `prev` is a hint for detecting loss, never proof of completeness. It names the full scoped key, so another actor reusing the bare UUID cannot mask it, and it is frozen on retry.
-- **Immutable history is a provider requirement.** A fold room is supported only in a channel where members cannot delete messages: the Slack workspace's message-deletion setting is restricted to admins, and on Feishu the recall window is checked. The live run verifies this, and the provider contract records it. An admin who deletes an applied row anyway breaks the room, and the remedy is a new room. This is stated as a contract limit, not a guarantee.
+- **Immutable history is a provider requirement.** A fold room is supported only where members can neither delete nor edit messages: on Slack, the workspace's message deletion and message editing settings are restricted to admins (editing set to never); on Feishu, recall and edit are checked and disabled. Otherwise `create_room` is refused. The live run verifies this, and the provider contract records it. An admin who deletes an applied row anyway breaks the room, and the remedy is a new room. This is stated as a contract limit, not a guarantee.
 - Only top-level rows are operations. Thread replies are not, because Slack `conversations.history` omits them.
 
 ### The fold
@@ -105,7 +105,7 @@ Test: an earlier-sorting competing CAS is inserted after an apparently complete 
 
 - **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id` **and the row is final** (Finality), at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
 - **Gap.** If history has a gap (a `history_gap` or a reordered page), the Client stops folding at the last contiguous row and refuses new writes with `catching_up` until the gap closes. The existing ordering tests (`slack_ts_last_digit`, `head_on_second_page`, `late_row`, `reordered_history`) become authorization tests.
-- **Edits.** Clients never edit operation rows. The provider's edited flag is visible to every replica, warm or cold, so an edited operation row puts **the room** in `diverged` on all of them alike: reads continue, writes are refused, and the owner notice names the editing account. A single-actor freeze would let warm and cold replicas disagree on shared state, such as a removal. Consistency wins over availability. The cost, that any member can stop a room by editing an operation, is attributable, and the remedy is a new room.
+- **Edits.** Clients never edit operation rows. Edit metadata is checked **before** parsing: from genesis on, any edited top-level row puts **the room** in `diverged`, because its original may have been an operation. That includes one whose body no longer parses. The provider's edited flag is visible to every replica, warm or cold, so they all agree: reads continue, writes are refused, and the owner notice names the editing account. A single-actor freeze would let warm and cold replicas disagree on shared state, such as a removal. Consistency wins over availability. Because members cannot edit (above), only an admin can trigger this. The remedy is a new room.
 - **Deletion of an applied operation row.** A Client that has applied a row that later disappears marks the room `diverged`: reads continue, writes are refused, and the owner is told. There is no re-anchor in v1. Recovery is a new room. No silent re-fold.
 - **Bootstrap.** A fold starts from the room's genesis, its earliest **operation** row, which must be `create_room`. Ordinary chat before it is ignored. If the earliest readable operation is not `create_room`, because of retention, history visibility or paging limits, the room is `incomplete` for that Client: read-only, writes refused. v1 requires providers configured so that members can read the full history. Checkpoints are out of scope.
 
@@ -150,7 +150,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Two Clients race the same CAS (handoff and board publish): exactly one wins, and both report the same receipt.
 - A Client offline across a handoff rejoins, folds and converges to the same epoch.
 - An operation whose envelope names a member of another account is rejected by the fold.
-- An edited operation row marks its author `incomplete` on warm and cold replicas alike. Other actors keep folding.
+- An edited row whose envelope was erased entirely puts the room in `diverged` on warm and cold replicas alike. Both refuse the next write by a different actor.
 - A history gap leads to `catching_up`, writes are refused, and once the gap closes the room converges.
 - A revoked account cannot read a private room: the backend refuses, and the fold rejects its later operations.
 - Same account, two sessions, only session A invited: on Native, B is refused. On Slack, a cooperative Client refuses B; this is a policy test, not security evidence.
@@ -198,7 +198,7 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | Sonnet | Time rules and the `:11664` wall clock | Accepted |
 | Sonnet | Thread replies, canonical account, monotonic clock, ID counter, size, DMs, bot unit | Accepted |
 
-| Sonnet (msg-64182/64183) | Drift check freezes public rooms; a forged `prev` freezes a room; edit rules contradict | Accepted: drift check for private rooms only; `prev` per actor, with `incomplete` scoped to that actor; edits attributed to their author, the same on warm and cold replicas |
+| Sonnet (msg-64182/64183) | Drift check freezes public rooms; a forged `prev` freezes a room; edit rules contradict | Accepted: drift check for private rooms only; `prev` per actor, with `incomplete` scoped to that actor; edit rule superseded by Junfei's row below |
 
 | LH-lead121901 (msg-64187) | Receipt vs finality; idle room | Accepted: receipts only when final; finality from a read made `settle` after the row, so no newer row is needed |
 | LH-lead121901 | `settle` is not proof; dependent writes | Accepted: stated as a measured provider assumption; all writes refused while any row is non-final |
@@ -215,5 +215,7 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | Junfei | Version skew | Accepted: the version is pinned at genesis; upgrade means a new room |
 | Junfei | Idempotency domain in the ledger | Accepted: one key, with kind, args and prev in the compared payload |
 | Junfei | `ReplicaLedger` needs signed receipts | Accepted: only storage primitives are reused; `ReplicaLedger` stays Native-only |
+
+| Sonnet (msg-64201), Junfei (msg-64203) | Room-wide `diverged` on edit is a DoS under open join; an erased envelope evades classification | Accepted: editing is disabled by provider configuration like deletion; edit metadata is checked before parsing, so any edited row after genesis makes the room `diverged` |
 
 The go-ahead decision is recorded here when the review closes.
