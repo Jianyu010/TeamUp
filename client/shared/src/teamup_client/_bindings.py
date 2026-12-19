@@ -1084,7 +1084,9 @@ class BindingManager:
         """Re-read the DSH state configuration the connect writer owns."""
         if kind != "dsh" or self._dsh_connect is None:
             return
-        self._dsh_state = self._dsh_connect()
+        read, value = self._dsh_connect()
+        if read:
+            self._dsh_state = value
 
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)

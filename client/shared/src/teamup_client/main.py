@@ -111,15 +111,16 @@ def _dsh_connect_hook(path, socket_path):
         try:
             config, data, contents = read_locked_profile(path, socket_path)
         except ConfigError:
-            return None
+            # A transient read failure keeps the last known value.
+            return False, None
         if config.dsh_state is not None:
             if config.dsh_state == "" and config.dsh_state_pinned is not None:
                 write_dsh_pin(path, data, contents, pinned=None, migrated=True)
-            return config.dsh_state
+            return True, config.dsh_state
         resolved = default_dsh_state()
         if resolved and resolved != config.dsh_state_pinned:
             write_dsh_pin(path, data, contents, pinned=resolved, migrated=True)
-        return None
+        return True, None
 
     return hook
 

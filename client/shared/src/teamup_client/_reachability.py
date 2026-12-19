@@ -130,7 +130,7 @@ def with_polling(report: dict, polling: bool) -> dict:
 
 DSH_BLOCKER_ACTIONS = {
     "driver_unavailable": (
-        "Reconnect the binding or set dsh_state in the profile configuration."
+        "Reconnect the binding, then restart the Client."
     ),
     "driver_disabled": (
         "The DSH driver is disabled by an empty dsh_state; set a state path to enable it."

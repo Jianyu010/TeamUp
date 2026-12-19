@@ -1,6 +1,7 @@
 """Pinned DSH wake state: one-time migration, precedence and write safety."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -80,7 +81,7 @@ def test_connect_hook_pins_clears_and_keeps_explicit(tmp_path, monkeypatch):
     monkeypatch.setattr("teamup_client.main.default_dsh_state", lambda: "/tmp/bridge.json")
     hook = _dsh_connect_hook(path, Path(tmp_path) / "teamup.sock")
 
-    assert hook() is None
+    assert hook() == (True, None)
     saved = json.loads(path.read_text())
     assert saved["dsh_state_pinned"] == "/tmp/bridge.json"
     assert saved["dsh_pin_migrated"] is True
@@ -88,13 +89,13 @@ def test_connect_hook_pins_clears_and_keeps_explicit(tmp_path, monkeypatch):
     data = json.loads(path.read_text())
     data["dsh_state"] = ""
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    assert hook() == ""
+    assert hook() == (True, "")
     assert "dsh_state_pinned" not in json.loads(path.read_text())
 
     data = json.loads(path.read_text())
     data["dsh_state"] = "/tmp/explicit.json"
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    assert hook() == "/tmp/explicit.json"
+    assert hook() == (True, "/tmp/explicit.json")
 
 
 def test_state_reader_reflects_a_hand_edit_without_a_restart(tmp_path):
@@ -112,3 +113,40 @@ def test_state_reader_reflects_a_hand_edit_without_a_restart(tmp_path):
     data["dsh_state"] = "/tmp/explicit.json"
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     assert read() == "/tmp/explicit.json"
+
+
+def _state(path: Path, port: int = 9) -> str:
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "lifecycleStatus": "running",
+                "pid": os.getpid(),
+                "port": port,
+                "url": f"http://127.0.0.1:{port}/wake",
+                "token": "t" * 40,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def test_reconnect_pins_but_the_running_driver_stays_absent_until_restart(tmp_path, monkeypatch):
+    from teamup_client.main import _dsh_connect_hook
+    from teamup_harnesses import drivers
+
+    state = _state(tmp_path / "teamup-wake.state.json")
+    path = profile(tmp_path)
+    monkeypatch.setattr("teamup_client.main.default_dsh_state", lambda: state)
+    hook = _dsh_connect_hook(path, Path(tmp_path) / "teamup.sock")
+
+    running = drivers((), dsh_state="")
+    assert "dsh" not in running
+
+    assert hook() == (True, None)
+    assert json.loads(path.read_text())["dsh_state_pinned"] == state
+    assert "dsh" not in running, "a reconnect writes the pin but does not retarget the running driver"
+
+    restarted = drivers((), dsh_state=state)
+    assert "dsh" in restarted, "a restart builds the driver from the pinned path"
