@@ -183,3 +183,28 @@ def test_leave_requires_current_membership_and_does_not_accept_arbitrary_fields(
         assert (await local.request("GET", "/rooms", OTHER))["rooms"] == []
 
     asyncio.run(run())
+
+
+def test_share_routes_fail_before_core_without_private_path(authority, monkeypatch):
+    local = LocalAuthorityUpstream(authority, secure_private=False)
+    room, share = str(uuid4()), str(uuid4())
+    base = f"/rooms/{room}/share-tokens"
+
+    def forbidden_call(*args, **kwargs):
+        pytest.fail("private operation reached core")
+
+    for method in ("create_room_share", "list_room_shares", "redeem_room_share", "revoke_room_share"):
+        monkeypatch.setattr(authority, method, forbidden_call)
+
+    async def run():
+        for method, suffix, body in (
+            ("GET", "", {}),
+            ("POST", "", {"client_request_id": str(uuid4())}),
+            ("POST", "/redeem", {"share_token": f"tu1.{room}." + "a" * 43}),
+            ("POST", f"/{share}/revoke", {}),
+        ):
+            with check_error("private_transport_unavailable"):
+                await local.request(method, base + suffix, TOKEN, body=body)
+        await local.close()
+
+    asyncio.run(run())

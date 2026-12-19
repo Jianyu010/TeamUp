@@ -237,3 +237,34 @@ def test_workspace_renewal_requires_matching_secret(tmp_path):
         assert exc.value.code == "unauthorized"
 
     asyncio.run(exercise())
+
+
+def test_share_failure_never_echoes_secret_or_flushes_projection(deployment, monkeypatch):
+    authority, account = deployment
+    token, _ = asyncio.run(enroll(LocalAuthorityUpstream(authority), account, "Issuer"))
+    room = authority.create_room(token, "Private", None, None, visibility="private")["room_id"]
+    share = authority.create_room_share(token, room, str(uuid4()))["share_token"]
+
+    class Projection:
+        room_id = room
+
+        async def flush(self):
+            pytest.fail("share triggered public projection")
+
+    def failure(actor, room_id, share_token):
+        raise OSError(share_token)
+
+    monkeypatch.setattr(authority, "redeem_room_share", failure)
+
+    async def run():
+        local = LocalAuthorityUpstream(authority, projection=Projection())
+        base = f"/rooms/{room}/share-tokens"
+        result = await local.request("POST", base, token, body={"client_request_id": str(uuid4())})
+        await local.request("POST", f"{base}/{result['share_id']}/revoke", token)
+        with pytest.raises(ClientError) as rejected:
+            await local.request("POST", base + "/redeem", token, body={"share_token": share})
+        assert rejected.value.code == "unavailable"
+        assert share not in str(rejected.value)
+        await local.close()
+
+    asyncio.run(run())

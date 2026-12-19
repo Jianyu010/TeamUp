@@ -126,7 +126,7 @@ including voluntary leave and leadership handoff with leave, fences all shares
 issued through that departure for this member and revokes any remaining pending
 named grants. A fresh grant is required to rejoin. Voluntary leave fences only the
 departing member. Its siblings may still redeem an eligible unused share.
-Forced removal fences all earlier shares in this room for the
+Forced removal of a currently joined member fences all earlier shares in this room for the
 removed member's account, including siblings created later. This applies to both
 unrestricted and account-restricted shares. Other existing memberships and
 their receipts are unaffected. Other accounts may still claim eligible shares.

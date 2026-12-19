@@ -101,3 +101,13 @@ Paths below are relative to `tests/contract/backend_parity/`. These are required
 | feishu | private_denied | `test_release_private_denied.py::test_v1[feishu-private_denied]` | `test_release_private_denied.py::test_negative[feishu-private_denied]` |
 | feishu | migration | `test_release_migration.py::test_v1[feishu-migration]` | `test_release_migration.py::test_negative[feishu-migration]` |
 | feishu | crash_recovery | `test_release_crash_recovery.py::test_v1[feishu-crash_recovery]` | `test_release_crash_recovery.py::test_negative[feishu-crash_recovery]` |
+
+For private-room shares, `private_denied` checks all four Console requests with
+the private path disabled. The designated `secure_private` positive node must
+also witness all four core methods, a revoke versus claim race and the account
+fence after removal. These requests must leave the public provider trace unchanged.
+
+When private operations are disabled, the Native Console hides every session.
+Its denial case uses a well-formed unavailable session. Designated public-only
+profiles use a real approved session. Both must refuse valid share requests
+before dispatch without disclosing the identity's existence.

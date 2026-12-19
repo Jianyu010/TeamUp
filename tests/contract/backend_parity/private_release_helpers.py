@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -10,9 +12,11 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import uvicorn
 from teamup_server.main import create_app
 
+from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
     Developer,
     available_port,
@@ -218,6 +222,7 @@ async def peers_for(provider, *, harness=False, secure_private=True):
                 else None
             )
             peers = NativePeers(authority, bob, env, receiver)
+            peers.alice = alice
             stack.enter_context(alice.daemon())
             peers.a = await stack.enter_async_context(alice.agent())
             if secure_private:
@@ -247,3 +252,70 @@ async def public_baseline(peers):
     assert peers.wire.posts[0].endswith("\nPublic control")
     assert peers.wire.requests
     return peers.wire.requests
+
+
+async def native_endpoint(developer):
+    # Request a private endpoint using the owner CLI of the already running Client.
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [
+            sys.executable,
+            "-m",
+            "teamup_client.main",
+            "console-endpoint",
+            "--config",
+            str(developer.config_path),
+        ],
+        env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+        cwd=ROOT,
+    )
+    return result.stdout.splitlines()[0]
+
+
+@asynccontextmanager
+async def share_console(peers, room):
+    """Use the authenticated Workspace session selected by member ID."""
+    endpoint = (
+        await native_endpoint(peers.alice)
+        if hasattr(peers, "alice")
+        else peers.console_url
+    )
+    origin, token = endpoint.split("#")
+    async with httpx.AsyncClient(
+        base_url=origin,
+        trust_env=False,
+        timeout=20,
+        headers={"Authorization": f"Bearer {token}", "Origin": origin.rstrip("/")},
+    ) as client:
+        workspace = (await client.get("/api/workspace")).json()
+        sessions = workspace["sessions"]
+        if hasattr(peers, "alice"):
+            # Native hides all Console sessions on a private-disabled profile.
+            assert sessions == []
+
+        async def request(member, suffix="", body=None):
+            if hasattr(peers, "alice"):
+                identity = "b" * 64
+            else:
+                (identity,) = [
+                    s["id"] for s in sessions if s.get("member_id") == member
+                ]
+            response = await client.request(
+                "GET" if body is None else "POST",
+                "/api/room-share-tokens" + suffix,
+                params={"session": identity, "room": room, "expected_member": member},
+                json=body,
+            )
+            assert response.status_code in (200, 403, 409, 503)
+            if body and "share_token" in body:
+                assert (
+                    "share_token" not in response.text
+                    and body["share_token"] not in response.text
+                )
+            return response.json()
+
+        yield request

@@ -1284,6 +1284,8 @@ class ConsoleReader:
         self, identity: str, expected_member: str, room_id: str, body: dict | None = None,
     ) -> dict:
         """Relay private share requests directly, without durable command storage."""
+        if getattr(self._lifecycle, "secure_private", True) is False:
+            return {"state": "private_transport_unavailable"}
         session = self._private_scope(identity, expected_member)
         if isinstance(session, dict):
             return session

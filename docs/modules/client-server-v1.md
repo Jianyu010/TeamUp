@@ -244,3 +244,10 @@ An owner-provisioned single-host Client may call the same authenticated operatio
 `teamup_core.Presence` supplies the same process-local, binding-scoped heartbeat observations to both hosts. The Server preserves its existing Presence entry point. Inbox change subscriptions emit hints and periodic contact only. Each authenticated inbox read and acknowledgment uses the original token. Neither a hint nor a projection can authorize a wake.
 
 Under the exclusive profile lock, `Collaboration.require_public_rooms_only()` rejects startup with `private_transport_unavailable` when private rooms, including archived rooms, exist and the owner disabled private operations. This prevents treating mixed room history as public. The host must also deny private room creation and visibility changes in this mode. Direct messaging and invitations remain subject to the separate private-path gate. Only an accepted public message to the provisioned mapping triggers projection. Projection failure does not undo the local receipt. Recovery proceeds from the durable cursor described in [collaboration parity v1](../architecture/collaboration-parity-v1.md).
+
+The designated authority also routes all four private-room share operations to
+the same public Collaboration methods. Each validated request makes one core
+call. The private-path gate rejects every share route with
+`private_transport_unavailable` before core dispatch when `secure_private` is
+false. No share operation schedules public projection or changes room visibility.
+Failure responses omit submitted secrets.

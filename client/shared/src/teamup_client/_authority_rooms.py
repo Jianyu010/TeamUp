@@ -43,9 +43,10 @@ def _validate(name, fields, **scope):
     _require(valid_params(OPERATIONS[name], {**scope, **fields}))
 
 
-def _privacy(fields, secure_private):
+def _privacy(fields, secure_private, *, share=False):
     if not secure_private and (
-        fields.get("visibility") == "private"
+        share
+        or fields.get("visibility") == "private"
         or fields.get("invitation_id") is not None
         or fields.get("invitation_token") is not None
     ):
@@ -217,6 +218,32 @@ def request(
         return None
     _, _, identifier, *tail = path.split("/")
     room = _identifier(identifier)
+    if tail[:1] == ["share-tokens"]:
+        _privacy(body, secure_private, share=True)
+        _require(not query)
+        match method, tail[1:]:
+            case "GET", []:
+                _require(not body)
+                return core.list_room_shares(actor, room)
+            case "POST", []:
+                _require(
+                    {"client_request_id"}
+                    <= body.keys()
+                    <= {"client_request_id", "username"}
+                )
+                _identifier(body["client_request_id"])
+                _require("username" not in body or is_string(body["username"], 64))
+                return core.create_room_share(actor, room, **body)
+            case "POST", [share_id, "revoke"]:
+                _require(not body)
+                return core.revoke_room_share(actor, room, _identifier(share_id))
+            case "POST", ["redeem"]:
+                _require(
+                    body.keys() == {"share_token"}
+                    and is_string(body["share_token"], 256)
+                )
+                return core.redeem_room_share(actor, room, body["share_token"])
+        return None
     if method == "GET":
         return _read(core, actor, room, tail, query)
     if method == "POST":

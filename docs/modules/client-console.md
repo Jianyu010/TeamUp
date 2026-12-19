@@ -460,3 +460,7 @@ on authority changes. The named MCP interface remains compatible.
 On native Windows, ready session summaries include `profile_name`, the local
 display name of their source profile, so the join confirmation can distinguish
 profiles. This display field never selects a backend or authorizes an operation.
+
+A profile with private operations disabled returns `private_transport_unavailable`
+for each well-formed share request before session lookup. This applies even
+when Native hides the session inventory.
