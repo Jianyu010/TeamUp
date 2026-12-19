@@ -146,8 +146,19 @@ issuer's final mediated redemption row. Only the first valid claim in order
 creates an admission. The loser receives a private refusal through the
 mediator. No token or refusal text is posted to the room.
 
-Each room has a dedicated on-disk Collaboration database, written only by the
-fold. The Client reuses the SQLite transaction primitive in `authority.py`.
+Store a dedicated on-disk Collaboration database under the reading account's
+Client profile, keyed by (provider, tenant, room, reading account). Only the
+fold writes it. Each reader uses only its own projection and must still have
+read access. Never share a projection between accounts on the same host.
+
+A folded `acknowledge_board` attests to a read of that version. The issuer
+must reject unread acknowledgments before posting. Replicas call core
+`read_board` then `confirm_board` in one savepoint, rolling back on mismatch.
+
+A rejected operation has a final receipt and is never reevaluated on replay.
+Write wake and DM outbox rows in the same commit and mark delivery separately.
+
+The Client reuses the SQLite transaction primitive in `authority.py`.
 The projection, scoped receipts, pending actors and cursor commit together.
 Each commit compares and swaps the stored cursor against the expected cursor.
 A racing writer that loses rolls back and rereads. A crash before commit
@@ -163,6 +174,20 @@ A missing previously applied row on a warm replica triggers divergence.
 A cold replica can detect the same loss only through a missing predecessor.
 For loss and edits compare the specified refusal states across histories,
 without assuming byte-identical digests for different observed prefixes.
+
+#### Acceptance tests
+
+- Race two folders at one cursor and commit one effect with identical receipts.
+- Crash before commit and recover the same receipts and a single outbox effect.
+- Preserve an earlier authorized operation across a later leave.
+- Reject a premature operation even after a later join and replay.
+- Refuse invitation acceptance by the wrong member key.
+- Race two mediated redemptions and admit only the ordered winner.
+- Compare warm and cold handoffs at 44, 45 and 46 seconds.
+- Compare malformed arguments through the Gateway and the fold in a table test.
+- Audit Gateway constraints and reject even null target fields on non-choose handoffs.
+- Fold one room under two local accounts and deny the removed account access to the other projection.
+- Reject an unread local acknowledgment before posting and roll back a stale attested version.
 
 ### Invitations and share tokens
 
