@@ -10,6 +10,13 @@ The cases that need declared evidence run on Slack alone, because Feishu
 declares `order none` and the late-row, head-regression and window rules do not
 apply to it. The cases that need no ordering evidence run on both adapters. The
 one case that needs the Feishu adapter's own page size runs on Feishu alone.
+
+`early_end_without_head` is the D1(a) case of issue #439, promoted from the
+adapter suite: the walk ends early without the stored head. It needs no declared
+evidence and no provider-specific page shape, so it is provider-independent and
+runs on both adapters here. Its native cell is not collected, because this
+module has no native boundary and the contract adds no native ordering evidence
+kind; it stays with the native owners (#417).
 """
 
 import asyncio
@@ -139,6 +146,32 @@ class Pages:
         )
 
 
+class RawPages:
+    """Serve the scripted raw payloads in read order, repeating the last one.
+
+    Unlike `Pages`, which always answers with each provider's ordinary page
+    shape, this wire answers with the payload verbatim, so a case can pin the
+    exact continuation signals a page carries.
+    """
+
+    def __init__(self, provider, script):
+        self.provider = provider
+        self.script = script
+        self.reads = 0
+        self.requests = []
+
+    async def http(self, request):
+        path = request.url.path
+        params = dict(request.url.params)
+        self.requests.append((request.method, path, params))
+        if is_auth_path(self.provider, path):
+            return auth_response(self.provider)
+        await asyncio.sleep(0)
+        payload = self.script[min(self.reads, len(self.script) - 1)]
+        self.reads += 1
+        return httpx.Response(200, json=payload)
+
+
 def refs_of(mail):
     # Private seam: mail.timeline is public, but it exposes the stored rows.
     return [row[1] for row in mail.timeline(limit=200)]
@@ -157,6 +190,29 @@ def head_of(mail):
 
 def open_mail(at, directory):
     return Mailbox(at.room, Path(directory) / "history", "scope", at.room_id, AGENT)
+
+
+def terminal_page(provider, rows, *, explicit=False):
+    """One raw page that ends the walk, in the shape each provider accepts.
+
+    With `explicit` false the page carries no continuation signal at all: Slack
+    answers with neither `has_more` nor `response_metadata`, and Feishu answers
+    with no `page_token`. Feishu refuses a page whose `has_more` is not a
+    boolean, so its signal-free end is `has_more: false` with no cursor field.
+    With `explicit` true the page carries the explicit boolean `has_more: false`,
+    and Feishu also carries the empty cursor field its ordinary terminal page
+    sends. Both readings end the walk, which is what the case pins.
+    """
+    items = page_rows(provider, rows)
+    if provider == "slack":
+        payload = {"ok": True, "messages": items}
+        if explicit:
+            payload["has_more"] = False
+        return payload
+    data = {"items": items, "has_more": False}
+    if explicit:
+        data["page_token"] = ""
+    return {"code": 0, "data": data}
 
 
 async def check_late_row(provider):
@@ -753,6 +809,56 @@ async def check_head_on_second_page(provider):
                 mail.close()
 
 
+async def check_early_end_without_head(provider):
+    """The walk ends early without the stored head: `history_gap`, nothing applied.
+
+    D1(a) of issue #439, promoted from the adapter suite as a provider-
+    independent `Mailbox` property. The first sync stores the head from a short
+    first page with no signals. The second sync reads a page that ends the walk
+    without carrying the stored head, once with no continuation signal at all
+    and once with the explicit `has_more: false`. Both readings must be refused
+    as a detectable gap: the head, the rows and the refusal reference stay as
+    they were, and the page that ended early applies no row.
+    """
+    for explicit in (False, True):
+        wire = RawPages(
+            provider,
+            [
+                terminal_page(provider, [mention(HEAD)]),
+                terminal_page(
+                    provider,
+                    [mention(NEWER, AUTHOR_B), mention(OLDER, AUTHOR_A)],
+                    explicit=explicit,
+                ),
+            ],
+        )
+        async with boundary(provider, wire.http) as at:
+            with TemporaryDirectory() as directory:
+                mail = open_mail(at, directory)
+                try:
+                    await mail.synchronize()
+                    before = refs_of(mail)
+                    assert before == [HEAD]
+                    assert head_of(mail) == HEAD
+                    with pytest.raises(ProviderError) as refused:
+                        await mail.synchronize()
+                    assert refused.value.code == "history_gap"
+                    # The head, the rows and the refusal reference are unchanged:
+                    # the page that ended early applied nothing.
+                    assert refs_of(mail) == before
+                    assert head_of(mail) == HEAD
+                    assert mail.status()["head"] == HEAD
+                    refusal = mail.status()["refusal"]
+                    assert refusal["code"] == "history_gap"
+                    assert refusal["reference"] == HEAD
+                    # No partial insert: the refused page stored none of its rows.
+                    assert mail.unread_count(AGENT) == 1
+                    # The early end was the second page, and nothing behind it.
+                    assert wire.reads == 2
+                finally:
+                    mail.close()
+
+
 async def exercise(provider, case):
     await {
         "late_row": check_late_row,
@@ -771,6 +877,7 @@ async def exercise(provider, case):
         "concurrent_read_retry": check_concurrent_read_retry,
         "slack_inclusive_boundary": check_slack_inclusive_boundary,
         "head_on_second_page": check_head_on_second_page,
+        "early_end_without_head": check_early_end_without_head,
     }[case](provider)
 
 
