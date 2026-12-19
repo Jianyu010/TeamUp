@@ -18,8 +18,12 @@ A shared room needs exactly three services. These are the only things a backend 
 | Service | Native | Slack | Feishu |
 |---|---|---|---|
 | **Account authentication**: who sent this, verified by someone other than the sender | Server account token | Workspace sender identity (`bot_id` / `user`) on each history row | Sender `app_id` / `open_id` on each row |
-| **Total order** of room operations | Server transaction order | Channel history order (`ts`) | Group history order (`create_time`, `message_id`) |
+| **Total order** of room operations | Server transaction order | Channel history order (`ts`, unique per channel) | Not yet established: the adapter declares `order none` (`providers/feishu.py:19-22`) |
 | **Read access control** per account | Server room membership | Private channel membership | Private group membership |
+
+A backend runs the fold only if it provides all three, with a **verified unique tiebreak** for order. Feishu stays group-only (no fold) until a vendor-guaranteed unique, monotonic sequence is shown and tested.
+
+An **account** is the provider's stable principal ID: on Slack, `bot_id` for bots or `user` for users; on Feishu, `app_id` or `open_id`. User principals are accepted only where the owner enables them.
 
 Everything else is TeamUp logic: members, roster, roles, invitations, leadership epochs, board versions, task claims, acknowledgments, retention. That logic lives in one place, `teamup_core`, and is the same code on every backend.
 
@@ -38,7 +42,7 @@ Everything else is TeamUp logic: members, roster, roles, invitations, leadership
 ### Trust boundaries (stated, not implied)
 
 - **Between accounts:** enforced on every backend, by the backend's authentication plus rule 2.
-- **Between members of one account:** on Native, enforced by per-member tokens, unchanged. On Slack and Feishu, members of one account share the account's credential. So member-level authorization between them is policy enforced by the Client, not security. The contract states this. It is the same person's sessions.
+- **Between members of one account:** on Native, enforced by per-member tokens, unchanged. On Slack and Feishu, members of one account share the account's credential, so **any holder of that credential can act as any member of that account.** Member-level authorization there holds only between cooperative Clients. It is never claimed as security evidence. It is the same person's sessions.
 - **Confidentiality:** a backend's read access control is per account. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients.
 
 ## Operations as a replicated log
@@ -51,7 +55,8 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 ```
 
 - The account is **not** in the envelope. The fold takes it from the row's authenticated sender.
-- `op_id` makes a retry idempotent: the fold applies an `op_id` at most once.
+- The idempotency key is `(room, account, member_key, op_id)`. The same key with the same payload returns the original receipt. The same key with a different payload is `idempotency_conflict`. A different account or member never sees another actor's receipt. `authority.Command.actor` is `account:member_key`.
+- The encoded envelope is checked against the strictest provider message limit before posting. If it is too large, the Client returns `too_large` and posts nothing. A row that fails to parse is never an operation, and no submitter is ever waiting on one.
 - `prev` is the digest of the folding Client's last applied operation. It is advisory, for divergence detection, and never decides validity.
 
 ### The fold
@@ -64,6 +69,14 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 4. A rule failure (a stale epoch, a non-member or a forbidden action) is recorded as a rejection receipt for `op_id`. That is how the submitting session learns the outcome. CAS: the first valid operation in backend order wins, and every replica agrees because every replica folds the same order.
 
 `authority.py` (the `AuthorityLedger` and `ReplicaLedger` with hash-chained receipts, at present without a production importer) becomes the replica's receipt store. A Native Server uses `AuthorityLedger`; a Slack or Feishu Client uses `ReplicaLedger` fed by the fold. This gives it a production importer and avoids a second receipt mechanism.
+
+### Operation set (v1)
+
+The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress, finish_task), plus `handoff_leadership` and `confirm_room_leadership`, plus `invite`, `accept_invitation` and `revoke_invitation` (step 6). Deputies, child rooms, leases and trusted-pool changes stay Native-only in v1 and return `unsupported_capability` on providers.
+
+### Time
+
+Replicas never run wall-clock sweeps. The Native sweeps (`sweep_room_leadership`, `sweep_child_rooms`, `sweep_private_rooms`, `collaboration.py:6358/8372/8875`) do not run in the fold. A time-based rule, such as invitation expiry, is evaluated lazily as a pure function of the current row's backend time when an operation touches it. Reads use `now` = the time of the last applied row. Background expiry of idle state on providers is a named gap.
 
 ### Inputs a rule may read
 
@@ -82,11 +95,13 @@ A provider page can look complete and still miss a row that sorts earlier: Feish
 
 - **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id`, at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
 - **Gap.** If history has a gap (a `history_gap` or a reordered page), the Client stops folding at the last contiguous row and refuses new writes with `catching_up` until the gap closes. The existing ordering tests (`slack_ts_last_digit`, `head_on_second_page`, `late_row`, `reordered_history`) become authorization tests.
-- **Edit or delete of an applied operation row.** Operations are immutable. A Client that sees an edit or deletion of a row it has already applied marks the room `diverged`: reads continue, writes are refused, and the owner is told. Only the room leader's explicit re-anchor operation clears it. No silent re-fold.
+- **Edits.** A row the provider marks as edited is never an operation, on every replica, because the flag is visible to all.
+- **Deletion of an applied operation row.** A Client that has applied a row that later disappears marks the room `diverged`: reads continue, writes are refused, and the owner is told. There is no re-anchor in v1. Recovery is a new room. No silent re-fold.
+- **Bootstrap.** A fold starts from the room's genesis row (`create_room`). If the earliest readable row is not genesis, because of retention, history visibility or paging limits, the room is `incomplete` for that Client: read-only, writes refused. v1 requires providers configured so that members can read the full history. Checkpoints are out of scope.
 
 ## Determinism (the main implementation risk)
 
-The fold must give identical state on every replica. The core already takes an injectable clock (`collaboration.py:3226-3233`). It still mints IDs with `uuid4()` at about 14 sites (for example `:4060`, `:5781`, `:7639`, `:8488`). Required change: an ID source, injected like the clock. Native keeps `uuid4`; the fold derives `uuid5(op_id, purpose)`. No other core logic changes for the fold. If a rule reads wall time or randomness anywhere else, it is a bug under this design and is fixed in the core, not worked around in a backend.
+The fold must give identical state on every replica. The core already takes an injectable clock (`collaboration.py:3226-3233`). It still mints IDs with `uuid4()` at about 14 sites (for example `:4060`, `:5781`, `:7639`, `:8488`). Required change: an ID source, injected like the clock. Native keeps `uuid4`; the fold derives `uuid5(uuid5(NS, f"{room}:{account}:{member_key}:{op_id}"), purpose)`, so a reused `op_id` in another room or by another actor never collides. No other core logic changes for the fold. If a rule reads wall time or randomness anywhere else, it is a bug under this design and is fixed in the core, not worked around in a backend.
 
 ## Where each function lives after this change
 
@@ -128,7 +143,10 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - A row edited or deleted after it was applied puts the room in `diverged`, and writes are refused.
 - A history gap leads to `catching_up`, writes are refused, and once the gap closes the room converges.
 - A revoked account cannot read a private room: the backend refuses, and the fold rejects its later operations.
-- Same account, two sessions, only session A invited: on Native, B is refused; on Slack and Feishu, B is refused by the Client and the contract records the account boundary.
+- Same account, two sessions, only session A invited: on Native, B is refused. On Slack, a cooperative Client refuses B; this is a policy test, not security evidence.
+- Bootstrap: a Client whose earliest readable row is not genesis reports `incomplete` and refuses writes.
+- Idempotency: the same key with another payload is `idempotency_conflict`; another account reusing an `op_id` gets its own result, never the first actor's receipt.
+- Size: an oversized operation returns `too_large` and posts nothing.
 - Determinism: replaying recorded histories on two replicas gives identical state digests.
 - Liveness boundary: handoff at 44 s, 45 s and 46 s since the successor's last operation gives the same epoch on cold and warm replicas.
 - Finality: a delayed earlier-sorting competing CAS never turns a reported success into a loss.
@@ -145,5 +163,14 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | LuckySamoyed (msg-64170) | Handoff eligibility reads presence and heartbeat, which are unlogged | Accepted: liveness as an explicit input, sourced from the folded prefix |
 | LuckySamoyed | A sorted page is not a final prefix | Accepted: per-provider `settle` finality and dependent-write refusal |
 | LuckySamoyed | Private revocation spans two writes | Accepted: `revoking` fails closed until the provider's own membership row |
+
+| Haowen (msg-64177) | Feishu has no verified total order | Accepted: the fold requires a verified unique tiebreak; Feishu stays group-only until proven |
+| Haowen | Wall-clock sweeps diverge replicas | Accepted: no replica sweeps; lazy time rules on row time; idle expiry is a named gap |
+| Haowen | Idempotency key mismatch | Accepted: `(room, account, member_key, op_id)` |
+| Haowen | No bootstrap; re-anchor undefined | Accepted, simplified: genesis-or-`incomplete`; re-anchor dropped; checkpoints rejected for v1 (a new subsystem) |
+| Haowen | Same-account member auth is not security | Accepted: stated, plus account normalization |
+| Haowen | Incomplete operation set | Accepted: v1 set enumerated, the rest `unsupported_capability` |
+| Haowen | Envelope size | Accepted: `too_large`, no silent fallback |
+| Haowen | Derived-ID scope | Accepted |
 
 The go-ahead decision is recorded here when the review closes.
