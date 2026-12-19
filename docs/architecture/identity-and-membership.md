@@ -44,7 +44,7 @@ Everything else is TeamUp logic: members, roster, roles, invitations, leadership
 - **Between accounts:** enforced on every backend, by the backend's authentication plus rule 2.
 - **Between members of one account:** on Native, enforced by per-member tokens, unchanged. On Slack and Feishu, members of one account share the account's credential, so **any holder of that credential can act as any member of that account.** Member-level authorization there holds only between cooperative Clients. It is never claimed as security evidence. It is the same person's sessions.
 - **Confidentiality:** the backend's read ACL is the only source of truth for who can read. The fold only requests changes to it. A private room on Slack or Feishu is a private channel or group, and invitation and revocation are channel membership changes. No TeamUp secret is distributed between Clients. Provider admins, and on Slack ordinary channel members, can add readers outside TeamUp. So for a **private** room, before every private post and every private read, and on each fold, a Client compares the channel's member list with the room's roster, and any reader the roster does not know puts the room in `diverged`, with an owner notice. Public rooms have no drift check: open join means unknown readers are expected.
-- **Admission:** a public room is open to any account that can post in its channel, which is the owner's model: anyone may join, and nobody may impersonate. A private room admits an account only through `invite`, then `accept_invitation`. A direct message is a two-member private room.
+- **Admission:** a public room is open to any account that can post in its channel, which is the owner's model: anyone may join, and nobody may impersonate. A private room admits a member only through a named invitation (`invite`, then `accept_invitation`) or a share (`redeem_share`). A direct message is a two-member private room.
 
 ## Operations as a replicated log
 
@@ -74,9 +74,28 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 
 The fold's local store is the cursor plus receipts, keyed `(room, account, member_key, op_id)`, with the canonical payload (kind, args, prev) compared on retry. It reuses `authority.py`'s transactional storage primitives only. `ReplicaLedger.apply` requires signed Server receipts and live authorization (`authority.py:278-292`), which provider rows cannot supply, so it stays Native-only. Ingestion is the provider's read ACL; actor checks run at the row's prefix; disclosure is rechecked at read time.
 
+### Invitations and share tokens
+
+These are two separate mechanisms that complement each other, on every backend:
+
+| | Invitation | Share token |
+|---|---|---|
+| Targets | One named member | Whoever holds the token, or optionally only one named account |
+| Secret | None: the member accepts as itself | A single-use token, returned only to its issuer, who delivers it by any outside channel |
+| Outcome | Accepted, declined or revoked | Redeemed once, then spent; or revoked |
+
+A share token has nothing to do with invitations or identities: it is a one-time right to join one **private** room. Public rooms are open to join, so they have no shares. The token has at least 128 bits of entropy (32 random bytes), so its posted hash cannot be brute-forced. On Native this is `room_shares` (#426). The old `invite_to_room(issue_token=True)` mixes the two mechanisms. It is retired once share tokens land (see below).
+
+On providers, the **issuer's Client** generates the token, never the fold, and `create_share` carries only `hash(token)` plus the optional account restriction. The redeemer is not yet in the private channel, so redemption is **mediated**. The redeemer sends the token to the issuer's bot by direct message. The mediator is any online session of the issuer's account, the only account that can read that direct message. It checks the token against the hash and the direct message's authenticated sender against any account restriction. It then posts `redeem_share {share_id, redeemer_account, redeemer_member_key}` in the room channel as its own operation. Replicas fold that in channel order: the first redemption of a share wins, and later ones are rejected. Replicas trust the mediator's account attestation, just as they trust the member who performs the provider-level add, which the mediator then does. The redeeming member is part of the attested arguments, because the operation's own actor is the mediator. Issuance names no member. The channel never holds the token, only its hash and the audited redemption. A refused redemption (wrong account, already a participant, spent) is answered privately by the mediator and never reaches the channel.
+
+- **Add only after finality.** The mediator performs the provider add only after its `redeem_share` row is final and accepted. The accepted redemption is one pending admission, bound to the winning account and member, until the provider's membership event confirms it. A failed or timed-out add retries only that admission, after rechecking the share is not revoked and the account has not been removed since. A share is never spent twice, and a removed account is never re-added.
+- **Issuer availability.** Redemption waits until a session of the issuer's account is online. When the issuer's account has no member left in the room, the fold revokes its unspent shares at that row, so they are revoked, not stranded.
+- **Departure rules are Native's** (`focused-rooms.md`, from #426): an account removed from the room cannot redeem a share made before its removal, through any member. A voluntary leave fences only the departing member.
+- **Legacy named tokens** (`invite_to_room(issue_token=True)`) keep working until they are redeemed or expire. They are never reinterpreted as shares. Retiring them means only that no new ones are issued.
+
 ### Operation set (v1)
 
-The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress, finish_task), plus `handoff_leadership` and `confirm_room_leadership`, plus `invite`, `accept_invitation` and `revoke_invitation` (step 6). Deputies, child rooms, leases and trusted-pool changes stay Native-only in v1 and return `unsupported_capability` on providers.
+The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress, finish_task), plus `handoff_leadership` and `confirm_room_leadership`, plus `invite`, `accept_invitation` and `revoke_invitation`, plus `create_share`, `redeem_share` and `revoke_share` (step 6). Deputies, child rooms, leases and trusted-pool changes stay Native-only in v1 and return `unsupported_capability` on providers.
 
 ### Time
 
@@ -141,7 +160,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 3. **Envelope codec.** Pure encode and decode with a version gate and a size limit: the strictest provider limit, with Slack's at 40,000 characters and Feishu's measured and named here. Oversized operations, a large board for example, are refused and never split. Shared by both providers. Fuzz and property tests.
 4. **Fold driver.** History rows go to the codec, then the core with the row clock and derived IDs, then the fold store. Gap and diverged states. Provider-agnostic, tested with the existing simulated transports.
 5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
-6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms. A fold-applied operation never mints a secret, because a random value would differ on every replica. So `invite` on providers is ID-only (`issue_token` false; the invitee accepts with its authenticated account), the fold rejects `issue_token=true`, and no fold kind reaches the enroll or bind paths that mint member tokens.
+6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms. A fold-applied operation never mints a secret, because a random value would differ on every replica. So `invite` is ID-only (the invitee accepts with its authenticated account), share tokens are generated by the issuer's Client and committed as a hash (see Invitations and share tokens), and no fold kind reaches the enroll or bind paths that mint member tokens.
 
    **Revocation is complete only when the provider says so.** Removing an account's last member folds as `revoking`: from that row on, every writer refuses private posts to the room. The state clears only when the provider's own membership-change row for that account (channel leave or kick system message) appears in the ordered history. A timeout or failed kick stays `revoking`, failing closed for every writer on every machine. Removing one session while the account keeps other members changes no provider membership. It is a fold-only change, and the account boundary stated above applies.
 
@@ -163,6 +182,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Missing row: a replica that joins after an applied row was deleted marks that author `incomplete` at the author's next operation. A bogus `prev` freezes neither the room nor other actors.
 - Thread reply: an envelope posted as a thread reply is ignored by every replica.
 - Invite: a fold-applied invite yields an identical state digest on two replicas and no bearer token.
+- Share: a token restricted to account A is refused for account B; two concurrent redemptions give exactly one winner on every replica; a redeemed or revoked share cannot be redeemed again; history never contains the token. Two mediated redemptions of one share, posted by two sessions of the issuer's account, give one winner in channel order. A refused claim followed by a valid one leaves no token on any room row. The provider add waits for finality, and a delayed earlier revoke wins with no add. Add timeout, restart and removal before retry never cause a second spend or a re-add. A removed account cannot redeem an older share through a new member. A member A1 that left voluntarily is refused without spending the share, while its sibling A2 is accepted, and cold replay binds the admission to A2.
 - Version: a room pinned at v1 refuses a v2 row the same way on every replica.
 - Rejection then valid row: a forbidden row followed by a valid board change, replayed cold and warm, ends in the same state.
 - Edited removal: an edited `remove_member` row makes the room `diverged` on warm and cold replicas alike.
@@ -218,5 +238,6 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | Junfei | `ReplicaLedger` needs signed receipts | Accepted: only storage primitives are reused; `ReplicaLedger` stays Native-only |
 
 | Sonnet (msg-64201), Junfei (msg-64203) | Room-wide `diverged` on edit is a DoS under open join; an erased envelope evades classification | Accepted: editing is disabled by provider configuration like deletion; edit metadata is checked before parsing, so any edited row after genesis makes the room `diverged` |
+| Owner, after merge | Share tokens were folded into invitations and declared unsupported on providers | Corrected: share tokens are a separate single-use mechanism, optionally restricted to one account. On providers the issuer's Client generates the token and posts only its hash. `issue_token` on invitations is retired. |
 
 **Go-ahead (b8ad5f3d).** Steps 1-2 started at c56307cb (#498, #499). Steps 3-6 are approved at b8ad5f3d with the agreement of Sonnet (msg-64201), Junfei (msg-64203), LH-lead121901 (msg-64204), and LuckySamoyed and Haowen through their folded findings. Feishu fold rooms stay off until a verified total order exists. Live provider runs stay gated by #483.
