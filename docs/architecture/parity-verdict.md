@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-64120. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-64145. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-64120, and `docs/architecture/parity-evidence.md`. Main SHAs are per row.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-64145, and `docs/architecture/parity-evidence.md`. Main SHAs are per row.
 
 ## How to read a row
 
@@ -187,7 +187,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | crash_recovery | 2 fail | 2 pass | 2 pass |
 | wake_and_invitations | 2 fail | 2 fail | 2 fail |
 
-- The board_cas negative node is skipped on Win32 for all three backends, so it is not counted as evidence; the gate puts it in Invalid and Unverified, and Windows `--release` stays exit 1 until #432 lands.
+- The board_cas negative node is skipped on Win32 for all three backends, so it is not counted as evidence; the gate puts it in Invalid and Unverified, and Windows `--release` stays exit 1 until #432 lands. The tie to #432 is historical and is superseded once #488 merges.
 - task_serialization never entered `harness.listening()`.
 - The six Native failures hang at `tests/scenarios/_stack.py:635` waiting for `socket_path.is_socket()` for 20 s. That was the harness readiness bug #469 (test-only), fixed by #474; it is not a product gap. The cells have not been re-run at main since.
 - wake_and_invitations fails 2 x 3 for the missing `start_unix_server` (#432).
@@ -236,8 +236,8 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 23. **Closed on macOS** by #461, merged at `368e90b7`; it was NOT_RUN before (msg-63060, msg-63062).
 24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
 25. **Live DSH driver attach without restart**: deferred (msg-63349, msg-63512).
-26. **Native migration on a Windows host: Invalid; server ops tooling POSIX-only (#492).** The Server ops snapshot tool `scripts/ops/snapshot_sqlite.py:62` checks ownership with POSIX-only `os.geteuid()`, so the cell fails there, and Windows `--release` stays exit 1 for it. A real loopback Server ran in the Windows tests behind the Native rows, but no installed or packaged Windows Server has run. Slack and Feishu migration pass on Windows (#51 C).
-27. **Windows automatic wake: not supported (#432).** The product claude-code wake driver is AF_UNIX-only; see gap B in the Windows `--release` and cleanup section.
+26. **Native migration on a Windows host: Invalid; server ops tooling POSIX-only (#492).** The Server ops snapshot tool `scripts/ops/snapshot_sqlite.py:62` checks ownership with POSIX-only `os.geteuid()`, so the cell fails there, and Windows `--release` stays exit 1 for it. A real loopback Server ran in the Windows tests behind the Native rows; an installed `teamup-server.exe` from the local wheel started and restarted on the same DB on Windows (2/2, msg-64145), with no production installer, service, ACL, backup or migration pass implied. Slack and Feishu migration pass on Windows (#51 C).
+27. **Claude Code automatic wake on Windows: not supported (#432; the AF_UNIX socket path, `_bindings.py:1116-1119`, `wake_driver.py:105`).** Other harnesses per harness-delivery.md; not covered by the parity gate.
 
 ## Resolved and open questions for the reviewers
 
@@ -255,7 +255,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 ## Windows `--release` and cleanup
 
 - A, harness-only, fixed at `09c70106` (PR #463): `tests/scenarios/_room_sync.py` imported `ThreadingUnixStreamServer` at module load, so identity_and_replay, migration and crash_recovery failed collection on Windows. The import moved into the `else:` branch of `LoopbackRelay.__init__`; no POSIX behavior change. The per-module Windows `--release` results decide which cells now pass.
-- B, product-dependent named gap: board_cas `test_negative` is "SKIPPED on Windows, all three backends, AF_UNIX product dependency (#432)" (test_release_board_cas.py L142-145, a win32 `skipif` from #454). The gate counts it as invalid and unverified, so Windows `--release` is expected to exit 1 until #432 lands. wake_and_invitations still runs and fails, 2 failures x 3 backends (#432): the product claude-code wake driver is AF_UNIX-only, so Windows wake evidence depends on the Windows wake path (#432 DSH).
+- B, product-dependent named gap: board_cas `test_negative` is "SKIPPED on Windows, all three backends, AF_UNIX product dependency (#432)" (test_release_board_cas.py L142-145, a win32 `skipif` from #454). That tie to #432 is historical and is superseded once #488 merges. The gate counts it as invalid and unverified, so Windows `--release` is expected to exit 1 until #432 lands. wake_and_invitations still runs and fails, 2 failures x 3 backends (#432): the combined Claude Code socket wake path is AF_UNIX-only (`_bindings.py:1116-1119`, `wake_driver.py:105`), and the nodes fail before registration or invitations at `asyncio.start_unix_server` (Native `private_release_helpers.py:147`, Slack and Feishu `authority_peers.py:469`; msg-64136). Other harnesses per harness-delivery.md are not covered by the parity gate.
 - Windows cleanup (WinError 32) fixed at `1e0c4f04` (PR #465). Its value is a truthful error, not a pass; `board_cas[native-negative]` stays blocked by gap B.
 - Gap 23 (two eligible sibling sessions) is closed on macOS by #461, merged at `368e90b7`.
 
