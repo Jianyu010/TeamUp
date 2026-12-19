@@ -102,7 +102,7 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-63067, and `docs/a
 | retries | Native | Windows | gap | msg-63065, msg-63066 | main `8302bc97` | simulated | Client-Server lost reply (send_message, unkeyed create_room): 2/2, a real Server behind a dropping relay, restart and reopen, one operation ID, one effect; independent probe, not checked in |
 ## macOS acceptance matrix from #46 (P1+P2)
 
-Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.18. P1 ran with `env -i`, a temporary HOME and TMPDIR and `NO_PROXY=127.0.0.1,localhost`; every row is simulated or offline (real Server and Client, MCP and UDS, with fake harness sockets and MockTransport). No row is a live parity claim. The `7e118cf3` and `8302bc97` reruns were in progress when this draft was written; when the `8302bc97` rerun lands, these rows are superseded and only the main-revision rerun counts as `pass` (msg-63056, msg-63057, msg-63060).
+Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.18. P1 ran with `env -i`, a temporary HOME and TMPDIR and `NO_PROXY=127.0.0.1,localhost`; every row is simulated or offline (real Server and Client, MCP and UDS, with fake harness sockets and MockTransport). No row is a live parity claim. The `7e118cf3` and `8302bc97` reruns were in progress when this draft was written; these rows are superseded by the `8302bc97` rerun when it lands, and only the main-revision rerun counts as `pass` (msg-63056, msg-63057, msg-63060).
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | identity | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns04_members 2 passed: register and find over HTTP and MCP |
 | rooms and admission | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns05_rooms 1 passed: room creation and join; non-member refusal |
 | boards | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns06_board 2 passed: board gate over HTTP and MCP |
-| wake | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns07_mentions 1 passed: live notice, offline backfill once, idempotent resend, no replay after restart |
+| mentions and notices | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns07_mentions 1 passed: live notice, offline backfill once, idempotent resend, no replay after restart |
 | DMs and privacy | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns08_private 1 passed: two-member conversation |
 | wake (DM) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns08_dm_wake 2 passed: same and cross account, three bindings, unauthorized sender blocked, recipient-only prompt, no DM body logged |
 | tasks | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | test_ns18_task_details 3 passed: addressed visibility, task tools and persistence, tracer invalidation |
@@ -123,7 +123,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | rooms and admission | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | private admission, invite, revoke, remove (NS-37, NS-08 private, system shared_binding_retirement) |
 | boards and tasks | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | board and task updates (NS-06, NS-18, system task_workflow and focused_room) |
 | retries | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | same-ID retry after restart (NS-20J on main, NS-07 idempotent resend) |
-| wake | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | targeted room wake, one target once and zero bystanders (NS-07 and integration test_wake) |
+| wake | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | targeted room wake, one target once and zero bystanders (integration test_wake); the bystander in test_wake is not wake-eligible (empty grant); the two-eligible case is gap 23 |
 | wake | Native | macOS | gap | msg-63056 | main `afc9791f` | simulated | targeted room wake with two siblings both wake-eligible: no dedicated case; named gap 23 |
 | wake (DM) | Native | macOS | pass | msg-63056 | main `afc9791f` | simulated | DM wake and no DM leakage (NS-08B, NS-08C; two accounts, three bindings) |
 | retries | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_designated_window.py 2 passed (slack-100, feishu-50) |
@@ -132,7 +132,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | ordering | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_ordering.py 25 passed, offline fake |
 | ordering | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_reordered_history.py 2 passed, offline fake |
 | release gate | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | run_matrix.py standalone gate 75 passed (48 transport + 27 ordering) |
-| release gate (collaboration) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | release parity, 8 files, 48 passed in 146.63s; Slack and Feishu 32 nodes each |
+| release gate (collaboration) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | release parity, 8 files, 48 passed in 146.63s; 16 nodes per provider (48 release nodes = 24 cells x 2 across three providers) |
 | faults (provider) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | providers/test_external.py 36 passed |
 | connection setup (CLI profile) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | providers/test_feishu_profile.py 10 passed; not a parity claim |
 | faults | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | group-only send and history, simulated: transport 21 and faults 27; history is polled or manual, no SSE |
