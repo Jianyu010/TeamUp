@@ -144,6 +144,7 @@ OPERATIONS = {
         "POST",
         "/rooms/{room_id}/invitations",
         {**ROOM, "member_id": is_uuid, "client_request_id": MESSAGE_KEY},
+        {"issue_token": lambda value: type(value) is bool},
     ),
     "list_room_invitations": Operation(
         "GET", "/rooms/{room_id}/invitations", ROOM
