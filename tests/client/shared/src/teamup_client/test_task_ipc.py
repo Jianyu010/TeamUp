@@ -522,3 +522,31 @@ def test_assignment_metadata_passes_through_ipc():
         assert len(upstream.calls) == 1
 
     asyncio.run(scenario())
+
+
+def test_ipc_error_preserves_a_typed_reason():
+    from teamup_client._daemon import _error
+    from teamup_client._protocol import frame
+    from teamup_client.ipc import _decode
+
+    with pytest.raises(ClientError) as failure:
+        _decode(frame(_error("conflict", "Refused", "stale_epoch")))
+    assert (failure.value.code, failure.value.reason) == ("conflict", "stale_epoch")
+
+
+def test_http_error_preserves_a_typed_reason():
+    import httpx
+    from teamup_client._upstream import _status_error
+
+    response = httpx.Response(
+        409,
+        json={
+            "error": {
+                "code": "conflict",
+                "message": "The request conflicts with the existing state.",
+                "reason": "successor_unavailable",
+            }
+        },
+    )
+    error = _status_error(response, member_auth=True)
+    assert (error.code, error.reason) == ("conflict", "successor_unavailable")

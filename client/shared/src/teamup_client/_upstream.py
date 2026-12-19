@@ -135,10 +135,14 @@ def _status_error(response, *, member_auth):
             "not_registered", "This binding has not registered with TeamUp"
         )
     try:
-        code = decode_json(response.content)["error"]["code"]
+        error = decode_json(response.content)["error"]
+        code = error["code"]
+        reason = error.get("reason")
         if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
             return ClientError(
-                code, ERROR_MESSAGES.get(code, "Server rejected the request")
+                code,
+                ERROR_MESSAGES.get(code, "Server rejected the request"),
+                reason=reason if is_string(reason, 64) else None,
             )
     except (KeyError, TypeError, ValueError, RecursionError):
         pass

@@ -262,6 +262,41 @@ def test_explicit_choice_checks_membership_generation_and_transfers_only_once(te
     assert db.list_rooms(peer, include_membership=True)[0]["can_remove_members"]
 
 
+def test_handoff_refusal_carries_a_typed_reason(team):
+    peer = team.join("peer", heartbeat=False)
+    with closing(sqlite3.connect(team.path)) as conn:
+        membership_id = conn.execute(
+            "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+            (team.room, team.id(peer)),
+        ).fetchone()[0]
+    epoch = team.candidates()["leadership_epoch"]
+
+    with pytest.raises(CollaborationError) as stale:
+        team.handoff(epoch + 1, "auto")
+    assert (stale.value.code, stale.value.reason) == ("conflict", "stale_epoch")
+
+    with pytest.raises(CollaborationError) as unavailable:
+        team.handoff(
+            epoch, "choose", member_id=team.id(peer), membership_id=membership_id
+        )
+    assert (unavailable.value.code, unavailable.value.reason) == (
+        "conflict", "successor_unavailable",
+    )
+
+    with pytest.raises(CollaborationError) as absent:
+        team.handoff(epoch, "choose", member_id=str(uuid4()), membership_id="0" * 32)
+    assert (absent.value.code, absent.value.reason) == ("conflict", "not_a_member")
+
+    team.db.record_leadership_heartbeat(peer)
+    pending = team.handoff(epoch, "defer")
+    team.now += timedelta(seconds=121)
+    with pytest.raises(CollaborationError) as expired:
+        team.handoff(pending["leadership_epoch"], "auto")
+    assert (expired.value.code, expired.value.reason) == (
+        "conflict", "deadline_expired",
+    )
+
+
 def test_deferred_departure_commits_after_restart_exactly_at_deadline(team):
     peer = team.join("peer")
     epoch = team.candidates()["leadership_epoch"]
@@ -657,7 +692,24 @@ def test_leadership_routes_bind_every_write_to_the_current_epoch_and_membership(
         1, sibling, "same_owner",
     )
     chosen = {"member_id": sibling, "membership_id": row["membership_id"]}
-    error(post(routes, "sender", handoff_path, json={"leadership_epoch": 2, "mode": "auto"}), 409, "conflict")
+    target_membership = get(
+        routes, "target", f"{path}/membership-state?expected_member_id={target}"
+    ).json()["membership_id"]
+    error(
+        post(
+            routes, "sender", handoff_path,
+            json={"leadership_epoch": 1, "mode": "choose", "member_id": target, "membership_id": target_membership},
+        ),
+        409, "conflict", "successor_unavailable",
+    )
+    error(
+        post(
+            routes, "sender", handoff_path,
+            json={"leadership_epoch": 1, "mode": "choose", "member_id": str(uuid4()), "membership_id": "0" * 32},
+        ),
+        409, "conflict", "not_a_member",
+    )
+    error(post(routes, "sender", handoff_path, json={"leadership_epoch": 2, "mode": "auto"}), 409, "conflict", "stale_epoch")
     error(post(routes, "target", handoff_path, json={"leadership_epoch": 1, "mode": "auto"}), 403, "forbidden")
     error(post(routes, "reader", handoff_path, json={"leadership_epoch": 1, "mode": "auto"}), 404, "not_found")
     for body in (
@@ -673,7 +725,7 @@ def test_leadership_routes_bind_every_write_to_the_current_epoch_and_membership(
             "leadership_epoch": 1, "mode": "choose",
             "member_id": target, "membership_id": row["membership_id"],
         }),
-        409, "conflict",
+        409, "conflict", "not_a_member",
     )
     assert candidates(routes, "sender", path) == ranking
     receipt = post(routes, "sender", handoff_path, json={"leadership_epoch": 1, "mode": "choose", **chosen})
@@ -696,7 +748,7 @@ def test_leadership_routes_bind_every_write_to_the_current_epoch_and_membership(
     assert (pending["kind"], pending["leadership_epoch"]) == ("leadership_deferred", 3)
     error(
         post(routes, "sibling", handoff_path, json={"leadership_epoch": 3, "mode": "defer"}),
-        409, "conflict",
+        409, "conflict", "defer_pending",
     )
     error(post(routes, "target", confirm_path, json={"leadership_epoch": 3}), 403, "forbidden")
     heartbeat(routes, "target")

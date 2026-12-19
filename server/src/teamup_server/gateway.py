@@ -652,11 +652,14 @@ def _event_kinds(value: str | None) -> tuple[str, ...]:
     return kinds
 
 
-def _error(code: str, *, status_code: int | None = None) -> JSONResponse:
+def _error(
+    code: str, *, status_code: int | None = None, reason: str | None = None
+) -> JSONResponse:
     status, message = _ERRORS[code]
-    return JSONResponse(
-        {"error": {"code": code, "message": message}}, status_code or status
-    )
+    body = {"error": {"code": code, "message": message}}
+    if reason is not None:
+        body["error"]["reason"] = reason
+    return JSONResponse(body, status_code or status)
 
 
 async def _reject_body(request: Request) -> None:
@@ -778,7 +781,7 @@ class Gateway:
             request: Request, exc: CollaborationError
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
-            response = _error(exc.code)
+            response = _error(exc.code, reason=exc.reason)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             if _error_route(request) in {

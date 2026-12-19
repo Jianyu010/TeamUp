@@ -259,11 +259,12 @@ def find(client, label, room_path, q, **params):
     return response.json()["matches"]
 
 
-def error(response, status, code):
+def error(response, status, code, reason=None):
     assert response.status_code == status
-    assert response.json() == {
-        "error": {"code": code, "message": response.json()["error"]["message"]}
-    }
+    expected = {"code": code, "message": response.json()["error"]["message"]}
+    if reason is not None:
+        expected["reason"] = reason
+    assert response.json() == {"error": expected}
     assert isinstance(response.json()["error"]["message"], str)
 
 

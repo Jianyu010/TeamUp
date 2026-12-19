@@ -265,7 +265,9 @@ TOOLS = [
         "handoff_room_leadership",
         "Transfer or defer room leadership using the current epoch. Choose requires both "
         "candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes "
-        "for a choice before TeamUp appoints a successor. Set leave to depart on transfer.",
+        "for a choice before TeamUp appoints a successor. Set leave to depart on transfer. "
+        "A conflict refusal carries a reason: stale_epoch, not_a_member, "
+        "successor_unavailable, defer_pending or deadline_expired.",
         LEADERSHIP | {
             "mode": {"type": "string", "enum": ["choose", "auto", "defer"]},
         },
@@ -776,6 +778,8 @@ def create_mcp(
             return content, result
         except ClientError as error:
             detail = error.message
+            if error.reason is not None:
+                detail += f" (reason: {error.reason})"
             if error.code == "member_retired" and session and session["kind"] == "antigravity":
                 if identity_source == "antigravity-per-call":
                     detail += (
