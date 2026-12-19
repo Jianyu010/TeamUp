@@ -316,3 +316,75 @@ def test_status_reads_have_no_side_effects(profile):
         assert wire.reads == reads
     finally:
         projection.close()
+
+
+def host_upstream(projection, core):
+    from teamup_client._authority_upstream import LocalAuthorityUpstream
+
+    return LocalAuthorityUpstream(core, secure_private=True, projection=projection)
+
+
+def test_host_tick_confirms_a_quiet_room_without_a_manual_flush(profile):
+    wire, start, send, core, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    upstream = host_upstream(projection, core)
+    try:
+        status = asyncio.run(upstream.reconciliation_tick())
+        assert status["pending"] is None and status["cursor"] == message_id
+        assert len(wire.posts) == 1, "the host tick never posts"
+    finally:
+        projection.close()
+
+
+def test_host_tick_never_posts_a_new_row(profile):
+    wire, start, send, core, *_ = profile
+    send("first")
+    projection = start()
+    upstream = host_upstream(projection, core)
+    try:
+        assert asyncio.run(upstream.reconciliation_tick()) is None
+        assert not wire.posts and wire.reads == 0
+    finally:
+        projection.close()
+
+
+def test_host_timer_stops_cleanly_on_shutdown(profile):
+    wire, start, send, core, *_ = profile
+    send("first")
+    projection = start()
+    upstream = host_upstream(projection, core)
+
+    async def scenario():
+        await upstream.start_reconciliation()
+        assert upstream._reconcile_task is not None
+        await upstream.close()
+        assert upstream._reconcile_task is None
+        assert not wire.posts
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        projection.close()
+
+
+def test_timer_tick_racing_an_owner_flush_posts_once(profile):
+    wire, start, send, core, *_ = profile
+    message_id, projection = uncertain_pending(wire, start, send)
+    upstream = host_upstream(projection, core)
+
+    async def scenario():
+        release = asyncio.Event()
+        wire.hold = release.wait()
+        tick = asyncio.create_task(upstream.reconciliation_tick())
+        await asyncio.sleep(0)
+        owner = asyncio.create_task(projection.flush())
+        release.set()
+        await asyncio.gather(tick, owner)
+
+    try:
+        asyncio.run(scenario())
+        assert len(wire.posts) == 1, "no lost request and no duplicate"
+        assert projection.status()["state"] == "ready"
+        assert projection.status()["cursor"] == message_id
+    finally:
+        projection.close()
