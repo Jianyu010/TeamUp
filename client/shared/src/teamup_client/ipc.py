@@ -8,6 +8,16 @@ from pathlib import Path
 from ._local import LocalError, open_endpoint
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
+HANDOFF_REFUSAL_REASONS = frozenset(
+    {
+        "stale_epoch",
+        "not_a_member",
+        "successor_unavailable",
+        "defer_pending",
+        "deadline_expired",
+    }
+)
+
 _HISTORY_OPERATIONS = frozenset(
     {
         "register",
@@ -160,6 +170,8 @@ def _decode(response):
                 and isinstance(message, str)
                 and (reason is None or isinstance(reason, str))
             ):
+                if reason not in HANDOFF_REFUSAL_REASONS:
+                    reason = None
                 raise ClientError(code, message, reason=reason)
     raise ValueError
 

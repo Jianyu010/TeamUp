@@ -10,6 +10,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 from teamup_client.ipc import (
+    HANDOFF_REFUSAL_REASONS,
     ClientError,
     argument_digest,
     attach,
@@ -778,7 +779,10 @@ def create_mcp(
             return content, result
         except ClientError as error:
             detail = error.message
-            if error.reason is not None:
+            if (
+                isinstance(error.reason, str)
+                and error.reason in HANDOFF_REFUSAL_REASONS
+            ):
                 detail += f" (reason: {error.reason})"
             if error.code == "member_retired" and session and session["kind"] == "antigravity":
                 if identity_source == "antigravity-per-call":

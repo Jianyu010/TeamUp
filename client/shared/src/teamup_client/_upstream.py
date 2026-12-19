@@ -11,7 +11,7 @@ import httpx
 
 from ._local import LocalError, private_forward_socket
 from ._protocol import decode_json, is_integer, is_secret, is_string
-from .ipc import ClientError
+from .ipc import HANDOFF_REFUSAL_REASONS, ClientError
 
 
 class Request(Protocol):
@@ -142,7 +142,9 @@ def _status_error(response, *, member_auth):
             return ClientError(
                 code,
                 ERROR_MESSAGES.get(code, "Server rejected the request"),
-                reason=reason if is_string(reason, 64) else None,
+                reason=reason
+                if isinstance(reason, str) and reason in HANDOFF_REFUSAL_REASONS
+                else None,
             )
     except (KeyError, TypeError, ValueError, RecursionError):
         pass
