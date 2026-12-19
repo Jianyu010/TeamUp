@@ -930,6 +930,11 @@ def _next_id(connection: sqlite3.Connection, counter: str) -> int:
     ).fetchone()[0]
 
 
+def _session_now() -> int:
+    # Native login sessions age independently of the injected room clock.
+    return int(time())
+
+
 def _system_clock() -> datetime:
     return datetime.fromtimestamp(time(), UTC)
 
@@ -3897,7 +3902,7 @@ class Collaboration:
             ).fetchone():
                 raise CollaborationError("unauthorized")
             return self._insert_account_session(
-                connection, owner_id, purpose, int(self._now_datetime().timestamp()) + _SESSION_SECONDS, renewal_digest
+                connection, owner_id, purpose, _session_now() + _SESSION_SECONDS, renewal_digest
             )
 
     def renew_account_session(self, token: str, renewal_secret: str) -> dict:
@@ -3912,7 +3917,7 @@ class Collaboration:
             ).fetchone()
             if renewal is None or not compare_digest(renewal["secret_digest"], secret_digest):
                 raise CollaborationError("unauthorized")
-            now = int(self._now_datetime().timestamp())
+            now = _session_now()
             session = self._enrollment_session(
                 connection, token_digest, include_session_status=True, now=now,
             )
@@ -3938,7 +3943,7 @@ class Collaboration:
                 connection,
                 owner_id,
                 "console",
-                min(session["expires_at"], int(self._now_datetime().timestamp()) + 3600),
+                min(session["expires_at"], _session_now() + 3600),
             )
             return {**issued, "username": session["username"]}
 
@@ -4017,7 +4022,7 @@ class Collaboration:
             raise CollaborationError("unauthorized")
         if session["disabled"] or session["expires_at"] == 0:
             raise CollaborationError("session_revoked" if include_session_status else "unauthorized")
-        if session["expires_at"] <= (int(self._now_datetime().timestamp()) if now is None else now):
+        if session["expires_at"] <= (_session_now() if now is None else now):
             raise CollaborationError("session_expired" if include_session_status else "unauthorized")
         return session
 
@@ -5303,7 +5308,7 @@ class Collaboration:
             self._deny_console("unauthorized", "missing_session")
         if session["purpose"] != "console":
             self._deny_console("unauthorized", "wrong_purpose")
-        if session["disabled"] or session["expires_at"] <= int(self._now_datetime().timestamp()):
+        if session["disabled"] or session["expires_at"] <= _session_now():
             self._deny_console("unauthorized", "inactive_session")
         return session["owner_id"]
 

@@ -32,11 +32,11 @@ class Ids:
 
 
 def logical_digest(path):
-    # Per-copy filesystem identity and fresh credentials. All clocks, expiry
-    # fields, generation IDs, change history and application rows stay in scope.
+    # Exclude filesystem identity, fresh credentials and Native session expiry
+    # (renewal updates the same column). Room timestamps remain in scope.
     excluded = {
         "server_sync_metadata": {"database_device", "database_inode", "cursor_secret"},
-        "account_sessions": {"token_digest"},
+        "account_sessions": {"token_digest", "expires_at"},
     }
     with closing(sqlite3.connect(path)) as db:
         tables = db.execute(
@@ -131,7 +131,9 @@ def test_purpose_counters_are_local_to_one_write(tmp_path):
         assert ids.calls == ["change_group:0", "membership:0", "room:0", "membership:1"]
 
 
-def test_session_lifetime_uses_injected_clock(tmp_path):
+def test_session_lifetime_ignores_room_clock_advance(tmp_path, monkeypatch):
+    wall = START
+    monkeypatch.setattr("teamup_core.collaboration.time", lambda: wall.timestamp())
     now = START
     db = Collaboration(tmp_path / "clock.db", {}, clock=lambda: now)
     password, secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -143,13 +145,20 @@ def test_session_lifetime_uses_injected_clock(tmp_path):
     console = db.issue_console_session(token)
     assert console["expires_at"] == int(START.timestamp()) + 3600
     db.console_capabilities(console["access_token"])
-    now += timedelta(hours=1, seconds=1)
+    now += timedelta(hours=48)
+    db.console_capabilities(console["access_token"])
+    assert db.issue_console_session(token)["expires_at"] == console["expires_at"]
+    assert (
+        db.renew_account_session(token, secret)["expires_at"] == session["expires_at"]
+    )
+
+    wall += timedelta(hours=1, seconds=1)
     with pytest.raises(CollaborationError, match="unauthorized"):
         db.console_capabilities(console["access_token"])
-    now = START + timedelta(hours=8, seconds=-1)
+    wall = START + timedelta(hours=8, seconds=-1)
     renewed = db.renew_account_session(token, secret)
-    assert renewed["expires_at"] == int(now.timestamp()) + 8 * 3600
-    now += timedelta(hours=9)
+    assert renewed["expires_at"] == int(wall.timestamp()) + 8 * 3600
+    wall += timedelta(hours=9)
     with pytest.raises(CollaborationError, match="unauthorized"):
         db.issue_console_session(token)
 
@@ -234,6 +243,7 @@ def test_wall_time_ids_and_credential_sources():
     assert sorted(sources) == sorted(
         [
             ("_room_changes.py", "random_id", "uuid4"),
+            ("collaboration.py", "_session_now", "time"),
             ("collaboration.py", "_system_clock", "time"),
             ("collaboration.py", "_new_id", "_id_factory"),
         ]
