@@ -30,6 +30,8 @@ class Coordinator:
     ):
         self.bindings = bindings
         self._tickets = Tickets()
+        self.secure_private = bindings.secure_private
+        self._room_access = self.secure_private or getattr(upstream, "public_rooms_only", False) is True
         self.delivery = delivery
         self.inbox = inbox
         self.lifecycle = lifecycle
@@ -55,6 +57,12 @@ class Coordinator:
         return await self.bindings.verify_console_account(include_session_status=include_session_status)
 
     async def console_account_post(self, path: str, body: dict | None) -> dict:
+        if not self.secure_private and (
+            path.startswith("/account/private-") or path.endswith("/revive")
+            or (body or {}).get("visibility") == "private"
+            or (path.startswith("/account/rooms/") and not self._room_access)
+        ):
+            raise ClientError("private_transport_unavailable", "Private operations are disabled.")
         token = self.bindings.account_token
         if not token:
             raise ClientError("unauthorized", "Sign in with a TeamUp account first.")
@@ -149,7 +157,27 @@ class Coordinator:
             )
         self.invalidate_rooms(session)
 
+    def _require_transport(self, method, params):
+        if self.secure_private:
+            return
+        if (
+            method in {
+                "open_dm", "send_dm", "read_dm", "invite_to_room", "list_room_invitations",
+                "revoke_room_invitation", "list_my_invitations", "private_retention_policy",
+                "revive_room",
+            }
+            or params.get("visibility") == "private"
+            or "invitation_id" in params or "invitation_token" in params
+            or (not self._room_access and (
+                "room_id" in params or "parent_room_id" in params
+                or method in {"list_rooms", "list_joinable_rooms", "list_archived_rooms",
+                              "notifications", "mention_status"}
+            ))
+        ):
+            raise ClientError("private_transport_unavailable", "Private operations are disabled.")
+
     async def room_command(self, session_id, method, params):
+        self._require_transport(method, params)
         if self._room_commands is None or not self._room_commands.supports(method):
             return None
         session = self.bindings.console_session(session_id)
@@ -241,6 +269,7 @@ class Coordinator:
                 "Provide a name of up to three words and a one-line description.",
             )
         identity, install = self.bindings.identity(key, session_ref)
+        self._require_transport(method, params)
         if retired := self.bindings.retired.get(identity):
             if method == "retire_identity" and self.lifecycle.visible_retired(retired):
                 return self.lifecycle.retirement_receipt(retired)
@@ -267,7 +296,7 @@ class Coordinator:
                 self.delivery.wake_delivery(session.identity, status["wake_readiness"])
                 if status["state"] == "bound" else None
             )
-            return {**status, "secure_private": True, "wake_delivery": delivery}
+            return {**status, "secure_private": self.secure_private, "wake_delivery": delivery}
         if method == "connect_binding":
             return await self.bindings.connect_binding(session, sync_retirement=self.lifecycle.sync_retirement, **params)
         if method == "release_binding":
@@ -504,7 +533,7 @@ class Coordinator:
         return self.bindings.console_id(identity)
 
     def console_retired_sessions(self) -> list[dict]:
-        return self.lifecycle.console_retired_sessions()
+        return self.lifecycle.console_retired_sessions() if self.secure_private else []
 
     def console_pending_retirement_binding(self, session_id):
         for identity, (session, receipt) in self.bindings.pending_retirements.items():
@@ -521,6 +550,8 @@ class Coordinator:
     async def console_session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None
     ) -> dict:
+        if room_id is not None:
+            self._require_transport("leave_room", {"room_id": room_id})
         if room_id is None:
             for identity, profile in self.bindings.retired.items():
                 if self._console_id(identity) == session_id and self.lifecycle.visible_retired(profile):
@@ -554,6 +585,8 @@ class Coordinator:
         conversation: str | None = None,
         before: int | None = None,
     ) -> dict:
+        if not self.secure_private:
+            return {"state": "private_transport_unavailable"}
         return await self.lifecycle.console_retired_history(session_id, after=after, kind=kind, conversation=conversation, before=before)
 
     async def console_maintenance_notice(self) -> dict:
@@ -594,7 +627,7 @@ class Coordinator:
         return "unavailable" in self.console_inactive_read_errors()
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
-        return self.bindings.console_sessions()
+        return self.bindings.console_sessions() if self._room_access else ()
 
     def console_secure_private(self, session_id: str) -> bool:
         """The private path that `binding_status.secure_private` reports for a Console session.
@@ -603,7 +636,7 @@ class Coordinator:
         sessions it currently serves; anything else, including a session it no
         longer serves, has no confirmed private path for a Console read.
         """
-        return any(session.id == session_id for session in self.bindings.console_sessions())
+        return self.secure_private and any(session.id == session_id for session in self.bindings.console_sessions())
 
     def console_wake_unconfirmed(self, session_id: str) -> bool:
         session = self.bindings.console_session(session_id)
@@ -624,6 +657,8 @@ class Coordinator:
         task.add_done_callback(finished)
 
     def start_session(self, session):
+        if not self._room_access:
+            return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return
         for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):

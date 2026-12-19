@@ -1,7 +1,7 @@
 """Standalone completeness gate for backend contract evidence."""
 
 import argparse
-from collections import Counter
+import ast
 from itertools import product
 from pathlib import Path
 
@@ -44,23 +44,251 @@ RELEASE_V1 = (
 )
 
 
+HERE = Path(__file__).resolve().parent
+PHASES = ("setup", "call", "teardown")
+
+
+def source(case):
+    if case in TRANSPORT_V1:
+        return HERE / "test_transport.py"
+    if case in TRANSPORT_V2:
+        return HERE / "test_faults.py"
+    if case in RELEASE_V1:
+        return HERE / f"test_release_{case}.py"
+    raise ValueError(case)
+
+
+def required_nodes(case):
+    return ("test_v1", "test_negative") if case in RELEASE_V1 else ("test_v1",)
+
+
+# Test infrastructure outside this folder also participates in the audit.
+HARNESS_MODULES = (
+    "tests._source",
+    "tests.integration.test_loop",
+    "tests.integration.test_wake",
+    "tests.scenarios._stack",
+    "tests.scenarios._room_sync",
+    "tests.scenarios._scenario_browser",
+    "scripts.ops.snapshot_sqlite",
+)
+LOCAL_HELPERS = {
+    "._native_peers",
+    ".authority_peers",
+    ".private_release_helpers",
+    ".replay_release_helpers",
+}
+ALLOWED_IMPORTS = {
+    "argparse",
+    "asyncio",
+    "contextlib",
+    "dataclasses",
+    "datetime",
+    "hashlib",
+    "http.server",
+    "json",
+    "math",
+    "os",
+    "pathlib",
+    "pty",
+    "re",
+    "secrets",
+    "select",
+    "shutil",
+    "socket",
+    "socketserver",
+    "sqlite3",
+    "ssl",
+    "stat",
+    "subprocess",
+    "sys",
+    "tempfile",
+    "threading",
+    "time",
+    "urllib.parse",
+    "uuid",
+    "httpx",
+    "mcp",
+    "mcp.client.stdio",
+    "playwright",
+    "pytest",
+    "uvicorn",
+    "teamup_core",
+    "teamup_client._designated",
+    "teamup_client.ipc",
+    "teamup_client.main",
+    "teamup_client.providers.feishu",
+    "teamup_client.providers.slack",
+    "teamup_server.collaboration",
+    "teamup_server.main",
+    *HARNESS_MODULES,
+    *LOCAL_HELPERS,
+}
+
+
+# Only the standalone runtime tracer controls child process launch.
+TRACE_IMPORTS = {
+    "inspect",
+    "runpy",
+    "sys.monitoring",
+    "unittest.mock",
+    ".witness",
+    "tests.contract.backend_parity.witness",
+}
+
+
+def prohibited_imports(code, *, integration=False, tracer=False):
+    """Require reviewed modules, independent of symbol spelling or aliases."""
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, ast.Import):
+            imports = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
+            imports = [module] if node.module else [module + a.name for a in node.names]
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "__import__"
+        ):
+            yield "__import__"
+            continue
+        else:
+            continue
+        for path in imports:
+            if integration and path in {"test_loop", "test_wake"}:
+                continue
+            if tracer and path in TRACE_IMPORTS:
+                continue
+            if path not in ALLOWED_IMPORTS:
+                yield path
+
+
+def empty_nodes(code):
+    """Twins must drive distinct scenarios, ignoring comments and docstrings."""
+    seen = set()
+    for node in ast.parse(code).body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name not in {"test_v1", "test_negative"}:
+            continue
+        calls = [
+            ast.dump(part)
+            for statement in node.body
+            for part in ast.walk(statement)
+            if isinstance(part, ast.Call)
+            and not (
+                isinstance(part.func, ast.Name)
+                and part.func.id
+                in {"print", "repr", "str", "bool", "len", "test_v1", "test_negative"}
+            )
+        ]
+        signature = tuple(calls)
+        if not signature or signature in seen:
+            yield node.name
+        seen.add(signature)
+
+
+def audit_sources():
+    root = HERE.parents[2]
+    excluded = {
+        HERE / name
+        for name in (
+            "test_gate.py",
+            "test_transport.py",
+            "test_faults.py",
+            "run_matrix.py",
+        )
+    }
+    paths = set(HERE.rglob("*.py")) - excluded
+    helpers = {
+        root.joinpath(*name.split(".")).with_suffix(".py") for name in HARNESS_MODULES
+    }
+    problems = set()
+    for path in paths | helpers:
+        code = path.read_text(encoding="utf-8")
+        for name in empty_nodes(code):
+            problems.add(f"{path.name} placeholder or copied twin {name}")
+        integration = path in helpers and path.parent.name == "integration"
+        tracer = path in {HERE / "witness.py", HERE / "test_witness.py"}
+        for forbidden in prohibited_imports(
+            code, integration=integration, tracer=tracer
+        ):
+            problems.add(f"{path.name} unapproved import {forbidden}")
+    return problems
+
+
 class Evidence:
     def __init__(self):
-        self.passed = Counter()
+        self.nodes = {}
+        self.phases = {}
         self.invalid = set()
+        self.witnessed = set()
+
+    def pytest_deselected(self, items):
+        self.invalid.update(item.nodeid for item in items)
+
+    def pytest_collection_finish(self, session):
+        for item in session.items:
+            if item.get_closest_marker("xfail") is not None:
+                self.invalid.add(item.nodeid)
+            function = getattr(item, "originalname", None)
+            if function not in ("test_v1", "test_negative"):
+                continue
+            params = getattr(getattr(item, "callspec", None), "params", {})
+            provider = params.get("provider")
+            case = params.get("case", params.get("scenario"))
+            if provider not in PROVIDERS or case not in TRANSPORT_V2 + RELEASE_V1:
+                self.invalid.add(item.nodeid)
+                continue
+            name = f"{function}[{provider}-{case}]"
+            cell = (provider, case, function)
+            module = source(case)
+            parameter = "scenario" if case in TRANSPORT_V1 else "case"
+            if (
+                function not in required_nodes(case)
+                or item.obj.__name__ != function
+                or params.get(parameter) != case
+                or item.nodeid.split("::")[1:] != [name]
+                or item.path.resolve() != module
+                or Path(item.obj.__code__.co_filename).resolve() != module
+                or cell in self.phases
+            ):
+                self.invalid.add(item.nodeid)
+                continue
+            self.nodes[item.nodeid] = cell
+            self.phases[cell] = []
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_call(self, item):
+        cell = self.nodes.get(item.nodeid)
+        if cell is None or cell[1] not in RELEASE_V1:
+            return (yield)
+        from tests.contract.backend_parity.witness import observe
+
+        with observe(*cell):
+            result = yield
+        self.witnessed.add(cell)
+        return result
 
     def pytest_runtest_logreport(self, report):
-        case = report.nodeid.rsplit("::", 1)[-1]
-        if report.skipped or report.failed or hasattr(report, "wasxfail"):
-            self.invalid.add(case)
-        elif report.when == "call" and report.passed:
-            self.passed[case] += 1
+        if not report.passed or hasattr(report, "wasxfail"):
+            self.invalid.add(report.nodeid)
+            return
+        if cell := self.nodes.get(report.nodeid):
+            self.phases[cell].append(report.when)
 
     def gaps(self, cases):
         return {
             f"{provider}/{case}"
             for provider, case in product(PROVIDERS, cases)
-            if self.passed[f"test_v1[{provider}-{case}]"] != 1
+            if any(
+                tuple(self.phases.get((provider, case, function), ())) != PHASES
+                or (
+                    case in RELEASE_V1
+                    and (provider, case, function) not in self.witnessed
+                )
+                for function in required_nodes(case)
+            )
         }
 
 
@@ -68,14 +296,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--release", action="store_true")
     options = parser.parse_args()
+    if not __debug__:
+        parser.error(
+            "Backend gates require Python assertions. Remove -O or PYTHONOPTIMIZE."
+        )
     evidence = Evidence()
-    here = Path(__file__).parent
+    files = [source(case) for case in TRANSPORT_V2]
+    if options.release:
+        evidence.invalid.update(audit_sources())
+        files.extend(source(case) for case in RELEASE_V1 if source(case).is_file())
     result = pytest.main(
-        [
-            "-q",
-            str(here / "test_transport.py"),
-            str(here / "test_faults.py"),
-        ],
+        ["-q", *map(str, dict.fromkeys(files))],
         plugins=[evidence],
     )
     missing = evidence.gaps(TRANSPORT_V2)
@@ -84,8 +315,10 @@ def main():
         print("Missing transport evidence:", sorted(missing))
     if evidence.invalid:
         print("Invalid evidence:", sorted(evidence.invalid))
-    if pending:
+    if pending and options.release:
         print("Unverified collaboration capabilities:", sorted(pending))
+    if not options.release:
+        print("Transport only. Run with --release to assess collaboration parity.")
     return int(
         bool(result or missing or evidence.invalid or (options.release and pending))
     )

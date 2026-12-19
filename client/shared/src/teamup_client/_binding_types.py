@@ -81,6 +81,8 @@ TransitionListener = Callable[[BindingTransition], None]
 class BindingView(Protocol):
     """Narrow read/verify protocol consumed by DeliveryManager without importing _bindings."""
 
+    secure_private: bool
+
     @property
     def signed_in_console(self) -> bool: ...
 
