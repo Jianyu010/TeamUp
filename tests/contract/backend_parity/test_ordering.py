@@ -1,0 +1,717 @@
+"""Ordering and replay cases at the bound external provider boundary (#415).
+
+Every case runs the real Slack and Feishu adapters over an injected transport
+boundary and the real `Mailbox`, so the evidence these cases consume is the
+evidence the adapters declare. Native is absent on purpose: this contract adds
+no native ordering evidence kind, so the native variant of the ordering cases
+stays with the native owners (#417).
+
+The cases that need declared evidence run on Slack alone, because Feishu
+declares `order none` and the late-row, head-regression and window rules do not
+apply to it. The cases that need no ordering evidence run on both adapters.
+"""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from teamup_client._external import Mailbox
+from teamup_client.communication import ProviderError
+from teamup_client.providers.feishu import Feishu
+from teamup_client.providers.slack import Slack
+
+from .run_matrix import ORDERING_SLACK_ONLY, ORDERING_V1
+
+ROOM = "bound-room"
+SECRET = "synthetic-credential"
+AGENT = "pilot"
+PEER = "peer"
+AUTHOR_A = "peer-a"
+AUTHOR_B = "peer-b"
+FEISHU_TOKEN = "/open-apis/auth/v3/tenant_access_token/internal"
+
+HEAD = "1700000000.002000"
+LATE = "1700000000.001900"
+NEWER = "1700000000.002100"
+OLDER = "1700000000.001800"
+GOOD = "1700000000.002200"
+DUPLICATE = "1700000000.001950"
+
+
+def wire_text(sender, target, body):
+    """The header the Mailbox puts on every outgoing room message."""
+    return f"[TeamUp {sender} -> {target}]\n{body}"
+
+
+def mention(ref, author=PEER, body=None):
+    return (ref, author, wire_text(PEER, AGENT, ref if body is None else body))
+
+
+def page_rows(provider, rows):
+    """Shape (reference, author, text) triples the way each provider returns them."""
+    if provider == "slack":
+        return [
+            {"type": "message", "ts": ref, "text": text, "bot_id": author}
+            for ref, author, text in rows
+        ]
+    return [
+        {
+            "message_id": ref,
+            "chat_id": ROOM,
+            "sender": {"id": author},
+            "msg_type": "text",
+            "body": {"content": json.dumps({"text": text})},
+        }
+        for ref, author, text in rows
+    ]
+
+
+def auth_response(provider):
+    if provider == "slack":
+        return httpx.Response(
+            200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
+        )
+    return httpx.Response(
+        200, json={"code": 0, "tenant_access_token": "tenant", "expire": 900}
+    )
+
+
+def is_auth_path(provider, path):
+    return path == ("/api/auth.test" if provider == "slack" else FEISHU_TOKEN)
+
+
+@asynccontextmanager
+async def boundary(provider, handler):
+    """The real adapter over one injected transport boundary."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        adapter = (
+            Slack(http, SECRET, "workspace", ROOM)
+            if provider == "slack"
+            else Feishu(http, SECRET, "workspace", ROOM)
+        )
+        yield SimpleNamespace(http=http, room=adapter, room_id=ROOM)
+
+
+class Pages:
+    """Serve the scripted pages in read order, repeating the last one.
+
+    A script entry is `(rows, more)`. Every read yields, so two racing syncs
+    really overlap at the boundary.
+    """
+
+    def __init__(self, provider, script):
+        self.provider = provider
+        self.script = script
+        self.reads = 0
+        self.requests = []
+
+    async def http(self, request):
+        path = request.url.path
+        params = dict(request.url.params)
+        self.requests.append((request.method, path, params))
+        if is_auth_path(self.provider, path):
+            return auth_response(self.provider)
+        await asyncio.sleep(0)
+        rows, more = self.script[min(self.reads, len(self.script) - 1)]
+        self.reads += 1
+        token = f"c{self.reads}" if more else ""
+        if self.provider == "slack":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": rows,
+                    "response_metadata": {"next_cursor": token},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {"items": rows, "page_token": token, "has_more": more},
+            },
+        )
+
+
+def refs_of(mail):
+    # Private seam: mail.timeline is public, but it exposes the stored rows.
+    return [row[1] for row in mail.timeline(limit=200)]
+
+
+def seq_of(mail, ref):
+    return mail.timeline(ref=ref)[0][0]
+
+
+def head_of(mail):
+    # Private seam: the Mailbox owns this sqlite handle (mail.db); a refactor of
+    # _external.Mailbox that renames it must update this helper.
+    row = mail.db.execute("SELECT ref FROM timeline_progress").fetchone()
+    return row[0] if row else None
+
+
+def open_mail(at, directory):
+    return Mailbox(at.room, Path(directory) / "history", "scope", at.room_id, AGENT)
+
+
+async def check_late_row(provider):
+    """A late row after the boundary is inserted and its mention is recorded."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (page_rows(provider, [mention(HEAD), mention(LATE, AUTHOR_B)]), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                assert refs_of(mail) == [HEAD]
+                assert head_of(mail) == HEAD
+                await mail.synchronize()
+                assert refs_of(mail) == [HEAD, LATE]
+                # Local sequence is arrival order: the late row arrives later.
+                assert seq_of(mail, LATE) > seq_of(mail, HEAD)
+                assert head_of(mail) == HEAD
+                assert mail.unread_count(AGENT) == 2
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+async def check_history_gap_behind_boundary(provider):
+    """A row newer by evidence behind the boundary is refused."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (page_rows(provider, [mention(HEAD), mention(NEWER, AUTHOR_B)]), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                before = refs_of(mail)
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                assert refused.value.code == "history_gap"
+                assert refs_of(mail) == before
+                assert head_of(mail) == HEAD
+                refusal = mail.status()["refusal"]
+                assert refusal["code"] == "history_gap"
+                assert refusal["reference"] == NEWER
+            finally:
+                mail.close()
+
+
+async def check_head_regression(provider):
+    """A row older by evidence ahead of the boundary moves no head."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (page_rows(provider, [mention(OLDER, AUTHOR_B), mention(HEAD)]), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                await mail.synchronize()
+                assert refs_of(mail) == [HEAD, OLDER]
+                assert head_of(mail) == HEAD
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+async def check_burst_finds_head(provider):
+    """A burst larger than one page still finds the stored head."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (page_rows(provider, [mention(GOOD), mention(NEWER)]), True),
+            (page_rows(provider, [mention("1700000000.001960"), mention(LATE)]), True),
+            (page_rows(provider, [mention(HEAD), mention(OLDER)]), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                assert head_of(mail) == HEAD
+                await mail.synchronize()
+                assert set(refs_of(mail)) == {
+                    HEAD,
+                    NEWER,
+                    GOOD,
+                    "1700000000.001960",
+                    LATE,
+                    OLDER,
+                }
+                assert len(refs_of(mail)) == 6
+                assert head_of(mail) == GOOD
+            finally:
+                mail.close()
+
+
+async def check_missing_timestamp(provider):
+    """A row with no timestamp is not an error and carries no ordered_at."""
+    ref = "not-a-timestamp"
+    wire = Pages(provider, [(page_rows(provider, [mention(ref)]), False)])
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                page = await at.room.read_changes(None)
+                assert page.changes[0].ordered_at is None
+                await mail.synchronize()
+                assert refs_of(mail) == [ref]
+                assert head_of(mail) == ref
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+async def check_slack_ts_last_digit(provider):
+    """Two `ts` values that differ only in the last digit order as integers."""
+    first, second = "1700000000.000001", "1700000000.000002"
+    wire = Pages(
+        provider,
+        [
+            (
+                page_rows(
+                    provider,
+                    [
+                        mention(second, body="second"),
+                        mention(first, body="first"),
+                    ],
+                ),
+                False,
+            )
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                page = await at.room.read_changes(None)
+                assert [type(change.ordered_at) for change in page.changes] == [
+                    int,
+                    int,
+                ]
+                assert [change.ordered_at for change in page.changes] == [
+                    1700000000000002,
+                    1700000000000001,
+                ]
+                await mail.synchronize()
+                assert head_of(mail) == second
+                assert refs_of(mail) == [first, second]
+            finally:
+                mail.close()
+
+
+async def check_tie_tiebreak(provider):
+    """Equal evidence with different content orders by the declared tiebreak."""
+    # The two references differ beyond the microsecond, so their normalized
+    # evidence is equal while the references stay distinct.
+    first, second, third = (
+        "1700000000.0000002",
+        "1700000000.0000001",
+        "1700000000.0000003",
+    )
+    wire = Pages(
+        provider,
+        [
+            (
+                page_rows(
+                    provider,
+                    [mention(first, body="first"), mention(second, body="second")],
+                ),
+                False,
+            ),
+            (
+                page_rows(
+                    provider,
+                    [mention(third, body="third"), mention(first, body="first")],
+                ),
+                False,
+            ),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                page = await at.room.read_changes(None)
+                assert page.changes[0].ordered_at == page.changes[1].ordered_at
+                # The declared tiebreak is the provider's page position: the row
+                # the provider placed first receives the later local sequence.
+                assert refs_of(mail) == [second, first]
+                assert head_of(mail) == first
+                await mail.synchronize()
+                assert refs_of(mail) == [second, first, third]
+                # Equal evidence does not move the head.
+                assert head_of(mail) == first
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+async def check_duplicate_reference(provider):
+    """A repeated reference with a different author is refused."""
+    wire = Pages(
+        provider,
+        [
+            (
+                page_rows(
+                    provider,
+                    [
+                        mention(GOOD),
+                        mention(DUPLICATE, AUTHOR_A),
+                        mention(DUPLICATE, AUTHOR_B),
+                    ],
+                ),
+                False,
+            )
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                assert refused.value.code == "duplicate_reference"
+                # The refusal rolled back the whole page and applied no other row.
+                assert refs_of(mail) == []
+                assert mail.unread_count(AGENT) == 0
+                assert head_of(mail) is None
+                refusal = mail.status()["refusal"]
+                assert refusal["code"] == "duplicate_reference"
+                assert refusal["reference"] == DUPLICATE
+            finally:
+                mail.close()
+
+
+async def check_edited_row(provider):
+    """An edited row inside the window keeps the first-stored content."""
+    wire = Pages(
+        provider,
+        [
+            (
+                page_rows(provider, [mention(HEAD), mention(LATE, body="original")]),
+                False,
+            ),
+            (
+                page_rows(provider, [mention(HEAD), mention(LATE, body="edited")]),
+                False,
+            ),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                stored = mail.timeline(limit=10)
+                assert [row[5] for row in stored] == ["original", HEAD]
+                await mail.synchronize()
+                assert mail.timeline(limit=10) == stored
+                assert mail.status()["edits"] == {LATE: 1}
+                assert mail.status()["refusal"] is None
+                assert head_of(mail) == HEAD
+            finally:
+                mail.close()
+
+
+async def check_window_edge(provider):
+    """A row just inside the window is inserted and a row just outside is not."""
+    behind = [
+        mention(f"1700000000.{2000 - index:06d}", body=f"behind {index}")
+        for index in range(1, 102)
+    ]
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (page_rows(provider, [mention(HEAD)]), True),
+            (page_rows(provider, behind[:50]), True),
+            (page_rows(provider, behind[50:100]), True),
+            (page_rows(provider, behind[100:]), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                assert refs_of(mail) == [HEAD]
+                await mail.synchronize()
+                stored = refs_of(mail)
+                assert behind[99][0] in stored
+                assert behind[100][0] not in stored
+                assert len(stored) == 101
+                # The scan stopped at the window, so the last page was never read.
+                assert wire.reads == 4
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+async def check_rebaseline(provider):
+    """The single owner action clears the refusal and rescans from the head."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (
+                page_rows(
+                    provider,
+                    [
+                        mention(HEAD),
+                        mention(DUPLICATE, AUTHOR_A),
+                        mention(DUPLICATE, AUTHOR_B),
+                        mention(OLDER),
+                    ],
+                ),
+                False,
+            ),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                assert refused.value.code == "duplicate_reference"
+                assert mail.status()["refusal"]["reference"] == DUPLICATE
+                assert mail.status()["acknowledged"] == []
+
+                await mail.rebaseline()
+                status = mail.status()
+                assert status["refusal"] is None
+                assert status["acknowledged"] == [DUPLICATE]
+                assert status["head"] == HEAD
+                # The rescan from the stored head delivered the mention behind it.
+                assert refs_of(mail) == [HEAD, OLDER]
+                # Later scans skip the acknowledged reference.
+                await mail.synchronize()
+                assert refs_of(mail) == [HEAD, OLDER]
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+async def check_rebaseline_skip(provider):
+    """Skip moves to the provider's current newest row and records the range."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (page_rows(provider, [mention(GOOD), mention(NEWER)]), False),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                # The stored head is no longer found, so the refusal names it.
+                assert refused.value.code == "history_gap"
+                assert mail.status()["refusal"]["reference"] == HEAD
+
+                await mail.rebaseline(skip=True)
+                status = mail.status()
+                assert status["refusal"] is None
+                assert status["acknowledged"] == []
+                assert status["head"] == GOOD
+                assert status["skipped"]["from"] == HEAD
+                assert status["skipped"]["to"] == GOOD
+                assert type(status["skipped"]["time"]) is int
+                # The row between the old head and the new one was skipped.
+                assert refs_of(mail) == [HEAD, GOOD]
+            finally:
+                mail.close()
+
+
+async def check_refusal_restart(provider):
+    """The refusal state is written after the rollback and survives a restart."""
+    wire = Pages(
+        provider,
+        [
+            (page_rows(provider, [mention(HEAD)]), False),
+            (
+                page_rows(
+                    provider,
+                    [
+                        mention(HEAD),
+                        mention(DUPLICATE, AUTHOR_A),
+                        mention(DUPLICATE, AUTHOR_B),
+                    ],
+                ),
+                False,
+            ),
+        ],
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "history"
+            mail = Mailbox(at.room, path, "scope", at.room_id, AGENT)
+            try:
+                await mail.synchronize()
+                with pytest.raises(ProviderError) as refused:
+                    await mail.synchronize()
+                assert refused.value.code == "duplicate_reference"
+                stored = mail.status()["refusal"]
+                assert refs_of(mail) == [HEAD]
+            finally:
+                mail.close()
+            restarted = Mailbox(at.room, path, "scope", at.room_id, AGENT)
+            try:
+                assert restarted.status()["refusal"] == stored
+                assert head_of(restarted) == HEAD
+                assert refs_of(restarted) == [HEAD]
+            finally:
+                restarted.close()
+
+
+async def check_concurrent_read_retry(provider):
+    """Both syncs succeed, exactly one applies, and the head is unchanged."""
+    wire = Pages(provider, [(page_rows(provider, [mention(HEAD)]), False)])
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                results = await asyncio.gather(
+                    mail.synchronize(), mail.synchronize(), return_exceptions=True
+                )
+                assert len(results) == 2
+                assert results == [at.room.author_id, at.room.author_id]
+                assert refs_of(mail) == [HEAD]
+                assert len(refs_of(mail)) == len(set(refs_of(mail)))
+                assert head_of(mail) == HEAD
+                assert mail.unread_count(AGENT) == 1
+                assert mail.status()["refusal"] is None
+            finally:
+                mail.close()
+
+
+class BoundaryPages:
+    """The Slack inclusive boundary: `latest` at the stored head, `inclusive`.
+
+    With `latest` at the boundary and `inclusive` true the provider answers with
+    the boundary row itself, as the vendor page's typical response shows.
+    """
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.reads = 0
+        self.requests = []
+
+    async def http(self, request):
+        path = request.url.path
+        params = dict(request.url.params)
+        self.requests.append((request.method, path, params))
+        if path == "/api/auth.test":
+            return auth_response("slack")
+        assert path == "/api/conversations.history"
+        assert params["oldest"] == "0" and params["inclusive"] == "true"
+        continuation = params.get("cursor") == "c1"
+        if continuation:
+            # The provider returns the head row again.
+            assert params["latest"] == self.pages["latest"]
+        rows, more = self.pages["second" if continuation else "first"]
+        self.reads += 1
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": rows,
+                "response_metadata": {"next_cursor": "c1" if more else ""},
+            },
+        )
+
+
+async def check_slack_inclusive_boundary(provider):
+    """The head row is not inserted twice and the head does not move."""
+    head_row = page_rows(provider, [mention(HEAD)])
+    wire = BoundaryPages(
+        {
+            "latest": HEAD,
+            "first": (head_row, True),
+            "second": (
+                head_row + page_rows(provider, [mention(LATE, AUTHOR_B)]),
+                False,
+            ),
+        }
+    )
+    async with boundary(provider, wire.http) as at:
+        with TemporaryDirectory() as directory:
+            mail = open_mail(at, directory)
+            try:
+                await mail.synchronize()
+                await mail.synchronize()
+                stored = refs_of(mail)
+                assert stored == [LATE, HEAD]
+                assert stored.count(HEAD) == 1
+                assert head_of(mail) == HEAD
+                assert mail.status()["refusal"] is None
+                # The adapter dropped the boundary row it had already delivered.
+                assert wire.requests[-1][2]["latest"] == HEAD
+                assert wire.requests[-1][2]["cursor"] == "c1"
+            finally:
+                mail.close()
+
+
+async def exercise(provider, case):
+    await {
+        "late_row": check_late_row,
+        "history_gap_behind_boundary": check_history_gap_behind_boundary,
+        "head_regression": check_head_regression,
+        "burst_finds_head": check_burst_finds_head,
+        "missing_timestamp": check_missing_timestamp,
+        "slack_ts_last_digit": check_slack_ts_last_digit,
+        "tie_tiebreak": check_tie_tiebreak,
+        "duplicate_reference": check_duplicate_reference,
+        "edited_row": check_edited_row,
+        "window_edge": check_window_edge,
+        "rebaseline": check_rebaseline,
+        "rebaseline_skip": check_rebaseline_skip,
+        "refusal_restart": check_refusal_restart,
+        "concurrent_read_retry": check_concurrent_read_retry,
+        "slack_inclusive_boundary": check_slack_inclusive_boundary,
+    }[case](provider)
+
+
+# The preserved strict regression owns `reordered_history` in its own module, so
+# this module collects every other ordering case.
+CASES = [
+    (provider, case)
+    for case in ORDERING_V1
+    if case != "reordered_history"
+    for provider in (("slack",) if case in ORDERING_SLACK_ONLY else ("slack", "feishu"))
+]
+
+
+@pytest.mark.parametrize(
+    "provider,case", CASES, ids=[f"{provider}-{case}" for provider, case in CASES]
+)
+def test_v1(provider, case):
+    asyncio.run(exercise(provider, case))
