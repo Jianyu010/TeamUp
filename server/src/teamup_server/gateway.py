@@ -338,6 +338,23 @@ class _RoomInvitation(_Body):
     issue_token: Annotated[bool, Field(strict=True)] = False
 
 
+class _RoomShare(_Body):
+    client_request_id: _Identifier
+    username: _ShortText | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+    @field_validator("username")
+    @classmethod
+    def require_explicit_username(cls, value: str | None) -> str:
+        # Only omission may issue an unrestricted token.
+        if value is None:
+            raise ValueError("Expected a username")
+        return value
+
+
+class _RedeemRoomShare(_Body):
+    share_token: _ShortText
+
+
 class _JoinRoom(_Body):
     invitation_id: _Identifier | None = None
     invitation_token: _ShortText | None = None
@@ -1280,6 +1297,46 @@ class Gateway:
         ) -> dict:
             _no_store(response)
             return collaboration.revoke_room_invitation(token, room_id, invitation_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/share-tokens", dependencies=[Depends(_require_utf8)]
+        )
+        def create_room_share(
+            token: _Bearer, room_id: _Identifier, body: _RoomShare, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.create_room_share(
+                token, room_id, **body.model_dump(exclude_unset=True)
+            )
+
+        @app.get(
+            "/v1/rooms/{room_id}/share-tokens", dependencies=[Depends(_reject_body)]
+        )
+        def list_room_shares(
+            token: _Bearer, room_id: _Identifier, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.list_room_shares(token, room_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/share-tokens/{share_id}/revoke",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def revoke_room_share(
+            token: _Bearer, room_id: _Identifier, share_id: _Identifier,
+            body: _Body, response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.revoke_room_share(token, room_id, share_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/share-tokens/redeem", dependencies=[Depends(_require_utf8)]
+        )
+        def redeem_room_share(
+            token: _Bearer, room_id: _Identifier, body: _RedeemRoomShare, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.redeem_room_share(token, room_id, body.share_token)
 
         @app.get("/v1/invitations", dependencies=[Depends(_reject_body)])
         def list_my_invitations(token: _Bearer, response: Response) -> dict:

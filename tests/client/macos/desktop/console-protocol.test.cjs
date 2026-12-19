@@ -25,7 +25,7 @@ test("serves the bundled console without a running Client", async () => {
   assert.match(html, /id="board-toggle"[^>]*aria-controls="board-panel"[^>]*aria-expanded="false"/);
   assert.match(html, /id="room-id"[\s\S]*id="board-panel"[^>]*hidden/);
   assert.doesNotMatch(html, /id="room-session-actions"/);
-  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs"]) {
+  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs", "/console-room-share.mjs"]) {
     const script = await handle(new Request(origin + asset));
     assert.equal(script.status, 200);
     assert.equal(script.headers.get("Content-Type"), "text/javascript; charset=utf-8");
@@ -692,3 +692,35 @@ for (const success of [true, false]) {
     assert.deepEqual(events, success ? ["forget"] : ["read"]);
   });
 }
+
+test("room share operations preserve session and actor, with secrets only in the body", async t => {
+  const received = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    received.push([req.method, req.url, body]);
+    res.writeHead(200, {"Content-Type": "application/json"});
+    res.end('{"state":"ready"}');
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const handle = createConsoleHandler(assets, () => ({port: server.address().port, token}));
+  const path = "/api/room-share-tokens";
+  const query = "?session=local&room=247629c4-8e54-4d0e-8b25-7a8c43bf85b2&expected_member=93e57f02-b2d7-4145-a968-9f0b60319c71";
+  const id = "daa42a57-731d-4772-8365-a995b5f26922";
+  for (const [suffix, payload] of [
+    [""], ["", {client_request_id: id, username: "account"}],
+    ["/revoke", {share_id: id}], ["/redeem", {share_token: "synthetic"}],
+  ]) {
+    const method = payload ? "POST" : "GET";
+    const url = path + suffix + query;
+    const body = JSON.stringify(payload);
+    const options = {method, body, headers: {"Content-Type": "application/json"}};
+    assert.equal((await handle(consoleRequest(url, options, "https://example.org"))).status, 403);
+    assert.equal((await handle(consoleRequest(url, options))).status, 200);
+    assert.deepEqual(received.shift(), [method, url, body ?? ""]);
+  }
+  assert.equal((await handle(consoleRequest(path + "/redeem" + query))).status, 404);
+  assert.equal(received.length, 0);
+});

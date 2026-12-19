@@ -12,6 +12,7 @@ const roomVisibilityPath = "/api/room-visibility";
 const retentionPolicyPath = "/api/private-retention-policy";
 const retentionApprovePath = "/api/private-retention-approvals";
 const recoverLeadershipPath = "/api/room-recover-leadership";
+const sharePath = "/api/room-share-tokens";
 const noticeWindow = 15 * 60_000;
 const reasons = {
   leader_profile: "Leadership role",
@@ -385,7 +386,15 @@ export function focusedRoomPanel(context) {
   const invite = get("focus-invite");
   const inviteHint = get("focus-invite-hint");
   const inviteStatus = get("focus-invite-status");
-  const inviteIssueToken = get("focus-invite-issue-token");
+  const shareSection = get("focus-share-section");
+  const shareForm = get("focus-share-form");
+  const shareAudience = get("focus-share-audience");
+  const shareAccount = get("focus-share-account");
+  const shareUsername = get("focus-share-username");
+  const shareCreate = get("focus-share-create");
+  const shareStatus = get("focus-share-status");
+  const sharePending = get("focus-share-pending");
+  const shareList = get("focus-share-list");
   const inviteTokenBox = get("focus-invite-token-box");
   const inviteTokenValue = get("focus-invite-token-value");
   const inviteCopyToken = get("focus-invite-copy-token");
@@ -487,6 +496,7 @@ export function focusedRoomPanel(context) {
     read++;
     teamRead++;
     scope = null;
+    resetShares();
     retentionPolicy = null;
     retentionLoading = false;
     childApprovals.clear();
@@ -554,13 +564,156 @@ export function focusedRoomPanel(context) {
   let invitesRead = 0;
   let retentionPolicy = null;
   let retentionLoading = false;
-  let oneTimeToken = null;
+  let shares = null;
+  let shareRead = 0;
+  let tokenEpoch = 0;
+  let visibleShare = null;
 
   function clearOneTimeToken() {
-    oneTimeToken = null;
-    if (inviteTokenValue) inviteTokenValue.textContent = "";
-    if (inviteTokenBox) inviteTokenBox.hidden = true;
+    tokenEpoch++;
+    visibleShare = null;
+    inviteTokenValue.textContent = "";
+    inviteTokenBox.hidden = true;
+    shareStatus.textContent = "";
+    shareCreate.disabled = busy;
   }
+
+  function resetShares() {
+    clearOneTimeToken();
+    shareRead++;
+    shares = null;
+    shareSection.hidden = true;
+    shareAudience.value = "any";
+    shareUsername.value = "";
+    shareUsername.disabled = true;
+    shareAccount.hidden = true;
+    shareList.replaceChildren();
+    drawn.delete(shareList);
+  }
+
+  function shareEligible() {
+    const room = context.room();
+    const actor = context.actor();
+    return scope?.visibility === "private" && room?.visibility === "private" &&
+      room.id === scope.room && actor?.id === scope.actor && scope.member &&
+      actor.member_id === scope.member && inviter(room, actor);
+  }
+
+  function shareQuery() {
+    return {room: scope.room, session: scope.actor, expected_member: scope.member};
+  }
+
+  function renderShares() {
+    if (!shareEligible()) {
+      if (shares) resetShares();
+      return;
+    }
+    shareSection.hidden = shares === null;
+    if (!shares) return;
+    shareCreate.disabled = busy || visibleShare !== null;
+    shareAudience.disabled = busy || visibleShare !== null;
+    shareAccount.hidden = shareAudience.value !== "account";
+    shareUsername.disabled = shareAccount.hidden || shareAudience.disabled;
+    sharePending.hidden = !shares.length;
+    draw(shareList, JSON.stringify([shares, busy]), () => shares.map((share) => {
+      const item = node("li", undefined, "focus-pool-item");
+      const info = node("span", (share.username ?? "Any account") + " · " +
+        share.share_id.slice(0, 8) + " · expires " + localDate(share.expires_at));
+      const revoke = button("share-" + share.share_id, "Revoke",
+        () => revokeShare(share.share_id), "focus-pool-reject");
+      revoke.disabled = busy;
+      item.append(info, revoke);
+      return item;
+    }));
+  }
+
+  async function loadShares() {
+    if (!shareEligible()) return;
+    const readId = ++shareRead;
+    let result;
+    try {
+      result = await request(sharePath, shareQuery());
+    } catch {
+      result = {state: "unavailable"};
+    }
+    if (readId !== shareRead) return;
+    if (!shareEligible() || result.state !== "ready" || !Array.isArray(result.shares)) {
+      resetShares();
+      return;
+    }
+    shares = result.shares;
+    if (visibleShare && !shares.some((share) => share.share_id === visibleShare)) clearOneTimeToken();
+    renderShares();
+  }
+
+  async function revokeShare(id) {
+    if (busy || !shareEligible() || !shares?.some((share) => share.share_id === id)) return;
+    await write({
+      working: "Revoking token…",
+      statusTarget: shareStatus,
+      run: () => request(sharePath + "/revoke", shareQuery(), {body: {share_id: id}}),
+      done: async () => {
+        if (visibleShare === id) clearOneTimeToken();
+        shareStatus.textContent = "Token revoked.";
+        await loadShares();
+      },
+    });
+  }
+
+  shareAudience.addEventListener("change", () => {
+    shareUsername.value = "";
+    renderShares();
+  });
+
+  shareForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (busy || !shares || !shareEligible() || visibleShare) return;
+    const username = shareAudience.value === "any" ? null : shareUsername.value.trim();
+    if (username === "") {
+      shareStatus.textContent = "Enter an account username.";
+      return;
+    }
+    const key = JSON.stringify(["share", scope.room, scope.actor, scope.member, username]);
+    const body = {client_request_id: retryId(key)};
+    if (username !== null) body.username = username;
+    const epoch = tokenEpoch;
+    await write({
+      working: "Creating token…",
+      statusTarget: shareStatus,
+      run: () => request(sharePath, shareQuery(), {body}),
+      settled: () => requestIds.delete(key),
+      done: async (result) => {
+        if (epoch !== tokenEpoch || !shareEligible()) return;
+        shareRead++;
+        const {share_id, username, expires_at} = result;
+        if (!result.share_token) {
+          shareStatus.textContent = "Token already issued. Revoke the unused token and create another.";
+          await loadShares();
+          return;
+        }
+        shares = [{share_id, username, expires_at}, ...shares.filter((s) => s.share_id !== share_id)];
+        visibleShare = share_id;
+        inviteTokenValue.textContent = result.share_token;
+        inviteTokenBox.hidden = false;
+        shareStatus.textContent = "Token " + share_id.slice(0, 8) + " created. No message was sent.";
+      },
+    });
+  });
+
+  inviteCopyToken.addEventListener("click", async () => {
+    if (!visibleShare || !shareEligible()) return;
+    const epoch = tokenEpoch;
+    try {
+      await navigator.clipboard.writeText(inviteTokenValue.textContent);
+    } catch {
+      if (epoch === tokenEpoch) shareStatus.textContent = "Select and copy the token manually.";
+      return;
+    }
+    if (epoch !== tokenEpoch) return;
+    clearOneTimeToken();
+    shareStatus.textContent = "Token copied.";
+    renderShares();
+  });
 
   function inviter(room, actor) {
     const membership = room.memberships.find(({session}) => session === actor.id);
@@ -571,7 +724,10 @@ export function focusedRoomPanel(context) {
     if (!scope) return;
     const room = context.room();
     const actor = context.actor();
-    if (room?.id !== scope.room || actor?.id !== scope.actor) return;
+    if (room?.id !== scope.room || actor?.id !== scope.actor || actor.member_id !== scope.member) {
+      resetShares();
+      return;
+    }
     const leads = leader(room, actor);
     const canInvite = inviter(room, actor);
     const child = Boolean(room.parent_room_id);
@@ -589,6 +745,7 @@ export function focusedRoomPanel(context) {
     inviteHint.textContent = canInvite ? "" : "Only the current trusted leader or trusted deputy can send invitations.";
     if (canInvite) renderInvite(room);
     renderPendingInvitations(canInvite);
+    renderShares();
     invite.disabled = busy || !canInvite || !inviteMember.value;
     if (poolSection) renderPool(room);
     if (rows) renderChildren();
@@ -1245,6 +1402,7 @@ export function focusedRoomPanel(context) {
         await done(result);
       } else {
         if (result.state !== "unavailable") settled?.();
+        if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
         setStatus(failures[result.state] ?? failures.unavailable, statusTarget);
         if (changed.includes(result.state)) {
           rows = null;
@@ -1325,27 +1483,18 @@ export function focusedRoomPanel(context) {
     const actor = context.actor();
     const member = inviteMember.value;
     if (busy || !scope || !actor || !member || !inviter(room, actor)) return;
-    const issueToken = Boolean(inviteIssueToken?.checked);
-    const key = JSON.stringify([actor.id, room.id, member, issueToken]);
+    const key = JSON.stringify([actor.id, room.id, member]);
     const body = {
       member_id: member,
       client_request_id: retryId(key),
-      ...(issueToken ? {issue_token: true} : {}),
     };
     const name = (team || []).find(({id}) => id === member);
-    clearOneTimeToken();
     await write({
       working: "Sending invitation…",
       statusTarget: inviteStatus,
       run: () => request(invitationPath, {room: room.id, session: actor.id}, {body}),
       settled: () => requestIds.delete(key),
-      done: async (result) => {
-        if (inviteIssueToken) inviteIssueToken.checked = false;
-        if (result?.invitation_token && inviteTokenBox && inviteTokenValue) {
-          oneTimeToken = result.invitation_token;
-          inviteTokenValue.textContent = oneTimeToken;
-          inviteTokenBox.hidden = false;
-        }
+      done: async () => {
         setStatus("Invitation sent to " + (name ? memberLabel(name, team) : member) + ".", inviteStatus);
         await Promise.all([loadTeam(), loadPendingInvitations()]);
       },
@@ -1387,19 +1536,23 @@ export function focusedRoomPanel(context) {
     render();
     const leads = leader(room, actor);
     const canInvite = inviter(room, actor);
+    const current = scope;
+    const readShares = forceSettings && shareEligible();
     await Promise.all([
       !leads && !leadershipKnown(room) && leadState === "unknown" ? probe() : null,
       !forceSettings ? loadList() : null,
       canInvite && team == null && !teamLoading ? loadTeam() : null,
+      readShares ? loadShares() : null,
       canInvite && forceSettings && !invitesLoading ? loadPendingInvitations() : null,
       poolSection && (forceSettings || pool === null) && !poolLoading ? loadPool() : null,
       (forceSettings || createPrivate.checked) && retentionPolicy === null && !retentionLoading ? loadRetentionPolicy() : null,
     ]);
+    // A deputy can learn their authority from the pool read on first open.
+    if (forceSettings && scope === current && !readShares && shareEligible()) await loadShares();
   }
 
   function reset() {
     clear();
-    clearOneTimeToken();
     pool = null;
     poolLoading = false;
     pendingInvites = null;
@@ -1446,14 +1599,6 @@ export function focusedRoomPanel(context) {
     await createChild();
   });
 
-  inviteCopyToken?.addEventListener("click", async () => {
-    if (!oneTimeToken) return;
-    try {
-      await navigator.clipboard?.writeText?.(oneTimeToken);
-    } catch {}
-    clearOneTimeToken();
-    setStatus("One-time token copied and cleared.", inviteStatus);
-  });
   return {refresh, reset, closePoolContextMenu, clearOneTimeToken};
 }
 

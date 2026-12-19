@@ -55,6 +55,15 @@ ROUTES = {
         {"status", "flush"},
     ),
 }
+SHARE_CALLS = {
+    "create_room_share",
+    "list_room_shares",
+    "revoke_room_share",
+    "redeem_room_share",
+}
+for operation in SHARE_CALLS:
+    ROUTES[operation] = (*ROUTES["core"][:3], {operation})
+
 ERRORS = {
     "teamup_client.ipc": ("ClientError", CLIENT / "ipc.py"),
     "teamup_client.communication": ("ProviderError", CLIENT / "communication.py"),
@@ -205,6 +214,8 @@ def _validate(provider, case, function, labels):
     missing = {"core", "coordinator", provider} - labels
     if provider != "native":
         missing.update({"projection"} - labels)
+        if case == "secure_private" and function == "test_v1":
+            missing.update(SHARE_CALLS - labels)
     if missing:
         raise AssertionError(
             f"Missing production execution {missing}, observed {labels}"

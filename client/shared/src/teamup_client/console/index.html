@@ -94,7 +94,10 @@
         <div class="scroll-frame" id="room-scroll">
           <div class="nodes" id="rooms"></div>
         </div>
-        <button type="button" id="open-room-archive">Archived rooms</button>
+        <div class="room-actions">
+          <button type="button" id="open-room-share" aria-haspopup="dialog">Join with token</button>
+          <button type="button" id="open-room-archive">Archived rooms</button>
+        </div>
       </section>
 
       <section class="dm-panel" id="dm-panel" aria-labelledby="dm-title" hidden>
@@ -420,20 +423,40 @@
         <section id="focus-invite-section" class="settings-section" aria-labelledby="focus-invite-title">
           <h3 id="focus-invite-title" class="sr-only">Invite members</h3>
           <form id="focus-invite-form">
-            <label>Invitee <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
-            <label class="checkbox-label"><input type="checkbox" id="focus-invite-issue-token" aria-describedby="focus-invite-token-help"> Also generate a one-time invitation token</label>
-            <small id="focus-invite-token-help" class="muted">The invitee gets a DM either way. If checked, the token is shown once after sending.</small>
+            <label>Existing member <select id="focus-invite-member" aria-describedby="focus-invite-hint"></select></label>
+            <small class="muted">Send this member a direct message with a room invitation.</small>
             <button type="submit" id="focus-invite" class="settings-primary-btn">Send invitation</button>
           </form>
-          <div id="focus-invite-token-box" class="invite-token-box" hidden>
-            <p class="muted">One-time invitation token (shown once — copy now):</p>
-            <code id="focus-invite-token-value"></code>
-            <button type="button" id="focus-invite-copy-token" class="settings-primary-btn">Copy token once</button>
-          </div>
           <p id="focus-invite-hint" class="muted"></p>
           <div id="focus-invite-pending-wrap" class="pool-proposals-wrap" hidden>
             <h4>Pending invitations</h4>
             <ul id="focus-invite-pending-list" class="pool-list"></ul>
+          </div>
+        </section>
+        <section id="focus-share-section" class="settings-section" aria-labelledby="focus-share-title" hidden>
+          <h4 id="focus-share-title">Share a one-time token</h4>
+          <p class="muted">Copy and share it yourself. The recipient can create a member later. One member can join within 24 hours and keeps access after the token expires.</p>
+          <form id="focus-share-form">
+            <label>Who can use it?
+              <select id="focus-share-audience">
+                <option value="any">Any signed-in account on this server</option>
+                <option value="account">One specific account</option>
+              </select>
+            </label>
+            <label id="focus-share-account" hidden>Account username
+              <input id="focus-share-username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" disabled required>
+            </label>
+            <button type="submit" id="focus-share-create" class="settings-primary-btn">Create token</button>
+          </form>
+          <p id="focus-share-status" class="muted" role="status"></p>
+          <div id="focus-invite-token-box" class="invite-token-box" hidden>
+            <p class="muted">Copy now. This token is shown only once.</p>
+            <code id="focus-invite-token-value"></code>
+            <button type="button" id="focus-invite-copy-token" class="settings-primary-btn">Copy token</button>
+          </div>
+          <div id="focus-share-pending" class="pool-proposals-wrap" hidden>
+            <h4>Unused tokens</h4>
+            <ul id="focus-share-list" class="pool-list"></ul>
           </div>
         </section>
       </section>
@@ -532,6 +555,20 @@
       <summary>Notifications</summary>
       <div id="archived-notices"></div>
     </details>
+  </dialog>
+  <dialog id="room-share-dialog" class="session-dialog" aria-labelledby="room-share-title">
+    <header class="archive-heading">
+      <h2 id="room-share-title">Join a private room</h2>
+      <form method="dialog"><button type="submit">Close</button></form>
+    </header>
+    <p class="muted">Use the connection where the token was issued. Joining spends the token once. Your membership stays active after the token expires.</p>
+    <label>Join as <select id="room-share-session" aria-describedby="room-share-owner"></select><small class="session-picker-owner" id="room-share-owner" hidden></small></label>
+    <label>One-time token <input id="room-share-input" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste your room token"></label>
+    <p id="room-share-preview"></p>
+    <p id="room-share-status" role="status" class="muted"></p>
+    <div class="session-dialog-actions">
+      <button type="button" id="room-share-confirm" class="settings-primary-btn" disabled>Confirm and join</button>
+    </div>
   </dialog>
   <dialog id="room-archive-dialog" aria-labelledby="room-archive-title" class="session-dialog">
     <header class="archive-heading">

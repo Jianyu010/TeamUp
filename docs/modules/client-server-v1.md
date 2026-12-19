@@ -232,6 +232,11 @@ Reads and single-event acknowledgments require an active room, the original reci
 
 To authorize local arrival reads, `GET /v1/rooms?include_membership=true` adds `arrival_readable` per membership. Only a true value with the original room and membership ID permits returning an arrival. This requires the current board acknowledgment and an active room, including child lease and private leadership grace checks. Missing evidence, including on an older server, withholds arrivals. This does not grant any other operation.
 
+### Private room share tokens
+
+See [shareable private-room tokens](focused-rooms.md#shareable-private-room-tokens-422)
+for the four member-authenticated share operations and their compatibility rules.
+
 ## Local authority control path
 
 An owner-provisioned single-host Client may call the same authenticated operations through `LocalAuthorityUpstream(core, *, secure_private=True, projection=None)`. This is a private Client adapter to `teamup_core.Collaboration` for the existing binding, delivery, room command, synchronization and Console workflows. The adapter accepts an explicit route vocabulary. A profile credential never comes from a group message. Each operation supplies the current account or member bearer to the core, which owns authorization, membership, CAS and receipt checks. Invalid arguments return `invalid_request`, invalid member credentials return `not_registered`, and unavailable storage returns `unavailable`. Unknown operations fail closed. The local host can renew its active enrollment session with its per-login renewal secret. The version probe reports no separate Server version. No network listener, remote console grants or administrative update routes are installed.
@@ -239,3 +244,10 @@ An owner-provisioned single-host Client may call the same authenticated operatio
 `teamup_core.Presence` supplies the same process-local, binding-scoped heartbeat observations to both hosts. The Server preserves its existing Presence entry point. Inbox change subscriptions emit hints and periodic contact only. Each authenticated inbox read and acknowledgment uses the original token. Neither a hint nor a projection can authorize a wake.
 
 Under the exclusive profile lock, `Collaboration.require_public_rooms_only()` rejects startup with `private_transport_unavailable` when private rooms, including archived rooms, exist and the owner disabled private operations. This prevents treating mixed room history as public. The host must also deny private room creation and visibility changes in this mode. Direct messaging and invitations remain subject to the separate private-path gate. Only an accepted public message to the provisioned mapping triggers projection. Projection failure does not undo the local receipt. Recovery proceeds from the durable cursor described in [collaboration parity v1](../architecture/collaboration-parity-v1.md).
+
+The designated authority also routes all four private-room share operations to
+the same public Collaboration methods. Each validated request makes one core
+call. The private-path gate rejects every share route with
+`private_transport_unavailable` before core dispatch when `secure_private` is
+false. No share operation schedules public projection or changes room visibility.
+Failure responses omit submitted secrets.

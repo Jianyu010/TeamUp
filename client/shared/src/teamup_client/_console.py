@@ -69,6 +69,7 @@ STATIC = {
     "/console-updates.mjs": ("console-updates.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
+    "/console-room-share.mjs": ("console-room-share.mjs", "text/javascript; charset=utf-8"),
     "/console-dms.mjs": ("console-dms.mjs", "text/javascript; charset=utf-8"),
     "/console-members.js": ("console-members.js", "text/javascript; charset=utf-8"),
     "/console-board.js": ("console-board.js", "text/javascript; charset=utf-8"),
@@ -1354,6 +1355,35 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             return self._reader.room_board(params["session"], params["room"], draft)
 
+        if path in {
+            "/api/room-share-tokens", "/api/room-share-tokens/revoke", "/api/room-share-tokens/redeem",
+        }:
+            params = self._params(query)
+            self._share_scope(params)
+            body = self._action_body(required=True)
+            if path.endswith("/revoke"):
+                if set(body) != {"share_id"} or not is_uuid(body["share_id"]):
+                    raise ValueError
+            elif path.endswith("/redeem"):
+                if (
+                    set(body) != {"share_token"}
+                    or not is_string(body["share_token"], 128)
+                    or not re.fullmatch(
+                        r"tu1\." + re.escape(params["room"]) + r"\.[a-zA-Z0-9_-]{43}",
+                        body["share_token"],
+                    )
+                ):
+                    raise ValueError
+            elif (
+                not {"client_request_id"} <= body.keys() <= {"client_request_id", "username"}
+                or not is_uuid(body["client_request_id"])
+                or ("username" in body and not is_string(body["username"], 64))
+            ):
+                raise ValueError
+            return self._reader.room_shares(
+                params["session"], params["expected_member"], params["room"], body,
+            )
+
         if path in FOCUSED_ROOM_WRITES:
             params = self._params(query)
             self._focused_room_scope(params)
@@ -1535,6 +1565,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._reader.task_action(
             params["session"], params["room"], task_id, action, data
         )
+
+    def _share_scope(self, params):
+        self._focused_room_scope(params, optional={"expected_member"})
+        if not is_uuid(params.get("expected_member")):
+            raise ValueError
 
     def _focused_room_scope(self, params, *, optional=frozenset()):
         required = {"session", "room"}
@@ -1790,6 +1825,11 @@ class Handler(BaseHTTPRequestHandler):
             if set(params) != {"session", "room"} or not is_uuid(params["room"]):
                 raise ValueError
             return self._reader.room_members(params["session"], params["room"])
+        if path == "/api/room-share-tokens":
+            self._share_scope(params)
+            return self._reader.room_shares(
+                params["session"], params["expected_member"], params["room"],
+            )
         if path == "/api/dms":
             if not {"session", "expected_member"} <= params.keys() <= {
                 "session", "expected_member", "after", "limit",
