@@ -52,10 +52,10 @@ class NativeDeployment:
             "tasks"
         ]
 
-    def restart_client(self):
+    def restart_client(self, *, accept=()):
         self.client.stop()
         self.client.socket_path.unlink(missing_ok=True)
-        self.client.start()
+        self.client.start(accept=accept)
 
 
 @contextmanager
