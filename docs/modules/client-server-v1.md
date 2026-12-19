@@ -236,6 +236,9 @@ To authorize local arrival reads, `GET /v1/rooms?include_membership=true` adds `
 
 See [shareable private-room tokens](focused-rooms.md#shareable-private-room-tokens-422)
 for the four member-authenticated share operations and their compatibility rules.
+Member-bound invitation tokens (`issue_token`) are retired: new issuance fails with
+`invitation_token_retired`; previously issued tokens still redeem once through the
+named invitation API.
 
 ## Local authority control path
 

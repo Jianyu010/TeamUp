@@ -1585,10 +1585,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/room-invitations":
             required = {"member_id", "client_request_id"}
             if (
-                not required <= fields <= required | {"issue_token"}
+                not required <= fields <= required
                 or not is_uuid(body["member_id"])
                 or not is_string(body["client_request_id"], 128)
-                or ("issue_token" in body and type(body["issue_token"]) is not bool)
             ):
                 raise ValueError
         elif path == "/api/child-rooms":

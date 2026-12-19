@@ -14,6 +14,7 @@ import httpx
 
 from scripts.ops import pull_backup
 from tests.scenarios import _results, _stack
+from tests.scenarios._legacy_invitations import seed_legacy_invitation
 from tests.scenarios.perf.benchmarks import metric, ms
 
 OPS = _stack.ROOT / "scripts" / "ops"
@@ -423,15 +424,12 @@ async def backup_restore(ws, quick, profile):
             priv_lead.token,
             json={"version": priv_board["version"]},
         )
-        pending_inv = api.call(
-            "POST",
-            f"/v1/rooms/{priv_room}/invitations",
-            priv_lead.token,
-            json={
-                "member_id": peer.member_id,
-                "client_request_id": "np10-priv-inv",
-                "issue_token": True,
-            },
+        pending_inv = seed_legacy_invitation(
+            source.db,
+            room_id=priv_room,
+            invitee_member_id=peer.member_id,
+            issuer_token=priv_lead.token,
+            client_request_id="np10-priv-inv",
         )
         pending_inv_id = pending_inv["invitation_id"]
         pending_inv_token = pending_inv["invitation_token"]

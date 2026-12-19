@@ -214,11 +214,10 @@ TOOLS = [
     tool(
         "invite_to_room",
         "Create a durable named room invitation (valid for 24 hours) and notify the teammate. "
-        "Requires leader authority (the current acting leader). Set issue_token to true to "
-        "return a one-time invitation_token on initial creation only. Use a fresh "
-        "client_request_id and reuse it on retry.",
+        "Requires leader authority (the current acting leader). Use a fresh "
+        "client_request_id and reuse it on retry. Member-bound invitation tokens are retired; "
+        "use create_room_share for a one-use private-room token.",
         ROOM | {"member_id": UUID, "client_request_id": RETRY},
-        {"issue_token": {"type": "boolean", "default": False}},
     ),
     tool(
         "list_room_invitations",
