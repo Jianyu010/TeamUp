@@ -27,6 +27,12 @@ On POSIX systems, use an owner-only directory (mode `0700`) and mode `0600` for 
 
 The CLI probes the adapter identity before creating files and rechecks it before serving. Keep the provider credential and its matching pin together. Treat pin mismatches as a recovery condition. The profile contains the protected local owner login. Each activation creates a new account session and a memory-only renewal secret. It uses the ordinary headless account renewal while running. Restart the designated process to reauthenticate after expiry. Owner commands derive their separate IPC credential from that session. The active grant is removed on graceful shutdown and replaced during startup after interruption.
 
+## Projection reconciliation lifecycle and owner status
+
+The designated host owns a startup check and a retry timer for the [projection](authority-projection.md#reconciliation-triggers-contention-and-lifecycle). Both are single-flight under the projection lock and reconciliation-only: they read and confirm and never post. Posting authority stays with a mapped public send and with the explicit owner `designated-flush`. The timer runs only while a pending row exists, waits 30 seconds after an attempt and doubles to a maximum of 600 seconds, and a longer provider delay wins over that backoff. Shutdown stops the timer, drains accepted work and only then closes the projection.
+
+`designated-status --root ROOT` reports the new redacted projection fields and the distinct `stalled` state, so its consumers and the Console must handle that state value. Status reads have no side effects, and the decision audit is unchanged. A delivered copy outside the newest page cannot be verified, and an unknown send that never landed ends stalled with abandonment as its only exit, which skips the row without retransmitting it. A deeper owner scan is a possible later version; this release reads one newest page only.
+
 ## Verification
 
 On macOS arm64 with Python 3.13, the following checks passed. The first group exercised approval, stable member identity across restarts, rejection of stale owner grants, lock exclusion, binding pin checks, non-overwrite and dependency boundaries. The second group exercised migration and bounded confirmation through production Slack and Feishu adapters with synthetic provider HTTP responses. Neither group verifies a live external account or a native Windows installation.
