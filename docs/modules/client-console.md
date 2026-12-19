@@ -456,3 +456,7 @@ with the usual `state` envelope. Revoke takes `share_id` in the body. Validate
 the session and expected member before and after access. Never send a token to a
 group transport. The renderer discards stale responses and clears sensitive data
 on authority changes. The named MCP interface remains compatible.
+
+On native Windows, ready session summaries include `profile_name`, the local
+display name of their source profile, so the join confirmation can distinguish
+profiles. This display field never selects a backend or authorizes an operation.
