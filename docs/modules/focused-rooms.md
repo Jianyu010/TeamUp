@@ -98,3 +98,9 @@ forwards calls under `/v1/rooms/{room_id}/share-tokens`.
 Keep secrets out of URLs, logs, durable command queues, notifications and provider
 traffic. Use private authority paths only. Older endpoints that lack support must
 never fall back to issuing a named invitation.
+
+The 24-hour limit applies only to unused tokens. Successful redemption immediately
+spends the token. The resulting membership has no token-based expiration and
+survives token cleanup or revocation attempts. Ordinary departure, removal and
+room lifecycle rules govern subsequent access. A lost receipt does not enable
+another grant.
