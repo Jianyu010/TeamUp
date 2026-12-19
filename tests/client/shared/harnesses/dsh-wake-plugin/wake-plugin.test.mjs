@@ -108,7 +108,11 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
     },
   };
 
-  const bridge = await startWakeBridge(sessionController, { statePath });
+  const warnings = [];
+  const bridge = await startWakeBridge(sessionController, {
+    statePath,
+    logger: { warn: (line) => warnings.push(line) },
+  });
   try {
     assert.equal(existsSync(statePath), true);
     const state = JSON.parse(readFileSync(statePath, 'utf8'));
@@ -146,6 +150,8 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
       body: JSON.stringify({ sessionId: 'missing-session', text: 'hi' }),
     });
     assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), { ok: false, error: 'not_found' });
+    assert.equal(received.length, 0, 'an unserved session is never substituted');
 
     // 4. Valid wake request -> 200 and queued in sessionController
     const ok = await fetch(bridge.url, {
@@ -167,6 +173,7 @@ test('startWakeBridge authenticates, queues prompts into sessionController, and 
     assert.equal(received[0].mode, 'queue');
     assert.deepEqual(received[0].content, [{ type: 'text', text: 'TeamUp mention payload' }]);
     assert.equal(typeof received[0].requestId, 'string');
+    assert.deepEqual(warnings, ['[teamup-dsh-wake] refused a wake for a session it is not serving']);
   } finally {
     await bridge.close();
     assert.equal(existsSync(statePath), false);

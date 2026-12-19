@@ -92,6 +92,7 @@ export async function startWakeBridge(
     host = '127.0.0.1',
     port = 0,
     promptTimeoutMs = 15_000,
+    logger = undefined,
   } = {},
 ) {
   if (!sessionController || typeof sessionController.prompt !== 'function') {
@@ -145,16 +146,17 @@ export async function startWakeBridge(
       );
       return sendJson(res, 200, { ok: true, sessionId });
     } catch (error) {
+      const message = String(error?.message || '');
+      const unknownSession = /not exist|not found|unknown session/i.test(message);
+      const isQueue = new URL(req.url || '/', 'http://127.0.0.1').pathname === '/wake/queue';
+      if (unknownSession && !isQueue) {
+        // Never echo a controller message, session id, text, token or path.
+        logger?.warn?.('[teamup-dsh-wake] refused a wake for a session it is not serving');
+        return sendJson(res, 404, { ok: false, error: 'not_found' });
+      }
       const status =
-        typeof error?.status === 'number'
-          ? error.status
-          : /not exist|not found|unknown session/i.test(String(error?.message || ''))
-            ? 404
-            : 500;
-      return sendJson(res, status, {
-        ok: false,
-        error: String(error?.message || 'wake_failed'),
-      });
+        typeof error?.status === 'number' ? error.status : unknownSession ? 404 : 500;
+      return sendJson(res, status, { ok: false, error: message || 'wake_failed' });
     }
   });
 
