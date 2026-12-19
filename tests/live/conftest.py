@@ -4,6 +4,11 @@ Every test in this directory except ``test_live_redaction.py`` reaches a real
 workspace or tenant, so it is gated on ``TEAMUP_LIVE=1``. Without that variable
 each one is recorded as not run and can never be a pass. The directory also
 writes one redacted evidence record per machine at session finish.
+
+Architecture fails if any ``tests/live/test_*.py`` file contributes no collected
+test, even when pytest succeeds. Keep helpers in files such as ``_support.py``.
+The job requires every redaction test to pass and every other test to skip
+because ``TEAMUP_LIVE`` is unset. The filename determines the gate.
 """
 
 import os
