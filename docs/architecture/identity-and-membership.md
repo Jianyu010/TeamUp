@@ -90,6 +90,11 @@ module performs no I/O. Native commands keep their existing representation.
   does not identify the actor. `revoke_share` takes only `share_id`.
   Account and member keys are nonblank strings. The command owner validates
   arguments and preconditions identically for local and folded operations.
+- Count at most 64 nested containers (arrays or objects) starting with
+  the root `args` object. A nonrecursive scan before JSON parsing counts
+  one additional object for the envelope and ignores quoted delimiters
+  and escaped quotes. Deeper arguments are invalid even on interpreters
+  that could parse them.
 
 [Slack](https://docs.slack.dev/reference/methods/chat.postMessage/) truncates
 text above 40,000 characters. [Feishu](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)
