@@ -58,19 +58,21 @@ JSON = {"op_id": UUID, "member_key": str, "kind": str, "args": {...}, "prev": he
 - The account is **not** in the envelope. The fold takes it from the row's authenticated sender.
 - The idempotency key is `(room, account, member_key, op_id)`. The same key with the same payload returns the original receipt. The same key with a different payload is `idempotency_conflict`. A different account or member never sees another actor's receipt. `authority.Command.actor` is `account:member_key`.
 - The encoded envelope is checked against the strictest provider message limit before posting. If it is too large, the Client returns `too_large` and posts nothing. A row that fails to parse is never an operation, and no submitter is ever waiting on one.
-- `prev` is the `op_id` of the **same actor's** previous operation, or null for its first. Each actor submits one operation at a time. A replica that meets a `prev` it has not folded for that actor marks **only that actor** `incomplete`: that actor's later operations are held, and every other actor keeps folding. A forged `prev` therefore hurts only the forger. A deleted row is detected at its author's next operation. A deleted row whose author never posts again is a named gap.
+- `prev` is the `op_id` of the **same actor's** previous operation, or null for its first. Each actor submits one operation at a time. A replica that meets a `prev` it has not folded for that actor marks **only that actor** `incomplete`: that actor's later operations are held, and every other actor keeps folding. A forged `prev` therefore hurts only the forger. `prev` is a hint for detecting loss, never proof of completeness. It names the full scoped key, so another actor reusing the bare UUID cannot mask it, and it is frozen on retry.
+- **Immutable history is a provider requirement.** A fold room is supported only in a channel where members cannot delete messages: the Slack workspace's message-deletion setting is restricted to admins, and on Feishu the recall window is checked. The live run verifies this, and the provider contract records it. An admin who deletes an applied row anyway breaks the room, and the remedy is a new room. This is stated as a contract limit, not a guarantee.
 - Only top-level rows are operations. Thread replies are not, because Slack `conversations.history` omits them.
 
 ### The fold
 
 `fold(state, row) -> state'` is a pure function in `teamup_core`:
 
+0. The envelope version is pinned at genesis: `create_room` carries it, and every replica refuses to fold a room whose pinned version it does not support (`unsupported_version`, reads and writes refused). A row with another version in a pinned room is ignored the same way by every replica. Upgrades are a new room in v1.
 1. The history adapter yields two kinds of input in backend order: **operation rows** (a parsed envelope) and **membership events** (the provider's own system rows for an account joining or leaving the channel, authenticated by the provider). A row that is neither is ordinary chat. Membership events feed only the read-ACL state: drift detection, and clearing `revoking`.
 2. `actor = (row.sender_account, envelope.member_key)`.
 3. Apply `kind` through **the same core function** the Server uses, with the clock set to the row's backend timestamp and new IDs derived from `op_id` (see Determinism).
-4. A rule failure (a stale epoch, a non-member or a forbidden action) is recorded as a rejection receipt for `op_id`. That is how the submitting session learns the outcome. CAS: the first valid operation in backend order wins, and every replica agrees because every replica folds the same order.
+4. A rule failure (a stale epoch, a non-member or a forbidden action) is recorded as a rejection receipt for `op_id`, and the cursor advances atomically with no domain effect. A later valid row is unaffected. That is how the submitting session learns the outcome. CAS: the first valid operation in backend order wins, and every replica agrees because every replica folds the same order.
 
-`authority.py` (the `AuthorityLedger` and `ReplicaLedger` with hash-chained receipts, at present without a production importer) becomes the replica's receipt store. A Native Server uses `AuthorityLedger`; a Slack or Feishu Client uses `ReplicaLedger` fed by the fold. This gives it a production importer and avoids a second receipt mechanism.
+The fold's local store is the cursor plus receipts, keyed `(room, account, member_key, op_id)`, with the canonical payload (kind, args, prev) compared on retry. It reuses `authority.py`'s transactional storage primitives only. `ReplicaLedger.apply` requires signed Server receipts and live authorization (`authority.py:278-292`), which provider rows cannot supply, so it stays Native-only. Ingestion is the provider's read ACL; actor checks run at the row's prefix; disclosure is rechecked at read time.
 
 ### Operation set (v1)
 
@@ -91,7 +93,7 @@ A session that only polls writes nothing, so under the fold it is not live. Hand
 
 ### Finality
 
-A provider page can look complete and still miss a row that sorts earlier: a delayed row can appear later. So a row is **final** when a contiguous history read, made at wall time at least `settle` after the row's backend time, includes it. No newer row is needed, so an idle room still reaches finality. `settle` is a per-provider constant in the adapter. It is an assumption, not a proof: the live run measures it and records it as part of the provider contract, conservative until then.
+A provider page can look complete and still miss a row that sorts earlier: a delayed row can appear later. So a row is **final** when a full `settle` interval, measured on the Client's monotonic clock from the row's first observation, has passed and a reread of the prefix still contains it at the same position. A restart resets the measurement. No newer row is needed. No newer row is needed, so an idle room still reaches finality. `settle` is a per-provider constant in the adapter. It is an assumption, not a proof: the live run measures it and records it as part of the provider contract, conservative until then.
 
 - A receipt is returned only when its row is final. Until then the outcome is `outcome_unknown`.
 - Validity is decided by the fold in the final order, so a write never builds on non-final state: wherever a competing operation lands, the loser is rejected the same way on every replica. Writes are therefore not held room-wide.
@@ -101,9 +103,9 @@ Test: an earlier-sorting competing CAS is inserted after an apparently complete 
 
 ### Writes and reads under incomplete history
 
-- **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id`, at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
+- **Write.** A Client posts the operation, then reports `outcome_unknown` until its own fold has applied that `op_id` **and the row is final** (Finality), at which point it returns the receipt (accepted, or rejected with a code). This is the existing durable-command contract (`communication.md`, the room-commands rules) with the backend order as the acknowledgment.
 - **Gap.** If history has a gap (a `history_gap` or a reordered page), the Client stops folding at the last contiguous row and refuses new writes with `catching_up` until the gap closes. The existing ordering tests (`slack_ts_last_digit`, `head_on_second_page`, `late_row`, `reordered_history`) become authorization tests.
-- **Edits.** An operation's effect is fixed at first parse. A row the provider marks as edited is treated as tampering by its author, the same way on every replica, warm or cold: that actor is marked `incomplete` and its later operations are held, with an owner notice naming the account. A cold replica does not apply the edited text. The edited row's earlier effect on warm replicas is a named, attributable gap. Clients never edit operation rows.
+- **Edits.** Clients never edit operation rows. The provider's edited flag is visible to every replica, warm or cold, so an edited operation row puts **the room** in `diverged` on all of them alike: reads continue, writes are refused, and the owner notice names the editing account. A single-actor freeze would let warm and cold replicas disagree on shared state, such as a removal. Consistency wins over availability. The cost, that any member can stop a room by editing an operation, is attributable, and the remedy is a new room.
 - **Deletion of an applied operation row.** A Client that has applied a row that later disappears marks the room `diverged`: reads continue, writes are refused, and the owner is told. There is no re-anchor in v1. Recovery is a new room. No silent re-fold.
 - **Bootstrap.** A fold starts from the room's genesis, its earliest **operation** row, which must be `create_room`. Ordinary chat before it is ignored. If the earliest readable operation is not `create_room`, because of retention, history visibility or paging limits, the room is `incomplete` for that Client: read-only, writes refused. v1 requires providers configured so that members can read the full history. Checkpoints are out of scope.
 
@@ -120,7 +122,7 @@ The fold must give identical state on every replica. The core already takes an i
 | Operation order | Backend |
 | All room rules: roster, invitations, epochs, board, tasks, acknowledgment, retention | `teamup_core` |
 | Applying ordered operations | Core fold, run by the Server (Native) or by each Client (Slack/Feishu) |
-| Receipts and replay | `authority.py` |
+| Receipts and replay | `authority.py` (Native ledger; storage primitives for the fold store) |
 | Session to member binding, labels, wake | Client (`_bindings.py`, wake drivers) |
 | Envelope codec and provider history readers | Provider adapters (thin; codec shared) |
 
@@ -137,7 +139,7 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 1. **Core ID source.** Inject an ID factory next to the clock and replace the `uuid4()` sites. No behavior change on Native. Test: two cores with the same clock, the same ID factory and the same command sequence produce byte-identical state.
 2. **One command path.** Add `handoff_leadership`, `confirm_room_leadership`, `invite`, `accept_invitation` and `revoke_invitation` to `KINDS`, routed through the same core functions as today's direct calls. Remove the direct paths, so every backend has one path.
 3. **Envelope codec.** Pure encode and decode with a version gate and a size limit: the strictest provider limit, with Slack's at 40,000 characters and Feishu's measured and named here. Oversized operations, a large board for example, are refused and never split. Shared by both providers. Fuzz and property tests.
-4. **Fold driver.** History rows go to the codec, then the core with the row clock and derived IDs, then `ReplicaLedger`. Gap and diverged states. Provider-agnostic, tested with the existing simulated transports.
+4. **Fold driver.** History rows go to the codec, then the core with the row clock and derived IDs, then the fold store. Gap and diverged states. Provider-agnostic, tested with the existing simulated transports.
 5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
 6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms.
 
@@ -160,6 +162,9 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 - Genesis after chat: a channel with chat before `create_room` folds normally.
 - Missing row: a replica that joins after an applied row was deleted marks that author `incomplete` at the author's next operation. A bogus `prev` freezes neither the room nor other actors.
 - Thread reply: an envelope posted as a thread reply is ignored by every replica.
+- Version: a room pinned at v1 refuses a v2 row the same way on every replica.
+- Rejection then valid row: a forbidden row followed by a valid board change, replayed cold and warm, ends in the same state.
+- Edited removal: an edited `remove_member` row makes the room `diverged` on warm and cold replicas alike.
 - Determinism: replaying recorded histories on two replicas gives identical state digests.
 - Liveness boundary: handoff at 44 s, 45 s and 46 s since the successor's last operation gives the same epoch on cold and warm replicas.
 - Finality: a delayed earlier-sorting competing CAS never turns a reported success into a loss.
@@ -204,5 +209,11 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 
 | Sonnet (msg-64193) | The room-wide write hold livelocks busy rooms | Accepted: the hold is dropped; receipts wait for finality; one operation in flight per actor |
 | Sonnet | State the nondeterministic cases plainly | Accepted: a row deleted or edited after some replicas applied it leaves warm and cold replicas with different state for that actor's effects. The actor is identified, its `incomplete` status is shown in reads, and the remedy is a new room. |
+
+| Junfei (msg-64184, msg-64194) | Edits and unreferenced deletions diverge shared state | Accepted: an edited operation row makes the room `diverged` everywhere (the flag is visible to all); immutable history is a provider configuration requirement; `prev` is a scoped hint only |
+| Junfei | Receipts on apply; clock skew in finality | Accepted: applied and final; `settle` measured on a monotonic clock from first observation, then the prefix is reread |
+| Junfei | Version skew | Accepted: the version is pinned at genesis; upgrade means a new room |
+| Junfei | Idempotency domain in the ledger | Accepted: one key, with kind, args and prev in the compared payload |
+| Junfei | `ReplicaLedger` needs signed receipts | Accepted: only storage primitives are reused; `ReplicaLedger` stays Native-only |
 
 The go-ahead decision is recorded here when the review closes.
