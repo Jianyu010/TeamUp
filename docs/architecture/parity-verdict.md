@@ -145,6 +145,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | DMs and privacy | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | group-only refusal |
 | DMs and privacy | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | live secure path blocked; named gap 24 |
 | faults | Slack, Feishu | macOS | blocked | msg-63057 | main `afc9791f` | simulated | real provider rate limits, real accounts, real history, cross-machine and Windows: NOT_RUN or BLOCKED; named gap 24 |
+
 ### Windows at main `1e0c4f04` (#51 C)
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
@@ -155,7 +156,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | DMs and privacy | Slack | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; secure_private and private_denied at 2 pass per backend in the #51 C gate run; the plain-pytest 15 passed / 3 skipped run (msg-63450) is supporting evidence |
 | boards | Feishu | Windows | partial | msg-63462 | main `1e0c4f04` | simulated | Stock board_cas positive passes; the negative leadership handoff is skipped for AF_UNIX (gap B); the required negative node is SKIPPED for AF_UNIX on Windows, so the gate counts the cell as invalid and unverified (#51 C) |
 | DMs and privacy | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | Stock private_denied and secure_private pass; five passes per backend across the three modules in 66.9s; no live evidence; secure_private and private_denied at 2 pass per backend in the #51 C gate run; the plain-pytest 15 passed / 3 skipped run (msg-63450) is supporting evidence |
-| identity | Native | Windows | gap | msg-63462 | main `1e0c4f04` | simulated | identity_and_replay: 2 fail at `tests/scenarios/_stack.py:635`, the harness readiness bug #469 (fixed by #474), not a product gap |
+| identity | Native | Windows | gap | msg-63462 | main `1e0c4f04` | simulated | identity_and_replay: 2 fail at `tests/scenarios/_stack.py:635`, the harness readiness bug #469 (fix in review as #474), not a product gap |
 | tasks | Native | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
 | identity | Slack | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | identity_and_replay: 2 pass in the #51 C gate run |
 | tasks | Slack | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
@@ -163,7 +164,7 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | tasks | Feishu | Windows | pass | msg-63462 | main `1e0c4f04` | simulated | task_serialization: 2 pass; never entered `harness.listening()` |
 ## Windows `--release` at main `1e0c4f04` (#51 C)
 
-Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only.
+Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and offline: exit 1 in 719.82 s, pass/fail/skip 108/12/3 (msg-63462, msg-63465). This is the canonical Windows release status; the plain-pytest "15 passed / 3 skipped" run (msg-63450) is supporting evidence only. These counts were measured at `1e0c4f04` and have not been re-run at main `37935ed7`: #441 (merged at `bbd39185`) changed the node counts (ordering 27 to 29, standalone 75 to 77, release 123 to 125), and #468 merged after it.
 
 | Backend | Pass | Fail | Skip |
 | --- | --- | --- | --- |
@@ -188,7 +189,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 
 - The board_cas negative node is skipped on Win32 for all three backends, so it is not counted as evidence; the gate puts it in Invalid and Unverified, and Windows `--release` stays exit 1 until #432 lands.
 - task_serialization never entered `harness.listening()`.
-- The six Native failures hang at `tests/scenarios/_stack.py:635` waiting for `socket_path.is_socket()` for 20 s. That was the harness readiness bug #469 (test-only), now fixed by #474; it is not a product gap.
+- The six Native failures hang at `tests/scenarios/_stack.py:635` waiting for `socket_path.is_socket()` for 20 s. That was the harness readiness bug #469 (test-only), fix in review as #474; it is not a product gap.
 - wake_and_invitations fails 2 x 3 for the missing `start_unix_server` (#432).
 - The Native migration nodes (2) also hit the POSIX-only `os.geteuid()` in `scripts/ops/snapshot_sqlite.py:62` (named gap 26); Windows `--release` stays exit 1 for it.
 
