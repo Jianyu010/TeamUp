@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,12 +20,28 @@ from tests.integration.test_loop import (
 from .private_release_helpers import Harness
 
 
+@contextmanager
+def _preserve_failure(resource):
+    """Keep the body error first if releasing a fixture also fails."""
+    original = None
+    try:
+        with resource as value:
+            try:
+                yield value
+            except BaseException as error:
+                original = error
+                raise
+    except BaseException as cleanup:
+        if original is None or cleanup is original:
+            raise
+        raise BaseExceptionGroup("fixture and teardown failed", [original, cleanup]) from None
+
+
 @asynccontextmanager
 async def native_room(provider, count, *, successor=False):
     assert provider == "native"
-    with TemporaryDirectory(
-        dir=None if sys.platform == "win32" else "/tmp"
-    ) as directory:
+    temporary = TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp")
+    with (_preserve_failure(temporary) if sys.platform == "win32" else temporary) as directory:
         root = Path(directory)
         port = available_port()
         users = ("alice", "bob", "carol", "dan")[:count]
@@ -34,14 +50,13 @@ async def native_room(provider, count, *, successor=False):
         db = root / "server.db"
         accounts = seed_accounts(db, *developers)
         async with AsyncExitStack() as stack:
-            server = stack.enter_context(
-                process(
-                    "teamup_server.main",
-                    "server/src",
-                    ["--db", db, "--port", port],
-                    root / "server.log",
-                )
+            service = process(
+                "teamup_server.main",
+                "server/src",
+                ["--db", db, "--port", port],
+                root / "server.log",
             )
+            server = stack.enter_context(service)
             wait_for(lambda: tcp_is_ready(port), server)
             if harness:
                 env = await stack.enter_async_context(harness.listening())
