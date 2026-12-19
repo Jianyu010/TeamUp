@@ -145,7 +145,7 @@ command.
 For an unknown private reader, pin the ACL snapshot time S on the backend
 clock. While history has a gap or the replica has yet to finalize and apply
 the prefix through S (including rows at S), deny private reads and posts with
-`private_sync_pending`. Return no room data. Later traffic cannot move that
+`catching_up`. Return no room data. Later traffic cannot move that
 cutoff. At that prefix, a matching admission clears the hold automatically.
 An unexplained reader, including a losing share claimant, causes permanent
 drift and an owner notice. A complete prefix with no new operation still
