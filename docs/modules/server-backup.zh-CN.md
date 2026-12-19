@@ -2,6 +2,8 @@
 
 [English](server-backup.md)
 
+> 在 #492 解决之前仅支持 POSIX 主机：快照工具使用仅 POSIX 可用的 `os.geteuid()` 检查所有权，因此无法在 Windows 上运行。
+
 备份是由运维人员按需启用的功能。TeamUp Server、Client 和 MCP 的安装与升级独立于备份任务。在线数据库保留在源主机，应用内由 Collaboration 负责访问。备份任务以数据库所有者的操作系统身份，通过 SQLite 在线备份 API 获取只读快照。
 
 ## 获取快照

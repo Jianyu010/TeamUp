@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-63752. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-64076. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-63752, and `docs/architecture/parity-evidence.md`. Main is `8cdf260b` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-64076, and `docs/architecture/parity-evidence.md`. Main is `8cdf260b` at the time of writing.
 
 ## How to read a row
 
@@ -235,13 +235,14 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 23. **Closed on macOS** by #461, merged at `368e90b7`; it was NOT_RUN before (msg-63060, msg-63062).
 24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
 25. **Live DSH driver attach without restart**: deferred (msg-63349, msg-63512).
-26. **migration (Native) on a Windows test host**: the Server ops snapshot tool `scripts/ops/snapshot_sqlite.py:62` checks ownership with POSIX-only `os.geteuid()`; the cell fails there, and Windows Server hosting is not established by any contract (msg-63591, msg-63607). Windows `--release` stays exit 1 for it. Slack and Feishu migration pass on Windows (#51 C).
+26. **Native migration on a Windows host: Invalid; server ops tooling POSIX-only (#492).** The Server ops snapshot tool `scripts/ops/snapshot_sqlite.py:62` checks ownership with POSIX-only `os.geteuid()`, so the cell fails there, and Windows `--release` stays exit 1 for it. A real loopback Server ran in the Windows tests behind the Native rows, but no installed or packaged Windows Server has run. Slack and Feishu migration pass on Windows (#51 C).
+27. **Windows automatic wake: not supported (#432).** The product claude-code wake driver is AF_UNIX-only; see gap B in the Windows `--release` and cleanup section.
 
 ## Resolved and open questions for the reviewers
 
 1. Resolved by reading: `parity-evidence.md` line 76 is conditional ("until those scenarios have executable coverage"), all eight `test_release_<case>.py` files are on main, and `run_matrix.py` fails `--release` only on missing, ordering, invalid or pending gaps. A 125-pass run is consistent with that sentence, not a contradiction. The parity claim itself needs a passing release CI job invoking the runner with `--release` (line 86); msg-62828 was a local macOS run at an unmerged head, so it is pre-merge evidence. See the "release gate" rows.
 2. The early Windows and macOS runs in the room used `afc9791f`, which predates #447; later runs are at `7e118cf3`, `8302bc97`, `1e0c4f04`, `8cdf260b` and later revisions.
-3. Rows at PR heads (#441, #446, #448, #452, #454, #470) are not main. The lead's merge order is #447, then #446, then #426; after #426 lands, the stock Windows rerun replaces the 5/13 result.
+3. Rows at PR heads (#441, #446, #448, #452, #454, #470) are not main. Those PRs have since merged, and the 5/13 Windows result is superseded by the main `1e0c4f04` rows (msg-63450).
 4. Superseded: the macOS lane (#46) reported its P1+P2 matrix at `afc9791f` (msg-63056, msg-63057); the `7e118cf3` and `8302bc97` reruns were in progress when this draft was written.
 5. The room's 125 at `3c70e199` is two more than 48 + 27 + 48 = 123, which Haowen's macOS run at `afc9791f` reports (msg-62944). The room does not itemize the two extra nodes at `3c70e199`.
 
