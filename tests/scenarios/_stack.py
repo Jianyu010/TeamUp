@@ -539,6 +539,61 @@ class FakeHarness:
         }
 
 
+def _endpoint_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns
+
+
+def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
+    from teamup_client.ipc import ClientError, call
+
+    deadline = time.monotonic() + timeout
+
+    def check_process():
+        if not proc.alive():
+            raise AssertionError(f"{proc.name} exited with status {proc.returncode()}")
+
+    async def probe():
+        while time.monotonic() < deadline:
+            check_process()
+            try:
+                stamp = _endpoint_stamp(path)
+                if stamp is not None and stamp != previous:
+                    async with asyncio.timeout(min(1, deadline - time.monotonic())):
+                        try:
+                            await call(path, key, "binding_status", {})
+                        except ClientError as error:
+                            if error.code != "member_identity_changed" or error.code not in accept:
+                                raise
+                    check_process()
+                    if stamp == _endpoint_stamp(path) and time.monotonic() < deadline:
+                        return
+            except (ClientError, OSError, TimeoutError):
+                pass
+            await asyncio.sleep(min(0.03, deadline - time.monotonic()))
+        raise AssertionError(f"Timed out after {timeout}s waiting for client socket")
+
+    # Scenario restarts can run inside an existing event loop.
+    errors = []
+
+    def run():
+        try:
+            asyncio.run(probe())
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - time.monotonic()))
+    if worker.is_alive():
+        raise AssertionError(f"Timed out after {timeout}s waiting for client socket")
+    if errors:
+        raise errors[0]
+
+
 class Developer:
     """One developer machine: a private directory, config and Client daemon."""
 
@@ -628,11 +683,19 @@ class Developer:
     def log(self):
         return self.proc.log
 
-    def start(self):
+    def start(self, *, accept=()):
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
+        windows = sys.platform == "win32" and bool(self.bindings)
+        if windows:
+            previous = _endpoint_stamp(self.socket_path)
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
-        wait_for(self.socket_path.is_socket, self.proc, what="client socket")
+        if windows:
+            _wait_for_windows_client(
+                self.socket_path, previous, self.proc, self.binding_key, accept=accept
+            )
+        else:
+            wait_for(self.socket_path.is_socket, self.proc, what="client socket")
         return self
 
     def stop(self):
