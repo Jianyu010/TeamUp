@@ -445,7 +445,7 @@ def test_host_loop_confirms_a_quiet_room_without_a_tick_or_send(profile):
     upstream = host_upstream(projection, core)
 
     async def scenario():
-        await upstream.start_reconciliation(retry_interval=0.05)
+        await upstream.start_reconciliation(_test_retry_interval=0.05)
         deadline = monotonic() + 5
         while monotonic() < deadline and projection.status()["pending"] is not None:
             await asyncio.sleep(0.02)

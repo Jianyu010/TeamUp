@@ -215,11 +215,17 @@ class LocalAuthorityUpstream:
         # Set once the startup reconciliation pass has finished, cancelled or not.
         self.startup_complete = asyncio.Event()
 
-    async def start_reconciliation(self, *, retry_interval: float | None = None) -> None:
-        """Host-owned startup check and retry timer. Reconciliation-only."""
+    async def start_reconciliation(
+        self, *, _test_retry_interval: float | None = None
+    ) -> None:
+        """Host-owned startup check and retry timer. Reconciliation-only.
+
+        `_test_retry_interval` is test-only. It replaces the backoff and any
+        provider delay, so no production caller may pass it.
+        """
         if self._projection is None or self._reconcile_task is not None:
             return
-        self._retry_interval = retry_interval
+        self._retry_interval = _test_retry_interval
         self._reconcile_task = asyncio.create_task(self._reconcile_loop())
 
     async def reconciliation_tick(self) -> dict | None:
