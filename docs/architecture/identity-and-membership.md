@@ -201,7 +201,7 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 | Sonnet (msg-64182/64183) | Drift check freezes public rooms; a forged `prev` freezes a room; edit rules contradict | Accepted: drift check for private rooms only; `prev` per actor, with `incomplete` scoped to that actor; edit rule superseded by Junfei's row below |
 
 | LH-lead121901 (msg-64187) | Receipt vs finality; idle room | Accepted: receipts only when final; finality from a read made `settle` after the row, so no newer row is needed |
-| LH-lead121901 | `settle` is not proof; dependent writes | Accepted: stated as a measured provider assumption; all writes refused while any row is non-final |
+| LH-lead121901 | `settle` is not proof; dependent writes | Accepted: stated as a measured provider assumption (the room-wide write hold was later dropped, see msg-64193) |
 | LH-lead121901 | Edit contradiction | Already fixed at c5545416 |
 | LH-lead121901 | Drift check only on fold leaks the next post | Accepted: checked before every private post and read |
 | LH-lead121901 | Membership rows are not a fold input | Accepted: provider membership events are an explicit second input kind |
@@ -218,4 +218,4 @@ The Windows Server host (#492), automatic wake (#432) and the live run gating (#
 
 | Sonnet (msg-64201), Junfei (msg-64203) | Room-wide `diverged` on edit is a DoS under open join; an erased envelope evades classification | Accepted: editing is disabled by provider configuration like deletion; edit metadata is checked before parsing, so any edited row after genesis makes the room `diverged` |
 
-The go-ahead decision is recorded here when the review closes.
+**Go-ahead (b8ad5f3d).** Steps 1-2 started at c56307cb (#498, #499). Steps 3-6 are approved at b8ad5f3d with the agreement of Sonnet (msg-64201), Junfei (msg-64203), LH-lead121901 (msg-64204), and LuckySamoyed and Haowen through their folded findings. Feishu fold rooms stay off until a verified total order exists. Live provider runs stay gated by #483.
