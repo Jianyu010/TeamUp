@@ -15,7 +15,7 @@ import {sessionPage} from "/console-sessions.mjs";
 import {startDesktopUpdates} from "/console-updates.mjs";
 import {
   creationRetentionDialog, deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
-  leadershipDialog, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
+  leadershipDialog, offersMakeDeputy, offersRemoval, privateAcceptParams, renderLeadershipHeader,
 } from "/console-focused-rooms.mjs";
 
 const get = (id) => document.getElementById(id);
@@ -509,6 +509,7 @@ const focused = focusedRoomPanel({
   sessions: () => state.workspace.sessions,
   rooms: () => state.workspace.rooms,
   active: () => state.page === "room" && state.roomView === "focus",
+  nativeShell: () => state.workspace?.native_shell === true,
   openRoom,
   changed: refresh,
 });
@@ -1212,7 +1213,7 @@ async function loadPrivateInvitationForRoom(roomId) {
         (inv) => inv.room_id === roomId && inv.status === "pending",
       );
       if (match) {
-        pendingPrivateAccept = {roomId, sessionId: session.id, invitationId: match.invitation_id};
+        pendingPrivateAccept = {roomId, sessionId: session.id, memberId: session.member_id, invitationId: match.invitation_id};
         summary.textContent = "Pending invitation for " + session.label +
           " (expires " + new Date(match.expires_at).toLocaleString() + ").";
         btn.disabled = false;
@@ -1234,7 +1235,7 @@ get("private-accept-btn")?.addEventListener("click", async () => {
   try {
     const res = await read(
       "/api/room-invitations/accept",
-      {session: current.sessionId, room: current.roomId},
+      privateAcceptParams(current, state.workspace),
       {body: {invitation_id: current.invitationId}},
     );
     if (res.state === "ready") {

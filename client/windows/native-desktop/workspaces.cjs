@@ -10,6 +10,7 @@ function number(value) { try { return BigInt(value ?? 0); } catch { return 0n; }
 const slowScopedReads = new Set(['/api/room', '/api/room-members', '/api/room-board', '/api/tasks', '/api/task-events', '/api/room-archive', '/api/retired']);
 // Read-only DM index and transcript reads (client-console.md#direct-messages-read-only).
 const dmReads = new Set(['/api/dms', '/api/dm-messages']);
+const invitationActions = new Set(['/api/room-invitations/accept', '/api/room-invitations/revoke']);
 // A projected session repeats its own source advertisement and nothing more.
 // The shell never synthesizes DM eligibility, for a session or for the Workspace.
 function projectedSession(session, id) {
@@ -289,6 +290,12 @@ class Workspaces {
     const session = target.searchParams.get('session');
     const route = this.routes.get(session);
     if (!route) return failure(404,'not_found');
+    if (invitationActions.has(target.pathname) &&
+        (target.searchParams.getAll('session').length !== 1 ||
+         target.searchParams.getAll('expected_member').length !== 1 ||
+         target.searchParams.get('expected_member') !== route.member)) {
+      return failure(409,'membership_changed');
+    }
     const profiles = await bounded(this.profiles(), signal);
     if (!profiles.some(profile=>attachmentKey(profile)===attachmentKey(route.profile))) {
       if (this.routes.get(session) === route) this.routes.delete(session);
@@ -320,6 +327,7 @@ class Workspaces {
     }
     const local = new URL(target);
     local.searchParams.set('session',route.local);
+    if (invitationActions.has(target.pathname)) local.searchParams.delete('expected_member');
     const publish = async (response, expectedRoute) => {
       let current;
       try { current = await bounded(this.profiles(), signal); }
