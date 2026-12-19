@@ -202,7 +202,7 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -216,8 +216,8 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Public surface against golden snapshots
         run: uv run --no-sync pytest -q tests/contract
-      - name: Require the complete backend transport matrix
-        run: uv run --no-sync python tests/contract/backend_parity/run_matrix.py
+      - name: Verify transport and single-host collaboration evidence
+        run: uv run --no-sync python tests/contract/backend_parity/run_matrix.py --release
 
   install:
     name: 3 · Install

@@ -930,7 +930,7 @@ class NoticeStore:
                 (scope, event_id),
             )
 
-    def page(self, scope, after, limit, late=True, *, rooms=None, arrivals=()):
+    def page(self, scope, after, limit, late=True, *, rooms=None, arrivals=(), include_dms=True):
         """Notices after the cursor, in event order.
 
         With `late`, the page also holds notices recorded behind an event that an
@@ -958,7 +958,7 @@ class NoticeStore:
                 FROM notices WHERE {wanted}
                 UNION ALL
                 SELECT event_id, NULL, dm_id, message_id, sender_member_id, 'dm', NULL
-                FROM dm_notices WHERE {wanted}
+                FROM dm_notices WHERE {wanted} AND :include_dms
                 UNION ALL
                 SELECT event_id, room_id, NULL, NULL, NULL, 'room_left', NULL
                 FROM room_departure_notices WHERE {wanted}
@@ -978,6 +978,7 @@ class NoticeStore:
             """,
             {
                 "scope": scope, "after": after, "late": int(late), "limit": limit,
+                "include_dms": int(include_dms),
                 "rooms": json.dumps(sorted(rooms or ())),
                 "arrivals": json.dumps(sorted(arrivals)),
             },

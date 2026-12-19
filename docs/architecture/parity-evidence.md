@@ -41,3 +41,63 @@ Residual risks: a native reservation that ended uncertain stays blocked for the 
 The test oracle maps native credential rejection and uncertain delivery to the corresponding external outcome categories. It asserts the original codes first. This does not change production errors. Recipient preservation tests guard against accidental broadening of a room post. A mention does not confer confidentiality.
 
 The full release gate additionally requires authenticated identity and ordered replay, board CAS, task serialization, wake and invitations, secure private delivery and denial without a secure path, migration and crash recovery. Until those scenarios have executable coverage for all three backends, `run_matrix.py --release` fails and reports the missing evidence. No passing transport result authorizes enabling these features.
+
+## Release evidence contract
+
+The standalone runner always requires all 48 transport cells. Run the release gate from the repository root with the synced Python environment.
+
+```sh
+.venv/bin/python tests/contract/backend_parity/run_matrix.py --release
+```
+
+This single-host v1 release gate adds all 24 collaboration cells, one for each provider and each scenario below. Missing files and providers count as gaps. Adding an implementation for Native does not fill either external provider cell. A parity claim requires a passing release CI job invoking the standalone runner with `--release`. All 48 transport nodes and 48 distinct release nodes (24 cells with two witnesses each) are mandatory. Ordinary pytest or the transport-only job cannot satisfy the release requirement.
+
+| Release case | Required observations |
+| --- | --- |
+| identity_and_replay | Authenticated sessions, forged identity denial, gap repair and duplicate suppression |
+| board_cas | Stale version and former leader denied, only one concurrent publication committed |
+| task_serialization | Stable retry and conflict handling, distinct task numbers, legal join and finish races |
+| wake_and_invitations | Explicit acceptance and revocation, consent and binding recheck, deduplicated completion |
+| secure_private | Authenticated private access with nonparticipant denial, no private data on group transport |
+| private_denied | No secure path, capability false, refusal before any group I/O |
+| migration | Quiesced snapshot, fenced cutover and rollback preserving identity and receipts |
+| crash_recovery | Durable outbox and inbox restart, uncertain send reconciliation and ordered replay |
+
+For private_denied, the two paths exercise policy refusal with the service online and offline. The separate secure_private case is the positive control that must actually deliver a private message with the authority available. Group traffic is forbidden for both.
+
+Each release scenario belongs in `test_release_<case>.py` under the parity suite. Define a module-level `test_v1` with pytest parameters `provider` and `case` and ID `<provider>-<case>`. Collect only implemented providers. Unsupported paths stay missing. Pair every positive node with a distinct module-level `test_negative` using identical parameters. Each pair must demonstrate both the successful operation and a rejected or faulty variation. Private delivery and denial check zero group I/O. Migration and crash recovery use durable on-disk databases. Inject only at the transport boundary. The release gate recursively audits Python sources under the parity directory and the explicitly approved shared harness modules outside it. Only reviewed imports of production interfaces, harness helpers, standard libraries and test dependencies are admitted. Extend the allowlist together with the evidence review whenever dependencies change. Each release node must execute its own production-path witness. A copied body, no-op control or missing runtime witness earns no credit. Multi-host parity and live service compatibility are separate claims. Never substitute a native-only fixture for another backend or claim a storage primitive proves an end-to-end path.
+
+The release runner observes production code execution in the test process and instrumented Python children. Each node needs evidence of the core, coordinator and requested provider within its own lifetime. The negative twin also needs a scenario-specific rejection. The runner refuses optimized Python because the verification relies on assertions.
+
+The runner checks actual parameter values, source file and node identity during collection. A report without its collected item earns no credit. Each cell requires one passing setup, call and teardown in order. Deselection, duplication, skip, xfail and unexpected pass invalidate the run. Helper tests may fail the run but cannot earn cell credit. A reviewer must still verify that assertions exercise the claimed production behavior.
+
+### Single-host release evidence map
+
+Paths below are relative to `tests/contract/backend_parity/`. These are required nodes, not recorded passes.
+
+| Provider | Case | Positive node | Negative node |
+| --- | --- | --- | --- |
+| native | identity_and_replay | `test_release_identity_and_replay.py::test_v1[native-identity_and_replay]` | `test_release_identity_and_replay.py::test_negative[native-identity_and_replay]` |
+| native | board_cas | `test_release_board_cas.py::test_v1[native-board_cas]` | `test_release_board_cas.py::test_negative[native-board_cas]` |
+| native | task_serialization | `test_release_task_serialization.py::test_v1[native-task_serialization]` | `test_release_task_serialization.py::test_negative[native-task_serialization]` |
+| native | wake_and_invitations | `test_release_wake_and_invitations.py::test_v1[native-wake_and_invitations]` | `test_release_wake_and_invitations.py::test_negative[native-wake_and_invitations]` |
+| native | secure_private | `test_release_secure_private.py::test_v1[native-secure_private]` | `test_release_secure_private.py::test_negative[native-secure_private]` |
+| native | private_denied | `test_release_private_denied.py::test_v1[native-private_denied]` | `test_release_private_denied.py::test_negative[native-private_denied]` |
+| native | migration | `test_release_migration.py::test_v1[native-migration]` | `test_release_migration.py::test_negative[native-migration]` |
+| native | crash_recovery | `test_release_crash_recovery.py::test_v1[native-crash_recovery]` | `test_release_crash_recovery.py::test_negative[native-crash_recovery]` |
+| slack | identity_and_replay | `test_release_identity_and_replay.py::test_v1[slack-identity_and_replay]` | `test_release_identity_and_replay.py::test_negative[slack-identity_and_replay]` |
+| slack | board_cas | `test_release_board_cas.py::test_v1[slack-board_cas]` | `test_release_board_cas.py::test_negative[slack-board_cas]` |
+| slack | task_serialization | `test_release_task_serialization.py::test_v1[slack-task_serialization]` | `test_release_task_serialization.py::test_negative[slack-task_serialization]` |
+| slack | wake_and_invitations | `test_release_wake_and_invitations.py::test_v1[slack-wake_and_invitations]` | `test_release_wake_and_invitations.py::test_negative[slack-wake_and_invitations]` |
+| slack | secure_private | `test_release_secure_private.py::test_v1[slack-secure_private]` | `test_release_secure_private.py::test_negative[slack-secure_private]` |
+| slack | private_denied | `test_release_private_denied.py::test_v1[slack-private_denied]` | `test_release_private_denied.py::test_negative[slack-private_denied]` |
+| slack | migration | `test_release_migration.py::test_v1[slack-migration]` | `test_release_migration.py::test_negative[slack-migration]` |
+| slack | crash_recovery | `test_release_crash_recovery.py::test_v1[slack-crash_recovery]` | `test_release_crash_recovery.py::test_negative[slack-crash_recovery]` |
+| feishu | identity_and_replay | `test_release_identity_and_replay.py::test_v1[feishu-identity_and_replay]` | `test_release_identity_and_replay.py::test_negative[feishu-identity_and_replay]` |
+| feishu | board_cas | `test_release_board_cas.py::test_v1[feishu-board_cas]` | `test_release_board_cas.py::test_negative[feishu-board_cas]` |
+| feishu | task_serialization | `test_release_task_serialization.py::test_v1[feishu-task_serialization]` | `test_release_task_serialization.py::test_negative[feishu-task_serialization]` |
+| feishu | wake_and_invitations | `test_release_wake_and_invitations.py::test_v1[feishu-wake_and_invitations]` | `test_release_wake_and_invitations.py::test_negative[feishu-wake_and_invitations]` |
+| feishu | secure_private | `test_release_secure_private.py::test_v1[feishu-secure_private]` | `test_release_secure_private.py::test_negative[feishu-secure_private]` |
+| feishu | private_denied | `test_release_private_denied.py::test_v1[feishu-private_denied]` | `test_release_private_denied.py::test_negative[feishu-private_denied]` |
+| feishu | migration | `test_release_migration.py::test_v1[feishu-migration]` | `test_release_migration.py::test_negative[feishu-migration]` |
+| feishu | crash_recovery | `test_release_crash_recovery.py::test_v1[feishu-crash_recovery]` | `test_release_crash_recovery.py::test_negative[feishu-crash_recovery]` |

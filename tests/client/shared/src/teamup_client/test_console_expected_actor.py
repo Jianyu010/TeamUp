@@ -64,6 +64,8 @@ def test_coordinator_rechecks_actor_after_member_verification():
         selected = [old]
         started, resume = asyncio.Event(), asyncio.Event()
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator._room_commands = SimpleNamespace(supports=lambda method: True)
         coordinator.bindings = SimpleNamespace(console_session=lambda identity: selected[0])
         async def verify(session):
@@ -186,6 +188,8 @@ def test_guarded_retirement_dispatches_only_selected_actor():
         identity = ('codex', 'actor')
         actor = SimpleNamespace(member_id=OLD, revision=1, binding=SimpleNamespace(member_token='old-token'))
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator._sessions = {identity: actor}
         coordinator.bindings = SimpleNamespace(pending_retirements={}, retired={})
         coordinator._console_id = lambda value: ACTOR
@@ -294,6 +298,8 @@ def test_leave_rechecks_actor_after_waiting_for_verification_lock():
         session = SimpleNamespace(member_id=OLD, revision=1, binding=SimpleNamespace(member_token='old-token'),
                                   verification=asyncio.Lock())
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator._sessions = {identity: session}
         coordinator.bindings = SimpleNamespace(pending_retirements={}, signed_in_console=True,
                                                require_binding=lambda *args: None)
@@ -508,6 +514,8 @@ def test_guarded_retire_receipt_accepts_only_original_member(kind):
                 calls.append(value)
                 return {'retired': True, 'member_id': value.member_id}
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator._sessions = {}
         coordinator.bindings = bindings
         coordinator.lifecycle = Lifecycle()
@@ -706,6 +714,8 @@ def test_action_rejects_replaced_session_object_after_wait(action):
         async def retire_selected(value): calls.append(value)
         lifecycle._retire_session = retire_selected
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator.bindings, coordinator._sessions, coordinator.lifecycle = bindings, sessions, lifecycle
         coordinator._console_id = lambda value: ACTOR
         coordinator._room_commands = SimpleNamespace(supports=lambda method: True)
@@ -978,6 +988,8 @@ def test_guarded_pending_only_receipt_uses_real_coordinator_and_lifecycle():
         bindings = Bindings()
         lifecycle = SessionLifecycle(bindings, None, None)
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator.bindings, coordinator._sessions, coordinator.lifecycle = bindings, bindings.sessions, lifecycle
         coordinator._console_id = lambda value: ACTOR
         reader = ConsoleReader(lambda: (), lambda *args, **kwargs: None, coordinator)
@@ -1083,6 +1095,8 @@ def test_guarded_legacy_retired_history_authorizes_without_leaking_or_wrong_memb
                 return {'conversations': []}
         lifecycle = SessionLifecycle(bindings, Upstream(), None)
         coordinator = Coordinator.__new__(Coordinator)
+        coordinator.secure_private = True
+        coordinator._room_access = True
         coordinator.bindings, coordinator.lifecycle = bindings, lifecycle
         reader = ConsoleReader(lambda: (), lambda *args, **kwargs: None, coordinator)
         async with serve_console(reader) as url:

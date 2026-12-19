@@ -6,14 +6,14 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from teamup_core import presence
 from teamup_core.collaboration import (
     Collaboration,
     _member_online,
     _member_reachable,
     _utc_micros,
 )
-from teamup_server import presence
-from teamup_server.presence import _scoped
+from teamup_core.presence import _scoped
 from test_contract import KEYS, api, credential, enroll, error, get, join, post, room
 
 ROOM_A = "00000000-0000-4000-8000-00000000000a"

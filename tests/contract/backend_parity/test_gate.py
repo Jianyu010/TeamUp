@@ -1,31 +1,215 @@
+import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from .run_matrix import PROVIDERS, Evidence
+from .run_matrix import (
+    PHASES,
+    PROVIDERS,
+    RELEASE_V1,
+    TRANSPORT_V2,
+    Evidence,
+    audit_sources,
+    empty_nodes,
+    prohibited_imports,
+    required_nodes,
+    source,
+)
+
+
+def test_release_import_boundaries():
+    assert not audit_sources()
 
 
 @pytest.mark.parametrize(
-    "defect", ["missing", "duplicate", "skipped", "xfail", "xpass"]
+    "bad",
+    [
+        "from fake_core import Collaboration",
+        "from . import mock_native as native",
+        "from unittest.mock import AsyncMock as Writer",
+        "import helpers.native_double",
+        "from .test_faults import NativeWire",
+        "from tests.fixtures import FakeAuthority",
+    ],
 )
-def test_incomplete_evidence_is_rejected(defect):
-    evidence = Evidence()
+def test_rejects_imported_standins(bad):
+    assert list(prohibited_imports(bad))
+    assert not list(prohibited_imports("from httpx import MockTransport"))
+
+
+def test_reject_placeholder_with_parameter_decorators():
+    code = (
+        "@pytest.mark.parametrize('provider', ['native'])\ndef test_v1(provider): pass"
+    )
+    assert list(empty_nodes(code)) == ["test_v1"]
+    assert not list(empty_nodes(code.replace("pass", "run_case(provider)")))
+
+
+def test_evidence_map_covers_the_frozen_release_matrix():
+    assert PROVIDERS == ("native", "slack", "feishu")
+    assert len(set(TRANSPORT_V2)) == 16
+    assert len(set(RELEASE_V1)) == 8
+    assert not set(TRANSPORT_V2).intersection(RELEASE_V1)
+    root = source("send").parents[3]
+    table = (root / "docs/architecture/parity-evidence.md").read_text(encoding="utf-8")
     for provider in PROVIDERS:
-        report = SimpleNamespace(
-            nodeid=f"test_v1[{provider}-send]",
-            when="call",
-            passed=True,
-            skipped=False,
-            failed=False,
-        )
-        if provider == "native":
-            if defect == "missing":
-                continue
-            if defect == "duplicate":
-                evidence.pytest_runtest_logreport(report)
-            if defect in ("skipped", "xfail"):
-                report.skipped, report.passed = True, False
-            if defect in ("xfail", "xpass"):
-                report.wasxfail = "synthetic"
-        evidence.pytest_runtest_logreport(report)
-    assert evidence.invalid or evidence.gaps(("send",))
+        for case in RELEASE_V1:
+            for name in ("test_v1", "test_negative"):
+                expected = f"test_release_{case}.py::{name}[{provider}-{case}]"
+                assert table.count(expected) == 1
+
+
+def item_for(provider, case, name):
+    file = source(case)
+    return SimpleNamespace(
+        originalname=name,
+        path=file,
+        nodeid=f"{file.name}::{name}[{provider}-{case}]",
+        callspec=SimpleNamespace(params={"provider": provider, "case": case}),
+        obj=SimpleNamespace(
+            __name__=name, __code__=SimpleNamespace(co_filename=str(file))
+        ),
+        get_closest_marker=lambda marker: None,
+    )
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        None,
+        "missing",
+        "duplicate",
+        "skip",
+        "xfail",
+        "xpass",
+        "deselect",
+        "wrong_source",
+        "aliased_function",
+        "wrong_provider",
+        "missing_twin",
+        "no_positive_witness",
+        "no_negative_witness",
+        "reused_node",
+        "missing_teardown",
+        "orphan_report",
+        "duplicate_report",
+    ],
+)
+def test_evidence_validation(defect):
+    gate = Evidence()
+    case = "board_cas"
+    nodes = [
+        item_for(provider, case, name)
+        for provider in PROVIDERS
+        for name in required_nodes(case)
+    ]
+    first = nodes[0]
+    if defect == "missing":
+        nodes.pop(0)
+    elif defect == "missing_twin":
+        nodes.pop(1)
+    elif defect == "duplicate":
+        nodes.append(first)
+    elif defect == "wrong_source":
+        first.path = source("migration")
+    elif defect == "aliased_function":
+        first.obj.__code__.co_filename = str(source("migration"))
+    elif defect == "wrong_provider":
+        first.callspec.params["provider"] = "slack"
+    elif defect == "reused_node":
+        nodes[1].nodeid = first.nodeid
+    elif defect == "deselect":
+        gate.pytest_deselected([first])
+    gate.pytest_collection_finish(
+        SimpleNamespace(items=nodes[1:] if defect == "orphan_report" else nodes)
+    )
+    for cell in gate.phases:
+        if cell == ("native", case, "test_v1") and defect == "no_positive_witness":
+            continue
+        if (
+            cell == ("native", case, "test_negative")
+            and defect == "no_negative_witness"
+        ):
+            continue
+        gate.witnessed.add(cell)
+    for item in nodes:
+        for phase in PHASES:
+            report = SimpleNamespace(nodeid=item.nodeid, when=phase, passed=True)
+            if item is first:
+                if phase == "call":
+                    report.passed = defect not in ("skip", "xfail")
+                    if defect in ("xfail", "xpass"):
+                        report.wasxfail = "synthetic"
+                    if defect == "duplicate_report":
+                        gate.pytest_runtest_logreport(report)
+                elif phase == "teardown" and defect == "missing_teardown":
+                    continue
+            gate.pytest_runtest_logreport(report)
+    assert bool(gate.invalid or gate.gaps((case,))) == (defect is not None)
+
+
+@pytest.mark.parametrize("name", ["helpers", "tests.scenarios.support", ".ordinary"])
+def test_unknown_test_helpers_fail_regardless_of_name(name):
+    assert list(prohibited_imports(f"from {name} import Service as Client")) == [name]
+
+
+def test_subfolder_and_shared_helpers_are_audited(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    subfolder = folder / "shared"
+    subfolder.mkdir(parents=True)
+    (subfolder / "test_transport.py").write_text("import innocent")
+    outside = tmp_path / "tests/fixture.py"
+    outside.write_text("from elsewhere import Adapter")
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", ("tests.fixture",))
+    assert audit_sources() == {
+        "test_transport.py unapproved import innocent",
+        "fixture.py unapproved import elsewhere",
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "assert True",
+        "pass",
+        "return None",
+        "test_v1(provider, case)",
+        "print('ok')",
+        "exercise(provider)",
+        "'changed docstring'; exercise(provider)",
+    ],
+)
+def test_negative_must_exercise_a_distinct_scenario(body):
+    code = f"def test_v1(provider, case): exercise(provider)\ndef test_negative(provider, case): {body}"
+    assert list(empty_nodes(code)) == ["test_negative"]
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_release_hook_credits_only_confirmed_runtime_witness(monkeypatch, observed):
+    node = item_for("native", "board_cas", "test_negative")
+    gate = Evidence()
+    gate.pytest_collection_finish(SimpleNamespace(items=[node]))
+    cell = ("native", "board_cas", "test_negative")
+
+    @contextmanager
+    def observe(*key):
+        assert key == cell
+        yield
+        if not observed:
+            raise AssertionError("missing production evidence")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tests.contract.backend_parity.witness",
+        SimpleNamespace(observe=observe),
+    )
+    wrapper = gate.pytest_runtest_call(node)
+    next(wrapper)
+    assert not gate.witnessed
+    with pytest.raises(StopIteration if observed else AssertionError):
+        next(wrapper)
+    assert gate.witnessed == ({cell} if observed else set())

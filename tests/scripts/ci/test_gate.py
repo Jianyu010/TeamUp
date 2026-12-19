@@ -1503,6 +1503,10 @@ def test_layer_one_passes_ordinary_code() -> None:
         "uv.lock",
         "client/shared/pyproject.toml",
         "tests/test_boundaries.py",
+        "tests/contract/backend_parity/run_matrix.py",
+        "tests/contract/backend_parity/test_gate.py",
+        "tests/contract/backend_parity/witness.py",
+        "tests/contract/backend_parity/test_witness.py",
         "docs/ci/README.md",
     ],
 )
