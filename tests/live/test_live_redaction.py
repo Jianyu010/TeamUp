@@ -8,18 +8,24 @@ writes stays private to the operator.
 """
 
 import asyncio
+import inspect
 import io
 import json
 import logging
 import os
 import secrets
 import stat
+import subprocess
+import sys
+import time
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from tests._source import ROOT
 from tests.live._live_support import (
     LIVE_LABEL,
     REDACTED,
@@ -28,6 +34,7 @@ from tests.live._live_support import (
     LiveError,
     LiveSession,
     LiveState,
+    Pacer,
     RateLimitStop,
     Recorder,
     RedactingFormatter,
@@ -327,7 +334,7 @@ def test_the_evidence_record_reports_both_exact_redaction_modes():
             "values": 1,
             "min_length": 8,
             "mode": "credential",
-            "note": "exact-value redaction covers the credential variable",
+            "note": "credential loaded and exact-matched",
         }
         assert secret not in json.dumps(
             record, ensure_ascii=False, sort_keys=True, default=str
@@ -418,7 +425,223 @@ def test_the_note_is_conditional_when_a_credential_is_too_short():
         field = exact_redaction_evidence(environ)
         assert field["mode"] == "credential"
         assert field["values"] == 1
-        assert field["note"] == "exact-value redaction covers the credential variable"
+        assert field["note"] == "credential loaded and exact-matched"
         assert secret not in json.dumps(field, ensure_ascii=False, sort_keys=True)
     finally:
         REDACTOR.clear()
+
+
+def _chat_environ(**extra):
+    environ = {
+        "TEAMUP_CHAT_PROVIDER": "slack",
+        "TEAMUP_CHAT_WORKSPACE": "TTEAMUP",
+        "TEAMUP_CHAT_ROOM": "CTEAMUP",
+        "TEAMUP_CHAT_AGENT": "live",
+    }
+    environ.update(extra)
+    return environ
+
+
+def test_exact_redaction_reports_a_loaded_credential():
+    """The count and the note come from the environ that sets the mode."""
+    secret = secrets.token_hex(16)
+    environ = _chat_environ(TEAMUP_CHAT_CREDENTIAL=secret)
+    configuration(environ)
+    try:
+        field = exact_redaction_evidence(environ)
+        assert field == {
+            "values": 1,
+            "min_length": 8,
+            "mode": "credential",
+            "note": "credential loaded and exact-matched",
+        }
+        assert secret not in json.dumps(field, ensure_ascii=False, sort_keys=True)
+    finally:
+        REDACTOR.clear()
+
+
+def test_exact_redaction_reports_a_short_credential():
+    """A short credential is not exact-matched, whatever else the redactor holds."""
+    other = secrets.token_hex(16)
+    short = "".join(secrets.choice("0123456789abcdef") for _ in range(6))
+    configuration(_chat_environ(TEAMUP_CHAT_CREDENTIAL=other))
+    try:
+        environ = _chat_environ(TEAMUP_CHAT_CREDENTIAL=short)
+        field = exact_redaction_evidence(environ)
+        assert field["values"] == 0
+        assert field["mode"] == "credential"
+        assert field["note"] == (
+            "credential shorter than 8 characters; not exact-matched, shape-only"
+        )
+        assert short not in json.dumps(field, ensure_ascii=False, sort_keys=True)
+    finally:
+        REDACTOR.clear()
+
+
+def test_exact_redaction_reports_a_credential_that_was_not_loaded():
+    """A credential this environ never loaded is not claimed as exact-matched."""
+    secret = secrets.token_hex(16)
+    REDACTOR.clear()
+    environ = _chat_environ(TEAMUP_CHAT_CREDENTIAL=secret)
+    field = exact_redaction_evidence(environ)
+    assert field["values"] == 1
+    assert field["mode"] == "credential"
+    assert field["note"] == "credential not loaded; shape-only"
+    assert secret not in json.dumps(field, ensure_ascii=False, sort_keys=True)
+
+
+def _fake_provider(calls, *, limit_auth=False):
+    """A canned Slack-shaped provider that records every call it receives."""
+
+    class _Transport(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            path = request.url.path
+            calls.append(path)
+            if path.endswith("/auth.test"):
+                if limit_auth:
+                    return httpx.Response(
+                        429,
+                        headers={
+                            "Retry-After": "30",
+                            "x-ogw-ratelimit-reset": "1700000030",
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "team_id": "TTEAMUP", "bot_id": "BTEAMUP"},
+                )
+            if path.endswith("/chat.postMessage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "ts": "1700000000.000100",
+                        "channel": "CTEAMUP",
+                    },
+                )
+            if path.endswith("/conversations.history"):
+                return httpx.Response(
+                    200, json={"ok": True, "messages": [], "has_more": False}
+                )
+            return httpx.Response(404, json={"ok": False, "error": "unknown"})
+
+    return _Transport
+
+
+def _canned_session(monkeypatch, calls, *, limit_auth=False):
+    """A live session on the canned provider, with the chat variables set."""
+    monkeypatch.setattr(
+        httpx._client, "AsyncHTTPTransport", _fake_provider(calls, limit_auth=limit_auth)
+    )
+    monkeypatch.setenv("TEAMUP_CHAT_PROVIDER", "slack")
+    monkeypatch.setenv("TEAMUP_CHAT_WORKSPACE", "TTEAMUP")
+    monkeypatch.setenv("TEAMUP_CHAT_ROOM", "CTEAMUP")
+    monkeypatch.setenv("TEAMUP_CHAT_AGENT", "live")
+    monkeypatch.setenv("TEAMUP_CHAT_CREDENTIAL", sentinel())
+    state = LiveState()
+    state.configure(configuration(), "labels")
+    return state, LiveSession(state)
+
+
+def test_the_forged_replay_cell_claims_no_send_and_says_why(monkeypatch):
+    """The cell claims no send, and the test shows why the wider claim is false."""
+    from tests.live.test_live_release_cells import _identity_and_replay
+
+    calls = []
+    state, session = _canned_session(monkeypatch, calls)
+    try:
+        with instrumented(state.recorder):
+            asyncio.run(_identity_and_replay(session, negative=True))
+        sends = sum(1 for path in calls if path.endswith("/chat.postMessage"))
+        auths = sum(1 for path in calls if path.endswith("/auth.test"))
+        assert sends == 1
+        # The Mailbox authorizes before it compares digests, so "no provider
+        # call at all" would be false here. The cell claims only "no send".
+        assert auths == 2
+        claim = inspect.getsource(_identity_and_replay)
+        assert "never reaches the provider" not in claim
+        assert "no send" in claim
+    finally:
+        REDACTOR.clear()
+
+
+def test_a_rate_limit_on_the_auth_call_stops_the_run(monkeypatch):
+    """A 429 on auth.test stops the run and records the method and the headers."""
+    calls = []
+    state, session = _canned_session(monkeypatch, calls, limit_auth=True)
+    try:
+        with instrumented(state.recorder):
+            with pytest.raises(RateLimitStop) as caught:
+                asyncio.run(
+                    session.send(target="live", text="probe", request_id="req-auth")
+                )
+            stop = caught.value
+            assert stop.api_method == "auth.test"
+            assert stop.status == 429
+            assert stop.retry_after == "30"
+            assert stop.reset == "1700000030"
+            assert state.recorder.observations[-1]["kind"] == "auth"
+            before = state.recorder.total()
+            with pytest.raises(RateLimitStop):
+                asyncio.run(
+                    session.send(target="live", text="again", request_id="req-again")
+                )
+            assert state.recorder.total() == before
+    finally:
+        REDACTOR.clear()
+
+
+def test_an_auth_call_takes_a_pacing_slot():
+    """Auth and token calls are paced like every other classified call."""
+    pacer = Pacer()
+    recorder = Recorder(pacer, "room")
+
+    async def run():
+        started = time.monotonic()
+        await recorder.before("auth")
+        await recorder.before("auth")
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(run())
+    assert pacer.auth_calls == 2
+    assert elapsed >= 0.9 * pacer.send_interval
+
+
+def test_a_failing_assertion_never_prints_the_credential(tmp_path):
+    """A failing assertion is scrubbed in pytest's own report."""
+    value = sentinel()
+    probe = tmp_path / "test_probe_report.py"
+    probe.write_text(
+        "def test_fails_with_the_credential():\n"
+        f"    secret = {value!r}\n"
+        "    assert secret in 'nothing'\n",
+        encoding="utf-8",
+    )
+    environment = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": str(ROOT),
+    }
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(probe),
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.live._report_plugin",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        timeout=180,
+        check=False,
+    )
+    output = completed.stdout + completed.stderr
+    assert "1 failed" in output
+    assert value not in output

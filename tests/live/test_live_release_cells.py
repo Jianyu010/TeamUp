@@ -46,7 +46,12 @@ GAPS = {
 
 
 async def _identity_and_replay(session, negative):
-    """An authenticated post replays once; a forged replay never reaches the provider."""
+    """An authenticated post replays once; a forged replay reaches no send.
+
+    The claim is deliberately narrow. The Mailbox authorizes before it
+    compares digests, so a forged replay still makes an auth call; only the
+    send is asserted absent.
+    """
     agent = session.config.agent
     request_id = f"live.replay.{compact_stamp()}"
     if negative:
@@ -63,6 +68,8 @@ async def _identity_and_replay(session, negative):
             request_id=request_id,
         )
         assert scrub(forged) == {"error": "conflict"}, scrub(forged)
+        # No send: the conflict is decided before any provider send. An auth
+        # call is expected here and is outside this claim.
         assert session.recorder.count("send") == sends
         return
 

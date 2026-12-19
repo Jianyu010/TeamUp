@@ -29,6 +29,7 @@ from tests.live._live_support import (
     live_logger,
     machine_record,
     redacted_logging,
+    scrub_report,
     utc_stamp,
 )
 
@@ -88,6 +89,8 @@ def pytest_runtest_logreport(report):
     state = _state()
     if report.nodeid not in state.known:
         return
+    # A failing assertion of this directory must never print a credential.
+    scrub_report(report)
     if report.skipped:
         state.outcomes[report.nodeid] = "skipped"
         state.reasons[report.nodeid] = _reason(report)

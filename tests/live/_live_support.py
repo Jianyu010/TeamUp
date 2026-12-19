@@ -160,6 +160,9 @@ def _new_redactor():
         def count(self):
             return len(values)
 
+        def holds(self, value):
+            return isinstance(value, str) and value in values
+
         def apply(self, text):
             for value in values:
                 text = text.replace(value, REDACTED)
@@ -275,6 +278,29 @@ class RedactingFormatter(logging.Formatter):
         return scrub_text(super().format(record))
 
 
+def scrub_report(report):
+    """Redact what pytest is about to print for one test.
+
+    A failing assertion can carry a credential in its repr and a captured
+    section can carry one in its text, so both are scrubbed before any
+    reporter renders them. ``capstdout``, ``capstderr`` and ``caplog`` read
+    the sections, so they follow, and a skip keeps its tuple shape.
+    """
+    longrepr = getattr(report, "longrepr", None)
+    if isinstance(longrepr, tuple):
+        if len(longrepr) == 3:
+            path, line, reason = longrepr
+            report.longrepr = (path, line, scrub_text(str(reason)))
+    elif longrepr is not None:
+        report.longrepr = scrub_text(report.longreprtext)
+    sections = getattr(report, "sections", None)
+    if sections:
+        report.sections = [
+            (name, scrub_text(content)) for name, content in sections
+        ]
+    return report
+
+
 def live_logger(name="teamup.live"):
     """A logger whose records are redacted before they reach any handler."""
     logger = logging.getLogger(name)
@@ -362,27 +388,42 @@ def configuration(environ=None):
 
 
 def exact_redaction_evidence(environ=None):
-    """What exact-value redaction covers. No value is ever in this record."""
+    """What exact-value redaction covers, from the environ that sets the mode.
+
+    ``values`` counts the credential values of this environ that meet the
+    minimum length, so the count never depends on what some earlier run left
+    in the redactor. The note then says which of the three cases holds: the
+    credential is loaded and exact-matched, it is shorter than the minimum,
+    or it was never loaded into the redactor for this environ. No value is
+    ever in this record.
+    """
     environ = os.environ if environ is None else environ
     if _present(environ, CREDENTIAL_VARIABLES[0]):
         mode = "credential"
-        note = "exact-value redaction covers the credential variable"
-        if REDACTOR.count() == 0:
+        credential = (environ.get(CREDENTIAL_VARIABLES[0]) or "").strip()
+        values = 1 if len(credential) >= MIN_EXACT_LENGTH else 0
+        if not values:
             note = (
-                "credential shorter than 8 characters; not exact-matched, "
-                "shape-only"
+                f"credential shorter than {MIN_EXACT_LENGTH} characters; "
+                "not exact-matched, shape-only"
             )
+        elif REDACTOR.holds(credential):
+            note = "credential loaded and exact-matched"
+        else:
+            note = "credential not loaded; shape-only"
     elif any(_present(environ, name) for name in CREDENTIAL_VARIABLES[1:]):
         mode = "profile"
+        values = 0
         note = (
             "exact-value redaction is not available: the profile variable holds "
             "a profile name, not the secret, so CLI output is shape-only"
         )
     else:
         mode = "unset"
+        values = 0
         note = "no credential variable was configured for this run"
     return {
-        "values": REDACTOR.count(),
+        "values": values,
         "min_length": MIN_EXACT_LENGTH,
         "mode": mode,
         "note": note,
@@ -448,8 +489,10 @@ class Pacer:
         self._sleep = sleep
         self._last_send = {}
         self._last_history = {}
+        self._last_auth = {}
         self.sends = 0
         self.history_reads = 0
+        self.auth_calls = 0
         self.waited = 0.0
 
     async def _slot(self, last, room, interval):
@@ -470,12 +513,18 @@ class Pacer:
         await self._slot(self._last_history, room, self.history_interval)
         self.history_reads += 1
 
+    async def auth_slot(self, room):
+        """An auth or token call takes the same one-per-second slot as a send."""
+        await self._slot(self._last_auth, room, self.send_interval)
+        self.auth_calls += 1
+
     def evidence(self):
         return {
             "send_interval_seconds": self.send_interval,
             "history_interval_seconds": self.history_interval,
             "sends": self.sends,
             "history_reads": self.history_reads,
+            "auth_calls": self.auth_calls,
             "waited_seconds": round(self.waited, 3),
         }
 
@@ -504,6 +553,10 @@ def _kind(api_method, http_method):
         return "send" if http_method == "POST" else "history"
     if api_method.endswith("conversations.history"):
         return "history"
+    if api_method.endswith(("auth.test", "tenant_access_token/internal")):
+        return "auth"
+    if api_method == "whoami":
+        return "auth"
     return "other"
 
 
@@ -604,6 +657,8 @@ class Recorder:
             await self.pacer.send_slot(self.room)
         elif kind == "history":
             await self.pacer.history_slot(self.room)
+        elif kind == "auth":
+            await self.pacer.auth_slot(self.room)
 
     # -- observation ------------------------------------------------------
 
