@@ -232,6 +232,63 @@ def test_shared_launchers_drop_the_ambient_environment(poison, root):
         assert set(child) <= set(BASE_KEYS) | set(HOME_KEYS) | {"PYTHONPATH"}
 
 
+def launch_and_record_child_env(root, env):
+    """Launch ``tests._echo_env`` through the MCP SDK and return its environment."""
+    from mcp import StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    target = root / "mcp-child-env.json"
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "tests._echo_env", str(target)],
+        env=env,
+    )
+
+    async def run():
+        async with stdio_client(params):
+            await until(target.exists)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def test_mcp_sdk_launch_keeps_the_explicit_environment(poison, root):
+    """The child keeps the explicit environment after the SDK merges its default."""
+    import mcp.client.stdio as mcp_stdio
+
+    # The parent carries every denied variable, and the default the SDK merges
+    # carries none of them: the SDK builds the child environment as
+    # {**get_default_environment(), **server.env}, so a denied name in the
+    # default would reach the child unless the explicit environment overrode it.
+    assert set(AMBIENT_DENY) <= set(os.environ)
+    assert not set(AMBIENT_DENY) & set(mcp_stdio.get_default_environment())
+    explicit = minimal_env({"PYTHONPATH": str(ROOT)})
+    child = launch_and_record_child_env(root, explicit)
+    assert not set(child) & set(AMBIENT_DENY)
+    assert_isolated_home(child, real_home_values())
+    # The explicit home wins over the one the SDK default carries.
+    for key in HOME_KEYS:
+        assert child.get(key) == explicit[key]
+    assert child["PYTHONPATH"] == str(ROOT)
+
+
+def test_mcp_sdk_merge_carries_a_denied_default_variable(poison, root, monkeypatch):
+    """Sensitivity: a denied name in the SDK default does reach the child.
+
+    The explicit environment is an overlay, not a replacement. This pins that
+    behavior, which is why the guard above asserts the real default is clean.
+    """
+    import mcp.client.stdio as mcp_stdio
+
+    monkeypatch.setattr(
+        mcp_stdio,
+        "get_default_environment",
+        lambda: {"DSH_SESSION_ID": "carried-by-the-sdk-default"},
+    )
+    child = launch_and_record_child_env(root, minimal_env({"PYTHONPATH": str(ROOT)}))
+    assert child["DSH_SESSION_ID"] == "carried-by-the-sdk-default"
+
+
 def test_home_comparisons_hold_with_a_userprofile_only_real_home(monkeypatch, tmp_path):
     """A real home that only has USERPROFILE, as on Windows."""
     import tests._env as env_module
