@@ -101,3 +101,11 @@ Paths below are relative to `tests/contract/backend_parity/`. These are required
 | feishu | private_denied | `test_release_private_denied.py::test_v1[feishu-private_denied]` | `test_release_private_denied.py::test_negative[feishu-private_denied]` |
 | feishu | migration | `test_release_migration.py::test_v1[feishu-migration]` | `test_release_migration.py::test_negative[feishu-migration]` |
 | feishu | crash_recovery | `test_release_crash_recovery.py::test_v1[feishu-crash_recovery]` | `test_release_crash_recovery.py::test_negative[feishu-crash_recovery]` |
+
+## Fixture isolation gate
+
+`tests/contract/test_fixture_isolation.py` is a required gate for every change to a shared fixture. It runs the shared DSH, Codex, Claude and Antigravity fixture paths with harness identity and delivery variables deliberately set in the parent environment, and asserts that no spawned process inherits them, that each test Client constructs only its expected driver kinds, and that offline recorders standing in for each sidecar receive nothing. It is fixture evidence about isolation, not provider evidence, and it is not one of the 48 transport or 24 collaboration cells.
+
+```sh
+.venv/bin/python -m pytest tests/contract/test_fixture_isolation.py
+```

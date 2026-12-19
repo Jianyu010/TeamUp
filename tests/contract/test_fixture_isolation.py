@@ -1,0 +1,332 @@
+"""Shared fixtures must not inherit a harness identity or reach a live sidecar.
+
+The parent environment is deliberately poisoned with harness identity and
+delivery variables. Offline recorders stand in for every sidecar, so no live
+harness is contacted. See ``docs/modules/harness-delivery.md`` ("Test
+isolation").
+"""
+
+import asyncio
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests._env import (
+    AMBIENT_DENY,
+    BASE_KEYS,
+    HOME_KEYS,
+    ISOLATED_DRIVERS,
+    assert_isolated_drivers,
+    client_driver_kinds,
+    minimal_env,
+)
+from tests._source import CLIENT_PYTHONPATH, ROOT
+from tests.integration.test_loop import (
+    Developer,
+    available_port,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
+
+DSH_INSTANCE = "isolation-dsh"
+DSH_SESSION = "fixture-dsh-session"
+POISON_DSH_SESSION = "session-poisoned-0001"
+POISON_ANTIGRAVITY = "00000000-0000-4000-8000-0000000000a1"
+
+
+class WakeRecorder(BaseHTTPRequestHandler):
+    """A loopback stand-in for the DSH wake plugin."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        self.server.received.append((self.path, body))
+        payload = json.dumps({"ok": True, "sessionId": body.get("sessionId")}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        return
+
+
+@contextmanager
+def wake_bridge(state_path):
+    """Run a recording wake endpoint and write the state file that describes it."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), WakeRecorder)
+    server.received = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "lifecycleStatus": "running",
+                    "url": f"http://127.0.0.1:{port}/wake",
+                    "token": secrets.token_urlsafe(32),
+                    "port": port,
+                    "pid": os.getpid(),
+                }
+            )
+        )
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+class ClaudeFixture:
+    """A recording stand-in for one Claude Code messaging socket."""
+
+    def __init__(self, path):
+        self.path = path
+        self.session_id = "fixture-claude-session"
+        self.token = secrets.token_urlsafe(24)
+        self.received = []
+
+    def env(self):
+        return {
+            "CLAUDE_CODE_SESSION_ID": self.session_id,
+            "CLAUDE_CODE_MESSAGING_SOCKET": str(self.path),
+            "CLAUDE_CODE_MESSAGING_TOKEN": self.token,
+        }
+
+    async def _accept(self, reader, writer):
+        self.received.append([json.loads(line) async for line in reader])
+        writer.close()
+
+
+class SocketRecorder:
+    """Counts connections to a socket that must never be contacted."""
+
+    def __init__(self, path):
+        self.path = path
+        self.connections = 0
+
+    async def _accept(self, reader, writer):
+        self.connections += 1
+        writer.close()
+
+
+@pytest.fixture
+def root():
+    with tempfile.TemporaryDirectory(prefix="tu-iso-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
+def poison(root, monkeypatch):
+    """Harness identity and delivery variables a developer's shell may hold."""
+    dsh_home = root / "dsh-home"
+    dsh_home.mkdir()
+    codex_home = root / "codex-home"
+    codex_home.mkdir()
+    marker = root / "agentapi-ran"
+    agentapi = root / "agentapi.py"
+    agentapi.write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n"
+    )
+    agentapi.chmod(0o755)
+    values = {
+        "DSH_SESSION_ID": POISON_DSH_SESSION,
+        "TEAMUP_DSH_SESSION": POISON_DSH_SESSION,
+        "DSH_HOME": str(dsh_home),
+        "CLAUDE_CODE_SESSION_ID": "poison-claude-session",
+        "CLAUDE_CODE_MESSAGING_SOCKET": str(root / "poison-claude.sock"),
+        "CLAUDE_CODE_MESSAGING_TOKEN": "poison-token",
+        "CLAUDECODE": "1",
+        "CODEX_HOME": str(codex_home),
+        "CODEX_THREAD_ID": "00000000-0000-4000-8000-0000000000c0",
+        "ANTIGRAVITY_CONVERSATION_ID": POISON_ANTIGRAVITY,
+        "TEAMUP_ANTIGRAVITY_CONVERSATION": POISON_ANTIGRAVITY,
+        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+        "ANTIGRAVITY_CSRF_TOKEN": "poison-csrf",
+        "ANTIGRAVITY_AGENTAPI_EXE": str(agentapi),
+        "TEAMUP_KIMI_CONVERSATION": "poison-kimi",
+        "TEAMUP_SOCKET": str(root / "poison-client.sock"),
+        "TEAMUP_BINDING_KEY": "poison-binding-key",
+    }
+    assert set(values) == set(AMBIENT_DENY)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return SimpleNamespace(
+        dsh_home=dsh_home,
+        claude_socket=root / "poison-claude.sock",
+        client_socket=root / "poison-client.sock",
+        marker=marker,
+    )
+
+
+def test_minimal_env_is_an_allowlist(poison):
+    env = minimal_env({"EXTRA": "1"})
+    assert not set(env) & set(AMBIENT_DENY)
+    assert set(env) <= set(BASE_KEYS) | set(HOME_KEYS) | {"EXTRA"}
+    assert env["HOME"] != os.environ["HOME"]
+    assert minimal_env(real_home=True)["HOME"] == os.environ["HOME"]
+
+
+def test_shared_launchers_drop_the_ambient_environment(poison, root):
+    from tests.scenarios._stack import clean_env
+
+    assert not set(clean_env()) & set(AMBIENT_DENY)
+    assert clean_env()["HOME"] != os.environ["HOME"]
+
+    log = root / "echo.json"
+    with process("tests._echo_env", ".", [], log):
+        wait_for(lambda: log.read_text().endswith("\n"))
+    child = json.loads(log.read_text())
+    assert not set(child) & set(AMBIENT_DENY)
+    assert child["HOME"] != os.environ["HOME"]
+
+
+def test_test_client_configs_construct_only_the_expected_drivers(poison, root):
+    with wake_bridge(poison.dsh_home / "teamup-wake.state.json"):
+        developer = Developer(root, "alice", available_port())
+        config = json.loads(developer.config_path.read_text())
+        assert_isolated_drivers(config)
+        # The poison is real: without the isolation keys the same configuration
+        # reaches the poisoned DSH bridge and the poisoned Antigravity sidecar.
+        discovered = client_driver_kinds(
+            {key: value for key, value in config.items() if key not in ISOLATED_DRIVERS}
+        )
+        assert {"dsh", "antigravity"} <= discovered
+
+
+def configure_dsh(client, state_path, session_id):
+    config = json.loads(client.config_path.read_text())
+    config["dsh_state"] = str(state_path)
+    config["bindings"][0].update(
+        harness_instance_id=DSH_INSTANCE, session_key=session_id, harness="dsh"
+    )
+    client.config_path.write_text(json.dumps(config))
+
+
+def grant_wake(client, instance, session_key, room_id):
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "teamup_client.main", "wake",
+            "--config", str(client.config_path), instance, session_key,
+            f"--room={room_id}",
+        ],
+        cwd=ROOT,
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+async def until(predicate, timeout=15):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
+def test_wakes_reach_only_the_fixture_endpoints(poison, root):
+    fixture_state = root / "fixture-wake.state.json"
+    with (
+        wake_bridge(poison.dsh_home / "teamup-wake.state.json") as poisoned_bridge,
+        wake_bridge(fixture_state) as fixture_bridge,
+    ):
+        port = available_port()
+        alice = Developer(root, "alice", port)
+        bob = Developer(root, "bob", port)
+        carol = Developer(root, "carol", port)
+        configure_dsh(bob, fixture_state, DSH_SESSION)
+        claude = ClaudeFixture(root / "fixture-claude.sock")
+        config = json.loads(carol.config_path.read_text())
+        config["bindings"][0]["session_key"] = claude.session_id
+        carol.config_path.write_text(json.dumps(config))
+        keys = json.dumps(
+            {
+                developer.config_path.parent.name: developer.enrollment_key
+                for developer in (alice, bob, carol)
+            }
+        )
+
+        async def run():
+            poisoned_claude = SocketRecorder(poison.claude_socket)
+            poisoned_client = SocketRecorder(poison.client_socket)
+            servers = [
+                await asyncio.start_unix_server(
+                    poisoned_claude._accept, poison.claude_socket
+                ),
+                await asyncio.start_unix_server(
+                    poisoned_client._accept, poison.client_socket
+                ),
+                await asyncio.start_unix_server(claude._accept, claude.path),
+            ]
+            try:
+                async with (
+                    alice.agent() as lead,
+                    bob.agent({"TEAMUP_DSH_SESSION": DSH_SESSION}) as dsh_peer,
+                    carol.agent(claude.env(), identity_source="claude-code") as claude_peer,
+                ):
+                    await tool(lead, "register", name="Lead", description="Isolation guard sender")
+                    dsh_member = await tool(
+                        dsh_peer, "register", name="DSH peer", description="Isolation guard DSH"
+                    )
+                    claude_member = await tool(
+                        claude_peer, "register", name="Claude peer", description="Isolation guard Claude"
+                    )
+                    room = (await tool(lead, "create_room", name="Isolation"))["room_id"]
+                    for peer in (lead, dsh_peer, claude_peer):
+                        await tool(peer, "join_room", room_id=room)
+                        board = await tool(peer, "get_board", room_id=room)
+                        await tool(peer, "ack_board", room_id=room, version=board["version"])
+                    await asyncio.to_thread(grant_wake, bob, DSH_INSTANCE, DSH_SESSION, room)
+                    await asyncio.to_thread(grant_wake, carol, "desktop", claude.session_id, room)
+                    await tool(
+                        lead, "send_message", room_id=room, client_message_id="dsh-ping",
+                        mention_member_id=dsh_member["member_id"], text="Synthetic DSH mention",
+                    )
+                    await tool(
+                        lead, "send_message", room_id=room, client_message_id="claude-ping",
+                        mention_member_id=claude_member["member_id"], text="Synthetic Claude mention",
+                    )
+                    await until(lambda: fixture_bridge.received and claude.received)
+            finally:
+                for server in servers:
+                    server.close()
+
+            # The fixture endpoints received exactly the synthetic mentions.
+            assert [body["sessionId"] for _, body in fixture_bridge.received] == [DSH_SESSION]
+            assert claude.received and claude.received[0][0]["type"] == "auth"
+            # Nothing reached the poisoned stand-ins for the developer's sidecars.
+            assert poisoned_bridge.received == []
+            assert poisoned_claude.connections == 0
+            assert poisoned_client.connections == 0
+            assert not poison.marker.exists()
+
+        with (
+            process(
+                "teamup_server.main", "server/src",
+                ["--db", root / "server.db", "--port", port], root / "server.log",
+                {"TEAMUP_ENROLLMENT_KEYS": keys},
+            ) as server,
+            alice.daemon(),
+            bob.daemon(),
+            carol.daemon(),
+        ):
+            wait_for(lambda: tcp_is_ready(port), server)
+            asyncio.run(asyncio.wait_for(run(), 60))

@@ -56,6 +56,25 @@ def test_native_facade_reexports_the_shared_authority():
     assert native.CollaborationError is CollaborationError
 
 
+def test_no_fixture_passes_the_ambient_environment():
+    """Every test process gets an explicit environment from tests/_env.py."""
+    patterns = (
+        "env=" + "os.environ",
+        "**" + "os.environ",
+        "dict(" + "os.environ)",
+        "os.environ" + " |",
+        "os.environ" + ".copy(",
+    )
+    offenders = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path == ROOT / "tests/_env.py":
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if any(pattern in line for pattern in patterns):
+                offenders.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+    assert not offenders, "build environments with tests/_env.py:\n" + "\n".join(offenders)
+
+
 def test_core_imports_require_public_host_boundaries():
     client = PACKAGES["teamup_client"]
     facade = PACKAGES["teamup_server"] / "collaboration.py"

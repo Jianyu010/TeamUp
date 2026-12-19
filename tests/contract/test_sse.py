@@ -1,7 +1,6 @@
 """The SSE stream on GET /v1/events, captured from a real Server process."""
 
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from time import monotonic, sleep
 import httpx
 import pytest
 
+from tests._env import minimal_env
 from tests._source import SERVER_PYTHONPATH
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,11 +34,10 @@ def live_server(db_path):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
-    env = {
-        **os.environ,
+    env = minimal_env({
         "PYTHONPATH": SERVER_PYTHONPATH,
         "TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": credential("enroll-alice")}),
-    }
+    })
     command = [sys.executable, "-m", "teamup_server.main", "--db", str(db_path)]
     # stderr goes to a file: a pipe nobody drains can fill and block the server, and
     # reading a live process's pipe on failure would wait for EOF forever.

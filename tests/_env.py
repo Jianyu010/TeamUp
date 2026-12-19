@@ -1,0 +1,149 @@
+"""Explicit environments and driver configuration for test processes.
+
+A fixture starts every process with :func:`minimal_env` and writes every test
+Client configuration through :func:`isolated_client_config`, so that no test
+inherits a harness identity or reaches a live wake destination. The rules live
+in ``docs/modules/harness-delivery.md`` under "Test isolation".
+"""
+
+import os
+import tempfile
+from pathlib import Path
+
+# Ambient variables that carry a harness identity, a wake destination or a
+# TeamUp Client connection. tests/conftest.py removes them from the test
+# process before any fixture runs, and tests/contract/test_fixture_isolation.py
+# asserts that no spawned process inherits them.
+AMBIENT_DENY = (
+    "DSH_SESSION_ID",
+    "TEAMUP_DSH_SESSION",
+    "DSH_HOME",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDECODE",
+    "CODEX_HOME",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "TEAMUP_ANTIGRAVITY_CONVERSATION",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "TEAMUP_KIMI_CONVERSATION",
+    "TEAMUP_SOCKET",
+    "TEAMUP_BINDING_KEY",
+)
+
+# The only ambient variables a spawned process keeps.
+BASE_KEYS = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+)
+
+# The home directory and the profile directories that follow it on Windows.
+HOME_KEYS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+
+# Identity variables of the harnesses that have no dedicated --identity-source.
+IDENTITY_VARIABLES = (
+    "TEAMUP_DSH_SESSION",
+    "TEAMUP_KIMI_CONVERSATION",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "TEAMUP_ANTIGRAVITY_CONVERSATION",
+)
+
+# Client configuration keys that disable each discoverable driver.
+ISOLATED_DRIVERS = {
+    "codex_command": [],
+    "kimi_state": "",
+    "antigravity_command": [],
+    "dsh_state": "",
+    "zcode_state": "",
+}
+
+
+def isolated_home(prefix="tu-home-"):
+    """Create an empty directory to stand in for the user's home."""
+    return tempfile.mkdtemp(prefix=prefix)
+
+
+def minimal_env(extra=None, *, home=None, real_home=False):
+    """The environment for one test process.
+
+    Only ``BASE_KEYS`` are inherited, plus ``extra``. The home directory is an
+    isolated directory (``home``, or a fresh one) so that no home-derived
+    discovery reaches the developer's machine. ``real_home=True`` keeps the
+    real home for a fixture that needs it, such as a wheel build.
+    """
+    env = {key: os.environ[key] for key in BASE_KEYS if key in os.environ}
+    if real_home:
+        env.update({key: os.environ[key] for key in HOME_KEYS if key in os.environ})
+    else:
+        home = str(home or isolated_home())
+        Path(home).mkdir(parents=True, exist_ok=True)
+        env.update({key: home for key in HOME_KEYS})
+    env.update(extra or {})
+    return env
+
+
+def isolated_client_config(config):
+    """Return ``config`` with every discoverable harness driver disabled."""
+    return {**config, **ISOLATED_DRIVERS}
+
+
+def identity_source(env):
+    """The ``--identity-source`` for an MCP process started with ``env``.
+
+    A scripted peer is standalone. A Claude fixture names its own session and
+    uses the dedicated source. DSH, Kimi and Antigravity have no dedicated
+    source: their identity variable is the only identity variable in the
+    explicit environment, so autodetection resolves nothing else.
+    """
+    explicit = env or {}
+    if "CLAUDE_CODE_SESSION_ID" in explicit:
+        return "claude-code"
+    if any(name in explicit for name in IDENTITY_VARIABLES):
+        return None
+    return "standalone"
+
+
+def client_driver_kinds(config):
+    """The driver kinds a Client constructs from ``config``, as production does."""
+    from teamup_harnesses import drivers
+    from teamup_harnesses.antigravity import default_antigravity_command
+    from teamup_harnesses.codex import default_codex_command
+    from teamup_harnesses.dsh import default_dsh_state
+    from teamup_harnesses.kimi import default_kimi_state
+    from teamup_harnesses.zcode import default_zcode_state
+
+    def pick(name, default):
+        value = config.get(name)
+        return default() if value is None else value
+
+    return set(
+        drivers(
+            pick("codex_command", default_codex_command),
+            pick("kimi_state", default_kimi_state),
+            pick("antigravity_command", default_antigravity_command),
+            pick("dsh_state", default_dsh_state),
+            zcode_state=pick("zcode_state", default_zcode_state),
+        )
+    )
+
+
+def assert_isolated_drivers(config, expected=("claude-code",)):
+    """Fail unless ``config`` sets every driver key and constructs ``expected``."""
+    unset = [key for key in ISOLATED_DRIVERS if config.get(key) is None]
+    assert not unset, f"test Client config leaves driver discovery on: {unset}"
+    kinds = client_driver_kinds(config)
+    assert kinds == set(expected), (
+        f"test Client constructs {sorted(kinds)}, expected {sorted(expected)}"
+    )

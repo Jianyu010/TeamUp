@@ -23,6 +23,7 @@ from _stack import (
 )
 from teamup_client.ipc import ClientError, call
 
+from tests._env import minimal_env
 from tests.scenarios._ssh_fixture import SSHFixture
 
 pytestmark = [
@@ -178,7 +179,7 @@ def test_managed_client_attachment_disconnect_and_recovery(ws, managed_stack):
             argv, env = command("client")
             sessions = run_process(
                 [*argv, "sessions", "--config", str(profile)],
-                env=os.environ | env, capture_output=True, text=True, timeout=8,
+                env=minimal_env(env), capture_output=True, text=True, timeout=8,
             )
             assert sessions.returncode == 0, sessions.stderr
             assert len(json.loads(sessions.stdout)["sessions"]) == 1
