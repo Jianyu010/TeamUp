@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 import secrets
 import stat
 import traceback
@@ -32,6 +33,7 @@ from tests.live._live_support import (
     RedactingFormatter,
     configuration,
     contains_token_shape,
+    evidence_privacy,
     identity_label,
     instrumented,
     live_logger,
@@ -170,6 +172,8 @@ def test_sample_evidence_record_has_no_token_shape():
         "findings",
         "rate_limit",
         "pacing",
+        "exact_redaction",
+        "evidence_privacy",
     ):
         assert field in record, field
     assert record["live"] == LIVE_LABEL
@@ -282,10 +286,93 @@ def test_a_sentinel_logged_by_httpx_never_reaches_capture(caplog):
 
 
 def test_the_evidence_directory_and_file_are_private(tmp_path):
+    """The modes are asserted only where POSIX permission bits exist."""
+    if os.name == "nt":
+        pytest.skip("Windows has no POSIX permission bits; the record says so instead")
     directory = tmp_path / "evidence"
     path = EvidenceWriter(directory).write(sample_record())
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_the_evidence_record_states_the_privacy_it_can_promise(monkeypatch):
+    """The Windows branch is exercised on POSIX, by patching os.name."""
+    assert evidence_privacy() == "evidence directory mode 0700, record mode 0600"
+    record = EvidenceWriter(_HERE).build(sample_record())
+    assert record["evidence_privacy"] == evidence_privacy()
+    monkeypatch.setattr(os, "name", "nt")
+    assert evidence_privacy() == "evidence ACLs not restricted (Windows)"
+    record = EvidenceWriter(_HERE).build(sample_record())
+    assert record["evidence_privacy"] == "evidence ACLs not restricted (Windows)"
+
+
+def test_the_evidence_record_reports_both_exact_redaction_modes():
+    """A credential is covered by value; a profile name covers nothing."""
+    secret = secrets.token_hex(16)
+    assert not contains_token_shape(secret)
+    credential_environ = {
+        "TEAMUP_CHAT_PROVIDER": "slack",
+        "TEAMUP_CHAT_WORKSPACE": "TTEAMUP",
+        "TEAMUP_CHAT_ROOM": "CTEAMUP",
+        "TEAMUP_CHAT_AGENT": "live",
+        "TEAMUP_CHAT_CREDENTIAL": secret,
+    }
+    try:
+        configuration(credential_environ)
+        record = EvidenceWriter(_HERE).build(
+            machine_record(LiveState(), environ=credential_environ)
+        )
+        assert record["exact_redaction"] == {
+            "values": 1,
+            "min_length": 8,
+            "mode": "credential",
+            "note": "exact-value redaction covers the credential variable",
+        }
+        assert secret not in json.dumps(
+            record, ensure_ascii=False, sort_keys=True, default=str
+        )
+    finally:
+        REDACTOR.clear()
+
+    profile_environ = {
+        key: value
+        for key, value in credential_environ.items()
+        if key != "TEAMUP_CHAT_CREDENTIAL"
+    }
+    profile_environ["TEAMUP_CHAT_FEISHU_PROFILE"] = "profile-name-for-cli"
+    try:
+        configuration(profile_environ)
+        record = EvidenceWriter(_HERE).build(
+            machine_record(LiveState(), environ=profile_environ)
+        )
+        assert record["exact_redaction"]["values"] == 0
+        assert record["exact_redaction"]["min_length"] == 8
+        assert record["exact_redaction"]["mode"] == "profile"
+        assert "not available" in record["exact_redaction"]["note"]
+        assert "profile-name-for-cli" not in json.dumps(
+            record, ensure_ascii=False, sort_keys=True, default=str
+        )
+    finally:
+        REDACTOR.clear()
+
+
+def test_the_redactor_holds_no_value_in_its_repr_or_attributes():
+    secret = secrets.token_hex(16)
+    try:
+        REDACTOR.load([secret])
+        assert secret not in repr(REDACTOR)
+        assert secret not in str(REDACTOR)
+        assert "values=1" in repr(REDACTOR)
+        assert REDACTOR.count() == 1
+        try:
+            exposed = vars(REDACTOR)
+        except TypeError:
+            # A slotted instance has no attributes for vars() to print.
+            exposed = {}
+        assert secret not in json.dumps(exposed, ensure_ascii=False, default=str)
+    finally:
+        REDACTOR.clear()
+    assert REDACTOR.count() == 0
 
 
 def test_instrumented_restores_the_product_globals():

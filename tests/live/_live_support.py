@@ -8,6 +8,10 @@ redacts every output path and writes one evidence record per machine.
 
 The values below are the harness's own limits. They never change an adapter:
 the Slack page size the adapter asks for is recorded, not adjusted.
+
+The documented live command is ``python -m pytest tests/live -q``. It must
+never add ``--showlocals``: a failing frame in the redactor would print the
+credential it was filtering.
 """
 
 import asyncio
@@ -129,35 +133,45 @@ def contains_token_shape(text):
 MIN_EXACT_LENGTH = 8
 
 
-class Redactor:
-    """The exact credential values of one run, applied before every shape."""
+def _new_redactor():
+    """A redactor whose values live in a closure and in no attribute at all.
 
-    def __init__(self):
-        self._values = ()
+    ``--showlocals`` prints a frame's locals and ``vars()`` prints an
+    instance's attributes, so the values are kept out of both: the instance
+    carries no attribute, and its repr names only how many it holds. The live
+    command must never add ``--showlocals``.
+    """
+    values = []
 
-    def load(self, values):
-        self._values = tuple(
-            sorted(
-                {
-                    value.strip()
-                    for value in values
-                    if isinstance(value, str) and len(value.strip()) >= MIN_EXACT_LENGTH
-                },
-                key=len,
-                reverse=True,
-            )
-        )
+    class Redactor:
+        __slots__ = ()
 
-    def clear(self):
-        self._values = ()
+        def load(self, incoming):
+            kept = {
+                item.strip()
+                for item in incoming
+                if isinstance(item, str) and len(item.strip()) >= MIN_EXACT_LENGTH
+            }
+            values[:] = sorted(kept, key=len, reverse=True)
 
-    def apply(self, text):
-        for value in self._values:
-            text = text.replace(value, REDACTED)
-        return text
+        def clear(self):
+            values.clear()
+
+        def count(self):
+            return len(values)
+
+        def apply(self, text):
+            for value in values:
+                text = text.replace(value, REDACTED)
+            return text
+
+        def __repr__(self):
+            return f"Redactor(values={len(values)}, min_length={MIN_EXACT_LENGTH})"
+
+    return Redactor()
 
 
-REDACTOR = Redactor()
+REDACTOR = _new_redactor()
 
 
 def scrub_text(text):
@@ -323,10 +337,11 @@ def _present(environ, name):
 def configuration(environ=None):
     """The live chat coordinates, or a ``LiveError`` naming what is missing."""
     environ = os.environ if environ is None else environ
-    # The composition root reads these values itself. The harness keeps them
-    # only as redaction keys, so a credential that matches no token shape still
-    # cannot reach a log, a record or an exception message.
-    REDACTOR.load(environ.get(name) for name in CREDENTIAL_VARIABLES)
+    # The composition root reads this value itself. The harness keeps it only
+    # as a redaction key, so a credential that matches no token shape still
+    # cannot reach a log, a record or an exception message. A profile variable
+    # holds a profile name, not the secret, so it is never a redaction key.
+    REDACTOR.load([environ.get(CREDENTIAL_VARIABLES[0])])
     missing = [name for name in CHAT_VARIABLES if not _present(environ, name)]
     if missing:
         raise LiveError("live chat variables are missing", missing=missing)
@@ -344,6 +359,36 @@ def configuration(environ=None):
         agent=environ["TEAMUP_CHAT_AGENT"].strip(),
         configured_by=configured_by[0],
     )
+
+
+def exact_redaction_evidence(environ=None):
+    """What exact-value redaction covers. No value is ever in this record."""
+    environ = os.environ if environ is None else environ
+    if _present(environ, CREDENTIAL_VARIABLES[0]):
+        mode = "credential"
+        note = "exact-value redaction covers the credential variable"
+    elif any(_present(environ, name) for name in CREDENTIAL_VARIABLES[1:]):
+        mode = "profile"
+        note = (
+            "exact-value redaction is not available: the profile variable holds "
+            "a profile name, not the secret, so CLI output is shape-only"
+        )
+    else:
+        mode = "unset"
+        note = "no credential variable was configured for this run"
+    return {
+        "values": REDACTOR.count(),
+        "min_length": MIN_EXACT_LENGTH,
+        "mode": mode,
+        "note": note,
+    }
+
+
+def evidence_privacy():
+    """What the evidence file's permissions actually restrict."""
+    if os.name == "nt":
+        return "evidence ACLs not restricted (Windows)"
+    return "evidence directory mode 0700, record mode 0600"
 
 
 def identity_mode(environ=None):
@@ -852,7 +897,16 @@ def command_line():
     )
 
 
-def machine_record(state, *, finished=None, command=None, node_ids=None, counts=None, results=None):
+def machine_record(
+    state,
+    *,
+    finished=None,
+    command=None,
+    node_ids=None,
+    counts=None,
+    results=None,
+    environ=None,
+):
     """One evidence record for one machine, before redaction is applied."""
     recorder = state.recorder
     return {
@@ -874,6 +928,8 @@ def machine_record(state, *, finished=None, command=None, node_ids=None, counts=
         "pacing": state.pacer.evidence(),
         "provider": state.config.provider if state.config else None,
         "configured_by": state.config.configured_by if state.config else None,
+        "exact_redaction": exact_redaction_evidence(environ),
+        "evidence_privacy": evidence_privacy(),
         "observations": [
             {
                 "api_method": item["api_method"],
