@@ -1,8 +1,8 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-64076. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** No parity claim exists until a passing `run_matrix.py --release` CI job runs on main. Evidence through msg-64089. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-64076, and `docs/architecture/parity-evidence.md`. Main is `8cdf260b` at the time of writing.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-64089, and `docs/architecture/parity-evidence.md`. Main is `8cdf260b` at the time of writing.
 
 ## How to read a row
 
@@ -230,13 +230,13 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 18. **CLI adapters** `SlackCLI` and `FeishuProfile` are not covered by the gate and carry no parity claim (parity-evidence.md).
 19. **Isolation recipes must use a short TMPDIR on macOS**: a long isolated TMPDIR exceeds the macOS AF_UNIX path limit and made three `test_windows_native` tests fail; they give 5/5 with a short TMPDIR (msg-63007) and 5/5 on Windows at `7e118cf3` (msg-63001). Harness-only, no product gap and no overlap with #453 (see #440). The isolation guard's end-to-end cases remain POSIX-only (msg-62739, msg-62740, msg-62761).
 20. **WSL launcher sessions assertion** fails on macOS 27.2.1 at `afc9791f` and `06466e8f`; issue #453 is labelled `agent/human-only` (msg-62896).
-21. **cp936 boundary reads**: `tests/test_boundaries.py` under cp936 with utf8_mode=0 gave 8 failed and 7 passed at `8e075a07`; PR #447 merged; main is now `f8843d2b` (msg-62751).
+21. **cp936 boundary reads**: `tests/test_boundaries.py` under cp936 with utf8_mode=0 gave 8 failed and 7 passed at `8e075a07`; PR #447 merged; not re-run at main since (msg-62751).
 22. **macOS system tests need a proxy fixture fix**: `tests/scenarios/_stack.py` builds its loopback httpx client without `trust_env=False`, so a system HTTP proxy turns loopback calls into 502; the product's loopback clients already set it. Fixture bug, not product (msg-62950, msg-62956).
 23. **Closed on macOS** by #461, merged at `368e90b7`; it was NOT_RUN before (msg-63060, msg-63062).
 24. **Live Slack and Feishu (real accounts, rate limits, history) and cross-machine evidence: BLOCKED.** No owner-approved private test chat or credentials; only the owner can unblock this, and it is not for the room (msg-63060).
 25. **Live DSH driver attach without restart**: deferred (msg-63349, msg-63512).
 26. **Native migration on a Windows host: Invalid; server ops tooling POSIX-only (#492).** The Server ops snapshot tool `scripts/ops/snapshot_sqlite.py:62` checks ownership with POSIX-only `os.geteuid()`, so the cell fails there, and Windows `--release` stays exit 1 for it. A real loopback Server ran in the Windows tests behind the Native rows, but no installed or packaged Windows Server has run. Slack and Feishu migration pass on Windows (#51 C).
-27. **Windows automatic wake: not supported (#432).** The product claude-code wake driver is AF_UNIX-only; see gap B in the Windows `--release` and cleanup section.
+27. **Windows automatic wake: not supported (#432).** The product claude-code wake driver is AF_UNIX-only; see gap B in the Windows `--release` and cleanup section. Invitations on Windows are UNVERIFIED pending #491.
 
 ## Resolved and open questions for the reviewers
 
