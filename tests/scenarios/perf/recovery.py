@@ -84,7 +84,7 @@ async def archive_writes(ws, quick, profile):
         creator = api.enroll(key, "Archive load creator", session="creator")
 
     async with httpx.AsyncClient(
-        base_url=server.url, headers=_auth(creator), timeout=10
+        base_url=server.url, headers=_auth(creator), timeout=10, trust_env=False
     ) as client:
         await _bounded_map(
             lambda number: _create_room(client, number), range(background), workers=8
@@ -171,7 +171,7 @@ async def archive_reads(ws, quick, profile):
         live = api.create_room(creator, "Active room")
 
     async with httpx.AsyncClient(
-        base_url=server.url, headers=_auth(creator), timeout=10
+        base_url=server.url, headers=_auth(creator), timeout=10, trust_env=False
     ) as client:
 
         async def seed(number):
@@ -475,7 +475,7 @@ async def backup_restore(ws, quick, profile):
         roster = api.call("GET", f"{archived_path}/members", creator.token)
 
     async with httpx.AsyncClient(
-        base_url=source.url, headers=_auth(creator), timeout=5
+        base_url=source.url, headers=_auth(creator), timeout=5, trust_env=False
     ) as client:
         seeded = await _send_backup_messages(client, live_room, 0, seed_count)
         capture, written = await _live_capture(

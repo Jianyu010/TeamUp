@@ -369,6 +369,7 @@ class Api:
 
     def __init__(self, base, verify=True, **client_options):
         self.base = base
+        client_options.setdefault("trust_env", False)
         self.http = httpx.Client(
             base_url=base, verify=verify, timeout=30, **client_options
         )
