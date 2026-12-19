@@ -23,6 +23,7 @@ from test_loop import (
     wait_for,
 )
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
 
 
@@ -34,7 +35,7 @@ def password_command(args, password, prompts=1, env=None):
         stdin=slave,
         stdout=slave,
         stderr=slave,
-        env=os.environ | (env or {}),
+        env=minimal_env(env or {}),
         start_new_session=True,
     )
     os.close(slave)
@@ -218,7 +219,7 @@ def test_two_login_accounts_exchange_and_disable_over_public_entry_points():
                 subprocess.run(
                     args,
                     cwd=ROOT,
-                    env=os.environ | env,
+                    env=minimal_env(env),
                     check=True,
                     capture_output=True,
                     timeout=10,

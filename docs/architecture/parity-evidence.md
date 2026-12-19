@@ -1,6 +1,6 @@
 # Backend parity evidence v1
 
-The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md), the distinction between room text and authoritative arrival events, and the private denial of the read-only DM Console routes. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates. The v1 transport set is unchanged: the same seven cases over three backends, 21 combinations. The gate target is now `TRANSPORT_V2`, which appends the transport fault and replay cases below, so the collected count moves from 21 to 48 combinations. Both sets are fixture evidence only: they are neither live provider evidence nor full collaboration parity, and no case exercises a live provider or real rate-limit behavior.
+The [collaboration parity target](collaboration-parity-v1.md) remains experimental. The first executable gate covers the [bound send operation](../modules/communication.md), the distinction between room text and authoritative arrival events, and the private denial of the read-only DM Console routes. It exercises NativeSender with an injected request function and Slack and Feishu with HTTPX mock transports. No real provider account or sandbox participates. The v1 transport set is unchanged: the same seven cases over three backends, 21 combinations. The gate target is now `TRANSPORT_V2`, which appends the transport fault and replay cases below, so the collected count moves from 21 to 48 combinations. The ordering gate `ORDERING_V1` adds the ordering and replay cases of the history checkpoint contract over the two external adapters, 27 more combinations, so the standalone gate collects 75. Both sets are fixture evidence only: they are neither live provider evidence nor full collaboration parity, and no case exercises a live provider or real rate-limit behavior.
 
 Run from the repository root in a synced workspace.
 
@@ -30,11 +30,41 @@ The v2 cases below are collected by `test_faults.py`. They run the real adapters
 | restart_retry | Slack and Feishu: a closed and reopened `Mailbox` over the same scope, and a lost reply on a second request id. Native: the real durable room-command path, a new `NativeSender` after the first is discarded, a refused connection, a lost reply, and an unavailable authoritative lookup | Slack and Feishu: an identical retry returns the original receipt with zero new posts, and an uncertain reservation stays blocked with a defined error and zero posts. The native variant is client-side only: a restart is a new `NativeSender` over the same durable reservation, an uncertain reservation stays blocked until an authoritative lookup is possible (a defined error and zero upstream posts, with the same client request id carried on the retry), and after a connect failure an explicit caller retry makes exactly one upstream attempt with the same client request id and no automatic resend. Durable receipt replay for native rests on Server idempotency by `client_message_id`, not on these adapter tests; that Server behaviour is covered by `tests/server/src/teamup_server/test_contract.py::test_message_retry_allocates_one_message_and_one_event_per_recipient` |
 | revoked | Slack `token_revoked` and `not_in_channel` on POST, Feishu 230027 on POST and on read, a rejected member credential for native | `access_denied` with the reservation released, no accepted post, and no credential or provider payload in the error. Native maps a rejected member credential to `not_registered` and keeps its reservation uncertain |
 | private_send_no_leak | A group wire that raises on every request | `private_transport_unavailable` before any I/O and `wire.requests == []` on the group wire. The native case also drives the authorized private path through the real Coordinator and asserts the private authority path served it with the member credential while the group wire stayed empty |
-| concurrent_read | Two racing syncs held at one read boundary | Exactly one sync applies and the other gets `concurrent_read`. No duplicate rows and no head regression |
+| concurrent_read | Two racing syncs on one durable mailbox, over the same database file | Both syncs succeed: the loser of the head compare-and-set retries once after re-reading the first page and applies nothing. Exactly one applies the rows, the timeline holds one row per reference, and the head is unchanged |
 | continuation_loop | A repeated continuation cursor, and 1000 distinct pages | `history_gap` with nothing applied. A native page that repeats the boundary is refused earlier by the adapter's monotonic guard |
-| duplicate_ref_first_wins | One page with a repeated reference carrying a different body and author | A provider reusing one reference for different content is an anomaly, not a supported shape. The Mailbox keeps the first-inserted row, and the case asserts only the invariant: exactly one timeline row for that reference, its author and body equal one of the two inputs, a replay changes nothing, and the head and the unread count stay the same. Duplicate dedup comes from the Mailbox ref UNIQUE constraint, not from the adapter |
+| duplicate_ref_first_wins | One page with a repeated reference carrying a different body and author, plus a third row | A provider reusing one reference for a different author is an anomaly, not a supported shape. The Mailbox refuses with `duplicate_reference`, the refusal rolls back the whole page, applies no other row from it and leaves the cursor unchanged, and the stored refusal state names the reference. An automatic retry repeats the same refusal. Native is refused earlier by the adapter's monotonic guard |
 
-Duplicate dedup comes from the Mailbox ref UNIQUE constraint, not from the adapter: the adapters pass provider references through unchanged. These v2 cases are fixture evidence only, with no live provider and no real rate-limit behavior. The CLI adapters `SlackCLI` and `FeishuProfile` are not covered by this gate; they run a process runner rather than an HTTP transport and carry no parity claim here. The ordering case `reordered_history` is deliberately absent from this branch; it belongs to the core ordering fix (issue #415, task #30) and joins the gate only with that fix.
+Duplicate dedup comes from the Mailbox ref UNIQUE constraint, not from the adapter: the adapters pass provider references through unchanged. These v2 cases are fixture evidence only, with no live provider and no real rate-limit behavior. The CLI adapters `SlackCLI` and `FeishuProfile` are not covered by this gate; they run a process runner rather than an HTTP transport and carry no parity claim here.
+
+## Ordering and replay cases (#415)
+
+The ordering cases are collected by `test_ordering.py` and by the preserved strict regression `test_reordered_history.py`, which joins the gate with the core ordering fix. They run the real Slack and Feishu adapters over an injected transport boundary and the real `Mailbox`. Native is absent on purpose: the contract adds no native ordering evidence kind, so the native variant stays with the native owners (#417). The cases that need declared evidence run on Slack alone, because Feishu declares `order none` and the late-row, head-regression and window rules do not apply to it. The one case that needs the Feishu adapter's own page size runs on Feishu alone.
+
+| Case | Observable assertion |
+| --- | --- |
+| late_row | A late row after the boundary is inserted, its mention is recorded, and the head does not move |
+| history_gap_behind_boundary | A row newer by evidence positioned behind the boundary is refused with `history_gap`, the cursor is unchanged and the refusal state names the row |
+| head_regression | A row older by evidence ahead of the boundary is stored and moves no head |
+| burst_finds_head | A burst larger than one page still finds the stored head |
+| missing_timestamp | A row with no timestamp carries no `ordered_at` and is not an error |
+| slack_ts_last_digit | Two Slack `ts` values that differ only in the last digit are compared as integer microseconds |
+| tie_tiebreak | Equal evidence with different content orders by the declared tiebreak and does not move the head |
+| duplicate_reference | A repeated reference with a different author is refused, the refusal rolls back the whole page and the cursor is unchanged |
+| edited_row | An edited row inside the window keeps the first-stored content, records an edit counter and refuses nothing |
+| window_edge | A row just inside the window is inserted and a row just outside it is not read |
+| rebaseline | The refusal state is stored and surfaced, and the single owner action clears it, rescans from the stored head and records the anomalous reference as acknowledged |
+| rebaseline_skip | The explicit skip mode of that same action moves to the provider's current newest row and records the skipped range in the status output |
+| refusal_restart | The refusal state is written in its own transaction after the rollback and persists across a restart |
+| concurrent_read_retry | Both syncs succeed, exactly one applies, one row per reference, head unchanged |
+| slack_inclusive_boundary | With `latest` at the stored head and `inclusive` true the provider returns the head row, the adapter drops it, the head row is not inserted twice and the head does not move |
+| head_on_second_page | Feishu alone, at the adapter's real page size of 50 rows: more than 50 rows across two pages with the stored head on page 2, and the exact stored row count and reference sequence, so no row is lost and none is stored twice |
+| reordered_history | The preserved strict regression: no duplicate rows, the late row inserted, no head regression, the late row's local sequence greater than the head row's, and a defined refusal for the negative twin |
+
+The ordering and replay contract for issue #415 lives in [External history checkpoint and replay](../modules/history-checkpoint.md). It settles the checkpoint, the ordering evidence carried by `Change` and `Page`, the head rule, the lookback window, late rows, duplicates and edits, refusal state with one explicit re-baseline, `order none` and the concurrent-read retry. The `concurrent_read` evidence row above changed with the implementation: both syncs succeed, exactly one applies the rows, the timeline holds one row per reference, and the head is unchanged. The `duplicate_ref_first_wins` row changed with it: a different author is refused, the refusal rolls back the whole page and leaves the cursor unchanged.
+
+No Feishu ordering claim is made here. The Feishu reference page for the history method could not be read, so the adapter declares `order none`: the status output reports `ordering: unsupported` and the `Mailbox` keeps today's best-effort head with no ordering claim. A recorded real response from the provider, or an owner-run disposable check against a scratch group, would change that; until then the Feishu ordering evidence is absent and the `sort_type` parameter carries no claim.
+
+The Slack `latest` walk is unverified against the vendor reference: the adapter walks by `latest` alone with `inclusive` true, drops the boundary row the provider returns again, never sends a `cursor` and refuses a page that makes no progress with `history_gap`, and the fixtures here pin that behaviour. The vendor semantics of `latest` with `inclusive` true, and of a first page that omits `latest`, remain unverified until someone checks the vendor reference or records a real response.
 
 Residual risks: a native reservation that ended uncertain stays blocked for the same client request id, so after a credential is refreshed the caller still needs a new client request id until an authoritative lookup path exists. That is the same gap as the distinct-error-codes follow-up, where a definite rejection and an uncertain outcome are not yet separable at the adapter boundary. The native cases compose the real `NativeInbox` and `NativeSender` behind the `Mailbox`; that composition is a test fixture, because production native does not use the Mailbox. The head the Mailbox picks for an ascending native page, the first event of the page, is therefore not evidence of production native timeline handling, and it is another instance of the newest-first ordering assumption tracked in issue #415.
 
@@ -44,13 +74,13 @@ The full release gate additionally requires authenticated identity and ordered r
 
 ## Release evidence contract
 
-The standalone runner always requires all 48 transport cells. Run the release gate from the repository root with the synced Python environment.
+The standalone runner always requires all 48 transport cells and all 27 ordering cells. Run the release gate from the repository root with the synced Python environment.
 
 ```sh
 .venv/bin/python tests/contract/backend_parity/run_matrix.py --release
 ```
 
-This single-host v1 release gate adds all 24 collaboration cells, one for each provider and each scenario below. Missing files and providers count as gaps. Adding an implementation for Native does not fill either external provider cell. A parity claim requires a passing release CI job invoking the standalone runner with `--release`. All 48 transport nodes and 48 distinct release nodes (24 cells with two witnesses each) are mandatory. Ordinary pytest or the transport-only job cannot satisfy the release requirement.
+This single-host v1 release gate adds all 24 collaboration cells, one for each provider and each scenario below. Missing files and providers count as gaps. Adding an implementation for Native does not fill either external provider cell. A parity claim requires a passing release CI job invoking the standalone runner with `--release`. All 48 transport nodes, all 27 ordering nodes and 48 distinct release nodes (24 cells with two witnesses each) are mandatory. Ordinary pytest or the transport-only job cannot satisfy the release requirement.
 
 | Release case | Required observations |
 | --- | --- |
@@ -111,3 +141,11 @@ When private operations are disabled, the Native Console hides every session.
 Its denial case uses a well-formed unavailable session. Designated public-only
 profiles use a real approved session. Both must refuse valid share requests
 before dispatch without disclosing the identity's existence.
+
+## Fixture isolation gate
+
+`tests/contract/test_fixture_isolation.py` is a required gate for every change to a shared fixture. It runs the shared DSH, Codex, Claude and Antigravity fixture paths with harness identity and delivery variables deliberately set in the parent environment, and asserts that no spawned process inherits them, that each test Client constructs only its expected driver kinds, and that offline recorders standing in for each sidecar receive nothing. It is fixture evidence about isolation, not provider evidence, and it is not one of the 48 transport or 24 collaboration cells.
+
+```sh
+.venv/bin/python -m pytest tests/contract/test_fixture_isolation.py
+```

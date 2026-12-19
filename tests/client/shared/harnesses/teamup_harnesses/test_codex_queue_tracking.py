@@ -1110,3 +1110,44 @@ def test_old_completed_turn_cannot_release_a_new_attempt_of_the_same_event(monke
     assert (
         asyncio.run(driver.inspect_in_flight(THREAD, slot.marker, None)) == "completed"
     )
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "current", "stale", "wrong_id", "digest", "duplicate", "occupied",
+    "fallback", "dm", "retract", "same_turn",
+])
+def test_interrupted_control_requires_later_completion_and_empty_queue(monkeypatch, case):
+    marker = "dm-12" if case == "dm" else "control-12"
+    item = {
+        "type": "userMessage", "clientId": "teamup-wake-" + marker,
+        "content": [{"type": "text", "text": "check in"}],
+    }
+    if case == "wrong_id":
+        item["clientId"] += "-other"
+    interrupted = {
+        "id": "before", "status": "interrupted",
+        "items": [item, item] if case == "duplicate" else [item],
+    }
+    completed = {
+        "id": "before" if case == "same_turn" else "after", "status": "completed", "items": [],
+    }
+
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            occupied = case == "occupied" and params["limit"] == 1
+            return {"data": [queued_batch()] if occupied else []}
+        if case == "current":
+            return {"data": [interrupted]}
+        if case == "stale":
+            return {"data": [interrupted, completed]}
+        if "cursor" not in params:
+            return {"data": [completed], "nextCursor": "older"}
+        return {"data": [interrupted]}
+
+    rpc_fixture(monkeypatch, dispatch)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
+    result = asyncio.run(driver.inspect_in_flight(
+        THREAD, marker, None if case == "fallback" else "q7", retract=case == "retract",
+        control_digest=hashlib.sha256(b"wrong" if case == "digest" else b"check in").hexdigest(),
+    ))
+    assert result == ("interrupted_control" if case == "exact" else "ambiguous")

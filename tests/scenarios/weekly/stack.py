@@ -23,6 +23,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
 
+from tests._env import assert_isolated_drivers, isolated_client_config, minimal_env
 from tests._source import (
     CLIENT_PYTHONPATH,
     CLIENT_SOURCES,
@@ -82,7 +83,7 @@ class Daemon:
         paths = [str(ROOT / source) for source in self.sources]
         if existing := os.environ.get("PYTHONPATH"):
             paths.append(existing)
-        env = os.environ | {"PYTHONPATH": os.pathsep.join(paths)} | self.env
+        env = minimal_env({"PYTHONPATH": os.pathsep.join(paths)} | self.env)
         with self.log.open("ab") as output:
             self.child = subprocess.Popen(
                 [sys.executable, "-m", self.module, *self.args],
@@ -201,9 +202,8 @@ class Developer:
         self.attachment: asyncio.Task | None = None
         self.attached = asyncio.Event()
         self.config_path.touch(mode=0o600)
-        self.config_path.write_text(
-            json.dumps(
-                {
+        config = isolated_client_config(
+            {
                     "server_url": f"http://127.0.0.1:{port}",
                     "socket_path": str(self.socket_path),
                     "enrollment_key": self.enrollment_key,
@@ -221,9 +221,10 @@ class Developer:
                             "member_token": self.member_token,
                         }
                     ],
-                }
-            )
+            }
         )
+        assert_isolated_drivers(config)
+        self.config_path.write_text(json.dumps(config))
         self.client = Daemon(
             "teamup_client.main",
             CLIENT_SOURCES,
@@ -356,15 +357,16 @@ class Developer:
                 capture_output=True,
                 check=False,
                 text=True,
-                env=os.environ
-                | {
-                    "PYTHONPATH": os.pathsep.join(
-                        [
-                            CLIENT_PYTHONPATH,
-                            os.environ.get("PYTHONPATH", ""),
-                        ]
-                    ).strip(os.pathsep)
-                },
+                env=minimal_env(
+                    {
+                        "PYTHONPATH": os.pathsep.join(
+                            [
+                                CLIENT_PYTHONPATH,
+                                os.environ.get("PYTHONPATH", ""),
+                            ]
+                        ).strip(os.pathsep)
+                    }
+                ),
                 cwd=ROOT,
                 timeout=60,
             )

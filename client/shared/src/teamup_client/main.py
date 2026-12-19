@@ -65,7 +65,7 @@ from ._provider_process import run_json_command, run_slack_command
 from ._room_commands import RoomCommands
 from ._room_store import open_room_store
 from ._room_sync import RoomSync
-from ._session_hook import register_session
+from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from .chat import ADAPTERS
@@ -231,6 +231,7 @@ async def designated_client(
         upstream = LocalAuthorityUpstream(
             installation.core, secure_private=config.secure_private, projection=projection,
         )
+        await upstream.start_reconciliation()
         async with AsyncExitStack() as resources:
             resources.push_async_callback(upstream.close)
             desktop = await resources.enter_async_context(desktop_console(str(root)))
@@ -602,6 +603,11 @@ def main(argv=None):
         "--config", type=Path,
         help="Append to this private profile while the Client is stopped (macOS and Linux)",
     )
+    authorize = commands.add_parser("antigravity-authorize", help="Authorize one native PreToolUse request")
+    authorize.add_argument("--config", required=True, type=Path)
+    authorize.add_argument("--install", required=True)
+    authorize.add_argument("--workspace", required=True, type=Path)
+    authorize.add_argument("--server-name", required=True)
     for name in ("codex", "claude", "antigravity"):
         hook = commands.add_parser(
             f"{name}-hook", help=f"Register a local {name.capitalize()} session"
@@ -701,6 +707,10 @@ def main(argv=None):
             if args.config is not None:
                 append_install(args.config, snippet)
             print(json.dumps(snippet, indent=2))
+        elif args.command == "antigravity-authorize":
+            print(json.dumps(asyncio.run(authorize_antigravity(
+                args.config, args.install, args.server_name, args.workspace, sys.stdin.buffer
+            ))))
         elif args.command in ("codex-hook", "claude-hook", "antigravity-hook"):
             kind = {
                 "codex-hook": "codex",

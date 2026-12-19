@@ -13,6 +13,10 @@ Each operation runs for one authorized reader or sender within one configured wo
 | `ChangeWatcher` | An optional stream yields contact or change signals. Drain on connect and on change. On disconnect the supervisor rechecks the binding and drains again. A signal never carries message content or grants access. |
 | `Acknowledgments` | Only consumers with an explicit acknowledgment capability may advance remote delivery state. Submit ordered IDs after the applicable local handling succeeds. |
 
+## Ordering evidence on Change and Page (#415)
+
+The evidence declaration is a property of the read call: `Page` carries `order`, one of `contract_newest_first`, `timestamp` or `none`, and each `Change` carries an optional `ordered_at`, an integer number of microseconds, that only a provider guaranteeing a timestamp supplies. The declaration defaults to `order none` for any adapter that does not declare evidence, so an existing adapter keeps working and claims no ordering, and page position is evidence only under `contract_newest_first`. The [history checkpoint and replay contract](history-checkpoint.md) defines the checkpoint, head, lookback window, late-row, duplicate, refusal and concurrency rules that consume these fields. The lead, as delegated lead for the affected adapter and Mailbox contracts, recorded the agreement in room msg-62336 to these defaulted page `order` and change `ordered_at` fields and to the external `duplicate_reference` refusal, with no Native error change.
+
 ## Native specialization
 
 - The coordinator validates the IPC request and captures the binding. The adapter submits through the existing durable room command service where configured. Only an explicit unsupported result before dispatch permits a direct send. Preserve the wake reply ID, request ID and native IPC response. Errors propagate unchanged. An unavailable direct response can mean an unknown outcome. Never switch paths on an error. The durable service owns retries and receipt reconciliation.

@@ -23,6 +23,7 @@ from _stack import (
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._env import minimal_env
 from tests.scenarios._ssh_fixture import SSHFixture
 
 pytestmark = [
@@ -38,7 +39,7 @@ def checked(argv, cwd, env=None):
     return subprocess.run(
         argv,
         cwd=cwd,
-        env=env,
+        env=minimal_env() if env is None else env,
         check=True,
         capture_output=True,
         text=True,

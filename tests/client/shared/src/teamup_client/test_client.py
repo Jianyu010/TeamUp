@@ -58,6 +58,7 @@ RECORDER = (
     "sys.exit(int(sys.argv[2] == 'fail mentioned you'))\n"
 )
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -316,14 +317,11 @@ async def gateway():
 
 
 async def cli(*args, env=None, stderr=asyncio.subprocess.PIPE):
-    env = {
-        **(os.environ if env is None else env),
-        "PYTHONPATH": CLIENT_PYTHONPATH,
-    }
+    child_env = minimal_env({**(env or {}), "PYTHONPATH": CLIENT_PYTHONPATH})
     return await asyncio.create_subprocess_exec(
         *CLI,
         *args,
-        env=env,
+        env=child_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=stderr,
     )
@@ -1134,11 +1132,7 @@ def test_sse_backfill_persists_and_deduplicates_mentions_across_restarts():
                     printed = await asyncio.wait_for(second.stderr.readline(), 5)
                     assert json.loads(printed) == live_notice
                     await until(lambda: not upstream.events[token_a])
-                    env = {
-                        **os.environ,
-                        "TEAMUP_SOCKET": str(socket),
-                        "TEAMUP_BINDING_KEY": key_a,
-                    }
+                    env = {"TEAMUP_SOCKET": str(socket), "TEAMUP_BINDING_KEY": key_a}
                     process = await cli(
                         "notifications", "--after", "8", "--limit", "1", env=env
                     )
@@ -2459,11 +2453,7 @@ def test_dm_notices_are_typed_deduped_acked_and_survive_restart():
                     assert await call(socket, key_a, "notifications", {}) == {
                         "notifications": expected
                     }
-                    env = {
-                        **os.environ,
-                        "TEAMUP_SOCKET": str(socket),
-                        "TEAMUP_BINDING_KEY": key_a,
-                    }
+                    env = {"TEAMUP_SOCKET": str(socket), "TEAMUP_BINDING_KEY": key_a}
                     process = await cli("notifications", env=env)
                     stdout, stderr = await process.communicate()
                     assert process.returncode == 0 and stderr == b""

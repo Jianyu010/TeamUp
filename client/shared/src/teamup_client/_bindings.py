@@ -478,6 +478,10 @@ class BindingManager:
     def is_static(self, identity: tuple[str, str]) -> bool:
         return identity in self._static.values()
 
+    def installation_id(self, key: str) -> str | None:
+        install = self._installs.get(key)
+        return install.harness_instance_id if install else None
+
     def install_harnesses(self) -> set[str]:
         return set(self._install_harnesses)
 

@@ -99,3 +99,113 @@ admits native SessionStart and Stop events for the configured workspace.
 Portable snake-case fields remain supported. Null aliases count as missing.
 Native events still require a valid conversationId. Conflicting identifiers are ignored.
 A hook cannot set the identity of subsequent MCP requests.
+
+## Per-call conversation identity (opt-in prototype, #395)
+
+**Status.** An opt-in prototype behind `teamup-mcp --identity-source antigravity-per-call` and a TeamUp native `PreToolUse` hook. It is not enabled by default, and no ordinary launch changes. Activation requires the disposable host experiment below. If that experiment cannot establish a reliable per-call channel, the activation path stops and the limitation is reported, with no unsafe fallback.
+
+A shared MCP process still cannot identify the calling conversation on its own. This mode takes the conversation from the host's own hook payload instead of the environment, a pin, the last active chat or model text.
+
+### Documented host behavior
+
+[Antigravity hooks](https://antigravity.google/docs/hooks/), [MCP](https://antigravity.google/docs/mcp/) and [plugins](https://antigravity.google/docs/build-plugins/) document the following.
+
+- Native `PreToolUse` input carries `conversationId`, `toolCall` (`id`, `name`, `args`), `stepIdx` and the common fields. `rootConversationId` is also present on App v2.38.0+ and CLI v1.5.22+.
+- Native `PreToolUse` output supports `overwrite`, replacement arguments merged by a shallow top-level merge into `toolCall.args` before execution, plus `decision`, `reason` and `permissionOverrides`.
+- The matcher is a regular expression on the active tool name. `call_mcp_tool|mcp_.*` matches lazy calls through the built-in `call_mcp_tool` (`ServerName`, `ToolName`, `Arguments`) and eager tools named `mcp_<serverName>_<toolName>`.
+- Native user and workspace hooks fail open on execution failure. Only organization-required hooks stay fail-closed.
+- Portable hooks (Agent Plugins 1.1.0) have no `overwrite` and support only allow or deny.
+- No per-call context is documented as forwarded to MCP servers.
+
+### Mode and hook
+
+- The mode requires native hooks with `overwrite`. It refuses to start when `ANTIGRAVITY_CONVERSATION_ID` or `TEAMUP_ANTIGRAVITY_CONVERSATION` is set, refuses static bindings, and has no portable-hook fallback. Identity is never read from the environment, a pin, the last active chat, model text or a previous call.
+- The TeamUp hook command runs on `PreToolUse` with matcher `call_mcp_tool|mcp_.*`. For a TeamUp MCP call it mints one ticket and prints `{"overwrite": {...}}`; for any other tool it prints `{}`. It always exits 0, never registers a session and never calls the Client for identity.
+- The hook denies with `{"decision": "deny", "reason": "..."}` when it cannot mint. Because hooks fail open, the explicit mode independently refuses any call without a valid ticket.
+- Injection: an eager call receives a top-level `teamup_authorization` key holding the ticket. A lazy call receives a replacement of the whole `Arguments` object, the original arguments plus the key, because `overwrite` merges only at the top level.
+- The ordinary MCP catalog and its goldens stay unchanged. Only the explicit per-call profile accepts the reserved argument.
+
+### Ticket
+
+The Client owns tickets and keeps them in memory only.
+
+| Field | Meaning |
+| --- | --- |
+| `ticket` | Random opaque handle injected into the call. Never a UUID. |
+| `installation` | The per-session installation that mints and redeems it. |
+| `conversation` | The `conversationId` from the hook payload. `rootConversationId` is never used, so a subagent does not inherit another conversation's approval. |
+| `tool` | The TeamUp MCP tool name of the proposed call. |
+| `payload_digest` | SHA-256 over the canonical JSON of the original MCP tool arguments, computed before injection and re-verified by the MCP process after stripping the reserved key. |
+| `tool_call_id` | The host `toolCall.id`, recorded for hook-side deduplication only. It never authenticates redemption, because the host does not forward it to MCP. |
+| `issued`, `expires` | Monotonic 30-second lifetime. |
+
+- Redemption is atomic and one-use. It succeeds only for an unconsumed, unexpired ticket whose installation, tool and payload digest match the call.
+- Redemption accepts no conversation input and returns only the conversation recorded at mint. A ticket is bound to that conversation, so two identical concurrent calls from two conversations each consume only their own ticket.
+- **Known limit:** without an independently trusted host signal, a redeemer cannot detect a swapped still-valid ticket on identical calls.
+- Cleanup is bounded. A per-conversation cap and an installation cap fail the mint; a flood never evicts a live ticket.
+- Tickets are not persisted, so a Client restart invalidates all of them and a call arriving during a restart fails closed.
+
+### Mint authorization and trust boundary
+
+- Mint is authorized only over the Client's owner-only Unix socket, using the owner credential derived from the private Client profile (an HMAC over `account_token` or `enrollment_key`). Agents hold only binding or installation secrets and cannot derive it.
+- The hook derives that credential from the private profile path it is given. The owner credential never appears in argv, environment, hooks.json, stdout or logs.
+- **Residual risk:** a model with arbitrary local shell or file access as the same user could read that profile and mint a ticket for any `conversationId` it chooses. Because `conversationId` is hook-supplied and not secret, a ticket does not prove the model did not pick the conversation. This mode removes ambient and misattributed identity and model-supplied identifiers in normal operation. It never authenticates the caller.
+
+### Ticket exposure
+
+The injected ticket is visible in the tool-call transcript and to any host logging. That is acceptable only because it is one-use and expires in 30 seconds. A ticket echoed back by the model in a later call fails as consumed or expired, and a ticket used with a different tool or payload fails. No ticket, handle or raw argument appears in Client or MCP logs, tool results, notices or error text.
+
+### Activation gate
+
+Before any rollout, the owner verifies in a disposable Antigravity workspace with a disposable Client profile that the host forwards the injected argument for both lazy and eager calls, and whether it rejects an unknown key against a tool schema that declares `additionalProperties: false`. No personal configuration is used.
+
+### Routing experiment and activation limits
+
+On macOS with Antigravity Desktop 2.41.1 a disposable workspace used native
+hooks and an isolated probe MCP process. Two synthetic chats each made four
+calls, both eager and lazy, both with a declared marker and with an undeclared
+marker under a closed schema. All eight synthetic markers matched the hook
+conversation in the same process. This establishes forwarding, not authorization.
+The real ticket flow requires separate verification before production use.
+
+Use the native hook command
+`teamup-client antigravity-authorize --config PATH --install ID --server-name NAME --workspace ABSOLUTE_PATH`.
+NAME is the exact MCP server name from the trusted launch configuration.
+Match eager `mcp_<NAME>_teamup_<operation>` and lazy `call_mcp_tool` with exact
+`ServerName`, `ToolName` and object-valued `Arguments`. The canonical tool is
+`teamup_<operation>`. The hook requires an exact match in the closed MCP
+catalog before interpreting tool-specific metadata or minting. Unrecognized
+tools and other servers receive an empty object, no ticket. Eager names
+flatten the server and tool with underscores. Avoid configuring another server
+that produces an identical full name, as the hook cannot distinguish that case.
+The ticket store uses lowercase UUIDs for mint, deduplication, limits and
+redemption. Existing Client identity resolution retains legacy stored spelling. A
+matching request requires the configured workspace, a native conversation
+UUID and tool call ID. Never accept a pre-populated reserved field.
+
+In this profile Antigravity Desktop may add a string `toolSummary` to the outer
+eager hook arguments and omit it on the MCP wire. The hook excludes only that
+host metadata from the digest and denies a non-string value. Nested values
+and the entire lazy `Arguments` object remain covered. MCP always digests
+all received arguments except the reserved ticket. No fallback digest is tried.
+
+Both ends use `teamup_client.ipc.argument_digest` over the parsed argument
+object. Use Python JSON sorted by Unicode code point, separators comma and
+colon without whitespace, ensure_ascii=False, UTF-8, no Unicode normalization,
+SHA-256 lowercase hex. Permit strings, booleans, null, lists, objects with string
+keys and integers in ±(2^53−1). Reject floats and other values. The hook rejects
+duplicate JSON keys at parsing. The MCP SDK supplies parsed objects only,
+so raw duplicate keys are not observable there.
+
+For 30 seconds retain at most 16 records per conversation and 128 per
+installation, counting consumed tombstones. Never evict an unexpired record.
+A live retry with identical installation, tool call ID, conversation, tool
+and digest returns the same unused ticket. A conflicting or consumed retry
+fails. Calls without an ID at owner IPC receive no deduplication. Expired IDs
+are forgotten. Capacity failure is `authorization_capacity_exceeded`.
+All ticket validation failures, including missing, invalid, consumed, expired,
+wrong installation, tool or payload, return `invalid_request` with
+`Invalid Antigravity authorization`. Timing is outside this guarantee.
+Normal enrollment, approval and retirement still apply after redemption.
+A ticket never approves a conversation or revives a retired identity.
+After retirement, start a fresh conversation on the same shared launcher.

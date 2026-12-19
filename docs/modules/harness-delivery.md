@@ -91,6 +91,12 @@ The Client authorizes and dispatches notices through the driver for the selected
 
 A successful socket write or queue submission records a harness handoff. A matching turn can settle the Codex slot. Event handling requires the member’s explicit completion or a matching room reply. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 
+## Test isolation
+
+Test fixtures must never reach a live harness destination. A fixture starts every process with the explicit, minimal environment from `tests/_env.py`: an allowlist of the ambient environment plus explicit extras, and an isolated `HOME` by default. It never passes the ambient environment, so no harness session identity, wake state path, Client socket or binding key is inherited. Every MCP process gets an explicit identity: a scripted peer passes `--identity-source standalone`, a Claude fixture passes `--identity-source claude-code` with its own socket, and DSH, Kimi and Antigravity, which have no dedicated source, receive their identity variable as the only identity variable in that environment. Every test Client configuration is written through the same module, which disables the discoverable drivers (`codex_command`, `kimi_state`, `antigravity_command`, `dsh_state`, `zcode_state`) and asserts the driver kinds the Client constructs. The `claude-code` driver is always constructed; it is bounded by the address a session attaches with, which is a fixture socket under these rules. Production discovery is unchanged: an installation that omits these keys keeps today's behavior, and an empty `dsh_state` already disables the DSH Driver ([MCP–Client v1](mcp-client-v1.md)).
+
+`tests/contract/test_fixture_isolation.py` proves the rule with offline recorders that stand in for each sidecar, and `tests/test_boundaries.py` fails when a fixture passes the ambient environment to a process.
+
 ## Contract changes
 
 Before implementation, update [MCP–Client v1](mcp-client-v1.md) and get agreement from the Client and plugin owners.
@@ -206,7 +212,22 @@ submission receipt once the event is handled and an independent routed queue rea
 item. This also applies if the receipt was lost. A nonempty queue or an unhandled event keeps
 the gate occupied. The Client only retracts a queue item with an exact TeamUp receipt or marker.
 
-Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
+Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation, subject to the narrow read-control rule below. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
+
+For a tracked room control only, the Codex driver can report
+`interrupted_control` when the exact client ID and single plain-text digest match
+an interrupted turn, a distinct newer completed turn is present in newest-first
+history, and a fresh queue read is empty. This observation does not assert success.
+Delivery may settle the slot without replay only for a control read by that thread,
+under the same binding scope, epoch and still-current wake lease. For a durable
+`liveness_check` or `idle_check` only, the read requirement can be omitted after
+60 seconds unresolved with all the same positive evidence. This leaves the notice
+unread. Log redacted blocked and recovery reasons without message or identity data.
+The rule never
+applies during retraction or to CLI fallback, batches, DMs or mentions. A timeout or
+a restart alone cannot settle a slot. The ordinary dispatch lock and conditional
+slot transition protect against concurrent reconciliation. Other notices and
+message handling are unchanged.
 
 When the experimental interface is unsupported, use the same binary's `codex queue` once. Use `--resume` only when that CLI supports it. Reserve the slot across uncertain results and restarts. A rebind retracts only the specific TeamUp item if it is still queued. A successor verifies the Server epoch, wake toggle, device permissions, and target lease and recovers unprocessed mentions before dispatch. An ambiguous event from the former session carries a banner with its original `wake-<event_id>` key. No probe or resume step may enqueue a second copy.
 

@@ -389,3 +389,69 @@ def test_private_operations_never_access_group_transport(tmp_path):
             mail.close()
 
     asyncio.run(run())
+
+
+def test_history_refusal_reaches_the_caller_and_the_status_output(tmp_path):
+    class Duplicate(Room):
+        """A page that reuses one reference for a second author."""
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        async def read_changes(self, checkpoint):
+            await self.authorize()
+            self.calls += 1
+            first = Change(
+                "ref", "message", "group", "ref", "peer", "[TeamUp other -> pilot]\nhello"
+            )
+            if self.calls == 1:
+                return Page((first,), None)
+            return Page(
+                (
+                    first,
+                    Change(
+                        "ref",
+                        "message",
+                        "group",
+                        "ref",
+                        "other",
+                        "[TeamUp other -> pilot]\nhello",
+                    ),
+                    Change(
+                        "new",
+                        "message",
+                        "group",
+                        "new",
+                        "peer",
+                        "[TeamUp other -> pilot]\nnew",
+                    ),
+                ),
+                None,
+            )
+
+    async def run():
+        key = secrets.token_urlsafe(32)
+        mail = Mailbox(Duplicate(), tmp_path / "history", "scope", "group", "pilot")
+        backend = RoomBackend(mail, key, tmp_path, "Pilot", "workspace")
+        try:
+            await backend.execute(
+                key, "register", {"name": "Pilot", "description": "Check"}
+            )
+            with pytest.raises(ClientError) as failure:
+                await backend.execute(key, "read_messages", {"room_id": backend.room_id})
+            assert failure.value.code == "duplicate_reference"
+            status = mail.status()
+            assert status["refusal"]["code"] == "duplicate_reference"
+            assert status["refusal"]["reference"] == "ref"
+            assert status["ordering"] == "unsupported"
+            # The refused page rolled back, so no other row from it was applied
+            # and the cursor is unchanged.
+            assert [row[1] for row in mail.timeline(limit=10)] == ["ref"]
+            assert mail.unread_count("pilot") == 1
+            assert mail.status()["head"] == "ref"
+        finally:
+            await backend.shutdown()
+            mail.close()
+
+    asyncio.run(run())

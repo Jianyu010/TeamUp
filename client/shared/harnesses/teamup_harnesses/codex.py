@@ -544,6 +544,7 @@ class CodexDriver:
                     if receipt.get("deleted") is True:
                         return WakeObservation("retracted", digest, queued_id)
                     # Queue consumption may have raced the delete. Inspect its turn.
+                newer_completion = None
                 async for turn in _codex_items(
                     request, "thread/turns/list", address, limit=8, itemsView="full"
                 ):
@@ -567,10 +568,25 @@ class CodexDriver:
                             queue = _codex_items(request, "thread/queue/list", address, limit=1)
                             if await anext(queue, None) is not None:
                                 return WakeObservation("ambiguous")
+                    turn_id = turn.get("id")
                     if not matches:
+                        if turn.get("status") == "completed" and isinstance(turn_id, str) and turn_id:
+                            newer_completion = turn_id
                         continue
-                    # An observer can report 'interrupted' for a turn still running
-                    # in the owning Desktop process. Only a correlated success settles.
+                    # Other app-servers can see an active Desktop turn as interrupted.
+                    # Only a later completed turn rules out that case.
+                    if (
+                        turn.get("status") == "interrupted" and not retract and not batch
+                        and marker.startswith("control-") and submission_id and control_digest
+                        and newer_completion and isinstance(turn_id, str) and turn_id
+                        and turn_id != newer_completion and len(matches) == 1
+                    ):
+                        text = _codex_plain_text(matches[0].get("content"))
+                        if text is not None and wake_input_digest(text) == control_digest:
+                            queue = _codex_items(request, "thread/queue/list", address, limit=1)
+                            if await anext(queue, None) is None:
+                                return WakeObservation("interrupted_control")
+                        return WakeObservation("ambiguous")
                     status = {
                         "completed": "completed",
                         "failed": "failed_turn",

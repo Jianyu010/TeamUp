@@ -32,6 +32,45 @@ TRANSPORT_V2 = TRANSPORT_V1 + (
     "continuation_loop",
     "duplicate_ref_first_wins",
 )
+# The ordering and replay cases of the history checkpoint contract (issue #415,
+# task #30). They are collected by test_ordering.py and by the preserved strict
+# regression test_reordered_history.py, which joins the gate with this fix.
+#
+# The ordering evidence exists for the external adapters only: this contract adds
+# no native ordering evidence kind, so the native variant stays with the native
+# owners (#417). The cases that need declared evidence run on Slack alone,
+# because Feishu declares `order none` and the late-row, head-regression and
+# window rules do not apply to it. The one case that needs the Feishu adapter's
+# own page size runs on Feishu alone.
+ORDERING_PROVIDERS = ("slack", "feishu")
+ORDERING_SLACK_ONLY = (
+    "history_gap_behind_boundary",
+    "head_regression",
+    "slack_ts_last_digit",
+    "tie_tiebreak",
+    "window_edge",
+    "slack_inclusive_boundary",
+)
+ORDERING_FEISHU_ONLY = ("head_on_second_page",)
+ORDERING_V1 = (
+    "late_row",
+    "history_gap_behind_boundary",
+    "head_regression",
+    "burst_finds_head",
+    "missing_timestamp",
+    "slack_ts_last_digit",
+    "tie_tiebreak",
+    "duplicate_reference",
+    "edited_row",
+    "window_edge",
+    "rebaseline",
+    "rebaseline_skip",
+    "refusal_restart",
+    "concurrent_read_retry",
+    "slack_inclusive_boundary",
+    "head_on_second_page",
+    "reordered_history",
+)
 RELEASE_V1 = (
     "identity_and_replay",
     "board_cas",
@@ -53,6 +92,11 @@ def source(case):
         return HERE / "test_transport.py"
     if case in TRANSPORT_V2:
         return HERE / "test_faults.py"
+    if case in ORDERING_V1:
+        # The preserved strict regression owns its own module.
+        if case == "reordered_history":
+            return HERE / "test_reordered_history.py"
+        return HERE / "test_ordering.py"
     if case in RELEASE_V1:
         return HERE / f"test_release_{case}.py"
     raise ValueError(case)
@@ -65,6 +109,7 @@ def required_nodes(case):
 # Test infrastructure outside this folder also participates in the audit.
 HARNESS_MODULES = (
     "tests._source",
+    "tests._env",
     "tests.integration.test_loop",
     "tests.integration.test_wake",
     "tests.scenarios._stack",
@@ -77,6 +122,7 @@ LOCAL_HELPERS = {
     ".authority_peers",
     ".private_release_helpers",
     ".replay_release_helpers",
+    ".run_matrix",
 }
 ALLOWED_IMPORTS = {
     "argparse",
@@ -105,6 +151,7 @@ ALLOWED_IMPORTS = {
     "tempfile",
     "threading",
     "time",
+    "types",
     "urllib.parse",
     "uuid",
     "httpx",
@@ -115,10 +162,18 @@ ALLOWED_IMPORTS = {
     "uvicorn",
     "teamup_core",
     "teamup_client._designated",
+    "teamup_client._external",
+    "teamup_client.communication",
     "teamup_client.ipc",
     "teamup_client.main",
     "teamup_client.providers.feishu",
     "teamup_client.providers.slack",
+    "teamup_harnesses",
+    "teamup_harnesses.antigravity",
+    "teamup_harnesses.codex",
+    "teamup_harnesses.dsh",
+    "teamup_harnesses.kimi",
+    "teamup_harnesses.zcode",
     "teamup_server.collaboration",
     "teamup_server.main",
     *HARNESS_MODULES,
@@ -237,7 +292,10 @@ class Evidence:
             params = getattr(getattr(item, "callspec", None), "params", {})
             provider = params.get("provider")
             case = params.get("case", params.get("scenario"))
-            if provider not in PROVIDERS or case not in TRANSPORT_V2 + RELEASE_V1:
+            if (
+                provider not in PROVIDERS
+                or case not in TRANSPORT_V2 + ORDERING_V1 + RELEASE_V1
+            ):
                 self.invalid.add(item.nodeid)
                 continue
             name = f"{function}[{provider}-{case}]"
@@ -277,10 +335,10 @@ class Evidence:
         if cell := self.nodes.get(report.nodeid):
             self.phases[cell].append(report.when)
 
-    def gaps(self, cases):
+    def gaps(self, cases, providers=PROVIDERS):
         return {
             f"{provider}/{case}"
-            for provider, case in product(PROVIDERS, cases)
+            for provider, case in product(providers, cases)
             if any(
                 tuple(self.phases.get((provider, case, function), ())) != PHASES
                 or (
@@ -302,6 +360,9 @@ def main():
         )
     evidence = Evidence()
     files = [source(case) for case in TRANSPORT_V2]
+    # The ordering gate: the new ordering cases and the preserved strict
+    # regression that joins the gate with this fix.
+    files.extend(source(case) for case in ORDERING_V1)
     if options.release:
         evidence.invalid.update(audit_sources())
         files.extend(source(case) for case in RELEASE_V1 if source(case).is_file())
@@ -310,9 +371,21 @@ def main():
         plugins=[evidence],
     )
     missing = evidence.gaps(TRANSPORT_V2)
+    ordering = evidence.gaps(
+        tuple(
+            case
+            for case in ORDERING_V1
+            if case not in ORDERING_SLACK_ONLY + ORDERING_FEISHU_ONLY
+        ),
+        ORDERING_PROVIDERS,
+    ) | evidence.gaps(ORDERING_SLACK_ONLY, ("slack",)) | evidence.gaps(
+        ORDERING_FEISHU_ONLY, ("feishu",)
+    )
     pending = evidence.gaps(RELEASE_V1)
     if missing:
         print("Missing transport evidence:", sorted(missing))
+    if ordering:
+        print("Missing ordering evidence:", sorted(ordering))
     if evidence.invalid:
         print("Invalid evidence:", sorted(evidence.invalid))
     if pending and options.release:
@@ -320,7 +393,13 @@ def main():
     if not options.release:
         print("Transport only. Run with --release to assess collaboration parity.")
     return int(
-        bool(result or missing or evidence.invalid or (options.release and pending))
+        bool(
+            result
+            or missing
+            or ordering
+            or evidence.invalid
+            or (options.release and pending)
+        )
     )
 
 

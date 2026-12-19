@@ -7,8 +7,28 @@ import httpx
 
 from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessage
 
+_LIMIT = 100
+
+
+def _microseconds(ts: str) -> int | None:
+    """Slack `ts` as an integer number of microseconds, or None.
+
+    Slack guarantees a sortable `ts`. A row whose `ts` cannot be read as decimal
+    seconds carries no timestamp, which is not an error: under
+    `contract_newest_first` its page position is still evidence.
+    """
+    if not ts.isascii():
+        return None
+    whole, dot, fraction = ts.partition(".")
+    if not whole.isdigit() or (dot and not fraction.isdigit()):
+        return None
+    return int(whole) * 1_000_000 + int(fraction.ljust(6, "0")[:6])
+
 
 class Slack(HistoryRoom):
+    # The rows this adapter reads behind the stored head, in rows.
+    lookback_window = _LIMIT
+
     def __init__(
         self, http: httpx.AsyncClient, token: str, workspace: str, channel: str
     ):
@@ -99,20 +119,36 @@ class Slack(HistoryRoom):
         return ref
 
     async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
-        params = {"channel": self.channel, "limit": "100"}
-        if checkpoint:
-            params["cursor"] = checkpoint
+        # Only the `oldest`/`latest` form contracts newest-first pages, so the
+        # adapter reads that form and declares `contract_newest_first` for it.
+        # The walk is by `latest` alone: the first page omits `latest` and lets
+        # Slack apply its own default, every continuation asks for the rows
+        # behind the boundary the previous page ended on, and no request ever
+        # carries a cursor.
+        params = {
+            "channel": self.channel,
+            "limit": str(_LIMIT),
+            "oldest": "0",
+            "inclusive": "true",
+        }
+        boundary = checkpoint or None
+        if boundary:
+            params["latest"] = boundary
         data = await self._call("conversations.history", params=params)
         rows = data.get("messages")
         meta = data.get("response_metadata", {})
         if not isinstance(rows, list) or not isinstance(meta, dict):
             raise ProviderError("invalid_page")
-        cursor = meta.get("next_cursor", "")
-        if cursor is None and not data.get("has_more"):
-            cursor = ""
-        if not isinstance(cursor, str) or (data.get("has_more") and not cursor):
+        next_cursor = meta.get("next_cursor", "")
+        if next_cursor is None and not data.get("has_more"):
+            next_cursor = ""
+        if not isinstance(next_cursor, str) or (
+            data.get("has_more") and not next_cursor
+        ):
             raise ProviderError("history_gap")
+        more = bool(data.get("has_more")) or bool(next_cursor)
         changes = []
+        newest = boundary
         for row in rows:
             if (
                 not isinstance(row, dict)
@@ -120,11 +156,17 @@ class Slack(HistoryRoom):
                 or not row["ts"]
             ):
                 raise ProviderError("invalid_page")
+            ref = row["ts"]
+            newest = ref
+            if boundary is not None and ref == boundary:
+                # With `latest` at the boundary and `inclusive` true the provider
+                # returns the boundary row again. It was already delivered on
+                # the previous page of this chain, so it is dropped here.
+                continue
             author = row.get("bot_id") or row.get("user")
             text = row.get("text", "")
             if not isinstance(text, str):
                 raise ProviderError("invalid_page")
-            ref = row["ts"]
             changes.append(
                 Change(
                     ref,
@@ -133,9 +175,27 @@ class Slack(HistoryRoom):
                     ref,
                     author if isinstance(author, str) else None,
                     unescape(text) if row.get("type") == "message" else "",
+                    ordered_at=_microseconds(ref),
                 )
             )
-        return Page(tuple(changes), cursor or None)
+        if more and not newest:
+            # The provider offers more but the page gave no boundary to walk from.
+            raise ProviderError("history_gap")
+        if boundary is not None and more:
+            if not changes:
+                # The provider answered with the boundary row alone.
+                raise ProviderError("history_gap")
+            walked = _microseconds(newest) if newest else None
+            asked = _microseconds(boundary)
+            if walked is not None and asked is not None and walked >= asked:
+                # A non-decreasing `latest` is no progress behind the boundary
+                # the walk asked for.
+                raise ProviderError("history_gap")
+        return Page(
+            tuple(changes),
+            newest if more else None,
+            "contract_newest_first",
+        )
 
 
 class SlackCLI(Slack):

@@ -1653,3 +1653,98 @@ def test_arrivals_withheld_during_rebind_or_ambiguous_membership(tmp_path):
             assert store.arrival_generations("scope", unread_only=False) == {(ROOM, "a" * 32)}
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["restart", "unread", "other_thread", "new_epoch", "retract"])
+def test_reconcile_interrupted_control_only_after_matching_read(tmp_path, case):
+    async def run():
+        path = tmp_path / "notices"
+        db = sqlite3.connect(path)
+        rig = Rig(NoticeStore(db))
+        target = rig.view.target
+        rig.manager.enqueue_room_notice(
+            rig.session, {"event_id": 20, "kind": "idle_check", "room_id": ROOM},
+        )
+        await rig.manager._submit(
+            target, rig.queue, "control", 20, "Check in", permitted=lambda: True,
+        )
+        if case != "unread":
+            rig.manager.read_notifications(
+                rig.session, 0, 50, codex_thread="other" if case == "other_thread" else "thread"
+            )
+        db.close()
+        rig = Rig(NoticeStore(sqlite3.connect(path)))
+        rig.queue.status = "interrupted_control"
+        if case == "new_epoch":
+            rig.view.target = replace(target, binding_epoch=target.binding_epoch + 1)
+        if case == "retract":
+            slot = rig.store.dispatch_slot(target.lease.dispatch_key)
+            assert await rig.manager._reconcile_slot(target, slot, retract=True)
+            return
+        assert await rig.manager._settle_in_flight(rig.session) == (case != "restart")
+        assert not rig.queue.sent
+        if case == "restart":
+            assert not await rig.manager._settle_in_flight(rig.session)
+            await rig.manager._submit(
+                rig.view.target, rig.queue, "control", 21, "Next", permitted=lambda: True,
+            )
+            assert len(rig.queue.sent) == 1 and rig.queue.sent[0][0].startswith("control-21-")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["idle_check", "liveness_check", "member_unresponsive"])
+def test_only_proven_ended_check_ins_can_clear_while_unread(tmp_path, kind):
+    async def run():
+        now = 100
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")), clock=lambda: now)
+        target = rig.view.target
+        rig.manager.enqueue_room_notice(
+            rig.session, {"event_id": 20, "kind": kind, "room_id": ROOM},
+        )
+        await rig.manager._submit(target, rig.queue, "control", 20, "Check in", permitted=lambda: True)
+        rig.queue.status = "interrupted_control"
+        settle = rig.manager._settle_in_flight
+        assert await settle(rig.session)
+        now = 159.999
+        assert await settle(rig.session)
+        now = 160
+        rig.queue.status = "ambiguous"
+        assert await settle(rig.session)
+        rig.queue.status = "interrupted_control"
+        assert await settle(rig.session) == (kind == "member_unresponsive")
+        assert rig.store.unread_room_notices(target.scope) == 1
+        assert len(rig.queue.sent) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_interrupted_observers_serialize_and_recheck_authority(tmp_path, rebind):
+    async def run():
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        target = rig.view.target
+        rig.manager.enqueue_room_notice(
+            rig.session, {"event_id": 20, "kind": "idle_check", "room_id": ROOM},
+        )
+        await rig.manager._submit(target, rig.queue, "control", 20, "Check in", permitted=lambda: True)
+        rig.manager.read_notifications(rig.session, 0, 50, codex_thread="thread")
+        observations = []
+
+        async def inspect(*args, **kwargs):
+            observations.append(True)
+            await asyncio.sleep(0)
+            if rebind:
+                rig.view.target = replace(target, binding_epoch=target.binding_epoch + 1)
+            return "interrupted_control"
+
+        rig.queue.inspect_in_flight = inspect
+        settle = rig.manager._settle_in_flight
+        if rebind:
+            assert await settle(rig.session)
+        else:
+            assert await asyncio.gather(settle(rig.session), settle(rig.session)) == [False, False]
+        assert len(observations) == 1
+        assert (rig.store.dispatch_slot(target.lease.dispatch_key) is not None) == rebind
+
+    asyncio.run(run())

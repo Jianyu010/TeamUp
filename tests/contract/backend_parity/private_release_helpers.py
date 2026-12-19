@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import secrets
 import subprocess
 import sys
@@ -16,6 +15,7 @@ import httpx
 import uvicorn
 from teamup_server.main import create_app
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
     Developer,
@@ -266,7 +266,7 @@ async def native_endpoint(developer):
             "--config",
             str(developer.config_path),
         ],
-        env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         capture_output=True,
         text=True,
         check=True,

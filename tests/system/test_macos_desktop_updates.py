@@ -20,6 +20,8 @@ from _stack import free_port, make_certificate, new_secret, tcp_ready, wait_for
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from tests._env import minimal_env
+
 pytestmark = [
     pytest.mark.macos,
     pytest.mark.skipif(
@@ -145,7 +147,8 @@ def test_packaged_updates_remain_available_when_legacy_client_cannot_start(ws):
     contents = app / "Contents"
     assert (contents / "Resources/runtime/bin/teamup-client").is_file()
     subprocess.run(
-        ["/usr/bin/codesign", "--verify", "--strict", "--deep", app], check=True
+        ["/usr/bin/codesign", "--verify", "--strict", "--deep", app],
+        env=minimal_env(), check=True,
     )
     metadata = plistlib.loads((contents / "Info.plist").read_bytes())
     major = int(metadata["CFBundleShortVersionString"].split(".", 1)[0])

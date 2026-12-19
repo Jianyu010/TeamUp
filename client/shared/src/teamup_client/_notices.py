@@ -903,6 +903,14 @@ class NoticeStore:
             )
         ]
 
+    def is_check_in(self, scope, event_id) -> bool:
+        return self._db.execute(
+            """SELECT 1 FROM room_control_notices
+               WHERE binding_scope = ? AND event_id = ?
+                 AND kind IN ('liveness_check', 'idle_check')""",
+            (scope, event_id),
+        ).fetchone() is not None
+
     def legacy_liveness_check(self, scope, event_id) -> dict | None:
         """Return the persisted check if its room and text identify one local notice."""
         row = self._db.execute(
