@@ -119,9 +119,14 @@ member and membership IDs, board and acknowledgment versions, capabilities
 and last successful refresh time needed by the shared panel. Workspace
 polling reads local folded state only. Show that time or an unknown
 indicator. The view may remain stale indefinitely until another sync.
-Opening the board or editor requests a fresh history walk even on a cache
-hit. Periodic workspace refresh never initiates that walk. Do not begin
-editing from a stale or unsettled response.
+In provider mode opening the panel or editor always reloads the board
+from fresh history. A poll reloads an open panel only when the workspace
+board version is newer than the one displayed. Native polling is unchanged.
+Do not begin editing from a stale or unsettled response.
+
+Test an open provider panel across several unchanged polls and expect
+zero history requests. Advance the workspace version and expect exactly
+one reload.
 
 Keep **Room Settings → Edit board** and the same drawer. Gate each
 settings item independently. In provider mode offer only board editing,
