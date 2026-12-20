@@ -1253,3 +1253,154 @@ def test_empty_credentials_never_resolve(tmp_path):
     ):
         with pytest.raises(CollaborationError, match="unauthorized"):
             call()
+
+
+def test_bounded_refresh_matches_a_full_walk(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0), account="B"))
+    commit(f, h)
+    anchor = f.anchor()
+    assert anchor is not None
+    h.append(row(3, op(3, "join_room", key="three", membership_revision=0), account="B"))
+    bounded = [r for r in h if r.position >= anchor[0]]
+    for _ in range(2):
+        status = f.refresh(
+            bounded,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        )
+    assert status == "ready"
+    assert f.anchor()[0] == h[-1].position
+    cold = replica(tmp_path / "cold")
+    commit(cold, h)
+    assert snapshot(f) == snapshot(cold)
+
+
+def test_bounded_refresh_asks_for_a_full_walk(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0), account="B"))
+    commit(f, h)
+    anchor = f.anchor()
+    h.append(row(3, op(3, "join_room", key="three", membership_revision=0), account="B"))
+    bounded = [r for r in h if r.position >= anchor[0]]
+    missing = [
+        f.refresh(
+            bounded[1:],
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        ),
+        f.refresh(
+            [replace(bounded[0], text="changed"), *bounded[1:]],
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        ),
+    ]
+    assert missing == ["full_walk", "full_walk"]
+    assert f.refresh(
+        bounded[1:],
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    ) == "diverged"
+
+
+def test_bounded_walk_page_count(tmp_path):
+    import asyncio
+
+    from teamup_client._fold_writes import PublicRoom
+    from teamup_client.communication import Change, FoldEvidence, Page
+
+    evidence = FoldEvidence(
+        tenant="T", user="A", channel="C",
+        single_workspace=True, unique_order=True, full_history=True,
+        editing_disabled=True, deletion_restricted=True,
+    )
+
+    class Provider:
+        def __init__(self, changes):
+            self.changes = changes
+            self.calls = 0
+
+        def fold_evidence(self):
+            return evidence
+
+        async def read_changes(self, cursor):
+            self.calls += 1
+            end = len(self.changes) if cursor is None else int(cursor)
+            start = max(0, end - 100)
+            page = list(reversed(self.changes[start:end]))
+            return Page(
+                tuple(page), str(start) if start > 0 else None,
+                order="contract_newest_first",
+            )
+
+    def change(position):
+        return Change(
+            event_id=position, kind="message", conversation="C",
+            text=f"chat {position}", sender_user="A", sender_team="T",
+            ordered_at=position,
+        )
+
+    async def run(k):
+        changes = [change(1)]
+        changes.extend(change(position) for position in range(2, 101))
+        provider = Provider(changes)
+        directory = tmp_path / f"k{k}"
+        directory.mkdir()
+        room = PublicRoom(provider, directory, evidence)
+        await room._walk()
+        for _ in range(2):
+            await room._walk()
+        provider.calls = 0
+        changes.extend(
+            change(position) for position in range(101, 101 + k)
+        )
+        await room._walk()
+        return provider.calls
+
+    assert asyncio.run(run(99)) == 1
+    assert asyncio.run(run(100)) == 2
+
+
+def test_first_observation_key_restarts_on_a_late_row(tmp_path):
+    f, h, _mid = start(tmp_path)
+    f._settle = 10
+    clock = [0]
+    f._timer = lambda: clock[0]
+    h.extend(
+        [
+            row(2, op(2, "join_room", key="two", membership_revision=0)),
+            row(4, op(4, "join_room", key="four", membership_revision=0)),
+        ]
+    )
+    for started in (5, 6):
+        clock[0] = started
+        if started == 6:
+            h.insert(2, row(3, op(3, "join_room", key="three", membership_revision=0)))
+        f.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=started,
+        )
+    clock[0] = 15
+    f.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=15,
+    )
+    assert f.anchor()[0] == 2

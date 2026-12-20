@@ -33,9 +33,11 @@ class PublicRoom:
         if self.provider.fold_evidence() != self.evidence:
             raise unsupported()
 
-    async def _walk(self):
+    async def _walk(self, full=False):
         self.check()
         started = monotonic()
+        anchor = None if full else self.fold.anchor()
+        reached = anchor is None
         cursor = None
         seen: set[str] = set()
         rows: list[Row] = []
@@ -62,18 +64,31 @@ class PublicRoom:
                 rows.append(
                     Row(pos, pos, sender, change.text, change.edited, change.thread)
                 )
+                if anchor is not None and pos <= anchor[0]:
+                    reached = True
             cursor = page.continuation
+            if anchor is not None and reached:
+                break
             if cursor is None:
                 break
             if cursor in seen or not page.changes:
                 raise ProviderError("history_gap")
             seen.add(cursor)
+        if not reached:
+            full = True
         rows.reverse()
         self.check()
         # No ACL cutoff is used for public rooms. Private state is never disclosed.
-        self.fold.refresh(
-            rows, readers=(), snapshot_us=0, history_through_us=0, started=started
+        status = self.fold.refresh(
+            rows,
+            readers=(),
+            snapshot_us=0,
+            history_through_us=0,
+            started=started,
+            full=full,
         )
+        if status == "full_walk":
+            return await self._walk(full=True)
         return started, rows
 
     async def refresh(self, *, since=None):
