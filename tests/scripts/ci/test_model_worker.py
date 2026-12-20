@@ -134,3 +134,167 @@ def test_review_uses_dedicated_text_settings_without_changing_labels(monkeypatch
             "max_tokens": 6000,
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("statuses", "seconds", "reason", "expected_title"),
+    [
+        (["queued"], 900, "queued_timeout", "queued"),
+        (["queued", "in_progress"], 6300, "running_timeout", "in progress"),
+        (["private-detail"], 6300, "collection_error", "collection failed"),
+    ],
+)
+def test_weekly_collection_timeout_is_red_and_sanitized(
+    tmp_path, monkeypatch, capsys, statuses, seconds, reason, expected_title
+):
+    from scripts.ci import model_worker, results
+
+    output = tmp_path / "output"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("TEAMUP_MODEL_WORKER_TOKEN", "private-detail")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("TEAMUP_SHA", "a" * 40)
+    monkeypatch.setattr("sys.argv", ["model_worker", "weekly"])
+    elapsed = 0
+    dispatches = []
+    cancellations = []
+
+    def sleep(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def api(token, path, data=None):
+        if path.endswith("/cancel"):
+            cancellations.append((path, data))
+            raise TimeoutError("private-detail")
+        if data:
+            dispatches.append(path)
+            return b'{"workflow_run_id":456}'
+        assert path == "/actions/runs/456"
+        return json.dumps(
+            {"status": statuses[min(elapsed // 900, len(statuses) - 1)]}
+        ).encode()
+
+    monkeypatch.setattr(model_worker, "worker_api", api)
+    monkeypatch.setattr(model_worker.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(model_worker.time, "sleep", sleep)
+    with pytest.raises(SystemExit) as failure:
+        model_worker.main()
+    assert failure.value.code
+    assert elapsed == seconds
+    assert dispatches == ["/actions/workflows/model.yml/dispatches"]
+    assert cancellations == (
+        [("/actions/runs/456/cancel", b"{}")] if reason == "queued_timeout" else []
+    )
+    assert output.read_text() == f"agent_failure={reason}\n"
+    assert not (tmp_path / "agents.json").exists()
+    monkeypatch.setenv("TEAMUP_WEEKLY_AGENT_FAILURE", reason)
+    summary = tmp_path / "summary.json"
+    assert (
+        results.main(
+            [
+                "merge",
+                "--suite",
+                "weekly",
+                "--out",
+                str(summary),
+                "agents.json",
+                "perf.json",
+            ]
+        )
+        == 0
+    )
+    assert results.main(["status", str(summary)]) == 1
+    out = capsys.readouterr()
+    assert "private-detail" not in out.out + out.err + summary.read_text()
+    assert expected_title in out.out
+    assert "perf.json was not produced" in out.out
+
+
+def test_agent_failure_is_explanatory_only(monkeypatch, tmp_path):
+    from scripts.ci import results
+
+    part = tmp_path / "agents.json"
+    monkeypatch.setenv("TEAMUP_WEEKLY_AGENT_FAILURE", "private-detail")
+    assert "private-detail" not in json.dumps(results.merge("weekly", [part]))
+    monkeypatch.setenv("TEAMUP_WEEKLY_AGENT_FAILURE", "queued_timeout")
+    assert "queued" not in json.dumps(results.merge("nightly", [part]))
+    part.write_text(json.dumps({"scenarios": [{"id": "WE-01", "status": "fail"}]}))
+    assert results.red(results.merge("weekly", [part])) == [
+        {"id": "WE-01", "status": "fail"}
+    ]
+
+
+def test_weekly_delayed_start_still_accepts_matching_artifact(monkeypatch):
+    from scripts.ci import model_worker
+
+    monkeypatch.setenv("TEAMUP_MODEL_WORKER_TOKEN", "worker-token")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    statuses = iter(["queued", "in_progress", "completed"])
+    clock = iter([0, 0, 0, 900, 1200])
+    monkeypatch.setattr(model_worker.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(model_worker.time, "sleep", lambda _: None)
+    sha = "a" * 40
+    report = {
+        "schema": 1,
+        "suite": "weekly",
+        "sha": sha,
+        "scenarios": [
+            {"id": name, "status": "pass"}
+            for name in model_worker.load_policy()["weekly_agent_scenarios"]
+        ],
+    }
+
+    def api(token, path, data=None):
+        if data:
+            return b'{"workflow_run_id":456}'
+        if path == "/actions/runs/456":
+            return json.dumps(
+                {"status": next(statuses), "conclusion": "success"}
+            ).encode()
+        if path == "/actions/runs/456/artifacts":
+            return (
+                b'{"artifacts":[{"id":2,"expired":false,"name":"model-result-1234-1"}]}'
+            )
+        assert path == "/actions/artifacts/2/zip"
+        return archive("result.json", report)
+
+    monkeypatch.setattr(model_worker, "worker_api", api)
+    value = model_worker.result("weekly", sha=sha)
+    assert model_worker.weekly_result(value, sha) == report
+
+
+@pytest.mark.parametrize("kind", ["weekly", "review", "label"])
+def test_only_queued_weekly_cancels_its_dispatch(monkeypatch, kind):
+    from scripts.ci import model_worker
+
+    monkeypatch.setenv("TEAMUP_MODEL_WORKER_TOKEN", "worker-token")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    elapsed = 0
+    writes = []
+
+    def sleep(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def api(token, path, data=None):
+        if data is not None:
+            writes.append(path)
+            return b'{"workflow_run_id":789}'
+        assert path == "/actions/runs/789"
+        return b'{"status":"queued"}'
+
+    monkeypatch.setattr(model_worker, "worker_api", api)
+    monkeypatch.setattr(model_worker.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(model_worker.time, "sleep", sleep)
+    with pytest.raises(TimeoutError):
+        model_worker.result(kind)
+    expected = ["/actions/workflows/model.yml/dispatches"]
+    if kind == "weekly":
+        expected.append("/actions/runs/789/cancel")
+    assert writes == expected
