@@ -77,9 +77,81 @@ response, non-final row or incomplete observation cannot establish success.
 Use `outcome_unknown` while delivery remains uncertain. Follow the
 [reservation rules](authority.md#public-fold-reservations-502) for retries.
 
-Board publishing uses a bound `RoomBackend.publish_board` call with the same
-session checks and reservation as other writes. The provider Console rejects
-projection POSTs, so this method has no user entry yet ([#524](https://github.com/Jianyu010/TeamUp/issues/524)). No agent IPC or MCP
+### Console board on a public provider room (#524)
+
+**Proposed.** Use the [existing Console board contract](client-console.md#room-board)
+on a verified public fold binding. Native stays unchanged. Ordinary
+groups, private rooms and bindings without evidence cannot publish.
+The proposal adds no agent operation.
+
+- Both `GET` and `POST /api/room-board?session=ID&room=UUID` require the
+  Console launch credential and existing origin checks. POST requires
+  the exact loopback Origin. Before dispatching a board POST, check
+  `_origin_allowed(write=True)` (403 on failure) then `_authorized()`
+  (401 on failure). Only the exact board path may dispatch. Every other
+  projection POST stays forbidden (403). Share the Native validators.
+  Both methods require exactly one session and one room UUID. Only POST
+  takes a draft with exactly `version` (integer at least 1), `rules` and `protocol` (nonblank strings up to 8,000
+  characters each). Reject malformed input before provider access.
+- Select the registered session from the bound profile. Use its stored
+  session ID directly as the member key. Never accept an actor, provider
+  account, capability or binding key from the request. Match the folded
+  room ID and recheck the session, account and membership before dispatch
+  and after the response. A lost binding suppresses the board even if
+  the operation committed.
+- GET returns the current `BoardView` through the same read-only Core
+  projection as Native. Leadership and archive state determine `can_edit`.
+  Never call agent `get_board`. Neither viewing nor publishing records
+  a member read or acknowledgment. `Fold.view_board` calls a read-only
+  `FoldProjection.view_board` reusing `_view_board_projection` without
+  touching `state.reads`. RoomBackend never opens the fold database.
+- POST uses the bound `RoomBackend.publish_board` and the existing reservation.
+  The draft version is the caller's CAS value. Never replace it or retry
+  automatically. The fold authorizes publication and supplies the final
+  receipt. A successful provider POST alone cannot report success.
+- Return `{"state":"ready","board":BoardView}` on success. On failure
+  return only `state`, using the Native route's error mapping. A stale
+  version returns `conflict` and preserves the draft. A non-leader gets
+  `forbidden`. An uncertain publish retains `outcome_unknown`.
+
+Expose only the folded room ID and name, joined local sessions, their
+member and membership IDs, board and acknowledgment versions, capabilities
+and last successful refresh time needed by the shared panel. Workspace
+polling reads local folded state only. Show that time or an unknown
+indicator. The view may remain stale indefinitely until another sync.
+In provider mode opening the panel or editor always reloads the board
+from fresh history. A poll reloads an open panel only when the workspace
+board version is newer than the one displayed. Native polling is unchanged.
+Do not begin editing from a stale or unsettled response.
+
+Test an open provider panel across several unchanged polls and expect
+zero history requests. Advance the workspace version and expect exactly
+one reload.
+
+Keep **Room Settings → Edit board** and the same drawer. Gate each
+settings item independently. In provider mode offer only board editing,
+with `can_edit` checked before opening the editor. Hide pool, invitations
+and visibility. Keep the legacy inline button hidden and Native unchanged.
+
+Budget for three to four history walks and the settle wait on publication.
+A Console timeout after possible dispatch means `outcome_unknown`. Preserve
+the draft and tell the user that publication is unconfirmed and they can
+retry the same version and text. The agent and Console share one pending
+slot per actor. A different intent gets `pending` with guidance to resolve
+the earlier operation first. On `too_large` ask the user to shorten the
+text. Two individually valid fields can exceed the encoded envelope cap.
+Clear sensitive content on lost authorization or session change.
+
+Test the loopback route and shared drawer with isolated Native and simulated
+Slack fixtures. Check missing credential, wrong origin, wrong room, unknown
+session, author switch, invalid draft and other POSTs with zero provider
+writes. Check that opening the board cannot satisfy an agent's unread
+acknowledgment. Race two drafts at one version and verify one winner.
+Test a slow confirmation, pending slot, oversized Unicode text, stale
+workspace, forced editor refresh and absence of unsupported settings.
+
+Board publishing uses the same session checks and reservation as other
+writes. No agent IPC or MCP
 command can publish the board.
 
 ### Private transport capability (#398)
