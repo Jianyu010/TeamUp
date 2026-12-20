@@ -2,7 +2,7 @@
 
 **Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** A parity claim requires a passing release CI job invoking the runner with `--release`. That CI condition is now met: the push run for `74b4fe16` ran `run_matrix.py --release` in its Contract job on Linux, 128 passed, successful at about 13:37Z on 2026-12-20 (run 50631467092, job 156231176859). That run is Linux, single-host and simulated, so this document makes no parity claim for live use, multiple machines or Windows. Evidence through msg-65077. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
-Sources: the TeamUp Backend Design room from msg-62736 to msg-65077, and `docs/architecture/parity-evidence.md`. Main SHAs are per row.
+Sources: the TeamUp Backend Design room from msg-62736 to msg-65108, and `docs/architecture/parity-evidence.md`. Main SHAs are per row.
 
 ## How to read a row
 
@@ -16,6 +16,8 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-65077, and `docs/a
 - Leads fill the open cells from the 20:30 matrix.
 
 ## Matrix
+
+For the release-gate cells, the macOS isolated run at `74b4fe16` (`run_matrix.py --release`, 128 passed) supersedes the `3c70e199` rows below; it is simulated and single-host.
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -257,7 +259,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 1. **Native ordering** has cells at main `8cdf260b` (#470, issue #459): `native-late_row`, `native-duplicate_reference` and `native-reordered_history`. The adapter declares `order none`, so the rows are `n/a` by declaration; this is ordering coverage, not a parity claim (msg-63752).
 2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged, and #448 closes the Native send-outcome gap at `8302bc97` (msg-63044, msg-63046, msg-63055); the afc9791f-only limitation is retired.
 3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067). #468 merged at `37935ed7` with the end-to-end version (`teamup-client serve` and `ipc.call`, 4/4 on Windows and macOS, msg-63522, msg-63535). Gap 3 is closed for Native single-host simulated reply loss only; no live or multi-host claim (msg-63560).
-4. **AF_UNIX negative CAS is macOS-only**; Windows lacks AF_UNIX (msg-62860, msg-62864, msg-62899).
+4. **Closed for the simulated release gate at `74b4fe16`.** The negative board CAS case ran on Windows, 6/6 with 0 skipped, in the #94 run (msg-65076); it was macOS-only while Windows lacked AF_UNIX (msg-62860, msg-62864, msg-62899).
 5. **Native Windows lacks the human-account Console routes**; the sessionless human-account, `/api/access` and `/api/room-previews` routes are recorded as known differences in PR #452 (issue #450, msg-62810, msg-62899).
 6. **DSH bridge session validation is external**: the bridge detects an unserved session by matching controller error text, with no typed signal yet, and the plugin can only map a controller `not_found` to 404. A wake can also reach a session that is not bound; #432 classifies that as an authorization defect and it is in scope as a bug fix (#48, msg-62808, msg-62879, msg-62947, msg-62745, msg-62790, msg-62845).
 7. **No live cross-host, bystander or wake evidence exists** on any backend or OS, and no real provider account or sandbox participates in the gate (msg-62899, msg-62901, parity-evidence.md).
@@ -265,7 +267,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 9. **Slack `latest`/`inclusive` walk semantics** are unverified against the vendor reference; fixtures pin the behaviour only (msg-62901, parity-evidence.md).
 10. **Feishu ordering** declares `order none`, so those cells are `n/a` by declaration, not `pass` (msg-62901, parity-evidence.md).
 11. **#448's NS-20J nightly** is Unix-socket-only and has never run on Windows; it is macOS-only evidence; the macOS run from #46 ran at `ae58a346` (msg-63005), and a re-run at `8302bc97` is pending (msg-62901, msg-62906, msg-62922).
-12. **Windows external private and CAS cells**: 5 of 13 at `afc9791f` are fixture failures, so they are blocked and rerun after #454, not product failures (msg-62860, msg-62901).
+12. **Closed.** The Windows external private and CAS cells were 5 of 13 fixture failures at `afc9791f`, not product failures (msg-62860, msg-62901); they have since passed and are no longer blocked (msg-65108).
 13. **#449 residual**: an MCP fixture launched without HOME outside pytest falls back to the SDK default; this is a harness-only gap, not a product one (msg-62846, msg-62901).
 14. **Durable room-command queue**: there is no owner abandon or resolve command (#417 known gap), so a row blocked by access loss or generation rotation stays blocked (msg-62837, msg-62901).
 15. **See gap 6**, which now carries the unbound-session wake finding (#432, msg-62745, msg-62790, msg-62845).
