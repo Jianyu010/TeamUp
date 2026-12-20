@@ -1400,7 +1400,11 @@ function renderChat(options = {}) {
   else if (options.prepend) page.scrollTop = prior + (page.scrollHeight - priorHeight);
   else if (options.reset || nearEnd) page.scrollTop = page.scrollHeight;
   else page.scrollTop = prior;
-  topScroll = page.scrollTop;
+  // A preview can render after a scroll to the top but before its scroll event.
+  // Preserve the previous position until that event observes the transition.
+  const queuedTop = !options.reset && !options.prepend && !anchor &&
+    prior <= 8 && prior < topScroll && page.scrollTop === prior;
+  if (!queuedTop) topScroll = page.scrollTop;
   if (warmRooms()) roomViews.trim(currentViewKey(), roomViewBytes(chat) + otherBytes);
 }
 
