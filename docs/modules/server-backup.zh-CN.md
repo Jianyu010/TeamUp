@@ -29,10 +29,12 @@
   `maintenance-notice` 在打开 SQLite 前验证目录、数据库、sidecar、维护通知存储和私有归档。拒绝时使用稳定
   错误类别，不打印原始路径。
 - **已有部署。** 这是迁移，不是首次安装。干净停止 Server 并保持所有写入方停止。先运行安装前检查；
-  exit 2（不确定）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal`
-  和 `-shm` 原地保留，不复制也不删除。用
+  exit 2（不确定）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal` 和 `-shm`（SHM 不一定为空）原地保留，不复制也不删除。检查器只针对主数据库运行；
+  对 `<db>.maintenance-notices.sqlite3`，仅当文件不存在且无 sidecar 时跳过；出现孤立 sidecar、0 字节或不可读文件、
+  任何 rollback journal、非空 WAL 或不确定状态即停止。用
   `teamup-server provision --path C:\ProgramData\TeamUp --for-migration` 创建无首次安装 marker 的新根。
-  以拥有者账户复制数据库和维护通知数据库，每次复制前重新检查源，验证后再从新目录启动。restore 和迁移
+  以拥有者账户复制数据库和维护通知数据库，每次复制前检查实际文件及其 sidecar，只复制数据库文件，
+  验证两份副本并确认合成通知在重启后仍可读，再从新目录启动。restore 和迁移
   可以填充无 marker 的根；若存在 marker，必须先持久消费，否则拒绝。只要数据库记录过任何
   `artifact_path` 就暂不能迁移，即使现在已不再配置 `private_archive_dir`：数据库在 `artifact_path`
   中保存每个归档的完整路径，只复制数据库会把归档留在旧位置，移动归档又会破坏这些路径。此类迁移必须以明确的
@@ -40,8 +42,8 @@
   已记录的路径。新副本可用前保留原文件，之后删除或安全保护旧副本，因为它仍是可读的私有数据。
 - **安装 Windows 新版本之前。** 在仍使用当前版本时运行
   `python scripts/ops/check_windows_migration.py --db PATH`。它只读打开数据库，不打印路径，
-  返回 `status: ok` 或带已记录归档路径数量的 `status: migration_blocked`。若被阻止，请继续使用
-  当前版本，在归档迁移获得支持前不要安装新版本。请把该检查写入 release notes。
+  返回 `status: ok` 或带已记录归档路径数量的 `status: migration_blocked`。exit 2 表示不确定，停止；exit 3 表示被阻止，继续使用当前版本；exit 4 为 `published_unconfirmed`，检查目标且不得自动重试；
+exit 5 为 `shutdown_drain_timeout`，停止新写入并保持进程存活直到退出。请把该检查写入 release notes。
 
 - **发布。** 在目标目录内暂存私有临时文件，验证后用经过验证句柄的同卷 rename 发布，绝不替换已存在的名称。
   已存在的名称（包括重解析点）视为冲突。重新获取后再次校验身份；若目标无法重新验证，报告“已发布但未确认”。
@@ -53,8 +55,8 @@
 ### 兼容性变化：Windows 启动拒绝
 
 拒绝启动是 Windows 上新增的行为；POSIX 启动行为不变。已有 Windows 部署若目录权限过宽，
-应先停止旧 Server、安装新版本、运行 `provision`，按“已有部署”步骤复制并 `verify`，然后启动
-新 Server；直接用旧目录启动新 Server 会被拒绝。
+应先停止旧 Server，在写入方停止时运行安装前检查，再运行 `provision --for-migration`，
+按“已有部署”步骤复制并 `verify`，最后才安装并启动新 Server；直接用旧目录启动新 Server 会被拒绝。
 
 **测试。** 仅所有者可访问的单人目录可启动并响应一次 loopback 请求。所有者不匹配、`SYSTEM`、
 `Administrators`、继承或仅继承授权、重解析点、额外硬链接和不安全 sidecar 均被拒绝。发布出的文件

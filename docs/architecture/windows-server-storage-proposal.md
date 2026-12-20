@@ -158,9 +158,9 @@ versions count as initialized and still upgrade; fold databases are refused.
 The offline migration checker requires a cleanly stopped database with all
 writers stopped through the copy. It refuses a missing or zero-length main
 before any SQLite open. A nonempty WAL or any rollback journal stops the
-migration; the checker returns an explicit inconclusive result (exit 2) unless
-recovery can be proven on a protected disposable copy. In that uncertain state
-it never opens the originals. A 0-byte `-wal` and a `-shm` left by a clean
+migration in v1 even if a disposable copy recovers; the checker returns an
+explicit inconclusive result (exit 2). In that uncertain state it never opens
+the originals. A 0-byte `-wal` and a `-shm` left by a clean
 read-only check may remain in place; they are neither copied nor deleted. The
 checker never reports safe from uncertain sidecar state and never deletes a
 sidecar. Seeing a schema alone cannot prove the absence of archive paths, so

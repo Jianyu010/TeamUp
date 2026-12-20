@@ -39,12 +39,17 @@ This section states only how backup, restore and migration fit that policy.
 - **Existing deployment.** This is a migration, not first setup. Stop the
   Server cleanly and keep all writers stopped. Run the pre-install checker; an
   exit 2 (inconclusive) stops the migration, and a nonempty WAL or any rollback
-  journal also stops it. A 0-byte `-wal` and a `-shm` left by the checker stay
-  in place and are not copied or deleted. Create a fresh root with
+  journal also stops it even if a disposable copy recovers. A 0-byte `-wal`
+  and a `-shm` (which need not be empty) left by the checker stay in place and
+  are not copied or deleted. Run the checker only against the main database.
+  For `<db>.maintenance-notices.sqlite3`, skip only when it is absent with no
+  sidecars; stop on orphan sidecars, a zero-length or unreadable file, any
+  rollback journal, a nonempty WAL or any uncertain state. Create a fresh root with
   `teamup-server provision --path C:\ProgramData\TeamUp --for-migration`
   (no first-setup marker). Copy the database and the maintenance-notice
-  database as the owning account, recheck the source before each copy, verify,
-  then start there. Restore and migration may populate this marker-free root;
+  database as the owning account, recheck the actual file and its own sidecars
+  before each copy, copy only the database files, verify both copies and test
+  that a synthetic notice remains readable after restart, then start there. Restore and migration may populate this marker-free root;
   if a marker exists, consume it durably first or refuse. Deployments with any
   recorded `artifact_path` cannot migrate yet, even if `private_archive_dir`
   is no longer configured: the database stores each archive's full path in
@@ -58,17 +63,21 @@ This section states only how backup, restore and migration fit that policy.
 - **Before installing the Windows release.** With the current release still
   installed, run `python scripts/ops/check_windows_migration.py --db PATH`.
   It opens the database read-only, prints no paths, and returns `status: ok`
-  or `status: migration_blocked` with a count of recorded archive paths. If it
-  is blocked, stay on the current release; do not install the new version
-  until archive migration is supported. Put this check in the release notes.
+  or `status: migration_blocked` with a count of recorded archive paths.
+  Exit 2 is inconclusive: stop. Exit 3 is blocked: stay on the current release.
+  Exit 4 is `published_unconfirmed`: inspect the destination, never retry
+  automatically. Exit 5 is `shutdown_drain_timeout`: stop new writers and keep
+  the process alive until it exits. Put these in the release notes.
 
 - **Publication.** Stage a private temporary file in the destination
   directory, verify it, then publish with a verified-handle, same-volume
   rename that never replaces an existing name. An existing name, including a
   reparse point, is a conflict. Recheck identity after reacquisition; if the
-  destination cannot be re-verified, report a published-but-unconfirmed
-  outcome. A failed check or capture leaves the originals intact and no
-  partial destination.
+  destination cannot be re-verified, report `published_unconfirmed` (exit 4)
+  and do not retry automatically. A pre-publication failure leaves the
+  originals intact and no partial destination; after a rename, retain the
+  destination for inspection. A clean check can leave a zero-byte `-wal` and a
+  nonempty `-shm`; leave both in place.
 - **Scope.** Snapshot, restore and the Native migration cell use the shared
   check. POSIX directory FDs and `os.link` stay POSIX-only; Windows uses the
   publish path above. The Linux receiver, scheduled off-host backups and the
@@ -78,8 +87,9 @@ This section states only how backup, restore and migration fit that policy.
 
 Refusing to start is new on Windows; POSIX startup behavior is unchanged. For
 an existing Windows deployment with a permissive directory, stop the old
-Server, install the new release, run `provision`, copy and `verify` as in the
-existing-deployment steps, then start the new Server. Starting the new Server
+Server, with writers stopped run the pre-install checker, then run
+`provision --for-migration`, copy and `verify` as in the existing-deployment
+steps, and only then install and start the new Server. Starting the new Server
 against the old directory will be refused.
 
 **Tests.** A solo owner-only directory starts and serves a loopback request.
