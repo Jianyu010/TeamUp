@@ -365,6 +365,7 @@ def test_board_ack_requires_the_same_member_to_read_the_current_version(tmp_path
             assert response.json() == {"version": board["version"]}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
 def test_new_database_is_private_to_its_owner(tmp_path):
     db_path = tmp_path / "team.sqlite3"
     with api(db_path):

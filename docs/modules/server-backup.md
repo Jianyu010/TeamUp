@@ -43,6 +43,13 @@ This section states only how backup, restore and migration fit that policy.
   new version. Refuse such a migration with a clear category and leave
   the original intact. Keep the original until the new copy serves, then
   delete or secure the old copy because it is still readable private data.
+- **Before installing the Windows release.** With the current release still
+  installed, run `python scripts/ops/check_windows_migration.py --db PATH`.
+  It opens the database read-only, prints no paths, and returns `status: ok`
+  or `status: migration_blocked` with a count of recorded archive paths. If it
+  is blocked, stay on the current release; do not install the new version
+  until archive migration is supported. Put this check in the release notes.
+
 - **Publication.** Stage a private temporary file in the destination
   directory, verify it, then publish with a same-volume `os.rename` (never
   `os.replace`). An existing name, including a reparse point, is a conflict.
