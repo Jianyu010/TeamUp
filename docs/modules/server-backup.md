@@ -94,11 +94,10 @@ This section states only how backup, restore and migration fit that policy.
 ### Compatibility change: Windows startup refusal
 
 Refusing to start is new on Windows; POSIX startup behavior is unchanged. For
-an existing Windows deployment with a permissive directory, stop the old
-Server, with writers stopped run the pre-install checker, then run
-`provision --for-migration`, copy and `verify` as in the existing-deployment
-steps, and only then install and start the new Server. Starting the new Server
-against the old directory will be refused.
+an existing Windows deployment with a permissive directory, follow the
+existing-deployment steps above in order. Do not install or start the new
+release before the checker, `provision --for-migration` and `verify` have
+succeeded. Starting the new Server against the old directory will be refused.
 
 **Tests.** A solo owner-only directory starts and serves a loopback request.
 Owner mismatch, `SYSTEM`, `Administrators`, inherited or inherit-only grants,
