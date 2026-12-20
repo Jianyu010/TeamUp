@@ -16,6 +16,12 @@ A manual update replaces TeamUp.app at its existing path after the current packa
 
 The pilot app uses an ad hoc signature. The teammate checks the artifact against the operator-provided SHA-256 and may need to approve the app through macOS Privacy & Security.
 
+### Signing continuity
+
+The pilot remains available for local testing. An ad hoc signature can change its designated requirement on every build. A stable bundle ID or an unchanged helper alone does not preserve access to Electron’s encryption key. The first transition to a trusted signer can require a manual sign-in and a new explicit **Remember me** selection. Do not delete the old item on a timeout or copy decrypted records between profiles.
+
+For distribution, set `TEAMUP_MACOS_SIGN_IDENTITY` to a trusted Developer ID Application identity. Use the same signer for the app and helper. For each subsequent build set `TEAMUP_MACOS_PREVIOUS_APP` to the previous verified distribution bundle. Packaging checks both signed bundles and both helpers before archiving. A missing Team ID, a different Team ID or a changed designated requirement for either component rejects that continuity check. Omit the previous bundle only on the first signed build or a deliberate signing transition. See [Apple’s signing guidance](https://developer.apple.com/library/archive/technotes/tn2206/_index.html) and [Electron safeStorage](https://www.electronjs.org/docs/latest/api/safe-storage).
+
 ### Prepare for Update
 
 **Settings → Prepare for Update** uses `POST /api/connection/stop-for-update`
