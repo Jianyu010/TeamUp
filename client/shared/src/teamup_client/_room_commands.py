@@ -93,6 +93,51 @@ class Membership:
     revision: int
 
 
+def captures(kind: str) -> tuple[str, ...]:
+    if kind == "create_room":
+        return ()
+    if kind in {"join_room", "accept_invitation"}:
+        return ("membership_revision",)
+    if kind in {"remove_member", "publish_board"}:
+        return ("membership_id", "expected_leadership_epoch")
+    if kind in TASKS or kind == "send_message":
+        return ("membership_id", "expected_board_version")
+    return ("membership_id",)
+
+
+def intent_targets(kind: str, fields: dict) -> dict:
+    parameters = fields.copy()
+    if kind in {"remove_member", "handoff_leadership"}:
+        for key in ("member_id", "membership_id"):
+            if key in parameters:
+                parameters["target_" + key] = parameters.pop(key)
+    return parameters
+
+
+def capture_context(kind: str, fields: dict, membership: Membership, metadata: dict) -> dict:
+    parameters = intent_targets(kind, fields)
+    for name in captures(kind):
+        if name == "membership_revision":
+            value: int | None = membership.revision
+        elif name == "membership_id":
+            if kind == "leave_room" and parameters.get(name, membership.identifier) != membership.identifier:
+                raise ClientError("membership_changed", "The room membership changed")
+            if membership.identifier is None:
+                raise ClientError("not_found", "Resource missing or inaccessible")
+            parameters[name] = membership.identifier
+            continue
+        elif name == "expected_leadership_epoch":
+            value = metadata.get("leadership_epoch")
+            if not is_integer(value, 1):
+                raise ClientError("forbidden", "The acting member has no room leadership")
+        else:
+            value = metadata.get("current_board_version")
+            if not is_integer(value, 1):
+                raise unavailable()
+        parameters.setdefault(name, value)
+    return parameters
+
+
 def _fingerprint(value) -> str:
     wire = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return sha256(wire.encode()).hexdigest()
@@ -545,47 +590,7 @@ class RoomCommands[ActiveBinding: Binding]:
             return
         raise ClientError("command_pending", "The room has an unresolved command")
 
-    @staticmethod
-    def _capture(
-        kind: str, fields: dict, membership: Membership, metadata: dict
-    ) -> dict:
-        parameters = fields.copy()
-        if kind == "create_room":
-            return parameters
-        if kind == "join_room":
-            return {**parameters, "membership_revision": membership.revision}
-        if kind == "accept_invitation":
-            return {**parameters, "membership_revision": membership.revision}
-        if kind == "leave_room":
-            selected = parameters.pop("membership_id", None)
-            if selected is not None and selected != membership.identifier:
-                raise ClientError("membership_changed", "The room membership changed")
-        if kind == "remove_member":
-            parameters["target_member_id"] = parameters.pop("member_id")
-            parameters["target_membership_id"] = parameters.pop("membership_id")
-        if kind == "handoff_leadership":
-            target_member = parameters.pop("member_id", None)
-            target_membership = parameters.pop("membership_id", None)
-            if target_member is not None:
-                parameters["target_member_id"] = target_member
-            if target_membership is not None:
-                parameters["target_membership_id"] = target_membership
-        if membership.identifier is None:
-            raise ClientError("not_found", "Resource missing or inaccessible")
-        parameters["membership_id"] = membership.identifier
-        if kind in {"remove_member", "publish_board"}:
-            epoch = metadata.get("leadership_epoch")
-            if not is_integer(epoch, 1):
-                raise ClientError(
-                    "forbidden", "The acting member has no room leadership"
-                )
-            parameters["expected_leadership_epoch"] = epoch
-        if kind in TASKS or kind == "send_message":
-            version = metadata.get("current_board_version")
-            if not is_integer(version, 1):
-                raise unavailable()
-            parameters["expected_board_version"] = version
-        return parameters
+    _capture = staticmethod(capture_context)
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
         if failure.code != "unavailable":

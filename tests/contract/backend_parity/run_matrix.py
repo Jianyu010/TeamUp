@@ -290,6 +290,9 @@ def audit_sources():
         scoped = ()
         if path == HERE / "authority_peers.py":
             scoped = LOCK_IMPORTS
+        elif path == HERE / "test_public_writes.py":
+            # Drive the real IPC room implementation, retaining every other audit.
+            scoped = ("teamup_client._room_backend",)
         elif path == root / "tests/integration/_windows_server.py":
             scoped = WINPROC_IMPORTS
         elif path == root / "tests/integration/test_loop.py":

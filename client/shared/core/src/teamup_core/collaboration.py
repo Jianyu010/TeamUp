@@ -12575,6 +12575,24 @@ class _FoldProjection:
             "SELECT member_id, owner_id FROM room_members JOIN members USING(member_id)"
         ))
 
+    def command_context(self, room: str, member: str) -> dict:
+        """Read public command preconditions without mutating the replicated board."""
+        db = self._db
+        if not db.in_transaction:
+            raise ValueError("Missing fold transaction")
+        revision = _membership_revision(db, room, member)
+        if member not in self.roster():
+            return {"membership_revision": revision}
+        board = _room_member(db, room, member)
+        leader = _room_leader(db, room)
+        return {
+            "membership_revision": revision,
+            "membership_id": board["membership_id"],
+            "current_board_version": board["version"],
+            "leadership_epoch": leader["leadership_epoch"] if leader else None,
+            "board": {key: board[key] for key in ("version", "rules", "protocol")},
+        }
+
     def _share(
         self, command: _CommandTransaction, member: str, account: str, op_id: str,
         room: str, kind: str, args: dict, claimant: str | None,

@@ -43,3 +43,73 @@ transaction. Empty bearers never resolve a member. Native login refuses an
 empty password digest. No Server, Gateway, MCP or IPC route may reference it.
 The boundary test restricts all callers outside the core to the fold driver.
 See [fold storage](../architecture/identity-and-membership.md#fold-driver-and-storage).
+
+## Public fold reservations (#502)
+
+The driver reads membership, board and leadership metadata through
+`FoldProjection.command_context` in its transaction. It records the local
+board read separately from replicated state.
+
+A history walk supplies its monotonic start time to `Fold.refresh`.
+First observation uses the end of that walk. Only a reread that started
+at least `settle` later can finalize the row. A confirming read must also
+start after the POST returns. Wait out an older shared walk before starting
+or sharing a sufficiently recent one.
+
+One fold entry takes caller intent. After a complete read, derive a stable
+operation UUID from the provider channel scope, authenticated account,
+member key, kind, caller retry key and index n. Starting at zero, skip
+final rejections and stop at the first success or missing receipt. Choose
+n once per invocation. Bind a matching pending operation before refreshing
+history. Return that operation's result even if the refresh settles a
+rejection. Only a later explicit call can advance n and change intent after
+rejection. Never re-evaluate a rejected row. This works before genesis. Look up
+that actor's receipt **before** filling context. Compare kind and caller
+fields only. A match recovers the original receipt even after rebuilding
+the database. Changed intent returns `idempotency_conflict`. Wire replay
+still compares the full canonical payload. Without a key, identical intent
+reuses a pending operation. Otherwise generate a fresh UUID. Unkeyed retries
+cannot recover identity after database loss or completion.
+
+Normalize defaults and compare all arguments exactly except the fixed
+per-kind captures. These are membership revision for join, no fields for
+create, and acting membership ID for other commands. Remove and publish
+also capture leadership epoch. Task and message commands also capture the
+expected board version. Compare captured fields whenever the caller supplies
+them. Dropping any other optional field changes intent.
+
+For a pending operation, the same key and matching intent reuse the frozen
+wire without refilling context. Changed intent under that key returns
+`idempotency_conflict`. A different key or a different unkeyed intent returns
+`pending`. Retry the original intent to resolve it.
+
+Within the fold transaction, capture membership, board read and version,
+epoch and previous operation once. Preserve every caller-supplied version
+and epoch. Refuse an unread acknowledgment locally. Freeze the encoded wire
+in `fold_pending`, one operation per actor. Increment its attempt counter
+before dispatch. Serialize the decision against that counter so concurrent
+retries cannot both spend one absence observation. A definite first failure
+releases only the matching member and operation. Only `not_sent`,
+`rate_limited` and `access_denied` from the POST itself qualify. A crash after
+incrementing the counter and every other failure count as uncertain. Any earlier uncertainty
+keeps it frozen even after a subsequent definite refusal.
+
+Never resend automatically. After an explicit retry, allow the identical
+wire only when a complete walk **started** at least `settle` after the
+last attempt ended and still shows absence. While a POST is in flight, the
+operation cannot be resent. Completion, failure or cancellation starts
+the monotonic wait. A shared walk started earlier cannot
+authorize a retry. Restart the monotonic wait on reopen for
+any outstanding attempt. A visible non-final match prevents reposting.
+Finalization clears pending by member and operation ID even if a rebuild
+captured different context. The earliest applied row owns the receipt.
+A late duplicate has no second effect.
+
+Test a crash before POST, a lost response followed by a rate limit, racing
+explicit retries, both copies landing, and database loss before and after
+visibility. Check one effect, the original receipt and the next actor write
+on both incremental and cold replicas. Test Native and fold retries after
+board acknowledgment, including a rebuilt replica, two rejections then one
+success, and replay after success. A rejected invocation posts once. A retry
+that settles an uncertain rejection posts nothing. Two later concurrent
+retries together post once at the next index.
