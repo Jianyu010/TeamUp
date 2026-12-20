@@ -27,6 +27,7 @@ from .operational_events import OperationalEvents
 from .presence import Presence
 from .private_paths import (
     PrivatePathError,
+    WindowsStorageGuard,
     create_private_directory,
     private_identity,
     require_private,
@@ -99,6 +100,7 @@ def _compose(
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
         reconciliation_ledger_path=reconciliation_ledger_path,
+        storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
     )
     period = (
         min(

@@ -27,7 +27,7 @@ from pathlib import Path
 from secrets import token_bytes
 from threading import BoundedSemaphore, Lock
 from time import monotonic, time
-from typing import NoReturn
+from typing import NoReturn, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from argon2 import PasswordHasher, Type
@@ -1097,6 +1097,23 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 ChangeListener = Callable[[], None]
 ObserveInbox = Callable[[ChangeListener], AbstractContextManager[None]]
+
+
+class GuardedStorage(Protocol):
+    """A verified storage object held for one Collaboration lifetime."""
+
+    @property
+    def path(self) -> Path: ...
+
+    def verify(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class StorageGuard(Protocol):
+    """Platform-supplied guard factory; no platform logic lives in Core."""
+
+    def acquire(self, path: Path, *, create: bool) -> GuardedStorage: ...
 
 
 class CollaborationError(Exception):
@@ -2218,6 +2235,7 @@ class Collaboration:
         reconciliation_ledger_path: str | Path | None = None,
         command_journal: CommandJournal | None = None,
         projection_room_id: str | None = None,
+        storage_guard: StorageGuard | None = None,
     ):
         if command_journal is not None and reconciliation_ledger_path is not None:
             raise JournalError("Journal cannot cover an out-of-band ledger")
@@ -2269,6 +2287,13 @@ class Collaboration:
         self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
         self._room_log_cursor = ""
         self._room_log_prune_due: datetime | None = None
+        self._storage = None
+        if storage_guard is not None:
+            requested = Path(db_path)
+            self._storage = storage_guard.acquire(
+                requested, create=not requested.exists()
+            )
+            db_path = self._storage.path
         self._db_path = Path(db_path).resolve()
         self._reconciliation_ledger_path = (
             Path(reconciliation_ledger_path).resolve()
@@ -3312,14 +3337,24 @@ class Collaboration:
         _register_expiry_clock(connection)
 
     def _connect(self) -> sqlite3.Connection:
+        if self._storage is not None:
+            self._storage.verify()
         connection = sqlite3.connect(self._db_path, isolation_level=None)
         try:
             self._configure(connection)
             connection.execute("PRAGMA foreign_keys = ON")
+            if self._storage is not None:
+                self._storage.verify()
         except BaseException:
             connection.close()
             raise
         return connection
+
+    def close(self) -> None:
+        """Release the storage guard once; idempotent."""
+        storage, self._storage = self._storage, None
+        if storage is not None:
+            storage.close()
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -3336,6 +3371,8 @@ class Collaboration:
                 closing(self._connect()) as connection,
                 connection,
             ):
+                if write and self._storage is not None:
+                    self._storage.verify()
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 # The write lock serializes operations. Nested commands share this scope.
                 if write:

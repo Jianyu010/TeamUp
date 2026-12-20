@@ -273,3 +273,20 @@ def test_identity_read_errors_become_a_stable_cli_value(monkeypatch):
     with pytest.raises(ValueError) as failure:
         server_main._recheck_windows_identity({"db": (1, 2)}, Path("db"))
     assert str(failure.value) == "private_path_acl_unavailable"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_guard_blocks_replacement_until_close(tmp_path):
+    from teamup_core import Collaboration
+    from teamup_server.private_paths import WindowsStorageGuard
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    core = Collaboration(database, {}, storage_guard=WindowsStorageGuard())
+    try:
+        with pytest.raises(OSError):
+            os.rename(database, private / "moved.sqlite3")
+    finally:
+        core.close()
+    os.rename(database, private / "moved.sqlite3")
+    assert (private / "moved.sqlite3").exists()

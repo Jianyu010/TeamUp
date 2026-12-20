@@ -25,6 +25,7 @@ CATEGORIES = frozenset(
         "private_path_reparse",
         "private_path_type",
         "private_path_unsupported",
+        "private_path_identity_changed",
     }
 )
 
@@ -360,6 +361,57 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(handle)
 
+    class WindowsGuardedStorage:
+        def __init__(self, path: Path, handle, identity):
+            self._path = path
+            self._handle = handle
+            self._identity = identity
+
+        @property
+        def path(self) -> Path:
+            return self._path
+
+        def verify(self) -> None:
+            _windows_ancestry(self._path)
+            _windows_private(self._path, directory=False)
+            if private_identity(self._path) != self._identity:
+                raise PrivatePathError("private_path_identity_changed")
+
+        def close(self) -> None:
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                _kernel32.CloseHandle(handle)
+
+    class WindowsStorageGuard:
+        def acquire(self, path: Path, *, create: bool):
+            _windows_ancestry(path)
+            if create:
+                sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
+                descriptor = ctypes.c_void_p()
+                if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl, 1, ctypes.byref(descriptor), None
+                ):
+                    raise PrivatePathError("private_path_acl_unavailable")
+                try:
+                    attributes = _SECURITY_ATTRIBUTES(
+                        ctypes.sizeof(_SECURITY_ATTRIBUTES), descriptor, False
+                    )
+                    handle = _kernel32.CreateFileW(
+                        str(path), _GENERIC_READ | 0x40000000, _FILE_SHARE_ALL & ~0x4,
+                        ctypes.byref(attributes), 1, _FILE_FLAG_OPEN_REPARSE_POINT, None,
+                    )
+                finally:
+                    _kernel32.LocalFree(descriptor)
+            else:
+                handle = _kernel32.CreateFileW(
+                    str(path), _GENERIC_READ | 0x40000000, _FILE_SHARE_ALL & ~0x4,
+                    None, _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT, None,
+                )
+            if handle == _INVALID_HANDLE_VALUE:
+                raise PrivatePathError("private_path_type")
+            _windows_private(path, directory=False)
+            return WindowsGuardedStorage(path, handle, private_identity(path))
+
     def private_identity(path: str | Path) -> tuple[int, int]:
         target = Path(path)
         flags = _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
@@ -421,6 +473,10 @@ if sys.platform == "win32":
             target.rmdir()
 
 else:
+    class WindowsStorageGuard:
+        def acquire(self, path: Path, *, create: bool):
+            raise PrivatePathError("private_path_unsupported")
+
     def private_identity(path: str | Path) -> tuple[int, int]:
         info = os.lstat(path)
         return (info.st_dev, info.st_ino)
