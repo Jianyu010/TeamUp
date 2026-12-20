@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -100,6 +101,14 @@ def result(kind: str, **inputs: str) -> dict[str, Any]:
                 if queued_since is None:
                     queued_since = now
                 if now - queued_since >= 15 * 60:
+                    # The collector is ending. Cancel only this dispatch, once,
+                    # even if it starts between the last poll and cancellation.
+                    try:
+                        worker_api(token, f"/actions/runs/{run_id}/cancel", b"{}")
+                    except (OSError, ValueError, http.client.HTTPException):
+                        print(
+                            "::warning::Weekly cancellation unconfirmed. Check the private queue."
+                        )
                     raise WeeklyTimeout(run_id, "queued_timeout")
             else:
                 queued_since = None

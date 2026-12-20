@@ -160,12 +160,16 @@ def test_weekly_collection_timeout_is_red_and_sanitized(
     monkeypatch.setattr("sys.argv", ["model_worker", "weekly"])
     elapsed = 0
     dispatches = []
+    cancellations = []
 
     def sleep(delay):
         nonlocal elapsed
         elapsed += delay
 
     def api(token, path, data=None):
+        if path.endswith("/cancel"):
+            cancellations.append((path, data))
+            raise TimeoutError("private-detail")
         if data:
             dispatches.append(path)
             return b'{"workflow_run_id":456}'
@@ -182,6 +186,9 @@ def test_weekly_collection_timeout_is_red_and_sanitized(
     assert failure.value.code
     assert elapsed == seconds
     assert dispatches == ["/actions/workflows/model.yml/dispatches"]
+    assert cancellations == (
+        [("/actions/runs/456/cancel", b"{}")] if reason == "queued_timeout" else []
+    )
     assert output.read_text() == f"agent_failure={reason}\n"
     assert not (tmp_path / "agents.json").exists()
     monkeypatch.setenv("TEAMUP_WEEKLY_AGENT_FAILURE", reason)
@@ -259,3 +266,35 @@ def test_weekly_delayed_start_still_accepts_matching_artifact(monkeypatch):
     monkeypatch.setattr(model_worker, "worker_api", api)
     value = model_worker.result("weekly", sha=sha)
     assert model_worker.weekly_result(value, sha) == report
+
+
+@pytest.mark.parametrize("kind", ["weekly", "review", "label"])
+def test_only_queued_weekly_cancels_its_dispatch(monkeypatch, kind):
+    from scripts.ci import model_worker
+
+    monkeypatch.setenv("TEAMUP_MODEL_WORKER_TOKEN", "worker-token")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    elapsed = 0
+    writes = []
+
+    def sleep(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def api(token, path, data=None):
+        if data is not None:
+            writes.append(path)
+            return b'{"workflow_run_id":789}'
+        assert path == "/actions/runs/789"
+        return b'{"status":"queued"}'
+
+    monkeypatch.setattr(model_worker, "worker_api", api)
+    monkeypatch.setattr(model_worker.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(model_worker.time, "sleep", sleep)
+    with pytest.raises(TimeoutError):
+        model_worker.result(kind)
+    expected = ["/actions/workflows/model.yml/dispatches"]
+    if kind == "weekly":
+        expected.append("/actions/runs/789/cancel")
+    assert writes == expected
