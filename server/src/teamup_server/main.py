@@ -30,6 +30,7 @@ from .private_paths import (
     create_private_directory,
     require_private,
     require_windows_private,
+    verify_private_tree,
 )
 
 _TRACER_MAX_PERIOD_SECONDS = 60
@@ -205,7 +206,7 @@ def main() -> None:
                 else:
                     create_private_directory(args.path)
             else:
-                require_private(args.path)
+                verify_private_tree(args.path)
         except PrivatePathError as exc:
             parser.error(exc.category)
         print("ok")

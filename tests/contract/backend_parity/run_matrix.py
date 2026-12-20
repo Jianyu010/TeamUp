@@ -191,6 +191,9 @@ ALLOWED_IMPORTS = {
     "teamup_harnesses.zcode",
     "teamup_server.collaboration",
     "teamup_server.main",
+    # The standalone ops tools share the Server's published private-path
+    # contract for Windows (#492); the module is reviewed with the Server.
+    "teamup_server.private_paths",
     *HARNESS_MODULES,
     *LOCAL_HELPERS,
 }

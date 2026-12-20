@@ -16,15 +16,22 @@ def test_created_directory_is_private(tmp_path):
     assert require_private(target) == target
 
 
-def test_ordinary_directory_is_refused(tmp_path):
+def test_private_directory_is_accepted_and_unsafe_bits_are_refused(tmp_path):
     target = tmp_path / "ordinary"
     os.mkdir(target, 0o700)
+    if sys.platform == "win32":
+        with pytest.raises(PrivatePathError) as failure:
+            require_private(target)
+        assert failure.value.category in {
+            "private_path_acl_unsafe",
+            "private_path_owner_mismatch",
+        }
+        return
+    assert require_private(target) == target
+    os.chmod(target, 0o755)
     with pytest.raises(PrivatePathError) as failure:
         require_private(target)
-    assert failure.value.category in {
-        "private_path_acl_unsafe",
-        "private_path_owner_mismatch",
-    }
+    assert failure.value.category == "private_path_acl_unsafe"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
@@ -217,3 +224,25 @@ def test_provision_and_verify_commands(tmp_path):
     )
     assert occupied.returncode != 0
     assert "private_path_not_empty" in occupied.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_verify_refuses_an_unsafe_descendant(tmp_path):
+    import subprocess
+
+    target = create_private_directory(tmp_path / "private")
+    child = target / "child.sqlite3"
+    child.touch()
+    subprocess.run(
+        ["icacls", str(child), "/grant", "Administrators:F"],
+        check=True,
+        capture_output=True,
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "verify", "--path", str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "private_path_acl_unsafe" in result.stderr

@@ -420,6 +420,23 @@ else:
             target.rmdir()
 
 
+def verify_private_tree(path: str | Path) -> Path:
+    """Verify a private root and every descendant, failing closed."""
+    root = require_private(path)
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        raise PrivatePathError("private_path_acl_unavailable") from None
+    for child in children:
+        if child.is_symlink():
+            raise PrivatePathError("private_path_reparse")
+        if child.is_dir():
+            verify_private_tree(child)
+        else:
+            require_private(child, directory=False)
+    return root
+
+
 def require_windows_private(path: str | Path, *, directory: bool = True) -> None:
     """Enforce the Windows owner-only rule; POSIX callers keep their own checks."""
     if sys.platform == "win32":
