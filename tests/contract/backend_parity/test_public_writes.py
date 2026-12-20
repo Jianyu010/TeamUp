@@ -221,6 +221,7 @@ def test_public_sequence(tmp_path, provider):
                 "rules": "rules",
                 "protocol": "protocol",
             }
+            await refused(call(server, "publish_board", "b", **draft), "forbidden")
             await call(server, "publish_board", **draft)
             await refused(call(server, "publish_board", **draft), "conflict")
             await ack(server, room)
@@ -859,3 +860,69 @@ def test_held_post_restarts_wait_on_return_or_cancellation(tmp_path, monkeypatch
     for cancel in (False, True):
         asyncio.run(scenario(cancel))
         monkeypatch.undo()
+
+
+def test_publish_after_account_change_never_posts(tmp_path):
+    async def scenario():
+        api = Simulated()
+        async with backend(tmp_path, api) as first:
+            room = await create(first)
+        replacement = Simulated("U2", api.history)
+        async with backend(tmp_path, replacement) as second:
+            await refused(
+                call(
+                    second,
+                    "publish_board",
+                    room_id=room,
+                    version=1,
+                    rules="r",
+                    protocol="p",
+                ),
+                "binding_changed",
+            )
+            assert not replacement.posts
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_board_writes_have_one_winner(tmp_path):
+    async def scenario():
+        first = Simulated()
+        second = Simulated(first.user, first.history)
+        async with (
+            backend(tmp_path / "first", first) as a,
+            backend(tmp_path / "second", second) as b,
+        ):
+            room = await create(a)
+            await call(b, "register")
+            await ack(a, room)
+            await ack(b, room)
+            results = await asyncio.gather(
+                *(
+                    call(
+                        server,
+                        "publish_board",
+                        room_id=room,
+                        version=1,
+                        rules=rules,
+                        protocol="p",
+                    )
+                    for server, rules in ((a, "left"), (b, "right"))
+                ),
+                return_exceptions=True,
+            )
+            (winner,) = [i for i, r in enumerate(results) if isinstance(r, dict)]
+            (loser,) = [r for r in results if isinstance(r, ClientError)]
+            assert loser.code == "conflict"
+            assert all(
+                envelope.decode(api.posts[-1])["kind"] == "publish_board"
+                for api in (first, second)
+            )
+            for server in (a, b):
+                board = await call(server, "get_board", room_id=room)
+                assert (
+                    board["version"] == 2
+                    and board["rules"] == ("left", "right")[winner]
+                )
+
+    asyncio.run(scenario())
