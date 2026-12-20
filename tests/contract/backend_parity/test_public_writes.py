@@ -939,16 +939,7 @@ def test_concurrent_board_writes_have_one_winner(tmp_path):
 
 
 def test_bounded_absence_and_post_budget_over_100_rows(tmp_path, monkeypatch):
-    from teamup_client.fold import Fold
-
     full = []
-    original = Fold.refresh
-
-    def record(self, *args, **kwargs):
-        full.append(kwargs.get("full", True))
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(Fold, "refresh", record)
 
     async def scenario():
         api = Simulated()
@@ -959,6 +950,14 @@ def test_bounded_absence_and_post_budget_over_100_rows(tmp_path, monkeypatch):
             await call(server, "register", "b")
             await call(server, "join_room", "b", room_id=room)
             await ack(server, room, "b")
+            fold = server.public.fold
+            refresh = fold.refresh
+
+            def record(*args, **kwargs):
+                full.append(kwargs.get("full", True))
+                return refresh(*args, **kwargs)
+
+            monkeypatch.setattr(fold, "refresh", record)
             posts = len(api.posts)
             api.walks = 0
             full.clear()
