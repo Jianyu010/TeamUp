@@ -216,17 +216,19 @@ digest at the cursor live in the fold state.
 If the anchor is missing, a digest differs, the pages have a gap, or history
 is shorter than the cursor, the Client performs one full walk from genesis.
 If the full walk still cannot reproduce the stored chain, the room is
-`diverged` (`history_lost`). It never guesses.
+`diverged` (`history_lost`); an edited row that no longer matches its stored
+digest records its sender instead. It never guesses.
 
 `settle` is the promise that no row sorts before a finalized one. A late row
 below the cursor, an edit or a deletion breaks a provider precondition we
 require, so a bounded read cannot detect one below the anchor page. It stays
 undetected until the next full walk, which runs at first join, on reopening
 the profile, on any mismatch, missing anchor or short history, and 24 hours
-after the last full walk. There is no background job and no `catching_up`
-state: when one is due, the next read is a full walk, shared like any other,
-and if it follows a POST it is also the confirming read. Rows newer than the
-anchor are always covered.
+after the last full walk (in-process monotonic time; nothing is stored,
+because reopening walks fully anyway). There is no background job and no
+`catching_up` state: when one is due, the next read is a full walk, shared
+like any other, and if it follows a POST it is also the confirming read.
+Rows newer than the anchor are always covered.
 
 A warm replica that missed the late row can accept an operation a cold
 replica, which read it at bootstrap, rejects. Each replica reports its own

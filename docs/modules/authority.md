@@ -141,35 +141,27 @@ More than one page of new rows reads as many pages as needed plus the anchor
 page.
 
 **Fallback.** A missing anchor, any digest mismatch, a gap, or history
-shorter than the cursor runs one full walk from genesis. The full walk
-recomputes the chain and compares it with `anchor_chain` at the cursor. If it
-does not match, the room diverges with `history_lost`; an edited row that no
-longer matches its stored digest records its sender, as it does today. No
-bounded read may silently skip a comparison.
+shorter than the cursor runs one full walk from genesis. The caller states
+explicitly whether the rows are a full walk or a bounded range. Only a full
+walk may set `diverged` for a mismatch or short history below the cursor; a
+bounded range asks for a full walk instead. The full walk recomputes the
+chain and compares it with `anchor_chain` at the cursor. If it does not
+match, the room diverges with `history_lost`; an edited row that no longer
+matches its stored digest records its sender, as it does today. No bounded
+read may silently skip a comparison.
 
 **Full walks.** A full walk runs at first join, on reopening the profile, on
 any mismatch, missing anchor or short history, and 24 hours after the last
-full walk. There is no background job and no `catching_up` state: when one is
-due, the next read simply is a full walk, shared like any other, and if it
-follows a POST it is also the confirming read.
+full walk. The interval uses in-process monotonic time; nothing is stored,
+because reopening walks fully anyway. There is no background job and no
+`catching_up` state: when one is due, the next read simply is a full walk,
+shared like any other, and if it follows a POST it is also the confirming
+read. Existing fold files need no migration: they have no stored anchor, so
+the missing-anchor rule gives them one full walk.
 
-**Limits.** `settle` is the promise that no row sorts before a finalized
-one. A late row below the anchor page, an edit or a deletion breaks a
-provider precondition we require, so a bounded read cannot detect it. It
-stays undetected until the next full walk, at most 24 hours after the last
-one; a room with no commands runs no periodic walk. Rows newer than the
-anchor are always covered. History immutability remains a provider
-requirement; this bound covers an admin violation, not a supported workflow.
-
-While that window is open, replicas can disagree. A warm replica that missed
-the late row can accept an operation a cold replica, which read it at
-bootstrap, rejects; each replica reports its own local result, so both can
-report success for different operations. The channel order remains the
-authority, but the submitting replica's receipt is only its local fold of
-that order. The full walk detects the mismatch and stops; it does not retract
-or rewrite a receipt already reported. Commands reported successful before
-divergence are not authoritative, and the room must be recreated. There is
-no in-place repair.
+**Limits.** See [bounded history reads](../architecture/identity-and-membership.md#bounded-history-reads)
+for what a bounded read cannot detect, the disagreement window between warm
+and cold replicas, and why divergence is not repaired in place.
 
 **Absence proof.** A gap-free read from the anchor to the head proves absence
 for a pending operation. A row older than the anchor is covered by the
@@ -183,9 +175,10 @@ tier and recommends 200. In `PublicRoom.execute`, a read makes one walk, or
 two when the first finds unsettled rows. A posting command makes at least
 three walks: before the POST, the walk that first sees the row, and the walk
 after `settle`; an unsettled first walk makes a fourth. Each walk costs
-`ceil(N/100)` pages before this change. After, each of those walks reads one
-bounded page plus one page per 100 new rows, and one full walk still runs
-every 24 hours.
+`ceil(N/100)` pages before this change. After, with `k` rows after the
+cursor, a walk costs `floor(k/100) + 1` pages: the anchor page plus one page
+per 100 new rows. Exactly 100 new rows therefore takes two pages, not one.
+One full walk still runs every 24 hours.
 
 | Rows | Before, read | Before, post | After, read | After, post |
 |---|---|---|---|---|
@@ -193,8 +186,9 @@ every 24 hours.
 | 1,000 | 10-20 | 30-40 | 1-2 | 3-4 |
 | 10,000 | 100-200 | 300-400 | 1-2 | 3-4 |
 
-The after column assumes at most 100 new rows between commands. The daily
-full walk costs `ceil(N/100)` pages and is not per command.
+The after column assumes fewer than 100 rows after the cursor, including the
+command's own; exactly 100 new rows adds one page per walk. The daily full
+walk costs `ceil(N/100)` pages and is not per command.
 
 Slack's `conversations.history` docs keep Tier 3, with a limit of 999
 messages per request, for internal apps, Marketplace-approved apps and
@@ -218,6 +212,9 @@ one receipt. Reopen and the 24-hour rule run a full walk with no
 `catching_up` state. With an unsettled row after the cursor, a late row
 appears between the cursor and it: the unsettled row's wait restarts and no
 receipt is returned early. Replicas at the same cursor reach the same chain
-after a full walk. A fake adapter counts 100, 1,000 and 10,000 rows at page
-size 100 for reads and posts and asserts the budget. A crash before commit
-reuses the anchor and chain. A cold replica still bootstraps from genesis.
+after a full walk. The same short list passed as a full walk diverges, while
+passed as a bounded range it asks for a full walk. A bounded read with
+`k = 99` and `k = 100` rows after the cursor takes one and two pages
+respectively. A fake adapter counts 100, 1,000 and 10,000 rows at page size
+100 for reads and posts and asserts the budget. A crash before commit reuses
+the anchor and chain. A cold replica still bootstraps from genesis.
