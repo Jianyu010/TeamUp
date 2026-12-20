@@ -82,21 +82,22 @@ def snapshot_database(
         staged_identity = None
         published = False
 
-        def cleanup_staging() -> None:
+        def cleanup_staging() -> bool:
             if staging is None or published:
-                return
+                return True
             try:
                 if not staging.exists():
-                    return
+                    return True
                 require_windows_private(staging, directory=False)
                 if (
                     staged_identity is not None
                     and private_identity(staging) != staged_identity
                 ):
-                    return
+                    return False
                 staging.unlink()
-            except (OSError, PrivatePathError) as exc:
-                exc.add_note("private_path_staging_retained")
+                return not staging.exists()
+            except (OSError, PrivatePathError):
+                return False
 
         try:
             require_windows_private(parent)
@@ -134,10 +135,11 @@ def snapshot_database(
                     raise PublishedUnconfirmed(
                         "destination published but could not be re-verified"
                     ) from exc
-            except BaseException:
+            except BaseException as exc:
                 if publish_file is not None:
                     publish_file.close()
-                cleanup_staging()
+                if not cleanup_staging():
+                    exc.add_note("private_path_staging_retained")
                 raise
             return
         except PrivatePathError as exc:

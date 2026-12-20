@@ -80,7 +80,13 @@ def restore_database(
                 )
         except PrivatePathError as exc:
             raise RestoreError(exc.category) from None
-        except (ValueError, sqlite3.Error) as exc:
+        except ValueError as exc:
+            if str(exc).startswith("private_path_"):
+                raise RestoreError(str(exc)) from None
+            raise RestoreError(
+                "snapshot failed SQLite validation. Choose a different backup"
+            ) from exc
+        except sqlite3.Error as exc:
             raise RestoreError(
                 "snapshot failed SQLite validation. Choose a different backup"
             ) from exc

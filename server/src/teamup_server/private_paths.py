@@ -469,10 +469,8 @@ if sys.platform == "win32":
         try:
             try:
                 _windows_private_handle(handle, directory=False)
-            except PrivatePathError as exc:
-                if exc.category == "private_path_type" and _windows_delete_pending(
-                    handle
-                ):
+            except PrivatePathError:
+                if _windows_delete_pending(handle):
                     return False
                 raise
             return True
@@ -496,13 +494,8 @@ if sys.platform == "win32":
                 sidecar = self._path.with_name(self._path.name + suffix)
                 if not sidecar.exists():
                     continue
-                try:
-                    if not _windows_sidecar_private(sidecar):
-                        continue
-                except PrivatePathError as exc:
-                    if exc.category == "private_path_type" and not sidecar.exists():
-                        continue
-                    raise
+                if not _windows_sidecar_private(sidecar):
+                    continue
             if private_identity(self._path) != self._identity:
                 raise PrivatePathError("private_path_identity_changed")
 

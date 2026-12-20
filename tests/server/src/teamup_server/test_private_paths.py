@@ -916,3 +916,202 @@ def test_close_drains_an_admitted_top_level_write(tmp_path):
     assert closed == [True]
     with closing(sqlite3.connect(Storage.path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM probe").fetchone() == (1,)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_snapshot_refuses_parent_or_staging_swap_at_publication(tmp_path):
+    from scripts.ops import snapshot_sqlite
+
+    def prepare(name):
+        root = create_private_directory(tmp_path / name)
+        source = root / "live.db"
+        with sqlite3.connect(source) as connection:
+            connection.execute("CREATE TABLE t(x)")
+        return root, source
+
+    root, source = prepare("parent-swap")
+    moved = tmp_path / "moved-parent"
+    destination = root / "snapshot.sqlite3"
+
+    def swap_parent():
+        os.rename(root, moved)
+
+    with pytest.raises(PermissionError):
+        snapshot_sqlite.snapshot_database(
+            source, destination, before_publish=swap_parent
+        )
+    assert root.is_dir() and not moved.exists()
+    assert not destination.exists()
+    assert not any(
+        child.name.startswith(".teamup-snapshot-") for child in root.iterdir()
+    )
+
+    root, source = prepare("staging-swap")
+    destination = root / "snapshot.sqlite3"
+    replacement = root / "replacement.tmp"
+    replacement.write_bytes(b"replacement")
+
+    def swap_staging():
+        for child in root.iterdir():
+            if child.name.startswith(".teamup-snapshot-"):
+                os.replace(replacement, child)
+
+    with pytest.raises(PermissionError):
+        snapshot_sqlite.snapshot_database(
+            source, destination, before_publish=swap_staging
+        )
+    assert not destination.exists()
+    assert replacement.read_bytes() == b"replacement"
+    assert not any(
+        child.name.startswith(".teamup-snapshot-") for child in root.iterdir()
+    )
+
+
+@pytest.mark.parametrize(
+    "failure", [None, PrivatePathError("private_path_acl_unavailable")]
+)
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_verify_treats_sidecar_deleted_after_open_as_absent(
+    tmp_path, monkeypatch, failure
+):
+    from teamup_server import private_paths
+    from teamup_server.private_paths import WindowsStorageGuard
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    database.write_bytes(b"database")
+    storage = WindowsStorageGuard().acquire(database, create=False)
+    try:
+        sidecar = private / "teamup.sqlite3-wal"
+        sidecar.write_bytes(b"wal")
+        real = private_paths._windows_private_handle
+        real_sidecar = private_paths._windows_sidecar_private
+        deleted = []
+        checking_sidecar = []
+
+        def wrapped_sidecar(path):
+            checking_sidecar.append(True)
+            try:
+                return real_sidecar(path)
+            finally:
+                checking_sidecar.pop()
+
+        def delete_after_open(handle, *, directory):
+            if checking_sidecar and not deleted:
+                # The sidecar check opens with delete sharing, so deletion can
+                # begin while this handle is open.
+                deleted.append(True)
+                sidecar.unlink()
+                if failure is not None:
+                    raise PrivatePathError(failure.category)
+                return real(handle, directory=directory)
+            return real(handle, directory=directory)
+
+        monkeypatch.setattr(
+            private_paths, "_windows_sidecar_private", wrapped_sidecar
+        )
+        monkeypatch.setattr(
+            private_paths, "_windows_private_handle", delete_after_open
+        )
+        storage.verify()
+        assert deleted == [True]
+        assert not sidecar.exists()
+    finally:
+        storage.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_restore_preserves_a_private_path_category(tmp_path, monkeypatch):
+    import hashlib
+
+    from teamup_server.private_paths import create_private_directory
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[4] / "scripts" / "ops")
+    )
+    import restore_backup
+
+    root = create_private_directory(tmp_path / "private")
+    source = root / "snapshot.sqlite3"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE t(x)")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    def refuse(*_args, **_kwargs):
+        raise ValueError("private_path_identity_changed")
+
+    monkeypatch.setattr(restore_backup, "snapshot_database", refuse)
+    with pytest.raises(restore_backup.RestoreError) as failure:
+        restore_backup.restore_database(
+            source, root / "restored.sqlite3", digest, 5
+        )
+    assert str(failure.value) == "private_path_identity_changed"
+    assert "sqlite validation" not in str(failure.value)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_maintenance_notice_verify_failure_before_commit_rolls_back(
+    tmp_path, monkeypatch
+):
+    import datetime
+
+    from teamup_server.maintenance_notices import (
+        MaintenanceNotices,
+        MaintenanceNoticesUnavailable,
+    )
+    from teamup_server.private_paths import WindowsGuardedStorage
+
+    private = create_private_directory(tmp_path / "private")
+    store = MaintenanceNotices(private / "teamup.sqlite3")
+    real = WindowsGuardedStorage.verify
+    calls = []
+
+    def flaky(self):
+        calls.append(True)
+        if len(calls) == 2:
+            raise PrivatePathError("private_path_acl_unsafe")
+        real(self)
+
+    monkeypatch.setattr(WindowsGuardedStorage, "verify", flaky)
+    now = datetime.datetime.now(datetime.UTC)
+    with pytest.raises(MaintenanceNoticesUnavailable):
+        store.announce(
+            "m1",
+            (now - datetime.timedelta(hours=1)).isoformat(),
+            (now + datetime.timedelta(hours=1)).isoformat(),
+            "planned window",
+        )
+    assert len(calls) == 2
+    assert store.current() is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_snapshot_reports_retained_staging_on_original_error(tmp_path, monkeypatch):
+    from teamup_server import private_paths
+
+    from scripts.ops import snapshot_sqlite
+
+    root = create_private_directory(tmp_path / "root")
+    source = root / "live.db"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE t(x)")
+    destination = root / "snapshot.sqlite3"
+    locked = []
+
+    def fail_publication(self, parent, name):
+        self.close()
+        locked.append(open(self.path, "rb"))  # noqa: SIM115
+        raise ValueError("publication refused")
+
+    monkeypatch.setattr(private_paths.WindowsPublishFile, "rename_into", fail_publication)
+    try:
+        with pytest.raises(ValueError) as failure:
+            snapshot_sqlite.snapshot_database(source, destination)
+        assert str(failure.value) == "publication refused"
+        assert getattr(failure.value, "__notes__", []) == [
+            "private_path_staging_retained"
+        ]
+        assert not destination.exists()
+    finally:
+        for handle in locked:
+            handle.close()
