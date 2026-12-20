@@ -52,7 +52,12 @@ board read separately from replicated state.
 
 One fold entry takes caller intent. After a complete read, derive a stable
 operation UUID from the provider channel scope, authenticated account,
-member key, kind and caller retry key. This works before genesis. Look up
+member key, kind, caller retry key and index n. Starting at zero, skip
+final rejections and stop at the first success or missing receipt. Choose
+n once per invocation. Bind a matching pending operation before refreshing
+history. Return that operation's result even if the refresh settles a
+rejection. Only a later explicit call can advance n and change intent after
+rejection. Never re-evaluate a rejected row. This works before genesis. Look up
 that actor's receipt **before** filling context. Compare kind and caller
 fields only. A match recovers the original receipt even after rebuilding
 the database. Changed intent returns `idempotency_conflict`. Wire replay
@@ -95,4 +100,8 @@ A late duplicate has no second effect.
 Test a crash before POST, a lost response followed by a rate limit, racing
 explicit retries, both copies landing, and database loss before and after
 visibility. Check one effect, the original receipt and the next actor write
-on both incremental and cold replicas.
+on both incremental and cold replicas. Test Native and fold retries after
+board acknowledgment, including a rebuilt replica, two rejections then one
+success, and replay after success. A rejected invocation posts once. A retry
+that settles an uncertain rejection posts nothing. Two later concurrent
+retries together post once at the next index.

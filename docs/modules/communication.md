@@ -76,7 +76,7 @@ Use `outcome_unknown` while delivery remains uncertain. Follow the
 
 Board publishing uses a bound `RoomBackend.publish_board` call with the same
 session checks and reservation as other writes. The provider Console rejects
-projection POSTs, so this method has no user entry yet. No agent IPC or MCP
+projection POSTs, so this method has no user entry yet ([#524](https://github.com/Jianyu010/TeamUp/issues/524)). No agent IPC or MCP
 command can publish the board.
 
 ### Private transport capability (#398)
