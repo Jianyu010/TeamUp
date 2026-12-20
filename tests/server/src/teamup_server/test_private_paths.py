@@ -290,3 +290,41 @@ def test_guard_blocks_replacement_until_close(tmp_path):
         core.close()
     os.rename(database, private / "moved.sqlite3")
     assert (private / "moved.sqlite3").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_closed_collaboration_refuses_new_operations(tmp_path):
+    from teamup_core import Collaboration, CollaborationError
+    from teamup_server.private_paths import WindowsStorageGuard
+
+    private = create_private_directory(tmp_path / "private")
+    core = Collaboration(private / "teamup.sqlite3", {}, storage_guard=WindowsStorageGuard())
+    core.close()
+    core.close()
+    with pytest.raises(CollaborationError) as failure, core._transaction():
+        pass
+    assert failure.value.code == "storage_closed"
+
+
+def test_constructor_releases_the_guard_when_verification_fails(tmp_path):
+    from teamup_core import Collaboration
+    from teamup_server.private_paths import PrivatePathError
+
+    closed = []
+
+    class Storage:
+        path = tmp_path / "teamup.sqlite3"
+
+        def verify(self):
+            raise PrivatePathError("private_path_acl_unavailable")
+
+        def close(self):
+            closed.append(True)
+
+    class Guard:
+        def acquire(self, path, *, create):
+            return Storage()
+
+    with pytest.raises(PrivatePathError):
+        Collaboration(Storage.path, {}, storage_guard=Guard())
+    assert closed == [True]

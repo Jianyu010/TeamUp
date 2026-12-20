@@ -126,9 +126,12 @@ def _compose(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         collaboration.start_liveness()
-        with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
-            async with gateway_lifespan(app):
-                yield
+        try:
+            with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
+                async with gateway_lifespan(app):
+                    yield
+        finally:
+            collaboration.close()
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
@@ -243,7 +246,14 @@ def main() -> None:
             parser.error("--db must point to the existing restored database")
         try:
             identities = _require_windows_database(args.db)
-            Collaboration(args.db, {}).rotate_server_generation()
+            core = Collaboration(
+                args.db, {},
+                storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
+            )
+            try:
+                core.rotate_server_generation()
+            finally:
+                core.close()
             _recheck_windows_identity(identities, args.db)
         except ValueError as exc:
             parser.error(str(exc))
@@ -265,10 +275,17 @@ def main() -> None:
             parser.error("--db must point to the existing restored database")
         try:
             identities = _require_windows_database(args.db)
-            summary = Collaboration(args.db, {}).reconcile_restored_database(
-                ledger_path=args.ledger,
-                require_ledger=True,
+            core = Collaboration(
+                args.db, {},
+                storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
             )
+            try:
+                summary = core.reconcile_restored_database(
+                    ledger_path=args.ledger,
+                    require_ledger=True,
+                )
+            finally:
+                core.close()
             _recheck_windows_identity(identities, args.db)
         except ValueError as exc:
             parser.error(str(exc))
@@ -280,7 +297,14 @@ def main() -> None:
         args = parser.parse_args(sys.argv[2:])
         try:
             identities = _require_windows_database(args.db)
-            account_cli.run(args, Collaboration(args.db, {}))
+            core = Collaboration(
+                args.db, {},
+                storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
+            )
+            try:
+                account_cli.run(args, core)
+            finally:
+                core.close()
             _recheck_windows_identity(identities, args.db)
         except ValueError as exc:
             parser.error(str(exc))

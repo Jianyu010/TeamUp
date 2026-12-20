@@ -2288,6 +2288,7 @@ class Collaboration:
         self._room_log_cursor = ""
         self._room_log_prune_due: datetime | None = None
         self._storage = None
+        self._storage_closed = False
         if storage_guard is not None:
             requested = Path(db_path)
             self._storage = storage_guard.acquire(
@@ -3336,15 +3337,26 @@ class Collaboration:
         connection.create_function("teamup_now_us", 0, lambda: _utc_micros(self._now_datetime()))
         _register_expiry_clock(connection)
 
-    def _connect(self) -> sqlite3.Connection:
-        if self._storage is not None:
+    def _verify_storage(self) -> None:
+        if self._storage is None:
+            return
+        try:
             self._storage.verify()
+        except BaseException:
+            storage, self._storage = self._storage, None
+            self._storage_closed = True
+            storage.close()
+            raise
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._storage_closed:
+            raise CollaborationError("storage_closed")
+        self._verify_storage()
         connection = sqlite3.connect(self._db_path, isolation_level=None)
         try:
+            self._verify_storage()
             self._configure(connection)
             connection.execute("PRAGMA foreign_keys = ON")
-            if self._storage is not None:
-                self._storage.verify()
         except BaseException:
             connection.close()
             raise
@@ -3352,12 +3364,15 @@ class Collaboration:
 
     def close(self) -> None:
         """Release the storage guard once; idempotent."""
+        self._storage_closed = True
         storage, self._storage = self._storage, None
         if storage is not None:
             storage.close()
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if self._storage_closed:
+            raise CollaborationError("storage_closed")
         if command := self._command_transaction.get():
             yield command.connection
             return
@@ -3371,8 +3386,8 @@ class Collaboration:
                 closing(self._connect()) as connection,
             ):
                 try:
-                    if write and self._storage is not None:
-                        self._storage.verify()
+                    if write:
+                        self._verify_storage()
                     connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     # The write lock serializes operations. Nested commands share this scope.
                     if write:
@@ -3383,8 +3398,8 @@ class Collaboration:
                     yield connection
                     if grouped:
                         end_room_change_group(connection)
-                    if write and self._storage is not None:
-                        self._storage.verify()
+                    if write:
+                        self._verify_storage()
                     connection.commit()
                 except BaseException:
                     connection.rollback()
