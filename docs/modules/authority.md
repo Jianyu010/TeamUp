@@ -56,18 +56,33 @@ still compares the full canonical payload. Without a key, identical intent
 reuses a pending operation. Otherwise generate a fresh UUID. Unkeyed retries
 cannot recover identity after database loss or completion.
 
+Normalize defaults and compare all arguments exactly except the fixed
+per-kind captures. These are membership revision for join, no fields for
+create, and acting membership ID for other commands. Remove and publish
+also capture leadership epoch. Task and message commands also capture the
+expected board version. Compare captured fields whenever the caller supplies
+them. Dropping any other optional field changes intent.
+
+For a pending operation, the same key and matching intent reuse the frozen
+wire without refilling context. Changed intent under that key returns
+`idempotency_conflict`. A different key or a different unkeyed intent returns
+`pending`. Retry the original intent to resolve it.
+
 Within the fold transaction, capture membership, board read and version,
 epoch and previous operation once. Preserve every caller-supplied version
 and epoch. Refuse an unread acknowledgment locally. Freeze the encoded wire
 in `fold_pending`, one operation per actor. Increment its attempt counter
 before dispatch. Serialize the decision against that counter so concurrent
 retries cannot both spend one absence observation. A definite first failure
-releases only the matching member and operation. Any earlier uncertainty
+releases only the matching member and operation. Only `not_sent`,
+`rate_limited` and `access_denied` from the POST itself qualify. A crash after
+incrementing the counter and every other failure count as uncertain. Any earlier uncertainty
 keeps it frozen even after a subsequent definite refusal.
 
 Never resend automatically. After an explicit retry, allow the identical
-wire only when a fresh complete walk after at least `settle` since the last
-attempt still shows absence. Restart the monotonic wait on reopen for
+wire only when a complete walk **started** at least `settle` after the
+last attempt and still shows absence. A shared walk started earlier cannot
+authorize a retry. Restart the monotonic wait on reopen for
 any outstanding attempt. A visible non-final match prevents reposting.
 Finalization clears pending by member and operation ID even if a rebuild
 captured different context. The earliest applied row owns the receipt.

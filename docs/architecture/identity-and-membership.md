@@ -234,6 +234,13 @@ genesis blocks both reads and writes here. The fold database alone maps the
 channel to the winning genesis room ID. Even a losing creator sees that ID.
 A fold room must never fall back to ordinary group sends.
 
+The adapter's evidence alone selects the mode before reading history.
+Without proof, an ordinary group treats even a valid genesis envelope as
+chat. Ordinary sends still work and other fold commands are unsupported.
+With proof, sends use only the fold path even before genesis. Once this
+reader's fold database holds a genesis, losing proof blocks writes with
+`unsupported_capability` and never restores ordinary sending.
+
 Only the adapter can attest single-workspace scope, unique order, complete
 history, disabled editing and admin-only deletion. Missing proof blocks every
 fold write, including creation and joining, with `unsupported_capability`.
@@ -253,6 +260,10 @@ rows carry `user`, match the bot's `auth.test` user ID and retain it after
 reinstall. Verify external sharing detection, workspace attribution, deletion
 restrictions and whether bots can edit or delete their own rows despite
 workspace policy. No reliable deletion proof or reinstall continuity is assumed.
+
+Test unknown proof with a genesis envelope in ordinary chat, loss of proof
+after genesis with zero POSTs, two users posting through one app, and equal
+replica digests under different local credential policies.
 
 ### Time
 
