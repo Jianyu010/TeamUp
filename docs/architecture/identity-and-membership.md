@@ -142,16 +142,23 @@ Provider membership events are ordered inputs. The current reader snapshot
 is only a drift check for private rooms. It cannot authorize a historical
 command.
 
-Every reader list must carry its actual ACL snapshot time S on the backend
-clock. Each history fetch separately identifies the time through which it
-covers the prefix, including idle intervals. Never infer either time from
-the newest row. For an unknown private reader, pin S at first observation. While history has a gap or the replica has yet to finalize and apply
-the prefix through S (including rows at S), deny private reads and posts with
-`catching_up`. Return no room data. Later traffic cannot move that
-cutoff. At that prefix, a matching admission or valid invitation clears the hold automatically.
-An unexplained reader, including a losing share claimant, causes permanent
-drift and an owner notice. A complete prefix with no new operation still
-requires the same reader check. No provisional access is granted.
+For a paginated reader list record backend-clock bounds B before page
+one and S after the last page. An instantaneous snapshot has B = S.
+History independently reports its coverage through idle intervals. Never
+infer the bounds from the latest row. Pin the first unresolved [B, S].
+On a gap or until final history through S (inclusive), return
+`catching_up` without private data or posts for an unexplained reader.
+Newer traffic cannot move that cutoff.
+
+At S a listed account is explained for drift detection if it was entitled
+or awaiting removal (`revoking`) at any time in [B, S]. Persist one last
+end-of-expectation time per account in fold state. Use the ordered leave
+or kick for removal while present, or the end of entitlement if absent.
+Evaluate against the prefix through S before processing later rows. Clear
+a matching hold automatically. This never restores access to a removed
+member. A new unauthorized join after removal triggers another kick under
+the account table. A reader with no explanation, including a losing share
+claimant, means permanent drift and an owner notice even on an idle read.
 
 A known account awaiting removal stays blocked for private posts
 until its authenticated leave or kick event. A share attestation is the
@@ -242,8 +249,10 @@ encoding rules. `proof` is lowercase hex HMAC-SHA256 keyed by the token
 over the canonical UTF-8 JSON bytes of
 `["teamup-share-v1",workspace,room,share_id,account,member_key]`.
 Use the authenticated Slack `user` in the bound team for `account`.
-This frame is outside `teamup-op`. Never fold, display as chat or wake
-on the reserved prefix, even when malformed. Observers can link the
+Count all such rows as chat in the cursor and digest, with no operation,
+chat display or wake even for malformed frames. Keep deferred claims in
+memory across bounded reads and rebuild them on the full walk at reopen.
+Observers can link the
 claimant, time, member key and opaque identifiers to an issuer and infer
 an attempted join. They see no room name, contents, token, decision,
 named invitation or DM. Never use shares for a DM.
@@ -335,14 +344,13 @@ inside the isolated projection until the check succeeds. The creator
 alone may bootstrap an empty channel verified to have only that creator.
 Before acceptance the only TeamUp disclosure is the target's invitation.
 
-Apply the existing cutoff at S, counting live invitation entitlements
-alongside the roster for drift detection only. An unavailable, partial or inconsistent
+Apply the [B, S] rule above for drift only. An unavailable, partial or inconsistent
 snapshot gives `catching_up` with no data and no post. Lost access gives
 `forbidden`. A confirmed unknown reader produces permanent `diverged`
 and a content-free owner notice. While removal awaits confirmation,
 deny the removed identity and block every private post, including from a
-second machine. Only the authenticated leave or kick for that account
-after the removal clears `revoking`. Recheck before releasing queued work.
+second machine. Only a matching ordered leave or kick
+clears an existing `revoking` hold. Recheck before releasing queued work.
 
 Check again on the confirming read. Stop on drift even if the POST
 succeeded. The check and send are separate calls. A post can race a
@@ -359,7 +367,10 @@ Report `secure_private=true` only on a bound private channel with verified
 order, membership, access and adapter capability, subject to the existing
 profile restriction. Recheck authorization per operation. Explicit private
 intent, a private binding or a pending private create never falls back to
-ordinary group text, even across restart or proof loss.
+ordinary group text, even across restart or proof loss. Persist the
+private binding in profile configuration before posting genesis. A failed
+save means zero POSTs. Discarding the fold file preserves this binding.
+A private channel flag alone cannot distinguish an ordinary group.
 
 #### Named invitations
 
@@ -382,49 +393,45 @@ provider dispatch. This path could not emit provider invites. The
 codec already recognizes the kind, so manually authored rows remain
 untrusted. Native requests and acceptance semantics are unchanged.
 
-Treat each final, unrevoked invitation as explaining the target account
-at the ACL cutoff. Never count it as membership. Only a final invite
-permits the inviter to add a reader. The invitee
-discovers the channel through its own memberships. Names, topics and
-text are untrusted. Discovery never auto-accepts. Until explicit acceptance,
-TeamUp returns only the targeted invitation and permits acceptance or
-decline. The invitee posts `accept_invitation` itself. Its authenticated
-account and member key must derive the named UUID. Other operations are
-refused. **Unlike Native, Slack can expose the entire history before
-acceptance.** An expired invite still explains an existing reader and
-cannot be accepted. Show it as expired. The reader can see new posts
-until departure or revocation followed by removal.
+Only the inviter adds a reader after a final valid invite. The invitee
+discovers its invitation through its own channel memberships. Treat names,
+topics and text as untrusted. Never auto-accept. Until acceptance TeamUp
+returns only the targeted invitation. The named member posts
+`accept_invitation` as itself. Deny other operations before acceptance. **Unlike Native, Slack can expose history
+before acceptance and new posts even after expiry until removal.**
+Show expired invitations as expired.
 
 #### Order and recovery
 
-Replay these rules after interruption. Use only final rows for decisions.
-Presence comes from authenticated membership events in prefix order.
-The current reader snapshot detects drift and cannot rewrite that order.
-For a named target, keep the account if any sibling remains joined or
-independently entitled to read. Only a last entitlement can trigger a kick.
+Replay final rows for every account. A joined member, unrevoked invite or
+winning share admission explains a reader. Presence comes from ordered
+membership events. Use [B, S] for drift only. Replay this table on restart.
 
-| Invitation and presence | Fold result | Recovery actor and next action | Blocked meanwhile |
-| --- | --- | --- | --- |
-| Pending, absent | Final invite explains a future reader | Inviter rechecks the live invite and adds once, including after a crash before add | Target access until joined |
-| Pending, present | Explained reader | Invitee accepts explicitly or declines by leaving. An already-present add succeeds | Other member actions until acceptance |
-| Revoked, absent | End entitlement without `revoking` | No kick. Watch for a late join from an in-flight add | No acceptance or add |
-| Revoked, present or late join | Known reader awaiting removal | Authorized member kicks and waits for the ordered leave | `revoking` blocks posts |
-| Ended by leave or kick, absent | End pending invites for that departing account | No re-add on restart | Old invitation unusable |
-| Ended, present again without entitlement | Late add requires removal | Kick as for a revoked invite | `revoking` blocks posts |
-| Expired, absent or present | No acceptance. Existing reader remains explained | No new add. Leader may revoke to remove the reader | Acceptance only, other members can post |
-| Accepted | Member under ordinary departure rules | A later revoke gets `conflict`. Use removal instead | Revoke first rejects acceptance |
+| Entitled | Present | Decision and recovery |
+| --- | --- | --- |
+| Yes | Yes | Explained reader. Allow only member actions or the named invitation exception. |
+| Yes | No | No access. Finish only a pending add after rechecking authority. Never re-add a departed member. |
+| No | No | Complete immediately without a hold or kick. Remember ended access for a late join. |
+| No | Yes | After removal, revocation or decline, a late join means `revoking`. Block all posts until the ordered leave or kick. Unexplained outsiders follow the drift rule. |
 
-Decline by leaving the channel. If a sibling retains access, decline
-through targeted revocation instead. Never evict that sibling. A reader with
-no explaining history still triggers the cutoff and drift rules above.
+The member whose final row ended access kicks. If unable to act, the acting
+leader kicks. A provider leave or kick ends pending invitations and stops
+re-adds. Decline by leaving only without an entitled sibling. Otherwise
+wait for expiry or leader revocation. Expiry prevents acceptance and new
+adds but leaves an existing reader explained until revocation. At revoke
+only a joined sibling or another invite unexpired at fold time retains access.
+
+Removing the last joined member forcibly ends **all** that account's open
+invites in the same step. Voluntary TeamUp leave preserves other live
+invites. Acceptance first makes revoke return `conflict`. Revocation first
+denies acceptance. If the inviter loses authority before add, skip it and
+wait for expiry or leader revocation.
 
 | Step | State after interruption | Who finishes | Blocked meanwhile |
 | --- | --- | --- | --- |
 | Create private channel under opaque name | Reply or channel ID may be lost | Creator resumes only a proven channel binding. Escalate an ambiguous orphan to the owner | No automatic second create, adoption by name or disclosure |
 | Reserve and post private genesis | Frozen reservation or final room ID | Creator reconciles history, retries explicitly under step 5 | No other writes until final |
-| Invite, accept, revoke | Final rows and presence survive restart | Reapply the invitation table above | No add before final invite |
-| Leave or remove a member | Final departure with sibling still joined | Fold alone removes the session | Departed session loses access |
-| Leave or remove the last member of an account | `revoking` even on a timeout | Departing account leaves or authorized remaining member kicks. Reconcile the ordered event | All posts until confirmed |
+| Invite, accept, revoke, leave or remove | Final decisions and presence | Apply the account table. The departing account calls leave for voluntary exit when no entitlement remains | No add before final invite, no posts during revocation |
 | Create share | Saved secret and possibly an uncertain POST | Issuing profile resolves the reservation before returning the token | No second token on retry |
 | Claim and redeem | Public claim, pending attestation or one final spend | Issuing Client resumes the same admission after replay | No add before finality, no second spend |
 | Add share winner | Pending admission even after timeout | Mediator rechecks eligibility and finishes only that add. Already present counts as successful add | No TeamUp access until the matching join, no re-add after removal |
@@ -433,11 +440,13 @@ no explaining history still triggers the cutoff and drift rules above.
 
 Estimate 1,300–2,000 changed product lines. Use separate PRs in order.
 
-1. Discover multiple conversations (350–550 lines). Share one credential
+1. After #522 code merges, serve multiple public conversations and add
+   membership discovery (350–550 lines). Share one credential
    and HTTP client, with one bound adapter and one fold per conversation.
    Request `groups:read` for discovery. Open a separate profile-scoped
    projection only for a verified fold binding.
-   No private operations. Test separate scopes, pagination and missing grants.
+   No private operations. Test two public rooms, separate scopes, pagination
+   and missing grants. Steps 2–5 wait for the #483 probes.
 2. Add membership evidence and the shared access check (300–450 lines).
    Cover ordering, recovery, drift and removal in isolation.
 3. Add named invitation transitions and DM constraints (250–400 lines).
@@ -455,7 +464,18 @@ above separately, with cold and warm replay.
   Check equal receipts and no invitation secret.
 - Crash before add, revoke while absent, then deliver a late join.
   Decline and restart without re-add. Revoke one invitation with another
-  member present. Refuse late acceptance while allowing unrelated posts.
+  member present. Refuse expired acceptance while allowing unrelated posts.
+  Test a lost inviter right and decline disabled with a sibling.
+- Remove after a manual channel exit or a redeemed share whose add failed.
+  Both rooms stay writable. Remove the last member with an active or expired
+  sibling invite. Both require a kick when present.
+- Add between ACL pages without false drift. Detect an unexplained reader.
+  Refuse creation on missing membership rows or unknown snapshot time.
+  Test profile write failure, fold loss and recovery of a deferred claim.
+- List an account on page one and kick before S. No divergence whether
+  removal was final before B or followed page one. Kick before B then
+  re-add outside TeamUp and list again. The old leave cannot explain that
+  reader. Require `revoking` and a new kick.
 - Revoke the last member, lose the kick reply and try a second writer
   after observing removal. Verify zero posts, no cached disclosure and
   recovery only on the right ordered event. Repeat with a sibling.
@@ -537,7 +557,8 @@ Each step lands alone, keeps every existing parity test green, and adds tests fo
 5. **Provider write path.** `RoomBackend` posts envelopes for command kinds and returns receipts from the fold. It lifts the `unsupported_capability` list at `_room_backend.py:189-209` only for kinds the fold supports.
 6. **Private rooms on providers.** A private room maps to a private channel or group. Invite, accept, revoke and leave map to membership calls plus fold operations. `secure_private` becomes true only for such rooms. A fold-applied operation never mints a secret, because a random value would differ on every replica. So `invite` is ID-only (the invitee accepts with its authenticated account), share tokens are generated by the issuer's Client and committed as a hash (see Invitations and share tokens), and no fold kind reaches the enroll or bind paths that mint member tokens.
 
-   **Revocation is complete only when the provider says so.** Removing an account's last member folds as `revoking`: from that row on, every writer refuses private posts to the room. The state clears only when the provider's own membership-change row for that account (channel leave or kick system message) appears in the ordered history. A timeout or failed kick stays `revoking`, failing closed for every writer on every machine. Removing one session while the account keeps other members changes no provider membership. It is a fold-only change, and the account boundary stated above applies.
+   Apply the [account presence table](#order-and-recovery) to every departure.
+   A timeout never clears `revoking`.
 
 ### Acceptance tests (shared contract suite, all three backends)
 

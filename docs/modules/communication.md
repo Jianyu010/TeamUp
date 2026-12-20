@@ -98,7 +98,7 @@ The table selects scopes for private channels.
 | `kick_reader(channel, user)` | [conversations.kick](https://docs.slack.dev/reference/methods/conversations.kick/), `groups:write` | Another authorized member removes one account. Self-kick is refused. |
 | `leave_channel(channel)` | [conversations.leave](https://docs.slack.dev/reference/methods/conversations.leave/), `groups:write` | The caller leaves. Even a successful `not_in_channel` reply cannot clear `revoking`. |
 | `private_memberships(cursor)` | [users.conversations](https://docs.slack.dev/reference/methods/users.conversations/), `types=private_channel`, `groups:read` | Page the bound account's own memberships. Failure cannot establish that there are no invitations. |
-| `reader_snapshot(channel)` | [conversations.info](https://docs.slack.dev/reference/methods/conversations.info/) and every page of [conversations.members](https://docs.slack.dev/reference/methods/conversations.members/), `groups:read` | Return private mode, workspace, complete reader IDs and snapshot time S. Missing proof or a partial page means unavailable. |
+| `reader_snapshot(channel)` | [conversations.info](https://docs.slack.dev/reference/methods/conversations.info/) and every page of [conversations.members](https://docs.slack.dev/reference/methods/conversations.members/), `groups:read` | Return private mode, workspace, complete reader IDs and bounds B and S. Missing proof or a partial page means unavailable. |
 | `read_changes(cursor)` | [conversations.history](https://docs.slack.dev/reference/methods/conversations.history/), `groups:history` | Merge ordered operations with [group_join](https://docs.slack.dev/reference/events/message/group_join/) and [group_leave](https://docs.slack.dev/reference/events/message/group_leave/) system rows. A gap cannot certify absence. |
 | `send_message(envelope)` | [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/), `chat:write` | Use the existing reservation and POST failure rules. The only other frame is a public share claim in a different bound channel, using `chat:write` and `channels:history` there. |
 
@@ -126,15 +126,32 @@ and [leave](https://docs.slack.dev/reference/events/member_left_channel/)
 notifications (`groups:read`) may prompt a refresh. Delivery order cannot
 substitute for replayable history.
 
-**Evidence still missing.** Verify that the relevant bots can manage each
-other, that history includes every join, kick and leave in the same total
-order on every reader, and that pagination yields one coherent roster at
-a known S. [Slack describes join and leave messages](https://slack.com/intl/en-gb/help/articles/115002695043-Manage-join-and-leave-messages-) but does not establish full replay after deactivation.
-Probe adds across apps first under #483. Unknown support for adding another
-app's bot refuses private capability. Bot-to-bot messaging is unproven and
-unnecessary. Real Slack private operations stay disabled. Feishu lacks
-verified order. Only the isolated
-test adapter may supply this evidence.
+Require two independent pieces of adapter evidence before private creation
+or binding. Both start unknown. Unknown or false means
+`private_transport_unavailable` before any create or private operation.
+
+- `membership_rows` requires replayable, ordered joins, kicks and leaves
+  for every reader. [Slack display settings](https://slack.com/intl/en-gb/help/articles/115002695043-Manage-join-and-leave-messages-)
+  describe visible private-channel messages and exceptions such as
+  deactivation. They cannot certify API history. If a transition is
+  suppressed or unavailable, refuse capability. Never infer removal from
+  silence.
+- `snapshot_time` requires conservative backend-clock bounds covering
+  all membership pages. The [members response](https://docs.slack.dev/reference/methods/conversations.members/)
+  documents IDs and a cursor. For #483 probe a server `Date` from a call
+  before the first page for B and the last page response for S. Round B
+  down to seconds and subtract a verified maximum clock offset. Round S
+  up and add that margin. The [fold](../architecture/identity-and-membership.md#private-provider-flows-step-6)
+  waits for final history through S. Rounding can delay detection of an
+  out-of-band re-add until the next check. Neither clock agreement nor
+  complete pagination is established. Refuse if either is unproven.
+  The simulator controls both bounds and changes between pages.
+
+Probe cross-app bot adds first under #483. Unknown ability to add another
+app's bot also refuses private capability. Bot-to-bot messaging is
+unproven and unnecessary. Real Slack private operations stay disabled.
+Feishu lacks verified order. Only the isolated test adapter supplies
+private evidence.
 
 ### Private transport capability (#398)
 
