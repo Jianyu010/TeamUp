@@ -55,10 +55,12 @@ This section states only how backup, restore and migration fit that policy.
   until archive migration is supported. Put this check in the release notes.
 
 - **Publication.** Stage a private temporary file in the destination
-  directory, verify it, then publish with a same-volume `os.rename` (never
-  `os.replace`). An existing name, including a reparse point, is a conflict.
-  A failed check or capture leaves the originals intact and no partial
-  destination.
+  directory, verify it, then publish with a verified-handle, same-volume
+  rename that never replaces an existing name. An existing name, including a
+  reparse point, is a conflict. Recheck identity after reacquisition; if the
+  destination cannot be re-verified, report a published-but-unconfirmed
+  outcome. A failed check or capture leaves the originals intact and no
+  partial destination.
 - **Scope.** Snapshot, restore and the Native migration cell use the shared
   check. POSIX directory FDs and `os.link` stay POSIX-only; Windows uses the
   publish path above. The Linux receiver, scheduled off-host backups and the

@@ -130,22 +130,44 @@ parent.
 For Windows solo setup, `serve` and `accounts create` may initialize a missing
 database only under a verified private root. Other account commands,
 `rotate-sync-generation` and `reconcile-restore` require an initialized TeamUp
-database. An existing empty or incomplete file is refused and preserved for
-inspection, with recovery documented to a fresh path; a missing prior
-deployment is never silently initialized. Initialization state is decided
+database. A missing prior deployment is never silently initialized. A
+one-use first-setup marker is written only on a freshly provisioned root.
+Restore consumes the marker durably before it publishes; `serve` and
+`accounts create` consume any leftover marker before opening an existing
+database; if the marker cannot be consumed, refuse. Test: provision, copy a
+database in, start, stop, remove the database, start again; it must refuse.
+
+An existing empty or incomplete file is refused and preserved for inspection,
+with recovery documented to a fresh path. Initialization state is decided
 through SQLite under the guard after sidecars are verified, so normal WAL
 recovery applies; `immutable=1` is never used. Older supported schema versions
-count as initialized and still upgrade; fold databases are refused. If the main
-file looks empty but a `-wal` file exists and cannot be recovered, a separate
-category refuses and both files stay together.
+count as initialized and still upgrade; fold databases are refused. A
+zero-length existing main is refused before any SQLite open, whether or not a
+WAL exists. A nonempty WAL whose recovery cannot be verified yields
+`database_uninitialized_with_wal`; both files stay together. A normal SQLite
+open can silently delete a damaged WAL and start without the newer commits, so
+startup verifies the main and WAL bytes on refusal and refuses when it cannot
+prove recovery.
+
+The offline migration checker requires a cleanly stopped database. It refuses
+a missing or zero-length main before any SQLite open. With a nonempty WAL it
+either verifies recovery on a protected disposable copy or returns an explicit
+inconclusive result (exit 2) without opening the originals; it never reports
+safe from uncertain sidecar state and never deletes a sidecar. Seeing a
+schema alone cannot prove the absence of archive paths, so the checker also
+covers the case where the archive path is only in a valid WAL.
 
 Publication holds the verified staging identity and destination parent through
-a no-overwrite rename; the source read and the separate maintenance-notice
-store use their own guards. POSIX remains unchanged.
+a no-overwrite rename, rechecks identity after reacquisition, cleans up a
+failed staging object, and reports a published-but-unconfirmed outcome when
+the destination cannot be re-verified. The source read and the separate
+maintenance-notice store use their own guards. POSIX remains unchanged.
 
 Tests: exclusive creation and reuse; parent-directory change; simultaneous
 Server and `accounts` access; snapshot/restore to fresh destinations; sidecar
-creation, cleanup and recovery; crash after the first schema commit but before
-checkpoint; empty main plus unrecoverable WAL; refusal before mutation when
+creation, cleanup and recovery; pre-commit crash with refusal and byte
+preservation; crash after the first schema commit but before checkpoint; empty
+main plus unrecoverable WAL; archive path only in a valid WAL; marker
+consumption and missing-database restart; refusal before mutation when
 stability is unavailable. Record the filesystem, Windows build, Python and the
 owner-only threat model.
