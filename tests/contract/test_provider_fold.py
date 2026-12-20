@@ -1736,3 +1736,46 @@ def test_missing_anchor_with_a_missing_row_diverges_and_persists(tmp_path):
         replica(tmp_path).read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
         == "diverged"
     )
+
+
+def test_crash_before_commit_on_a_bounded_read(tmp_path, monkeypatch):
+    from teamup_client.fold import Fold
+
+    f, h, _mid = start(tmp_path)
+    commit(f, h)
+    anchor = f.anchor()
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    calls = 0
+    original = Fold._save
+
+    def fail_once(self, db, state, expected):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("crash")
+        return original(db, state, expected)
+
+    monkeypatch.setattr(Fold, "_save", fail_once)
+    with pytest.raises(RuntimeError):
+        f.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        )
+    reopened = replica(tmp_path)
+    assert reopened.anchor() == anchor
+    for _ in range(2):
+        reopened.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        )
+    cold = replica(tmp_path / "cold")
+    commit(cold, h)
+    assert snapshot(reopened) == snapshot(cold)

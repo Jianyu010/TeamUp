@@ -61,8 +61,18 @@ class Simulated:
             rows = self.history[::-1]
             if self.unordered:
                 rows.reverse()
+            latest = request.url.params.get("latest")
+            if latest is not None:
+                rows = [row for row in rows if float(row["ts"]) <= float(latest)]
+            limit = int(request.url.params.get("limit", "100"))
+            page = rows[:limit]
             return httpx.Response(
-                200, json={"ok": True, "messages": rows, "has_more": False}
+                200,
+                json={
+                    "ok": True,
+                    "messages": page,
+                    "has_more": len(rows) > len(page),
+                },
             )
         assert method == "chat.postMessage"
         body = json.loads(request.content)
@@ -928,7 +938,18 @@ def test_concurrent_board_writes_have_one_winner(tmp_path):
     asyncio.run(scenario())
 
 
-def test_bounded_absence_and_post_budget_over_100_rows(tmp_path):
+def test_bounded_absence_and_post_budget_over_100_rows(tmp_path, monkeypatch):
+    from teamup_client.fold import Fold
+
+    full = []
+    original = Fold.refresh
+
+    def record(self, *args, **kwargs):
+        full.append(kwargs.get("full", True))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Fold, "refresh", record)
+
     async def scenario():
         api = Simulated()
         for n in range(150):
@@ -940,11 +961,18 @@ def test_bounded_absence_and_post_budget_over_100_rows(tmp_path):
             await ack(server, room, "b")
             posts = len(api.posts)
             api.walks = 0
-            api.failure = "lost"
+            full.clear()
+            api.failure = "outcome_unknown"
+            with pytest.raises(ClientError) as lost:
+                await message(server, room, who="b")
+            assert lost.value.code == "outcome_unknown"
+            assert api.walks == 2
+            assert len(api.posts) == posts + 1
             sent = await message(server, room, who="b")
-            assert 3 <= api.walks <= 4
-            assert len(api.posts) == posts + 1
+            assert api.walks == 5
+            assert len(api.posts) == posts + 2
             assert await message(server, room, who="b") == sent
-            assert len(api.posts) == posts + 1
+            assert len(api.posts) == posts + 2
+            assert full and not any(full)
 
     asyncio.run(scenario())
