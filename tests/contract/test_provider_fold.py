@@ -171,9 +171,11 @@ def test_handoff_reason_persists_and_old_receipts_load(tmp_path):
 
 
 def _native_handoff_refusal(tmp_path, reason):
+    from datetime import timedelta
+
     tmp_path.mkdir(parents=True, exist_ok=True)
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-    db = Collaboration(tmp_path / "native.db", {}, clock=lambda: now)
+    now = [datetime(2026, 1, 1, tzinfo=UTC)]
+    db = Collaboration(tmp_path / "native.db", {}, clock=lambda: now[0])
     password = secrets.token_urlsafe(32)
     db.create_account("alice", password)
     alice = db.login("alice", password)["access_token"]
@@ -202,7 +204,7 @@ def _native_handoff_refusal(tmp_path, reason):
             "member_id": str(uuid4()),
             "membership_id": "0" * 32,
         }
-    else:
+    elif reason == "successor_unavailable":
         call = {
             "leadership_epoch": 1,
             "mode": "choose",
@@ -211,6 +213,17 @@ def _native_handoff_refusal(tmp_path, reason):
                 "membership_id"
             ],
         }
+    else:
+        pending = db.handoff_room_leadership(leader, room, 1, "defer", leave=True)
+        if reason == "defer_pending":
+            call = {
+                "leadership_epoch": pending["leadership_epoch"],
+                "mode": "defer",
+                "leave": False,
+            }
+        else:
+            now[0] += timedelta(seconds=121)
+            call = {"leadership_epoch": pending["leadership_epoch"], "mode": "auto"}
     with pytest.raises(CollaborationError) as failure:
         db.handoff_room_leadership(leader, room, **call)
     return failure.value.code, failure.value.reason
@@ -235,13 +248,33 @@ def _fold_handoff_refusal(tmp_path, reason):
             mode="choose", target_member_id=str(uuid4()),
             target_membership_id="0" * 32,
         )
-    else:
+    elif reason == "successor_unavailable":
         bad = op(
             3, "handoff_leadership", membership_id=mid, leadership_epoch=1,
             mode="choose", target_member_id=f.member_id("B", "two"),
             target_membership_id=target_membership,
         )
-    h.append(row(3, bad, seconds=2))
+    else:
+        deferred = op(
+            3, "handoff_leadership", membership_id=mid,
+            leadership_epoch=1, mode="defer", leave=True,
+        )
+        h.append(row(3, deferred, seconds=2))
+        commit(f, h)
+        if reason == "defer_pending":
+            bad = op(
+                4, "handoff_leadership", membership_id=mid,
+                leadership_epoch=2, mode="defer", leave=False,
+            )
+            h.append(row(4, bad, seconds=3))
+        else:
+            bad = op(
+                4, "handoff_leadership", membership_id=mid,
+                leadership_epoch=2, mode="auto",
+            )
+            h.append(row(4, bad, seconds=123))
+    if reason in {"stale_epoch", "not_a_member", "successor_unavailable"}:
+        h.append(row(3, bad, seconds=2))
     commit(f, h)
     receipt = f.prepare(bad, snapshot_us=SNAPSHOT, readers={"A"})
     replay(tmp_path, f, h)
@@ -249,7 +282,14 @@ def _fold_handoff_refusal(tmp_path, reason):
 
 
 @pytest.mark.parametrize(
-    "reason", ["stale_epoch", "not_a_member", "successor_unavailable"]
+    "reason",
+    [
+        "stale_epoch",
+        "not_a_member",
+        "successor_unavailable",
+        "defer_pending",
+        "deadline_expired",
+    ],
 )
 def test_native_and_fold_handoff_refusal_reasons_match(tmp_path, reason):
     native = _native_handoff_refusal(tmp_path / "native", reason)
