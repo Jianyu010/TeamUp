@@ -1763,7 +1763,7 @@ class Handler(BaseHTTPRequestHandler):
             sqlite3.Error,
             concurrent.futures.CancelledError,
         ):
-            self._json(503, {"state": "unavailable"})
+            self._json(503, {"state": "outcome_unknown" if provider_post else "unavailable"})
         else:
             status = (
                 {

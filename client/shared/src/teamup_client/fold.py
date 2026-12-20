@@ -307,7 +307,7 @@ class Fold:
             return {"room_id": state.room, **context["board"]}
 
     def view_board(self, key, *, local=False):
-        """Only workspace metadata may use the last settled prefix during sync."""
+        """Use the applied prefix for workspace metadata and confirmed publishes."""
         with write_transaction(self._path) as db:
             state = self._load(db)
             if state.private:

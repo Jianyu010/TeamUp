@@ -1,6 +1,7 @@
 """The loopback Console uses the real public room path over isolated Slack HTTP."""
 
 import asyncio
+import sqlite3
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -174,7 +175,7 @@ def test_pending_and_size(tmp_path):
     asyncio.run(scenario())
 
 
-def test_timeout_after_dispatch_is_unknown(tmp_path, monkeypatch):
+def test_timeout_after_dispatch_is_unknown(tmp_path):
     async def scenario():
         api = Simulated()
         async with backend(tmp_path, api) as server, console(server) as client:
@@ -186,11 +187,10 @@ def test_timeout_after_dispatch_is_unknown(tmp_path, monkeypatch):
                 response = await http(request)
                 if request.url.path.endswith("chat.postMessage"):
                     posted.set()
-                    await asyncio.Event().wait()
+                    raise TimeoutError("after dispatch")
                 return response
 
             api.http = slow
-            monkeypatch.setattr(_console, "PROVIDER_BOARD_SECONDS", 1)
             result = await client.post(BOARD, params=params, json=DRAFT)
             assert posted.is_set() and result.json() == {"state": "outcome_unknown"}
             assert (await client.get(BOARD, params=params)).json()["board"][
@@ -227,5 +227,39 @@ def test_secondary_board_and_lost_proof(tmp_path):
             assert [room["id"] for room in workspace["rooms"]] == [first]
             assert not workspace["directory_available"]
             assert len(primary.posts) == 1 and len(extra.posts) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "failure", [None, sqlite3.OperationalError, OSError, ValueError]
+)
+def test_publish_confirmation_with_later_traffic_or_local_failure(tmp_path, failure):
+    async def scenario():
+        api = Simulated()
+        async with backend(tmp_path, api) as server, console(server) as client:
+            params = await selection(client, await create(server))
+            original = api.http
+            confirmations = 0
+
+            async def during_confirmation(request):
+                nonlocal confirmations
+                if request.method == "GET" and len(api.posts) == 2:
+                    confirmations += 1
+                    if failure:
+                        raise failure("local failure")
+                    if confirmations == 2:
+                        api.add("later ordinary chat")
+                return await original(request)
+
+            api.http = during_confirmation
+            result = await client.post(BOARD, params=params, json=DRAFT)
+            assert len(api.posts) == 2
+            if failure:
+                assert result.json() == {"state": "outcome_unknown"}
+                return
+            assert confirmations == 2 and server.public.fold.unsettled()
+            assert result.json()["state"] == "ready"
+            assert result.json()["board"]["version"] == 2
 
     asyncio.run(scenario())

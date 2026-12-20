@@ -78,7 +78,12 @@ function element(tag = "div", id = "", {linked = true} = {}) {
     getBoundingClientRect() { return {top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0}; },
     scrollIntoView() {},
     focus() {},
-    reset() {},
+    reset() {
+      if (id === "board-form") {
+        document.getElementById("board-rules-input").value = "";
+        document.getElementById("board-protocol-input").value = "";
+      }
+    },
     toggleAttribute(name, on) { if (on) this.setAttribute(name, ""); else this.removeAttribute(name); },
     blur() {},
     animate() { return {finished: Promise.resolve(), cancel() {}}; },
@@ -134,9 +139,11 @@ function installDom() {
   };
   globalThis.document = document;
   globalThis.location = location;
+  const keydown = [];
   globalThis.window = {
     location,
-    addEventListener() {},
+    addEventListener(type, callback) { if (type === "keydown") keydown.push(callback); },
+    escape() { for (const f of keydown) f({key: "Escape", preventDefault() {}}); },
     removeEventListener() {},
     confirm: () => true,
     innerWidth: 1280,
@@ -422,3 +429,72 @@ test("provider boards refresh on open and version change, with only board settin
   assert.ok(get("board-form").hidden);
   assert.equal(get("board-rules").textContent, "");
 });
+
+for (const close of ["room-settings-close", "room-settings-backdrop", "Escape", "leave"]) {
+  test("provider publication survives " + close + " during dispatch and after a lost reply", async () => {
+    installDom();
+    const posts = [];
+    let release;
+    const waiting = new Promise((resolve) => { release = resolve; });
+    let membership = "joined";
+    const harness = await loadConsole((path, init) => {
+      if (path === "/api/workspace") return {
+        ...liveWorkspace(), capabilities: ["board", "room_settings", "provider_board"],
+        rooms: [{id: DM, name: "Board", memberships: [{session: session.id, current: 1,
+          membership_id: membership, can_edit: true}]}],
+      };
+      if (path !== "/api/room-board") return {};
+      if (init.method === "POST") {
+        posts.push(init.body);
+        return posts.length === 1 ? waiting : {state: "outcome_unknown"};
+      }
+      return {state: "ready", board: {version: posts.length ? 2 : 1,
+        rules: "old", protocol: "old", can_edit: true}};
+    });
+    const {get, refresh, openRoom, show} = harness;
+    await refresh();
+    openRoom(DM);
+    const open = async () => {
+      openRoom(DM);
+      get("settings-open-board").fire("click");
+      await flush();
+      assert.equal(get("board-form").hidden, false);
+    };
+    const dismiss = () => {
+      if (close === "leave") show("workspace");
+      else if (close === "Escape") window.escape();
+      else get(close).fire("click");
+      assert.ok(get("room-settings-drawer").hidden);
+      assert.ok(get("board-form").hidden);
+    };
+    await open();
+    get("board-rules-input").value = "preserved";
+    get("board-protocol-input").value = "original";
+    get("board-form").fire("submit");
+    dismiss();
+    await open();
+    assert.ok(get("board-publish").disabled);
+    dismiss();
+    release({state: "outcome_unknown"});
+    await flush();
+    await open();
+    assert.match(get("board-drawer-feedback").textContent, /unconfirmed/);
+    dismiss();
+    await open();
+    assert.equal(get("board-rules-input").value, "preserved");
+    assert.equal(get("board-protocol-input").value, "original");
+    assert.ok(get("board-rules-input").readOnly && get("board-protocol-input").readOnly);
+    assert.equal(get("board-publish").textContent, "Retry publication");
+    get("board-rules-input").value = "different";
+    get("board-form").fire("submit");
+    await flush();
+    assert.deepEqual(JSON.parse(posts[0]), {version: 1, rules: "preserved", protocol: "original"});
+    assert.deepEqual(posts, [posts[0], posts[0]]);
+    dismiss();
+    membership = "rejoined";
+    await refresh();
+    await open();
+    assert.equal(get("board-rules-input").value, "old");
+    assert.equal(get("board-rules-input").readOnly, false);
+  });
+}

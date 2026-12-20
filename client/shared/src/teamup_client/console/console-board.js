@@ -22,6 +22,24 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
   let attemptedVersion = null;
   const unconfirmed = "Publication is unconfirmed. Retry with the same version and text.";
 
+  // An uncertain provider write owns the agent's pending slot. Keep its
+  // exact body in this page only, independent of the drawer and navigation.
+  const submissions = new Map();
+  const publishLabel = publish.textContent;
+  const denied = new Set(["not_found", "not_registered", "unauthorized", "forbidden",
+    "access_denied", "member_identity_changed", "membership_changed", "binding_changed",
+    "unsupported_capability", "private_transport_unavailable", "room_archived", "member_retired", "diverged"]);
+
+  function reconcile(workspace) {
+    for (const [id, draft] of submissions) {
+      const session = workspace?.sessions.find((item) => item.id === draft.session);
+      const membership = workspace?.rooms.find((item) => item.id === id)?.memberships
+        .find((item) => item.session === draft.session);
+      if (!providerBoard() || session?.state !== "ready" || session.member_id !== draft.member ||
+          !membership || membership.membership_id !== draft.membership) submissions.delete(id);
+    }
+  }
+
   function render() {
     const version = Math.max(viewer?.current ?? 0, board?.version ?? 0);
     const acknowledgment = viewer?.acknowledged === version ? "Acknowledged" : "Acknowledgment needed";
@@ -41,8 +59,9 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
 
   function setSubmitting(active) {
     cancel.disabled = active;
-    rules.readOnly = active;
-    protocol.readOnly = active;
+    const retry = !active && editingVersion !== null && submissions.has(room);
+    rules.readOnly = protocol.readOnly = active || retry;
+    publish.textContent = retry ? "Retry publication" : publishLabel;
   }
 
   function clear() {
@@ -82,7 +101,11 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
       const result = await request("/api/room-board", {room, session: viewer.id});
       if (read !== pending) return null;
       if (result.state !== "ready") {
+        if (denied.has(result.state)) submissions.delete(room);
         unavailable(target);
+        if (providerBoard() && result.state === "catching_up") {
+          target.textContent = "Still catching up. Reopen the board to try again.";
+        }
         return null;
       }
       if (result.board.version < Math.max(viewer.current, board?.version ?? 0)) {
@@ -96,8 +119,11 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
       board = result.board;
       render();
       return board;
-    } catch {
-      if (read === pending) unavailable(target);
+    } catch (error) {
+      if (read === pending) {
+        if (error.message === "access") submissions.delete(room);
+        unavailable(target);
+      }
       return null;
     } finally {
       if (read === pending) {
@@ -121,18 +147,21 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
     const loaded = !providerBoard() && board && board.version >= viewer.current ? board : await loadBoard({force: true});
     if (!loaded) return false;
     if (loaded.can_edit !== true) {
+      submissions.delete(room);
       editingVersion = null;
       form.hidden = true;
       drawerFeedback.textContent = "Only the current trusted leader or acting trusted deputy can edit the board.";
       return false;
     }
-    editingVersion = loaded.version;
+    const saved = submissions.get(room);
+    const draft = saved?.body ?? loaded;
+    editingVersion = draft.version;
     get("board-edit-version").textContent = "Editing version " + editingVersion;
-    rules.value = loaded.rules;
-    protocol.value = loaded.protocol;
-    publish.disabled = false;
-    setSubmitting(false);
-    drawerFeedback.textContent = "";
+    rules.value = draft.rules;
+    protocol.value = draft.protocol;
+    publish.disabled = Boolean(saved?.sending);
+    setSubmitting(publish.disabled);
+    drawerFeedback.textContent = saved ? (saved.sending ? "Publishing..." : unconfirmed) : "";
     render();
     rules.focus();
     return true;
@@ -153,6 +182,9 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
   }
 
   function select(next) {
+    const saved = submissions.get(room);
+    if (saved && (!next || saved.session !== next.id || saved.member !== next.member_id ||
+        saved.membership !== next.membership_id)) submissions.delete(room);
     if (viewer?.id !== next?.id || viewer?.member_id !== next?.member_id ||
         viewer?.membership_id !== next?.membership_id) {
       clear();
@@ -200,21 +232,44 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!viewer || editingVersion === null || publish.disabled || pending) return;
+    const id = room;
+    const previous = submissions.get(id);
+    if (previous?.sending) return;
+    const body = previous?.body ?? Object.freeze({version: editingVersion, rules: rules.value, protocol: protocol.value});
+    const submitted = providerBoard() ? {
+      session: viewer.id, member: viewer.member_id, membership: viewer.membership_id, body, sending: true,
+    } : null;
+    if (submitted) submissions.set(id, submitted);
     const write = pending = Symbol();
     publish.disabled = true;
     setSubmitting(true);
     drawerFeedback.textContent = "Publishing…";
-    const body = {version: editingVersion, rules: rules.value, protocol: protocol.value};
     try {
-      const action = providerBoard() ? {body, timeout: 65000} : {body};
-      const result = await request("/api/room-board", {room, session: viewer.id}, action);
-      if (write !== pending) return;
+      const action = submitted ? {body, timeout: 65000} : {body};
+      const result = await request("/api/room-board", {room, session: viewer.id}, action)
+        .catch(() => ({state: submitted ? "outcome_unknown" : "connection_failed"}));
+      if (submitted) {
+        if (submissions.get(id) !== submitted) return;
+        submitted.sending = false;
+        if (result.state !== "outcome_unknown" &&
+            (!previous || denied.has(result.state) || ["ready", "conflict"].includes(result.state))) {
+          submissions.delete(id);
+        }
+        if (room !== id) return;
+        if (editingVersion === null) {
+          if (denied.has(result.state)) unavailable();
+          return;
+        }
+      } else if (write !== pending) return;
       if (result.state === "ready") {
         clear();
         board = result.board;
         feedback.textContent = "Board published. Members need to acknowledge the new version.";
         render();
         onPublished?.(result.board);
+      } else if (result.state === "connection_failed") {
+        publish.disabled = false;
+        drawerFeedback.textContent = "Publishing is temporarily unavailable.";
       } else if (result.state === "conflict") {
         drawerFeedback.textContent = "A newer version was published. Close the editor to load it.";
       } else if (providerBoard() && ["outcome_unknown", "pending", "too_large"].includes(result.state)) {
@@ -225,9 +280,7 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
           too_large: "Shorten the rules or protocol to fit the provider message limit.",
         }[result.state];
       } else if (["not_found", "not_registered", "unauthorized", "forbidden"].includes(result.state) ||
-          (providerBoard() && ["access_denied", "member_identity_changed", "membership_changed",
-            "binding_changed", "unsupported_capability", "private_transport_unavailable",
-            "room_archived", "member_retired", "diverged"].includes(result.state))) {
+          (submitted && denied.has(result.state))) {
         unavailable(drawerFeedback);
       } else {
         publish.disabled = false;
@@ -235,18 +288,11 @@ export function roomBoard({get, request, roomCommandError, readOnly = () => fals
           ? "Rules and Protocol must each contain text and be at most 8,000 characters."
           : "Publishing is temporarily unavailable.");
       }
-    } catch {
-      if (write === pending) {
-        publish.disabled = false;
-        drawerFeedback.textContent = providerBoard() ? unconfirmed : "Publishing is temporarily unavailable.";
-      }
     } finally {
-      if (write === pending) {
-        pending = null;
-        setSubmitting(false);
-      }
+      if (write === pending) pending = null;
+      if (room === id && editingVersion !== null && !pending) setSubmitting(false);
     }
   });
 
-  return {setRoom, refresh, openEditor, closeEditor};
+  return {setRoom, refresh, openEditor, closeEditor, reconcile};
 }

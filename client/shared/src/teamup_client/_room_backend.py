@@ -540,8 +540,10 @@ class RoomBackend:
 
         membership = check(local=True)["membership_id"]
 
-        def guard():
-            view = check()
+        def guard(*, committed=False):
+            # A settled publish may have an unrelated, still settling suffix.
+            # Keep checking room and membership against the applied prefix.
+            view = check(local=committed)
             if view["membership_id"] != membership:
                 raise ClientError("membership_changed", "Membership changed")
             return view["board"]
@@ -550,7 +552,7 @@ class RoomBackend:
             await room.sync()
         else:
             await room.execute(sid, "publish_board", publish, guard=guard)
-        return guard()
+        return guard(committed=publish is not None)
 
     async def view(self, path, params, *, draft=None):
         if path == "/api/room-board":

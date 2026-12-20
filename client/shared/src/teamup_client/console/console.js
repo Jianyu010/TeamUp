@@ -1621,6 +1621,7 @@ function changeAuthority() {
 }
 
 function clearCachedViews() {
+  boardPanel.reconcile(null);
   changeAuthority();
   clearRoomViews();
   state.requestNumber++;
@@ -1809,6 +1810,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     clearCachedViews();
   }
   state.workspace = snapshot;
+  boardPanel.reconcile(snapshot);
   renderCapabilities();
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();
