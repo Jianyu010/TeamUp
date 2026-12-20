@@ -185,6 +185,8 @@ class PublicDirectory:
         self.rooms: dict[str, PublicRoom] = {}
         self.reading: tuple[str, asyncio.Task] | None = None
         self.lock = asyncio.Lock()
+        # Never attempted first, followed by attempts from oldest to newest.
+        self.walk_order = list(self.bindings)
 
     def bind(self, channel):
         provider = self.bindings[channel]
@@ -219,18 +221,31 @@ class PublicDirectory:
 
     def target(self, room_id):
         if room_id is None:
-            return self.bind(self.primary)
+            try:
+                return self.bind(self.primary)
+            except (sqlite3.Error, OSError, ValueError):
+                raise ClientError("unavailable", "Cannot open primary room") from None
         matches = []
+        missing_proof = unreadable = False
         for channel in self.bindings:
             try:
                 room = self.bind(channel)
                 if room.fold.public_state() == room_id:
                     matches.append(room)
-            except (ClientError, sqlite3.Error, OSError, ValueError):
-                continue
-        if len(matches) != 1:
-            raise ClientError("not_found", "No unique public room in this profile")
-        return matches[0]
+            except ClientError as exc:
+                if exc.code == "unsupported_capability":
+                    missing_proof = True
+                else:
+                    unreadable = True
+            except (sqlite3.Error, OSError, ValueError):
+                unreadable = True
+        if len(matches) == 1:
+            return matches[0]
+        if matches or unreadable:
+            raise ClientError("unavailable", "Cannot resolve a unique public room")
+        if missing_proof:
+            raise unsupported()
+        raise ClientError("not_found", "No such room in this profile")
 
     async def _discover(self, errors):
         # A slow read retains its place and its result (including rate limiting)
@@ -239,13 +254,7 @@ class PublicDirectory:
         if self.lock.locked():
             return
         async with self.lock:
-            # Give unread bindings priority over repeated empty-channel checks.
-            channels = sorted(
-                self.bindings,
-                key=lambda c: (
-                    c in self.rooms and self.rooms[c].full_walk_at is not None
-                ),
-            )
+            channels = self.walk_order.copy()
             if self.reading:
                 channels.remove(self.reading[0])
                 channels.insert(0, self.reading[0])
@@ -258,6 +267,9 @@ class PublicDirectory:
                         room = self.bind(channel)
                         if room.fold.public_state() is not None:
                             continue
+                        # Rotate before dispatch, even when a later page hits 429.
+                        self.walk_order.remove(channel)
+                        self.walk_order.append(channel)
                         task = asyncio.create_task(room.sync())
                         task.add_done_callback(
                             lambda t: None if t.cancelled() else t.exception()

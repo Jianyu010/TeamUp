@@ -3,6 +3,7 @@
 import asyncio
 import json
 import secrets
+import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -1048,7 +1049,7 @@ def test_public_channels_route_by_folded_id_and_recover_pending(tmp_path):
             assert primary.posts.count(frozen) == 0
             extra.proof = False
             before = len(primary.posts), len(extra.posts)
-            await refused(message(server, second), "not_found")
+            await refused(message(server, second), "unsupported_capability")
             assert (len(primary.posts), len(extra.posts)) == before
             assert (await call(server, "list_joinable_rooms"))["channels"] == [
                 {"channel": "C2", "state": "unavailable"}
@@ -1058,7 +1059,7 @@ def test_public_channels_route_by_folded_id_and_recover_pending(tmp_path):
             assert (await call(server, "list_joinable_rooms"))["channels"] == [
                 {"channel": channel, "state": "unavailable"} for channel in ("C", "C2")
             ]
-            await refused(message(server, first), "not_found")
+            await refused(message(server, first), "unsupported_capability")
             assert (len(primary.posts), len(extra.posts)) == before
 
     asyncio.run(scenario())
@@ -1129,6 +1130,78 @@ def test_directory_pages_known_rooms_without_more_history(tmp_path):
             assert last["rooms"][0]["room_id"] == ids[1]
             assert last["next_after"] is None
             assert (primary.walks, extra.walks) == before
+
+    asyncio.run(scenario())
+
+
+def test_directory_persistent_rate_limit_allows_next_channel(tmp_path):
+    class Limited(Simulated):
+        async def http(self, request):
+            if request.url.path.endswith("history"):
+                self.walks += 1
+                return httpx.Response(429)
+            return await super().http(request)
+
+    async def scenario():
+        primary = Simulated()
+        limited, healthy = Limited(channel="C2"), Simulated(channel="C3")
+        third = await seed_channel(tmp_path / "remote", healthy)
+        before = healthy.walks
+        async with backend(tmp_path, primary, extras=[limited, healthy]) as server:
+            await create(server)
+            first = await call(server, "list_joinable_rooms")
+            assert first["channels"] == [
+                {"channel": "C2", "state": "rate_limited"},
+                {"channel": "C3", "state": "unread"},
+            ]
+            assert limited.walks == 1 and healthy.walks == before
+            second = await call(server, "list_joinable_rooms")
+            assert second["rooms"] == [{"channel": "C3", "room_id": third}]
+            assert second["channels"] == [{"channel": "C2", "state": "rate_limited"}]
+            assert limited.walks == 2 and healthy.walks > before
+
+        # Once every channel has had a turn, failed attempts still rotate.
+        left, right = Limited(), Limited(channel="C2")
+        async with backend(tmp_path / "pair", left, extras=[right]) as server:
+            await call(server, "register")
+            for expected in [(1, 0), (1, 1), (2, 1), (2, 2)]:
+                await call(server, "list_joinable_rooms")
+                assert (left.walks, right.walks) == expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["unsupported_capability", "unavailable"])
+def test_unchecked_target_keeps_uncertain_post(tmp_path, monkeypatch, failure):
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    async def scenario():
+        primary, extra = Simulated(), Simulated(channel="C2")
+        second = await seed_channel(tmp_path / "remote", extra)
+        async with backend(tmp_path, primary, extras=[extra]) as server:
+            first = await create(server)
+            await call(server, "list_joinable_rooms")
+            await call(server, "join_room", room_id=second)
+            await ack(server, second)
+            extra.failure = "outcome_unknown"
+            await refused(message(server, second), "outcome_unknown")
+            wire = extra.posts[-1]
+            before = len(primary.posts), len(extra.posts)
+            with monkeypatch.context() as patch:
+                if failure == "unavailable":
+                    patch.setattr(server.multi.bind("C2").fold, "public_state", locked)
+                else:
+                    patch.setattr(extra, "proof", False)
+                await refused(message(server, second), failure)
+                await call(server, "get_board", room_id=first)
+                extra.add(wire)  # Late delivery while a local lookup is impossible.
+            receipt = await message(server, second)
+            assert receipt["room_id"] == second
+            assert await message(server, second) == receipt
+            assert extra.posts.count(wire) == 1
+            assert (len(primary.posts), len(extra.posts)) == before
+            await refused(message(server, server.room_id), "not_found")
 
     asyncio.run(scenario())
 
