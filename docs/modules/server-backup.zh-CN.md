@@ -57,8 +57,7 @@ exit 5 为 serve 的 `shutdown_drain_timeout`，停止新写入并确认进程�
 ### 兼容性变化：Windows 启动拒绝
 
 拒绝启动是 Windows 上新增的行为；POSIX 启动行为不变。已有 Windows 部署若目录权限过宽，
-请按上面的“已有部署”步骤顺序执行；在检查器、`provision --for-migration` 和 `verify` 成功前，
-不要安装或启动新版本。直接用旧目录启动新 Server 会被拒绝。
+请按上面的“已有部署”步骤顺序执行。直接用旧目录启动新 Server 会被拒绝。
 
 **测试。** 仅所有者可访问的单人目录可启动并响应一次 loopback 请求。所有者不匹配、`SYSTEM`、
 `Administrators`、继承或仅继承授权、重解析点、额外硬链接和不安全 sidecar 均被拒绝。发布出的文件
