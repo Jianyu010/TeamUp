@@ -57,6 +57,174 @@ A configured conversation is one room. The profile holds the room, workspace, bo
 
 The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Private operations follow the denial rule below. Other unsupported operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
 
+### Slack fold transport (#502)
+
+The public [fold path](../architecture/identity-and-membership.md#public-provider-writes-step-5)
+uses the authenticated workspace and `auth.test` user ID. Preserve sender
+user, team, thread and edit evidence on `Change` independently of the
+ordinary group's existing bot author. Ignore thread replies and check edits
+before decoding. Adapter capability evidence cannot come from message text
+or user settings. No new scopes or settings are required for the simulation.
+The adapter must know `single_workspace` before authorization. If it needs
+an API call to establish that fact, revise the initial mode check before
+enabling fold writes. Otherwise a fresh profile stays in group mode.
+
+Send one raw top-level `teamup-op v1` envelope via the bound provider.
+Never wrap, truncate or split it. Validate the intent and size before POST.
+A POST receipt cannot prove application. Refresh authenticated history and
+return only the fold's final success or rejection. A lost or mismatched
+response, non-final row or incomplete observation cannot establish success.
+Use `outcome_unknown` while delivery remains uncertain. Follow the
+[reservation rules](authority.md#public-fold-reservations-502) for retries.
+
+### Console board on a public provider room (#524)
+
+**Proposed.** Use the [existing Console board contract](client-console.md#room-board)
+on a verified public fold binding. Native stays unchanged. Ordinary
+groups, private rooms and bindings without evidence cannot publish.
+The proposal adds no agent operation.
+
+- Both `GET` and `POST /api/room-board?session=ID&room=UUID` require the
+  Console launch credential and existing origin checks. POST requires
+  the exact loopback Origin. Before dispatching a board POST, check
+  `_origin_allowed(write=True)` (403 on failure) then `_authorized()`
+  (401 on failure). Only the exact board path may dispatch. Every other
+  projection POST stays forbidden (403). Share the Native validators.
+  Both methods require exactly one session and one room UUID. Only POST
+  takes a draft with exactly `version` (integer at least 1), `rules` and `protocol` (nonblank strings up to 8,000
+  characters each). Reject malformed input before provider access.
+- Select the registered session from the bound profile. Use its stored
+  session ID directly as the member key. Never accept an actor, provider
+  account, capability or binding key from the request. Match the folded
+  room ID and recheck the session, account and membership before dispatch
+  and after the response. A lost binding suppresses the board even if
+  the operation committed.
+- GET returns the current `BoardView` through the same read-only Core
+  projection as Native. Leadership and archive state determine `can_edit`.
+  Never call agent `get_board`. Neither viewing nor publishing records
+  a member read or acknowledgment. `Fold.view_board` calls a read-only
+  `FoldProjection.view_board` reusing `_view_board_projection` without
+  touching `state.reads`. RoomBackend never opens the fold database.
+- POST uses the bound `RoomBackend.publish_board` and the existing reservation.
+  The draft version is the caller's CAS value. Never replace it or retry
+  automatically. The fold authorizes publication and supplies the final
+  receipt. A successful provider POST alone cannot report success.
+- Return `{"state":"ready","board":BoardView}` on success. On failure
+  return only `state`, using the Native route's error mapping. A stale
+  version returns `conflict` and preserves the draft. A non-leader gets
+  `forbidden`. An uncertain publish retains `outcome_unknown`.
+
+Expose only the folded room ID and name, joined local sessions, their
+member and membership IDs, board and acknowledgment versions, capabilities
+and last successful refresh time needed by the shared panel. Workspace
+polling reads local folded state only. Show that time or an unknown
+indicator. The view may remain stale indefinitely until another sync.
+In provider mode opening the panel or editor always reloads the board
+from fresh history. A poll reloads an open panel only when the workspace
+board version is newer than the one displayed. Native polling is unchanged.
+Do not begin editing from a stale or unsettled response.
+
+Test an open provider panel across several unchanged polls and expect
+zero history requests. Advance the workspace version and expect exactly
+one reload.
+
+Keep **Room Settings → Edit board** and the same drawer. Gate each
+settings item independently. In provider mode offer only board editing,
+with `can_edit` checked before opening the editor. Hide pool, invitations
+and visibility. Keep the legacy inline button hidden and Native unchanged.
+
+Budget for three to four history walks and the settle wait on publication.
+A Console timeout after possible dispatch means `outcome_unknown`. Preserve
+the draft and tell the user that publication is unconfirmed and they can
+retry the same version and text. The agent and Console share one pending
+slot per actor. A different intent gets `pending` with guidance to resolve
+the earlier operation first. On `too_large` ask the user to shorten the
+text. Two individually valid fields can exceed the encoded envelope cap.
+Clear sensitive content on lost authorization or session change.
+
+Test the loopback route and shared drawer with isolated Native and simulated
+Slack fixtures. Check missing credential, wrong origin, wrong room, unknown
+session, author switch, invalid draft and other POSTs with zero provider
+writes. Check that opening the board cannot satisfy an agent's unread
+acknowledgment. Race two drafts at one version and verify one winner.
+Test a slow confirmation, pending slot, oversized Unicode text, stale
+workspace, forced editor refresh and absence of unsupported settings.
+
+Board publishing uses the same session checks and reservation as other
+writes. No agent IPC or MCP
+command can publish the board.
+
+### Proposed private adapter contract (#503)
+
+Only the shared Client calls this optional interface. The adapter performs
+one provider action per call and returns authenticated evidence. The
+[private flow](../architecture/identity-and-membership.md#private-provider-flows-step-6)
+owns ordering, admission and recovery. This proposal adds no installed
+scope. The Slack links document individual methods and scope options.
+The table selects scopes for private channels.
+
+| Adapter call | Slack method and scope | Result and failure rule |
+| --- | --- | --- |
+| `create_private(opaque_name)` | [conversations.create](https://docs.slack.dev/reference/methods/conversations.create/), `is_private=true`, `groups:write` | Return the bound channel ID. A name collision refuses this call and proves nothing about an earlier attempt. Never adopt by name. |
+| `add_reader(channel, user)` | [conversations.invite](https://docs.slack.dev/reference/methods/conversations.invite/), `groups:write` (Slack also lists `groups:write.invites`) | A current member adds one user. Already present requires reconciliation. No batch or forced partial success. |
+| `kick_reader(channel, user)` | [conversations.kick](https://docs.slack.dev/reference/methods/conversations.kick/), `groups:write` | Another authorized member removes one account. Self-kick is refused. |
+| `leave_channel(channel)` | [conversations.leave](https://docs.slack.dev/reference/methods/conversations.leave/), `groups:write` | The caller leaves. Even a successful `not_in_channel` reply cannot clear `revoking`. |
+| `private_memberships(cursor)` | [users.conversations](https://docs.slack.dev/reference/methods/users.conversations/), `types=private_channel`, `groups:read` | Page the bound account's own memberships. Failure cannot establish that there are no invitations. |
+| `reader_snapshot(channel)` | [conversations.info](https://docs.slack.dev/reference/methods/conversations.info/) and every page of [conversations.members](https://docs.slack.dev/reference/methods/conversations.members/), `groups:read` | Return private mode, workspace, complete reader IDs and bounds B and S. Missing proof or a partial page means unavailable. |
+| `read_changes(cursor)` | [conversations.history](https://docs.slack.dev/reference/methods/conversations.history/), `groups:history` | Merge ordered operations with [group_join](https://docs.slack.dev/reference/events/message/group_join/) and [group_leave](https://docs.slack.dev/reference/events/message/group_leave/) system rows. A gap cannot certify absence. |
+| `send_message(envelope)` | [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/), `chat:write` | Use the existing reservation and POST failure rules. The only other frame is a public share claim in a different bound channel, using `chat:write` and `channels:history` there. |
+
+For discovery, existing installations must have an administrator grant
+`groups:read` and reauthorize the app if missing. Otherwise return
+`access_denied` identifying the missing scope, never an empty result.
+Private history and mutations additionally need `groups:history` and
+`groups:write`. Public claim access retains the existing public-channel
+scopes. Discovery creates no membership and accepts no invitation.
+
+For create and membership mutations a proven pre-send failure or explicit refusal
+of this attempt (missing permission, invalid arguments or rate limit)
+is definite. Timeout after dispatch, cancellation, 5xx, malformed reply
+or unknown error leaves the outcome uncertain. Reconcile before retrying
+even on a definite refusal if a prior attempt was uncertain. A successful
+API response alone never proves a membership transition. A read error
+supplies no evidence. Never substitute the previous reader list.
+
+Extend `Change` with an optional membership action (`join` or `leave`)
+and affected account. Preserve channel, authenticated workspace, unique
+order and event identity. The affected user can differ from the kicker.
+Only authenticated system metadata can populate the action. Ignore
+lookalike text. [Join](https://docs.slack.dev/reference/events/member_joined_channel/)
+and [leave](https://docs.slack.dev/reference/events/member_left_channel/)
+notifications (`groups:read`) may prompt a refresh. Delivery order cannot
+substitute for replayable history.
+
+Require two independent pieces of adapter evidence before private creation
+or binding. Both start unknown. Unknown or false means
+`private_transport_unavailable` before any create or private operation.
+
+- `membership_rows` requires replayable, ordered joins, kicks and leaves
+  for every reader. [Slack display settings](https://slack.com/intl/en-gb/help/articles/115002695043-Manage-join-and-leave-messages-)
+  describe visible private-channel messages and exceptions such as
+  deactivation. They cannot certify API history. If a transition is
+  suppressed or unavailable, refuse capability. Never infer removal from
+  silence.
+- `snapshot_time` requires conservative backend-clock bounds covering
+  all membership pages. The [members response](https://docs.slack.dev/reference/methods/conversations.members/)
+  documents IDs and a cursor. For #483 probe a server `Date` from a call
+  before the first page for B and the last page response for S. Round B
+  down to seconds and subtract a verified maximum clock offset. Round S
+  up and add that margin. The [fold](../architecture/identity-and-membership.md#private-provider-flows-step-6)
+  waits for final history through S. Rounding can delay detection of an
+  out-of-band re-add until the next check. Neither clock agreement nor
+  complete pagination is established. Refuse if either is unproven.
+  The simulator controls both bounds and changes between pages.
+
+Probe cross-app bot adds first under #483. Unknown ability to add another
+app's bot also refuses private capability. Bot-to-bot messaging is
+unproven and unnecessary. Real Slack private operations stay disabled.
+Feishu lacks verified order. Only the isolated test adapter supplies
+private evidence.
+
 ### Private transport capability (#398)
 
 The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. Group-only connections report false, including bots in invitation-only provider channels. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary group text.

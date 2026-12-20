@@ -5,7 +5,14 @@ from html import unescape
 
 import httpx
 
-from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessage
+from ..communication import (
+    Change,
+    FoldEvidence,
+    HistoryRoom,
+    Page,
+    ProviderError,
+    TextMessage,
+)
 
 _LIMIT = 100
 
@@ -28,6 +35,11 @@ def _microseconds(ts: str) -> int | None:
 class Slack(HistoryRoom):
     # The rows this adapter reads behind the stored head, in rows.
     lookback_window = _LIMIT
+    _user = ""
+
+    def fold_evidence(self) -> FoldEvidence:
+        # Policy and sharing evidence are unverified until the live gate.
+        return FoldEvidence(self.workspace, self._user, self.channel)
 
     def __init__(
         self, http: httpx.AsyncClient, token: str, workspace: str, channel: str
@@ -98,6 +110,8 @@ class Slack(HistoryRoom):
             raise ProviderError("access_denied")
 
         self._author = data["bot_id"]
+        user = data.get("user_id")
+        self._user = user if isinstance(user, str) and user.strip() else ""
 
     async def send_message(self, message: TextMessage) -> str:
         if message.conversation != self.channel or message.targets:
@@ -132,9 +146,7 @@ class Slack(HistoryRoom):
         has_more = data.get("has_more")
         if has_more is None:
             metadata = data.get("response_metadata")
-            cursor = (
-                metadata.get("next_cursor") if isinstance(metadata, dict) else None
-            )
+            cursor = metadata.get("next_cursor") if isinstance(metadata, dict) else None
             hint = isinstance(cursor, str) and bool(cursor.strip())
             return hint or raw_rows >= _LIMIT
         if type(has_more) is not bool:
@@ -199,6 +211,18 @@ class Slack(HistoryRoom):
                     author if isinstance(author, str) else None,
                     unescape(text) if row.get("type") == "message" else "",
                     ordered_at=_microseconds(ref),
+                    sender_user=row.get("user")
+                    if isinstance(row.get("user"), str)
+                    else None,
+                    sender_team=(
+                        row["team"]
+                        if isinstance(row.get("team"), str)
+                        else ""
+                        if "team" in row
+                        else None
+                    ),
+                    thread="thread_ts" in row and row["thread_ts"] != ref,
+                    edited="edited" in row,
                 )
             )
         if more:
