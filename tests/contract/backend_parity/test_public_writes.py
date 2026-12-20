@@ -16,7 +16,8 @@ from teamup_core import Collaboration, CollaborationError, envelope
 
 
 class Simulated:
-    def __init__(self, user="U1", history=None):
+    def __init__(self, user="U1", history=None, channel="C"):
+        self.channel = channel
         self.unordered = self.read_only = False
         self.user = user
         self.history = [] if history is None else history
@@ -55,7 +56,7 @@ class Simulated:
                 json={"ok": True, "team_id": "T", "bot_id": "B", "user_id": self.user},
             )
         if method == "conversations.history":
-            assert request.url.params["channel"] == "C"
+            assert request.url.params["channel"] == self.channel
             self.walks += 1
             await asyncio.sleep(0)
             rows = self.history[::-1]
@@ -76,7 +77,7 @@ class Simulated:
             )
         assert method == "chat.postMessage"
         body = json.loads(request.content)
-        assert body["channel"] == "C" and "thread_ts" not in body
+        assert body["channel"] == self.channel and "thread_ts" not in body
         self.posts.append(body["text"])
         failure, self.failure = self.failure, None
         if failure == "crash":
@@ -92,14 +93,27 @@ class Simulated:
         ts = self.add(body["text"])
         if failure == "lost":
             raise httpx.ReadTimeout("accepted")
-        return httpx.Response(200, json={"ok": True, "channel": "C", "ts": ts})
+        return httpx.Response(200, json={"ok": True, "channel": self.channel, "ts": ts})
 
 
 @asynccontextmanager
-async def backend(path, api, *, real=False):
+async def backend(path, api, *, real=False, extras=()):
+    channels = {item.channel: item for item in (api, *extras)}
+
+    async def dispatch(request):
+        if request.url.path.endswith("auth.test"):
+            return await api.http(request)
+        channel = (
+            request.url.params["channel"]
+            if request.method == "GET"
+            else json.loads(request.content)["channel"]
+        )
+        return await channels[channel].http(request)
+
     class Verified(Slack):
         def fold_evidence(self):
             evidence = super().fold_evidence()
+            api = channels[self.channel]
             if not api.proof:
                 return evidence
             return replace(
@@ -116,10 +130,13 @@ async def backend(path, api, *, real=False):
 
     path.mkdir(exist_ok=True)
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(api.http), trust_env=False
+        transport=httpx.MockTransport(dispatch), trust_env=False
     ) as http:
-        adapter = (Slack if real else Verified)(http, "fixture", "T", "C")
-        mailbox = Mailbox(adapter, path / "mail", "test", "C", "pilot")
+        adapter = (Slack if real else Verified)(http, "fixture", "T", api.channel)
+        adapter.additional = tuple(
+            Verified(http, "fixture", "T", x.channel) for x in extras
+        )
+        mailbox = Mailbox(adapter, path / "mail", "test", api.channel, "pilot")
         server = RoomBackend(mailbox, "key", path, "Example", "scope")
         try:
             yield server
@@ -976,4 +993,181 @@ def test_bounded_absence_and_post_budget_over_100_rows(tmp_path, monkeypatch):
             assert len(api.posts) == posts + 2
             assert full and not any(full)
 
+    asyncio.run(scenario())
+
+
+async def seed_channel(path, api):
+    async with backend(path, api) as other:
+        await call(other, "register", "b")
+        return (await call(other, "create_room", "b", name="Second"))["room_id"]
+
+
+def test_public_channels_route_by_folded_id_and_recover_pending(tmp_path):
+    async def scenario():
+        primary, extra = Simulated(), Simulated(channel="C2")
+        second = await seed_channel(tmp_path / "creator", extra)
+        path = tmp_path / "profile"
+        async with backend(path, primary, extras=[extra]) as server:
+            first = await create(server)
+            assert first != second
+            before = primary.walks, extra.walks
+            assert (await call(server, "list_rooms"))["rooms"] == [
+                {"channel": "C", "room_id": first}
+            ]
+            assert (primary.walks, extra.walks) == before
+            result = await call(server, "list_joinable_rooms")
+            assert result["rooms"] == [{"channel": "C2", "room_id": second}]
+            assert primary.walks == before[0] and extra.walks > before[1]
+            await call(server, "join_room", room_id=second)
+            before = primary.walks, extra.walks
+            assert not (await call(server, "list_joinable_rooms"))["rooms"]
+            assert len((await call(server, "list_rooms"))["rooms"]) == 2
+            assert (primary.walks, extra.walks) == before
+            for room in [first, second]:
+                await ack(server, room)
+            sent = await message(server, first)
+            extra.failure = "outcome_unknown"
+            await refused(message(server, second), "outcome_unknown")
+            frozen = extra.posts[-1]
+            member = await call(server, "register")
+        async with backend(path, primary) as server:
+            assert await call(server, "register") == member
+            await refused(message(server, second), "not_found")
+            assert await message(server, first) == sent
+        async with backend(path, primary, extras=[extra]) as server:
+            assert await call(server, "register") == member
+            assert len((await call(server, "list_rooms"))["rooms"]) == 2
+            # Reopening starts a fresh absence window before an explicit retry.
+            await refused(message(server, second), "outcome_unknown")
+            assert extra.posts.count(frozen) == 1
+            result = await message(server, second)
+            assert extra.posts[-2:] == [frozen, frozen]
+            assert result["room_id"] == second
+            assert await message(server, second) == result
+            assert await message(server, first) == sent
+            assert primary.posts.count(frozen) == 0
+            extra.proof = False
+            before = len(primary.posts), len(extra.posts)
+            await refused(message(server, second), "not_found")
+            assert (len(primary.posts), len(extra.posts)) == before
+            assert (await call(server, "list_joinable_rooms"))["channels"] == [
+                {"channel": "C2", "state": "unavailable"}
+            ]
+            assert await message(server, first) == sent
+            primary.proof = False
+            assert (await call(server, "list_joinable_rooms"))["channels"] == [
+                {"channel": channel, "state": "unavailable"} for channel in ("C", "C2")
+            ]
+            await refused(message(server, first), "not_found")
+            assert (len(primary.posts), len(extra.posts)) == before
+
+    asyncio.run(scenario())
+
+
+def test_directory_no_room_then_creation_and_unverified_primary(tmp_path):
+    async def scenario():
+        first, second = Simulated(), Simulated(channel="C2")
+        async with backend(tmp_path, first, extras=[second]) as server:
+            await call(server, "register")
+            assert (await call(server, "list_joinable_rooms"))["channels"] == [
+                {"channel": channel, "state": "no_room"} for channel in ("C", "C2")
+            ]
+            room = await seed_channel(tmp_path / "remote", second)
+            first.proof = False
+            answer = await call(server, "list_joinable_rooms")
+            assert answer["rooms"] == [{"room_id": room, "channel": "C2"}]
+            assert answer["channels"] == [{"channel": "C", "state": "unavailable"}]
+            await refused(
+                call(server, "create_room", name="A"), "unsupported_capability"
+            )
+            assert not first.posts
+            await call(server, "join_room", room_id=room)
+        async with backend(tmp_path, first) as server:
+            assert await server._mode() is None
+            assert server.public is None
+
+    asyncio.run(scenario())
+
+
+def test_removed_extra_does_not_pin_an_ordinary_primary(tmp_path):
+    async def scenario():
+        primary, extra = Simulated(), Simulated(channel="C2")
+        await seed_channel(tmp_path / "creator", extra)
+        async with backend(tmp_path, primary, extras=[extra]) as server:
+            await call(server, "register")
+            primary.proof = False
+            assert (await call(server, "list_joinable_rooms"))["rooms"]
+        # No primary fold was opened. A missing user must still permit the
+        # ordinary bot-ID path, even with a retained secondary projection.
+        primary.user = None
+        async with backend(tmp_path, primary, real=True) as server:
+            await call(server, "register", "new")
+            await message(server, server.room_id, who="new")
+            assert len(primary.posts) == 1 and primary.posts[0].startswith("[TeamUp ")
+            assert len(extra.posts) == 1
+
+    asyncio.run(scenario())
+
+
+def test_directory_pages_known_rooms_without_more_history(tmp_path):
+    async def scenario():
+        primary, extra = Simulated(), Simulated(channel="C2")
+        ids = sorted(
+            [
+                await seed_channel(tmp_path / "one", primary),
+                await seed_channel(tmp_path / "two", extra),
+            ]
+        )
+        async with backend(tmp_path, primary, extras=[extra]) as server:
+            await call(server, "register")
+            first = await call(server, "list_joinable_rooms", limit=1)
+            before = primary.walks, extra.walks
+            assert first["next_after"] == first["rooms"][0]["room_id"] == ids[0]
+            last = await call(
+                server, "list_joinable_rooms", after=first["next_after"], limit=1
+            )
+            assert last["rooms"][0]["room_id"] == ids[1]
+            assert last["next_after"] is None
+            assert (primary.walks, extra.walks) == before
+
+    asyncio.run(scenario())
+
+
+def test_directory_deadline_rate_limit_and_failures(tmp_path, monkeypatch):
+    class Delayed(Simulated):
+        async def http(self, request):
+            if request.url.path.endswith("history"):
+                started.set()
+                await release.wait()
+                return httpx.Response(429 if self.limited else 403)
+            return await super().http(request)
+
+    async def scenario():
+        primary = Simulated()
+        known = await seed_channel(tmp_path / "other", primary)
+        slow, last = Delayed(channel="C2"), Simulated(channel="C3")
+        slow.limited = True
+        async with backend(tmp_path, primary, extras=[slow, last]) as server:
+            await call(server, "register")
+            # Prime local state independently of the time budget being tested.
+            await server.multi.bind("C").sync()
+            monkeypatch.setattr("teamup_client._fold_writes._DIRECTORY_SECONDS", 0.5)
+            result = await asyncio.wait_for(call(server, "list_joinable_rooms"), 2)
+            assert started.is_set()
+            assert result["rooms"] == [{"channel": "C", "room_id": known}]
+            assert result["channels"] == [
+                {"channel": "C2", "state": "reading"},
+                {"channel": "C3", "state": "unread"},
+            ]
+            release.set()
+            result = await call(server, "list_joinable_rooms")
+            assert result["channels"][0]["state"] == "rate_limited"
+            assert last.walks == 0
+            slow.limited = False
+            result = await call(server, "list_joinable_rooms")
+            assert result["channels"][0]["state"] == "unavailable"
+            assert result["rooms"][0]["room_id"] == known
+            assert last.walks == 1
+
+    started, release = asyncio.Event(), asyncio.Event()
     asyncio.run(scenario())

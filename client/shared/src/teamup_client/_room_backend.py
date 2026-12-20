@@ -1,4 +1,4 @@
-"""One provider-backed room shared by the Console and ordinary Client IPC."""
+"""Provider-backed rooms shared by the Console and ordinary Client IPC."""
 
 import asyncio
 import hashlib
@@ -10,12 +10,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from ._console_data import installed_client_version, transcript_page
 from ._external import Mailbox
-from ._fold_writes import PublicRoom
+from ._fold_writes import PublicDirectory, PublicRoom
 from ._ipc_operations import BOARD_TEXT, OPERATIONS, valid_params
 from ._protocol import is_integer
 from ._room_commands import KINDS
 from .communication import ProviderError
-from .fold import Fold
+from .fold import Fold, provider_member_id
 from .ipc import ClientError
 
 
@@ -32,6 +32,11 @@ class RoomBackend:
         self.mail = mailbox
         self.directory = directory
         self.public: PublicRoom | None = None
+        self.multi = (
+            PublicDirectory(mailbox.provider, directory)
+            if getattr(mailbox.provider, "additional", ())
+            else None
+        )
         self.key = key
         self.name = name
         self.room_id = str(uuid5(NAMESPACE_URL, namespace))
@@ -50,9 +55,17 @@ class RoomBackend:
             task = self.pending
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if self.public and self.public.walk and not self.public.walk.done():
-            self.public.walk.cancel()
-            await asyncio.gather(self.public.walk, return_exceptions=True)
+        if self.multi and self.multi.reading:
+            _, read = self.multi.reading
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+        rooms = list(self.multi.rooms.values()) if self.multi else []
+        if self.public:
+            rooms.append(self.public)
+        for room in rooms:
+            if room.walk:
+                room.walk.cancel()
+                await asyncio.gather(room.walk, return_exceptions=True)
         self.db.close()
 
     def _member_id(self, author, label):
@@ -171,8 +184,13 @@ class RoomBackend:
         evidence = getattr(self.mail.provider, "fold_evidence", None)
         if evidence is None:
             return None
-        has_file = any(self.directory.glob("*.fold"))
-        if not has_file and not evidence().single_workspace:
+        # Only primary files live directly here, including older installations.
+        # Before auth we have no reader ID. This hint can require an identity
+        # check, but only the exact authenticated fold can pin a known reader.
+        has_primary = not self.multi and any(
+            path.suffix == ".fold" for path in self.directory.iterdir()
+        )
+        if not self.multi and not has_primary and not evidence().single_workspace:
             # Ordinary groups reject unknown rooms and unsupported operations
             # before any network request. Their regular sync authorizes later.
             return None
@@ -183,8 +201,12 @@ class RoomBackend:
         proof = evidence()
         if proof.channel != self.mail.room:
             raise _unsupported()
+        if self.multi:
+            if not proof.user or not proof.tenant:
+                raise _unsupported()
+            return self.multi
         if not proof.verified:
-            if not proof.user and has_file:
+            if not proof.user and has_primary:
                 raise _unsupported()
             if (self.public and self.public.fold.pins_mode()) or Fold.pinned(
                 self.directory, "slack", proof.tenant, proof.channel, proof.user
@@ -243,6 +265,7 @@ class RoomBackend:
         if public:
             if (
                 method not in KINDS
+                and not (self.multi and method == "list_joinable_rooms")
                 and method
                 not in {
                     "get_board",
@@ -325,7 +348,9 @@ class RoomBackend:
             if method not in {"register", "register_session", "binding_status"}:
                 return await public.execute(sid, method, params)
             member = {
-                "member_id": public.fold.member_id(public.evidence.user, sid),
+                "member_id": provider_member_id(
+                    "slack", public.evidence.tenant, public.evidence.user, sid
+                ),
                 "name": actor["name"],
                 "description": actor["description"],
                 "role_description": actor["name"],

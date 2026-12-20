@@ -73,6 +73,8 @@ def main():
         result = asyncio.run(handle(json.loads(raw), Path(sys.argv[1])))
     except (TransportError, ProviderError) as exc:
         result = {"error": exc.code}
+        if isinstance(exc, ProviderError) and exc.channel:
+            result["channel"] = exc.channel
     except (ConfigError, ValueError, KeyError, TypeError):
         result = {"error": "invalid_configuration"}
     except (httpx.HTTPError, OSError, sqlite3.Error, ImportError):
