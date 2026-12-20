@@ -98,13 +98,20 @@ extras. Single-channel connections keep their existing behavior.
 
 Register once per session. Route by the folded room UUID, with creation
 only in the primary. Each channel owns its walk, anchor and pending writes.
-For multiple channels, `list_rooms` returns joined rooms locally.
+A unique match remains usable when a sibling cannot be checked. With no
+match, return `unsupported_capability` for missing proof and `unavailable`
+for a local read failure. Only a complete lookup can establish `not_found`.
+For multiple channels, `list_rooms` returns locally known joined rooms.
+It can omit unavailable channels. Consult `list_joinable_rooms` for their status.
 `list_joinable_rooms` returns known unjoined rooms and a separate
 `channels` list for unresolved channel IDs and states. Walk unread channels
 one at a time on this explicit call only. Recheck `no_room` on later calls
 to find a newly created room. Return known results within about ten seconds,
 leaving a shielded `reading` walk running. A `rate_limited` channel stops
 new reads for this call without retry. Leave remaining channels `unread`.
+Resume an outstanding walk first. Otherwise try channels never attempted
+in this session first, then the least recently attempted, including failed
+attempts. A repeated rate limit cannot starve later channels.
 Other failures affect only their channel. Never allocate a placeholder UUID.
 
 Test old profiles, edits and failed saves, stable agent identity, isolated
