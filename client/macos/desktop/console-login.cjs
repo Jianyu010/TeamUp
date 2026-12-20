@@ -26,10 +26,25 @@ function createDesktopLogin(keychain, profile) {
       current.retryUnavailable = false;
       const {result: state} = await requestPrivateLogin(endpoint, undefined, cancellation);
       current.supported = state.offline_supported === true;
+      current.rememberIssue = undefined;
       if (typeof state.remember_scope !== "string" ||
           (state.state !== "sign_in_required" && !(current.supported && state.state === "ready"))) return;
-      const saved = await keychain.get(profile);
-      if (saved?.scope !== state.remember_scope || cancellation.aborted) return;
+      if (cancellation.aborted) return;
+      let saved;
+      try {
+        saved = await keychain.get(profile, cancellation);
+      } catch (error) {
+        if (!cancellation.aborted) {
+          current.rememberIssue = ["locked", "denied", "timeout"].includes(error?.reason)
+            ? error.reason : "unavailable";
+        }
+        return;
+      }
+      if (!saved || cancellation.aborted) return;
+      if (saved.scope !== state.remember_scope) {
+        current.rememberIssue = "scope_changed";
+        return;
+      }
       current.grant = current.supported ? saved.offlineGrant : undefined;
       current.needsCredentials = Boolean(current.grant && !saved.password);
       if (current.paused || state.state !== "sign_in_required" || !saved.password) return;
@@ -140,10 +155,16 @@ function createDesktopLogin(keychain, profile) {
     async status(endpoint, signal) {
       lastEndpoint = endpoint;
       const {status, result} = await requestPrivateLogin(endpoint, undefined, signal);
-      entry(endpoint).supported = result.offline_supported === true;
+      const current = entry(endpoint);
+      current.supported = result.offline_supported === true;
+      const issue = result.state === "sign_in_required" && !current.terminal &&
+        typeof result.remember_scope === "string" && current.rememberIssue;
       return {
         status,
-        result: {state: result.state, remember_available: typeof result.remember_scope === "string"},
+        result: {
+          state: result.state, remember_available: typeof result.remember_scope === "string",
+          ...(issue ? {remember_issue: issue} : {}),
+        },
       };
     },
 
@@ -159,6 +180,7 @@ function createDesktopLogin(keychain, profile) {
         const view = {state};
         if (state === "ready" && Object.hasOwn(result, "authenticated_scope")) {
           current.terminal = false;
+          current.rememberIssue = undefined;
           current.needsCredentials = false;
           current.grant = undefined;
           try {
@@ -219,7 +241,7 @@ function createDesktopLogin(keychain, profile) {
       current?.controller?.abort();
       return run(async () => {
         const grant = current?.grant;
-        if (current) current.grant = undefined;
+        if (current) { current.grant = undefined; current.rememberIssue = undefined; }
         try {
           if (endpoint?.loginSocket && (grant || current?.supported ||
               (current?.supported === undefined &&

@@ -137,3 +137,53 @@ test("Keychain stores an offline grant without keeping a rejected password", asy
   assert.deepEqual(await keychain.get(profile), record);
   await assert.rejects(keychain.put(profile, {...record, username: "partial"}));
 });
+
+test("a delayed approval cannot rotate or replace a saved item after timeout", async (t) => {
+  const storage = fakeStorage();
+  const {directory, helper, keychain} = await fakeKeychain(t, storage);
+  const profile = join(directory, "profile.json");
+  const record = {scope: "pilot", username: "alice", password: "fixture"};
+  await keychain.put(profile, record);
+  const original = storage.decryptStringAsync;
+  const approval = Promise.withResolvers();
+  storage.decryptStringAsync = async token => {
+    await approval.promise;
+    return {...await original(token), shouldReEncrypt: true};
+  };
+  const upgrade = createKeychain(helper, storage, 30);
+  await assert.rejects(upgrade.get(profile), {reason: "timeout"});
+  await keychain.forget(profile);
+  approval.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await upgrade.get(profile), null);
+});
+
+test("a blocked encryption backend cannot delay sign-in forever or perform a late write", async (t) => {
+  const storage = fakeStorage();
+  const {directory, helper, keychain} = await fakeKeychain(t, storage);
+  const profile = join(directory, "profile.json");
+  const record = {scope: "pilot", username: "alice", password: "fixture"};
+  await keychain.put(profile, record);
+  const approval = Promise.withResolvers();
+  storage.isAsyncEncryptionAvailable = () => approval.promise;
+  const upgrade = createKeychain(helper, storage, 30);
+  await assert.rejects(upgrade.put(profile, {...record, password: "other"}), {reason: "timeout"});
+  approval.resolve(true);
+  assert.deepEqual(await upgrade.get(profile), record);
+});
+
+test("an upgrade keeps a scoped record and distinguishes helper refusal from absence", async (t) => {
+  const storage = fakeStorage();
+  const {directory, helper, keychain} = await fakeKeychain(t, storage);
+  const profile = join(directory, "profile.json");
+  const record = {scope: "pilot", username: "alice", password: "fixture"};
+  await keychain.put(profile, record);
+  const source = await readFile(helper, "utf8");
+  const upgrade = createKeychain(helper, storage);
+  for (const [code, reason] of [[3, "locked"], [4, "denied"], [1, "unavailable"]]) {
+    await writeFile(helper, "#!/usr/bin/env node\nprocess.exit(" + code + ");\n");
+    await assert.rejects(upgrade.get(profile), {reason});
+  }
+  await writeFile(helper, source + "\n// second build\n");
+  assert.deepEqual(await upgrade.get(profile), record);
+});

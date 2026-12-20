@@ -36,10 +36,16 @@ static OSStatus readItem(NSDictionary *query, CFTypeRef *value) {
     return SecItemCopyMatching((__bridge CFDictionaryRef)request, value);
 }
 
-static int getItem(NSDictionary *query) {
+static BOOL keychainIsUnlocked(SecKeychainRef keychain);
+
+static int getItem(SecKeychainRef keychain, NSDictionary *query) {
     CFTypeRef value = NULL;
     OSStatus status = readItem(query, &value);
     if (status == errSecItemNotFound) return 2;
+    if (status == errSecAuthFailed || status == errSecInteractionNotAllowed ||
+        status == errSecUserCanceled) {
+        return keychainIsUnlocked(keychain) ? 4 : 3;
+    }
     if (status != errSecSuccess) return 1;
     NSData *data = CFBridgingRelease(value);
     if (![data isKindOfClass:NSData.class] || !data.length || data.length > RecordLimit) {
@@ -104,7 +110,7 @@ int main(int argc, const char *argv[]) {
         NSDictionary *query = matchingItem(keychain, [NSString stringWithUTF8String:argv[2]]);
         int result = 1;
         if ([operation isEqualToString:@"get"]) {
-            result = getItem(query);
+            result = getItem(keychain, query);
         } else if ([operation isEqualToString:@"put"]) {
             result = putItem(keychain, query);
         } else if ([operation isEqualToString:@"forget"]) {

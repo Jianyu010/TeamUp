@@ -1873,6 +1873,14 @@ const wakeOnMention = get("wake-on-mention");
 const preferenceStatus = get("login-preference-status");
 const rememberLoginLabel = get("remember-login-label");
 
+const savedSignInHints = {
+  locked: "Unlock your login Keychain and reopen this window, or sign in here.",
+  denied: "Keychain access was denied. Check access for TeamUp and reopen this window, or sign in here.",
+  timeout: "Keychain did not respond in time. Check macOS prompts and reopen this window, or sign in here.",
+  unavailable: "Saved sign-in is unavailable. Check Keychain and reopen this window, or sign in here.",
+  scope_changed: "The saved sign-in belongs to another connection. Check the Server before signing in.",
+};
+
 async function loadRememberOption() {
   rememberLogin.checked = false;
   rememberLoginLabel.hidden = true;
@@ -1880,6 +1888,10 @@ async function loadRememberOption() {
   try {
     const result = await read("/api/login");
     rememberLoginLabel.hidden = signIn.hidden || result.remember_available !== true;
+    const status = get("sign-in-status");
+    if (!signIn.hidden && !status.textContent && Object.hasOwn(savedSignInHints, result.remember_issue)) {
+      status.textContent = savedSignInHints[result.remember_issue];
+    }
   } catch {
     // Interactive sign-in is available while the preference check is retried.
   }
