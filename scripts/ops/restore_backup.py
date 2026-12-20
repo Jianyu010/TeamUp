@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import importlib
 import os
 import re
 import sqlite3
@@ -11,11 +12,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from snapshot_sqlite import DEFAULT_TIMEOUT_SECONDS, snapshot_database
-from teamup_server.private_paths import (
-    PrivatePathError,
-    private_tempdir,
-    require_windows_private,
-)
 
 
 class RestoreError(Exception):
@@ -44,16 +40,17 @@ def restore_database(
         raise RestoreError("SHA-256 must be 64 lowercase hexadecimal characters")
     parent = destination.parent.resolve(strict=True)
     if sys.platform == "win32":
+        private = importlib.import_module("teamup_server.private_paths")
         try:
-            require_windows_private(parent)
-            require_windows_private(source, directory=False)
-            with private_tempdir(parent) as staging:
+            private.require_windows_private(parent)
+            private.require_windows_private(source, directory=False)
+            with private.private_tempdir(parent) as staging:
                 staged = staging / "verified.sqlite3"
                 copy_verified_snapshot(source, staged, expected_digest)
                 snapshot_database(
                     staged, parent / destination.name, timeout_seconds=timeout_seconds
                 )
-        except PrivatePathError as exc:
+        except private.PrivatePathError as exc:
             raise RestoreError(exc.category) from None
         except (ValueError, sqlite3.Error) as exc:
             raise RestoreError(

@@ -10,6 +10,8 @@ from teamup_server.private_paths import (
     require_private,
 )
 
+from tests._env import minimal_env
+
 
 def test_created_directory_is_private(tmp_path):
     target = create_private_directory(tmp_path / "private")
@@ -41,6 +43,7 @@ def test_administrators_grant_is_refused(tmp_path):
         ["icacls", str(target), "/grant", "Administrators:(OI)(CI)F"],
         check=True,
         capture_output=True,
+        env=minimal_env(),
     )
     with pytest.raises(PrivatePathError) as failure:
         require_private(target)
@@ -58,6 +61,7 @@ def test_accounts_refuses_an_unsafe_directory_without_creating_the_database(tmp_
         [sys.executable, "-m", "teamup_server.main", "accounts", "--db", str(database), "list"],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert result.returncode != 0
@@ -103,6 +107,7 @@ def test_snapshot_and_restore_round_trip_in_a_private_directory(tmp_path):
         ],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert created.returncode == 0, created.stderr
@@ -121,6 +126,7 @@ def test_snapshot_and_restore_round_trip_in_a_private_directory(tmp_path):
         ],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert restored_run.returncode == 0, restored_run.stderr
@@ -151,6 +157,7 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=minimal_env(),
     )
     try:
         deadline = time.monotonic() + 15
@@ -179,6 +186,7 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
         ],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
         timeout=15,
     )
@@ -205,6 +213,7 @@ def test_provision_and_verify_commands(tmp_path):
         [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(target)],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert provision.returncode == 0, provision.stderr
@@ -212,6 +221,7 @@ def test_provision_and_verify_commands(tmp_path):
         [sys.executable, "-m", "teamup_server.main", "verify", "--path", str(target)],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert verify.returncode == 0, verify.stderr
@@ -220,6 +230,7 @@ def test_provision_and_verify_commands(tmp_path):
         [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(target)],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert occupied.returncode != 0
@@ -237,11 +248,13 @@ def test_verify_refuses_an_unsafe_descendant(tmp_path):
         ["icacls", str(child), "/grant", "Administrators:F"],
         check=True,
         capture_output=True,
+        env=minimal_env(),
     )
     result = subprocess.run(
         [sys.executable, "-m", "teamup_server.main", "verify", "--path", str(target)],
         check=False,
         capture_output=True,
+        env=minimal_env(),
         text=True,
     )
     assert result.returncode != 0

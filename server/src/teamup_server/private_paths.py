@@ -361,6 +361,7 @@ if sys.platform == "win32":
             _kernel32.CloseHandle(handle)
 
     def _create_private_directory(path: Path) -> None:
+        _windows_ancestry(path)
         sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
         descriptor = ctypes.c_void_p()
         if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -379,6 +380,7 @@ if sys.platform == "win32":
 
     def require_private(path: str | Path, *, directory: bool = True) -> Path:
         target = Path(path)
+        _windows_ancestry(target)
         _windows_private(target, directory=directory)
         return target
 

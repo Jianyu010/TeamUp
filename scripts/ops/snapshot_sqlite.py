@@ -1,6 +1,7 @@
 """Take a validated SQLite snapshot as a database host operator."""
 
 import argparse
+import importlib
 import math
 import os
 import sqlite3
@@ -11,11 +12,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
-
-from teamup_server.private_paths import (
-    PrivatePathError,
-    require_windows_private,
-)
 
 DEFAULT_TIMEOUT_SECONDS = 60
 
@@ -63,10 +59,11 @@ def snapshot_database(
         raise ValueError("SQLite snapshot timeout must be a positive finite number")
     parent = destination.parent.resolve(strict=True)
     if sys.platform == "win32":
+        private = importlib.import_module("teamup_server.private_paths")
         try:
-            require_windows_private(parent)
+            private.require_windows_private(parent)
             if source.exists():
-                require_windows_private(source, directory=False)
+                private.require_windows_private(source, directory=False)
             destination = parent / destination.name
             if os.path.lexists(destination):
                 raise FileExistsError("destination already exists")
@@ -80,15 +77,15 @@ def snapshot_database(
                 copy_database(source, staging, timeout_seconds)
                 with staging.open("rb+") as file:
                     os.fsync(file.fileno())
-                require_windows_private(staging, directory=False)
+                private.require_windows_private(staging, directory=False)
                 os.rename(staging, destination)
-                require_windows_private(destination, directory=False)
+                private.require_windows_private(destination, directory=False)
             except BaseException:
                 if staging.exists():
                     staging.unlink()
                 raise
             return
-        except PrivatePathError as exc:
+        except private.PrivatePathError as exc:
             raise ValueError(exc.category) from None
     info = parent.stat()
     if (
