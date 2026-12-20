@@ -971,6 +971,8 @@ def test_bounded_absence_and_post_budget_over_100_rows(tmp_path, monkeypatch):
             sent = await message(server, room, who="b")
             assert api.walks == 5
             assert len(api.posts) == posts + 2
+            assert api.posts[-1] == api.posts[-2]
+            assert sum(row["text"] == api.posts[-1] for row in api.history) == 1
             assert await message(server, room, who="b") == sent
             assert len(api.posts) == posts + 2
             assert full and not any(full)

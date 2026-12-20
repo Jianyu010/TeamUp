@@ -1462,6 +1462,41 @@ def test_bounded_walk_budget(tmp_path, rows):
 
     asyncio.run(run())
 
+def test_first_observation_key_restarts_on_a_late_row(tmp_path):
+    f, h, _mid = start(tmp_path)
+    f._settle = 10
+    clock = [0]
+    f._timer = lambda: clock[0]
+    h.extend(
+        [
+            row(2, op(2, "join_room", key="two", membership_revision=0)),
+            row(4, op(4, "join_room", key="four", membership_revision=0)),
+        ]
+    )
+    for started in (5, 6):
+        clock[0] = started
+        if started == 6:
+            h.insert(2, row(3, op(3, "join_room", key="three", membership_revision=0)))
+        f.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=started,
+            full=False,
+        )
+    clock[0] = 15
+    f.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=15,
+        full=False,
+    )
+    assert f.anchor() == 2
+
+
 def _public_room(tmp_path, changes, name="room"):
     from teamup_client._fold_writes import PublicRoom
     from teamup_client.communication import Change, FoldEvidence, Page
@@ -1607,12 +1642,23 @@ def test_missing_anchor_with_a_missing_row_diverges_and_persists(tmp_path):
 
 
 def test_crash_before_commit_on_a_bounded_read(tmp_path, monkeypatch):
+    import json
+
     from teamup_client.fold import Fold
 
     f, h, _mid = start(tmp_path)
     commit(f, h)
-    anchor = f.anchor()
     h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    f.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=False,
+    )
+    with closing(sqlite3.connect(f._path)) as db:
+        before = json.loads(db.execute("SELECT state FROM fold_state").fetchone()[0])
     calls = 0
     original = Fold._save
 
@@ -1634,7 +1680,12 @@ def test_crash_before_commit_on_a_bounded_read(tmp_path, monkeypatch):
             full=False,
         )
     reopened = replica(tmp_path)
-    assert reopened.anchor() == anchor
+    with closing(sqlite3.connect(reopened._path)) as db:
+        after = json.loads(db.execute("SELECT state FROM fold_state").fetchone()[0])
+    assert (after["cursor"], after["anchor_chain"]) == (
+        before["cursor"],
+        before["anchor_chain"],
+    )
     for _ in range(2):
         reopened.refresh(
             h,
