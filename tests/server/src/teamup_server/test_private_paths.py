@@ -398,5 +398,5 @@ def test_close_timeout_keeps_the_guard_and_refuses_new_work(tmp_path):
         pass
     assert failure.value.code == "storage_closed"
     thread.join()
-    assert core.close(timeout=1) is True
-    assert closed == [True]
+    assert core.close(timeout=1) is False
+    assert closed == []

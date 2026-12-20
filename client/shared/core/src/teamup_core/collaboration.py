@@ -2221,10 +2221,43 @@ class Collaboration:
         self,
         db_path: str | Path,
         enrollment_keys: Mapping[str, str],
-        **kwargs,
+        *,
+        task_stall_after: int | None = None,
+        task_reminder_interval: int | None = None,
+        leadership_deaf_grace: int | None = None,
+        clock: Callable[[], datetime] | None = None,
+        id_factory: Callable[[str], UUID] = random_id,
+        liveness: LivenessPolicy | None = None,
+        allow_private_room_creation: bool = True,
+        private_archive_dir: str | Path | None = None,
+        private_archive_destination: str | None = None,
+        private_archive_policy_summary: str | None = None,
+        ordinary_backup_summary: str | None = None,
+        reconciliation_ledger_path: str | Path | None = None,
+        command_journal: CommandJournal | None = None,
+        projection_room_id: str | None = None,
+        storage_guard: StorageGuard | None = None,
     ):
         try:
-            self._initialize(db_path, enrollment_keys, **kwargs)
+            self._initialize(
+                db_path,
+                enrollment_keys,
+                task_stall_after=task_stall_after,
+                task_reminder_interval=task_reminder_interval,
+                leadership_deaf_grace=leadership_deaf_grace,
+                clock=clock,
+                id_factory=id_factory,
+                liveness=liveness,
+                allow_private_room_creation=allow_private_room_creation,
+                private_archive_dir=private_archive_dir,
+                private_archive_destination=private_archive_destination,
+                private_archive_policy_summary=private_archive_policy_summary,
+                ordinary_backup_summary=ordinary_backup_summary,
+                reconciliation_ledger_path=reconciliation_ledger_path,
+                command_journal=command_journal,
+                projection_room_id=projection_room_id,
+                storage_guard=storage_guard,
+            )
         except BaseException:
             storage = getattr(self, "_storage", None)
             if storage is not None:
@@ -3368,7 +3401,9 @@ class Collaboration:
         try:
             storage.verify()
         except BaseException:
-            self._storage_failed()
+            with self._storage_condition:
+                if self._storage_state == "open":
+                    self._storage_state = "failed"
             raise
 
     def _storage_failed(self) -> None:
@@ -3398,26 +3433,36 @@ class Collaboration:
             connection.execute("PRAGMA foreign_keys = ON")
         except BaseException:
             connection.close()
+            self._storage_failed()
             raise
         return connection
 
     def close(self, timeout: float | None = None) -> bool:
         """Stop new operations, drain active transactions, release once.
 
-        Returns False when the timeout expires; the guard then stays held and
-        new operations remain refused until process exit.
+        A timeout is terminal: the guard stays held and new operations remain
+        refused until process exit.
         """
-        with self._storage_condition:
+        deadline = None if timeout is None else monotonic() + timeout
+        if deadline is None:
+            self._storage_condition.acquire()
+        else:
+            if not self._storage_condition.acquire(
+                timeout=max(0.0, deadline - monotonic())
+            ):
+                self._storage_state = "drain_timeout"
+                return False
+        try:
             if self._storage_state in ("closed", "unguarded"):
                 self._storage_closed = True
                 return True
+            if self._storage_state == "drain_timeout":
+                return False
             self._storage_state = "closing"
-            if timeout is None:
-                while self._storage_active:
+            while self._storage_active:
+                if deadline is None:
                     self._storage_condition.wait()
-            else:
-                deadline = monotonic() + timeout
-                while self._storage_active:
+                else:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         self._storage_state = "drain_timeout"
@@ -3426,6 +3471,8 @@ class Collaboration:
             storage, self._storage = self._storage, None
             self._storage_state = "closed"
             self._storage_closed = True
+        finally:
+            self._storage_condition.release()
         if storage is not None:
             storage.close()
         return True
