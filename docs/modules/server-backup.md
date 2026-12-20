@@ -36,17 +36,25 @@ This section states only how backup, restore and migration fit that policy.
   the directory, database, sidecars, maintenance-notice store and private
   archive before opening SQLite. A refusal uses
   a stable error category and never prints a raw path.
-- **Existing deployment.** Stop the Server cleanly, confirm no sidecars
-  remain, and copy the database and the maintenance-notice database as the
-  owning account into a new private directory. Verify the copy, then start
-  there. Deployments with any recorded `artifact_path` cannot migrate yet, even if
-  `private_archive_dir` is no longer configured: the database stores each archive's full path in `artifact_path`, so a
-  database-only copy leaves the archives in the old location and moving them
-  breaks those paths. Affected operators stay on the current release until
-  migration is supported and check for recorded paths before installing the
-  new version. Refuse such a migration with a clear category and leave
-  the original intact. Keep the original until the new copy serves, then
-  delete or secure the old copy because it is still readable private data.
+- **Existing deployment.** This is a migration, not first setup. Stop the
+  Server cleanly and keep all writers stopped. Run the pre-install checker; an
+  exit 2 (inconclusive) stops the migration, and a nonempty WAL or any rollback
+  journal also stops it. A 0-byte `-wal` and a `-shm` left by the checker stay
+  in place and are not copied or deleted. Create a fresh root with
+  `teamup-server provision --path C:\ProgramData\TeamUp --for-migration`
+  (no first-setup marker). Copy the database and the maintenance-notice
+  database as the owning account, recheck the source before each copy, verify,
+  then start there. Restore and migration may populate this marker-free root;
+  if a marker exists, consume it durably first or refuse. Deployments with any
+  recorded `artifact_path` cannot migrate yet, even if `private_archive_dir`
+  is no longer configured: the database stores each archive's full path in
+  `artifact_path`, so a database-only copy leaves the archives in the old
+  location and moving them breaks those paths. Affected operators stay on the
+  current release until migration is supported and check for recorded paths
+  before installing the new version. Refuse such a migration with a clear
+  category and leave the original intact. Keep the original until the new copy
+  serves, then delete or secure the old copy because it is still readable
+  private data.
 - **Before installing the Windows release.** With the current release still
   installed, run `python scripts/ops/check_windows_migration.py --db PATH`.
   It opens the database read-only, prints no paths, and returns `status: ok`

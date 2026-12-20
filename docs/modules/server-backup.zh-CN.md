@@ -28,11 +28,16 @@
 - **所有打开数据库的命令。** `teamup-server`、`accounts`、`rotate-sync-generation`、`reconcile-restore` 和
   `maintenance-notice` 在打开 SQLite 前验证目录、数据库、sidecar、维护通知存储和私有归档。拒绝时使用稳定
   错误类别，不打印原始路径。
-- **已有部署。** 干净停止 Server，确认没有残留 sidecar，以拥有者账户把数据库和维护通知数据库
-  复制到新的私有目录，验证后再从新目录启动。只要数据库记录过任何 `artifact_path` 就暂不能迁移，即使现在已不再配置
-  `private_archive_dir`：数据库在 `artifact_path` 中保存每个归档的完整路径，只复制数据库会把归档
-  留在旧位置，移动归档又会破坏这些路径。此类迁移必须以明确的错误类别拒绝，并保留原文件；受影响的运维人员应在迁移获得支持前继续使用当前版本，并在安装新版本前检查是否存在已记录的路径。新副本可用前保留原文件，之后删除
-  或安全保护旧副本，因为它仍是可读的私有数据。
+- **已有部署。** 这是迁移，不是首次安装。干净停止 Server 并保持所有写入方停止。先运行安装前检查；
+  exit 2（不确定）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal`
+  和 `-shm` 原地保留，不复制也不删除。用
+  `teamup-server provision --path C:\ProgramData\TeamUp --for-migration` 创建无首次安装 marker 的新根。
+  以拥有者账户复制数据库和维护通知数据库，每次复制前重新检查源，验证后再从新目录启动。restore 和迁移
+  可以填充无 marker 的根；若存在 marker，必须先持久消费，否则拒绝。只要数据库记录过任何
+  `artifact_path` 就暂不能迁移，即使现在已不再配置 `private_archive_dir`：数据库在 `artifact_path`
+  中保存每个归档的完整路径，只复制数据库会把归档留在旧位置，移动归档又会破坏这些路径。此类迁移必须以明确的
+  错误类别拒绝，并保留原文件；受影响的运维人员应在迁移获得支持前继续使用当前版本，并在安装新版本前检查是否存在
+  已记录的路径。新副本可用前保留原文件，之后删除或安全保护旧副本，因为它仍是可读的私有数据。
 - **安装 Windows 新版本之前。** 在仍使用当前版本时运行
   `python scripts/ops/check_windows_migration.py --db PATH`。它只读打开数据库，不打印路径，
   返回 `status: ok` 或带已记录归档路径数量的 `status: migration_blocked`。若被阻止，请继续使用
