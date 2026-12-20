@@ -17,22 +17,33 @@ Windows 主机以拥有数据目录的服务账户运行 `teamup-server` 和快�
 - **链接与 sidecar。** 数据目录或数据库是重解析点（junction 或符号链接）时拒绝。SQLite sidecar 与数据库同样检查。
 - **检查位置。** Server 打开 SQLite 前、发布快照前、恢复替换文件前、打开维护通知存储前，都执行同一检查。
 
-运维人员可按以下方式创建目录，并替换账户：
+运维人员应创建一个全新的空目录，并替换账户；任何命令失败都必须停止。请在写入任何 TeamUp 数据之前完成，不要复用已有数据的目录。参见
+[`icacls` 参考](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)。
 
 ```powershell
+$ErrorActionPreference = "Stop"
 $account = "CONTOSO\teamup"
-New-Item -ItemType Directory C:\ProgramData\TeamUp
-icacls C:\ProgramData\TeamUp /inheritance:r
-icacls C:\ProgramData\TeamUp /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+$dir = "C:\ProgramData\TeamUp"
+New-Item -ItemType Directory $dir
+icacls $dir /inheritance:r
+icacls $dir /setowner $account
+icacls $dir /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+# 验证所有者，以及新建子项只继承这两项授权。
+(Get-Acl $dir).Owner
+New-Item -ItemType File "$dir\probe" -Force
+icacls "$dir\probe"
+Remove-Item "$dir\probe"
 ```
+
+探测文件必须显示服务账户为所有者，且允许项只有服务账户和 `LocalSystem`；出现继承的 `Users` 或 `Administrators` 项即为配置失败。通过检查后才能写入数据。
 
 ### 兼容性变化：Windows 启动拒绝
 
 数据目录不私有时，Server 拒绝启动。这是 Windows 上新增的拒绝，也是需要记录的兼容性变化：已有 Windows 部署必须先修正 ACL 再升级。POSIX 启动行为不变。错误会指出路径和失败的规则。
 
-**快照、恢复与迁移。** `snapshot_sqlite.py`、`restore_backup.py` 和 Native migration 单元使用同一检查。Windows 发布路径以独占方式打开目标，写入并刷新后替换，且不跟随重解析点；POSIX 的目录 FD 与 link 路径保持不变。检查或捕获失败时不发布任何文件。Linux receiver、定时异地备份和服务端更新服务在 v1 仍仅支持 POSIX；Windows 主机不运行它们。
+**快照、恢复与迁移。** `snapshot_sqlite.py`、`restore_backup.py` 和 Native migration 单元使用同一检查。Windows 发布路径先在目标目录中暂存私有临时文件，验证后再以不覆盖、不跟随重解析点的原子操作发布；POSIX 的目录 FD 与 link 路径保持不变。目标已存在、并发创建、sidecar 冲突或写入中断都会失败，原文件保持不变，不留下部分目标。Linux receiver、定时异地备份和服务端更新服务在 v1 仍仅支持 POSIX；Windows 主机不运行它们。
 
-其余 POSIX 依赖是明确的，未单独决定前在 Windows 上保持不支持：`snapshot_sqlite.py` 的目录 FD 与 `os.link`，`pull_backup.py` 的 `fcntl` 锁与 `O_NOFOLLOW`，以及 `admin_updates/runner.py` 的 AF_UNIX 传输。`pull_backup.py`、`dispatch_backup.py` 和 receiver timer 不安装到 Windows。
+其余 POSIX 依赖是明确的，未单独决定前在 Windows 上保持不支持：`snapshot_sqlite.py` 的目录 FD 与 `os.link`，`pull_backup.py` 的 `fcntl` 锁与 `O_NOFOLLOW`，以及 `admin_updates/runner.py` 与 `scripts/ops/server_update/worker.py` 的 AF_UNIX 传输。`pull_backup.py`、`dispatch_backup.py` 和 receiver timer 不安装到 Windows。
 
 **测试。** 私有目录可启动并响应一次 loopback 请求；存在继承的 `Users` 或 `Administrators` ACE 时以类型化错误拒绝启动。helper 覆盖所有者匹配/不匹配、继承 ACE、显式 `Administrators` 授权、`LocalSystem`、DACL 缺失或不可读、重解析点和 sidecar。Windows 上完成快照/恢复往返，检查失败时不留下目标文件。Native `migration` parity 单元在 Windows 上运行。现有 POSIX 套件保持不变。
 

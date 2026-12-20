@@ -34,14 +34,29 @@ exactly as they are. Windows uses the equivalent ACL rule:
   before a snapshot is published, before a restore replaces a file, and before
   the maintenance-notice store is opened.
 
-Operators create the directory like this, replacing the account:
+Operators create a fresh, empty directory like this, replacing the account,
+and must stop on any command error. Do this before any TeamUp data exists; do
+not reuse a directory that already contains data. See the
+[`icacls` reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls).
 
 ```powershell
+$ErrorActionPreference = "Stop"
 $account = "CONTOSO\teamup"
-New-Item -ItemType Directory C:\ProgramData\TeamUp
-icacls C:\ProgramData\TeamUp /inheritance:r
-icacls C:\ProgramData\TeamUp /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+$dir = "C:\ProgramData\TeamUp"
+New-Item -ItemType Directory $dir
+icacls $dir /inheritance:r
+icacls $dir /setowner $account
+icacls $dir /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+# Verify the owner and that a new child inherits only these two grants.
+(Get-Acl $dir).Owner
+New-Item -ItemType File "$dir\probe" -Force
+icacls "$dir\probe"
+Remove-Item "$dir\probe"
 ```
+
+The probe must show the service account as owner and only the service account
+and `LocalSystem` as allow entries; inherited `Users` or `Administrators`
+entries are a setup failure. Provision data only after this check passes.
 
 ### Compatibility change: Windows startup refusal
 
@@ -53,16 +68,19 @@ the failing rule.
 
 **Snapshot, restore and migration.** `snapshot_sqlite.py`,
 `restore_backup.py` and the Native migration cell use the shared check. The
-Windows publish path opens the destination exclusively, writes and flushes it,
-then replaces it without following a reparse point; the POSIX directory-FD and
-link path stays as it is. A failed check or capture publishes nothing. The
-Linux receiver, scheduled off-host backups and the server update service
-remain POSIX-only in v1; a Windows host does not run them.
+Windows publish path stages a private temporary file in the destination
+directory, verifies it, then publishes atomically without replacement, using a
+no-overwrite operation that does not follow a reparse point. The POSIX
+directory-FD and link path stays as it is. An existing destination, a
+concurrent creator, a sidecar conflict or an interrupted write fails with the
+original files intact and no partial destination. The Linux receiver,
+scheduled off-host backups and the server update service remain POSIX-only in
+v1; a Windows host does not run them.
 
 The remaining POSIX dependencies are explicit and stay unsupported on Windows
 until separately decided: `snapshot_sqlite.py` directory FDs and `os.link`,
 `pull_backup.py` `fcntl` locking and `O_NOFOLLOW`, and the AF_UNIX transport
-in `admin_updates/runner.py`. `pull_backup.py`, `dispatch_backup.py` and the
+in `admin_updates/runner.py` and `scripts/ops/server_update/worker.py`. `pull_backup.py`, `dispatch_backup.py` and the
 receiver timer are not installed on Windows.
 
 **Tests.** A private directory starts and serves a loopback request; an
