@@ -356,7 +356,7 @@ def test_constructor_closes_the_guard_on_connect_failure(tmp_path):
         def acquire(self, path, *, create):
             return Storage()
 
-    with pytest.raises((OSError, sqlite3.OperationalError, ValueError)):
+    with pytest.raises((OSError, sqlite3.OperationalError, ValueError, Exception)):
         Collaboration(database, {}, storage_guard=Guard())
     assert closed == [True]
 

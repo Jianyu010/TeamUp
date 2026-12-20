@@ -86,6 +86,7 @@ def _compose(
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
     reconciliation_ledger_path: Path | None = None,
+    allow_create: bool = True,
 ) -> Gateway:
     collaboration = Collaboration(
         db_path,
@@ -102,7 +103,7 @@ def _compose(
         ordinary_backup_summary=ordinary_backup_summary,
         reconciliation_ledger_path=reconciliation_ledger_path,
         storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
-        allow_create=True,
+        allow_create=allow_create,
     )
     period = (
         min(
@@ -195,7 +196,7 @@ def _consume_marker(root: Path) -> bool:
 def _require_windows_database(
     db: Path, archive: Path | None = None, *, allow_create: bool = False
 ) -> dict:
-    identities: dict[str, tuple[int, int]] = {}
+    identities: dict[str, object] = {"allow_create": False}
     if sys.platform != "win32":
         return identities
     try:
@@ -212,6 +213,7 @@ def _require_windows_database(
                     raise ValueError("private_path_sidecar")
             if not allow_create or not _consume_marker(db.parent):
                 raise ValueError("private_path_marker_missing")
+            identities["allow_create"] = True
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db) + suffix)
             if sidecar.exists():
@@ -276,11 +278,11 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            _require_windows_database(args.db)
+            setup = _require_windows_database(args.db)
             core = Collaboration(
                 args.db, {},
                 storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
-                allow_create=False,
+                allow_create=bool(setup.get("allow_create")),
             )
             try:
                 core.rotate_server_generation()
@@ -305,11 +307,11 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            _require_windows_database(args.db)
+            setup = _require_windows_database(args.db)
             core = Collaboration(
                 args.db, {},
                 storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
-                allow_create=False,
+                allow_create=bool(setup.get("allow_create")),
             )
             try:
                 summary = core.reconcile_restored_database(
@@ -327,13 +329,13 @@ def main() -> None:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
         try:
-            _require_windows_database(
+            setup = _require_windows_database(
                 args.db, allow_create=args.command == "create"
             )
             core = Collaboration(
                 args.db, {},
                 storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
-                allow_create=args.command == "create",
+                allow_create=bool(setup.get("allow_create")),
             )
             try:
                 account_cli.run(args, core)
@@ -414,7 +416,7 @@ def main() -> None:
     if not _loopback(host) and not args.tls_cert:
         parser.error("Non-loopback listeners require TLS")
     try:
-        _require_windows_database(
+        setup = _require_windows_database(
             args.db, args.private_archive_dir, allow_create=True
         )
         gateway = _compose(
@@ -434,6 +436,7 @@ def main() -> None:
             allow_private_room_creation=args.allow_private_rooms,
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
+            allow_create=bool(setup.get("allow_create")),
         )
     except (ValueError, CollaborationError, PrivatePathError) as exc:
         parser.error(str(exc))

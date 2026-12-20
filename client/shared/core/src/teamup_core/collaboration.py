@@ -2353,9 +2353,9 @@ class Collaboration:
             exists = requested.exists()
             if not exists and not allow_create:
                 raise CollaborationError("private_path_database_missing")
-            self._storage = storage_guard.acquire(
-                requested, create=not exists and allow_create
-            )
+            created = not exists and allow_create
+            self._storage = storage_guard.acquire(requested, create=created)
+            self._storage_created = created
             self._storage_state = "open"
             db_path = self._storage.path
         self._db_path = Path(db_path).resolve()
@@ -2399,6 +2399,13 @@ class Collaboration:
                 self._room_changes_ready = True
                 return
         else:
+            if (
+                self._storage is not None
+                and not self._storage_created
+                and self._db_path.exists()
+                and self._db_path.stat().st_size == 0
+            ):
+                raise CollaborationError("private_path_database_uninitialized")
             if (
                 self._storage is not None
                 and self._db_path.exists()
