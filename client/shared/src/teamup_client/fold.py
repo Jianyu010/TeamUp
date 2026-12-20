@@ -164,12 +164,12 @@ class Fold:
         return str(uuid5(NAMESPACE_URL, _pack([*self._scope[:2], account, member_key])))
 
     def anchor(self):
-        """The backend position and chained digest of the last applied row."""
+        """The backend position of the last applied row."""
         with write_transaction(self._path) as db:
             state = self._load(db)
             if state.cursor == 0 or state.anchor_position is None:
                 return None
-            return state.anchor_position, state.anchor_chain
+            return state.anchor_position
 
     def _load(self, db):
         row = db.execute("SELECT reader,cursor,state FROM fold_state").fetchone()
@@ -589,10 +589,6 @@ class Fold:
                 for i in range(1, len(rows)):
                     if rows[i - 1].position >= rows[i].position:
                         return "full_walk"
-                for i in range(anchor_at + 1):
-                    index = base + i
-                    if index < old and _digest(asdict(rows[i])) != prior[index]:
-                        return "full_walk"
 
             state.history_through_us = history_through_us
             # Backend timestamps may regress even though positions never do.
@@ -618,7 +614,7 @@ class Fold:
                         break
                     if full:
                         chains[absolute] = chain
-                        if absolute == old - 1 and chain != stored_chain:
+                        if absolute == old - 1 and stored_chain and chain != stored_chain:
                             state.diverge(
                                 row.sender if row.edited else "history_lost"
                             )
@@ -669,7 +665,7 @@ class Fold:
             )
             self._acl(state, projection, readers, snapshot_us)
             self._save(db, state, old)
-        self._first = {**self._first, **observed}
+        self._first = observed
         return state.status
 
     def _apply(self, db, projection, state, row):

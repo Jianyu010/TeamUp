@@ -1262,7 +1262,7 @@ def test_bounded_refresh_matches_a_full_walk(tmp_path):
     anchor = f.anchor()
     assert anchor is not None
     h.append(row(3, op(3, "join_room", key="three", membership_revision=0), account="B"))
-    bounded = [r for r in h if r.position >= anchor[0]]
+    bounded = [r for r in h if r.position >= anchor]
     for _ in range(2):
         status = f.refresh(
             bounded,
@@ -1273,7 +1273,7 @@ def test_bounded_refresh_matches_a_full_walk(tmp_path):
             full=False,
         )
     assert status == "ready"
-    assert f.anchor()[0] == h[-1].position
+    assert f.anchor() == h[-1].position
     cold = replica(tmp_path / "cold")
     commit(cold, h)
     assert snapshot(f) == snapshot(cold)
@@ -1285,7 +1285,7 @@ def test_bounded_refresh_asks_for_a_full_walk(tmp_path):
     commit(f, h)
     anchor = f.anchor()
     h.append(row(3, op(3, "join_room", key="three", membership_revision=0), account="B"))
-    bounded = [r for r in h if r.position >= anchor[0]]
+    bounded = [r for r in h if r.position >= anchor]
     missing = [
         f.refresh(
             bounded[1:],
@@ -1394,6 +1394,7 @@ def test_first_observation_key_restarts_on_a_late_row(tmp_path):
             snapshot_us=SNAPSHOT,
             history_through_us=SNAPSHOT,
             started=started,
+            full=False,
         )
     clock[0] = 15
     f.refresh(
@@ -1402,5 +1403,129 @@ def test_first_observation_key_restarts_on_a_late_row(tmp_path):
         snapshot_us=SNAPSHOT,
         history_through_us=SNAPSHOT,
         started=15,
+        full=False,
     )
-    assert f.anchor()[0] == 2
+    assert f.anchor() == 2
+
+
+def test_existing_fold_file_gains_an_anchor_on_a_full_walk(tmp_path):
+    import json
+
+    f, h, _mid = start(tmp_path)
+    commit(f, h)
+    with closing(sqlite3.connect(f._path)) as db, db:
+        row = db.execute("SELECT state FROM fold_state").fetchone()
+        state = json.loads(row[0])
+        state.pop("anchor_position", None)
+        state.pop("anchor_chain", None)
+        db.execute("UPDATE fold_state SET state=?", (json.dumps(state),))
+    reopened = replica(tmp_path)
+    status = reopened.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert status == "ready"
+    assert reopened.anchor() == h[-1].position
+
+
+def test_first_observation_is_dropped_when_a_row_disappears(tmp_path):
+    f, h, _mid = start(tmp_path)
+    f._settle = 10
+    clock = [100]
+    f._timer = lambda: clock[0]
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    f.refresh(h, readers=("A",), snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, started=100)
+    clock[0] = 105
+    f.refresh(h[:1], readers=("A",), snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, started=105)
+    clock[0] = 111
+    f.refresh(h, readers=("A",), snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, started=111)
+    assert f.anchor() == h[0].position
+
+
+def test_warm_and_cold_diverge_after_a_late_row_below_the_anchor(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(3, op(3, "join_room", key="three", membership_revision=0)))
+    commit(f, h)
+    cold = replica(tmp_path / "cold")
+    cold_rows = [
+        h[0],
+        row(2, op(2, "join_room", key="two", membership_revision=0)),
+        h[1],
+    ]
+    commit(cold, cold_rows)
+    assert cold.anchor() == 3
+    f.refresh(
+        cold_rows,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert f.read(snapshot_us=SNAPSHOT, readers=("A",))["status"] == "diverged"
+
+
+def test_full_walk_on_reopen_and_after_a_day(tmp_path):
+    import asyncio
+    from time import monotonic
+
+    from teamup_client._fold_writes import PublicRoom
+    from teamup_client.communication import Change, FoldEvidence, Page
+
+    evidence = FoldEvidence(
+        tenant="T", user="A", channel="C",
+        single_workspace=True, unique_order=True, full_history=True,
+        editing_disabled=True, deletion_restricted=True,
+    )
+
+    class Provider:
+        def __init__(self, changes):
+            self.changes = changes
+            self.calls = 0
+
+        def fold_evidence(self):
+            return evidence
+
+        async def read_changes(self, cursor):
+            self.calls += 1
+            end = len(self.changes) if cursor is None else int(cursor)
+            start = max(0, end - 100)
+            return Page(
+                tuple(reversed(self.changes[start:end])),
+                str(start) if start > 0 else None,
+                order="contract_newest_first",
+            )
+
+    changes = [
+        Change(
+            event_id=position, kind="message", conversation="C",
+            text=f"chat {position}", sender_user="A", sender_team="T",
+            ordered_at=position,
+        )
+        for position in range(1, 151)
+    ]
+    provider = Provider(changes)
+    directory = tmp_path / "reopen"
+    directory.mkdir()
+    room = PublicRoom(provider, directory, evidence)
+
+    async def run():
+        await room._walk()
+        await room._walk()
+        provider.calls = 0
+        room.full_walk_at = None
+        await room._walk()
+        assert provider.calls == 2
+        provider.calls = 0
+        room.full_walk_at = monotonic() - 86401
+        await room._walk()
+        assert provider.calls == 2
+        provider.calls = 0
+        await room._walk()
+        assert provider.calls == 1
+
+    asyncio.run(run())
