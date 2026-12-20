@@ -11,7 +11,7 @@ import httpx
 
 from ._local import LocalError, private_forward_socket
 from ._protocol import decode_json, is_integer, is_secret, is_string
-from .ipc import ClientError
+from .ipc import HANDOFF_REFUSAL_REASONS, ClientError
 
 
 class Request(Protocol):
@@ -107,13 +107,21 @@ _SERVER_SEND_REJECTIONS = frozenset({
 })
 
 
+def _refusal_reason(error) -> str | None:
+    reason = error.get("reason") if isinstance(error, dict) else None
+    if isinstance(reason, str) and reason in HANDOFF_REFUSAL_REASONS:
+        return reason
+    return None
+
+
 def _send_status_error(response, *, member_auth):
     """Pass through only a defined 4xx Server rejection; anything else is unknown."""
     status = response.status_code
     if not 400 <= status < 500:
         return outcome_unknown()
     try:
-        code = decode_json(response.content)["error"]["code"]
+        error = decode_json(response.content)["error"]
+        code = error["code"]
     except (KeyError, TypeError, ValueError, RecursionError):
         return outcome_unknown()
     if not (isinstance(code, str) and code in _SERVER_SEND_REJECTIONS):
@@ -124,7 +132,11 @@ def _send_status_error(response, *, member_auth):
                 "not_registered", "This binding has not registered with TeamUp"
             )
         return outcome_unknown()
-    return ClientError(code, ERROR_MESSAGES.get(code, "Server rejected the request"))
+    return ClientError(
+        code,
+        ERROR_MESSAGES.get(code, "Server rejected the request"),
+        reason=_refusal_reason(error),
+    )
 
 
 def _status_error(response, *, member_auth):
@@ -135,10 +147,13 @@ def _status_error(response, *, member_auth):
             "not_registered", "This binding has not registered with TeamUp"
         )
     try:
-        code = decode_json(response.content)["error"]["code"]
+        error = decode_json(response.content)["error"]
+        code = error["code"]
         if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
             return ClientError(
-                code, ERROR_MESSAGES.get(code, "Server rejected the request")
+                code,
+                ERROR_MESSAGES.get(code, "Server rejected the request"),
+                reason=_refusal_reason(error),
             )
     except (KeyError, TypeError, ValueError, RecursionError):
         pass

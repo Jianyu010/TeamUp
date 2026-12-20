@@ -8,6 +8,16 @@ from pathlib import Path
 from ._local import LocalError, open_endpoint
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
+HANDOFF_REFUSAL_REASONS = frozenset(
+    {
+        "stale_epoch",
+        "not_a_member",
+        "successor_unavailable",
+        "defer_pending",
+        "deadline_expired",
+    }
+)
+
 _HISTORY_OPERATIONS = frozenset(
     {
         "register",
@@ -30,10 +40,11 @@ _HISTORY_OPERATIONS = frozenset(
 class ClientError(Exception):
     """A failed TeamUp Client call."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, reason: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.reason = reason
 
 
 def _encode(socket_path, binding_key, method, params, session):
@@ -149,12 +160,19 @@ def _decode(response):
         if set(payload) == {"result"} and isinstance(payload["result"], dict):
             return payload["result"]
         if set(payload) == {"error"} and isinstance(payload["error"], dict):
-            code, message = (
+            code, message, reason = (
                 payload["error"].get("code"),
                 payload["error"].get("message"),
+                payload["error"].get("reason"),
             )
-            if isinstance(code, str) and isinstance(message, str):
-                raise ClientError(code, message)
+            if (
+                isinstance(code, str)
+                and isinstance(message, str)
+                and (reason is None or isinstance(reason, str))
+            ):
+                if reason not in HANDOFF_REFUSAL_REASONS:
+                    reason = None
+                raise ClientError(code, message, reason=reason)
     raise ValueError
 
 

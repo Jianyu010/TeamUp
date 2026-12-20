@@ -451,7 +451,7 @@
       }
     },
     "teamup_handoff_room_leadership": {
-      "description": "Transfer or defer room leadership using the current epoch. Choose requires both candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes for a choice before TeamUp appoints a successor. Set leave to depart on transfer.",
+      "description": "Transfer or defer room leadership using the current epoch. Choose requires both candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes for a choice before TeamUp appoints a successor. Set leave to depart on transfer. A conflict refusal carries a reason: stale_epoch, not_a_member, successor_unavailable, defer_pending or deadline_expired.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

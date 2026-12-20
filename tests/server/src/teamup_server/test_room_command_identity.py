@@ -111,6 +111,48 @@ def test_handoff_command_matches_direct_call(tmp_path):
     assert queued_result["left"] == direct_result["left"]
 
 
+def test_handoff_command_preserves_the_refusal_reason(tmp_path):
+    direct, d = setup(tmp_path, "direct-reason")
+    queued, q = setup(tmp_path, "queued-reason")
+    with pytest.raises(CollaborationError) as direct_stale:
+        direct.handoff_room_leadership(d["leader"], d["room"], 2, "auto")
+    with pytest.raises(CollaborationError) as queued_stale:
+        command(
+            queued, q["leader"], q["room"], "handoff_leadership",
+            {"leadership_epoch": 2, "mode": "auto"}, q["leader_id"],
+        )
+    assert (queued_stale.value.code, queued_stale.value.reason) == (
+        direct_stale.value.code, direct_stale.value.reason,
+    ) == ("conflict", "stale_epoch")
+
+    direct_invite = direct.invite_to_room(d["leader"], d["room"], d["peer2_id"], "peer2")
+    direct.join_room(d["peer2"], d["room"], invitation_id=direct_invite["invitation_id"])
+    queued_invite = queued.invite_to_room(q["leader"], q["room"], q["peer2_id"], "peer2")
+    queued.join_room(q["peer2"], q["room"], invitation_id=queued_invite["invitation_id"])
+    direct_peer = membership(direct, d["peer2"], d["room"])
+    queued_peer = membership(queued, q["peer2"], q["room"])
+    with pytest.raises(CollaborationError) as direct_unavailable:
+        direct.handoff_room_leadership(
+            d["leader"], d["room"], 1, "choose",
+            member_id=d["peer2_id"], membership_id=direct_peer,
+        )
+    with pytest.raises(CollaborationError) as queued_unavailable:
+        command(
+            queued, q["leader"], q["room"], "handoff_leadership",
+            {
+                "leadership_epoch": 1,
+                "mode": "choose",
+                "target_member_id": q["peer2_id"],
+                "target_membership_id": queued_peer,
+                "leave": False,
+            },
+            q["leader_id"],
+        )
+    assert (queued_unavailable.value.code, queued_unavailable.value.reason) == (
+        direct_unavailable.value.code, direct_unavailable.value.reason,
+    ) == ("conflict", "successor_unavailable")
+
+
 def test_confirm_command_returns_the_same_conflict(tmp_path):
     service, d = setup(tmp_path, "confirm")
     with pytest.raises(CollaborationError, match="conflict"):

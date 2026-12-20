@@ -1102,10 +1102,13 @@ ObserveInbox = Callable[[ChangeListener], AbstractContextManager[None]]
 class CollaborationError(Exception):
     """A rejection represented by a public collaboration error code."""
 
-    def __init__(self, code: str, *, retry_after: int | None = None):
+    def __init__(
+        self, code: str, *, retry_after: int | None = None, reason: str | None = None
+    ):
         super().__init__(code)
         self.code = code
         self.retry_after = retry_after
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -6228,7 +6231,8 @@ class Collaboration:
 
     @staticmethod
     def _leadership_actor(
-        connection: sqlite3.Connection, token: _Actor, room_id: str, epoch: int | None = None
+        connection: sqlite3.Connection, token: _Actor, room_id: str, epoch: int | None = None,
+        *, epoch_reason: str | None = None,
     ) -> sqlite3.Row:
         actor = _member(connection, token)["member_id"]
         _room_member(connection, room_id, actor, active=True)
@@ -6236,10 +6240,25 @@ class Collaboration:
         if state is None:
             raise CollaborationError("forbidden")
         if epoch is not None and state["leadership_epoch"] != epoch:
-            raise CollaborationError("conflict")
+            raise CollaborationError("conflict", reason=epoch_reason)
         if state["leader_member_id"] != actor or not _is_trusted_member(connection, room_id, actor):
             raise CollaborationError("forbidden")
         return state
+
+    @staticmethod
+    def _handoff_target_member(
+        connection: sqlite3.Connection, room_id: str, member_id: str, membership_id: str
+    ) -> bool:
+        """Whether a ``choose`` target is an active member with that membership."""
+        row = connection.execute(
+            "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+            (room_id, member_id),
+        ).fetchone()
+        return (
+            row is not None
+            and row["membership_id"] == membership_id
+            and _active_room_member(connection, room_id, member_id)
+        )
 
     @staticmethod
     def _recent_work(row: sqlite3.Row, active: int | None) -> dict | None:
@@ -6492,25 +6511,38 @@ class Collaboration:
             raise CollaborationError("invalid_request")
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
-            state = self._leadership_actor(connection, token, room_id, leadership_epoch)
+            state = self._leadership_actor(
+                connection, token, room_id, leadership_epoch,
+                epoch_reason="stale_epoch",
+            )
             now = _utc_micros(self._now_datetime())
             if state["deadline"] is not None and state["deadline"] <= now:
-                raise CollaborationError("conflict")
+                raise CollaborationError("conflict", reason="deadline_expired")
             left = False
             if mode == "defer":
                 if state["pending_kind"] != "defer":
                     state = self._defer_leadership_handoff(connection, state, leave, now, notified)
                 elif leave != bool(state["leave_after"]):
-                    raise CollaborationError("conflict")
+                    raise CollaborationError("conflict", reason="defer_pending")
             else:
                 candidates = self._rank_successors(connection, state, now)
                 if mode == "choose":
+                    assert member_id is not None and membership_id is not None
                     candidates = [
                         row for row in candidates
                         if (row["member_id"], row["membership_id"]) == (member_id, membership_id)
                     ]
                 if not candidates:
-                    raise CollaborationError("conflict")
+                    if (
+                        mode == "choose"
+                        and member_id is not None
+                        and membership_id is not None
+                        and not self._handoff_target_member(
+                            connection, room_id, member_id, membership_id
+                        )
+                    ):
+                        raise CollaborationError("conflict", reason="not_a_member")
+                    raise CollaborationError("conflict", reason="successor_unavailable")
                 previous = state["leader_member_id"]
                 left = bool(leave or state["leave_after"])
                 state = self._appoint_room_leader(
