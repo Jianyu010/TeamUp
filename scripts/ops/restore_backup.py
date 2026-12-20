@@ -47,14 +47,24 @@ def restore_database(
         )
         try:
             require_windows_private(parent)
-            try:
-                consume_first_setup_marker(parent)
-            except PrivatePathError as exc:
-                raise RestoreError(exc.category) from None
             require_windows_private(source, directory=False)
             with private_tempdir(parent) as staging:
                 staged = staging / "verified.sqlite3"
                 copy_verified_snapshot(source, staged, expected_digest)
+                try:
+                    with sqlite3.connect(staged) as check:
+                        if check.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                            raise RestoreError(
+                                "snapshot failed SQLite validation. Choose a different backup"
+                            )
+                except sqlite3.Error as exc:
+                    raise RestoreError(
+                        "snapshot failed SQLite validation. Choose a different backup"
+                    ) from exc
+                try:
+                    consume_first_setup_marker(parent)
+                except PrivatePathError as exc:
+                    raise RestoreError(exc.category) from None
                 snapshot_database(
                     staged, parent / destination.name, timeout_seconds=timeout_seconds
                 )

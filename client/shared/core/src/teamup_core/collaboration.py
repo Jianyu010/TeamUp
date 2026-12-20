@@ -2391,6 +2391,28 @@ class Collaboration:
                 self._room_changes_ready = True
                 return
         else:
+            if self._db_path.exists() and self._db_path.stat().st_size:
+                try:
+                    with closing(
+                        sqlite3.connect(
+                            f"{self._db_path.as_uri()}?mode=ro", uri=True
+                        )
+                    ) as check:
+                        names = {
+                            row[0]
+                            for row in check.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            )
+                        }
+                except sqlite3.Error:
+                    raise CollaborationError(
+                        "private_path_database_uninitialized"
+                    ) from None
+                if not {"rooms", "members"} <= names:
+                    wal = Path(str(self._db_path) + "-wal")
+                    if wal.exists() and wal.stat().st_size:
+                        raise CollaborationError("database_uninitialized_with_wal")
+                    raise CollaborationError("private_path_database_uninitialized")
             with suppress(FileExistsError):
                 os.close(
                     os.open(self._db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

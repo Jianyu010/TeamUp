@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import socket
-import sqlite3
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -123,6 +122,7 @@ def _compose(
         maintenance_notice=MaintenanceNotices(db_path, clock=clock).current,
         server_update_runner=ServerUpdateSocket(Path(runner_socket)) if runner_socket else None,
     )
+    gateway._collaboration = collaboration  # type: ignore[attr-defined]
     gateway_lifespan = gateway.app.router.lifespan_context
 
     @asynccontextmanager
@@ -134,7 +134,7 @@ def _compose(
                     yield
         finally:
             if not collaboration.close(timeout=30):
-                raise SystemExit(5)
+                collaboration._storage_drain_timed_out = True
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
@@ -144,6 +144,12 @@ class _Server(uvicorn.Server):
     def __init__(self, config: uvicorn.Config, gateway: Gateway):
         super().__init__(config)
         self._gateway = gateway
+        self._collaboration = getattr(gateway, "_collaboration", None)
+
+    def run(self, *args, **kwargs):
+        super().run(*args, **kwargs)
+        if getattr(self._collaboration, "_storage_drain_timed_out", False):
+            raise SystemExit(5)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         self._gateway.stop_streams()
@@ -198,21 +204,6 @@ def _require_windows_database(
             if db.stat().st_size == 0:
                 raise ValueError("private_path_database_uninitialized")
             _consume_marker(db.parent)
-            try:
-                with sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True) as check:
-                    names = {
-                        row[0]
-                        for row in check.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table'"
-                        )
-                    }
-            except sqlite3.Error:
-                raise ValueError("private_path_database_uninitialized") from None
-            if not {"rooms", "members"} <= names:
-                wal = Path(str(db) + "-wal")
-                if wal.exists() and wal.stat().st_size:
-                    raise ValueError("database_uninitialized_with_wal")
-                raise ValueError("private_path_database_uninitialized")
             identities["db"] = private_identity(db)
         else:
             if not allow_create or not _consume_marker(db.parent):

@@ -12,7 +12,7 @@ import ctypes
 import os
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from uuid import uuid4
@@ -28,6 +28,7 @@ CATEGORIES = frozenset(
         "private_path_type",
         "private_path_unsupported",
         "private_path_identity_changed",
+        "private_path_marker",
     }
 )
 
@@ -471,8 +472,10 @@ if sys.platform == "win32":
         finally:
             for child in target.iterdir():
                 if child.is_file() and not child.is_symlink():
-                    child.unlink()
-            target.rmdir()
+                    with suppress(OSError):
+                        child.unlink()
+            with suppress(OSError):
+                target.rmdir()
 
 else:
     class WindowsStorageGuard:
@@ -506,8 +509,10 @@ else:
         finally:
             for child in target.iterdir():
                 if child.is_file() and not child.is_symlink():
-                    child.unlink()
-            target.rmdir()
+                    with suppress(OSError):
+                        child.unlink()
+            with suppress(OSError):
+                target.rmdir()
 
 
 def verify_private_tree(path: str | Path) -> Path:
