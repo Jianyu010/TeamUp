@@ -1,4 +1,6 @@
 import secrets
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -83,7 +85,14 @@ def test_gateway_fails_closed_on_unsafe_sidecar(tmp_path):
     token = collaboration.login("viewer", PASSWORD, "enrollment")["access_token"]
     sidecar = tmp_path / "server.db.maintenance-notices.sqlite3"
     sidecar.touch(mode=0o640)
-    sidecar.chmod(0o640)
+    if sys.platform == "win32":
+        subprocess.run(
+            ["icacls", str(sidecar), "/grant", "Administrators:F"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        sidecar.chmod(0o640)
     with TestClient(create_app(database)) as client:
         assert client.get(NOTICE).status_code == 401
         response = client.get(NOTICE, headers=bearer(token))

@@ -461,9 +461,10 @@ if sys.platform == "win32":
             _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
-            if ctypes.get_last_error() in (
-                _ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND,
-            ):
+            error = ctypes.get_last_error()
+            if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+                return False
+            if not path.exists():
                 return False
             raise PrivatePathError("private_path_type")
         try:
@@ -471,6 +472,8 @@ if sys.platform == "win32":
                 _windows_private_handle(handle, directory=False)
             except PrivatePathError:
                 if _windows_delete_pending(handle):
+                    return False
+                if _windows_handle_info(handle).nNumberOfLinks == 0:
                     return False
                 raise
             return True
