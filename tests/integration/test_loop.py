@@ -663,6 +663,7 @@ def provision_private_root(path):
             str(path),
         ],
         cwd=ROOT,
+        check=False,
         env=minimal_env({"PYTHONPATH": SERVER_PYTHONPATH}),
         capture_output=True,
         text=True,
