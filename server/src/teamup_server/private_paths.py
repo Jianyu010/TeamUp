@@ -17,6 +17,8 @@ from ctypes import wintypes
 from pathlib import Path
 from uuid import uuid4
 
+FIRST_SETUP_MARKER = ".teamup-first-setup"
+
 CATEGORIES = frozenset(
     {
         "private_path_owner_mismatch",
@@ -523,6 +525,24 @@ def verify_private_tree(path: str | Path) -> Path:
         else:
             require_private(child, directory=False)
     return root
+
+
+def consume_first_setup_marker(root: str | Path) -> bool:
+    """Claim and remove the one-use first-setup marker; False if absent."""
+    base = Path(root)
+    marker = base / FIRST_SETUP_MARKER
+    claim = base / f"{FIRST_SETUP_MARKER}.claim-{uuid4().hex}"
+    try:
+        marker.rename(claim)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise PrivatePathError("private_path_marker") from None
+    try:
+        claim.unlink()
+    except OSError:
+        raise PrivatePathError("private_path_marker") from None
+    return True
 
 
 def require_windows_private(path: str | Path, *, directory: bool = True) -> None:

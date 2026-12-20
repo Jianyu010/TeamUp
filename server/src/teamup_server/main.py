@@ -11,7 +11,6 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
-from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI
@@ -28,8 +27,10 @@ from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
 from .presence import Presence
 from .private_paths import (
+    FIRST_SETUP_MARKER,
     PrivatePathError,
     WindowsStorageGuard,
+    consume_first_setup_marker,
     create_private_directory,
     private_identity,
     require_windows_private,
@@ -38,7 +39,6 @@ from .private_paths import (
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
-_MARKER = ".teamup-first-setup"
 
 
 def create_app(
@@ -179,19 +179,10 @@ def _enrollment_keys() -> dict[str, str]:
 
 
 def _consume_marker(root: Path) -> bool:
-    marker = root / _MARKER
-    claim = root / f"{_MARKER}.claim-{uuid4().hex}"
     try:
-        marker.rename(claim)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        raise ValueError("private_path_marker") from None
-    try:
-        claim.unlink()
-    except OSError:
-        raise ValueError("private_path_marker") from None
-    return True
+        return consume_first_setup_marker(root)
+    except PrivatePathError as exc:
+        raise ValueError(exc.category) from None
 
 
 def _require_windows_database(
@@ -266,7 +257,7 @@ def main() -> None:
                     parser.error("private_path_exists")
                 create_private_directory(args.path)
                 if not args.for_migration:
-                    marker = args.path / _MARKER
+                    marker = args.path / FIRST_SETUP_MARKER
                     if marker.exists():
                         parser.error("private_path_marker")
                     marker.touch(exist_ok=False)

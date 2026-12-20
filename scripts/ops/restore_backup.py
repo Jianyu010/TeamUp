@@ -41,11 +41,16 @@ def restore_database(
     if sys.platform == "win32":
         from teamup_server.private_paths import (
             PrivatePathError,
+            consume_first_setup_marker,
             private_tempdir,
             require_windows_private,
         )
         try:
             require_windows_private(parent)
+            try:
+                consume_first_setup_marker(parent)
+            except PrivatePathError as exc:
+                raise RestoreError(exc.category) from None
             require_windows_private(source, directory=False)
             with private_tempdir(parent) as staging:
                 staged = staging / "verified.sqlite3"
