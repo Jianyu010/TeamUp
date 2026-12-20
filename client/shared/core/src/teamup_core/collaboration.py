@@ -25,7 +25,7 @@ from hmac import digest as hmac_digest
 from itertools import pairwise
 from pathlib import Path
 from secrets import token_bytes
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Condition, Lock
 from time import monotonic, time
 from typing import NoReturn, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -2289,11 +2289,15 @@ class Collaboration:
         self._room_log_prune_due: datetime | None = None
         self._storage = None
         self._storage_closed = False
+        self._storage_state = "unguarded"
+        self._storage_active = 0
+        self._storage_condition = Condition(Lock())
         if storage_guard is not None:
             requested = Path(db_path)
             self._storage = storage_guard.acquire(
                 requested, create=not requested.exists()
             )
+            self._storage_state = "open"
             db_path = self._storage.path
         self._db_path = Path(db_path).resolve()
         self._reconciliation_ledger_path = (
@@ -3338,15 +3342,29 @@ class Collaboration:
         _register_expiry_clock(connection)
 
     def _verify_storage(self) -> None:
-        if self._storage is None:
+        with self._storage_condition:
+            if self._storage_state not in ("open", "unguarded"):
+                raise CollaborationError("storage_closed")
+            storage = self._storage
+        if storage is None:
             return
         try:
-            self._storage.verify()
+            storage.verify()
         except BaseException:
-            storage, self._storage = self._storage, None
-            self._storage_closed = True
-            storage.close()
+            self._storage_failed()
             raise
+
+    def _storage_failed(self) -> None:
+        with self._storage_condition:
+            if self._storage_state == "open":
+                self._storage_state = "failed"
+            storage = None
+            if self._storage_active == 0:
+                storage, self._storage = self._storage, None
+                self._storage_state = "closed"
+                self._storage_closed = True
+        if storage is not None:
+            storage.close()
 
     def _connect(self) -> sqlite3.Connection:
         if self._storage_closed:
@@ -3363,23 +3381,33 @@ class Collaboration:
         return connection
 
     def close(self) -> None:
-        """Release the storage guard once; idempotent."""
-        self._storage_closed = True
-        storage, self._storage = self._storage, None
+        """Stop new operations, drain active transactions, release once."""
+        with self._storage_condition:
+            if self._storage_state in ("closed", "unguarded"):
+                self._storage_closed = True
+                return
+            self._storage_state = "closing"
+            while self._storage_active:
+                self._storage_condition.wait()
+            storage, self._storage = self._storage, None
+            self._storage_state = "closed"
+            self._storage_closed = True
         if storage is not None:
             storage.close()
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        if self._storage_closed:
-            raise CollaborationError("storage_closed")
-        if command := self._command_transaction.get():
-            yield command.connection
-            return
+        with self._storage_condition:
+            if self._storage_state not in ("open", "unguarded"):
+                raise CollaborationError("storage_closed")
+            self._storage_active += 1
         started = monotonic()
         with self._metrics_lock:
             self._transactions_total += 1
         try:
+            if command := self._command_transaction.get():
+                yield command.connection
+                return
             # Queue this Server's writers before SQLite's busy timeout starts.
             with (
                 self._write_lock if write else nullcontext(),
@@ -3408,6 +3436,17 @@ class Collaboration:
             self._record_sqlite_busy(error)
             raise
         finally:
+            with self._storage_condition:
+                self._storage_active -= 1
+                storage = None
+                if self._storage_active == 0:
+                    if self._storage_state == "failed":
+                        storage, self._storage = self._storage, None
+                        self._storage_state = "closed"
+                        self._storage_closed = True
+                    self._storage_condition.notify_all()
+            if storage is not None:
+                storage.close()
             duration = monotonic() - started
             with self._metrics_lock:
                 self._transaction_duration_seconds_total += duration
