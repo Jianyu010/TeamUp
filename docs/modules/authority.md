@@ -43,3 +43,37 @@ transaction. Empty bearers never resolve a member. Native login refuses an
 empty password digest. No Server, Gateway, MCP or IPC route may reference it.
 The boundary test restricts all callers outside the core to the fold driver.
 See [fold storage](../architecture/identity-and-membership.md#fold-driver-and-storage).
+
+## Public fold reservations (#502)
+
+One fold entry takes caller intent. After a complete read, derive a stable
+operation UUID from the provider channel scope, authenticated account,
+member key, kind and caller retry key. This works before genesis. Look up
+that actor's receipt **before** filling context. Compare kind and caller
+fields only. A match recovers the original receipt even after rebuilding
+the database. Changed intent returns `idempotency_conflict`. Wire replay
+still compares the full canonical payload. Without a key, identical intent
+reuses a pending operation. Otherwise generate a fresh UUID. Unkeyed retries
+cannot recover identity after database loss or completion.
+
+Within the fold transaction, capture membership, board read and version,
+epoch and previous operation once. Preserve every caller-supplied version
+and epoch. Refuse an unread acknowledgment locally. Freeze the encoded wire
+in `fold_pending`, one operation per actor. Increment its attempt counter
+before dispatch. Serialize the decision against that counter so concurrent
+retries cannot both spend one absence observation. A definite first failure
+releases only the matching member and operation. Any earlier uncertainty
+keeps it frozen even after a subsequent definite refusal.
+
+Never resend automatically. After an explicit retry, allow the identical
+wire only when a fresh complete walk after at least `settle` since the last
+attempt still shows absence. Restart the monotonic wait on reopen for
+any outstanding attempt. A visible non-final match prevents reposting.
+Finalization clears pending by member and operation ID even if a rebuild
+captured different context. The earliest applied row owns the receipt.
+A late duplicate has no second effect.
+
+Test a crash before POST, a lost response followed by a rate limit, racing
+explicit retries, both copies landing, and database loss before and after
+visibility. Check one effect, the original receipt and the next actor write
+on both incremental and cold replicas.

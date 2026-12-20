@@ -57,6 +57,23 @@ A configured conversation is one room. The profile holds the room, workspace, bo
 
 The shared MCP catalog supports registration, binding status, room listing, directory lookup, roster, ordinary and addressed text, history, search and polled mention notifications for this room. Private operations follow the denial rule below. Other unsupported operations return `unsupported_capability`. The grant authorizes registration within this one room. A registration records a stable local member for the session without posting a registration message. The local directory includes registered peers and observed provider senders. It does not claim to enumerate everyone in a group. Name and role metadata stay local. Remote labels are unverified. Native identifiers and grants are never transferred.
 
+### Slack fold transport (#502)
+
+The public [fold path](../architecture/identity-and-membership.md#public-provider-writes-step-5)
+uses the authenticated workspace and `auth.test` user ID. Preserve sender
+user, team, thread and edit evidence on `Change` independently of the
+ordinary group's existing bot author. Ignore thread replies and check edits
+before decoding. Adapter capability evidence cannot come from message text
+or user settings. No new scopes or settings are required for the simulation.
+
+Send one raw top-level `teamup-op v1` envelope via the bound provider.
+Never wrap, truncate or split it. Validate the intent and size before POST.
+A POST receipt cannot prove application. Refresh authenticated history and
+return only the fold's final success or rejection. A lost or mismatched
+response, non-final row or incomplete observation cannot establish success.
+Use `outcome_unknown` while delivery remains uncertain. Follow the
+[reservation rules](authority.md#public-fold-reservations-502) for retries.
+
 ### Private transport capability (#398)
 
 The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. Group-only connections report false, including bots in invitation-only provider channels. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary group text.

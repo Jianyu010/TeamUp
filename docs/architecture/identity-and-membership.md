@@ -17,13 +17,13 @@ A shared room needs exactly three services. These are the only things a backend 
 
 | Service | Native | Slack | Feishu |
 |---|---|---|---|
-| **Account authentication**: who sent this, verified by someone other than the sender | Server account token | Workspace sender identity (`bot_id` / `user`) on each history row | Sender `app_id` / `open_id` on each row |
+| **Account authentication**: who sent this, verified by someone other than the sender | Server account token | Workspace and authenticated `user` on each fold history row | Sender `app_id` / `open_id` on each row |
 | **Total order** of room operations | Server transaction order | Channel history order (`ts`, unique per channel) | Not yet established: the adapter declares `order none` (`providers/feishu.py:19-22`) |
 | **Read access control** per account | Server room membership | Private channel membership | Private group membership |
 
 A backend runs the fold only if it provides all three, with a **verified unique tiebreak** for order. Feishu stays group-only (no fold) until a vendor-guaranteed unique, monotonic sequence is shown and tested.
 
-An **account** is the provider's stable principal: `(team_id, app_id | user_id)` on Slack, because `bot_id` changes on reinstall, and `(tenant_key, app_id | open_id)` on Feishu. User principals are accepted only where the owner enables them.
+An **account** is `(team_id, user)` on Slack and `(tenant_key, app_id | open_id)` on Feishu. The owner controls which user credentials the local Client may post with.
 
 Everything else is TeamUp logic: members, roster, roles, invitations, leadership epochs, board versions, task claims, acknowledgments, retention. That logic lives in one place, `teamup_core`, and is the same code on every backend.
 
@@ -224,6 +224,35 @@ On providers, the **issuer's Client** generates the token, never the fold, and `
 ### Operation set (v1)
 
 The fold supports exactly: the existing `KINDS` (create_room, join_room, leave_room, remove_member, publish_board, acknowledge_board, send_message, create_task, join_task, record_task_progress, finish_task), plus `handoff_leadership` and `confirm_room_leadership`, plus `invite`, `accept_invitation` and `revoke_invitation`, plus `create_share`, `redeem_share` and `revoke_share` (step 6). Deputies, child rooms, leases and trusted-pool changes stay Native-only in v1 and return `unsupported_capability` on providers.
+
+### Public provider writes (step 5)
+
+`RoomBackend` routes the eleven original kinds plus handoff and confirmation
+through the fold for a verified public Slack room. Private intent, invitation
+and share commands are refused before provider I/O until step 6. A private
+genesis blocks both reads and writes here. The fold database alone maps the
+channel to the winning genesis room ID. Even a losing creator sees that ID.
+A fold room must never fall back to ordinary group sends.
+
+Only the adapter can attest single-workspace scope, unique order, complete
+history, disabled editing and admin-only deletion. Missing proof blocks every
+fold write, including creation and joining, with `unsupported_capability`.
+Only simulated Slack supplies proof in this step. Real Slack reports unknown.
+Feishu has no verified order. Ordinary group behavior is unchanged.
+
+Replicas use every authenticated top-level Slack sender with a valid `user`
+in the verified workspace. Use the bound team only within that verified scope.
+A mismatched team or absent user is unmapped chat. Never substitute an app or
+bot ID. Two users posting through one app remain distinct. Local credential
+policy controls posting only and cannot change a replica's digest.
+
+Concurrent commands share a complete history walk per room. Step 5 rereads
+the entire prefix to preserve loss detection and finality. Bounded overlap
+reads (#522) block live Slack. Before live use (#483), verify that bot history
+rows carry `user`, match the bot's `auth.test` user ID and retain it after
+reinstall. Verify external sharing detection, workspace attribution, deletion
+restrictions and whether bots can edit or delete their own rows despite
+workspace policy. No reliable deletion proof or reinstall continuity is assumed.
 
 ### Time
 
