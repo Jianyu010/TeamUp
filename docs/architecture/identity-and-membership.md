@@ -415,6 +415,22 @@ before the first private read or `accept_invitation` and stop if the save fails.
 Discarding the fold file preserves this binding.
 A private channel flag alone cannot distinguish an ordinary group.
 
+#### Private discovery (step 3)
+
+Use a fixed TeamUp prefix followed only by random characters. This reveals
+TeamUp use to people who can see the channel name, never the purpose,
+room name or members. Filter the account's private memberships by prefix,
+skip saved bindings and check newest first. Cap both channels per call
+and pages per channel. Report incomplete checks when either cap is hit.
+Missing `groups:read` is an explicit denial. Renames can prevent automatic
+discovery, so allow manual channel entry. Never adopt by name.
+
+Read back 24 hours plus a delivery margin for an invitation naming this
+account and member. Only a match merits full verification of genesis and
+admission. A saved pending share claim for a known room permits a deeper
+read for that room because the winner can be added late. The prefix and
+preliminary match confer no access.
+
 #### Named invitations
 
 The caller supplies only the member UUID. Look it up locally in the
@@ -483,11 +499,11 @@ wait for expiry or leader revocation.
 
 Estimate 1,300–2,000 changed product lines. Use separate PRs in order.
 
-1. After #522 code merges, serve multiple public conversations and add
-   membership discovery (350–550 lines). Share one credential
-   and HTTP client, with one bound adapter and one fold per conversation.
-   Request `groups:read` for discovery. Open a separate profile-scoped
-   projection only for a verified fold binding.
+1. Serve explicitly configured public channels. Never scan workspace
+   history to find rooms. Share the credential and HTTP client, with one
+   bound adapter and profile-scoped fold per verified conversation.
+   Implement paged `private_memberships` in the adapter only. Its first
+   caller belongs to step 3 and requires `groups:read`.
    No private operations. Test two public rooms, separate scopes, pagination
    and missing grants. Steps 2–5 wait for the #483 probes.
 2. Add membership evidence and the shared access check (300–450 lines).

@@ -77,6 +77,40 @@ response, non-final row or incomplete observation cannot establish success.
 Use `outcome_unknown` while delivery remains uncertain. Follow the
 [reservation rules](authority.md#public-fold-reservations-502) for retries.
 
+### Several public Slack channels (#503)
+
+Keep `room` as primary. Settings accepts up to 20 extra explicit IDs in
+`additional_channels`, comma separated, trimmed and unique across the
+connection. Blank means absent. CLI projects remain single-channel.
+Changing the primary or another base field changes the installation as
+before. Extras alone preserve the installation, profile scope and agent
+binding. A token replacement alone also preserves installation. Saved
+credential reuse and test versus create still require unchanged fields.
+Removal stops routing but retains the fold and any unresolved post.
+
+On Save or Test with extras, verify every binding including primary and
+probe one history page per channel. Report the failing channel and code
+and leave the running connection intact on failure. Multiple channels
+work only in simulation until real Slack evidence is available. Lost
+proof makes that channel unavailable. Never use group text in this mode.
+Check only the channel's own fold for mode pinning, even after removing
+extras. Single-channel connections keep their existing behavior.
+
+Register once per session. Route by the folded room UUID, with creation
+only in the primary. Each channel owns its walk, anchor and pending writes.
+For multiple channels, `list_rooms` returns joined rooms locally.
+`list_joinable_rooms` returns known unjoined rooms and a separate
+`channels` list for unresolved channel IDs and states. Walk unread channels
+one at a time on this explicit call only. Recheck `no_room` on later calls
+to find a newly created room. Return known results within about ten seconds,
+leaving a shielded `reading` walk running. A `rate_limited` channel stops
+new reads for this call without retry. Leave remaining channels `unread`.
+Other failures affect only their channel. Never allocate a placeholder UUID.
+
+Test old profiles, edits and failed saves, stable agent identity, isolated
+retries after removal and re-addition, leftover files, membership filtering,
+pagination, a slow or denied channel alongside known rooms, and missing grants.
+
 ### Console board on a public provider room (#524)
 
 **Proposed.** Use the [existing Console board contract](client-console.md#room-board)
