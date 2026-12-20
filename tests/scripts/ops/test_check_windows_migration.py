@@ -53,3 +53,58 @@ def test_unknown_schema_is_inconclusive(tmp_path):
     )
     assert result.returncode == 2
     assert '"status": "unknown_schema"' in result.stdout
+
+
+def _run(script, database):
+    return subprocess.run(
+        [sys.executable, str(script), "--db", str(database)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_zero_length_and_journal_and_wal_are_inconclusive(tmp_path):
+    script = Path(__file__).parents[3] / "scripts" / "ops" / "check_windows_migration.py"
+    empty = tmp_path / "empty.sqlite3"
+    empty.touch()
+    result = _run(script, empty)
+    assert result.returncode == 2
+    assert '"status": "database_uninitialized"' in result.stdout
+
+    with_journal = tmp_path / "journal.sqlite3"
+    with sqlite3.connect(with_journal) as connection:
+        connection.execute("CREATE TABLE rooms(room_id TEXT)")
+        connection.execute("CREATE TABLE members(member_id TEXT)")
+    Path(str(with_journal) + "-journal").write_bytes(b"journal")
+    result = _run(script, with_journal)
+    assert result.returncode == 2
+    assert '"status": "inconclusive_journal"' in result.stdout
+
+    with_wal = tmp_path / "wal.sqlite3"
+    with sqlite3.connect(with_wal) as connection:
+        connection.execute("CREATE TABLE rooms(room_id TEXT)")
+        connection.execute("CREATE TABLE members(member_id TEXT)")
+    Path(str(with_wal) + "-wal").write_bytes(b"wal")
+    result = _run(script, with_wal)
+    assert result.returncode == 2
+    assert '"status": "inconclusive_wal"' in result.stdout
+
+
+def test_symlinked_database_wal_is_still_inconclusive(tmp_path):
+    script = Path(__file__).parents[3] / "scripts" / "ops" / "check_windows_migration.py"
+    target = tmp_path / "real.sqlite3"
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE TABLE rooms(room_id TEXT)")
+        connection.execute("CREATE TABLE members(member_id TEXT)")
+    link = tmp_path / "link.sqlite3"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        import pytest
+
+        pytest.skip("symlink unavailable")
+    Path(str(target) + "-wal").write_bytes(b"wal")
+    result = _run(script, link)
+    assert result.returncode == 2
+    assert '"status": "inconclusive_wal"' in result.stdout

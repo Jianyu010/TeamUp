@@ -2432,7 +2432,7 @@ class Collaboration:
                     ):
                         raise CollaborationError("private_path_database_busy") from None
                     raise CollaborationError(
-                        "private_path_database_uninitialized"
+                        "private_path_database_unreadable"
                     ) from None
                 self._verify_storage()
                 if not {"rooms", "members"} <= names:
@@ -3443,7 +3443,7 @@ class Collaboration:
 
     def _verify_storage(self) -> None:
         with self._storage_condition:
-            if self._storage_state not in ("open", "unguarded"):
+            if self._storage_state not in ("open", "unguarded", "closing"):
                 raise CollaborationError("storage_closed")
             storage = self._storage
         if storage is None:
@@ -3452,7 +3452,7 @@ class Collaboration:
             storage.verify()
         except BaseException:
             with self._storage_condition:
-                if self._storage_state == "open":
+                if self._storage_state in ("open", "closing"):
                     self._storage_state = "failed"
             raise
 
@@ -3568,7 +3568,9 @@ class Collaboration:
                         self._verify_storage()
                         if self._storage is not None:
                             with self._storage_condition:
-                                if self._storage_state not in ("open", "unguarded"):
+                                if self._storage_state not in (
+                                    "open", "unguarded", "closing",
+                                ):
                                     raise CollaborationError("storage_closed")
                                 connection.commit()
                         else:

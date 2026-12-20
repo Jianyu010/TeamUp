@@ -11,6 +11,7 @@ from pathlib import Path
 
 
 def check(database: Path) -> dict:
+    database = database.resolve()
     if database.stat().st_size == 0:
         return {"status": "database_uninitialized"}
     journal = Path(str(database) + "-journal")
@@ -19,7 +20,7 @@ def check(database: Path) -> dict:
     wal = Path(str(database) + "-wal")
     if wal.exists() and wal.stat().st_size:
         return {"status": "inconclusive_wal"}
-    uri = database.resolve().as_uri() + "?mode=ro"
+    uri = database.as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
         names = {
             row[0]

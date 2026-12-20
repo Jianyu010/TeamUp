@@ -148,7 +148,11 @@ An existing empty or incomplete file is refused and preserved for inspection,
 with recovery documented to a fresh path. A zero-length existing main is
 refused before any SQLite open, whether or not a WAL exists. An existing
 nonempty database is inspected through SQLite in guarded `mode=ro` before any
-writable open; `immutable=1` is never used. No recognized schema plus a
+writable open; `immutable=1` is never used. A busy or locked inspection is
+`private_path_database_busy`; another SQLite inspection failure (failed open,
+I/O or corruption error) is `private_path_database_unreadable`; a readable
+database whose schema is not a recognized TeamUp schema is
+`private_path_database_uninitialized`. No recognized schema plus a
 nonempty WAL yields `database_uninitialized_with_wal`, and both files stay
 together. A visible schema with a damaged WAL is a known startup limitation
 tracked in #554, not a guarantee of detection. Byte comparisons are

@@ -68,13 +68,41 @@ def snapshot_database(
     if sys.platform == "win32":
         from teamup_server.private_paths import (
             PrivatePathError,
+            WindowsStorageGuard,
+            open_windows_parent,
+            open_windows_publish_file,
             private_identity,
             require_windows_private,
         )
+
+        source_guard = None
+        parent_guard = None
+        publish_file = None
+        staging = None
+        staged_identity = None
+        published = False
+
+        def cleanup_staging() -> None:
+            if staging is None or published:
+                return
+            try:
+                if not staging.exists():
+                    return
+                require_windows_private(staging, directory=False)
+                if (
+                    staged_identity is not None
+                    and private_identity(staging) != staged_identity
+                ):
+                    return
+                staging.unlink()
+            except (OSError, PrivatePathError) as exc:
+                exc.add_note("private_path_staging_retained")
+
         try:
             require_windows_private(parent)
             if source.exists():
                 require_windows_private(source, directory=False)
+                source_guard = WindowsStorageGuard().acquire(source, create=False)
             destination = parent / destination.name
             if os.path.lexists(destination):
                 raise FileExistsError("destination already exists")
@@ -83,31 +111,44 @@ def snapshot_database(
                 for suffix in ("-journal", "-wal", "-shm")
             ):
                 raise FileExistsError("destination has an existing SQLite sidecar")
+            parent_guard = open_windows_parent(parent)
             staging = parent / f".teamup-snapshot-{uuid4().hex}.sqlite3"
             try:
                 copy_database(source, staging, timeout_seconds)
                 with staging.open("rb+") as file:
                     os.fsync(file.fileno())
+                if source_guard is not None:
+                    source_guard.verify()
                 require_windows_private(staging, directory=False)
                 staged_identity = private_identity(staging)
+                publish_file = open_windows_publish_file(staging, staged_identity)
                 if before_publish is not None:
                     before_publish()
-                os.rename(staging, destination)
+                parent_guard.verify()
+                publish_file.rename_into(parent_guard, destination.name)
+                published = True
                 try:
-                    require_windows_private(destination, directory=False)
-                    if private_identity(destination) != staged_identity:
-                        raise ValueError("private_path_identity_changed")
-                except (ValueError, PrivatePathError) as exc:
+                    publish_file.verify()
+                    parent_guard.verify()
+                except (PrivatePathError, OSError, ValueError) as exc:
                     raise PublishedUnconfirmed(
                         "destination published but could not be re-verified"
                     ) from exc
             except BaseException:
-                if staging.exists():
-                    staging.unlink()
+                if publish_file is not None:
+                    publish_file.close()
+                cleanup_staging()
                 raise
             return
         except PrivatePathError as exc:
             raise ValueError(exc.category) from None
+        finally:
+            if publish_file is not None:
+                publish_file.close()
+            if parent_guard is not None:
+                parent_guard.close()
+            if source_guard is not None:
+                source_guard.close()
     parent = parent.resolve(strict=True)
     info = parent.stat()
     if (

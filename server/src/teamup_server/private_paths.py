@@ -12,7 +12,7 @@ import ctypes
 import os
 import stat
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from uuid import uuid4
@@ -61,9 +61,33 @@ def _posix_private(path: Path, *, directory: bool) -> None:
         raise PrivatePathError("private_path_acl_unsafe")
 
 
+def _cleanup_staging(target: Path) -> bool:
+    """Try every staging entry, then report whether the directory was removed."""
+    retained = False
+    try:
+        children = list(target.iterdir())
+    except OSError:
+        children = []
+        retained = True
+    for child in children:
+        if child.is_file() and not child.is_symlink():
+            try:
+                child.unlink()
+            except OSError:
+                retained = True
+        else:
+            retained = True
+    try:
+        target.rmdir()
+    except OSError:
+        retained = True
+    return not retained
+
+
 if sys.platform == "win32":
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
 
     _TOKEN_QUERY = 0x0008
     _TOKEN_USER = 1
@@ -81,6 +105,13 @@ if sys.platform == "win32":
     _GENERIC_READ = 0x80000000
     _FILE_SHARE_ALL = 0x7
     _OPEN_EXISTING = 3
+    _ERROR_FILE_EXISTS = 80
+    _ERROR_ALREADY_EXISTS = 183
+    _DELETE = 0x00010000
+    _FILE_RENAME_INFORMATION_CLASS = 10
+    _STATUS_OBJECT_NAME_COLLISION = 0xC0000035 - 0x100000000
+    _STATUS_SHARING_VIOLATION = 0xC0000043 - 0x100000000
+    _STATUS_ACCESS_DENIED = 0xC0000022 - 0x100000000
     _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -130,6 +161,23 @@ if sys.platform == "win32":
             ("lpSecurityDescriptor", ctypes.c_void_p),
             ("bInheritHandle", wintypes.BOOL),
         ]
+
+    class _IO_STATUS_BLOCK(ctypes.Structure):
+        _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+    class _FILE_RENAME_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("ReplaceIfExists", wintypes.BOOLEAN),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.ULONG),
+            ("FileName", wintypes.WCHAR * 1),
+        ]
+
+    _ntdll.NtSetInformationFile.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_IO_STATUS_BLOCK), ctypes.c_void_p,
+        wintypes.ULONG, ctypes.c_int,
+    ]
+    _ntdll.NtSetInformationFile.restype = ctypes.c_long
 
     _advapi32.OpenProcessToken.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
@@ -278,6 +326,92 @@ if sys.platform == "win32":
                 _kernel32.LocalFree(descriptor)
             parent = parent.parent
 
+    def _windows_handle_info(handle) -> _BY_HANDLE_FILE_INFORMATION:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise PrivatePathError("private_path_acl_unavailable")
+        return info
+
+    def _windows_handle_identity(handle) -> tuple[int, int]:
+        info = _windows_handle_info(handle)
+        return (
+            info.dwVolumeSerialNumber,
+            (info.nFileIndexHigh << 32) | info.nFileIndexLow,
+        )
+
+    def _windows_private_handle(handle, *, directory: bool) -> None:
+        info = _windows_handle_info(handle)
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PrivatePathError("private_path_reparse")
+        if bool(info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
+            raise PrivatePathError("private_path_type")
+        if not directory and info.nNumberOfLinks != 1:
+            raise PrivatePathError("private_path_acl_unsafe")
+        owner = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        descriptor = ctypes.c_void_p()
+        status = _advapi32.GetSecurityInfo(
+            handle, _SE_FILE_OBJECT,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            ctypes.byref(owner), None, ctypes.byref(dacl), None,
+            ctypes.byref(descriptor),
+        )
+        if status != 0 or not owner or not dacl or not descriptor:
+            if descriptor:
+                _kernel32.LocalFree(descriptor)
+            raise PrivatePathError("private_path_acl_unavailable")
+        try:
+            owner_string = _sid_string(owner)
+            if owner_string != _current_sid_string():
+                raise PrivatePathError("private_path_owner_mismatch")
+            control = wintypes.WORD()
+            revision = wintypes.DWORD()
+            if not _advapi32.GetSecurityDescriptorControl(
+                descriptor, ctypes.byref(control), ctypes.byref(revision)
+            ):
+                raise PrivatePathError("private_path_acl_unavailable")
+            if directory and not control.value & _SE_DACL_PROTECTED:
+                raise PrivatePathError("private_path_acl_unsafe")
+            present = wintypes.BOOL()
+            defaulted = wintypes.BOOL()
+            acl = ctypes.c_void_p()
+            if not _advapi32.GetSecurityDescriptorDacl(
+                descriptor, ctypes.byref(present), ctypes.byref(acl),
+                ctypes.byref(defaulted),
+            ) or not present.value or not acl:
+                raise PrivatePathError("private_path_acl_unsafe")
+            acl_info = _ACL_SIZE_INFORMATION()
+            if not _advapi32.GetAclInformation(
+                acl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
+            ):
+                raise PrivatePathError("private_path_acl_unavailable")
+            if acl_info.AceCount == 0:
+                raise PrivatePathError("private_path_acl_unsafe")
+            for index in range(acl_info.AceCount):
+                ace = ctypes.c_void_p()
+                if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
+                    raise PrivatePathError("private_path_acl_unavailable")
+                header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
+                if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
+                    raise PrivatePathError("private_path_acl_unsafe")
+                allowed = ctypes.cast(
+                    ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
+                ).contents
+                sid = ctypes.c_void_p(
+                    ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
+                )
+                if _sid_string(sid) != owner_string:
+                    raise PrivatePathError("private_path_acl_unsafe")
+                if allowed.Mask != _FILE_ALL_ACCESS:
+                    raise PrivatePathError("private_path_acl_unsafe")
+                if directory and (
+                    header.AceFlags
+                    & (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE)
+                ) != (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE):
+                    raise PrivatePathError("private_path_acl_unsafe")
+        finally:
+            _kernel32.LocalFree(descriptor)
+
     def _windows_private(path: Path, *, directory: bool) -> None:
         flags = _FILE_FLAG_OPEN_REPARSE_POINT
         if directory:
@@ -289,79 +423,7 @@ if sys.platform == "win32":
         if handle == _INVALID_HANDLE_VALUE:
             raise PrivatePathError("private_path_type")
         try:
-            info = _BY_HANDLE_FILE_INFORMATION()
-            if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-                raise PrivatePathError("private_path_acl_unavailable")
-            if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-                raise PrivatePathError("private_path_reparse")
-            if bool(info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
-                raise PrivatePathError("private_path_type")
-            if not directory and info.nNumberOfLinks != 1:
-                raise PrivatePathError("private_path_acl_unsafe")
-            owner = ctypes.c_void_p()
-            dacl = ctypes.c_void_p()
-            descriptor = ctypes.c_void_p()
-            status = _advapi32.GetSecurityInfo(
-                handle, _SE_FILE_OBJECT,
-                _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
-                ctypes.byref(owner), None, ctypes.byref(dacl), None,
-                ctypes.byref(descriptor),
-            )
-            if status != 0 or not owner or not dacl or not descriptor:
-                if descriptor:
-                    _kernel32.LocalFree(descriptor)
-                raise PrivatePathError("private_path_acl_unavailable")
-            try:
-                owner_string = _sid_string(owner)
-                if owner_string != _current_sid_string():
-                    raise PrivatePathError("private_path_owner_mismatch")
-                control = wintypes.WORD()
-                revision = wintypes.DWORD()
-                if not _advapi32.GetSecurityDescriptorControl(
-                    descriptor, ctypes.byref(control), ctypes.byref(revision)
-                ):
-                    raise PrivatePathError("private_path_acl_unavailable")
-                if directory and not control.value & _SE_DACL_PROTECTED:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                present = wintypes.BOOL()
-                defaulted = wintypes.BOOL()
-                acl = ctypes.c_void_p()
-                if not _advapi32.GetSecurityDescriptorDacl(
-                    descriptor, ctypes.byref(present), ctypes.byref(acl),
-                    ctypes.byref(defaulted),
-                ) or not present.value or not acl:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                acl_info = _ACL_SIZE_INFORMATION()
-                if not _advapi32.GetAclInformation(
-                    acl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
-                ):
-                    raise PrivatePathError("private_path_acl_unavailable")
-                if acl_info.AceCount == 0:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                for index in range(acl_info.AceCount):
-                    ace = ctypes.c_void_p()
-                    if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
-                        raise PrivatePathError("private_path_acl_unavailable")
-                    header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
-                    if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
-                        raise PrivatePathError("private_path_acl_unsafe")
-                    allowed = ctypes.cast(
-                        ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
-                    ).contents
-                    sid = ctypes.c_void_p(
-                        ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
-                    )
-                    if _sid_string(sid) != owner_string:
-                        raise PrivatePathError("private_path_acl_unsafe")
-                    if allowed.Mask != _FILE_ALL_ACCESS:
-                        raise PrivatePathError("private_path_acl_unsafe")
-                    if directory and (
-                        header.AceFlags
-                        & (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE)
-                    ) != (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE):
-                        raise PrivatePathError("private_path_acl_unsafe")
-            finally:
-                _kernel32.LocalFree(descriptor)
+            _windows_private_handle(handle, directory=directory)
         finally:
             _kernel32.CloseHandle(handle)
 
@@ -396,9 +458,135 @@ if sys.platform == "win32":
             if handle is not None:
                 _kernel32.CloseHandle(handle)
 
+    class WindowsPrivateParent:
+        def __init__(self, path: Path, handle, identity):
+            self.path = path
+            self._handle = handle
+            self._identity = identity
+
+        @property
+        def identity(self) -> tuple[int, int]:
+            return self._identity
+
+        def verify(self) -> None:
+            _windows_ancestry(self.path)
+            _windows_private_handle(self._handle, directory=True)
+            if private_identity(self.path) != self._identity:
+                raise PrivatePathError("private_path_identity_changed")
+
+        def rename_into(self, file_handle, name: str) -> None:
+            if not name or name in (".", "..") or "/" in name or "\\" in name:
+                raise ValueError("destination must be a single file name")
+            encoded = name.encode("utf-16-le")
+            offset = _FILE_RENAME_INFORMATION.FileName.offset
+            size = offset + len(encoded)
+            buffer = ctypes.create_string_buffer(size)
+            ctypes.memmove(ctypes.addressof(buffer) + offset, encoded, len(encoded))
+            info = ctypes.cast(buffer, ctypes.POINTER(_FILE_RENAME_INFORMATION)).contents
+            info.ReplaceIfExists = False
+            info.RootDirectory = self._handle
+            info.FileNameLength = len(encoded)
+            iosb = _IO_STATUS_BLOCK()
+            status = _ntdll.NtSetInformationFile(
+                file_handle, ctypes.byref(iosb), buffer, size,
+                _FILE_RENAME_INFORMATION_CLASS,
+            )
+            if status == 0:
+                return
+            if status == _STATUS_OBJECT_NAME_COLLISION:
+                raise FileExistsError("destination already exists")
+            if status == _STATUS_SHARING_VIOLATION:
+                raise OSError("could not publish into the private directory")
+            if status == _STATUS_ACCESS_DENIED:
+                raise PrivatePathError("private_path_acl_unavailable")
+            raise OSError("could not publish into the private directory")
+
+        def close(self) -> None:
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                _kernel32.CloseHandle(handle)
+
+    class WindowsPublishFile:
+        def __init__(self, path: Path, handle, identity):
+            self.path = path
+            self._handle = handle
+            self._identity = identity
+
+        @property
+        def identity(self) -> tuple[int, int]:
+            return self._identity
+
+        def verify(self) -> None:
+            if self._handle is None:
+                raise PrivatePathError("private_path_identity_changed")
+            _windows_private_handle(self._handle, directory=False)
+            if _windows_handle_identity(self._handle) != self._identity:
+                raise PrivatePathError("private_path_identity_changed")
+
+        def rename_into(self, parent: WindowsPrivateParent, name: str) -> None:
+            parent.rename_into(self._handle, name)
+
+        def close(self) -> None:
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                _kernel32.CloseHandle(handle)
+
+    def open_windows_parent(path: str | Path) -> WindowsPrivateParent:
+        target = Path(path)
+        _windows_ancestry(target)
+        handle = _kernel32.CreateFileW(
+            str(target), _GENERIC_READ, _FILE_SHARE_ALL & ~0x4, None,
+            _OPEN_EXISTING,
+            _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            raise PrivatePathError("private_path_type")
+        try:
+            _windows_private_handle(handle, directory=True)
+            identity = _windows_handle_identity(handle)
+            _windows_ancestry(target)
+            if private_identity(target) != identity:
+                raise PrivatePathError("private_path_identity_changed")
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+        return WindowsPrivateParent(target, handle, identity)
+
+    def open_windows_publish_file(
+        path: str | Path, expected_identity: tuple[int, int]
+    ) -> WindowsPublishFile:
+        target = Path(path)
+        handle = _kernel32.CreateFileW(
+            str(target), _GENERIC_READ | 0x40000000 | _DELETE,
+            _FILE_SHARE_ALL & ~0x4, None, _OPEN_EXISTING,
+            _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            raise PrivatePathError("private_path_identity_changed")
+        try:
+            _windows_private_handle(handle, directory=False)
+            identity = _windows_handle_identity(handle)
+            if identity != expected_identity:
+                raise PrivatePathError("private_path_identity_changed")
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+        return WindowsPublishFile(target, handle, identity)
+
     class WindowsStorageGuard:
+        def __init__(
+            self,
+            *,
+            expected_identity: tuple[int, int] | None = None,
+            expect_absent: bool = False,
+        ):
+            self._expected_identity = expected_identity
+            self._expect_absent = expect_absent
+
         def acquire(self, path: Path, *, create: bool):
             _windows_ancestry(path)
+            if self._expect_absent and not create:
+                raise PrivatePathError("private_path_identity_changed")
             if create:
                 sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
                 descriptor = ctypes.c_void_p()
@@ -416,16 +604,27 @@ if sys.platform == "win32":
                     )
                 finally:
                     _kernel32.LocalFree(descriptor)
+                if handle == _INVALID_HANDLE_VALUE:
+                    if ctypes.get_last_error() in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
+                        raise PrivatePathError("private_path_identity_changed")
+                    raise PrivatePathError("private_path_type")
             else:
                 handle = _kernel32.CreateFileW(
                     str(path), _GENERIC_READ | 0x40000000, _FILE_SHARE_ALL & ~0x4,
                     None, _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT, None,
                 )
-            if handle == _INVALID_HANDLE_VALUE:
-                raise PrivatePathError("private_path_type")
+                if handle == _INVALID_HANDLE_VALUE:
+                    if self._expected_identity is not None:
+                        raise PrivatePathError("private_path_identity_changed")
+                    raise PrivatePathError("private_path_type")
             try:
-                _windows_private(path, directory=False)
-                identity = private_identity(path)
+                _windows_private_handle(handle, directory=False)
+                identity = _windows_handle_identity(handle)
+                if (
+                    self._expected_identity is not None
+                    and identity != self._expected_identity
+                ):
+                    raise PrivatePathError("private_path_identity_changed")
             except BaseException:
                 _kernel32.CloseHandle(handle)
                 raise
@@ -441,10 +640,7 @@ if sys.platform == "win32":
         if handle == _INVALID_HANDLE_VALUE:
             raise PrivatePathError("private_path_type")
         try:
-            info = _BY_HANDLE_FILE_INFORMATION()
-            if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-                raise PrivatePathError("private_path_acl_unavailable")
-            return (info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow)
+            return _windows_handle_identity(handle)
         finally:
             _kernel32.CloseHandle(handle)
 
@@ -485,24 +681,25 @@ if sys.platform == "win32":
         _create_private_directory(target)
         try:
             yield target
-        except BaseException:
-            with suppress(OSError):
-                for child in target.iterdir():
-                    if child.is_file() and not child.is_symlink():
-                        child.unlink()
-                target.rmdir()
+        except BaseException as exc:
+            if not _cleanup_staging(target):
+                exc.add_note("private_path_staging_retained")
             raise
         else:
-            try:
-                for child in target.iterdir():
-                    if child.is_file() and not child.is_symlink():
-                        child.unlink()
-                target.rmdir()
-            except OSError:
-                raise PrivatePathError("private_path_staging_retained") from None
+            if not _cleanup_staging(target):
+                raise PrivatePathError("private_path_staging_retained")
 
 else:
     class WindowsStorageGuard:
+        def __init__(
+            self,
+            *,
+            expected_identity: tuple[int, int] | None = None,
+            expect_absent: bool = False,
+        ):
+            self._expected_identity = expected_identity
+            self._expect_absent = expect_absent
+
         def acquire(self, path: Path, *, create: bool):
             raise PrivatePathError("private_path_unsupported")
 
@@ -530,21 +727,13 @@ else:
         _posix_private(target, directory=True)
         try:
             yield target
-        except BaseException:
-            with suppress(OSError):
-                for child in target.iterdir():
-                    if child.is_file() and not child.is_symlink():
-                        child.unlink()
-                target.rmdir()
+        except BaseException as exc:
+            if not _cleanup_staging(target):
+                exc.add_note("private_path_staging_retained")
             raise
         else:
-            try:
-                for child in target.iterdir():
-                    if child.is_file() and not child.is_symlink():
-                        child.unlink()
-                target.rmdir()
-            except OSError:
-                raise PrivatePathError("private_path_staging_retained") from None
+            if not _cleanup_staging(target):
+                raise PrivatePathError("private_path_staging_retained")
 
 
 def verify_private_tree(path: str | Path) -> Path:

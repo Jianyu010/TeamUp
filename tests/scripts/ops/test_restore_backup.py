@@ -141,3 +141,27 @@ def test_rejects_fifo_as_snapshot_without_waiting_for_writer(tmp_path):
     assert result.returncode != 0
     assert "regular file" in result.stderr.lower()
     assert set(tmp_path.iterdir()) == {source}
+
+
+def test_published_unconfirmed_maps_to_exit_4(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    def fail(*_args, **_kwargs):
+        raise restore_backup.PublishedUnconfirmed("destination published")
+
+    monkeypatch.setattr(restore_backup, "restore_database", fail)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "restore_backup.py",
+            "--snapshot",
+            "snapshot",
+            "--sha256",
+            "a" * 64,
+            "--destination",
+            "destination",
+        ],
+    )
+    assert restore_backup.main() == 4

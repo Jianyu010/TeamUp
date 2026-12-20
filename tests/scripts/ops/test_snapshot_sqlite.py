@@ -166,3 +166,12 @@ def test_validation_obeys_snapshot_deadline(tmp_path, monkeypatch):
         snapshot_sqlite.snapshot_database(source, destination, timeout_seconds=1)
 
     assert set(tmp_path.iterdir()) == {source}
+
+
+def test_published_unconfirmed_maps_to_exit_4(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise snapshot_sqlite.PublishedUnconfirmed("destination published")
+
+    monkeypatch.setattr(snapshot_sqlite, "snapshot_database", fail)
+    monkeypatch.setattr(sys, "argv", ["snapshot_sqlite.py", "source", "destination"])
+    assert snapshot_sqlite.main() == 4

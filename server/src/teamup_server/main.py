@@ -55,6 +55,8 @@ def create_app(
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
 ) -> FastAPI:
+    archive = Path(private_archive_dir) if private_archive_dir is not None else None
+    setup = _require_windows_database(Path(db_path), archive, allow_create=True)
     return _compose(
         db_path,
         enrollment_keys or {},
@@ -68,6 +70,7 @@ def create_app(
         private_archive_destination=private_archive_destination,
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
+        setup=setup,
     ).app
 
 
@@ -86,8 +89,11 @@ def _compose(
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
     reconciliation_ledger_path: Path | None = None,
-    allow_create: bool = True,
+    setup: dict | None = None,
 ) -> Gateway:
+    if setup is None:
+        archive = Path(private_archive_dir) if private_archive_dir is not None else None
+        setup = _require_windows_database(Path(db_path), archive, allow_create=True)
     collaboration = Collaboration(
         db_path,
         enrollment_keys,
@@ -102,8 +108,8 @@ def _compose(
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
         reconciliation_ledger_path=reconciliation_ledger_path,
-        storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
-        allow_create=allow_create,
+        storage_guard=_storage_guard(setup),
+        allow_create=bool(setup.get("allow_create")),
     )
     period = (
         min(
@@ -201,19 +207,20 @@ def _require_windows_database(
         return identities
     try:
         require_windows_private(db.parent)
-        if db.exists():
+        creating = not db.exists()
+        if not creating:
             require_windows_private(db, directory=False)
             if db.stat().st_size == 0:
                 raise ValueError("private_path_database_uninitialized")
-            _consume_marker(db.parent)
             identities["db"] = private_identity(db)
         else:
             for suffix in ("-wal", "-shm", "-journal"):
                 if (db.parent / f"{db.name}{suffix}").exists():
                     raise ValueError("private_path_sidecar")
-            if not allow_create or not _consume_marker(db.parent):
+            marker = db.parent / FIRST_SETUP_MARKER
+            if not allow_create or not marker.exists():
                 raise ValueError("private_path_marker_missing")
-            identities["allow_create"] = True
+            require_windows_private(marker, directory=False)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db) + suffix)
             if sidecar.exists():
@@ -223,20 +230,26 @@ def _require_windows_database(
                 require_windows_private(archive)
             else:
                 create_private_directory(archive)
+        if creating:
+            if db.exists():
+                raise ValueError("private_path_identity_changed")
+            if not _consume_marker(db.parent):
+                raise ValueError("private_path_marker_missing")
+            identities["allow_create"] = True
+        else:
+            _consume_marker(db.parent)
     except PrivatePathError as exc:
         raise ValueError(exc.category) from None
     return identities
 
 
-def _recheck_windows_identity(identities: dict, db: Path) -> None:
-    if identities.get("db") is None:
-        return
-    try:
-        current = private_identity(db)
-    except PrivatePathError as exc:
-        raise ValueError(exc.category) from None
-    if current != identities["db"]:
-        raise ValueError("private_path_identity_changed")
+def _storage_guard(setup: dict):
+    if sys.platform != "win32":
+        return None
+    return WindowsStorageGuard(
+        expected_identity=setup.get("db"),
+        expect_absent=bool(setup.get("allow_create")),
+    )
 
 
 def main() -> None:
@@ -281,7 +294,7 @@ def main() -> None:
             setup = _require_windows_database(args.db)
             core = Collaboration(
                 args.db, {},
-                storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
+                storage_guard=_storage_guard(setup),
                 allow_create=bool(setup.get("allow_create")),
             )
             try:
@@ -310,7 +323,7 @@ def main() -> None:
             setup = _require_windows_database(args.db)
             core = Collaboration(
                 args.db, {},
-                storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
+                storage_guard=_storage_guard(setup),
                 allow_create=bool(setup.get("allow_create")),
             )
             try:
@@ -334,7 +347,7 @@ def main() -> None:
             )
             core = Collaboration(
                 args.db, {},
-                storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
+                storage_guard=_storage_guard(setup),
                 allow_create=bool(setup.get("allow_create")),
             )
             try:
@@ -436,7 +449,7 @@ def main() -> None:
             allow_private_room_creation=args.allow_private_rooms,
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
-            allow_create=bool(setup.get("allow_create")),
+            setup=setup,
         )
     except (ValueError, CollaborationError, PrivatePathError) as exc:
         parser.error(str(exc))
