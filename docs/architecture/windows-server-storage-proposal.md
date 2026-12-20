@@ -102,3 +102,50 @@ Withdraw discovery before closing on shutdown. A foreign process may reserve a g
 | Release evidence | Run both Native migration nodes and the full release matrix at the implementation SHA. Retain failures and skips. Record Windows build, Python, storage type, account model and redacted outcomes independently of startup evidence. |
 
 Terminology follows Microsoft's [security descriptors](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptors), [null and empty DACLs](https://learn.microsoft.com/en-us/windows/win32/secauthz/null-dacls-and-empty-dacls), [inherited ACEs](https://learn.microsoft.com/en-us/windows/win32/secauthz/automatic-propagation-of-inheritable-aces), [handle queries](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo) and [reparse points](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points). See also [Python fcntl](https://docs.python.org/3/library/fcntl.html).
+
+## Database-lifetime guard (#492 implementation)
+
+The Server supplies a platform-neutral guard factory to `Collaboration`; Core
+owns exactly one acquired guard for the Collaboration lifetime and no Windows
+code enters Core. The guard is acquired before the first path resolution or
+SQLite open and is released once, after new opens stop and active connections
+drain. A drain timeout is reported and the guard stays held until process exit.
+Client `_designated.py` and caller-owned fold connections keep their existing
+behavior and are outside this Windows Server claim.
+
+`GuardedStorage` exposes the verified path, identity, `verify()`, and `close()`.
+On Windows it holds the database file open with real read access,
+`FILE_SHARE_READ|FILE_SHARE_WRITE` and no `FILE_SHARE_DELETE`, so rename,
+delete and replacement fail while the guard lives. Acquisition validates the
+original path components before resolving, rejects reparse points and unsafe
+ancestors, verifies owner, rights, inheritance, single link and file identity,
+and covers zero-connection gaps.
+
+Checks run before every SQLite open, before the first statement, before a write
+begins and immediately before COMMIT inside the rollback scope. A failure rolls
+back; no check after COMMIT may turn a committed write into an error. Sidecars
+are verified before open, and a newly created sidecar must inherit the private
+parent.
+
+For Windows solo setup, `serve` and `accounts create` may initialize a missing
+database only under a verified private root. Other account commands,
+`rotate-sync-generation` and `reconcile-restore` require an initialized TeamUp
+database. An existing empty or incomplete file is refused and preserved for
+inspection, with recovery documented to a fresh path; a missing prior
+deployment is never silently initialized. Initialization state is decided
+through SQLite under the guard after sidecars are verified, so normal WAL
+recovery applies; `immutable=1` is never used. Older supported schema versions
+count as initialized and still upgrade; fold databases are refused. If the main
+file looks empty but a `-wal` file exists and cannot be recovered, a separate
+category refuses and both files stay together.
+
+Publication holds the verified staging identity and destination parent through
+a no-overwrite rename; the source read and the separate maintenance-notice
+store use their own guards. POSIX remains unchanged.
+
+Tests: exclusive creation and reuse; parent-directory change; simultaneous
+Server and `accounts` access; snapshot/restore to fresh destinations; sidecar
+creation, cleanup and recovery; crash after the first schema commit but before
+checkpoint; empty main plus unrecoverable WAL; refusal before mutation when
+stability is unavailable. Record the filesystem, Windows build, Python and the
+owner-only threat model.
