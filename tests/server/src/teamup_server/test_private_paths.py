@@ -177,3 +177,13 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
     )
     assert refused.returncode != 0
     assert "private_path_acl_unsafe" in refused.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_archive_directory_is_created_privately(tmp_path):
+    from teamup_server.main import _require_windows_database
+
+    private = create_private_directory(tmp_path / "private")
+    archive = private / "archive"
+    _require_windows_database(private / "teamup.sqlite3", archive)
+    assert require_private(archive) == archive

@@ -25,7 +25,11 @@ from .maintenance_notices import MaintenanceNotices
 from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
 from .presence import Presence
-from .private_paths import PrivatePathError, require_windows_private
+from .private_paths import (
+    PrivatePathError,
+    create_private_directory,
+    require_windows_private,
+)
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
@@ -175,7 +179,10 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> None:
             if sidecar.exists():
                 require_windows_private(sidecar, directory=False)
         if archive is not None:
-            require_windows_private(archive)
+            if archive.exists():
+                require_windows_private(archive)
+            else:
+                create_private_directory(archive)
     except PrivatePathError as exc:
         raise ValueError(exc.category) from None
 
