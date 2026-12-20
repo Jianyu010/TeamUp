@@ -92,9 +92,14 @@ def test_one_room_through_authenticated_ipc_and_workspace():
                         assert a["member_id"] != b["member_id"]
                         status = await agent("a", "binding_status")
                         assert status["secure_private"] is False
-                        assert (await agent("a", "find_members", q="review"))[
+                        members = (await agent("a", "find_members", q="review"))[
                             "members"
-                        ][1] == b
+                        ]
+                        assert len(members) == 2
+                        assert {member["member_id"]: member for member in members} == {
+                            a["member_id"]: a,
+                            b["member_id"]: b,
+                        }
                         room = (await agent("a", "list_rooms"))["rooms"][0]["room_id"]
                         params = {
                             "room_id": room,
