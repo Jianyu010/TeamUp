@@ -16,6 +16,8 @@ This section states only how backup, restore and migration fit that policy.
   release as the Windows startup refusal, never after it. Run them unelevated:
   `teamup-server provision --path C:\ProgramData\TeamUp` once on a fresh
   directory, then `teamup-server verify --path C:\ProgramData\TeamUp`.
+  Standalone Windows operators install the `teamup_server` package alongside
+  the ops scripts; the POSIX receiver does not need it.
   Do not run elevated: new files can then be owned by `Administrators` and
   refused. Service-account provisioning is deferred until an elevated
   second-account test exists and is not documented as supported here.

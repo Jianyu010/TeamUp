@@ -194,7 +194,13 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
 
 
 def _recheck_windows_identity(identities: dict, db: Path) -> None:
-    if identities.get("db") is not None and private_identity(db) != identities["db"]:
+    if identities.get("db") is None:
+        return
+    try:
+        current = private_identity(db)
+    except PrivatePathError as exc:
+        raise ValueError(exc.category) from None
+    if current != identities["db"]:
         raise ValueError("private_path_identity_changed")
 
 

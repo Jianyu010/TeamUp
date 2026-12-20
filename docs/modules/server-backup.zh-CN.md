@@ -14,7 +14,8 @@
   由登录用户拥有一个全新的私有目录。使用提案中的 `provision` 和 `verify` 操作作为设置路径；
   它们与 Windows 启动拒绝在同一版本发布，绝不晚于后者。以非提升权限运行：
   在全新目录上执行一次 `teamup-server provision --path C:\ProgramData\TeamUp`，
-  然后运行 `teamup-server verify --path C:\ProgramData\TeamUp`。
+  然后运行 `teamup-server verify --path C:\ProgramData\TeamUp`。Windows 上的独立运维人员
+  需同时安装 `teamup_server` 包；POSIX receiver 不需要。
   不要以提升权限运行：新文件可能归 `Administrators` 所有而被拒绝。服务账户配置在具备
   “提升权限 + 第二账户”实测证据前暂缓，本文不将其列为受支持路径。
 - **仅所有者可访问。** 只允许所有者 SID 访问；拒绝 `SYSTEM`、`Administrators`、
