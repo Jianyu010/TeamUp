@@ -4,11 +4,14 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, TypedDict, cast, get_args
+
+from ..private_paths import PrivatePathError, require_windows_private
 
 Outcome = Literal["completed", "rolled_back", "failed"]
 OUTCOMES = get_args(Outcome)
@@ -119,6 +122,28 @@ class MaintenanceNotices:
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def _storage_path(self, *, create: bool) -> Path | None:
+        if sys.platform == "win32":
+            try:
+                require_windows_private(self._path.parent)
+                for suffix in _JOURNAL_SUFFIXES:
+                    sidecar = self._path.with_name(self._path.name + suffix)
+                    if sidecar.exists():
+                        require_windows_private(sidecar, directory=False)
+                if self._path.exists():
+                    require_windows_private(self._path, directory=False)
+                    return self._path
+                if not create:
+                    return None
+                try:
+                    os.close(os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                except FileExistsError:
+                    pass
+                require_windows_private(self._path, directory=False)
+                return self._path
+            except PrivatePathError as exc:
+                raise MaintenanceNoticesUnavailable(
+                    f"Maintenance notice storage refused: {exc.category}"
+                ) from None
         if not hasattr(os, "geteuid"):
             raise MaintenanceNoticesUnavailable("Maintenance notice storage requires a POSIX service identity.")
         user = os.geteuid()

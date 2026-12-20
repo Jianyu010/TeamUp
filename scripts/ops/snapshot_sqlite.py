@@ -10,6 +10,12 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from uuid import uuid4
+
+from teamup_server.private_paths import (
+    PrivatePathError,
+    require_windows_private,
+)
 
 DEFAULT_TIMEOUT_SECONDS = 60
 
@@ -56,6 +62,34 @@ def snapshot_database(
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("SQLite snapshot timeout must be a positive finite number")
     parent = destination.parent.resolve(strict=True)
+    if sys.platform == "win32":
+        try:
+            require_windows_private(parent)
+            if source.exists():
+                require_windows_private(source, directory=False)
+            destination = parent / destination.name
+            if os.path.lexists(destination):
+                raise FileExistsError("destination already exists")
+            if any(
+                os.path.lexists(str(destination) + suffix)
+                for suffix in ("-journal", "-wal", "-shm")
+            ):
+                raise FileExistsError("destination has an existing SQLite sidecar")
+            staging = parent / f".teamup-snapshot-{uuid4().hex}.sqlite3"
+            try:
+                copy_database(source, staging, timeout_seconds)
+                with staging.open("rb+") as file:
+                    os.fsync(file.fileno())
+                require_windows_private(staging, directory=False)
+                os.rename(staging, destination)
+                require_windows_private(destination, directory=False)
+            except BaseException:
+                if staging.exists():
+                    staging.unlink()
+                raise
+            return
+        except PrivatePathError as exc:
+            raise ValueError(exc.category) from None
     info = parent.stat()
     if (
         not stat.S_ISDIR(info.st_mode)

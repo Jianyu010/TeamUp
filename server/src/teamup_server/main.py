@@ -25,6 +25,7 @@ from .maintenance_notices import MaintenanceNotices
 from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
 from .presence import Presence
+from .private_paths import PrivatePathError, require_windows_private
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
@@ -161,6 +162,24 @@ def _enrollment_keys() -> dict[str, str]:
     raise ValueError("TEAMUP_ENROLLMENT_KEYS must be a JSON object")
 
 
+
+def _require_windows_database(db: Path, archive: Path | None = None) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        require_windows_private(db.resolve().parent)
+        if db.exists():
+            require_windows_private(db, directory=False)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(db) + suffix)
+            if sidecar.exists():
+                require_windows_private(sidecar, directory=False)
+        if archive is not None:
+            require_windows_private(archive)
+    except PrivatePathError as exc:
+        raise ValueError(exc.category) from None
+
+
 def main() -> None:
     if sys.argv[1:2] == ["maintenance-notice"]:
         maintenance_notice_cli.main(sys.argv[2:])
@@ -175,6 +194,7 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
+            _require_windows_database(args.db)
             Collaboration(args.db, {}).rotate_server_generation()
         except ValueError as exc:
             parser.error(str(exc))
@@ -195,6 +215,7 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
+            _require_windows_database(args.db)
             summary = Collaboration(args.db, {}).reconcile_restored_database(
                 ledger_path=args.ledger,
                 require_ledger=True,
@@ -208,6 +229,7 @@ def main() -> None:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
         try:
+            _require_windows_database(args.db)
             account_cli.run(args, Collaboration(args.db, {}))
         except ValueError as exc:
             parser.error(str(exc))
@@ -284,6 +306,7 @@ def main() -> None:
     if not _loopback(host) and not args.tls_cert:
         parser.error("Non-loopback listeners require TLS")
     try:
+        _require_windows_database(args.db, args.private_archive_dir)
         gateway = _compose(
             args.db,
             _enrollment_keys(),
