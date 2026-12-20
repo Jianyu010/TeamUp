@@ -9,10 +9,17 @@ import checksums from "electron/checksums.json" with { type: "json" };
 
 import { sourceCommit, snapshotSource } from "./source.mjs";
 import { artifactName, stageRuntime } from "./runtime.mjs";
+import { checkSigning } from "./signing.mjs";
 import { verifyArchive } from "./verify-package.mjs";
 
 if (process.platform !== "darwin") {
   throw new Error("Build the macOS TeamUp app on a Mac.");
+}
+
+const identity = process.env.TEAMUP_MACOS_SIGN_IDENTITY?.trim() || "-";
+const previous = process.env.TEAMUP_MACOS_PREVIOUS_APP?.trim();
+if (previous && identity === "-") {
+  throw new Error("Checking update continuity requires TEAMUP_MACOS_SIGN_IDENTITY.");
 }
 
 const workspace = join(import.meta.dirname, "..");
@@ -62,7 +69,7 @@ try {
   ]);
   const bundles = await packager({
     dir: source,
-    out,
+    out: join(staging, "candidate"),
     name: "TeamUp",
     platform: "darwin",
     arch: process.arch,
@@ -83,7 +90,7 @@ try {
     extraResource: [join(desktop, "launch.py"), join(desktop, "../../shared/desktop", "ssh.py"), keychain, runtime],
     icon,
     osxSign: {
-      identity: process.env.TEAMUP_MACOS_SIGN_IDENTITY?.trim() || "-",
+      identity,
       identityValidation: false,
       continueOnError: false,
       preAutoEntitlements: false,
@@ -99,9 +106,11 @@ try {
     overwrite: true,
     prune: false,
   });
+  await mkdir(out, { recursive: true });
   const archiveStaging = await mkdtemp(join(out, ".package-"));
   try {
     const app = join(bundles[0], "TeamUp.app");
+    if (identity !== "-") await checkSigning(app, previous);
     const zip = join(archiveStaging, zipName);
     await exec("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app, zip]);
     const verified = await verifyArchive(zip);

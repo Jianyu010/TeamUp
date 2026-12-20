@@ -374,6 +374,7 @@ test("remembered sign-in stays on the desktop side of the bridge", async (t) => 
   const attemptCount = calls.length;
   await manager.restore(endpoint);
   assert.equal(calls.length, attemptCount);
+  assert.equal((await manager.status(endpoint)).result.remember_issue, "scope_changed");
   saved = {...credentials, scope: remember_scope};
   const scope = remember_scope;
   remember_scope = null;
@@ -723,4 +724,56 @@ test("room share operations preserve session and actor, with secrets only in the
   }
   assert.equal((await handle(consoleRequest(path + "/redeem" + query))).status, 404);
   assert.equal(received.length, 0);
+});
+
+test("blocked saved sign-in does not hide a live session, leak diagnostics or retry on poll", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const directory = await mkdtemp("/tmp/teamup-upgrade-");
+  const loginSocket = join(directory, "login.sock");
+  const scope = "a".repeat(64);
+  let state = "sign_in_required";
+  const server = http.createServer((request, response) => {
+    assert.equal(request.method, "GET");
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({state, remember_scope: scope}));
+  });
+  server.listen(loginSocket);
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await rm(directory, {recursive: true});
+  });
+  const endpoint = {port: 1234, token, loginSocket};
+  for (const issue of ["timeout", "denied", "locked", "unknown", "scope_changed", null]) {
+    let reads = 0;
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const manager = createDesktopLogin({get() { reads++; started.resolve(); return pending.promise; }}, "/profile");
+    const restoring = manager.restore(endpoint);
+    await started.promise;
+    assert.equal(manager.workspace(endpoint, 200, {connection: "live"}), null);
+    const snapshot = {state};
+    assert.equal(manager.workspace(endpoint, 409, snapshot).connection, "connecting");
+    if (issue === "scope_changed") pending.resolve({scope: "different", password: "stale"});
+    else if (issue === null) pending.resolve(null);
+    else pending.reject(Object.assign(new Error("sensitive detail"), {reason: issue}));
+    await restoring;
+    assert.equal(manager.workspace(endpoint, 409, snapshot), null);
+    const {result} = await manager.status(endpoint);
+    assert.deepEqual(result, {state, remember_available: true,
+      ...(issue ? {remember_issue: issue === "unknown" ? "unavailable" : issue} : {})});
+    assert.equal(reads, 1);
+    if (issue) {
+      manager.workspace(endpoint, 200, {connection: "connecting", reauthenticate: true});
+      state = "unavailable";
+      await manager.restore(endpoint);
+      state = "sign_in_required";
+      assert.deepEqual((await manager.status(endpoint)).result, result);
+      assert.equal(reads, 1);
+      manager.workspace(endpoint, 409, {state, reason: "session_revoked"});
+      await manager.restore({...endpoint});
+      assert.equal(reads, 1);
+    }
+  }
 });
