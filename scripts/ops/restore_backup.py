@@ -22,6 +22,15 @@ class RestoreError(Exception):
     """A restore failure with a safe message for the operator."""
 
 
+class PublishedStagingRetained(Exception):
+    """The destination was published but private staging could not be removed."""
+
+
+_RETAINED_WARNING = (
+    "Restore published; private staging retained and could not be removed"
+)
+
+
 def copy_verified_snapshot(source: Path, staged: Path, expected_digest: str) -> None:
     digest = hashlib.sha256()
     # A named pipe must fail the regular-file check without waiting for a writer.
@@ -50,6 +59,7 @@ def restore_database(
             private_tempdir,
             require_windows_private,
         )
+        published = False
         try:
             require_windows_private(parent)
             require_windows_private(source, directory=False)
@@ -78,7 +88,10 @@ def restore_database(
                     timeout_seconds=timeout_seconds,
                     before_publish=consume_marker,
                 )
+                published = True
         except PrivatePathError as exc:
+            if exc.category == "private_path_staging_retained" and published:
+                raise PublishedStagingRetained() from None
             raise RestoreError(exc.category) from None
         except ValueError as exc:
             if str(exc).startswith("private_path_"):
@@ -135,10 +148,17 @@ def main() -> int:
         restore_database(
             args.snapshot, args.destination, args.sha256, args.timeout_seconds
         )
+    except PublishedStagingRetained:
+        print(_RETAINED_WARNING, file=sys.stderr)
+        return 0
     except PublishedUnconfirmed as exc:
+        if "private_path_staging_retained" in getattr(exc, "__notes__", []):
+            print(_RETAINED_WARNING, file=sys.stderr)
         print(f"Restore published unconfirmed: {exc}", file=sys.stderr)
         return 4
     except RestoreError as exc:
+        if "private_path_staging_retained" in getattr(exc, "__notes__", []):
+            print(_RETAINED_WARNING, file=sys.stderr)
         message = str(exc)
     except FileExistsError:
         message = "choose a new destination with no existing SQLite sidecars"

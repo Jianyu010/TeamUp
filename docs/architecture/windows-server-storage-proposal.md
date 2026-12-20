@@ -176,7 +176,11 @@ identity is recorded before the SQLite guard is released and compared after
 reacquisition; the reacquired handle revalidates and performs the
 non-replacing rename. Cleanup removes only verified staging objects. A
 pre-publication failure leaves no partial destination; after the rename, an
-unconfirmed destination is retained and automatic retry is prohibited. Stable
+unconfirmed destination is retained and automatic retry is prohibited. When
+publication succeeded but staging cleanup then failed, keep exit 0, print no
+success text on stdout, and print one path-free stderr warning that private
+staging was retained; an unconfirmed publication stays exit 4 and prints the
+same warning. A pre-publication failure keeps its original error. Stable
 exit results: `published_unconfirmed` is exit 4 and is propagated unchanged by
 restore; `shutdown_drain_timeout` is exit 5. For exit 4, inspect the
 destination and do not retry automatically; for exit 5, stop writers and

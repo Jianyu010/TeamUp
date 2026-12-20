@@ -1115,3 +1115,38 @@ def test_snapshot_reports_retained_staging_on_original_error(tmp_path, monkeypat
     finally:
         for handle in locked:
             handle.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_restore_published_with_cleanup_failure_is_reported(tmp_path, monkeypatch):
+    import hashlib
+    from contextlib import contextmanager
+
+    from teamup_server import private_paths
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[4] / "scripts" / "ops")
+    )
+    import restore_backup
+
+    root = create_private_directory(tmp_path / "private")
+    source = root / "snapshot.sqlite3"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE t(x)")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    destination = root / "restored.sqlite3"
+
+    @contextmanager
+    def retained(parent):
+        staging = private_paths.create_private_directory(Path(parent) / "staging")
+        try:
+            yield staging
+        finally:
+            raise private_paths.PrivatePathError(
+                "private_path_staging_retained"
+            )
+
+    monkeypatch.setattr(private_paths, "private_tempdir", retained)
+    with pytest.raises(restore_backup.PublishedStagingRetained):
+        restore_backup.restore_database(source, destination, digest, 5)
+    assert destination.exists()

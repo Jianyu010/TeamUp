@@ -84,8 +84,12 @@ This section states only how backup, restore and migration fit that policy.
   destination cannot be re-verified, report `published_unconfirmed` (exit 4)
   and do not retry automatically. A pre-publication failure leaves the
   originals intact and no partial destination; after a rename, retain the
-  destination for inspection. A clean check can leave a zero-byte `-wal` and a
-  nonempty `-shm`; leave both in place.
+  destination for inspection. If the database was published but staging
+  cleanup then fails, keep exit 0 and print no success text on stdout; print
+  one path-free stderr warning that private staging was retained. If
+  publication was unconfirmed, keep exit 4 and print the same warning. A
+  pre-publication failure keeps its original error. A clean check can leave a
+  zero-byte `-wal` and a nonempty `-shm`; leave both in place.
 - **Scope.** Snapshot, restore and the Native migration cell use the shared
   check. POSIX directory FDs and `os.link` stay POSIX-only; Windows uses the
   publish path above. The Linux receiver, scheduled off-host backups and the

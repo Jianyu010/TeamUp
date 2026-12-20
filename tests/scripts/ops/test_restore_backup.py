@@ -165,3 +165,54 @@ def test_published_unconfirmed_maps_to_exit_4(monkeypatch):
         ],
     )
     assert restore_backup.main() == 4
+
+
+def _restore_argv():
+    return [
+        "restore_backup.py",
+        "--snapshot",
+        "snapshot",
+        "--sha256",
+        "a" * 64,
+        "--destination",
+        "destination",
+    ]
+
+
+def test_published_staging_retained_is_exit_0_with_warning(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    def fail(*_args, **_kwargs):
+        raise restore_backup.PublishedStagingRetained()
+
+    monkeypatch.setattr(restore_backup, "restore_database", fail)
+    monkeypatch.setattr(sys, "argv", _restore_argv())
+    assert restore_backup.main() == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        "private staging retained and could not be removed"
+        in captured.err
+    )
+    assert "destination" not in captured.err
+
+
+def test_unconfirmed_publication_with_retained_staging_exits_4(
+    monkeypatch, capsys
+):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    def fail(*_args, **_kwargs):
+        exc = restore_backup.PublishedUnconfirmed("published but unverified")
+        exc.add_note("private_path_staging_retained")
+        raise exc
+
+    monkeypatch.setattr(restore_backup, "restore_database", fail)
+    monkeypatch.setattr(sys, "argv", _restore_argv())
+    assert restore_backup.main() == 4
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Restore published unconfirmed" in captured.err
+    assert "private staging retained and could not be removed" in captured.err
