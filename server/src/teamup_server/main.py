@@ -374,8 +374,7 @@ def main() -> None:
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
         )
-        if identities.get("db") is not None and private_identity(args.db) != identities["db"]:
-            raise ValueError("private_path_identity_changed")
+        _recheck_windows_identity(identities, args.db)
     except ValueError as exc:
         parser.error(str(exc))
     config = uvicorn.Config(

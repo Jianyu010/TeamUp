@@ -259,3 +259,17 @@ def test_verify_refuses_an_unsafe_descendant(tmp_path):
     )
     assert result.returncode != 0
     assert "private_path_acl_unsafe" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_identity_read_errors_become_a_stable_cli_value(monkeypatch):
+    from teamup_server import main as server_main
+    from teamup_server.private_paths import PrivatePathError
+
+    def fail(_path):
+        raise PrivatePathError("private_path_acl_unavailable")
+
+    monkeypatch.setattr(server_main, "private_identity", fail)
+    with pytest.raises(ValueError) as failure:
+        server_main._recheck_windows_identity({"db": (1, 2)}, Path("db"))
+    assert str(failure.value) == "private_path_acl_unavailable"
