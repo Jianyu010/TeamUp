@@ -15,6 +15,10 @@ from uuid import uuid4
 DEFAULT_TIMEOUT_SECONDS = 60
 
 
+class PublishedUnconfirmed(Exception):
+    """The destination was published but cannot be re-verified."""
+
+
 def copy_database(source: Path, snapshot: Path, timeout_seconds: float) -> None:
     deadline = monotonic() + timeout_seconds
 
@@ -83,9 +87,14 @@ def snapshot_database(
                 require_windows_private(staging, directory=False)
                 staged_identity = private_identity(staging)
                 os.rename(staging, destination)
-                require_windows_private(destination, directory=False)
-                if private_identity(destination) != staged_identity:
-                    raise ValueError("private_path_identity_changed")
+                try:
+                    require_windows_private(destination, directory=False)
+                    if private_identity(destination) != staged_identity:
+                        raise ValueError("private_path_identity_changed")
+                except (ValueError, PrivatePathError) as exc:
+                    raise PublishedUnconfirmed(
+                        "destination published but could not be re-verified"
+                    ) from exc
             except BaseException:
                 if staging.exists():
                     staging.unlink()
@@ -149,6 +158,9 @@ def main() -> int:
         snapshot_database(
             args.source, args.destination, timeout_seconds=args.timeout_seconds
         )
+    except PublishedUnconfirmed as exc:
+        print(f"Snapshot published unconfirmed: {exc}", file=sys.stderr)
+        return 4
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"Snapshot failed: {exc}", file=sys.stderr)
         return 1

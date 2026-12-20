@@ -10,7 +10,11 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from snapshot_sqlite import DEFAULT_TIMEOUT_SECONDS, snapshot_database
+from snapshot_sqlite import (
+    DEFAULT_TIMEOUT_SECONDS,
+    PublishedUnconfirmed,
+    snapshot_database,
+)
 
 
 class RestoreError(Exception):
@@ -119,6 +123,9 @@ def main() -> int:
         restore_database(
             args.snapshot, args.destination, args.sha256, args.timeout_seconds
         )
+    except PublishedUnconfirmed as exc:
+        print(f"Restore published unconfirmed: {exc}", file=sys.stderr)
+        return 4
     except RestoreError as exc:
         message = str(exc)
     except FileExistsError:
