@@ -1150,3 +1150,29 @@ def test_restore_published_with_cleanup_failure_is_reported(tmp_path, monkeypatc
     with pytest.raises(restore_backup.PublishedStagingRetained):
         restore_backup.restore_database(source, destination, digest, 5)
     assert destination.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_serve_refuses_missing_marker_without_a_traceback(tmp_path):
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "teamup_server.main",
+            "--db",
+            str(database),
+            "--port",
+            "0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=minimal_env(),
+        timeout=15,
+    )
+    assert result.returncode == 2
+    assert "private_path_marker_missing" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not database.exists()
