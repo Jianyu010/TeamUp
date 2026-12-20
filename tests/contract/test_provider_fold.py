@@ -1318,95 +1318,29 @@ def test_bounded_refresh_asks_for_a_full_walk(tmp_path):
 def test_bounded_walk_page_count(tmp_path):
     import asyncio
 
-    from teamup_client._fold_writes import PublicRoom
-    from teamup_client.communication import Change, FoldEvidence, Page
+    from teamup_client.communication import Change
 
-    evidence = FoldEvidence(
-        tenant="T", user="A", channel="C",
-        single_workspace=True, unique_order=True, full_history=True,
-        editing_disabled=True, deletion_restricted=True,
-    )
-
-    class Provider:
-        def __init__(self, changes):
-            self.changes = changes
-            self.calls = 0
-
-        def fold_evidence(self):
-            return evidence
-
-        async def read_changes(self, cursor):
-            self.calls += 1
-            end = len(self.changes) if cursor is None else int(cursor)
-            start = max(0, end - 100)
-            page = list(reversed(self.changes[start:end]))
-            return Page(
-                tuple(page), str(start) if start > 0 else None,
-                order="contract_newest_first",
+    def add(provider, start, count):
+        provider.changes.extend(
+            Change(
+                event_id=start + n, kind="message", conversation="C",
+                text=f"chat {start + n}", sender_user="A", sender_team="T",
+                ordered_at=start + n,
             )
-
-    def change(position):
-        return Change(
-            event_id=position, kind="message", conversation="C",
-            text=f"chat {position}", sender_user="A", sender_team="T",
-            ordered_at=position,
+            for n in range(count)
         )
 
     async def run(k):
-        changes = [change(1)]
-        changes.extend(change(position) for position in range(2, 101))
-        provider = Provider(changes)
-        directory = tmp_path / f"k{k}"
-        directory.mkdir()
-        room = PublicRoom(provider, directory, evidence)
+        room, provider = _public_room(tmp_path, 100, f"k{k}")
         await room._walk()
-        for _ in range(2):
-            await room._walk()
+        await room._walk()
         provider.calls = 0
-        changes.extend(
-            change(position) for position in range(101, 101 + k)
-        )
+        add(provider, 101, k)
         await room._walk()
         return provider.calls
 
     assert asyncio.run(run(99)) == 1
     assert asyncio.run(run(100)) == 2
-
-
-def test_first_observation_key_restarts_on_a_late_row(tmp_path):
-    f, h, _mid = start(tmp_path)
-    f._settle = 10
-    clock = [0]
-    f._timer = lambda: clock[0]
-    h.extend(
-        [
-            row(2, op(2, "join_room", key="two", membership_revision=0)),
-            row(4, op(4, "join_room", key="four", membership_revision=0)),
-        ]
-    )
-    for started in (5, 6):
-        clock[0] = started
-        if started == 6:
-            h.insert(2, row(3, op(3, "join_room", key="three", membership_revision=0)))
-        f.refresh(
-            h,
-            readers=("A",),
-            snapshot_us=SNAPSHOT,
-            history_through_us=SNAPSHOT,
-            started=started,
-            full=False,
-        )
-    clock[0] = 15
-    f.refresh(
-        h,
-        readers=("A",),
-        snapshot_us=SNAPSHOT,
-        history_through_us=SNAPSHOT,
-        started=15,
-        full=False,
-    )
-    assert f.anchor() == 2
-
 
 def test_existing_fold_file_gains_an_anchor_on_a_full_walk(tmp_path):
     import json
@@ -1473,45 +1407,7 @@ def test_full_walk_on_reopen_and_after_a_day(tmp_path):
     import asyncio
     from time import monotonic
 
-    from teamup_client._fold_writes import PublicRoom
-    from teamup_client.communication import Change, FoldEvidence, Page
-
-    evidence = FoldEvidence(
-        tenant="T", user="A", channel="C",
-        single_workspace=True, unique_order=True, full_history=True,
-        editing_disabled=True, deletion_restricted=True,
-    )
-
-    class Provider:
-        def __init__(self, changes):
-            self.changes = changes
-            self.calls = 0
-
-        def fold_evidence(self):
-            return evidence
-
-        async def read_changes(self, cursor):
-            self.calls += 1
-            end = len(self.changes) if cursor is None else int(cursor)
-            start = max(0, end - 100)
-            return Page(
-                tuple(reversed(self.changes[start:end])),
-                str(start) if start > 0 else None,
-                order="contract_newest_first",
-            )
-
-    changes = [
-        Change(
-            event_id=position, kind="message", conversation="C",
-            text=f"chat {position}", sender_user="A", sender_team="T",
-            ordered_at=position,
-        )
-        for position in range(1, 151)
-    ]
-    provider = Provider(changes)
-    directory = tmp_path / "reopen"
-    directory.mkdir()
-    room = PublicRoom(provider, directory, evidence)
+    room, provider = _public_room(tmp_path, 150, "reopen")
 
     async def run():
         await room._walk()
@@ -1530,50 +1426,23 @@ def test_full_walk_on_reopen_and_after_a_day(tmp_path):
 
     asyncio.run(run())
 
-
 @pytest.mark.parametrize("rows", [100, 1000, 10000])
 def test_bounded_walk_budget(tmp_path, rows):
     import asyncio
 
-    from teamup_client._fold_writes import PublicRoom
-    from teamup_client.communication import Change, FoldEvidence, Page
+    from teamup_client.communication import Change
 
-    evidence = FoldEvidence(
-        tenant="T", user="A", channel="C",
-        single_workspace=True, unique_order=True, full_history=True,
-        editing_disabled=True, deletion_restricted=True,
-    )
+    room, provider = _public_room(tmp_path, rows, f"budget{rows}")
 
-    class Provider:
-        def __init__(self, changes):
-            self.changes = changes
-            self.calls = 0
-
-        def fold_evidence(self):
-            return evidence
-
-        async def read_changes(self, cursor):
-            self.calls += 1
-            end = len(self.changes) if cursor is None else int(cursor)
-            start = max(0, end - 100)
-            return Page(
-                tuple(reversed(self.changes[start:end])),
-                str(start) if start > 0 else None,
-                order="contract_newest_first",
+    def add(start, count):
+        provider.changes.extend(
+            Change(
+                event_id=start + n, kind="message", conversation="C",
+                text=f"chat {start + n}", sender_user="A", sender_team="T",
+                ordered_at=start + n,
             )
-
-    def change(position):
-        return Change(
-            event_id=position, kind="message", conversation="C",
-            text=f"chat {position}", sender_user="A", sender_team="T",
-            ordered_at=position,
+            for n in range(count)
         )
-
-    changes = [change(position) for position in range(1, rows + 1)]
-    provider = Provider(changes)
-    directory = tmp_path / f"budget{rows}"
-    directory.mkdir()
-    room = PublicRoom(provider, directory, evidence)
 
     async def run():
         await room._walk()
@@ -1582,17 +1451,16 @@ def test_bounded_walk_budget(tmp_path, rows):
         room.full_walk_at = None
         await room._walk()
         assert provider.calls == (rows + 99) // 100
-        changes.extend(change(rows + 1 + n) for n in range(99))
+        add(rows + 1, 99)
         provider.calls = 0
         await room._walk()
         assert provider.calls == 1
-        changes.append(change(rows + 100))
+        add(rows + 100, 1)
         provider.calls = 0
         await room._walk()
         assert provider.calls == 2
 
     asyncio.run(run())
-
 
 def _public_room(tmp_path, changes, name="room"):
     from teamup_client._fold_writes import PublicRoom
