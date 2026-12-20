@@ -1,6 +1,7 @@
 """Slack Web API for a single internal application conversation."""
 
 import json
+import re
 from html import unescape
 
 import httpx
@@ -36,6 +37,7 @@ class Slack(HistoryRoom):
     # The rows this adapter reads behind the stored head, in rows.
     lookback_window = _LIMIT
     _user = ""
+    additional: tuple["Slack", ...] = ()
 
     def fold_evidence(self) -> FoldEvidence:
         # Policy and sharing evidence are unverified until the live gate.
@@ -59,7 +61,9 @@ class Slack(HistoryRoom):
         failure = "outcome_unknown" if sending else "unavailable"
         try:
             response = await self.http.request(
-                "GET" if method == "conversations.history" else "POST",
+                "GET"
+                if method in ("conversations.history", "users.conversations")
+                else "POST",
                 f"https://slack.com/api/{method}",
                 headers={"Authorization": f"Bearer {self._token}"},
                 **kwargs,
@@ -74,6 +78,14 @@ class Slack(HistoryRoom):
             raise ProviderError("not_sent" if sending else "unavailable") from None
         except (httpx.HTTPError, ValueError):
             raise ProviderError(failure) from None
+        if (
+            method == "users.conversations"
+            and not data["ok"]
+            and data.get("error") == "missing_scope"
+        ):
+            denial = ProviderError("access_denied")
+            denial.missing_scope = "groups:read"
+            raise denial
         return self._checked(data, failure)
 
     @staticmethod
@@ -112,6 +124,31 @@ class Slack(HistoryRoom):
         self._author = data["bot_id"]
         user = data.get("user_id")
         self._user = user if isinstance(user, str) and user.strip() else ""
+
+        for binding in self.additional:
+            binding._author, binding._user = self._author, self._user
+
+    async def private_memberships(self, cursor: str | None = None):
+        """Return one page of names and IDs. Only a later fold can prove admission."""
+        params = {"types": "private_channel", "limit": str(_LIMIT)}
+        if cursor:
+            params["cursor"] = cursor
+        data = await self._call("users.conversations", params=params)
+        channels = data.get("channels")
+        metadata = data.get("response_metadata", {})
+        if not isinstance(channels, list) or not isinstance(metadata, dict):
+            raise ProviderError("invalid_page")
+        next_cursor = metadata.get("next_cursor", "")
+        if not isinstance(next_cursor, str) or (cursor and next_cursor == cursor):
+            raise ProviderError("invalid_page")
+        result = []
+        for row in channels:
+            if not isinstance(row, dict) or not all(
+                isinstance(row.get(key), str) and row[key] for key in ("id", "name")
+            ):
+                raise ProviderError("invalid_page")
+            result.append((row["id"], row["name"]))
+        return tuple(result), next_cursor or None
 
     async def send_message(self, message: TextMessage) -> str:
         if message.conversation != self.channel or message.targets:
@@ -264,7 +301,7 @@ class SlackCLI(Slack):
         args = ["api", method, "--app=" + self.app, "--no-color", "--skip-update"]
         if send:
             args.extend(["--json", json.dumps(kwargs["json"])])
-        elif method == "conversations.history":
+        elif method in ("conversations.history", "users.conversations"):
             args.extend(
                 ["--method", "GET", *[f"{k}={v}" for k, v in kwargs["params"].items()]]
             )
@@ -291,7 +328,17 @@ SETTINGS = {
     "help": "Use a bot token or a linked Slack CLI app. CLI mode is for synthetic test data only.",
     "fields": [
         {"id": "workspace", "label": "Workspace ID", "placeholder": "T…"},
-        {"id": "room", "label": "Channel ID", "placeholder": "C…"},
+        {
+            "id": "room",
+            "label": "Primary channel ID (changing it resets bindings)",
+            "placeholder": "C...",
+        },
+        {
+            "id": "additional_channels",
+            "optional": True,
+            "label": "Additional verified channel IDs (up to 20, bot token only)",
+            "placeholder": "C123, C456",
+        },
         {"id": "agent", "label": "Local agent label", "placeholder": "reviewer"},
         {
             "id": "profile",
@@ -316,6 +363,18 @@ async def connect_room(resources, fields, run):
         fields["workspace"].startswith("T") and fields["room"].startswith(("C", "G"))
     ):
         raise ProviderError("invalid_configuration")
+    extra = fields.get("additional_channels", "").strip()
+    channels = [part.strip() for part in extra.split(",")] if extra else []
+    if channels and (
+        profile
+        or len(channels) > 20
+        or len({fields["room"], *channels}) != len(channels) + 1
+        or any(
+            not re.fullmatch(r"[CG][A-Za-z0-9]*", item)
+            for item in [fields["room"], *channels]
+        )
+    ):
+        raise ProviderError("invalid_configuration")
     if profile and token:
         raise ProviderError("ambiguous_configuration")
     if profile:
@@ -323,4 +382,8 @@ async def connect_room(resources, fields, run):
     if not token.startswith("xoxb-"):
         raise ProviderError("invalid_configuration")
     http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
-    return Slack(http, fields["credential"], fields["workspace"], fields["room"])
+    primary = Slack(http, token, fields["workspace"], fields["room"])
+    primary.additional = tuple(
+        Slack(http, token, primary.workspace, c) for c in channels
+    )
+    return primary

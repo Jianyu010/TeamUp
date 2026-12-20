@@ -1,6 +1,7 @@
 """Public room transport. Only the fold can return a command outcome."""
 
 import asyncio
+import sqlite3
 from time import monotonic
 
 from ._room_commands import KINDS
@@ -169,3 +170,160 @@ class PublicRoom:
         except ClientError:
             raise ClientError("outcome_unknown", "Cannot confirm delivery") from None
         return self.result(self.fold.outcome(key, op_id, KINDS[method], params))
+
+
+_DIRECTORY_SECONDS = 10.0
+
+
+class PublicDirectory:
+    """Configured channels only. No room mapping survives independently of the fold."""
+
+    def __init__(self, provider, directory):
+        self.primary = provider.channel
+        self.bindings = {p.channel: p for p in (provider, *provider.additional)}
+        self.directory = directory
+        self.rooms: dict[str, PublicRoom] = {}
+        self.reading: tuple[str, asyncio.Task] | None = None
+        self.lock = asyncio.Lock()
+        # Never attempted first, followed by attempts from oldest to newest.
+        self.walk_order = list(self.bindings)
+
+    def bind(self, channel):
+        provider = self.bindings[channel]
+        proof = provider.fold_evidence()
+        primary = self.bindings[self.primary].fold_evidence()
+        if not proof.verified or (proof.channel, proof.tenant, proof.user) != (
+            channel,
+            primary.tenant,
+            primary.user,
+        ):
+            raise unsupported()
+        if channel not in self.rooms:
+            # Keep the legacy profile root exclusive to the fixed primary.
+            location = self.directory
+            if channel != self.primary:
+                location = location / "additional"
+                location.mkdir(mode=0o700, exist_ok=True)
+            self.rooms[channel] = PublicRoom(provider, location, proof)
+        room = self.rooms[channel]
+        room.check()
+        return room
+
+    @property
+    def evidence(self):
+        return self.bindings[self.primary].fold_evidence()
+
+    async def execute(self, key, method, params):
+        if method in {"list_rooms", "list_joinable_rooms"}:
+            return await self.listing(key, method, params)
+        room = self.target(params.get("room_id"))
+        return await room.execute(key, method, params)
+
+    def target(self, room_id):
+        if room_id is None:
+            try:
+                return self.bind(self.primary)
+            except (sqlite3.Error, OSError, ValueError):
+                raise ClientError("unavailable", "Cannot open primary room") from None
+        matches = []
+        missing_proof = unreadable = False
+        for channel in self.bindings:
+            try:
+                room = self.bind(channel)
+                if room.fold.public_state() == room_id:
+                    matches.append(room)
+            except ClientError as exc:
+                if exc.code == "unsupported_capability":
+                    missing_proof = True
+                else:
+                    unreadable = True
+            except (sqlite3.Error, OSError, ValueError):
+                unreadable = True
+        if len(matches) == 1:
+            return matches[0]
+        if matches or unreadable:
+            raise ClientError("unavailable", "Cannot resolve a unique public room")
+        if missing_proof:
+            raise unsupported()
+        raise ClientError("not_found", "No such room in this profile")
+
+    async def _discover(self, errors):
+        # A slow read retains its place and its result (including rate limiting)
+        # across IPC calls. Never dispatch the next channel after the deadline.
+        deadline = monotonic() + _DIRECTORY_SECONDS
+        if self.lock.locked():
+            return
+        async with self.lock:
+            channels = self.walk_order.copy()
+            if self.reading:
+                channels.remove(self.reading[0])
+                channels.insert(0, self.reading[0])
+            for channel in channels:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    if not self.reading:
+                        room = self.bind(channel)
+                        if room.fold.public_state() is not None:
+                            continue
+                        # Rotate before dispatch, even when a later page hits 429.
+                        self.walk_order.remove(channel)
+                        self.walk_order.append(channel)
+                        task = asyncio.create_task(room.sync())
+                        task.add_done_callback(
+                            lambda t: None if t.cancelled() else t.exception()
+                        )
+                        self.reading = channel, task
+                    _, task = self.reading
+                    done, _ = await asyncio.wait([task], timeout=remaining)
+                    if not done:
+                        break
+                    self.reading = None
+                    task.result()
+                except (sqlite3.Error, OSError, ValueError):
+                    errors[channel] = "unavailable"
+                except ClientError as exc:
+                    errors[channel] = exc.code
+                    if exc.code == "rate_limited":
+                        break
+
+    async def listing(self, key, method, params):
+        directory = method == "list_joinable_rooms"
+        errors: dict[str, str] = {}
+        if directory:
+            await self._discover(errors)
+        rooms = []
+        channels = []
+        for channel in self.bindings:
+            try:
+                room = self.bind(channel)
+                identifier, joined = room.fold.public_membership(key)
+                if identifier:
+                    if joined != directory:
+                        rooms.append({"room_id": identifier, "channel": channel})
+                    continue
+                state = "no_room" if room.full_walk_at is not None else "unread"
+                if self.reading and channel == self.reading[0]:
+                    state = "reading"
+            except (ClientError, sqlite3.Error, OSError, ValueError):
+                state = "unavailable"
+            if channel in errors:
+                state = (
+                    "rate_limited"
+                    if errors[channel] == "rate_limited"
+                    else "unavailable"
+                )
+            channels.append({"channel": channel, "state": state})
+        if not directory:
+            return {"rooms": rooms}
+        rooms = sorted(
+            (row for row in rooms if row["room_id"] > params.get("after", "")),
+            key=lambda row: row["room_id"],
+        )
+        limit = params.get("limit", 100)
+        return {
+            "rooms": rooms[:limit],
+            "next_after": rooms[limit - 1]["room_id"] if len(rooms) > limit else None,
+            "channels": channels,
+        }

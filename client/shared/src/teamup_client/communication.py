@@ -104,6 +104,9 @@ class ChangeWatcher(Protocol):
 class ProviderError(Exception):
     """A stable error code. Do not expose provider payloads or credentials."""
 
+    channel: str | None = None
+    missing_scope: str | None = None
+
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code

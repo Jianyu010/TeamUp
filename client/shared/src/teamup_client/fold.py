@@ -70,6 +70,10 @@ def _digest(value):
     return sha256(_pack(value).encode()).hexdigest()
 
 
+def provider_member_id(provider, tenant, account, member_key):
+    return str(uuid5(NAMESPACE_URL, _pack([provider, tenant, account, member_key])))
+
+
 def _parameters(kind, room, args):
     if kind in ("create_share", "redeem_share", "revoke_share"):
         return args  # Exact schemas are already enforced by the codec.
@@ -161,7 +165,7 @@ class Fold:
                 raise ValueError("Incompatible fold reservation schema")
 
     def member_id(self, account, member_key):
-        return str(uuid5(NAMESPACE_URL, _pack([*self._scope[:2], account, member_key])))
+        return provider_member_id(*self._scope[:2], account, member_key)
 
     def anchor(self):
         """The backend position of the last applied row."""
@@ -301,6 +305,15 @@ class Fold:
             ]
             self._save(db, state, state.cursor)
             return {"room_id": state.room, **context["board"]}
+
+    def public_membership(self, key):
+        """List a session from the same projection used by command dispatch."""
+        with write_transaction(self._path) as db:
+            state = self._load(db)
+            if state.private or state.status != "ready":
+                raise ClientError("unavailable", "Not an available public room")
+            member = self.member_id(self._reader, key)
+            return state.room, member in FoldProjection(db, self._scope).roster()
 
     def pending_attempt(self, key):
         # Observe before the walk. It might finalize an unkeyed retry.
