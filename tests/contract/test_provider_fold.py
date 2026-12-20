@@ -142,6 +142,32 @@ def replay(path, f, history, readers=("A",)):
     assert a == b
 
 
+def test_handoff_reason_persists_and_old_receipts_load(tmp_path):
+    import json
+
+    f, h, mid = start(tmp_path)
+    stale = op(
+        2,
+        "handoff_leadership",
+        membership_id=mid,
+        leadership_epoch=2,
+        mode="auto",
+    )
+    h.append(row(2, stale))
+    commit(f, h)
+    receipt = f.prepare(stale, snapshot_us=SNAPSHOT, readers={"A"})
+    assert receipt == {"error": "conflict", "reason": "stale_epoch"}
+    assert f.prepare(stale, snapshot_us=SNAPSHOT, readers={"A"}) == receipt
+    with closing(sqlite3.connect(f._path)) as db, db:
+        db.execute(
+            "UPDATE fold_receipts SET result=? WHERE op=?",
+            (json.dumps({"error": "conflict"}), stale["op_id"]),
+        )
+    assert f.prepare(stale, snapshot_us=SNAPSHOT, readers={"A"}) == {
+        "error": "conflict"
+    }
+
+
 @pytest.mark.parametrize("age", [44, 45, 46])
 def test_choose(tmp_path, age):
     f, h, mid = start(tmp_path)

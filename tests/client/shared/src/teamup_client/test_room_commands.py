@@ -39,6 +39,7 @@ class Server:
         self.fail_before_commit = False
         self.deny = False
         self.denial_code = "forbidden"
+        self.denial_reason = None
         self.revoke_after_commit = False
         self.restore_on_hydration = False
         self.task = {"room_id": ROOM, "task_id": TASK, "title": "Private task"}
@@ -96,7 +97,7 @@ class Server:
             self.fail_before_commit = False
             raise ClientError("unavailable", "request dropped")
         if self.deny:
-            raise ClientError(self.denial_code, "server denial")
+            raise ClientError(self.denial_code, "server denial", reason=self.denial_reason)
         operation = body["operation_id"]
         if operation not in self.receipts:
             kind = body["kind"]
@@ -135,6 +136,13 @@ class Server:
                 self.membership = None
                 self.membership_revision += 1
                 receipt["departure_event_id"] = 71
+            elif kind == "handoff_leadership":
+                receipt.update(
+                    leader_member_id=MEMBER,
+                    leadership_epoch=2,
+                    pending=False,
+                    left=False,
+                )
             else:
                 receipt["version"] = body["parameters"]["version"]
             self.receipts[operation] = {
@@ -221,6 +229,28 @@ def test_ambiguous_retry_keeps_unknown_when_replay_is_blocked(tmp_path, changed)
             assert still_blocked.value.code == "command_outcome_unknown"
         assert len(server.attempts) == (2 if changed == "deny" else 1)
         assert not server.hydrations
+
+    asyncio.run(scenario())
+
+
+def test_uncertain_attempt_then_handoff_refusal_has_no_reason(tmp_path):
+    async def scenario():
+        server = Server()
+        server.commands.append("handoff_leadership")
+        server.fail_after_commit = True
+        handoff = {"room_id": ROOM, "leadership_epoch": 1, "mode": "auto"}
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = server.client(store)
+            with pytest.raises(ClientError) as lost:
+                await client.execute(Binding(), "handoff_room_leadership", handoff)
+            assert lost.value.code == "command_outcome_unknown"
+            server.deny = True
+            server.denial_code = "conflict"
+            server.denial_reason = "stale_epoch"
+            with pytest.raises(ClientError) as blocked:
+                await client.execute(Binding(), "handoff_room_leadership", handoff)
+            assert blocked.value.code == "command_outcome_unknown"
+            assert blocked.value.reason is None
 
     asyncio.run(scenario())
 

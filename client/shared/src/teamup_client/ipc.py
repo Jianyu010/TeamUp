@@ -18,6 +18,13 @@ HANDOFF_REFUSAL_REASONS = frozenset(
     }
 )
 
+
+def refusal_reason(value) -> str | None:
+    """Return a documented handoff reason, or None for anything else."""
+    if isinstance(value, str) and value in HANDOFF_REFUSAL_REASONS:
+        return value
+    return None
+
 _HISTORY_OPERATIONS = frozenset(
     {
         "register",
@@ -165,14 +172,8 @@ def _decode(response):
                 payload["error"].get("message"),
                 payload["error"].get("reason"),
             )
-            if (
-                isinstance(code, str)
-                and isinstance(message, str)
-                and (reason is None or isinstance(reason, str))
-            ):
-                if reason not in HANDOFF_REFUSAL_REASONS:
-                    reason = None
-                raise ClientError(code, message, reason=reason)
+            if isinstance(code, str) and isinstance(message, str):
+                raise ClientError(code, message, reason=refusal_reason(reason))
     raise ValueError
 
 
