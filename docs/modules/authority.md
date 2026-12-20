@@ -133,14 +133,19 @@ digest with `fold_rows`; a missing row, a different digest or a page that
 does not reach the anchor is a mismatch. Fold rows at or after the cursor
 exactly as the full walk does, with the same finality rule
 `started - first_observed >= settle`, extend `anchor_chain`, and commit the
-new anchor with the same cursor CAS. A quiet room reads one page. More than
-one page of new rows reads as many pages as needed plus the anchor page.
+new anchor with the same cursor CAS. For a row after the cursor,
+`first_observed` is keyed by the chain continued from `anchor_chain` through
+that row, never by the row digest alone: a late row inserted before it
+changes the key and restarts its settle wait. A quiet room reads one page.
+More than one page of new rows reads as many pages as needed plus the anchor
+page.
 
 **Fallback.** A missing anchor, any digest mismatch, a gap, or history
 shorter than the cursor runs one full walk from genesis. The full walk
 recomputes the chain and compares it with `anchor_chain` at the cursor. If it
-does not match, the room diverges with `history_lost`. No bounded read may
-silently skip a comparison.
+does not match, the room diverges with `history_lost`; an edited row that no
+longer matches its stored digest records its sender, as it does today. No
+bounded read may silently skip a comparison.
 
 **Full walks.** A full walk runs at first join, on reopening the profile, on
 any mismatch, missing anchor or short history, and 24 hours after the last
@@ -173,29 +178,34 @@ divergence case above. The receipt rules do not change: one effect, one
 receipt, and a repost only after a walk that proves absence.
 
 **Request counts.** The Slack adapter uses `_LIMIT = 100` rows per page.
-Slack `conversations.history` allows up to 1000 per page and recommends 200
-(https://api.slack.com/methods/conversations.history). Before this change, a
-read is one full walk and a posting command is two full walks (before and
-after `settle`), each `ceil(N/100)` pages. After, a read is one bounded page
-and a posting command is two bounded pages, plus one full walk per 24 hours.
+Slack `conversations.history` allows up to 999 per request for the supported
+tier and recommends 200. In `PublicRoom.execute`, a read makes one walk, or
+two when the first finds unsettled rows. A posting command makes at least
+three walks: before the POST, the walk that first sees the row, and the walk
+after `settle`; an unsettled first walk makes a fourth. Each walk costs
+`ceil(N/100)` pages before this change. After, each of those walks reads one
+bounded page plus one page per 100 new rows, and one full walk still runs
+every 24 hours.
 
 | Rows | Before, read | Before, post | After, read | After, post |
 |---|---|---|---|---|
-| 100 | 1 | 2 | 1 | 2 |
-| 1,000 | 10 | 20 | 1 | 2 |
-| 10,000 | 100 | 200 | 1 | 2 |
+| 100 | 1-2 | 3-4 | 1-2 | 3-4 |
+| 1,000 | 10-20 | 30-40 | 1-2 | 3-4 |
+| 10,000 | 100-200 | 300-400 | 1-2 | 3-4 |
 
-The after column assumes at most 100 new rows between commands; more new
-rows add one page per 100. The daily full walk is not per command.
+The after column assumes at most 100 new rows between commands. The daily
+full walk costs `ceil(N/100)` pages and is not per command.
 
-Slack limits non-Marketplace apps to 1 request per minute for
-`conversations.history`; Marketplace apps use Tier 3 at 50+ per minute
-(https://api.slack.com/apis/rate-limits). A fold room requires the
-Marketplace tier: two requests per posting command and a full walk of
-`ceil(N/100)` pages cannot run at one request per minute. The 1-request tier
-is unsupported for fold rooms. A user can tell from the app's distribution
-status in Slack app management: Marketplace-distributed apps get the higher
-tier; internal or unlisted apps get the 1-request tier for this method.
+Slack's `conversations.history` docs keep Tier 3, with a limit of 999
+messages per request, for internal apps, Marketplace-approved apps and
+installs from before May 29, 2025; other distributed non-Marketplace apps
+get the low tier, at most 15 messages per request
+(https://docs.slack.dev/reference/methods/conversations.history/). Fold rooms
+are supported on the Tier 3 case, which includes the one-internal-app-per-
+person model; a distributed non-Marketplace app is not supported. A user can
+tell from the app's distribution status: internal, Marketplace-approved or a
+pre-May-29-2025 install is supported; a distributed non-Marketplace app is
+not.
 
 **Phase B tests.** An anchor-page hit reads one page and reaches the same
 chain as a full walk. A missing anchor or digest mismatch triggers exactly
@@ -205,7 +215,9 @@ full walk diverges and no reported receipt is retracted. An edit or deletion
 on the anchor page is detected; below it, only at the full walk, and it
 diverges. A gap-free anchor-to-head read proves absence and a repost yields
 one receipt. Reopen and the 24-hour rule run a full walk with no
-`catching_up` state. Replicas at different cursors reach the same chain
+`catching_up` state. With an unsettled row after the cursor, a late row
+appears between the cursor and it: the unsettled row's wait restarts and no
+receipt is returned early. Replicas at the same cursor reach the same chain
 after a full walk. A fake adapter counts 100, 1,000 and 10,000 rows at page
 size 100 for reads and posts and asserts the budget. A crash before commit
 reuses the anchor and chain. A cold replica still bootstraps from genesis.
