@@ -543,9 +543,9 @@ runpy.run_module(module, run_name="__main__")
 def _run_with_tty_windows(argv, answers, env, timeout):
     """Run a Python module with a scripted terminal on Windows.
 
-    ConPTY is not part of the test runtime, so the child runs the same public
-    module through a wrapper that reports a terminal and answers only ``getpass``
-    prompts from stdin. Passwords stay out of argv and the environment.
+    This is not a real ConPTY: the wrapper replaces ``getpass`` and reports
+    ``isatty()`` true so non-interactive CI can run the public module. It proves
+    password handling stays out of argv and the environment, not terminal echo.
     """
     if len(argv) < 3 or argv[1] != "-m":
         raise AssertionError(
@@ -562,7 +562,8 @@ def _run_with_tty_windows(argv, answers, env, timeout):
     result = subprocess.run(
         [sys.executable, "-c", _WINDOWS_TTY_WRAPPER],
         input=payload,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         env=clean_env() | (env or {}),
         cwd=ROOT,
         timeout=timeout,

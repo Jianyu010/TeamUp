@@ -167,10 +167,6 @@ def developer(ws):
     return developer, password
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
-)
 def test_retirement_revokes_every_mcp_connection_using_the_same_member(developer):
     developer, _ = developer
     developer.start()
