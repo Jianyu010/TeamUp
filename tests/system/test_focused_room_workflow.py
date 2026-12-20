@@ -1,8 +1,11 @@
 """Focused rooms through real Server, Client and bound MCP processes."""
 
 import asyncio
+import sys
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
+
+import pytest
 
 from _stack import deploy, tool
 
@@ -211,6 +214,10 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
         await tool(owner, "archive_room", room_id=parent)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_invite_handoff_and_child_close_over_stdio(ws):
     import json
 

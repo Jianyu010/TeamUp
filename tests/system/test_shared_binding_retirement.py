@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 
 import httpx
@@ -166,6 +167,10 @@ def developer(ws):
     return developer, password
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_retirement_revokes_every_mcp_connection_using_the_same_member(developer):
     developer, _ = developer
     developer.start()
@@ -208,6 +213,10 @@ async def console_client(developer, password):
         await asyncio.to_thread(proc.stop)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_console_departure_and_retirement_reach_mcp_and_persist_history(developer):
     developer, password = developer
 
@@ -394,6 +403,10 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
     asyncio.run(asyncio.wait_for(scenario(), 45))
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
     developer, password = developer
     # Each successor must be available, so both sessions are genuinely wakeable.

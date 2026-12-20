@@ -217,9 +217,10 @@ class Proc:
 
 
 def scenario_temp_dir(prefix):
-    # Keep paths short for the local Unix sockets.
+    # Keep paths short for local Unix sockets. A POSIX ``/tmp`` spelling is
+    # not a Windows temp directory; Windows uses the standard temp location.
     base = os.environ.get("TEAMUP_SCENARIO_TMPDIR")
-    if base is None and Path("/tmp").is_dir():
+    if base is None and sys.platform != "win32" and Path("/tmp").is_dir():
         base = "/tmp"
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
 
@@ -471,6 +472,8 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     ``answers`` is a list of strings sent one per "assword" prompt. Returns
     (exit_status, output). The password never appears in argv or the environment.
     """
+    if sys.platform == "win32":
+        return _run_with_tty_windows(argv, answers, env, timeout)
     import pty
     import select
 
@@ -498,6 +501,73 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     finally:
         os.close(fd)
     return status, output.decode(errors="replace")
+
+
+_WINDOWS_TTY_WRAPPER = r"""
+import getpass
+import json
+import runpy
+import sys
+
+payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+module = payload["module"]
+arguments = [str(value) for value in payload["arguments"]]
+answers = [str(value) for value in payload["answers"]]
+
+
+class _TerminalInput:
+    def isatty(self):
+        return True
+
+    def fileno(self):
+        return 0
+
+
+sys.stdin = _TerminalInput()
+
+
+def _prompt(message=""):
+    sys.stdout.write(str(message))
+    sys.stdout.flush()
+    if not answers:
+        raise EOFError
+    return answers.pop(0)
+
+
+getpass.getpass = _prompt
+sys.argv = [module, *arguments]
+runpy.run_module(module, run_name="__main__")
+"""
+
+
+def _run_with_tty_windows(argv, answers, env, timeout):
+    """Run a Python module with a scripted terminal on Windows.
+
+    ConPTY is not part of the test runtime, so the child runs the same public
+    module through a wrapper that reports a terminal and answers only ``getpass``
+    prompts from stdin. Passwords stay out of argv and the environment.
+    """
+    if len(argv) < 3 or argv[1] != "-m":
+        raise AssertionError(
+            "Windows TTY-wrapper tests require the source command form: "
+            "python -m <module> ..."
+        )
+    payload = json.dumps(
+        {
+            "module": argv[2],
+            "arguments": [str(value) for value in argv[3:]],
+            "answers": [str(value) for value in answers],
+        }
+    ).encode("utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", _WINDOWS_TTY_WRAPPER],
+        input=payload,
+        capture_output=True,
+        env=clean_env() | (env or {}),
+        cwd=ROOT,
+        timeout=timeout,
+    )
+    return result.returncode, result.stdout.decode(errors="replace")
 
 
 # Client daemon and MCP -------------------------------------------------------

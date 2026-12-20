@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import sys
 from contextlib import AsyncExitStack
 from uuid import uuid4
+
+import pytest
 
 from _stack import deploy, tool
 
@@ -19,6 +22,10 @@ async def acknowledge(session, room):
     await tool(session, "ack_board", room_id=room, version=board["version"])
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_handoff_refusal_reasons_over_mcp(ws):
     from teamup_server.collaboration import Collaboration
 

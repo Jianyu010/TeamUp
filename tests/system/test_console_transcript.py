@@ -1,12 +1,22 @@
 """Compare the local console's transcript with the Server's member history."""
 
 import stat
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from _stack import Api, Developer, Server, command, new_secret, wait_for
+from _stack import (
+    Api,
+    Developer,
+    Server,
+    _endpoint_stamp,
+    _wait_for_windows_client,
+    command,
+    new_secret,
+    wait_for,
+)
 from teamup_server.collaboration import Collaboration
 
 PAGE_SIZE = 30
@@ -57,6 +67,7 @@ def transcript(ws):
 
         url = wait_for(console_url, proc, what="console loopback URL")
         origin, credential = url.split("#")
+        previous_endpoint = _endpoint_stamp(developer.socket_path)
         with httpx.Client(
             base_url=origin,
             headers={"Authorization": f"Bearer {credential}"},
@@ -92,8 +103,16 @@ def transcript(ws):
             response = console.post(endpoint, headers=headers, json=credentials)
             assert response.status_code == 200
             assert response.json() == {"state": "ready"}
-            assert developer.socket_path.is_socket()
-            assert stat.S_IMODE(developer.config_path.stat().st_mode) == 0o600
+            if sys.platform == "win32":
+                _wait_for_windows_client(
+                    developer.socket_path,
+                    previous_endpoint,
+                    proc,
+                    developer.binding_key,
+                )
+            else:
+                assert developer.socket_path.is_socket()
+                assert stat.S_IMODE(developer.config_path.stat().st_mode) == 0o600
             updated = developer.config_path.read_bytes()
             assert b"account_token" in updated
             assert password.encode() not in updated

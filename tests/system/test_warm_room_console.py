@@ -1,5 +1,9 @@
 """Exercise desktop previews and history through the installed listeners."""
 
+import sys
+
+import pytest
+
 from tests.scenarios._room_sync import (
     console_room,
     console_session_id,
@@ -16,6 +20,10 @@ def read_previews(console, **params):
     return response.json()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="desktop Console relay uses a Unix socket; POSIX-only",
+)
 def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
     with room_sync_stack(ws, desktop=True) as stack:
         room = stack.create_room(name="Warm history", history_policy="since_joining")
