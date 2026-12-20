@@ -37,6 +37,7 @@ from .private_paths import (
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
+_MARKER = ".teamup-first-setup"
 
 
 def create_app(
@@ -175,6 +176,16 @@ def _enrollment_keys() -> dict[str, str]:
 
 
 
+def _consume_marker(root: Path) -> None:
+    marker = root / _MARKER
+    if not marker.exists():
+        return
+    try:
+        marker.unlink()
+    except OSError:
+        raise ValueError("private_path_marker") from None
+
+
 def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
     identities: dict[str, tuple[int, int]] = {}
     if sys.platform != "win32":
@@ -183,7 +194,18 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
         require_windows_private(db.parent)
         if db.exists():
             require_windows_private(db, directory=False)
+            if db.stat().st_size == 0:
+                raise ValueError("private_path_database_uninitialized")
+            wal = Path(str(db) + "-wal")
+            if wal.exists() and wal.stat().st_size:
+                raise ValueError("database_uninitialized_with_wal")
+            _consume_marker(db.parent)
             identities["db"] = private_identity(db)
+        else:
+            marker = db.parent / _MARKER
+            if not marker.exists():
+                raise ValueError("private_path_marker_missing")
+            _consume_marker(db.parent)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db) + suffix)
             if sidecar.exists():
@@ -216,6 +238,7 @@ def main() -> None:
             description="Create or verify an owner-only private directory"
         )
         parser.add_argument("--path", required=True, type=Path)
+        parser.add_argument("--for-migration", action="store_true")
         args = parser.parse_args(sys.argv[2:])
         try:
             if command == "provision":
@@ -225,6 +248,11 @@ def main() -> None:
                         parser.error("private_path_not_empty")
                 else:
                     create_private_directory(args.path)
+                if not args.for_migration:
+                    marker = args.path / _MARKER
+                    if marker.exists():
+                        parser.error("private_path_marker")
+                    marker.touch(exist_ok=False)
             else:
                 verify_private_tree(args.path)
         except PrivatePathError as exc:

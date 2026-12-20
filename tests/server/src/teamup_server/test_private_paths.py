@@ -141,6 +141,7 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
     import time
 
     private = create_private_directory(tmp_path / "private")
+    (private / ".teamup-first-setup").touch()
     database = private / "teamup.sqlite3"
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -200,6 +201,7 @@ def test_archive_directory_is_created_privately(tmp_path):
     from teamup_server.main import _require_windows_database
 
     private = create_private_directory(tmp_path / "private")
+    (private / ".teamup-first-setup").touch()
     archive = private / "archive"
     _require_windows_database(private / "teamup.sqlite3", archive)
     assert require_private(archive) == archive
@@ -400,3 +402,48 @@ def test_close_timeout_keeps_the_guard_and_refuses_new_work(tmp_path):
     thread.join()
     assert core.close(timeout=1) is False
     assert closed == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_first_setup_marker_is_consumed_once(tmp_path):
+    import subprocess
+
+    from teamup_server.main import _require_windows_database
+
+    target = tmp_path / "private"
+    subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=minimal_env(),
+    )
+    assert (target / ".teamup-first-setup").exists()
+    _require_windows_database(target / "teamup.sqlite3")
+    assert not (target / ".teamup-first-setup").exists()
+    with pytest.raises(ValueError) as failure:
+        _require_windows_database(target / "teamup.sqlite3")
+    assert str(failure.value) == "private_path_marker_missing"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_migration_root_has_no_marker(tmp_path):
+    import subprocess
+
+    from teamup_server.main import _require_windows_database
+
+    target = tmp_path / "migration"
+    subprocess.run(
+        [
+            sys.executable, "-m", "teamup_server.main", "provision",
+            "--path", str(target), "--for-migration",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=minimal_env(),
+    )
+    assert not (target / ".teamup-first-setup").exists()
+    with pytest.raises(ValueError) as failure:
+        _require_windows_database(target / "teamup.sqlite3")
+    assert str(failure.value) == "private_path_marker_missing"
