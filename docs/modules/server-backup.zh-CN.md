@@ -34,14 +34,18 @@ icacls $dir /setowner $account
 if ($LASTEXITCODE -ne 0) { throw "icacls setowner failed" }
 ```
 
-然后以服务账户身份、在不使用 `-Force` 的新建子项上执行验证：
+然后以服务账户身份打开新会话，在新会话中重新设置 `$dir` 和
+`$ErrorActionPreference = "Stop"`，并在不使用 `-Force` 的全新随机子项上验证：
 
 ```powershell
-$child = Join-Path $dir "probe"
+$ErrorActionPreference = "Stop"
+$dir = "C:\ProgramData\TeamUp"
+$child = Join-Path $dir ("probe-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType File $child
 (Get-Acl $dir).Owner
 (Get-Acl $child).Owner
 icacls $child
+if ($LASTEXITCODE -ne 0) { throw "icacls check failed" }
 Remove-Item $child
 ```
 

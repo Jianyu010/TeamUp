@@ -54,15 +54,19 @@ icacls $dir /setowner $account
 if ($LASTEXITCODE -ne 0) { throw "icacls setowner failed" }
 ```
 
-Then run the verification as the service account, on a fresh child without
-`-Force`:
+Then open a new session as the service account, repeat `$dir` and
+`$ErrorActionPreference = "Stop"` there, and verify a freshly generated child
+without `-Force`:
 
 ```powershell
-$child = Join-Path $dir "probe"
+$ErrorActionPreference = "Stop"
+$dir = "C:\ProgramData\TeamUp"
+$child = Join-Path $dir ("probe-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType File $child
 (Get-Acl $dir).Owner
 (Get-Acl $child).Owner
 icacls $child
+if ($LASTEXITCODE -ne 0) { throw "icacls check failed" }
 Remove-Item $child
 ```
 
