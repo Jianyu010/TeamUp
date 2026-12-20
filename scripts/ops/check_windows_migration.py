@@ -13,10 +13,15 @@ from pathlib import Path
 def check(database: Path) -> dict:
     uri = database.resolve().as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
-        table = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_room_archives'"
-        ).fetchone()
-        if table is None:
+        names = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if not {"rooms", "members"} <= names:
+            return {"status": "unknown_schema"}
+        if "private_room_archives" not in names:
             return {"status": "ok", "recorded_archive_paths": 0}
         count = connection.execute(
             "SELECT COUNT(*) FROM private_room_archives WHERE artifact_path IS NOT NULL"
@@ -38,7 +43,11 @@ def main() -> int:
         print(json.dumps({"status": "unavailable"}))
         return 2
     print(json.dumps(result, sort_keys=True))
-    return 3 if result["status"] == "migration_blocked" else 0
+    if result["status"] == "migration_blocked":
+        return 3
+    if result["status"] == "unknown_schema":
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

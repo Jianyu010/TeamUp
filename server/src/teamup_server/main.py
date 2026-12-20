@@ -28,6 +28,7 @@ from .presence import Presence
 from .private_paths import (
     PrivatePathError,
     create_private_directory,
+    require_private,
     require_windows_private,
 )
 
@@ -188,6 +189,28 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] in (["provision"], ["verify"]):
+        command = sys.argv[1]
+        parser = argparse.ArgumentParser(
+            description="Create or verify an owner-only private directory"
+        )
+        parser.add_argument("--path", required=True, type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            if command == "provision":
+                if args.path.exists():
+                    require_private(args.path)
+                    if any(args.path.iterdir()):
+                        parser.error("private_path_not_empty")
+                else:
+                    create_private_directory(args.path)
+            else:
+                require_private(args.path)
+        except PrivatePathError as exc:
+            parser.error(exc.category)
+        print("ok")
+        return
+
     if sys.argv[1:2] == ["maintenance-notice"]:
         maintenance_notice_cli.main(sys.argv[2:])
         return

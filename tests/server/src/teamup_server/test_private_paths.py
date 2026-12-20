@@ -187,3 +187,33 @@ def test_archive_directory_is_created_privately(tmp_path):
     archive = private / "archive"
     _require_windows_database(private / "teamup.sqlite3", archive)
     assert require_private(archive) == archive
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_provision_and_verify_commands(tmp_path):
+    import subprocess
+
+    target = tmp_path / "private"
+    provision = subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert provision.returncode == 0, provision.stderr
+    verify = subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "verify", "--path", str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify.returncode == 0, verify.stderr
+    (target / "file").write_text("x")
+    occupied = subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert occupied.returncode != 0
+    assert "private_path_not_empty" in occupied.stderr

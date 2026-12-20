@@ -13,7 +13,9 @@ This section states only how backup, restore and migration fit that policy.
 - **Solo install first.** A single user runs Server and Client on their own PC.
   The signed-in user owns a fresh private directory. Use the proposal's
   `provision` and `verify` operations as the setup path; they ship in the same
-  release as the Windows startup refusal, never after it. Run them unelevated.
+  release as the Windows startup refusal, never after it. Run them unelevated:
+  `teamup-server provision --path C:\ProgramData\TeamUp` once on a fresh
+  directory, then `teamup-server verify --path C:\ProgramData\TeamUp`.
   Do not run elevated: new files can then be owned by `Administrators` and
   refused. Service-account provisioning is deferred until an elevated
   second-account test exists and is not documented as supported here.
