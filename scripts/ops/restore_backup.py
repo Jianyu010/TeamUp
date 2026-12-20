@@ -7,6 +7,7 @@ import re
 import sqlite3
 import stat
 import sys
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -56,7 +57,7 @@ def restore_database(
                 staged = staging / "verified.sqlite3"
                 copy_verified_snapshot(source, staged, expected_digest)
                 try:
-                    with sqlite3.connect(staged) as check:
+                    with closing(sqlite3.connect(staged)) as check:
                         if check.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                             raise RestoreError(
                                 "snapshot failed SQLite validation. Choose a different backup"

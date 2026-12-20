@@ -11,6 +11,14 @@ from pathlib import Path
 
 
 def check(database: Path) -> dict:
+    if database.stat().st_size == 0:
+        return {"status": "database_uninitialized"}
+    journal = Path(str(database) + "-journal")
+    if journal.exists():
+        return {"status": "inconclusive_journal"}
+    wal = Path(str(database) + "-wal")
+    if wal.exists() and wal.stat().st_size:
+        return {"status": "inconclusive_wal"}
     uri = database.resolve().as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
         names = {
@@ -45,7 +53,7 @@ def main() -> int:
     print(json.dumps(result, sort_keys=True))
     if result["status"] == "migration_blocked":
         return 3
-    if result["status"] == "unknown_schema":
+    if result["status"] not in ("ok", "migration_blocked"):
         return 2
     return 0
 

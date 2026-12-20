@@ -29,6 +29,7 @@ CATEGORIES = frozenset(
         "private_path_unsupported",
         "private_path_identity_changed",
         "private_path_marker",
+        "private_path_staging_retained",
     }
 )
 
@@ -377,6 +378,10 @@ if sys.platform == "win32":
         def verify(self) -> None:
             _windows_ancestry(self._path)
             _windows_private(self._path, directory=False)
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = self._path.with_name(self._path.name + suffix)
+                if sidecar.exists():
+                    _windows_private(sidecar, directory=False)
             if private_identity(self._path) != self._identity:
                 raise PrivatePathError("private_path_identity_changed")
 
@@ -412,8 +417,13 @@ if sys.platform == "win32":
                 )
             if handle == _INVALID_HANDLE_VALUE:
                 raise PrivatePathError("private_path_type")
-            _windows_private(path, directory=False)
-            return WindowsGuardedStorage(path, handle, private_identity(path))
+            try:
+                _windows_private(path, directory=False)
+                identity = private_identity(path)
+            except BaseException:
+                _kernel32.CloseHandle(handle)
+                raise
+            return WindowsGuardedStorage(path, handle, identity)
 
     def private_identity(path: str | Path) -> tuple[int, int]:
         target = Path(path)
@@ -469,13 +479,21 @@ if sys.platform == "win32":
         _create_private_directory(target)
         try:
             yield target
-        finally:
-            for child in target.iterdir():
-                if child.is_file() and not child.is_symlink():
-                    with suppress(OSError):
-                        child.unlink()
+        except BaseException:
             with suppress(OSError):
+                for child in target.iterdir():
+                    if child.is_file() and not child.is_symlink():
+                        child.unlink()
                 target.rmdir()
+            raise
+        else:
+            try:
+                for child in target.iterdir():
+                    if child.is_file() and not child.is_symlink():
+                        child.unlink()
+                target.rmdir()
+            except OSError:
+                raise PrivatePathError("private_path_staging_retained") from None
 
 else:
     class WindowsStorageGuard:
@@ -506,13 +524,21 @@ else:
         _posix_private(target, directory=True)
         try:
             yield target
-        finally:
-            for child in target.iterdir():
-                if child.is_file() and not child.is_symlink():
-                    with suppress(OSError):
-                        child.unlink()
+        except BaseException:
             with suppress(OSError):
+                for child in target.iterdir():
+                    if child.is_file() and not child.is_symlink():
+                        child.unlink()
                 target.rmdir()
+            raise
+        else:
+            try:
+                for child in target.iterdir():
+                    if child.is_file() and not child.is_symlink():
+                        child.unlink()
+                target.rmdir()
+            except OSError:
+                raise PrivatePathError("private_path_staging_retained") from None
 
 
 def verify_private_tree(path: str | Path) -> Path:

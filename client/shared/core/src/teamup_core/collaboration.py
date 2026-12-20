@@ -2237,6 +2237,7 @@ class Collaboration:
         command_journal: CommandJournal | None = None,
         projection_room_id: str | None = None,
         storage_guard: StorageGuard | None = None,
+        allow_create: bool | None = None,
     ):
         try:
             self._initialize(
@@ -2257,6 +2258,7 @@ class Collaboration:
                 command_journal=command_journal,
                 projection_room_id=projection_room_id,
                 storage_guard=storage_guard,
+                allow_create=allow_create,
             )
         except BaseException:
             storage = getattr(self, "_storage", None)
@@ -2286,6 +2288,7 @@ class Collaboration:
         command_journal: CommandJournal | None = None,
         projection_room_id: str | None = None,
         storage_guard: StorageGuard | None = None,
+        allow_create: bool | None = None,
     ):
         if command_journal is not None and reconciliation_ledger_path is not None:
             raise JournalError("Journal cannot cover an out-of-band ledger")
@@ -2391,13 +2394,19 @@ class Collaboration:
                 self._room_changes_ready = True
                 return
         else:
-            if self._db_path.exists() and self._db_path.stat().st_size:
+            if (
+                self._storage is not None
+                and self._db_path.exists()
+                and self._db_path.stat().st_size
+            ):
+                self._verify_storage()
                 try:
                     with closing(
                         sqlite3.connect(
                             f"{self._db_path.as_uri()}?mode=ro", uri=True
                         )
                     ) as check:
+                        self._verify_storage()
                         names = {
                             row[0]
                             for row in check.execute(
@@ -2408,6 +2417,7 @@ class Collaboration:
                     raise CollaborationError(
                         "private_path_database_uninitialized"
                     ) from None
+                self._verify_storage()
                 if not {"rooms", "members"} <= names:
                     wal = Path(str(self._db_path) + "-wal")
                     if wal.exists() and wal.stat().st_size:
@@ -3508,6 +3518,9 @@ class Collaboration:
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if command := self._command_transaction.get():
+            yield command.connection
+            return
         with self._storage_condition:
             if self._storage_state not in ("open", "unguarded"):
                 raise CollaborationError("storage_closed")
@@ -3516,9 +3529,6 @@ class Collaboration:
         with self._metrics_lock:
             self._transactions_total += 1
         try:
-            if command := self._command_transaction.get():
-                yield command.connection
-                return
             # Queue this Server's writers before SQLite's busy timeout starts.
             with (
                 self._write_lock if write else nullcontext(),
@@ -3539,9 +3549,12 @@ class Collaboration:
                         end_room_change_group(connection)
                     if write:
                         self._verify_storage()
-                        with self._storage_condition:
-                            if self._storage_state not in ("open", "unguarded"):
-                                raise CollaborationError("storage_closed")
+                        if self._storage is not None:
+                            with self._storage_condition:
+                                if self._storage_state not in ("open", "unguarded"):
+                                    raise CollaborationError("storage_closed")
+                                connection.commit()
+                        else:
                             connection.commit()
                     else:
                         connection.commit()
