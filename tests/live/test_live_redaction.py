@@ -873,3 +873,117 @@ def test_no_window_of_an_underscored_token_survives_any_redaction_path(
             path,
             surviving_windows(random_part, output),
         )
+
+
+@pytest.fixture
+def matrix(monkeypatch, capsys):
+    """Use the real adapter and projection with synthetic HTTP responses only."""
+    from tests.live import slack_matrix as runner
+
+    keys = ["xoxb-" + secrets.token_hex(16) for _ in range(3)]
+    bots = ["B" + secrets.token_hex(6) for _ in keys]
+    state = SimpleNamespace(rows=[], calls=[], fault="", missing_scope=False)
+    monkeypatch.setenv("TEAMUP_LIVE", "1")
+    monkeypatch.setenv("TEAMUP_CHAT_ROOM", "CMATRIX")
+    monkeypatch.setenv("TEAMUP_CHAT_WORKSPACE", "TMATRIX")
+    for var in runner.CREDENTIAL_VARIABLES[1:]:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(runner, "Pacer", lambda: Pacer(0, 0))
+
+    async def request(client, method, url, **kwargs):
+        api = url.path.split("/")[-1]
+        state.calls.append(api)
+        index = keys.index(kwargs["headers"]["Authorization"].split()[1])
+        bot = bots[index]
+        headers = {"x-oauth-scopes": ",".join(runner.SCOPES)}
+        status = 200
+        if state.fault == api:
+            status, data = 429, {"error": keys[index]}
+        elif api == "auth.test":
+            if state.missing_scope:
+                headers.clear()
+            data = {"ok": True, "team_id": "TMATRIX", "bot_id": bot}
+        elif api == "chat.postMessage":
+            ts = f"{len(state.rows) + 1}.000001"
+            state.rows.insert(
+                0,
+                {
+                    "ts": ts,
+                    "type": "message",
+                    "subtype": "bot_message",
+                    "bot_id": bot,
+                    "text": kwargs["json"]["text"],
+                },
+            )
+            data = {"ok": True, "ts": ts, "channel": "CMATRIX"}
+        else:
+            assert api == "conversations.history"
+            data = {"ok": True, "messages": state.rows, "has_more": False}
+        return httpx.Response(
+            status, json=data, headers=headers, request=httpx.Request(method, url)
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", request)
+
+    def run(phase, slot, *, profile=None, ok=True):
+        monkeypatch.setenv("TEAMUP_CHAT_CREDENTIAL", keys[(profile or slot) - 1])
+        result = runner.main([phase, "ab12cd34ef56", str(slot)])
+        output = capsys.readouterr()
+        assert not output.err
+        assert all(
+            value not in output.out for value in keys + bots + ["TMATRIX", "CMATRIX"]
+        )
+        record = json.loads(output.out)
+        assert (result, record["state"]) == ((0, "OK") if ok else (1, "STOP"))
+        return record
+
+    state.run = run
+    roster = [run("check", slot)["fingerprint"] for slot in (1, 2, 3)]
+    monkeypatch.setenv("TEAMUP_LIVE_ROSTER", ",".join(roster))
+    return state
+
+
+def test_matrix_cross_bot_spoof_and_session_routes(matrix):
+    for slot in (1, 2, 3):
+        matrix.run("send", slot)
+    for slot in (3, 2, 1):
+        result = matrix.run("verify", slot)
+        assert result["other_bots"] == 2
+        assert result["routing"] == ("separate" if slot == 1 else "not tested")
+        assert result["spoof_author"] == "slot1"
+        assert not result["limited"]
+
+
+@pytest.mark.parametrize(
+    "fault", ["auth.test", "conversations.history", "chat.postMessage"]
+)
+def test_matrix_stops_at_first_limit(matrix, fault):
+    matrix.fault = fault
+    matrix.calls.clear()
+    report = matrix.run("send", 1, ok=False)
+    assert report["limited"] and report["http_429"]
+    assert matrix.calls[-1] == fault and matrix.calls.count(fault) == 1
+
+
+def test_matrix_denies_wrong_profile_missing_scope_and_no_opt_in(matrix, monkeypatch):
+    matrix.run("send", 1, profile=2, ok=False)
+    matrix.missing_scope = True
+    matrix.run("send", 1, ok=False)
+    assert not matrix.rows
+    monkeypatch.delenv("TEAMUP_LIVE")
+    matrix.calls.clear()
+    matrix.run("check", 1, ok=False)
+    assert not matrix.calls
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "spoof"])
+def test_matrix_requires_all_markers_and_real_author(matrix, fault):
+    for slot in (1, 2, 3):
+        matrix.run("send", slot)
+    if fault == "missing":
+        matrix.rows.pop()
+    elif fault == "duplicate":
+        matrix.rows.insert(0, dict(matrix.rows[0], ts="5.000001"))
+    else:
+        matrix.rows[2]["bot_id"] = matrix.rows[1]["bot_id"]
+    matrix.run("verify", 3, ok=False)
