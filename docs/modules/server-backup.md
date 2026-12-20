@@ -31,7 +31,7 @@ exactly as they are. Windows uses the equivalent ACL rule:
   data directory or database is refused. SQLite sidecars are checked like the
   database.
 - **Where it runs.** The same check applies before the Server opens SQLite,
-  before a snapshot is published, before a restore replaces a file, and before
+  before a snapshot is published, before a restore publishes a new file, and before
   the maintenance-notice store is opened.
 
 Operators create a fresh, empty directory like this, replacing the account,
@@ -44,19 +44,34 @@ $ErrorActionPreference = "Stop"
 $account = "CONTOSO\teamup"
 $dir = "C:\ProgramData\TeamUp"
 New-Item -ItemType Directory $dir
-icacls $dir /inheritance:r
-icacls $dir /setowner $account
+# Grant the two entries first, while the operator still has permission to edit
+# the ACL; then remove inheritance and transfer ownership.
 icacls $dir /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
-# Verify the owner and that a new child inherits only these two grants.
-(Get-Acl $dir).Owner
-New-Item -ItemType File "$dir\probe" -Force
-icacls "$dir\probe"
-Remove-Item "$dir\probe"
+if ($LASTEXITCODE -ne 0) { throw "icacls grant failed" }
+icacls $dir /inheritance:r
+if ($LASTEXITCODE -ne 0) { throw "icacls inheritance failed" }
+icacls $dir /setowner $account
+if ($LASTEXITCODE -ne 0) { throw "icacls setowner failed" }
 ```
 
-The probe must show the service account as owner and only the service account
-and `LocalSystem` as allow entries; inherited `Users` or `Administrators`
-entries are a setup failure. Provision data only after this check passes.
+Then run the verification as the service account, on a fresh child without
+`-Force`:
+
+```powershell
+$child = Join-Path $dir "probe"
+New-Item -ItemType File $child
+(Get-Acl $dir).Owner
+(Get-Acl $child).Owner
+icacls $child
+Remove-Item $child
+```
+
+Both owner values must be the service account. The child's allow entries must
+be only the service account and `LocalSystem`; an inherited `Users` or
+`Administrators` entry is a setup failure. `icacls` output alone does not show
+the child owner, so check `(Get-Acl $child).Owner` too. This sequence was syntax-checked on Windows with a normal account; run it as
+the service account on the target host and verify the probe before
+provisioning. The service-account steps require the operator's privileges.
 
 ### Compatibility change: Windows startup refusal
 

@@ -15,7 +15,7 @@ Windows 主机以拥有数据目录的服务账户运行 `teamup-server` 和快�
 - **继承。** 不安全继承来的允许 ACE 会被拒绝，包括会传给后续新建文件的继承。创建目录时应关闭继承，只授权服务账户和 `LocalSystem`。
 - **失败即拒绝。** DACL 缺失、为 null、不可读、包含不支持的权限或 API 调用失败，都按拒绝处理。工具不得跳过检查。
 - **链接与 sidecar。** 数据目录或数据库是重解析点（junction 或符号链接）时拒绝。SQLite sidecar 与数据库同样检查。
-- **检查位置。** Server 打开 SQLite 前、发布快照前、恢复替换文件前、打开维护通知存储前，都执行同一检查。
+- **检查位置。** Server 打开 SQLite 前、发布快照前、恢复发布新文件前、打开维护通知存储前，都执行同一检查。
 
 运维人员应创建一个全新的空目录，并替换账户；任何命令失败都必须停止。请在写入任何 TeamUp 数据之前完成，不要复用已有数据的目录。参见
 [`icacls` 参考](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)。
@@ -25,17 +25,27 @@ $ErrorActionPreference = "Stop"
 $account = "CONTOSO\teamup"
 $dir = "C:\ProgramData\TeamUp"
 New-Item -ItemType Directory $dir
-icacls $dir /inheritance:r
-icacls $dir /setowner $account
+# 先授予两项，此时运维人员仍有修改 ACL 的权限；再移除继承并转移所有权。
 icacls $dir /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
-# 验证所有者，以及新建子项只继承这两项授权。
-(Get-Acl $dir).Owner
-New-Item -ItemType File "$dir\probe" -Force
-icacls "$dir\probe"
-Remove-Item "$dir\probe"
+if ($LASTEXITCODE -ne 0) { throw "icacls grant failed" }
+icacls $dir /inheritance:r
+if ($LASTEXITCODE -ne 0) { throw "icacls inheritance failed" }
+icacls $dir /setowner $account
+if ($LASTEXITCODE -ne 0) { throw "icacls setowner failed" }
 ```
 
-探测文件必须显示服务账户为所有者，且允许项只有服务账户和 `LocalSystem`；出现继承的 `Users` 或 `Administrators` 项即为配置失败。通过检查后才能写入数据。
+然后以服务账户身份、在不使用 `-Force` 的新建子项上执行验证：
+
+```powershell
+$child = Join-Path $dir "probe"
+New-Item -ItemType File $child
+(Get-Acl $dir).Owner
+(Get-Acl $child).Owner
+icacls $child
+Remove-Item $child
+```
+
+两个所有者都必须是服务账户。子项的允许项只能有服务账户和 `LocalSystem`；出现继承的 `Users` 或 `Administrators` 项即为配置失败。`icacls` 输出本身不显示子项所有者，因此还要检查 `(Get-Acl $child).Owner`。该命令序列已在 Windows 上用普通账户做过语法验证；请在目标主机上以服务账户运行并验证 probe 后再写入数据。服务账户相关步骤需要运维人员具备相应权限。
 
 ### 兼容性变化：Windows 启动拒绝
 
