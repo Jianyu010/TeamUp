@@ -18,6 +18,29 @@ from .run_matrix import (
 )
 
 
+def test_room_backend_import_is_local_to_the_public_write_suite(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    here = tmp_path / "tests" / "contract" / "backend_parity"
+    (here / "sub").mkdir(parents=True)
+    monkeypatch.setattr(run_matrix, "HERE", here)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", ())
+    code = "from teamup_client._room_backend import RoomBackend"
+    allowed = here / "test_public_writes.py"
+    allowed.write_text(code, encoding="utf-8")
+    assert not audit_sources()
+    for path in (here / "other.py", here / "sub" / allowed.name):
+        path.write_text(code, encoding="utf-8")
+        assert audit_sources() == {
+            f"{path.name} unapproved import teamup_client._room_backend"
+        }
+        path.write_text("", encoding="utf-8")
+    allowed.write_text("from teamup_client._ipc_operations import OPERATIONS", encoding="utf-8")
+    assert audit_sources() == {
+        f"{allowed.name} unapproved import teamup_client._ipc_operations"
+    }
+
+
 def test_release_import_boundaries():
     assert not audit_sources()
 
@@ -171,6 +194,17 @@ def test_subfolder_and_shared_helpers_are_audited(tmp_path, monkeypatch):
     }
 
 
+def test_release_evidence_cannot_import_the_lock_modules(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    (folder / "test_release_board_cas.py").write_text("import fcntl")
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", ())
+    assert audit_sources() == {"test_release_board_cas.py unapproved import fcntl"}
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -213,3 +247,127 @@ def test_release_hook_credits_only_confirmed_runtime_witness(monkeypatch, observ
     with pytest.raises(StopIteration if observed else AssertionError):
         next(wrapper)
     assert gate.witnessed == ({cell} if observed else set())
+
+
+def test_windows_process_imports_are_path_scoped(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    integration = tmp_path / "tests/integration"
+    integration.mkdir()
+    helper = "tests.integration._windows_server"
+    loop = "tests.integration.test_loop"
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", (helper, loop))
+    (integration / "_windows_server.py").write_text("import ctypes, ctypes.wintypes")
+    (integration / "test_loop.py").write_text(f"from {helper} import process_tree")
+    assert not audit_sources()
+    (folder / "test_release_probe.py").write_text(
+        f"import ctypes, ctypes.wintypes, {helper}"
+    )
+    (integration / "test_loop.py").write_text("import ctypes")
+    assert audit_sources() == {
+        "test_loop.py unapproved import ctypes",
+        "test_release_probe.py unapproved import ctypes",
+        "test_release_probe.py unapproved import ctypes.wintypes",
+        f"test_release_probe.py unapproved import {helper}",
+    }
+
+
+@pytest.mark.parametrize("skip_setup", [False, True])
+def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
+    from . import run_matrix
+
+    case = "board_cas"
+    monkeypatch.setattr(sys, "argv", ["run_matrix", "--release"])
+    cleared = set()
+    for name in list(vars(run_matrix)):
+        if name.startswith(("ORDERING_", "TRANSPORT_")):
+            monkeypatch.setattr(run_matrix, name, ())
+            cleared.add(name)
+    assert "ORDERING_NATIVE" in cleared
+    monkeypatch.setattr(run_matrix, "RELEASE_V1", (case,))
+    monkeypatch.setattr(run_matrix, "audit_sources", set)
+    target = ("native", case, "test_negative")
+
+    def run(args, *, plugins):
+        assert args == ["-q", str(source(case))]
+        [evidence] = plugins
+        items = [
+            item_for(provider, case, name)
+            for provider in PROVIDERS
+            for name in required_nodes(case)
+        ]
+        evidence.pytest_collection_finish(SimpleNamespace(items=items))
+        assert not evidence.invalid
+        for item in items:
+            cell = evidence.nodes[item.nodeid]
+            skipped = skip_setup and cell == target
+            for phase in PHASES:
+                if phase == "call":
+                    if skipped:
+                        continue
+                    evidence.witnessed.add(cell)
+                setup_skip = skipped and phase == "setup"
+                evidence.pytest_runtest_logreport(
+                    SimpleNamespace(
+                        nodeid=item.nodeid,
+                        when=phase,
+                        passed=not setup_skip,
+                        skipped=setup_skip,
+                        failed=False,
+                    )
+                )
+        nodeid = next(key for key, cell in evidence.nodes.items() if cell == target)
+        assert evidence.invalid == ({nodeid} if skip_setup else set())
+        assert evidence.gaps((case,)) == ({"native/board_cas"} if skip_setup else set())
+        return 0
+
+    monkeypatch.setattr(run_matrix.pytest, "main", run)
+    assert run_matrix.main() == (1 if skip_setup else 0)
+
+
+def test_main_reports_each_ordering_gap(monkeypatch, capsys):
+    from . import run_matrix
+
+    assert {name for name in vars(run_matrix) if name.startswith("ORDERING_")} == {
+        "ORDERING_PROVIDERS",
+        "ORDERING_NATIVE",
+        "ORDERING_SLACK_ONLY",
+        "ORDERING_FEISHU_ONLY",
+        "ORDERING_V1",
+    }
+    monkeypatch.setattr(sys, "argv", ["run_matrix", "--release"])
+    for name in list(vars(run_matrix)):
+        if name.startswith(("RELEASE_", "TRANSPORT_")):
+            monkeypatch.setattr(run_matrix, name, ())
+
+    # Keep the real provider mapping and distinguish each union input.
+    monkeypatch.setattr(
+        run_matrix,
+        "ORDERING_V1",
+        ("burst_finds_head", "slack_ts_last_digit", "head_on_second_page"),
+    )
+    monkeypatch.setattr(run_matrix, "ORDERING_SLACK_ONLY", ("slack_ts_last_digit",))
+    monkeypatch.setattr(run_matrix, "ORDERING_FEISHU_ONLY", ("head_on_second_page",))
+    monkeypatch.setattr(run_matrix, "ORDERING_NATIVE", ("late_row",))
+    monkeypatch.setattr(run_matrix, "audit_sources", set)
+
+    def no_evidence(args, *, plugins):
+        assert args == ["-q", str(source("burst_finds_head"))]
+        assert len(plugins) == 1 and isinstance(plugins[0], run_matrix.Evidence)
+        return 0
+
+    monkeypatch.setattr(run_matrix, "pytest", SimpleNamespace(main=no_evidence))
+    assert run_matrix.main() == 1
+    expected = [
+        "feishu/burst_finds_head",
+        "feishu/head_on_second_page",
+        "native/late_row",
+        "slack/burst_finds_head",
+        "slack/slack_ts_last_digit",
+    ]
+    assert capsys.readouterr().out.splitlines() == [
+        f"Missing ordering evidence: {expected}"
+    ]

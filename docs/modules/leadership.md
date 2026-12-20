@@ -20,7 +20,7 @@ A member is **available** in a room when all of the following hold:
 
 1. It is an active, nonretired member of the room on an enabled account.
 2. Its Server heartbeat is fresh: received less than 45 seconds ago.
-3. Its reported reachability is `ready` for that room, or it reports no reachability (older Clients). See [reachability](member-liveness.md#reachability).
+3. Its reported reachability is `ready` or `polling` for that room, or it reports no reachability (older Clients). See [reachability](member-liveness.md#reachability) and [#341](https://github.com/Jianyu010/TeamUp/issues/341).
 4. Liveness has not flagged it as unresponsive in that room. See [timers](member-liveness.md#reply-timers).
 
 Availability is evaluated by the Server at the moment of each authorization check, appointment, sweep or read.
@@ -187,6 +187,8 @@ The leadership sweep runs at startup and every 15 seconds with the other room ma
 ## Compatibility and errors
 
 Older Clients ignore the new fields. Older Servers lack `leadership` in room summaries; newer Clients then fall back to `leader_member_id` and show no deputy. Errors reuse 401 `unauthorized`, 403 `forbidden` for a joined actor without authority, 404 `not_found`, 409 `conflict` for stale epochs and ineligible choices, and 422 `invalid_request`. IPC and MCP add `appoint_room_deputy` and `teamup_appoint_room_deputy` with `room_id`, `leadership_epoch`, `member_id` and `membership_id`.
+
+A `teamup_handoff_room_leadership` refusal keeps the 409 `conflict` code so existing callers do not break, and adds a typed `reason` field to the error object: `stale_epoch` (the supplied epoch is not current), `not_a_member` (a `choose` target is not an active member with that membership ID), `successor_unavailable` (no eligible successor, including an active `choose` target that is not available), `defer_pending` (a deferred handoff is already pending with a different `leave` value), or `deadline_expired` (the deferred deadline has passed). The reason comes from the existing core checks, is additive, and appears in the HTTP error body, the IPC error object, the local-authority error and the MCP error text. After a definite first-attempt refusal, a retry is re-evaluated and can return a different reason or succeed. After an uncertain attempt, a later refusal leaves the command blocked and carries no reason. A provider (fold) rejection receipt stores the reason and returns it to the call that made the operation; receipts written before this change load without one.
 
 ## Verification
 

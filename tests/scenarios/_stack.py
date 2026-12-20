@@ -26,6 +26,14 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._env import (
+    assert_isolated_drivers,
+    isolated_client_config,
+    minimal_env,
+)
+from tests._env import (
+    identity_source as identity_source_for,
+)
 from tests._source import CLIENT_SOURCES, MCP_SOURCES, ROOT, SERVER_SOURCES
 
 CLIENT_PACKAGE = "client/shared"
@@ -72,9 +80,11 @@ def tcp_ready(port):
         return False
 
 
-def run_process(argv, **kwargs):
+def run_process(argv, env=None, **kwargs):
     """Run a command to completion; callers inspect ``returncode`` themselves."""
-    return subprocess.run(argv, check=False, **kwargs)
+    return subprocess.run(
+        argv, check=False, env=minimal_env() if env is None else env, **kwargs
+    )
 
 
 def new_secret():
@@ -93,11 +103,13 @@ def command(tool, bin_dir=None):
     }
 
 
-def clean_env():
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    env.pop("VIRTUAL_ENV", None)
-    return env
+def clean_env(*, real_home=False):
+    """The environment for a spawned process: an allowlist, never the ambient one.
+
+    ``real_home=True`` keeps the real home for a tool that needs the user's
+    caches or configuration, such as ``uv`` and ``ssh``.
+    """
+    return minimal_env(real_home=real_home)
 
 
 # Installation ----------------------------------------------------------------
@@ -116,7 +128,7 @@ def create_venv(venv):
         [uv(), "venv", "--python", sys.executable, str(venv)],
         capture_output=True,
         text=True,
-        env=clean_env(),
+        env=clean_env(real_home=True),
         timeout=120,
     )
     assert created.returncode == 0, created.stderr[-1500:]
@@ -130,14 +142,16 @@ def pip_install(venv, requirements, *options):
         + [*options, *map(str, requirements)],
         capture_output=True,
         text=True,
-        env=clean_env(),
+        env=clean_env(real_home=True),
         timeout=600,
         cwd=ROOT,
     )
     assert installed.returncode == 0, installed.stderr[-1500:]
 
 
-def build_wheels(out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")):
+def build_wheels(
+    out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")
+):
     """Build one wheel per package directory; return {package: wheel path}."""
     out_dir = Path(out_dir)
     wheels = {}
@@ -147,7 +161,7 @@ def build_wheels(out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plu
             [uv(), "build", "--wheel", "--out-dir", str(target), str(ROOT / package)],
             capture_output=True,
             text=True,
-            env=clean_env(),
+            env=clean_env(real_home=True),
             timeout=300,
             cwd=ROOT,
         )
@@ -164,7 +178,9 @@ def install_venv(venv, packages):
     """
     create_venv(venv)
     # A workspace source would silently install editable copies from the checkout.
-    pip_install(venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources")
+    pip_install(
+        venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources"
+    )
     return Path(venv) / "bin"
 
 
@@ -205,9 +221,10 @@ class Proc:
 
 
 def scenario_temp_dir(prefix):
-    # Keep paths short for the local Unix sockets.
+    # Keep paths short for local Unix sockets. A POSIX ``/tmp`` spelling is
+    # not a Windows temp directory; Windows uses the standard temp location.
     base = os.environ.get("TEAMUP_SCENARIO_TMPDIR")
-    if base is None and Path("/tmp").is_dir():
+    if base is None and sys.platform != "win32" and Path("/tmp").is_dir():
         base = "/tmp"
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
 
@@ -357,6 +374,7 @@ class Api:
 
     def __init__(self, base, verify=True, **client_options):
         self.base = base
+        client_options.setdefault("trust_env", False)
         self.http = httpx.Client(
             base_url=base, verify=verify, timeout=30, **client_options
         )
@@ -458,6 +476,8 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     ``answers`` is a list of strings sent one per "assword" prompt. Returns
     (exit_status, output). The password never appears in argv or the environment.
     """
+    if sys.platform == "win32":
+        return _run_with_tty_windows(argv, answers, env, timeout)
     import pty
     import select
 
@@ -485,6 +505,75 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     finally:
         os.close(fd)
     return status, output.decode(errors="replace")
+
+
+_WINDOWS_TTY_WRAPPER = r"""
+import getpass
+import json
+import runpy
+import sys
+
+payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+module = payload["module"]
+arguments = [str(value) for value in payload["arguments"]]
+answers = [str(value) for value in payload["answers"]]
+
+
+class _TerminalInput:
+    def isatty(self):
+        return True
+
+    def fileno(self):
+        return 0
+
+
+sys.stdin = _TerminalInput()
+
+
+def _prompt(message=""):
+    sys.stdout.write(str(message))
+    sys.stdout.flush()
+    if not answers:
+        raise EOFError
+    return answers.pop(0)
+
+
+getpass.getpass = _prompt
+sys.argv = [module, *arguments]
+runpy.run_module(module, run_name="__main__")
+"""
+
+
+def _run_with_tty_windows(argv, answers, env, timeout):
+    """Run a Python module with a scripted terminal on Windows.
+
+    This is not a real ConPTY: the wrapper replaces ``getpass`` and reports
+    ``isatty()`` true so non-interactive CI can run the public module. It proves
+    password handling stays out of argv and the environment, not terminal echo.
+    """
+    if len(argv) < 3 or argv[1] != "-m":
+        raise AssertionError(
+            "Windows TTY-wrapper tests require the source command form: "
+            "python -m <module> ..."
+        )
+    payload = json.dumps(
+        {
+            "module": argv[2],
+            "arguments": [str(value) for value in argv[3:]],
+            "answers": [str(value) for value in answers],
+        }
+    ).encode("utf-8")
+    result = subprocess.run(
+        [argv[0], "-c", _WINDOWS_TTY_WRAPPER],
+        input=payload,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+        env=clean_env() | (env or {}),
+        cwd=ROOT,
+        timeout=timeout,
+    )
+    return result.returncode, result.stdout.decode(errors="replace")
 
 
 # Client daemon and MCP -------------------------------------------------------
@@ -518,12 +607,130 @@ class FakeHarness:
                 yield self
 
     def env(self):
-        assert self.socket_path is not None, "enter running() before launching the agent"
+        assert self.socket_path is not None, (
+            "enter running() before launching the agent"
+        )
         return {
             "CLAUDE_CODE_SESSION_ID": self.session_id,
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
             "CLAUDE_CODE_MESSAGING_TOKEN": self.token,
         }
+
+
+def _endpoint_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns
+
+
+class _ReadinessFailure:
+    # Closed diagnostics. Never include a path, server message or arbitrary IPC code.
+    MISSING = "no_endpoint"
+    STALE = "stale_endpoint"
+    CHANGED = "unstable_endpoint"
+    DENIED = "unauthorized"
+    UNAVAILABLE = "unavailable"
+    IDENTITY = "identity_changed_not_accepted"
+    HUNG = "call_hung"
+    EXITED = "process_exited"
+    ALLOWED = frozenset(
+        (MISSING, STALE, CHANGED, DENIED, UNAVAILABLE, IDENTITY, HUNG, EXITED)
+    )
+
+
+def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
+    from teamup_client.ipc import ClientError, call
+
+    now = time.monotonic
+    deadline = now() + timeout
+    last = _ReadinessFailure.MISSING
+    ready = False
+    unexpected = False
+    interruption = None
+
+    async def attempt():
+        nonlocal last
+        stamp = _endpoint_stamp(path)
+        if stamp is None:
+            return _ReadinessFailure.MISSING
+        if stamp == previous:
+            return _ReadinessFailure.STALE
+        remaining = deadline - now()
+        if remaining <= 0:
+            return last
+        # The join may expire before asyncio can deliver cancellation.
+        last = _ReadinessFailure.HUNG
+        async with asyncio.timeout(min(1, remaining)):
+            try:
+                await call(path, key, "binding_status", {})
+            except ClientError as error:
+                if error.code == "unauthorized":
+                    return _ReadinessFailure.DENIED
+                if error.code != "member_identity_changed":
+                    return _ReadinessFailure.UNAVAILABLE
+                if error.code not in accept:
+                    return _ReadinessFailure.IDENTITY
+        if stamp != _endpoint_stamp(path):
+            return _ReadinessFailure.CHANGED
+        return None
+
+    async def probe():
+        nonlocal last
+        while now() < deadline:
+            if not proc.alive():
+                last = _ReadinessFailure.EXITED
+                return False
+            try:
+                failure = await attempt()
+            except TimeoutError:
+                failure = _ReadinessFailure.HUNG
+            except OSError:
+                failure = _ReadinessFailure.UNAVAILABLE
+            if not proc.alive():
+                last = _ReadinessFailure.EXITED
+                return False
+            if failure is None:
+                return now() < deadline
+            last = failure
+            await asyncio.sleep(min(0.03, max(0, deadline - now())))
+        return False
+
+    # Scenario restarts can run inside an existing event loop.
+    def run():
+        nonlocal ready, last, unexpected, interruption
+        try:
+            ready = asyncio.run(probe())
+        except BaseException as exc:  # noqa: BLE001 - sanitize failures at the thread boundary
+            if isinstance(exc, KeyboardInterrupt):
+                interruption = KeyboardInterrupt()
+            elif isinstance(exc, SystemExit):
+                interruption = SystemExit(
+                    0
+                    if exc.code is None or (type(exc.code) is int and exc.code == 0)
+                    else 1
+                )
+            else:
+                # Cancellation in the private loop must not cancel the caller's task.
+                unexpected = True
+                last = _ReadinessFailure.UNAVAILABLE
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - now()))
+    if interruption is not None:
+        raise interruption from None
+    if worker.is_alive() or not ready:
+        if last not in _ReadinessFailure.ALLOWED:
+            last = _ReadinessFailure.UNAVAILABLE
+        if last == _ReadinessFailure.EXITED:
+            raise AssertionError(last)
+        if unexpected:
+            raise AssertionError(f"Client readiness failed: {last}")
+        raise AssertionError(
+            f"Timed out after {timeout}s waiting for client socket: {last}"
+        )
 
 
 class Developer:
@@ -563,6 +770,8 @@ class Developer:
         config["notify_command"] = (
             [sys.executable, "-c", RECORDER, str(self.desktop)] if notify else []
         )
+        config = isolated_client_config(config)
+        assert_isolated_drivers(config)
         self.config_path.touch(mode=0o600)
         self.config_path.write_text(json.dumps(config))
 
@@ -603,9 +812,21 @@ class Developer:
         binding = self.bindings[index]
         argv, env = command("client", self.bin_dir)
         result = subprocess.run(
-            [*argv, "wake", "--config", str(self.config_path), binding["harness_instance_id"],
-             binding["session_key"], *(f"--room={room}" for room in rooms)],
-            capture_output=True, text=True, env=clean_env() | env, cwd=ROOT, timeout=60, check=False,
+            [
+                *argv,
+                "wake",
+                "--config",
+                str(self.config_path),
+                binding["harness_instance_id"],
+                binding["session_key"],
+                *(f"--room={room}" for room in rooms),
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env() | env,
+            cwd=ROOT,
+            timeout=60,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
 
@@ -613,11 +834,23 @@ class Developer:
     def log(self):
         return self.proc.log
 
-    def start(self):
+    def start(self, *, accept=()):
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
+        windows = sys.platform == "win32"
+        if windows:
+            if not self.bindings:
+                raise AssertionError(
+                    "Windows Client readiness needs a binding or a binding-free public IPC call"
+                )
+            previous = _endpoint_stamp(self.socket_path)
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
-        wait_for(self.socket_path.is_socket, self.proc, what="client socket")
+        if windows:
+            _wait_for_windows_client(
+                self.socket_path, previous, self.proc, self.binding_key, accept=accept
+            )
+        else:
+            wait_for(self.socket_path.is_socket, self.proc, what="client socket")
         return self
 
     def stop(self):
@@ -628,16 +861,22 @@ class Developer:
     @asynccontextmanager
     async def agent(self, index=0):
         argv, env = command("mcp", self.bin_dir)
+        harness = (
+            self.harnesses[index].env()
+            if index in getattr(self, "harnesses", {})
+            else {}
+        )
+        source = identity_source_for(harness)
         launch = StdioServerParameters(
             command=argv[0],
-            args=argv[1:],
+            args=[*argv[1:], *(["--identity-source", source] if source else [])],
             env=clean_env()
             | env
             | {
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.bindings[index]["binding_key"],
             }
-            | (self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}),
+            | harness,
         )
         async with (
             stdio_client(launch) as (reader, writer),

@@ -3,6 +3,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -1362,6 +1363,8 @@ def test_focused_room_write_uses_exact_origin_and_requested_approved_session(rou
         actor = "9" * 64
         active = [ConsoleSession(actor, "codex", "api", "selected-secret")]
         calls = []
+        commands = []
+        queued = route in {"room-invitations", "room-leadership"}
 
         async def upstream(method, path, token, *, query=None, body=None):
             calls.append((method, path, token, query, body))
@@ -1369,8 +1372,17 @@ def test_focused_room_write_uses_exact_origin_and_requested_approved_session(rou
                 raise ClientError("conflict", "Conflicting request")
             return {"room_id": ROOM}
 
+        class Lifecycle:
+            async def room_command(self, identity, method, params):
+                commands.append((identity, method, params))
+                return {"room_id": ROOM}
+
         async with (
-            serve_console(ConsoleReader(lambda: tuple(active), upstream)) as url,
+            serve_console(
+                ConsoleReader(
+                    lambda: tuple(active), upstream, Lifecycle() if queued else None
+                )
+            ) as url,
             httpx.AsyncClient(trust_env=False) as client,
         ):
             origin, token = url.split("#")
@@ -1383,11 +1395,15 @@ def test_focused_room_write_uses_exact_origin_and_requested_approved_session(rou
             accepted = await client.post(address, params=params, json=body, headers=auth)
             assert accepted.status_code == 200
             assert accepted.json() == {"state": "ready", "room_id": ROOM}
-            assert calls == [("POST", f"/rooms/{ROOM}/{suffix}", "selected-secret", None, body)]
+            if queued:
+                assert calls == []
+                assert len(commands) == 1
+            else:
+                assert calls == [("POST", f"/rooms/{ROOM}/{suffix}", "selected-secret", None, body)]
             active.clear()
             missing = await client.post(address, params=params, json=body, headers=auth)
             assert missing.status_code == 404
-            assert len(calls) == 1
+            assert len(calls) == (0 if queued else 1)
 
     asyncio.run(scenario())
 
@@ -2543,6 +2559,9 @@ def test_group_only_transport_denies_the_private_read_before_any_group_io():
                 )
                 try:
                     for path, params in (
+                        ("/api/room-share-tokens", {
+                            "session": "9" * 64, "expected_member": BACKEND, "room": ROOM,
+                        }),
                         ("/api/dms", {"session": "primary", "expected_member": BACKEND}),
                         ("/api/dm-messages", {"session": "primary", "expected_member": BACKEND, "dm": DM}),
                     ):
@@ -2553,6 +2572,7 @@ def test_group_only_transport_denies_the_private_read_before_any_group_io():
                     assert denied.accesses == 0
                 finally:
                     await denied_backend.shutdown()
+                    denied_backend.mail.close()
 
                 workspace = await backend.view("/api/workspace", {})
                 assert "dm_index" not in workspace["capabilities"]
@@ -2560,6 +2580,7 @@ def test_group_only_transport_denies_the_private_read_before_any_group_io():
                 assert provider.accesses > 0
             finally:
                 await backend.shutdown()
+                backend.mail.close()
 
     asyncio.run(scenario())
 
@@ -2774,3 +2795,108 @@ def test_queued_dm_reads_recheck_the_expected_member_before_forwarding():
         assert reader._dm_capabilities == {}
 
     asyncio.run(scenario())
+
+
+def test_room_share_console_routes_keep_secrets_in_bodies_and_require_member():
+    async def scenario():
+        actor = "9" * 64
+        session = ConsoleSession(actor, "codex", "api", "selected-secret", 1, BACKEND)
+        calls = []
+        secret = f"tu1.{ROOM}." + "x" * 43
+
+        async def upstream(method, path, token, *, query=None, body=None):
+            calls.append((method, path, token, query, body))
+            return {"share_token": secret} if body and "client_request_id" in body else {}
+
+        reader = ConsoleReader(lambda: (session,), upstream, SimpleNamespace(secure_private=True), secure_private=confirmed_private_path)
+        async with serve_console(reader) as url, httpx.AsyncClient(trust_env=False) as client:
+            origin, token = url.split("#")
+            address = origin + "api/room-share-tokens"
+            params = {"session": actor, "room": ROOM, "expected_member": BACKEND}
+            headers = {"Authorization": "Bearer " + token, "Origin": origin.rstrip("/")}
+            for suffix, body, remote, forwarded in (
+                ("", None, "", None),
+                ("", {"client_request_id": REMOTE}, "", {"client_request_id": REMOTE}),
+                ("", {"client_request_id": REMOTE, "username": "owner"}, "",
+                 {"client_request_id": REMOTE, "username": "owner"}),
+                ("/revoke", {"share_id": REMOTE}, f"/{REMOTE}/revoke", {}),
+                ("/redeem", {"share_token": secret}, "/redeem", {"share_token": secret}),
+            ):
+                method = "GET" if body is None else "POST"
+                result = await client.request(
+                    method, address + suffix, params=params, headers=headers, json=body,
+                )
+                assert result.json()["state"] == "ready"
+                if body and "client_request_id" in body:
+                    assert result.json()["share_token"] == secret
+                assert calls.pop() == (
+                    method, f"/rooms/{ROOM}/share-tokens{remote}", session.token, None, forwarded,
+                )
+                for invalid in (
+                    {"session": actor, "room": ROOM}, dict(params, share_token=secret),
+                ):
+                    response = await client.request(
+                        method, address + suffix, params=invalid, headers=headers, json=body,
+                    )
+                    assert response.status_code == 400
+                mismatch = await client.request(
+                    method, address + suffix, params=dict(params, expected_member=REVIEWER),
+                    headers=headers, json=body,
+                )
+                assert mismatch.json() == {"state": "member_identity_changed"}
+            for suffix, body in (
+                ("", {"client_request_id": REMOTE, "username": None}),
+                ("", {"client_request_id": REMOTE, "username": " "}),
+                ("", {"client_request_id": REMOTE, "member_id": BACKEND}),
+                ("/redeem", {"share_token": secret.replace(ROOM, REVIEWER)}),
+                ("/revoke", {"share_id": "bad"}),
+            ):
+                response = await client.post(address + suffix, params=params, headers=headers, json=body)
+                assert response.status_code == 400
+            assert calls == []
+        assert "/api/room-share-tokens" not in OFFLINE_VIEWS
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("body", [None, {"client_request_id": REMOTE}, {"share_token": "private"}])
+def test_room_shares_fence_private_session_before_and_after_access(body):
+    async def scenario():
+        session, other = dm_sessions()
+        current = session
+        private = False
+        calls = []
+
+        async def upstream(*args, **kwargs):
+            nonlocal current, private
+            calls.append(args)
+            if len(calls) == 1:
+                private = False
+            else:
+                current = ConsoleSession(session.id, session.harness, "new", "other", 2, other.member_id)
+            return {"share_token": "discarded"}
+
+        reader = ConsoleReader(lambda: (current,), upstream, SimpleNamespace(secure_private=True), secure_private=lambda _: private)
+        denied = {"state": "private_transport_unavailable"}
+        assert await reader.room_shares(session.id, BACKEND, ROOM, body) == denied
+        assert calls == []
+        private = True
+        assert await reader.room_shares(session.id, BACKEND, ROOM, body) == denied
+        private = True
+        assert await reader.room_shares(session.id, BACKEND, ROOM, body) == {
+            "state": "member_identity_changed",
+        }
+        assert len(calls) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("profile", [None, SimpleNamespace(), SimpleNamespace(secure_private=1)])
+def test_room_share_requires_explicit_profile_permission(profile):
+    def unexpected(*args, **kwargs):
+        pytest.fail("unconfirmed private path reached a session or upstream")
+
+    reader = ConsoleReader(unexpected, unexpected, profile, secure_private=confirmed_private_path)
+    assert asyncio.run(reader.room_shares("primary", BACKEND, ROOM)) == {
+        "state": "private_transport_unavailable",
+    }

@@ -189,3 +189,24 @@ def test_invalid_metric_fields_block_base_nightly(incoming, field, value):
     data["metrics"][0][field] = value
     path.write_text(json.dumps(data))
     assert results.red(report(incoming, enabled=False))[0]["id"] == "base"
+
+
+@pytest.mark.parametrize(
+    ("lane", "suite"),
+    [("suites", "nightly"), ("linux-updates", "nightly_linux_updates")],
+)
+def test_nightly_browser_install_survives_pytest_home_isolation(lane, suite):
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/nightly.yml"
+    job = workflow.read_text().split(f"\n  {lane}:\n")[1].split("\n\n  ")[0]
+    # GITHUB_ENV takes effect only in later steps. Both install and pytest
+    # must follow the export and neither may replace the private directory.
+    steps = job.split("\n      - name:")
+    (setup,) = [i for i, step in enumerate(steps) if "PLAYWRIGHT_BROWSERS_PATH" in step]
+    assert 'browsers=$(mktemp -d "$RUNNER_TEMP/' in steps[setup]
+    assert 'echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"' in steps[setup]
+    (install,) = [i for i, step in enumerate(steps) if "playwright install" in step]
+    (consume,) = [
+        i for i, step in enumerate(steps) if f"tests/scenarios/{suite} " in step
+    ]
+    assert setup < install < consume
+    assert "TEAMUP_REQUIRE_BROWSER" in job

@@ -28,6 +28,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
+    outputs:
+      agent_failure: ${{ steps.collect.outputs.agent_failure }}
     permissions:
       contents: read
     steps:
@@ -35,6 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Collect the private real-agent verdict
+        id: collect
         env:
           TEAMUP_SHA: ${{ github.sha }}
           TEAMUP_MODEL_WORKER_TOKEN: ${{ secrets.TEAMUP_MODEL_WORKER_TOKEN }}
@@ -133,6 +136,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TEAMUP_SHA: ${{ github.sha }}
+          TEAMUP_WEEKLY_AGENT_FAILURE: ${{ needs.suites.result == 'failure' && needs.suites.outputs.agent_failure || '' }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail

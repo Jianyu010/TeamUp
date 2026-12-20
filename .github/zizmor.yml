@@ -13,3 +13,6 @@ rules:
       - gate.yml
       # workflow_run only runs main's scripts and reads the triggering runs' results through the API.
       - gate-queue.yml
+      # issue_comment runs only default-branch scripts fetched at workflow_sha. It ignores PRs
+      # and passes comment text and login as data through the environment.
+      - claims.yml

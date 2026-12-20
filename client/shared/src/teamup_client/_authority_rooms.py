@@ -43,9 +43,10 @@ def _validate(name, fields, **scope):
     _require(valid_params(OPERATIONS[name], {**scope, **fields}))
 
 
-def _privacy(fields, secure_private):
+def _privacy(fields, secure_private, *, share=False):
     if not secure_private and (
-        fields.get("visibility") == "private"
+        share
+        or fields.get("visibility") == "private"
         or fields.get("invitation_id") is not None
         or fields.get("invitation_token") is not None
     ):
@@ -109,22 +110,34 @@ def _command(core, actor, body, secure_private):
     _require(is_string(generation, 128))
     kind = body.get("kind")
     _require(isinstance(kind, str) and isinstance(body.get("parameters"), dict))
-    fields = body["parameters"].copy()
-    _privacy(fields, secure_private)
     room = body.get("room_id")
+    if kind != "create_room":
+        room = _identifier(room)
+    params = command_parameters(kind, room, body["parameters"], secure_private)
+    return core.submit_room_command(
+        actor, operation, member, generation, kind, room, params
+    )
+
+
+def command_parameters(kind, room, parameters, secure_private):
+    """Validate locally submitted and authenticated historical commands alike."""
+    fields = parameters.copy()
+    _privacy(fields, secure_private)
+    if kind in {"invite", "revoke_invitation"} and not secure_private:
+        raise ClientError("private_transport_unavailable", "No secure private path")
     if kind == "create_room":
         _require(room is None)
         params = _room(fields)
     else:
         room = _identifier(room)
-        if kind == "join_room":
+        if kind in {"join_room", "accept_invitation"}:
             _require(
                 fields.keys()
                 <= {"membership_revision", "invitation_id", "invitation_token"}
             )
             revision = fields.pop("membership_revision", None)
             _require(is_integer(revision, 0))
-            _validate(kind, fields, room_id=room)
+            _validate("join_room", fields, room_id=room)
             params = {
                 "membership_revision": revision,
                 "invitation_id": None,
@@ -135,9 +148,7 @@ def _command(core, actor, body, secure_private):
             membership = _membership(fields.pop("membership_id", None))
             params = _joined_command(kind, room, fields)
             params["membership_id"] = membership
-    return core.submit_room_command(
-        actor, operation, member, generation, kind, room, params
-    )
+    return params
 
 
 def _joined_command(kind, room, fields):
@@ -148,6 +159,41 @@ def _joined_command(kind, room, fields):
         return {"notify": False, **fields}
     if kind == "acknowledge_board":
         _validate("ack_board", fields, room_id=room)
+        return fields
+    if kind == "handoff_leadership":
+        _require(
+            fields.keys()
+            <= {
+                "leadership_epoch",
+                "mode",
+                "target_member_id",
+                "target_membership_id",
+                "leave",
+            }
+        )
+        epoch = fields.get("leadership_epoch")
+        _require(POSITIVE(epoch))
+        mode = fields.get("mode")
+        _require(mode in ("choose", "auto", "defer"))
+        _require(type(fields.get("leave", False)) is bool)
+        target_member = fields.get("target_member_id")
+        target_membership = fields.get("target_membership_id")
+        if mode == "choose":
+            _require(target_member is not None and target_membership is not None)
+            _identifier(target_member)
+            _membership(target_membership)
+        else:
+            _require(not fields.keys() & {"target_member_id", "target_membership_id"})
+        return fields
+    if kind == "confirm_room_leadership":
+        _require(fields.keys() == {"leadership_epoch"})
+        _require(POSITIVE(fields["leadership_epoch"]))
+        return fields
+    if kind == "invite":
+        _validate("invite_to_room", fields, room_id=room)
+        return fields
+    if kind == "revoke_invitation":
+        _validate("revoke_room_invitation", fields, room_id=room)
         return fields
     if kind in ("remove_member", "publish_board"):
         epoch = fields.pop("expected_leadership_epoch", None)
@@ -217,6 +263,32 @@ def request(
         return None
     _, _, identifier, *tail = path.split("/")
     room = _identifier(identifier)
+    if tail[:1] == ["share-tokens"]:
+        _privacy(body, secure_private, share=True)
+        _require(not query)
+        match method, tail[1:]:
+            case "GET", []:
+                _require(not body)
+                return core.list_room_shares(actor, room)
+            case "POST", []:
+                _require(
+                    {"client_request_id"}
+                    <= body.keys()
+                    <= {"client_request_id", "username"}
+                )
+                _identifier(body["client_request_id"])
+                _require("username" not in body or is_string(body["username"], 64))
+                return core.create_room_share(actor, room, **body)
+            case "POST", [share_id, "revoke"]:
+                _require(not body)
+                return core.revoke_room_share(actor, room, _identifier(share_id))
+            case "POST", ["redeem"]:
+                _require(
+                    body.keys() == {"share_token"}
+                    and is_string(body["share_token"], 256)
+                )
+                return core.redeem_room_share(actor, room, body["share_token"])
+        return None
     if method == "GET":
         return _read(core, actor, room, tail, query)
     if method == "POST":

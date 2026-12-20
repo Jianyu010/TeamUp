@@ -10,12 +10,12 @@ const {isDeepStrictEqual} = require("node:util");
 const origin = "teamup://console";
 const limit = 65536;
 
-function runHelper(command, request) {
+function runHelper(command, request, environment) {
   return new Promise((resolve, reject) => {
     const persistent = request.op === "serve";
     const child = spawn(command[0], command.slice(1), {
       windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: persistent ? 0 : 115000,
-      env: {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
+      env: environment ?? {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
     });
     let result = "";
     if (persistent) {
@@ -111,8 +111,8 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   }
   async function launch() {
     if (current.mode !== "chat" || switching) throw new Error("Invalid connection");
+    const epoch = generation;
     if (!runtime) {
-      const epoch = generation;
       const pending = invoke({op:"serve", name:current.name, installation:current.installation ?? current.id,
         provider:current.provider, values:{...current.fields, credential:unseal(current)}});
       runtime = pending;
@@ -125,7 +125,10 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
         throw error;
       }
     }
-    return (await runtime).endpoint;
+    // A second reader may already be awaiting this handshake when stop runs.
+    const {endpoint} = await runtime;
+    if (epoch !== generation) throw new Error("Connection closed");
+    return endpoint;
   }
 
   async function apply(input) {
@@ -165,6 +168,8 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       delete fields.credential;
       if (Object.keys(fields).some(k => !form.fields.some(f => f.id === k && f.type !== "password")) ||
           typeof credential !== "string") return {error: "invalid_request"};
+      if (form.id === "slack" && typeof fields.additional_channels === "string" &&
+          !fields.additional_channels.trim()) delete fields.additional_channels;
       const same = selected?.provider === form.id && isDeepStrictEqual(selected.fields, fields);
       const secret = credential || (same ? unseal(selected) : "");
       const values = secret ? {...fields, credential: secret} : fields;
@@ -173,7 +178,12 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       if (!name || name.length > 64 || [original,...profiles].some(p => p.id !== id &&
           p.name.toLowerCase() === name.toLowerCase())) return {error: "invalid_name"};
       const entry = {id: randomUUID(), name, provider: form.id, mode: form.mode, fields};
-      if (same) entry.installation = selected.installation ?? selected.id;
+      // Adding channels preserves the agent profile, never permission to reuse a secret.
+      const baseFields = ({additional_channels, ...rest}) => rest;
+      if (same || (form.id === "slack" && selected?.provider === form.id &&
+          isDeepStrictEqual(baseFields(selected.fields), baseFields(fields)))) {
+        entry.installation = selected.installation ?? selected.id;
+      }
       if (secret) {
         if (!storage.isEncryptionAvailable() || (process.platform === "linux" && storage.getSelectedStorageBackend?.() === "basic_text"))
           return {error: "secure_storage_unavailable"};

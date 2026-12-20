@@ -85,6 +85,15 @@ type Execute = Callable[[sqlite3.Connection, Command], bytes]
 type Project = Callable[[sqlite3.Connection, Receipt], None]
 
 
+@contextmanager
+def write_transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    """One serialized commit for a dedicated authority or fold store."""
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
 class _Ledger:
     _role: str
 
@@ -107,9 +116,7 @@ class _Ledger:
 
     @contextmanager
     def _transaction(self, *, initialize: bool = False) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self._path)) as db, db:
-            db.execute("PRAGMA foreign_keys = ON")
-            db.execute("BEGIN IMMEDIATE")
+        with write_transaction(self._path) as db:
             identity = (self._pin.deployment, self._pin.epoch, self._pin.key_id)
             if (
                 initialize

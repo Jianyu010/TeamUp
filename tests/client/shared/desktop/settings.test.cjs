@@ -20,6 +20,7 @@ async function fixture(t) {
   t.after(() => rm(directory, {recursive:true, force:true}));
   const calls = [];
   const providers = [
+    {id:"slack", mode:"chat", fields:[{id:"room"},{id:"additional_channels"},{id:"credential",type:"password"}]},
     {id: "native-test", mode: "native", fields:[{id:"url"}]},
     {id: "chat-test", mode: "chat", fields:[{id:"room"}, {id:"credential", type:"password"}]},
   ];
@@ -153,4 +154,55 @@ test("a launched Client drains later output without treating it as another hands
   const closed = new Promise(resolve=>child.once("close",resolve));
   child.stdin.end();
   assert.equal(await closed,0);
+});
+
+test("Slack extras preserve installation independently of saved credential reuse", async t => {
+  const {EventEmitter} = require("node:events");
+  const {open, options, send, calls} = await fixture(t);
+  const base = {op:"save", name:"Slack", provider:"slack"};
+  const original = options.invoke;
+  const launches = [];
+  let stopped = 0;
+  options.invoke = async input => {
+    if (input.op === "serve") {
+      launches.push(input);
+      const child = new EventEmitter();
+      child.stdin = {end: () => stopped++};
+      return {child, endpoint:"online", profile:input.installation + "/agent.json"};
+    }
+    if (input.values?.additional_channels === "Cbad") {
+      return {error:"unsupported_capability", channel:"Cbad"};
+    }
+    return original(input);
+  };
+  const fields = {room:"C1",credential:"fixture"};
+  assert.equal((await send({...base,fields})).state, "switching");
+  const first = await open();
+  const id = first.list.active;
+  assert.deepEqual(first.settings.current.fields, {room:"C1"});
+  await first.settings.launch();
+  assert.equal(launches[0].installation,id);
+  await first.send({...base,id,op:"test",fields:{room:"C1",additional_channels:""}});
+  assert.equal(calls.at(-1).values.credential,"fixture");
+  await first.send({...base,id,op:"test",fields:{room:"C1",additional_channels:"C2"}});
+  assert.equal(calls.at(-1).values.credential,undefined);
+  assert.deepEqual(await first.send({...base,id,fields:{...fields,additional_channels:"Cbad"}}),
+    {error:"unsupported_capability",channel:"Cbad"});
+  assert.equal((await open()).list.active,id);
+  assert.equal(await first.settings.launch(),"online");
+  assert.equal(stopped,0);
+  let current = first;
+  for (const next of [
+    {...fields,additional_channels:"C2"},
+    {...fields,additional_channels:"C2",credential:"new-token"},
+    {...fields,additional_channels:""},
+    {...fields,room:"C3"}
+  ]) {
+    assert.equal((await current.send({...base,id:current.list.active,fields:next})).state,"switching");
+    current = await open();
+    await current.settings.launch();
+    const expected = next.room === "C3" ? current.list.active : id;
+    assert.equal(launches.at(-1).installation,expected);
+    assert.equal((await current.send({op:"list"})).mcpProfile,expected + "/agent.json");
+  }
 });

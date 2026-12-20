@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -7,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.ops.dispatch_backup import capture_command
+from tests._env import minimal_env
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/dispatch_backup.py"
 
@@ -41,7 +41,7 @@ def test_only_an_exact_configured_source_is_accepted(tmp_path, requested_source)
 
     result = subprocess.run(
         [sys.executable, str(SCRIPT), str(config)],
-        env={**os.environ, "SSH_ORIGINAL_COMMAND": requested_source},
+        env=minimal_env({"SSH_ORIGINAL_COMMAND": requested_source}),
         check=False,
         capture_output=True,
         timeout=5,

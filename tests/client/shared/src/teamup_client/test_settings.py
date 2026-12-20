@@ -165,3 +165,120 @@ def test_invalid_probe_response_fails_closed(legacy):
         pytest.raises(ProviderError, match="server_unavailable"),
     ):
         call("test", "https", values={"url": "https://test.example"})
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["C1", "C2,C2", "C2, C3,", "C2,../x", ",".join(f"C{i}" for i in range(2, 23))],
+)
+def test_invalid_slack_extras_before_io(extra):
+    with pytest.raises(ProviderError, match="invalid_configuration"):
+        call(
+            "create",
+            "slack",
+            values={
+                "workspace": "T",
+                "room": "C1",
+                "agent": "test",
+                "credential": "xoxb-fixture",
+                "additional_channels": extra,
+            },
+        )
+
+
+def test_slack_save_verifies_all_and_preserves_scope(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from teamup_client.chat import configured_chat
+    from teamup_client.providers.slack import Slack
+
+    seen = []
+    verified = set()
+    fields = {
+        "workspace": "T",
+        "room": "C1",
+        "agent": "test",
+        "credential": "xoxb-fixture",
+    }
+    multiple = dict(fields, additional_channels=" C2, C3 ")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    evidence = Slack.fold_evidence
+
+    def policy(self):
+        if self.channel not in verified:
+            return evidence(self)
+        return replace(
+            evidence(self),
+            single_workspace=True,
+            full_history=True,
+            editing_disabled=True,
+            deletion_restricted=True,
+            unique_order=True,
+        )
+
+    async def request(self, method, url, **kwargs):
+        if url.endswith("auth.test"):
+            data = {"ok": True, "team_id": "T", "bot_id": "B", "user_id": "U"}
+        else:
+            assert method == "GET" and url.endswith("conversations.history")
+            seen.append(kwargs["params"]["channel"])
+            data = {"ok": True, "messages": []}
+        return httpx.Response(200, json=data, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", request)
+    for channel in ("C1", "C2", "C3"):
+        with pytest.raises(ProviderError, match="unsupported_capability") as error:
+            call("create", "slack", values=multiple)
+        assert error.value.channel == channel
+        verified.add(channel)
+        monkeypatch.setattr(Slack, "fold_evidence", policy)
+    seen.clear()
+    assert call("create", "slack", values=multiple)["state"] == "ready"
+    assert seen == ["C1", "C2", "C3"]
+    assert not (tmp_path / ".teamup").exists()
+
+    async def scope(values):
+        async with configured_chat("slack", values, installation="i") as mail:
+            return mail.scope
+
+    assert asyncio.run(scope(multiple)) == asyncio.run(scope(fields))
+    assert asyncio.run(scope(multiple)) != asyncio.run(scope(dict(fields, room="C2")))
+
+
+def test_slack_private_membership_pages_and_missing_grant():
+    from teamup_client.providers.slack import Slack
+
+    async def http(request):
+        assert request.method == "GET" and request.url.path.endswith(
+            "/users.conversations"
+        )
+        assert request.url.params["types"] == "private_channel"
+        cursor = request.url.params.get("cursor")
+        if cursor == "denied":
+            return httpx.Response(200, json={"ok": False, "error": "missing_scope"})
+        assert cursor in (None, "more")
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "channels": [{"id": "C2" if cursor else "C1", "name": "opaque"}],
+                "response_metadata": {"next_cursor": "" if cursor else "more"},
+            },
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(http), trust_env=False
+        ) as client:
+            adapter = Slack(client, "fixture", "T", "C")
+            page, cursor = await adapter.private_memberships()
+            assert page == (("C1", "opaque"),) and cursor == "more"
+            assert await adapter.private_memberships(cursor) == (
+                (("C2", "opaque"),),
+                None,
+            )
+            with pytest.raises(ProviderError, match="access_denied") as error:
+                await adapter.private_memberships("denied")
+            assert error.value.missing_scope == "groups:read"
+
+    asyncio.run(scenario())

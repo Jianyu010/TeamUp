@@ -1,7 +1,7 @@
 # Issue labeling (docs/ci/labeling.md; ported from Linkie/PPMA's issue-triage, auto-label and
 # label-lint). On a new issue, in order:
-#   1. triage   – a human-filed issue gets agent/human-only + status/review-needed, the owner as
-#                 assignee, and one comment.
+#   1. triage   – a human-filed issue gets agent/human-only + status/review-needed and one
+#                 comment mentioning the owner. Assignments stay unchanged.
 #   2. label    – a model on hp-laptop proposes type/source/priority/area/size; scripts/ci/autolabel.py
 #                 keeps only manifest labels and never sets agent/*, blocker or priority/critical.
 #                 Repository variable AUTOLABEL_MODE: apply (default) | suggest | off.

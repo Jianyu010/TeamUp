@@ -10,7 +10,7 @@ import json
 import os
 import secrets
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,8 +23,50 @@ from teamup_client.ipc import call
 from teamup_client.providers.feishu import Feishu
 from teamup_client.providers.slack import Slack
 
+from tests._env import minimal_env
 from tests._source import MCP_PYTHONPATH, ROOT
 from tests.integration.test_loop import tool
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+
+@contextmanager
+def _sequence_lock(path):
+    """One exclusive lock for the shared sequence counter, across processes.
+
+    The test process and the authority child both read, increment and rewrite
+    the counter file, so the whole read-modify-write runs under this lock and
+    no two rows can take the same `ts`. The lock lives in its own file, so the
+    counter file is never open in one process while the other replaces it,
+    which is what `Path.replace` requires on Windows. The kernel releases the
+    lock when a holder exits, including a killed or `os._exit` child.
+    """
+    flags = os.O_RDWR | os.O_CREAT
+    if sys.platform == "win32":
+        flags |= os.O_BINARY
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        if sys.platform == "win32":
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        if sys.platform == "win32":
+            # An unlock error must not mask the exception that reaches here.
+            with suppress(OSError):
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        os.close(descriptor)
+
+
+def fixture_directory():
+    """Keep Unix socket paths short while using isolated Windows temp storage."""
+    return TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp")
 
 
 class Wire:
@@ -87,10 +129,31 @@ class Wire:
     def posts(self):
         return [body for _, _, body, posted in self._entries("history") if posted]
 
+    def _ref(self):
+        """The next row's provider reference, in that provider's own shape.
+
+        Slack identifies a message by a sortable decimal `ts`, so a Slack row
+        carries a strictly increasing decimal `ts` here too. An opaque
+        reference would be a row with no timestamp, and the adapter refuses
+        such a page when it offers more rows behind it. The counter lives
+        beside the history file, so the test process and the authority child
+        share one sequence, and every read, increment and rewrite of that
+        counter runs under one cross-process lock. Feishu message ids stay
+        opaque.
+        """
+        if self.provider != "slack":
+            return secrets.token_hex(10)
+        path = self.path / "sequence"
+        with _sequence_lock(self.path / "sequence.lock"):
+            count = int(path.read_text()) + 1 if path.exists() else 1
+            tmp = self.path / "sequence.tmp"
+            tmp.write_text(str(count))
+            tmp.replace(path)
+        # One count is one microsecond: whole seconds, then a 6-digit fraction.
+        return f"{1_700_000_000 + count // 1_000_000}.{count % 1_000_000:06d}"
+
     def inject(self, text, *, author=None):
-        self._record(
-            "history", [secrets.token_hex(10), author or self.author, text, False]
-        )
+        self._record("history", [self._ref(), author or self.author, text, False])
 
     def _history(self):
         rows = []
@@ -180,7 +243,7 @@ class Wire:
         fields = json.loads(request.content)
         assert fields["channel" if slack else "receive_id"] == self.room
         body = fields["text"] if slack else json.loads(fields["content"])["text"]
-        ref = secrets.token_hex(10)
+        ref = self._ref()
         if self.crash == "before_post":
             os._exit(88)
         self._record("history", [ref, self.author, body, True])
@@ -261,11 +324,7 @@ class Peers:
             self.wire.provider,
             str(self.root),
             str(self.wire.path),
-            env={
-                "PYTHONPATH": MCP_PYTHONPATH,
-                "PATH": os.environ["PATH"],
-                "HOME": str(self.wire.path),
-            },
+            env=minimal_env({"PYTHONPATH": MCP_PYTHONPATH}, home=self.wire.path),
             cwd=ROOT,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -372,7 +431,7 @@ class Peers:
         launch = StdioServerParameters(
             command=sys.executable,
             args=["-m", "teamup_mcp.main", "--identity-source", "claude-code"],
-            env=env,
+            env=minimal_env(env, home=self.wire.path),
         )
         reads, writes = await stack.enter_async_context(stdio_client(launch))
         peer = await stack.enter_async_context(ClientSession(reads, writes))
@@ -391,7 +450,7 @@ async def authority_peers(provider, root, *, secure_private=True, harness=False)
     """Three distinct MCP sessions against the same explicitly provisioned authority."""
     from teamup_client._designated import provision
 
-    with TemporaryDirectory(dir="/tmp") as directory:
+    with fixture_directory() as directory:
         wire = Wire(provider, Path(directory))
         peers = Peers(Path(root).resolve(), wire)
         provision(
@@ -423,9 +482,13 @@ async def authority_peers(provider, root, *, secure_private=True, harness=False)
 
 @asynccontextmanager
 async def designated_room(provider, count, *, successor=False):
-    with TemporaryDirectory(dir="/tmp") as directory:
+    from ._native_peers import needs_polled_successor
+
+    with fixture_directory() as directory:
         async with authority_peers(
-            provider, Path(directory) / "profile", harness=successor
+            provider,
+            Path(directory) / "profile",
+            harness=successor and not needs_polled_successor(),
         ) as peers:
             clients = [peers.a, peers.b, peers.c][:count]
             ids = []

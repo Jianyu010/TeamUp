@@ -183,3 +183,69 @@ def test_leave_requires_current_membership_and_does_not_accept_arbitrary_fields(
         assert (await local.request("GET", "/rooms", OTHER))["rooms"] == []
 
     asyncio.run(run())
+
+
+def test_share_routes_fail_before_core_without_private_path(authority, monkeypatch):
+    local = LocalAuthorityUpstream(authority, secure_private=False)
+    room, share = str(uuid4()), str(uuid4())
+    base = f"/rooms/{room}/share-tokens"
+
+    def forbidden_call(*args, **kwargs):
+        pytest.fail("private operation reached core")
+
+    for method in ("create_room_share", "list_room_shares", "redeem_room_share", "revoke_room_share"):
+        monkeypatch.setattr(authority, method, forbidden_call)
+
+    async def run():
+        for method, suffix, body in (
+            ("GET", "", {}),
+            ("POST", "", {"client_request_id": str(uuid4())}),
+            ("POST", "/redeem", {"share_token": f"tu1.{room}." + "a" * 43}),
+            ("POST", f"/{share}/revoke", {}),
+        ):
+            with check_error("private_transport_unavailable"):
+                await local.request(method, base + suffix, TOKEN, body=body)
+        await local.close()
+
+    asyncio.run(run())
+
+
+def test_handoff_refusal_reason_survives_local_authority(authority):
+    async def run():
+        local = LocalAuthorityUpstream(authority)
+
+        async def get(path, **query):
+            return await local.request("GET", path, TOKEN, query=query)
+
+        user = await get("/members/me")
+        generation = (await get("/sync/capabilities"))["server_generation"]
+        actor = user["member_id"]
+        create = {
+            "operation_id": str(uuid4()),
+            "server_generation": generation,
+            "expected_member_id": actor,
+            "room_id": None,
+            "kind": "create_room",
+            "parameters": {"name": "Test"},
+        }
+        receipt = await local.request("POST", "/room-commands", TOKEN, body=create)
+        body = {
+            "operation_id": str(uuid4()),
+            "server_generation": generation,
+            "expected_member_id": actor,
+            "room_id": receipt["receipt"]["room_id"],
+            "kind": "handoff_leadership",
+            "parameters": {
+                "membership_id": receipt["receipt"]["membership_id"],
+                "leadership_epoch": 2,
+                "mode": "auto",
+            },
+        }
+        with pytest.raises(ClientError) as failure:
+            await local.request("POST", "/room-commands", TOKEN, body=body)
+        assert (failure.value.code, failure.value.reason) == (
+            "conflict",
+            "stale_epoch",
+        )
+
+    asyncio.run(run())

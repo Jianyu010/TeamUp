@@ -26,6 +26,10 @@ KINDS = {
     "join_task": "join_task",
     "report_progress": "record_task_progress",
     "finish_task": "finish_task",
+    "handoff_room_leadership": "handoff_leadership",
+    "confirm_room_leadership": "confirm_room_leadership",
+    "invite_to_room": "invite",
+    "revoke_room_invitation": "revoke_invitation",
 }
 RETRY_KEYS = {
     "send_message": "client_message_id",
@@ -33,6 +37,31 @@ RETRY_KEYS = {
     "record_task_progress": "client_progress_id",
 }
 TASKS = {"create_task", "join_task", "record_task_progress", "finish_task"}
+RECEIPT_FIELDS = {
+    **{
+        kind: {
+            "room_id", "membership_id", "member_id", "version", "message_id",
+            "task_id", "departure_event_id",
+        }
+        for kind in (
+            "create_room", "join_room", "leave_room", "remove_member",
+            "publish_board", "acknowledge_board", "send_message", "create_task",
+            "join_task", "record_task_progress", "finish_task",
+        )
+    },
+    "accept_invitation": {"room_id", "membership_id"},
+    "handoff_leadership": {
+        "room_id", "leader_member_id", "leadership_epoch", "pending", "left"
+    },
+    "confirm_room_leadership": {"room_id"},
+    "invite": {
+        "room_id", "invitation_id", "message_id", "dm_id", "expires_at", "status"
+    },
+    "revoke_invitation": {
+        "room_id", "invitation_id", "invitee_member_id", "issuer_member_id",
+        "status", "created_at", "expires_at",
+    },
+}
 ACCESS_LOST = {
     "membership_changed",
     "member_identity_changed",
@@ -62,6 +91,51 @@ class Binding(Protocol):
 class Membership:
     identifier: str | None
     revision: int
+
+
+def captures(kind: str) -> tuple[str, ...]:
+    if kind == "create_room":
+        return ()
+    if kind in {"join_room", "accept_invitation"}:
+        return ("membership_revision",)
+    if kind in {"remove_member", "publish_board"}:
+        return ("membership_id", "expected_leadership_epoch")
+    if kind in TASKS or kind == "send_message":
+        return ("membership_id", "expected_board_version")
+    return ("membership_id",)
+
+
+def intent_targets(kind: str, fields: dict) -> dict:
+    parameters = fields.copy()
+    if kind in {"remove_member", "handoff_leadership"}:
+        for key in ("member_id", "membership_id"):
+            if key in parameters:
+                parameters["target_" + key] = parameters.pop(key)
+    return parameters
+
+
+def capture_context(kind: str, fields: dict, membership: Membership, metadata: dict) -> dict:
+    parameters = intent_targets(kind, fields)
+    for name in captures(kind):
+        if name == "membership_revision":
+            value: int | None = membership.revision
+        elif name == "membership_id":
+            if kind == "leave_room" and parameters.get(name, membership.identifier) != membership.identifier:
+                raise ClientError("membership_changed", "The room membership changed")
+            if membership.identifier is None:
+                raise ClientError("not_found", "Resource missing or inaccessible")
+            parameters[name] = membership.identifier
+            continue
+        elif name == "expected_leadership_epoch":
+            value = metadata.get("leadership_epoch")
+            if not is_integer(value, 1):
+                raise ClientError("forbidden", "The acting member has no room leadership")
+        else:
+            value = metadata.get("current_board_version")
+            if not is_integer(value, 1):
+                raise unavailable()
+        parameters.setdefault(name, value)
+    return parameters
 
 
 def _fingerprint(value) -> str:
@@ -101,6 +175,10 @@ def _intent_parameters(kind: str, supplied: dict) -> dict:
             }
     elif kind == "create_room":
         fields.setdefault("history_policy", "since_joining")
+    elif kind == "handoff_leadership":
+        for key in ("target_member_id", "target_membership_id"):
+            if key in fields:
+                fields[key] = fields[key].lower()
     elif kind == "leave_room" and fields.get("notify") is False:
         fields.pop("notify")
     return fields
@@ -122,6 +200,13 @@ def _result_unavailable() -> ClientError:
     return ClientError(
         "command_result_unavailable",
         "The command committed but its result is unavailable",
+    )
+
+
+def _command_not_sent() -> ClientError:
+    return ClientError(
+        "command_not_sent",
+        "The room command was not sent; retry with the same request key",
     )
 
 
@@ -175,6 +260,10 @@ class RoomCommands[ActiveBinding: Binding]:
         self, binding: ActiveBinding, method: str, params: dict
     ) -> dict | None:
         kind = KINDS.get(method)
+        if kind is None and method == "join_room" and (
+            "invitation_id" in params or "invitation_token" in params
+        ):
+            kind = "accept_invitation"
         if kind is None:
             return None
         room_id = params.get("room_id", "").lower()
@@ -185,11 +274,11 @@ class RoomCommands[ActiveBinding: Binding]:
         retry_field = RETRY_KEYS.get(kind)
         caller_key = fields[retry_field] if retry_field is not None else None
         ephemeral_token: str | None = None
-        if kind == "join_room":
+        if kind in {"join_room", "accept_invitation"}:
             raw_token = fields.pop("invitation_token", None)
             if isinstance(raw_token, str):
                 ephemeral_token = raw_token
-        if kind in {"join_room", "leave_room"}:
+        if kind in {"join_room", "accept_invitation", "leave_room"}:
             caller_key = fields.pop("client_request_id", None)
         retry_key: str | None
         if kind == "send_message" and "wake_event_id" in fields:
@@ -462,9 +551,9 @@ class RoomCommands[ActiveBinding: Binding]:
     def _still_eligible(
         command: StoredCommand, kind: str, membership: Membership
     ) -> bool:
-        if command.receipt is not None and kind == "join_room":
+        if command.receipt is not None and kind in {"join_room", "accept_invitation"}:
             return membership.identifier == command.receipt.get("membership_id")
-        if kind == "join_room":
+        if kind in {"join_room", "accept_invitation"}:
             expected_revision = (
                 command.request["parameters"]["membership_revision"]
                 if command.request
@@ -501,38 +590,7 @@ class RoomCommands[ActiveBinding: Binding]:
             return
         raise ClientError("command_pending", "The room has an unresolved command")
 
-    @staticmethod
-    def _capture(
-        kind: str, fields: dict, membership: Membership, metadata: dict
-    ) -> dict:
-        parameters = fields.copy()
-        if kind == "create_room":
-            return parameters
-        if kind == "join_room":
-            return {**parameters, "membership_revision": membership.revision}
-        if kind == "leave_room":
-            selected = parameters.pop("membership_id", None)
-            if selected is not None and selected != membership.identifier:
-                raise ClientError("membership_changed", "The room membership changed")
-        if kind == "remove_member":
-            parameters["target_member_id"] = parameters.pop("member_id")
-            parameters["target_membership_id"] = parameters.pop("membership_id")
-        if membership.identifier is None:
-            raise ClientError("not_found", "Resource missing or inaccessible")
-        parameters["membership_id"] = membership.identifier
-        if kind in {"remove_member", "publish_board"}:
-            epoch = metadata.get("leadership_epoch")
-            if not is_integer(epoch, 1):
-                raise ClientError(
-                    "forbidden", "The acting member has no room leadership"
-                )
-            parameters["expected_leadership_epoch"] = epoch
-        if kind in TASKS or kind == "send_message":
-            version = metadata.get("current_board_version")
-            if not is_integer(version, 1):
-                raise unavailable()
-            parameters["expected_board_version"] = version
-        return parameters
+    _capture = staticmethod(capture_context)
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
         if failure.code != "unavailable":
@@ -554,7 +612,7 @@ class RoomCommands[ActiveBinding: Binding]:
         ):
             raise _blocked(command)
         body = command.request
-        if ephemeral_token is not None and body.get("kind") == "join_room":
+        if ephemeral_token is not None and body.get("kind") in {"join_room", "accept_invitation"}:
             body = {
                 **body,
                 "parameters": {**body["parameters"], "invitation_token": ephemeral_token},
@@ -568,7 +626,13 @@ class RoomCommands[ActiveBinding: Binding]:
                 "command_outcome_unknown", "The room command outcome is unknown"
             ) from None
         except ClientError as exc:
-            if exc.code == "unavailable":
+            if exc.code == "not_sent":
+                if self._store.rollback_command_dispatch(command.operation_id):
+                    raise _command_not_sent() from None
+                raise ClientError(
+                    "command_outcome_unknown", "The room command outcome is unknown"
+                ) from None
+            if exc.code in {"unavailable", "outcome_unknown"}:
                 raise ClientError(
                     "command_outcome_unknown", "The room command outcome is unknown"
                 ) from None
@@ -624,7 +688,25 @@ class RoomCommands[ActiveBinding: Binding]:
             "departure_event_id": lambda value: (
                 value is None or is_integer(value, 1, (1 << 63) - 1)
             ),
+            "leader_member_id": lambda value: value is None or is_uuid(value),
+            "leadership_epoch": lambda value: is_integer(value, 1),
+            "pending": lambda value: type(value) is bool,
+            "left": lambda value: type(value) is bool,
+            "invitation_id": is_uuid,
+            "expires_at": lambda value: is_string(value, 64),
+            "status": lambda value: is_string(value, 32),
+            "dm_id": is_uuid,
+            "created_at": lambda value: is_string(value, 64),
+            "invitee_member_id": is_uuid,
+            "issuer_member_id": is_uuid,
+            "has_token": lambda value: type(value) is bool,
         }
+        allowed = RECEIPT_FIELDS.get(kind, set())
+        if any(
+            key != "kind" and key not in allowed
+            for key in receipt
+        ):
+            return None
         if any(
             key not in validators or not validators[key](value)
             for key, value in receipt.items()
@@ -638,7 +720,19 @@ class RoomCommands[ActiveBinding: Binding]:
             or receipt["task_id"] != parameters.get("task_id", receipt["task_id"])
         ):
             return None
-        if kind in {"create_room", "join_room"} and "membership_id" not in receipt:
+        if kind in {"create_room", "join_room", "accept_invitation"} and "membership_id" not in receipt:
+            return None
+        if kind == "invite" and (
+            "invitation_id" not in receipt
+            or "message_id" not in receipt
+            or "dm_id" not in receipt
+            or "expires_at" not in receipt
+            or "status" not in receipt
+        ):
+            return None
+        if kind == "revoke_invitation" and "invitation_id" not in receipt:
+            return None
+        if kind == "handoff_leadership" and "leadership_epoch" not in receipt:
             return None
         if (
             kind == "remove_member"
@@ -684,6 +778,66 @@ class RoomCommands[ActiveBinding: Binding]:
             raise ClientError("command_pending", "The room has an unresolved command")
         raise _blocked(command)
 
+    @staticmethod
+    def _invitation_fields(receipt: dict) -> dict:
+        return {
+            key: receipt[key]
+            for key in (
+                "room_id",
+                "invitation_id",
+                "message_id",
+                "dm_id",
+                "expires_at",
+                "status",
+            )
+        }
+
+    async def _invite_result(self, binding: ActiveBinding, receipt: dict) -> dict:
+        """Rebuild the invite result from the inviter's own DM, never the journal."""
+        message_id = receipt["message_id"]
+        dm_id = receipt["dm_id"]
+        try:
+            page = await self._read(
+                binding,
+                f"/dms/{dm_id}/messages",
+                {"after": message_id - 1, "limit": 1},
+            )
+        except ClientError as exc:
+            if exc.code != "not_found":
+                raise
+            return self._invitation_fields(receipt)
+        rows = page.get("messages")
+        if not isinstance(rows, list):
+            raise unavailable()
+        if not rows or not isinstance(rows[0], dict):
+            return self._invitation_fields(receipt)
+        message = rows[0]
+        if message.get("message_id") != message_id:
+            # The invitation message was purged; the invite itself still happened.
+            return self._invitation_fields(receipt)
+        if (
+            message.get("dm_id") != dm_id
+            or message.get("sender_member_id") != binding.member_id
+            or not is_string(message.get("client_message_id"), 128)
+            or not is_string(message.get("text"), 8_000)
+            or not (
+                message.get("created_at") is None
+                or is_string(message.get("created_at"), 64)
+            )
+        ):
+            raise unavailable()
+        return {
+            "message_id": message_id,
+            "dm_id": dm_id,
+            "sender_member_id": message["sender_member_id"],
+            "client_message_id": message["client_message_id"],
+            "text": message["text"],
+            "created_at": message["created_at"],
+            "invitation_id": receipt["invitation_id"],
+            "expires_at": receipt["expires_at"],
+            "status": receipt["status"],
+        }
+
     async def _hydrate(
         self,
         binding: ActiveBinding,
@@ -697,6 +851,12 @@ class RoomCommands[ActiveBinding: Binding]:
         path = f"/rooms/{room_id}"
         if kind == "leave_room":
             return self._leave_result(room_id, fields, receipt)
+        if kind == "invite":
+            return await self._invite_result(binding, receipt)
+        if kind in {"handoff_leadership", "revoke_invitation"}:
+            return {key: value for key, value in receipt.items() if key != "kind"}
+        if kind == "confirm_room_leadership":
+            return {key: value for key, value in receipt.items() if key != "kind"}
         if kind == "remove_member":
             if command.receipt is not None:
                 membership = await self._membership(binding, room_id, generation)
@@ -716,7 +876,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if kind == "acknowledge_board":
             return {"version": receipt["version"]}
         expected_membership: str | None = command.membership_id
-        if kind in {"create_room", "join_room"}:
+        if kind in {"create_room", "join_room", "accept_invitation"}:
             expected_membership = receipt["membership_id"]
             result = await self._read(binding, path)
             keys = ["room_id", "name"]

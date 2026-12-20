@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 
 import pytest
+from legacy_invitations import seed_legacy_invitation
 from teamup_server.collaboration import Collaboration, CollaborationError
 
 
@@ -106,8 +107,13 @@ def test_race_acceptance_before_revocation(tmp_path) -> None:
     _, _, bob_id, bob_tok = _setup_account_and_member(service, "bob", "Bob Member")
     room_id = _create_private_room(service, lead_tok)
 
-    inv = service.invite_to_room(
-        lead_tok, room_id, bob_id, "inv-accept-first", issue_token=True
+    inv = seed_legacy_invitation(
+        service._db_path,
+        room_id=room_id,
+        invitee_member_id=bob_id,
+        issuer_token=lead_tok,
+        client_request_id="inv-accept-first",
+        now=clock.now,
     )
     invitation_id = inv["invitation_id"]
     raw_token = inv["invitation_token"]
@@ -131,8 +137,13 @@ def test_race_revocation_before_acceptance(tmp_path) -> None:
     _, _, bob_id, bob_tok = _setup_account_and_member(service, "bob", "Bob Member")
     room_id = _create_private_room(service, lead_tok)
 
-    inv = service.invite_to_room(
-        lead_tok, room_id, bob_id, "inv-revoke-first", issue_token=True
+    inv = seed_legacy_invitation(
+        service._db_path,
+        room_id=room_id,
+        invitee_member_id=bob_id,
+        issuer_token=lead_tok,
+        client_request_id="inv-revoke-first",
+        now=clock.now,
     )
     invitation_id = inv["invitation_id"]
     raw_token = inv["invitation_token"]

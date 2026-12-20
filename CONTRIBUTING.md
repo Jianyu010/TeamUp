@@ -3,7 +3,8 @@
 [简体中文](CONTRIBUTING.zh-CN.md)
 
 A reproduction, a clearer example or a regression test is a useful first contribution.
-Search [open issues](https://github.com/Jianyu010/TeamUp/issues) for `good first issue` or `help wanted` and comment before starting to avoid duplicate work.
+Search [open issues](https://github.com/Jianyu010/TeamUp/issues) for `good first issue` or `help wanted`.
+Comment `/claim` from the GitHub account you will use to open the PR. Start work once GitHub lists you as the assignee. If you stop, comment `/unclaim` so someone else can take over.
 Discuss larger features first. Agree on interface changes with providers and callers before implementation.
 
 Read [AGENTS.md](AGENTS.md) and the [development protocol](docs/protocols/README.md).

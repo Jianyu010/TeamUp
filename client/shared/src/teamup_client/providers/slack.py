@@ -1,11 +1,19 @@
 """Slack Web API for a single internal application conversation."""
 
 import json
+import re
 from html import unescape
 
 import httpx
 
-from ..communication import Change, HistoryRoom, Page, ProviderError, TextMessage
+from ..communication import (
+    Change,
+    FoldEvidence,
+    HistoryRoom,
+    Page,
+    ProviderError,
+    TextMessage,
+)
 
 _LIMIT = 100
 
@@ -28,6 +36,12 @@ def _microseconds(ts: str) -> int | None:
 class Slack(HistoryRoom):
     # The rows this adapter reads behind the stored head, in rows.
     lookback_window = _LIMIT
+    _user = ""
+    additional: tuple["Slack", ...] = ()
+
+    def fold_evidence(self) -> FoldEvidence:
+        # Policy and sharing evidence are unverified until the live gate.
+        return FoldEvidence(self.workspace, self._user, self.channel)
 
     def __init__(
         self, http: httpx.AsyncClient, token: str, workspace: str, channel: str
@@ -47,7 +61,9 @@ class Slack(HistoryRoom):
         failure = "outcome_unknown" if sending else "unavailable"
         try:
             response = await self.http.request(
-                "GET" if method == "conversations.history" else "POST",
+                "GET"
+                if method in ("conversations.history", "users.conversations")
+                else "POST",
                 f"https://slack.com/api/{method}",
                 headers={"Authorization": f"Bearer {self._token}"},
                 **kwargs,
@@ -62,6 +78,14 @@ class Slack(HistoryRoom):
             raise ProviderError("not_sent" if sending else "unavailable") from None
         except (httpx.HTTPError, ValueError):
             raise ProviderError(failure) from None
+        if (
+            method == "users.conversations"
+            and not data["ok"]
+            and data.get("error") == "missing_scope"
+        ):
+            denial = ProviderError("access_denied")
+            denial.missing_scope = "groups:read"
+            raise denial
         return self._checked(data, failure)
 
     @staticmethod
@@ -98,6 +122,33 @@ class Slack(HistoryRoom):
             raise ProviderError("access_denied")
 
         self._author = data["bot_id"]
+        user = data.get("user_id")
+        self._user = user if isinstance(user, str) and user.strip() else ""
+
+        for binding in self.additional:
+            binding._author, binding._user = self._author, self._user
+
+    async def private_memberships(self, cursor: str | None = None):
+        """Return one page of names and IDs. Only a later fold can prove admission."""
+        params = {"types": "private_channel", "limit": str(_LIMIT)}
+        if cursor:
+            params["cursor"] = cursor
+        data = await self._call("users.conversations", params=params)
+        channels = data.get("channels")
+        metadata = data.get("response_metadata", {})
+        if not isinstance(channels, list) or not isinstance(metadata, dict):
+            raise ProviderError("invalid_page")
+        next_cursor = metadata.get("next_cursor", "")
+        if not isinstance(next_cursor, str) or (cursor and next_cursor == cursor):
+            raise ProviderError("invalid_page")
+        result = []
+        for row in channels:
+            if not isinstance(row, dict) or not all(
+                isinstance(row.get(key), str) and row[key] for key in ("id", "name")
+            ):
+                raise ProviderError("invalid_page")
+            result.append((row["id"], row["name"]))
+        return tuple(result), next_cursor or None
 
     async def send_message(self, message: TextMessage) -> str:
         if message.conversation != self.channel or message.targets:
@@ -118,35 +169,56 @@ class Slack(HistoryRoom):
             raise ProviderError("outcome_unknown")
         return ref
 
+    @staticmethod
+    def _continues(data: dict, raw_rows: int) -> bool:
+        """Whether the walk continues behind this page.
+
+        An explicit boolean `has_more` decides it, whatever `next_cursor`
+        holds. An absent or null `has_more` is read as absent and falls back to
+        the hints: a non-blank string `next_cursor`, or a full raw page at the
+        requested limit, counted before the inclusive duplicate row is dropped.
+        An unusable hint field is ignored and never refuses a page; a `has_more`
+        that is present and not a boolean is a malformed page.
+        """
+        has_more = data.get("has_more")
+        if has_more is None:
+            metadata = data.get("response_metadata")
+            cursor = metadata.get("next_cursor") if isinstance(metadata, dict) else None
+            hint = isinstance(cursor, str) and bool(cursor.strip())
+            return hint or raw_rows >= _LIMIT
+        if type(has_more) is not bool:
+            raise ProviderError("invalid_page")
+        return has_more
+
     async def read_changes(self, checkpoint: str | None) -> Page[str, str]:
         # Only the `oldest`/`latest` form contracts newest-first pages, so the
         # adapter reads that form and declares `contract_newest_first` for it.
         # The walk is by `latest` alone: the first page omits `latest` and lets
         # Slack apply its own default, every continuation asks for the rows
         # behind the boundary the previous page ended on, and no request ever
-        # carries a cursor.
+        # carries a cursor. The provider's `next_cursor` is never stored, never
+        # returned and never sent: the continuation token is the boundary `ts`.
+        boundary = checkpoint or None
+        if boundary is not None and (
+            not isinstance(boundary, str) or _microseconds(boundary) is None
+        ):
+            # An unvalidated reference is never sent as `latest`.
+            raise ProviderError("invalid_page")
         params = {
             "channel": self.channel,
             "limit": str(_LIMIT),
             "oldest": "0",
             "inclusive": "true",
         }
-        boundary = checkpoint or None
         if boundary:
             params["latest"] = boundary
         data = await self._call("conversations.history", params=params)
         rows = data.get("messages")
-        meta = data.get("response_metadata", {})
-        if not isinstance(rows, list) or not isinstance(meta, dict):
+        if not isinstance(rows, list):
             raise ProviderError("invalid_page")
-        next_cursor = meta.get("next_cursor", "")
-        if next_cursor is None and not data.get("has_more"):
-            next_cursor = ""
-        if not isinstance(next_cursor, str) or (
-            data.get("has_more") and not next_cursor
-        ):
-            raise ProviderError("history_gap")
-        more = bool(data.get("has_more")) or bool(next_cursor)
+        # The raw row count decides the full-page hint, before the inclusive
+        # duplicate row is dropped below.
+        more = self._continues(data, len(rows))
         changes = []
         newest = boundary
         for row in rows:
@@ -176,11 +248,28 @@ class Slack(HistoryRoom):
                     author if isinstance(author, str) else None,
                     unescape(text) if row.get("type") == "message" else "",
                     ordered_at=_microseconds(ref),
+                    sender_user=row.get("user")
+                    if isinstance(row.get("user"), str)
+                    else None,
+                    sender_team=(
+                        row["team"]
+                        if isinstance(row.get("team"), str)
+                        else ""
+                        if "team" in row
+                        else None
+                    ),
+                    thread="thread_ts" in row and row["thread_ts"] != ref,
+                    edited="edited" in row,
                 )
             )
-        if more and not newest:
-            # The provider offers more but the page gave no boundary to walk from.
-            raise ProviderError("history_gap")
+        if more:
+            if not newest:
+                # The provider offers more but the page gave no boundary to walk
+                # from.
+                raise ProviderError("history_gap")
+            if _microseconds(newest) is None:
+                # The walk would have to send this reference as `latest`.
+                raise ProviderError("invalid_page")
         if boundary is not None and more:
             if not changes:
                 # The provider answered with the boundary row alone.
@@ -212,7 +301,7 @@ class SlackCLI(Slack):
         args = ["api", method, "--app=" + self.app, "--no-color", "--skip-update"]
         if send:
             args.extend(["--json", json.dumps(kwargs["json"])])
-        elif method == "conversations.history":
+        elif method in ("conversations.history", "users.conversations"):
             args.extend(
                 ["--method", "GET", *[f"{k}={v}" for k, v in kwargs["params"].items()]]
             )
@@ -239,7 +328,17 @@ SETTINGS = {
     "help": "Use a bot token or a linked Slack CLI app. CLI mode is for synthetic test data only.",
     "fields": [
         {"id": "workspace", "label": "Workspace ID", "placeholder": "T…"},
-        {"id": "room", "label": "Channel ID", "placeholder": "C…"},
+        {
+            "id": "room",
+            "label": "Primary channel ID (changing it resets bindings)",
+            "placeholder": "C...",
+        },
+        {
+            "id": "additional_channels",
+            "optional": True,
+            "label": "Additional verified channel IDs (up to 20, bot token only)",
+            "placeholder": "C123, C456",
+        },
         {"id": "agent", "label": "Local agent label", "placeholder": "reviewer"},
         {
             "id": "profile",
@@ -264,6 +363,18 @@ async def connect_room(resources, fields, run):
         fields["workspace"].startswith("T") and fields["room"].startswith(("C", "G"))
     ):
         raise ProviderError("invalid_configuration")
+    extra = fields.get("additional_channels", "").strip()
+    channels = [part.strip() for part in extra.split(",")] if extra else []
+    if channels and (
+        profile
+        or len(channels) > 20
+        or len({fields["room"], *channels}) != len(channels) + 1
+        or any(
+            not re.fullmatch(r"[CG][A-Za-z0-9]*", item)
+            for item in [fields["room"], *channels]
+        )
+    ):
+        raise ProviderError("invalid_configuration")
     if profile and token:
         raise ProviderError("ambiguous_configuration")
     if profile:
@@ -271,4 +382,8 @@ async def connect_room(resources, fields, run):
     if not token.startswith("xoxb-"):
         raise ProviderError("invalid_configuration")
     http = await resources.enter_async_context(httpx.AsyncClient(timeout=15))
-    return Slack(http, fields["credential"], fields["workspace"], fields["room"])
+    primary = Slack(http, token, fields["workspace"], fields["room"])
+    primary.additional = tuple(
+        Slack(http, token, primary.workspace, c) for c in channels
+    )
+    return primary

@@ -166,7 +166,15 @@ class NativeRoom:
         return await self._inbox.read_changes(checkpoint)
 
     async def send_message(self, message):
-        return await self._sender.send_message(message)
+        try:
+            receipt = await self._sender.send_message(message)
+        except ClientError as exc:
+            # Fixture-only translation: the production Native adapter raises
+            # ClientError while the external Mailbox contract uses ProviderError.
+            raise ProviderError(exc.code) from None
+        # Give the external Mailbox a canonical text receipt; it stores text
+        # unchanged and production Native never goes through the Mailbox.
+        return json.dumps(receipt, sort_keys=True, separators=(",", ":"))
 
 
 @asynccontextmanager
@@ -237,9 +245,29 @@ class DurableWire:
 
     def __init__(self, mode):
         self.mode = mode
+        self.generation = GENERATION
         self.attempts = []
         self.posts = []
         self.accepted = []
+
+    @staticmethod
+    def receipt(body):
+        kind = body["kind"]
+        parameters = body["parameters"]
+        receipt = {"kind": kind, "room_id": NATIVE_ROOM}
+        if kind == "send_message":
+            receipt.update(
+                membership_id=MEMBERSHIP,
+                member_id=NATIVE_MEMBER,
+                message_id=42,
+            )
+        elif kind == "create_room":
+            receipt["membership_id"] = MEMBERSHIP
+        elif kind == "acknowledge_board":
+            receipt["version"] = parameters["version"]
+        elif kind in {"join_task", "finish_task"}:
+            receipt["task_id"] = parameters["task_id"]
+        return receipt
 
     async def http(self, request):
         method = request.method
@@ -247,21 +275,32 @@ class DurableWire:
         body = json.loads(request.content) if request.content else None
         self.attempts.append((method, path, body))
         if method == "GET" and path == "/v1/sync/capabilities":
-            if self.mode == "no_lookup":
+            if self.mode == "retry_unavailable":
                 raise httpx.ConnectError("authoritative lookup unavailable")
             return httpx.Response(
                 200,
                 json={
                     "version": 1,
-                    "server_generation": GENERATION,
-                    "commands": ["send_message"],
+                    "server_generation": self.generation,
+                    "commands": [
+                        "send_message",
+                        "create_room",
+                        "acknowledge_board",
+                        "join_task",
+                        "finish_task",
+                    ],
                 },
             )
         if method == "GET" and path.endswith("/membership-state"):
+            if self.mode == "removed":
+                return httpx.Response(
+                    403,
+                    json={"error": {"code": "forbidden", "message": "removed"}},
+                )
             return httpx.Response(
                 200,
                 json={
-                    "server_generation": GENERATION,
+                    "server_generation": self.generation,
                     "member_id": NATIVE_MEMBER,
                     "room_id": NATIVE_ROOM,
                     "membership_id": MEMBERSHIP,
@@ -280,6 +319,21 @@ class DurableWire:
                         }
                     ]
                 },
+            )
+        if method == "GET" and path == f"/v1/rooms/{NATIVE_ROOM}":
+            return httpx.Response(
+                200,
+                json={
+                    "room_id": NATIVE_ROOM,
+                    "name": "Recovered room",
+                    "history_policy": "since_joining",
+                },
+            )
+        if method == "GET" and "/tasks/" in path:
+            task_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={"room_id": NATIVE_ROOM, "task_id": task_id, "title": "Task"},
             )
         if method == "GET" and path.endswith("/messages"):
             after = int(request.url.params["after"])
@@ -303,6 +357,43 @@ class DurableWire:
         self.posts.append(body)
         if self.mode == "connect":
             raise httpx.ConnectError("connection refused")
+        if self.mode == "server_500":
+            self.accepted.append(body)
+            return httpx.Response(
+                500,
+                content=b'{"error":{"code":"internal_error","message":"proxy"}}',
+                headers={"content-type": "application/json"},
+            )
+        if self.mode in {"malformed_401", "html_403", "html_503"}:
+            self.accepted.append(body)
+            status = {"malformed_401": 401, "html_403": 403, "html_503": 503}[self.mode]
+            return httpx.Response(
+                status,
+                content=b"<html>proxy error</html>",
+                headers={"content-type": "text/html"},
+            )
+        if self.mode == "recover":
+            matched = next(
+                (
+                    item
+                    for item in self.accepted
+                    if item["operation_id"] == body["operation_id"]
+                ),
+                None,
+            )
+            if matched is None:
+                # A fresh operation ID is a new commit, reproducing the
+                # duplicate-effect regression the oracle must catch.
+                self.accepted.append(body)
+                matched = body
+            return httpx.Response(
+                200,
+                json={
+                    "operation_id": body["operation_id"],
+                    "server_generation": self.generation,
+                    "receipt": self.receipt(matched),
+                },
+            )
         self.accepted.append(body)
         if self.mode == "timeout":
             raise httpx.ReadTimeout("reply lost after commit")
@@ -310,14 +401,8 @@ class DurableWire:
             200,
             json={
                 "operation_id": body["operation_id"],
-                "server_generation": GENERATION,
-                "receipt": {
-                    "kind": "send_message",
-                    "room_id": NATIVE_ROOM,
-                    "membership_id": MEMBERSHIP,
-                    "member_id": NATIVE_MEMBER,
-                    "message_id": 42,
-                },
+                "server_generation": self.generation,
+                "receipt": self.receipt(body),
             },
         )
 
@@ -631,13 +716,12 @@ async def check_disconnect(provider):
                 )
                 try:
                     native = provider == "native"
-                    with pytest.raises(ClientError if native else ProviderError) as failed:
+                    with pytest.raises(ProviderError) as failed:
                         await mail.send(PEER, TEXT, request_id)
-                    # Native never infers not_sent: an interrupted transport leaves
-                    # the outcome unknown. A lost reply is unknown everywhere.
+                    # Proven non-transmission is not_sent everywhere; a lost reply is
+                    # outcome_unknown everywhere. Native uses the same vocabulary.
                     assert failed.value.code == (
-                        "unavailable" if native else
-                        ("not_sent" if mode == "connect" else "outcome_unknown")
+                        "not_sent" if mode == "connect" else "outcome_unknown"
                     )
                     assert SECRET not in str(failed.value)
                     assert PAYLOAD not in str(failed.value)
@@ -646,17 +730,30 @@ async def check_disconnect(provider):
                     assert len(wire.accepted) == (0 if mode == "connect" else 1)
 
                     wire.mode = "accept"
-                    if mode == "connect" and not native:
+                    if mode == "connect":
                         # The reservation was released, so the caller's retry
                         # carries the same client request id and posts once.
-                        assert await mail.send(PEER, TEXT, request_id) == {
-                            "message_id": "42"
-                        }
+                        receipt = await mail.send(PEER, TEXT, request_id)
+                        if native:
+                            assert receipt == {
+                                "message_id": json.dumps(
+                                    {"message_id": 42},
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                )
+                            }
+                        else:
+                            assert receipt == {"message_id": "42"}
                         assert len(wire.attempts) == 2
                         assert len(wire.accepted) == 1
                         first, second = wire.attempts
                         if provider == "feishu":
                             assert first[1]["uuid"] == second[1]["uuid"]
+                        elif provider == "native":
+                            # The Mailbox derives one wire request id; the retry
+                            # must carry the identical body and id.
+                            assert first[1] == second[1]
+                            assert first[1]["client_message_id"]
                         else:
                             # Slack carries no request id on the wire; the
                             # identical body plus one reservation key is the
@@ -871,11 +968,13 @@ async def check_restart_retry(provider):
     external-provider-only and cannot persist a native receipt, so the native
     variant runs the real durable room-command path instead: a restart is a new
     ``NativeSender`` created after the first one is discarded, an uncertain
-    reservation stays blocked until an authoritative lookup is possible, and a
-    caller retry after a connect failure makes exactly one upstream attempt with
-    the same client request id. The durable receipt replay for native is the
-    Server's idempotency by ``client_message_id``, which these adapter tests do
-    not exercise.
+    reservation is never resent automatically and stays blocked until an
+    explicit authorized same-operation-ID idempotent write recovers the original
+    receipt, and an explicit caller retry after a proven not_sent failure makes
+    exactly one upstream attempt with the same client request id and operation
+    ID. The durable receipt recovery for native rests on Server idempotency by
+    ``operation_id`` within the generation, which these adapter tests exercise
+    at the client boundary only.
     """
     if provider == "native":
         await check_native_restart_retry()
@@ -918,6 +1017,11 @@ async def check_restart_retry(provider):
                 third.close()
 
 
+def assert_equal(actual, expected, message=""):
+    if actual != expected:
+        raise AssertionError(f"{message}: {actual!r} != {expected!r}")
+
+
 async def check_native_restart_retry():
     """The native client-side reservation contract across a restart."""
     binding = ConfirmedBinding(
@@ -929,66 +1033,236 @@ async def check_native_restart_retry():
         server_profile="profile",
         account_id="account",
     )
-    for mode, expectation, request_id in (
-        ("connect", "retry", REQUEST),
-        ("timeout", "blocked", REQUEST + "-uncertain"),
-    ):
+
+    async def scenario(mode, expectation, request_id, *, check):
         message = TextMessage(NATIVE_ROOM, request_id, TEXT)
         wire = DurableWire(mode)
         with TemporaryDirectory() as directory, open_room_store(
             Path(directory) / "client.sock"
         ) as store:
-                async with boundary("native", wire.http) as at:
-                    commands = RoomCommands(
-                        store, at.server.request, lambda _: True
-                    )
+            async with boundary("native", wire.http) as at:
+                commands = RoomCommands(store, at.server.request, lambda _: True)
 
-                    # Private seam: this closure stands in for the
-                    # Coordinator._dispatch_room_command durable submit hook.
+                # Private seam: this closure stands in for the
+                # Coordinator._dispatch_room_command durable submit hook.
+                def submit(params, commands=commands):
+                    return commands.execute(binding, "send_message", params)
+
+                sender = NativeSender(at.server.request, SECRET, submit, None)
+                with pytest.raises(ClientError) as failed:
+                    await sender.send_message(message)
+                assert failed.value.code == expectation
+                del sender
+                restarted = NativeSender(at.server.request, SECRET, submit, None)
+                await check(wire, restarted, message)
+        return wire
+
+    async def connect_retry(wire, restarted, message):
+        # The rollback restored attempts=0; the explicit retry reuses the
+        # captured operation ID and commits exactly once.
+        wire.mode = "accept"
+        result = await restarted.send_message(message)
+        assert len(wire.posts) == 2
+        assert [post["operation_id"] for post in wire.posts] == [
+            wire.posts[0]["operation_id"]
+        ] * 2
+        assert [
+            post["parameters"]["client_message_id"] for post in wire.posts
+        ] == [message.request_id] * 2
+        assert len(wire.accepted) == 1
+        assert result["client_message_id"] == message.request_id
+
+    wire = await scenario("connect", "command_not_sent", REQUEST, check=connect_retry)
+    assert len(wire.posts) == 2 and len(wire.accepted) == 1
+
+    async def connect_generation_rotated(wire, restarted, message):
+        # A rotated generation blocks for review; it never mints a new operation ID.
+        wire.mode = "accept"
+        wire.generation = "generation-2"
+        with pytest.raises(ClientError) as blocked:
+            await restarted.send_message(message)
+        assert blocked.value.code == "command_blocked"
+        assert len(wire.posts) == 1
+        assert len(wire.accepted) == 0
+
+    await scenario("connect", "command_not_sent", REQUEST,
+                   check=connect_generation_rotated)
+
+    async def same_key_different_body(wire, restarted, message):
+        changed = TextMessage(NATIVE_ROOM, message.request_id, "changed body")
+        with pytest.raises(ClientError) as conflict:
+            await restarted.send_message(changed)
+        assert conflict.value.code == "conflict"
+        assert len(wire.posts) == 1
+        assert len(wire.accepted) == 0
+
+    await scenario("connect", "command_not_sent", REQUEST, check=same_key_different_body)
+
+    async def uncertain_retry_unavailable(wire, restarted, message):
+        wire.mode = "retry_unavailable"
+        before = len(wire.attempts)
+        with pytest.raises(ClientError) as blocked:
+            await restarted.send_message(message)
+        assert blocked.value.code == "command_outcome_unknown"
+        assert len(wire.posts) == 1
+        assert len(wire.accepted) == 1
+        assert any(
+            method == "GET" and path == "/v1/sync/capabilities"
+            for method, path, _ in wire.attempts[before:]
+        )
+
+    await scenario("timeout", "command_outcome_unknown", REQUEST + "-uncertain",
+                   check=uncertain_retry_unavailable)
+
+    async def uncertain_explicit_retry_recovers(wire, restarted, message):
+        wire.mode = "retry_unavailable"
+        with pytest.raises(ClientError) as blocked:
+            await restarted.send_message(message)
+        assert blocked.value.code == "command_outcome_unknown"
+        wire.mode = "recover"
+        result = await restarted.send_message(message)
+        assert [post["operation_id"] for post in wire.posts] == [
+            wire.posts[0]["operation_id"]
+        ] * 2
+        assert len(wire.accepted) == 1
+        assert result["client_message_id"] == message.request_id
+
+    await scenario("timeout", "command_outcome_unknown", REQUEST + "-uncertain",
+                   check=uncertain_explicit_retry_recovers)
+
+    async def uncertain_removed_stays_unknown(wire, restarted, message):
+        wire.mode = "removed"
+        with pytest.raises(ClientError) as blocked:
+            await restarted.send_message(message)
+        assert blocked.value.code == "command_outcome_unknown"
+        assert len(wire.posts) == 1
+        assert len(wire.accepted) == 1
+
+    wire = await scenario("timeout", "command_outcome_unknown",
+                          REQUEST + "-uncertain", check=uncertain_removed_stays_unknown)
+    assert len(wire.posts) == 1 and len(wire.accepted) == 1
+
+    async def server_500_stays_unknown_not_rejected(wire, restarted, message):
+        # A 500 with a well-formed JSON code must not be recorded as a definite
+        # rejection: the same staged operation ID must still recover its receipt.
+        assert len(wire.posts) == 1
+        assert len(wire.accepted) == 1
+        wire.mode = "recover"
+        result = await restarted.send_message(message)
+        assert [post["operation_id"] for post in wire.posts] == [
+            wire.posts[0]["operation_id"]
+        ] * 2
+        assert len(wire.accepted) == 1
+        assert result["client_message_id"] == message.request_id
+
+    await scenario("server_500", "command_outcome_unknown", REQUEST + "-500",
+                   check=server_500_stays_unknown_not_rejected)
+
+    async def malformed_status_sequence(mode):
+        # Exact oracle: commit, malformed HTTP status, reopen, retry_pending,
+        # then explicit same-key send. Same operation ID, no reconnect replay,
+        # and the upstream sees only that one ID.
+        message = TextMessage(NATIVE_ROOM, REQUEST + "-status", TEXT)
+        wire = DurableWire(mode)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "client.sock"
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+
                     def submit(params, commands=commands):
                         return commands.execute(binding, "send_message", params)
 
                     sender = NativeSender(at.server.request, SECRET, submit, None)
                     with pytest.raises(ClientError) as failed:
                         await sender.send_message(message)
-                    # The durable path reports an unknown outcome and never resends.
                     assert failed.value.code == "command_outcome_unknown"
                     assert len(wire.posts) == 1
-                    assert len(wire.accepted) == (0 if mode == "connect" else 1)
+                    assert len(wire.accepted) == 1
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
 
-                    # The restart: the first sender is discarded and a new one is
-                    # built over the same durable reservation.
-                    del sender
-                    seen = len(wire.attempts)
-                    wire.mode = "accept" if expectation == "retry" else "no_lookup"
-                    restarted = NativeSender(
-                        at.server.request, SECRET, submit, None
-                    )
-                    if expectation == "retry":
-                        result = await restarted.send_message(message)
-                        # Exactly one upstream attempt, carrying the same client
-                        # request id as the first attempt.
-                        assert len(wire.posts) == 2
-                        assert [
-                            post["parameters"]["client_message_id"]
-                            for post in wire.posts
-                        ] == [request_id, request_id]
-                        assert result["client_message_id"] == request_id
-                    else:
-                        with pytest.raises(ClientError) as blocked:
-                            await restarted.send_message(message)
-                        # Only the reservation knows this client request id, so the
-                        # defined error proves the retry carried it: a different id
-                        # would have staged a new command and reported unavailable.
-                        assert blocked.value.code == "command_outcome_unknown"
-                        # No resend and no second effect while the authoritative
-                        # lookup is impossible.
-                        assert len(wire.posts) == 1
-                        assert len(wire.accepted) == 1
-                        assert any(
-                            method == "GET" and path == "/v1/sync/capabilities"
-                            for method, path, _ in wire.attempts[seen:]
-                        )
+                    def submit(params, commands=commands):
+                        return commands.execute(binding, "send_message", params)
+
+                    await commands.retry_pending(binding)
+                    assert len(wire.posts) == 1, "no automatic reconnect replay"
+                    wire.mode = "recover"
+                    restarted = NativeSender(at.server.request, SECRET, submit, None)
+                    result = await restarted.send_message(message)
+                    assert [post["operation_id"] for post in wire.posts] == [
+                        wire.posts[0]["operation_id"]
+                    ] * 2
+                    assert len(wire.accepted) == 1
+                    assert result["client_message_id"] == message.request_id
+
+    for mode in ("malformed_401", "html_403", "html_503"):
+        await malformed_status_sequence(mode)
+
+    async def durable_status_sequence(mode, kind, params, validate):
+        # Unkeyed durable kinds have no client-side retry key, so a rejected
+        # first attempt would mint a new operation ID and a second effect.
+        wire = DurableWire(mode)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "client.sock"
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+                    with pytest.raises(ClientError) as failed:
+                        await commands.execute(binding, kind, params)
+                    assert failed.value.code == "command_outcome_unknown"
+                    assert len(wire.posts) == 1
+                    assert len(wire.accepted) == 1
+            with open_room_store(path) as store:
+                async with boundary("native", wire.http) as at:
+                    commands = RoomCommands(store, at.server.request, lambda _: True)
+                    await commands.retry_pending(binding)
+                    assert len(wire.posts) == 1, "no automatic reconnect replay"
+                    wire.mode = "recover"
+                    result = await commands.execute(binding, kind, params)
+                    assert [post["operation_id"] for post in wire.posts] == [
+                        wire.posts[0]["operation_id"]
+                    ] * 2
+                    assert len(wire.accepted) == 1
+                    validate(wire, result)
+
+    task_id = "00000000-0000-4000-8000-000000000004"
+    for mode in ("malformed_401", "html_403", "html_503"):
+        await durable_status_sequence(
+            mode,
+            "create_room",
+            {"name": "Recovered room", "rules": "r", "protocol": "p"},
+            lambda wire, result: (
+                assert_equal(result, {
+                    "room_id": NATIVE_ROOM,
+                    "name": "Recovered room",
+                    "history_policy": "since_joining",
+                }),
+                assert_equal(
+                    sum(1 for item in wire.accepted if item["kind"] == "create_room"),
+                    1,
+                    "the fake Server created exactly one room",
+                ),
+            ),
+        )
+    await durable_status_sequence(
+        "malformed_401",
+        "ack_board",
+        {"room_id": NATIVE_ROOM, "version": 1},
+        lambda _wire, result: assert_equal(result, {"version": 1}),
+    )
+    for kind in ("join_task", "finish_task"):
+        await durable_status_sequence(
+            "malformed_401",
+            kind,
+            {"room_id": NATIVE_ROOM, "task_id": task_id},
+            lambda _wire, result, task_id=task_id: assert_equal(result, {
+                "room_id": NATIVE_ROOM,
+                "task_id": task_id,
+                "title": "Task",
+            }),
+        )
 
 
 async def check_revoked(provider):
@@ -1003,7 +1277,7 @@ async def check_revoked(provider):
                 )
                 try:
                     native = provider == "native"
-                    with pytest.raises(ClientError if native else ProviderError) as failed:
+                    with pytest.raises(ProviderError) as failed:
                         await mail.send(PEER, TEXT, REQUEST)
                     # Native maps a rejected member credential to not_registered;
                     # the group adapters map a revoked app to access_denied.

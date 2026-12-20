@@ -13,6 +13,14 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._env import (
+    assert_isolated_drivers,
+    isolated_client_config,
+    minimal_env,
+)
+from tests._env import (
+    identity_source as identity_source_for,
+)
 from tests._source import CLIENT_PYTHONPATH, ROOT, SERVER_PYTHONPATH
 
 WINDOWS_ENDPOINT = sys.platform == "win32"
@@ -72,23 +80,55 @@ def client_is_ready(path, child=None):
         return False
 
 
+def _windows_tree(*args, **kwargs):
+    from tests.integration._windows_server import process_tree
+
+    return process_tree(*args, **kwargs)
+
+
 @contextmanager
-def process(module, source, args, log, env=None):
+def process(module, source, args, log, env=None, home=None):
     previous_endpoint = None
     if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
         config = Path(args[args.index("--config") + 1])
         endpoint = Path(json.loads(config.read_text(encoding="utf-8"))["socket_path"])
         previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
+        if sys.platform == "win32":
+            with _windows_tree(
+                [sys.executable, "-m", module, *map(str, args)],
+                cwd=ROOT,
+                env=minimal_env(
+                    {
+                        "PYTHONPATH": (
+                            CLIENT_PYTHONPATH if module == "teamup_client.main" else
+                            SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+                        ),
+                    } | (env or {}),
+                    home=home,
+                ),
+                stdout=output,
+                stderr=output,
+            ) as child:
+                child.previous_endpoint = previous_endpoint
+                try:
+                    yield child
+                except BaseException:
+                    sys.stderr.write(log.read_text(errors="replace"))
+                    raise
+            return
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
-            env=os.environ | {
-                "PYTHONPATH": (
-                    CLIENT_PYTHONPATH if module == "teamup_client.main" else
-                    SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
-                ),
-            } | (env or {}),
+            env=minimal_env(
+                {
+                    "PYTHONPATH": (
+                        CLIENT_PYTHONPATH if module == "teamup_client.main" else
+                        SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+                    ),
+                } | (env or {}),
+                home=home,
+            ),
             stdout=output,
             stderr=output,
         )
@@ -108,6 +148,9 @@ def process(module, source, args, log, env=None):
                     child.wait(timeout=5)
 
 
+_AUTO = object()
+
+
 class Developer:
     def __init__(self, root, name, port):
         directory = root / name
@@ -119,29 +162,29 @@ class Developer:
         self.enrollment_key = secrets.token_urlsafe(32)
         self.binding_key = secrets.token_urlsafe(32)
         self.config_path.touch(mode=0o600)
-        self.config_path.write_text(
-            json.dumps(
-                {
-                    "server_url": f"http://127.0.0.1:{port}",
-                    "socket_path": str(self.socket_path),
-                    "enrollment_key": self.enrollment_key,
-                    "notify_command": [
-                        sys.executable,
-                        "-c",
-                        RECORDER,
-                        str(self.desktop),
-                    ],
-                    "bindings": [
-                        {
-                            "harness_instance_id": "desktop",
-                            "session_key": "test-agent",
-                            "binding_key": self.binding_key,
-                            "member_token": secrets.token_urlsafe(32),
-                        }
-                    ],
-                }
-            )
+        config = isolated_client_config(
+            {
+                "server_url": f"http://127.0.0.1:{port}",
+                "socket_path": str(self.socket_path),
+                "enrollment_key": self.enrollment_key,
+                "notify_command": [
+                    sys.executable,
+                    "-c",
+                    RECORDER,
+                    str(self.desktop),
+                ],
+                "bindings": [
+                    {
+                        "harness_instance_id": "desktop",
+                        "session_key": "test-agent",
+                        "binding_key": self.binding_key,
+                        "member_token": secrets.token_urlsafe(32),
+                    }
+                ],
+            }
         )
+        assert_isolated_drivers(config)
+        self.config_path.write_text(json.dumps(config))
 
     @contextmanager
     def daemon(self):
@@ -150,15 +193,18 @@ class Developer:
             "client/shared/src",
             ["serve", "--config", self.config_path],
             self.log,
+            home=self.config_path.parent,
         ) as child:
             wait_for(lambda: client_is_ready(self.socket_path, child), child)
             yield child
 
     @asynccontextmanager
-    async def agent(self, env=None, identity_source=None):
+    async def agent(self, env=None, identity_source=_AUTO):
         # Plain peers are scripted. Harness fixtures supply their own environment.
-        if env is None and identity_source is None:
-            identity_source = "standalone"
+        # An explicit ``None`` keeps autodetection for a Codex thread, whose ID
+        # arrives with the tool call; its environment is explicit and minimal.
+        if identity_source is _AUTO:
+            identity_source = identity_source_for(env)
         args = ["-m", "teamup_mcp.main"]
         if identity_source:
             args += ["--identity-source", identity_source]
@@ -197,7 +243,7 @@ class Developer:
         result = subprocess.run(
             [sys.executable, "-m", "teamup_client.main", "wake", "--config", str(self.config_path),
              "desktop", self.harness.session_id, *(f"--room={room}" for room in rooms)],
-            cwd=ROOT, env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
+            cwd=ROOT, env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
             capture_output=True, text=True, check=False, timeout=60,
         )
         assert result.returncode == 0, result.stderr

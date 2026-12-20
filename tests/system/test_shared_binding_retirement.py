@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 
 import httpx
@@ -88,7 +89,9 @@ async def walk(developer):
         )
         assert override == {"description": room_description}
         room_members = await tool(successor, "list_room_members", room_id=room_id)
-        assert {row["member_id"]: row["description"] for row in room_members["members"]} == {
+        assert {
+            row["member_id"]: row["description"] for row in room_members["members"]
+        } == {
             member_id: room_description,
             replacement["member_id"]: replacement["description"],
         }
@@ -208,6 +211,10 @@ async def console_client(developer, password):
         await asyncio.to_thread(proc.stop)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_console_departure_and_retirement_reach_mcp_and_persist_history(developer):
     developer, password = developer
 
@@ -325,7 +332,10 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
             ]
             assert messages.empty()
             async with asyncio.timeout(10):
-                while len(rows := (await tool(peer, "notifications"))["notifications"]) < 3:
+                while (
+                    len(rows := (await tool(peer, "notifications"))["notifications"])
+                    < 3
+                ):
                     await asyncio.sleep(0.05)
             assert len(rows) == 3
             assert {(n["kind"], n["member_id"], n["room_id"]) for n in rows} == {
@@ -394,6 +404,10 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
     asyncio.run(asyncio.wait_for(scenario(), 45))
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
     developer, password = developer
     # Each successor must be available, so both sessions are genuinely wakeable.
@@ -424,27 +438,42 @@ def test_transferred_leadership_controls_console_and_mcp_room_actions(developer)
             for index in (0, 1):
                 developer.grant_wake(index, room)
             snapshot = (await console.get("/api/workspace")).json()
-            bindings = {session["member_id"]: session["id"] for session in snapshot["sessions"]}
+            bindings = {
+                session["member_id"]: session["id"] for session in snapshot["sessions"]
+            }
             owner_session = bindings[owner["member_id"]]
             guest_session = bindings[guest["member_id"]]
-            memberships = {row["session"]: row for row in snapshot["rooms"][0]["memberships"]}
+            memberships = {
+                row["session"]: row for row in snapshot["rooms"][0]["memberships"]
+            }
             assert memberships[owner_session]["can_remove_members"] is True
             assert not memberships[guest_session].get("can_remove_members", False)
             roster = (
-                await console.get("/api/room-members", params={"room": room, "session": guest_session})
+                await console.get(
+                    "/api/room-members", params={"room": room, "session": guest_session}
+                )
             ).json()
-            target = next(row for row in roster["members"] if row["id"] == guest["member_id"])
-            inputs = {"room_id": room, "member_id": guest["member_id"],
-                      "membership_id": target["membership_id"]}
+            target = next(
+                row for row in roster["members"] if row["id"] == guest["member_id"]
+            )
+            inputs = {
+                "room_id": room,
+                "member_id": guest["member_id"],
+                "membership_id": target["membership_id"],
+            }
             board = (
-                await console.get("/api/room-board", params={"room": room, "session": guest_session})
+                await console.get(
+                    "/api/room-board", params={"room": room, "session": guest_session}
+                )
             ).json()
             assert board["board"]["can_edit"] is False
 
             async def transfer(source, destination):
                 async with asyncio.timeout(20):
                     while True:
-                        ranking = await tool(source, "room_leadership_candidates", room_id=room)
+                        ranking = await tool(
+                            source, "room_leadership_candidates", room_id=room
+                        )
                         choices = ranking["candidates"]
                         if choices:
                             break
@@ -452,43 +481,70 @@ def test_transferred_leadership_controls_console_and_mcp_room_actions(developer)
                 [choice] = choices
                 assert choice["member_id"] == destination
                 receipt = await tool(
-                    source, "handoff_room_leadership", room_id=room, mode="choose",
-                    leadership_epoch=ranking["leadership_epoch"], member_id=destination,
+                    source,
+                    "handoff_room_leadership",
+                    room_id=room,
+                    mode="choose",
+                    leadership_epoch=ranking["leadership_epoch"],
+                    member_id=destination,
                     membership_id=choice["membership_id"],
                 )
                 assert receipt["leader_member_id"] == destination
 
             await transfer(creator, guest["member_id"])
             board = (
-                await console.get("/api/room-board", params={"room": room, "session": guest_session})
+                await console.get(
+                    "/api/room-board", params={"room": room, "session": guest_session}
+                )
             ).json()
             assert board["board"]["can_edit"] is True
             published = await console.post(
                 "/api/room-board",
                 params={"room": room, "session": guest_session},
-                json={"version": 1, "rules": "Sibling rules.", "protocol": "Sibling protocol."},
+                json={
+                    "version": 1,
+                    "rules": "Sibling rules.",
+                    "protocol": "Sibling protocol.",
+                },
             )
             assert published.status_code == 200, published.text
             assert published.json()["board"]["version"] == 2
             await transfer(sibling, owner["member_id"])
-            params = {"room": room, "member": guest["member_id"], "session": owner_session}
+            params = {
+                "room": room,
+                "member": guest["member_id"],
+                "session": owner_session,
+            }
             removed = await console.post(
-                "/api/room-members/remove", params=params,
+                "/api/room-members/remove",
+                params=params,
                 json={"membership_id": inputs["membership_id"]},
             )
             assert removed.status_code == 200, removed.text
             assert removed.json()["state"] == "ready"
             assert removed.json()["departure_event_id"] is not None
             room_path = {"room": room, "session": guest_session}
-            assert (await console.get("/api/room", params=room_path)).json()["state"] == "not_found"
+            assert (await console.get("/api/room", params=room_path)).json()[
+                "state"
+            ] == "not_found"
             await tool(sibling, "join_room", room_id=room)
             fresh = await tool(creator, "list_room_members", room_id=room)
-            member = next(row for row in fresh["members"] if row["member_id"] == guest["member_id"])
-            await tool(creator, "remove_room_member", error="membership_changed", **inputs)
+            member = next(
+                row
+                for row in fresh["members"]
+                if row["member_id"] == guest["member_id"]
+            )
+            await tool(
+                creator, "remove_room_member", error="membership_changed", **inputs
+            )
             inputs["membership_id"] = member["membership_id"]
-            assert (await tool(creator, "remove_room_member", **inputs))["member_id"] == guest["member_id"]
+            assert (await tool(creator, "remove_room_member", **inputs))[
+                "member_id"
+            ] == guest["member_id"]
             assert await tool(sibling, "list_rooms") == {"rooms": []}
-            leave = await console.post("/api/sessions/leave", params={"room": room, "session": owner_session})
+            leave = await console.post(
+                "/api/sessions/leave", params={"room": room, "session": owner_session}
+            )
             assert leave.status_code == 200
             (preview,) = (await console.get("/api/workspace")).json()["rooms"]
             assert preview["memberships"] == []

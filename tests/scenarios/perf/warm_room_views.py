@@ -70,7 +70,23 @@ BROWSER_OBSERVER = """() => {
   for (const id of ["messages", "roster", "room-id", "connection"]) {
     observer.observe(document.getElementById(id), {subtree: true, childList: true, attributes: true});
   }
+  const scroll = document.querySelector("#chat-scroll");
+  const older = document.querySelector("#older");
+  const historyState = () => ({
+    top: Math.round(scroll.scrollTop), hidden: older.hidden,
+    pending: older.getAttribute("aria-disabled") === "true",
+    retry: Boolean(document.querySelector("#older-error").textContent),
+    oldest: document.querySelector("#messages > [data-message]")?.dataset.message,
+  });
+  let lastAction = null;
+  function recordAction(event) {
+    lastAction = {gesture: event.type, ...historyState()};
+  }
+  scroll.addEventListener("wheel", recordAction, {capture: true, passive: true});
+  older.addEventListener("click", recordAction, true);
   window.roomPressure = {
+    beginHistory: () => {lastAction = null;},
+    history: () => ({lastAction, current: historyState()}),
     start: () => {watch = true;},
     stop: () => {watch = false;},
     startPresenceSample: () => dead.clear(),
@@ -277,12 +293,18 @@ def _switch(page, room, *, first=False):
     return painted
 
 
-def _read_older(page, bridge, *, scroll):
+def _read_older(page, bridge, room, *, scroll):
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
+    previous = bridge.older_requests[room]
+    page.evaluate("window.roomPressure.beginHistory()")
     bridge.hold_older = True
     bridge.older_view = None
     try:
         with page.expect_request(
-            lambda req: "/api/room?" in req.url and "before=" in req.url
+            lambda req: "/api/room?" in req.url
+            and "before=" in req.url
+            and parse_qs(urlsplit(req.url).query).get("room") == [room]
         ) as capture:
             if scroll:
                 page.locator("#chat-scroll").hover()
@@ -296,6 +318,12 @@ def _read_older(page, bridge, *, scroll):
         )
         anchor = message_anchor(page)
         rows = _visible_ids(page)
+    except BrowserTimeout:
+        state = page.evaluate("window.roomPressure.history()")
+        raise AssertionError(
+            f"Older request timed out (scroll={scroll}, "
+            f"bridge={previous}->{bridge.older_requests[room]}, state={state})"
+        ) from None
     finally:
         bridge.hold_older = False
         if bridge.older_response is not None:
@@ -351,7 +379,7 @@ def _page_older(page, stack, bridge, room, samples, *, scroll=False):
         network_before = len(server_pages())
         console_before = bridge.older_requests[room]
         cursor, anchor, rows, view = _read_older(
-            page, bridge, scroll=scroll and attempt == 0
+            page, bridge, room, scroll=scroll and attempt == 0
         )
         assert view is not None
         original_cursor = original_cursor or cursor

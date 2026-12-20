@@ -2,15 +2,18 @@
 
 import asyncio
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import copy_context
+from datetime import UTC, datetime
 
 from teamup_core import Collaboration, CollaborationError, JournalError, Presence
 
 from . import _authority_inbox, _authority_rooms
+from ._authority_projection import RETRY_BASE_SECONDS
 from ._protocol import is_integer, is_secret, is_string, is_uuid
 from ._upstream import ERROR_MESSAGES, unavailable
-from .ipc import ClientError
+from .communication import ProviderError
+from .ipc import ClientError, refusal_reason
 
 
 def _require(condition):
@@ -24,13 +27,15 @@ def _flags(values, *keys):
     return {key: v is True or v == "true" for key, v in values.items()}
 
 
-def _error(code, member_auth=True):
+def _error(code, member_auth=True, reason=None):
     if member_auth and code in ("unauthorized", "session_expired", "session_revoked"):
         return ClientError(
             "not_registered", "This binding has not registered with TeamUp"
         )
     return ClientError(
-        code, ERROR_MESSAGES.get(code, "Local authority rejected the request")
+        code,
+        ERROR_MESSAGES.get(code, "Local authority rejected the request"),
+        reason=refusal_reason(reason),
     )
 
 
@@ -198,7 +203,7 @@ class LocalAuthorityUpstream:
             try:
                 core.require_public_rooms_only()
             except CollaborationError as exc:
-                raise _error(exc.code) from None
+                raise _error(exc.code, reason=exc.reason) from None
         self.public_rooms_only = not secure_private
         self.server_socket = None
         self._core = core
@@ -207,6 +212,60 @@ class LocalAuthorityUpstream:
         self._presence = Presence(core)
         self._closing = False
         self._active: set[asyncio.Future] = set()
+        self._reconcile_task: asyncio.Task | None = None
+        self._retry_interval: float | None = None
+        # Set once the startup reconciliation pass has finished, cancelled or not.
+        self.startup_complete = asyncio.Event()
+
+    async def start_reconciliation(
+        self, *, _test_retry_interval: float | None = None
+    ) -> None:
+        """Host-owned startup check and retry timer. Reconciliation-only.
+
+        `_test_retry_interval` is test-only. It replaces the backoff and any
+        provider delay, so no production caller may pass it.
+        """
+        if self._projection is None or self._reconcile_task is not None:
+            return
+        self._retry_interval = _test_retry_interval
+        self._reconcile_task = asyncio.create_task(self._reconcile_loop())
+
+    async def reconciliation_tick(self) -> dict | None:
+        """One reconciliation-only pass. It never posts and never waits for the lock."""
+        if self._projection is None or self._closing:
+            return None
+        if self._projection.status()["pending"] is None or self._projection.busy:
+            # Coalesce timer reads; a foreground request keeps its own pass.
+            return None
+        return await self._projection.flush(post=False)
+
+    def _retry_wait(self) -> float:
+        if self._retry_interval is not None:
+            return self._retry_interval
+        status = self._projection.status()
+        moment = status.get("next_retry_at")
+        if isinstance(moment, str):
+            try:
+                due = datetime.fromisoformat(moment)
+            except ValueError:
+                return RETRY_BASE_SECONDS
+            return max(0.5, (due - datetime.now(UTC)).total_seconds())
+        return RETRY_BASE_SECONDS
+
+    async def _reconcile_loop(self) -> None:
+        first = True
+        while not self._closing:
+            try:
+                await self.reconciliation_tick()
+            except asyncio.CancelledError:
+                raise
+            except (ProviderError, OSError, sqlite3.Error):
+                pass
+            finally:
+                if first:
+                    self.startup_complete.set()
+                    first = False
+            await asyncio.sleep(self._retry_wait() if self._projection else RETRY_BASE_SECONDS)
 
     def _finished(self, future):
         self._active.discard(future)
@@ -232,6 +291,12 @@ class LocalAuthorityUpstream:
     async def close(self) -> None:
         """Seal admission and retain the installation lock until all writers stop."""
         self._closing = True
+        task, self._reconcile_task = self._reconcile_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self.startup_complete.set()
         if not self._active:
             return
         pending = asyncio.gather(*self._active, return_exceptions=True)
@@ -316,7 +381,7 @@ class LocalAuthorityUpstream:
                 {} if body is None else body,
             )
         except CollaborationError as exc:
-            raise _error(exc.code, member_auth) from None
+            raise _error(exc.code, member_auth, exc.reason) from None
         except (JournalError, sqlite3.Error, OSError):
             raise unavailable() from None
         except (TypeError, ValueError, OverflowError):
@@ -330,6 +395,7 @@ class LocalAuthorityUpstream:
                 and body.get("room_id") == room
             ):
                 try:
+                    # The mapped send keeps posting authority; a timer never does.
                     await self._track(asyncio.create_task(self._projection.flush()))
                 except (OSError, sqlite3.Error):
                     # Local room mutation is durable. Recovery uses the projection cursor.
@@ -345,7 +411,7 @@ class LocalAuthorityUpstream:
         try:
             subscribe = await self._submit(self._core.inbox_changes, token)
         except CollaborationError as exc:
-            raise _error(exc.code) from None
+            raise _error(exc.code, reason=exc.reason) from None
         except (JournalError, sqlite3.Error, OSError):
             raise unavailable() from None
 

@@ -87,6 +87,8 @@ export function makeConsoleApi(mcp, { memberId }) {
   return async (method,url,readBody) => {
     const path=url.pathname;
     const params=url.searchParams;
+    // This MCP-only bridge has no private share operation. Do not query the catalog or read a secret.
+    if(path==='/api/room-share-tokens'||path.startsWith('/api/room-share-tokens/'))return unsupported;
     if(method==='GET'&&path==='/api/versions')return {client_version:'Windows · UI v0.2.1',server_version:null,server_state:'unknown'};
     if(method==='GET'&&['/api/retired','/api/maintenance-notice'].includes(path))return unsupported;
     const {rooms,members}=await catalog();

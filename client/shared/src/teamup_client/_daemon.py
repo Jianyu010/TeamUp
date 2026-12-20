@@ -34,8 +34,11 @@ def _request(payload):
     )
 
 
-def _error(code, message):
-    return {"error": {"code": code, "message": message}}
+def _error(code, message, reason=None):
+    error = {"code": code, "message": message}
+    if reason is not None:
+        error["reason"] = reason
+    return {"error": error}
 
 
 async def handle(reader, writer, coordinator):
@@ -54,7 +57,7 @@ async def handle(reader, writer, coordinator):
                     "result": await coordinator.execute(key, method, params, session)
                 }
         except ClientError as exc:
-            response = _error(exc.code, exc.message)
+            response = _error(exc.code, exc.message, exc.reason)
         except (ValueError, TimeoutError, RecursionError):
             response = _error("invalid_request", "Invalid IPC request")
         except sqlite3.Error:

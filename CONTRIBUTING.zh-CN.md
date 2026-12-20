@@ -2,7 +2,7 @@
 
 [English](CONTRIBUTING.md)
 
-欢迎提交复现步骤、文档修正、测试或代码。先在 [议题列表](https://github.com/Jianyu010/TeamUp/issues) 搜索相似问题，可从 `good first issue` 或 `help wanted` 开始。认领前请留言，避免重复开发。大型功能请先讨论范围，接口变更需先与提供方和调用方达成一致。
+欢迎提交复现步骤、文档修正、测试或代码。先在 [议题列表](https://github.com/Jianyu010/TeamUp/issues) 搜索相似问题，可从 `good first issue` 或 `help wanted` 开始。请用准备提交 PR 的 GitHub 账号评论 `/claim`，等 GitHub 将议题分配给你后再开始。如果不再继续，请评论 `/unclaim`，方便其他人接手。大型功能请先讨论范围，接口变更需先与提供方和调用方达成一致。
 
 阅读 [开发约定](AGENTS.md) 和 [开发协议](docs/protocols/README.md)。派生仓库，从最新的 main 创建分支。在仓库根目录使用 Python 3.12 和 uv 运行以下命令。
 

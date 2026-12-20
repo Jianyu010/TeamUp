@@ -1,6 +1,7 @@
 const get = id => document.getElementById(id);
 const messages = {
   not_sent: "Could not connect. Your message was not sent. Retry when the connection returns.",
+  unsupported_capability: "Multiple channels require verified public room support on every channel.",
   invalid_configuration: "Check the address, port and required fields.",
   invalid_name: "Enter a unique connection name.",
   host_verification_failed: "Verify the host key with your operator and add it to OpenSSH known hosts.",
@@ -46,12 +47,17 @@ async function request(op, body = {}) {
     if (response?.status === 401 || response?.status === 403) throw new Error("access_denied");
     throw new Error(op === "send" ? "outcome_unknown" : "unavailable");
   }
-  if (!response.ok || result.error) throw new Error(result.error || "unavailable");
+  if (!response.ok || result.error) {
+    const error = new Error(result.error || "unavailable");
+    if (/^[CG][A-Za-z0-9]*$/.test(result.channel)) error.channel = result.channel;
+    throw error;
+  }
   return result;
 }
 
 function report(error) {
-  return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
+  const reason = messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
+  return error.channel ? error.channel + " - " + reason : reason;
 }
 
 export function startSettings() {

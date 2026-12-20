@@ -16,6 +16,7 @@ from teamup_client.ipc import (
     call,
     invalid_authorization,
     profile_binding,
+    refusal_reason,
 )
 
 UUID = {"type": "string", "format": "uuid"}
@@ -214,11 +215,10 @@ TOOLS = [
     tool(
         "invite_to_room",
         "Create a durable named room invitation (valid for 24 hours) and notify the teammate. "
-        "Requires leader authority (the current acting leader). Set issue_token to true to "
-        "return a one-time invitation_token on initial creation only. Use a fresh "
-        "client_request_id and reuse it on retry.",
+        "Requires leader authority (the current acting leader). Use a fresh "
+        "client_request_id and reuse it on retry. Member-bound invitation tokens are retired; "
+        "use create_room_share for a one-use private-room token.",
         ROOM | {"member_id": UUID, "client_request_id": RETRY},
-        {"issue_token": {"type": "boolean", "default": False}},
     ),
     tool(
         "list_room_invitations",
@@ -266,7 +266,9 @@ TOOLS = [
         "handoff_room_leadership",
         "Transfer or defer room leadership using the current epoch. Choose requires both "
         "candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes "
-        "for a choice before TeamUp appoints a successor. Set leave to depart on transfer.",
+        "for a choice before TeamUp appoints a successor. Set leave to depart on transfer. "
+        "A conflict refusal carries a reason: stale_epoch, not_a_member, "
+        "successor_unavailable, defer_pending or deadline_expired.",
         LEADERSHIP | {
             "mode": {"type": "string", "enum": ["choose", "auto", "defer"]},
         },
@@ -777,6 +779,9 @@ def create_mcp(
             return content, result
         except ClientError as error:
             detail = error.message
+            reason = refusal_reason(error.reason)
+            if reason is not None:
+                detail += f" (reason: {reason})"
             if error.code == "member_retired" and session and session["kind"] == "antigravity":
                 if identity_source == "antigravity-per-call":
                     detail += (

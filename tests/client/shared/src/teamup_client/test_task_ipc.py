@@ -522,3 +522,85 @@ def test_assignment_metadata_passes_through_ipc():
         assert len(upstream.calls) == 1
 
     asyncio.run(scenario())
+
+
+def test_ipc_error_preserves_a_typed_reason():
+    from teamup_client._daemon import _error
+    from teamup_client._protocol import frame
+    from teamup_client.ipc import _decode
+
+    with pytest.raises(ClientError) as failure:
+        _decode(frame(_error("conflict", "Refused", "stale_epoch")))
+    assert (failure.value.code, failure.value.reason) == ("conflict", "stale_epoch")
+
+
+def test_http_error_preserves_a_typed_reason():
+    import httpx
+    from teamup_client._upstream import _status_error
+
+    response = httpx.Response(
+        409,
+        json={
+            "error": {
+                "code": "conflict",
+                "message": "The request conflicts with the existing state.",
+                "reason": "successor_unavailable",
+            }
+        },
+    )
+    error = _status_error(response, member_auth=True)
+    assert (error.code, error.reason) == ("conflict", "successor_unavailable")
+
+
+def test_unknown_reasons_are_dropped_not_echoed():
+    import httpx
+    from teamup_client._daemon import _error
+    from teamup_client._protocol import frame
+    from teamup_client._upstream import _send_status_error, _status_error
+    from teamup_client.ipc import _decode
+
+    for reason in ("made_up", "successor unavailable", "successor_unavailable!"):
+        response = httpx.Response(
+            409,
+            json={
+                "error": {
+                    "code": "conflict",
+                    "message": "The request conflicts with the existing state.",
+                    "reason": reason,
+                }
+            },
+        )
+        for parser in (_status_error, _send_status_error):
+            error = parser(response, member_auth=True)
+            assert (error.code, error.reason) == ("conflict", None)
+
+        with pytest.raises(ClientError) as failure:
+            _decode(frame(_error("conflict", "Refused", reason)))
+        assert (failure.value.code, failure.value.reason) == ("conflict", None)
+
+
+def test_room_command_error_keeps_an_allowed_reason():
+    import httpx
+    from teamup_client._upstream import _send_status_error
+
+    response = httpx.Response(
+        409,
+        json={
+            "error": {
+                "code": "conflict",
+                "message": "The request conflicts with the existing state.",
+                "reason": "stale_epoch",
+            }
+        },
+    )
+    error = _send_status_error(response, member_auth=True)
+    assert (error.code, error.reason) == ("conflict", "stale_epoch")
+
+
+def test_local_authority_error_keeps_an_allowed_reason():
+    from teamup_client._authority_upstream import _error
+
+    error = _error("conflict", reason="stale_epoch")
+    assert (error.code, error.reason) == ("conflict", "stale_epoch")
+    error = _error("conflict", reason="made_up")
+    assert (error.code, error.reason) == ("conflict", None)

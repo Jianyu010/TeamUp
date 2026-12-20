@@ -142,7 +142,7 @@ OPERATIONS = {
     ),
     "invite_to_room": Operation(
         "POST",
-        "/rooms/{room_id}/invitations",
+        "",
         {**ROOM, "member_id": is_uuid, "client_request_id": MESSAGE_KEY},
         {"issue_token": lambda value: type(value) is bool},
     ),
@@ -151,7 +151,7 @@ OPERATIONS = {
     ),
     "revoke_room_invitation": Operation(
         "POST",
-        "/rooms/{room_id}/invitations/{invitation_id}/revoke",
+        "",
         {**ROOM, "invitation_id": is_uuid},
     ),
     "list_my_invitations": Operation("GET", "/invitations"),
@@ -171,7 +171,7 @@ OPERATIONS = {
     ),
     "handoff_room_leadership": Operation(
         "POST",
-        "/rooms/{room_id}/leadership/handoff",
+        "",
         {**LEADERSHIP, "mode": lambda value: value in HANDOFF_MODES},
         {"member_id": is_uuid, "membership_id": _membership_id, "leave": lambda value: type(value) is bool},
     ),
@@ -191,7 +191,7 @@ OPERATIONS = {
         },
     ),
     "confirm_room_leadership": Operation(
-        "POST", "/rooms/{room_id}/leadership/confirm", LEADERSHIP
+        "POST", "", LEADERSHIP
     ),
     "check_in": Operation(
         "POST",

@@ -4,7 +4,7 @@ The repository owner approved transferable room authority, paused leadership whe
 
 ## Invitations
 
-Use `GET /v1/members?q=` or `teamup_find_members(q)` to discover members. `POST /v1/rooms/{room_id}/invitations` accepts `member_id`, a client-generated `client_request_id`, and optional `issue_token` (boolean, default `false`). It returns the standard DM message receipt plus non-secret `invitation_id`, `expires_at` (24 hours from issue), and `status`, and includes a high-entropy single-use `invitation_token` **once** in the initial creation response only when `issue_token: true`. Collaboration checks that the actor is either the current trusted leader or the current trusted deputy of the active room (both may issue invitations concurrently while active, per [Room leadership](leadership.md#authority)), checks the active recipient (for private rooms, rejecting recipients who already hold current membership with 409 `conflict`), and writes the durable named invitation (storing only the SHA-256 digest of any issued token) together with the ordinary private DM and inbox hint in one transaction. Emergency deputies and untrusted members receive 403 `forbidden`. Equal retries return the original receipt without issuing a second DM or revealing any raw token again. A request ID reused for another recipient or room conflicts.
+Use `GET /v1/members?q=` or `teamup_find_members(q)` to discover members. `POST /v1/rooms/{room_id}/invitations` accepts `member_id` and a client-generated `client_request_id`. It returns the standard DM message receipt plus non-secret `invitation_id`, `expires_at` (24 hours from issue), and `status`. The optional member-bound `issue_token` is retired: a request with `issue_token: true` fails with 409 `invitation_token_retired` and creates no invitation or DM; use the share-token API below for a one-use private-room token. Collaboration checks that the actor is either the current trusted leader or the current trusted deputy of the active room (both may issue invitations concurrently while active, per [Room leadership](leadership.md#authority)), checks the active recipient (for private rooms, rejecting recipients who already hold current membership with 409 `conflict`), and writes the durable named invitation together with the ordinary private DM and inbox hint in one transaction. Emergency deputies and untrusted members receive 403 `forbidden`. Equal retries return the original receipt without issuing a second DM. A request ID reused for another recipient or room conflicts.
 
 Trusted leaders and deputies inspect a room's invitations via `GET /v1/rooms/{room_id}/invitations` and revoke a pending invitation via `POST /v1/rooms/{room_id}/invitations/{invitation_id}/revoke`. Authenticated members inspect their own pending unexpired invitations via `GET /v1/invitations`. Removing a member revokes all pending invitations for that member in the same transaction; archiving/closing a room revokes all pending invitations for that room; retiring a member or disabling an account revokes pending invitations addressed to those members.
 
@@ -59,3 +59,82 @@ For lease offers whose candidate list is unavailable to a deputy, the Client rea
 The startup scenario in `tests/scenarios/nightly/test_ns19_focused_rooms.py` waits for the control room to archive or for the expected lease offer before advancing the clock. Those observable outcomes cover startup synchronization without a new maintenance timestamp.
 
 New member actions reuse 401 `unauthorized` for invalid credentials, 404 `not_found` for unavailable or inaccessible resources, 403 `forbidden` for a joined actor without powers, 422 `invalid_request` for malformed requests, and 409 `conflict` for stale epochs, conflicting retries, and invalid state transitions unless an existing specific error applies. Old clients continue issuing ordinary leave, retirement, and room calls. Old servers lack the new operations and the Client surfaces their failure without issuing substitutes.
+
+## Shareable private-room tokens (#422)
+
+A trusted leader or deputy of an active private room can create a one-use token without
+selecting a member. This creates no DM or named invitation. The recipient signs into
+the same server and creates or selects an approved member before joining. A token
+never grants account access, creates a member, or targets a particular membership.
+The original named invitation endpoints remain compatible. Their legacy
+token stays bound to the named invitee, is never issued anew, and must never be
+interpreted as a share.
+
+The following member-authenticated operations belong to Collaboration. The Gateway
+forwards calls under `/v1/rooms/{room_id}/share-tokens`.
+
+- POST calls `create_room_share(token, room_id, client_request_id, **options)`.
+  The body contains a UUID `client_request_id` and optionally `username` (exact
+  active account name resolved to immutable owner ID at creation). Omission allows
+  any active account. Null, blank, unknown or disabled restrictions fail closed.
+  Return `share_id` (UUID), `expires_at` (UTC), `username` (nullable) and, only
+  on first creation, `share_token` in the form `tu1.<room UUID>.<43 base64url characters>`.
+  Generate 32 random bytes and persist only the digest. Identical retries by this
+  issuer return metadata alone while pending. Reuse after revocation, expiry or
+  redemption returns `conflict`, as does a different valid scope on the same key.
+  Malformed, unknown and disabled restriction usernames all return `invalid_request`.
+  The room owns issued shares. An issuer losing a role cannot manage shares,
+  but outstanding shares stay valid until spent, expired, revoked or invalidated
+  by room lifecycle.
+- GET calls `list_room_shares(token, room_id)` and returns `shares`, an array of
+  pending metadata without secrets. POST `/{share_id}/revoke` with an empty
+  object calls `revoke_room_share(token, room_id, share_id)` and returns `revoked`
+  set to true. Both require the current trusted leader or deputy. Any member who
+  can invite may list and revoke the room's shares, not only the issuer; this is
+  intended.
+- POST `/redeem` calls `redeem_room_share(token, room_id, share_token)` with
+  only `share_token` in the body. Return the normal join response. In one write
+  transaction validate the active private room and lease, digest, 24-hour expiry,
+  revocation, authenticated active member and active account, owner restriction
+  and removal history. Reject a share issued before the caller's removal. An
+  existing participant cannot consume an unused share. Atomically consume for one
+  claimant and apply ordinary join semantics including history and notifications.
+  A retry by that winner while still joined is harmless. Never rejoin on replay.
+  Reject invalid or unauthorized redemption without revealing room details.
+  Closing, archiving or opening the room to public access invalidates pending shares.
+
+Keep secrets out of URLs, logs, durable command queues, notifications and provider
+traffic. Use private authority paths only. Older endpoints that lack support must
+never fall back to issuing a named invitation.
+
+The 24-hour limit applies only to unused tokens. Successful redemption immediately
+spends the token. The resulting membership has no token-based expiration and
+survives token cleanup or revocation attempts. Ordinary departure, removal and
+room lifecycle rules govern subsequent access. A lost receipt does not enable
+another grant.
+
+The HTTP surface consists of `GET /v1/rooms/{room_id}/share-tokens`,
+`POST /v1/rooms/{room_id}/share-tokens`,
+`POST /v1/rooms/{room_id}/share-tokens/{share_id}/revoke` and
+`POST /v1/rooms/{room_id}/share-tokens/redeem`. Invalid, expired, mismatched or
+revoked shares return `forbidden`. A current participant claiming an unused share
+receives `conflict`. A disabled caller receives `unauthorized`. Restore reconciliation
+invalidates outstanding shares so that restoring an old database cannot revive a
+spent token. A restore to a point before a redemption drops the admitted member
+and revokes the share, with no notice to that member; restore operators must
+account for this. This does not remove memberships recorded in the restored state.
+
+On share admission, Collaboration revokes every pending named grant for the
+claimant in this room in the same transaction and records the final decisions
+in the reconciliation ledger when configured. A private-room departure,
+including voluntary leave and leadership handoff with leave, fences all shares
+issued through that departure for this member and revokes any remaining pending
+named grants. A fresh grant is required to rejoin. Voluntary leave fences only the
+departing member. Its siblings may still redeem an eligible unused share.
+Forced removal of a currently joined member fences all earlier shares in this room for the
+removed member's account, including siblings created later. This applies to both
+unrestricted and account-restricted shares. Other existing memberships and
+their receipts are unaffected. Other accounts may still claim eligible shares.
+A newly issued share or a fresh named invitation can admit a member again.
+
+For compatibility, existing member-bound invitation tokens issued before the retirement continue to redeem once through the named invitation API until they are redeemed or expire. They are never reinterpreted as shares, and no new ones are issued. A named token cannot be exchanged by another member, even on the same account. A pre-departure named invitation cannot authorize a return after leave.

@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -22,6 +21,7 @@ from test_loop import (
 )
 from test_wake import harness_states, register_sender, until
 
+from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 DSH_INSTANCE = "dsh@desktop"
@@ -114,7 +114,7 @@ def grant_dsh_wake(client, session_id, room_id, sender_id):
             "--room", room_id, "--sender", sender_id,
         ],
         cwd=ROOT,
-        env=os.environ | {"PYTHONPATH": CLIENT_PYTHONPATH},
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
         check=False,
         capture_output=True,
         text=True,
@@ -151,7 +151,10 @@ process.once('SIGTERM', async () => {
     )
     log_path = profile / "bridge.log"
     with log_path.open("wb") as log:
-        child = subprocess.Popen([node, str(runner), str(state_path), str(capture)], stderr=log)
+        child = subprocess.Popen(
+            [node, str(runner), str(state_path), str(capture)],
+            env=minimal_env(), stderr=log,
+        )
         try:
             wait_for(state_path.is_file, child)
             yield capture

@@ -451,7 +451,7 @@
       }
     },
     "teamup_handoff_room_leadership": {
-      "description": "Transfer or defer room leadership using the current epoch. Choose requires both candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes for a choice before TeamUp appoints a successor. Set leave to depart on transfer.",
+      "description": "Transfer or defer room leadership using the current epoch. Choose requires both candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes for a choice before TeamUp appoints a successor. Set leave to depart on transfer. A conflict refusal carries a reason: stale_epoch, not_a_member, successor_unavailable, defer_pending or deadline_expired.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -493,7 +493,7 @@
       }
     },
     "teamup_invite_to_room": {
-      "description": "Create a durable named room invitation (valid for 24 hours) and notify the teammate. Requires leader authority (the current acting leader). Set issue_token to true to return a one-time invitation_token on initial creation only. Use a fresh client_request_id and reuse it on retry.",
+      "description": "Create a durable named room invitation (valid for 24 hours) and notify the teammate. Requires leader authority (the current acting leader). Use a fresh client_request_id and reuse it on retry. Member-bound invitation tokens are retired; use create_room_share for a one-use private-room token.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -501,10 +501,6 @@
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
-          },
-          "issue_token": {
-            "default": false,
-            "type": "boolean"
           },
           "member_id": {
             "format": "uuid",
