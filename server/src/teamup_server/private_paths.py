@@ -360,6 +360,23 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(handle)
 
+    def private_identity(path: str | Path) -> tuple[int, int]:
+        target = Path(path)
+        flags = _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
+        handle = _kernel32.CreateFileW(
+            str(target), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+            flags, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            raise PrivatePathError("private_path_type")
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                raise PrivatePathError("private_path_acl_unavailable")
+            return (info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow)
+        finally:
+            _kernel32.CloseHandle(handle)
+
     def _create_private_directory(path: Path) -> None:
         _windows_ancestry(path)
         sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
@@ -404,6 +421,10 @@ if sys.platform == "win32":
             target.rmdir()
 
 else:
+    def private_identity(path: str | Path) -> tuple[int, int]:
+        info = os.lstat(path)
+        return (info.st_dev, info.st_ino)
+
     def require_private(path: str | Path, *, directory: bool = True) -> Path:
         target = Path(path)
         _posix_private(target, directory=directory)

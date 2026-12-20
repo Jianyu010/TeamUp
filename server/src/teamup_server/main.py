@@ -28,6 +28,7 @@ from .presence import Presence
 from .private_paths import (
     PrivatePathError,
     create_private_directory,
+    private_identity,
     require_private,
     require_windows_private,
     verify_private_tree,
@@ -169,13 +170,15 @@ def _enrollment_keys() -> dict[str, str]:
 
 
 
-def _require_windows_database(db: Path, archive: Path | None = None) -> None:
+def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
+    identities: dict[str, tuple[int, int]] = {}
     if sys.platform != "win32":
-        return
+        return identities
     try:
         require_windows_private(db.resolve().parent)
         if db.exists():
             require_windows_private(db, directory=False)
+            identities["db"] = private_identity(db)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db) + suffix)
             if sidecar.exists():
@@ -187,6 +190,7 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> None:
                 create_private_directory(archive)
     except PrivatePathError as exc:
         raise ValueError(exc.category) from None
+    return identities
 
 
 def main() -> None:
@@ -337,7 +341,7 @@ def main() -> None:
     if not _loopback(host) and not args.tls_cert:
         parser.error("Non-loopback listeners require TLS")
     try:
-        _require_windows_database(args.db, args.private_archive_dir)
+        identities = _require_windows_database(args.db, args.private_archive_dir)
         gateway = _compose(
             args.db,
             _enrollment_keys(),
@@ -356,6 +360,8 @@ def main() -> None:
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
         )
+        if identities.get("db") is not None and private_identity(args.db) != identities["db"]:
+            raise ValueError("private_path_identity_changed")
     except ValueError as exc:
         parser.error(str(exc))
     config = uvicorn.Config(
