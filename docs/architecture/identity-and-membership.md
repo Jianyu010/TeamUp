@@ -226,6 +226,13 @@ newer than the anchor are always covered. History immutability remains a
 provider requirement, and this bound covers an admin violation, not a
 supported workflow.
 
+During that window a running replica that missed the late row can accept an
+operation that a cold replica, which read it at bootstrap, rejects. Each
+replica reports its own local result, so they can report success for
+different operations. A full check that finds the prefix mismatch marks the
+room `diverged` (`history_lost`); it does not retract a receipt already
+reported, and the room must be recreated. There is no in-place repair.
+
 A full walk still runs at bootstrap, on every reopen, after the interval, on
 any anchor or overlap mismatch or gap, and when a pending operation's absence
 must be proven at a position older than the window. While a full check is

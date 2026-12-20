@@ -155,6 +155,18 @@ the last one, and a room with no commands runs no periodic check. Rows newer
 than the anchor are always covered. History immutability remains a provider
 requirement; this bound covers an admin violation, not a supported workflow.
 
+While that window is open, replicas can disagree. A running replica that
+missed a late row can accept an operation that a cold replica, which read the
+row at bootstrap, rejects; each replica reports its own local result, so both
+can report success for different operations. The channel order remains the
+authority, but the submitting replica's receipt is only its local fold of
+that order. A full check that finds the prefix mismatch marks the room
+`diverged` (`history_lost`). It does not retract or rewrite a receipt already
+reported. Commands reported successful before divergence are not
+authoritative, and the room must be recreated; there is no in-place repair.
+This is why a full check is periodic and why history immutability is a
+provider requirement.
+
 **Absence proof.** When an operation is reserved, record the backend position
 of its actor's `prev` row, or 0 for its first operation. A walk proves
 absence only if its oldest fetched position is at or before that recorded
@@ -179,7 +191,10 @@ full walk. A missing anchor or digest mismatch triggers exactly one full walk;
 a prefix still not reproduced diverges. A late row older than the overlap is
 invisible until the full check, after which the digest matches. An edit or
 deletion inside the overlap is detected; outside it, only at the full check.
-A pending operation whose `prev` is older than the window forces a full walk
+A late row before the overlap lets a running replica accept an operation a
+cold replica rejects; the full check diverges and no reported receipt is
+retracted. A pending operation whose `prev` is older than the window forces a
+full walk
 and still yields one receipt. Replicas using different overlap windows reach
 the same digest after a full check. Reopen runs the full check; a crash before
 commit reuses the anchor and receipts. A fake adapter counts 100, 1000 and
