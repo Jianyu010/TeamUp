@@ -139,6 +139,12 @@ if sys.platform == "win32":
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_void_p),
     ]
+    _advapi32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
     _advapi32.GetSecurityDescriptorDacl.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
@@ -268,88 +274,91 @@ if sys.platform == "win32":
             parent = parent.parent
 
     def _windows_private(path: Path, *, directory: bool) -> None:
-        attributes = _kernel32.GetFileAttributesW(str(path))
-        if attributes == 0xFFFFFFFF:
+        flags = _FILE_FLAG_OPEN_REPARSE_POINT
+        if directory:
+            flags |= _FILE_FLAG_BACKUP_SEMANTICS
+        handle = _kernel32.CreateFileW(
+            str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+            flags, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
             raise PrivatePathError("private_path_type")
-        if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-            raise PrivatePathError("private_path_reparse")
-        if bool(attributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
-            raise PrivatePathError("private_path_type")
-        if not directory:
-            handle = _kernel32.CreateFileW(
-                str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
-                _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                raise PrivatePathError("private_path_acl_unavailable")
+            if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PrivatePathError("private_path_reparse")
+            if bool(info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
+                raise PrivatePathError("private_path_type")
+            if not directory and info.nNumberOfLinks != 1:
+                raise PrivatePathError("private_path_acl_unsafe")
+            owner = ctypes.c_void_p()
+            dacl = ctypes.c_void_p()
+            descriptor = ctypes.c_void_p()
+            status = _advapi32.GetSecurityInfo(
+                handle, _SE_FILE_OBJECT,
+                _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+                ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                ctypes.byref(descriptor),
             )
-            if handle == _INVALID_HANDLE_VALUE:
+            if status != 0 or not owner or not dacl or not descriptor:
+                if descriptor:
+                    _kernel32.LocalFree(descriptor)
                 raise PrivatePathError("private_path_acl_unavailable")
             try:
-                info = _BY_HANDLE_FILE_INFORMATION()
-                if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                owner_string = _sid_string(owner)
+                if owner_string != _current_sid_string():
+                    raise PrivatePathError("private_path_owner_mismatch")
+                control = wintypes.WORD()
+                revision = wintypes.DWORD()
+                if not _advapi32.GetSecurityDescriptorControl(
+                    descriptor, ctypes.byref(control), ctypes.byref(revision)
+                ):
                     raise PrivatePathError("private_path_acl_unavailable")
-                if info.nNumberOfLinks != 1:
+                if directory and not control.value & _SE_DACL_PROTECTED:
                     raise PrivatePathError("private_path_acl_unsafe")
+                present = wintypes.BOOL()
+                defaulted = wintypes.BOOL()
+                acl = ctypes.c_void_p()
+                if not _advapi32.GetSecurityDescriptorDacl(
+                    descriptor, ctypes.byref(present), ctypes.byref(acl),
+                    ctypes.byref(defaulted),
+                ) or not present.value or not acl:
+                    raise PrivatePathError("private_path_acl_unsafe")
+                acl_info = _ACL_SIZE_INFORMATION()
+                if not _advapi32.GetAclInformation(
+                    acl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
+                ):
+                    raise PrivatePathError("private_path_acl_unavailable")
+                if acl_info.AceCount == 0:
+                    raise PrivatePathError("private_path_acl_unsafe")
+                for index in range(acl_info.AceCount):
+                    ace = ctypes.c_void_p()
+                    if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
+                        raise PrivatePathError("private_path_acl_unavailable")
+                    header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
+                    if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
+                        raise PrivatePathError("private_path_acl_unsafe")
+                    allowed = ctypes.cast(
+                        ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
+                    ).contents
+                    sid = ctypes.c_void_p(
+                        ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
+                    )
+                    if _sid_string(sid) != owner_string:
+                        raise PrivatePathError("private_path_acl_unsafe")
+                    if allowed.Mask != _FILE_ALL_ACCESS:
+                        raise PrivatePathError("private_path_acl_unsafe")
+                    if directory and (
+                        header.AceFlags
+                        & (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE)
+                    ) != (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE):
+                        raise PrivatePathError("private_path_acl_unsafe")
             finally:
-                _kernel32.CloseHandle(handle)
-        owner = ctypes.c_void_p()
-        dacl = ctypes.c_void_p()
-        descriptor = ctypes.c_void_p()
-        status = _advapi32.GetNamedSecurityInfoW(
-            str(path), _SE_FILE_OBJECT,
-            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
-            ctypes.byref(owner), None, ctypes.byref(dacl), None,
-            ctypes.byref(descriptor),
-        )
-        if status != 0 or not owner or not dacl or not descriptor:
-            if descriptor:
                 _kernel32.LocalFree(descriptor)
-            raise PrivatePathError("private_path_acl_unavailable")
-        try:
-            owner_string = _sid_string(owner)
-            if owner_string != _current_sid_string():
-                raise PrivatePathError("private_path_owner_mismatch")
-            control = wintypes.WORD()
-            revision = wintypes.DWORD()
-            if not _advapi32.GetSecurityDescriptorControl(
-                descriptor, ctypes.byref(control), ctypes.byref(revision)
-            ):
-                raise PrivatePathError("private_path_acl_unavailable")
-            if directory and not control.value & _SE_DACL_PROTECTED:
-                raise PrivatePathError("private_path_acl_unsafe")
-            present = wintypes.BOOL()
-            defaulted = wintypes.BOOL()
-            acl = ctypes.c_void_p()
-            if not _advapi32.GetSecurityDescriptorDacl(
-                descriptor, ctypes.byref(present), ctypes.byref(acl), ctypes.byref(defaulted)
-            ) or not present.value or not acl:
-                raise PrivatePathError("private_path_acl_unsafe")
-            info = _ACL_SIZE_INFORMATION()
-            if not _advapi32.GetAclInformation(
-                acl, ctypes.byref(info), ctypes.sizeof(info), 2
-            ):
-                raise PrivatePathError("private_path_acl_unavailable")
-            if info.AceCount == 0:
-                raise PrivatePathError("private_path_acl_unsafe")
-            for index in range(info.AceCount):
-                ace = ctypes.c_void_p()
-                if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
-                    raise PrivatePathError("private_path_acl_unavailable")
-                header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
-                if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                allowed = ctypes.cast(ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
-                sid = ctypes.c_void_p(
-                    ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
-                )
-                if _sid_string(sid) != owner_string:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                if allowed.Mask != _FILE_ALL_ACCESS:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                if directory and (
-                    header.AceFlags & (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE)
-                ) != (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE):
-                    raise PrivatePathError("private_path_acl_unsafe")
         finally:
-            _kernel32.LocalFree(descriptor)
+            _kernel32.CloseHandle(handle)
 
     def _create_private_directory(path: Path) -> None:
         sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
