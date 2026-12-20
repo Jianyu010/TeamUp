@@ -918,7 +918,11 @@ def matrix(monkeypatch, capsys):
             data = {"ok": True, "ts": ts, "channel": "CMATRIX"}
         else:
             assert api == "conversations.history"
-            data = {"ok": True, "messages": state.rows, "has_more": False}
+            data = {
+                "ok": True,
+                "messages": state.rows,
+                "has_more": getattr(state, "more", False),
+            }
         return httpx.Response(
             status, json=data, headers=headers, request=httpx.Request(method, url)
         )
@@ -966,9 +970,9 @@ def test_matrix_stops_at_first_limit(matrix, fault):
 
 
 def test_matrix_denies_wrong_profile_missing_scope_and_no_opt_in(matrix, monkeypatch):
-    matrix.run("send", 1, profile=2, ok=False)
+    assert matrix.run("send", 1, profile=2, ok=False)["reason"] == "wrong_profile"
     matrix.missing_scope = True
-    matrix.run("send", 1, ok=False)
+    assert matrix.run("send", 1, ok=False)["reason"] == "missing_or_unknown_scopes"
     assert not matrix.rows
     monkeypatch.delenv("TEAMUP_LIVE")
     matrix.calls.clear()
@@ -986,4 +990,42 @@ def test_matrix_requires_all_markers_and_real_author(matrix, fault):
         matrix.rows.insert(0, dict(matrix.rows[0], ts="5.000001"))
     else:
         matrix.rows[2]["bot_id"] = matrix.rows[1]["bot_id"]
-    matrix.run("verify", 3, ok=False)
+    reason = {
+        "missing": "missing_marker",
+        "duplicate": "duplicate_marker",
+        "spoof": "wrong_author",
+    }
+    assert matrix.run("verify", 3, ok=False)["reason"] == reason[fault]
+
+
+@pytest.mark.parametrize("phase", ["check", "send", "verify"])
+def test_matrix_refuses_non_test_history_on_first_page(matrix, phase):
+    matrix.rows.append(
+        {"ts": "1.000001", "type": "message", "text": "private sentinel"}
+    )
+    matrix.more = True
+    matrix.calls.clear()
+    result = matrix.run(phase, 1, ok=False)
+    assert result["reason"] == "unexpected_channel_content"
+    assert "private sentinel" not in json.dumps(result)
+    assert result["rejected_rows"] == 1
+    assert matrix.calls == ["auth.test", "conversations.history"]
+
+
+@pytest.mark.parametrize("spoof_only", [True, False])
+def test_matrix_no_repeat_post(matrix, spoof_only):
+    matrix.run("send", 1)
+    if spoof_only:
+        matrix.rows.pop()
+    matrix.calls.clear()
+    assert matrix.run("send", 1, ok=False)["reason"] == "already_sent"
+    assert "chat.postMessage" not in matrix.calls
+
+
+def test_matrix_allows_setup_events_and_rejects_duplicate_roster(matrix, monkeypatch):
+    matrix.rows.append({"ts": "1.000001", "type": "message", "subtype": "group_join"})
+    check = matrix.run("check", 1)
+    monkeypatch.setenv("TEAMUP_LIVE_ROSTER", ",".join([check["fingerprint"]] * 2))
+    matrix.calls.clear()
+    assert matrix.run("send", 1, ok=False)["reason"] == "invalid_roster"
+    assert not matrix.calls
