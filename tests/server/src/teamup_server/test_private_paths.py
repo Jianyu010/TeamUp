@@ -203,7 +203,7 @@ def test_archive_directory_is_created_privately(tmp_path):
     private = create_private_directory(tmp_path / "private")
     (private / ".teamup-first-setup").touch()
     archive = private / "archive"
-    _require_windows_database(private / "teamup.sqlite3", archive)
+    _require_windows_database(private / "teamup.sqlite3", archive, allow_create=True)
     assert require_private(archive) == archive
 
 
@@ -237,7 +237,7 @@ def test_provision_and_verify_commands(tmp_path):
         text=True,
     )
     assert occupied.returncode != 0
-    assert "private_path_not_empty" in occupied.stderr
+    assert "private_path_exists" in occupied.stderr
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
@@ -419,7 +419,7 @@ def test_first_setup_marker_is_consumed_once(tmp_path):
         env=minimal_env(),
     )
     assert (target / ".teamup-first-setup").exists()
-    _require_windows_database(target / "teamup.sqlite3")
+    _require_windows_database(target / "teamup.sqlite3", allow_create=True)
     assert not (target / ".teamup-first-setup").exists()
     with pytest.raises(ValueError) as failure:
         _require_windows_database(target / "teamup.sqlite3")

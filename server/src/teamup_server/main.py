@@ -5,11 +5,13 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
+from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI
@@ -30,7 +32,6 @@ from .private_paths import (
     WindowsStorageGuard,
     create_private_directory,
     private_identity,
-    require_private,
     require_windows_private,
     verify_private_tree,
 )
@@ -132,7 +133,8 @@ def _compose(
                 async with gateway_lifespan(app):
                     yield
         finally:
-            collaboration.close()
+            if not collaboration.close(timeout=30):
+                raise SystemExit(5)
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
@@ -176,17 +178,25 @@ def _enrollment_keys() -> dict[str, str]:
 
 
 
-def _consume_marker(root: Path) -> None:
+def _consume_marker(root: Path) -> bool:
     marker = root / _MARKER
-    if not marker.exists():
-        return
+    claim = root / f"{_MARKER}.claim-{uuid4().hex}"
     try:
-        marker.unlink()
+        marker.rename(claim)
+    except FileNotFoundError:
+        return False
     except OSError:
         raise ValueError("private_path_marker") from None
+    try:
+        claim.unlink()
+    except OSError:
+        raise ValueError("private_path_marker") from None
+    return True
 
 
-def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
+def _require_windows_database(
+    db: Path, archive: Path | None = None, *, allow_create: bool = False
+) -> dict:
     identities: dict[str, tuple[int, int]] = {}
     if sys.platform != "win32":
         return identities
@@ -196,16 +206,26 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
             require_windows_private(db, directory=False)
             if db.stat().st_size == 0:
                 raise ValueError("private_path_database_uninitialized")
-            wal = Path(str(db) + "-wal")
-            if wal.exists() and wal.stat().st_size:
-                raise ValueError("database_uninitialized_with_wal")
             _consume_marker(db.parent)
+            try:
+                with sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True) as check:
+                    names = {
+                        row[0]
+                        for row in check.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+            except sqlite3.Error:
+                raise ValueError("private_path_database_uninitialized") from None
+            if not {"rooms", "members"} <= names:
+                wal = Path(str(db) + "-wal")
+                if wal.exists() and wal.stat().st_size:
+                    raise ValueError("database_uninitialized_with_wal")
+                raise ValueError("private_path_database_uninitialized")
             identities["db"] = private_identity(db)
         else:
-            marker = db.parent / _MARKER
-            if not marker.exists():
+            if not allow_create or not _consume_marker(db.parent):
                 raise ValueError("private_path_marker_missing")
-            _consume_marker(db.parent)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db) + suffix)
             if sidecar.exists():
@@ -243,11 +263,8 @@ def main() -> None:
         try:
             if command == "provision":
                 if args.path.exists():
-                    require_private(args.path)
-                    if any(args.path.iterdir()):
-                        parser.error("private_path_not_empty")
-                else:
-                    create_private_directory(args.path)
+                    parser.error("private_path_exists")
+                create_private_directory(args.path)
                 if not args.for_migration:
                     marker = args.path / _MARKER
                     if marker.exists():
@@ -324,7 +341,9 @@ def main() -> None:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
         try:
-            identities = _require_windows_database(args.db)
+            identities = _require_windows_database(
+                args.db, allow_create=args.command == "create"
+            )
             core = Collaboration(
                 args.db, {},
                 storage_guard=WindowsStorageGuard() if sys.platform == "win32" else None,
@@ -409,7 +428,9 @@ def main() -> None:
     if not _loopback(host) and not args.tls_cert:
         parser.error("Non-loopback listeners require TLS")
     try:
-        identities = _require_windows_database(args.db, args.private_archive_dir)
+        identities = _require_windows_database(
+            args.db, args.private_archive_dir, allow_create=True
+        )
         gateway = _compose(
             args.db,
             _enrollment_keys(),

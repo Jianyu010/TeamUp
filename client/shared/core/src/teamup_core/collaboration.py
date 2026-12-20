@@ -2340,6 +2340,7 @@ class Collaboration:
         self._storage = None
         self._storage_closed = False
         self._storage_state = "unguarded"
+        self._storage_drain_timed_out = False
         self._storage_active = 0
         self._storage_condition = Condition(Lock())
         if storage_guard is not None:
@@ -3443,6 +3444,8 @@ class Collaboration:
         A timeout is terminal: the guard stays held and new operations remain
         refused until process exit.
         """
+        if self._storage_drain_timed_out:
+            return False
         deadline = None if timeout is None else monotonic() + timeout
         if deadline is None:
             self._storage_condition.acquire()
@@ -3451,6 +3454,7 @@ class Collaboration:
                 timeout=max(0.0, deadline - monotonic())
             ):
                 self._storage_state = "drain_timeout"
+                self._storage_drain_timed_out = True
                 return False
         try:
             if self._storage_state in ("closed", "unguarded"):
@@ -3466,8 +3470,11 @@ class Collaboration:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         self._storage_state = "drain_timeout"
+                        self._storage_drain_timed_out = True
                         return False
                     self._storage_condition.wait(remaining)
+            if self._storage_drain_timed_out:
+                return False
             storage, self._storage = self._storage, None
             self._storage_state = "closed"
             self._storage_closed = True
