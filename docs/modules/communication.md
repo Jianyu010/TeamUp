@@ -65,6 +65,9 @@ user, team, thread and edit evidence on `Change` independently of the
 ordinary group's existing bot author. Ignore thread replies and check edits
 before decoding. Adapter capability evidence cannot come from message text
 or user settings. No new scopes or settings are required for the simulation.
+The adapter must know `single_workspace` before authorization. If it needs
+an API call to establish that fact, revise the initial mode check before
+enabling fold writes. Otherwise a fresh profile stays in group mode.
 
 Send one raw top-level `teamup-op v1` envelope via the bound provider.
 Never wrap, truncate or split it. Validate the intent and size before POST.

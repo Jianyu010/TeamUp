@@ -96,7 +96,9 @@ keeps it frozen even after a subsequent definite refusal.
 
 Never resend automatically. After an explicit retry, allow the identical
 wire only when a complete walk **started** at least `settle` after the
-last attempt and still shows absence. A shared walk started earlier cannot
+last attempt ended and still shows absence. While a POST is in flight, the
+operation cannot be resent. Completion, failure or cancellation starts
+the monotonic wait. A shared walk started earlier cannot
 authorize a retry. Restart the monotonic wait on reopen for
 any outstanding attempt. A visible non-final match prevents reposting.
 Finalization clears pending by member and operation ID even if a rebuild
