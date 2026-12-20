@@ -68,6 +68,10 @@ jobs:
         run: python -m pip install uv==0.11.14
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
       - name: Prepare Chromium for the browser scenarios
         timeout-minutes: 5
         continue-on-error: true # the browser cases report setup failure with their own IDs
@@ -152,6 +156,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
       - name: Prepare the isolated Server and browser test environment
         run: |
           set -euo pipefail
