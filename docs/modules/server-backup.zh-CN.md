@@ -6,62 +6,36 @@
 
 ## Windows 主机（#492）
 
-状态：契约提案；代码、Windows 启动拒绝和 Windows migration 单元会在同一次变更中落地。在此之前，上面的提示仍然准确。
+状态：契约提案；达成一致前不写代码。权威隐私策略见
+[Windows Server 存储隐私](../architecture/windows-server-storage-proposal.md)。
+本节只说明备份、恢复和迁移如何遵循该策略。
 
-Windows 主机以拥有数据目录的服务账户运行 `teamup-server` 和快照/恢复工具。POSIX 的所有者与权限位检查保持原样；Windows 使用等价的 ACL 规则：
+- **先支持单人安装。** 单个用户在自己的电脑上同时运行 Server 和 Client。
+  由登录用户拥有一个全新的私有目录，并以非提升权限执行设置。不要以提升权限运行：
+  新文件可能归 `Administrators` 所有而被拒绝。服务账户配置在具备“提升权限 + 第二账户”
+  实测证据前暂缓，本文不将其列为受支持路径。
+- **仅所有者可访问。** 只允许所有者 SID 访问；拒绝 `SYSTEM`、`Administrators`、
+  `Users` 及其他任何 trustee，包括继承和仅继承的授权。DACL 缺失、为 null 或不可读、
+  重解析点、额外硬链接和不支持的文件系统都按失败关闭处理。Server 在打开 SQLite 前验证，
+  且绝不静默修复。
+- **私有创建。** 每个私有根、暂存目录、SQLite sidecar 和归档都必须以批准的私有描述符创建；
+  事后 chmod 或重写 ACL 不够。Windows 上 Python 的 `os.mkdir(mode=0o700)` 会授予
+  `Administrators` 和 `OWNER RIGHTS`，因此实现必须用显式描述符创建。测试 fixture 同样适用。
+- **所有打开数据库的命令。** `teamup-server`、`accounts`、`rotate-sync-generation` 和
+  `reconcile-restore` 在打开 SQLite 前验证目录、数据库、sidecar 和私有归档。拒绝时使用稳定
+  错误类别，不打印原始路径。
+- **已有部署。** 干净停止 Server，确认没有残留 sidecar，以拥有者账户把数据库复制到新的私有目录，
+  验证后再从新目录启动；在新副本可用前保留原文件。
+- **发布。** 在目标目录内暂存私有临时文件，验证后用同卷 `os.rename`（绝不用 `os.replace`）发布。
+  已存在的名称（包括重解析点）视为冲突。检查或捕获失败时保留原文件，不留下部分目标。
+- **范围。** 快照、恢复和 Native migration 单元使用同一检查。POSIX 的目录 FD 与 `os.link`
+  仅保留在 POSIX；Windows 使用上述发布路径。Linux receiver、定时异地备份和更新服务在 v1
+  仍仅支持 POSIX。
 
-- **所有者。** 数据目录和数据库文件必须归运行 Server 的服务账户所有。
-- **DACL。** 只允许该账户和 `LocalSystem` 持有允许 ACE。对 `Administrators`、`Users`、`Authenticated Users`、`Everyone` 或其他任何账户/组的普通允许授权都会被拒绝；管理员可以取得所有权，但“特权接管”与“已存在的读取授权”不是一回事。
-- **继承。** 不安全继承来的允许 ACE 会被拒绝，包括会传给后续新建文件的继承。创建目录时应关闭继承，只授权服务账户和 `LocalSystem`。
-- **失败即拒绝。** DACL 缺失、为 null、不可读、包含不支持的权限或 API 调用失败，都按拒绝处理。工具不得跳过检查。
-- **链接与 sidecar。** 数据目录或数据库是重解析点（junction 或符号链接）时拒绝。SQLite sidecar 与数据库同样检查。
-- **检查位置。** Server 打开 SQLite 前、发布快照前、恢复发布新文件前、打开维护通知存储前，都执行同一检查。
-
-运维人员应创建一个全新的空目录，并替换账户；任何命令失败都必须停止。请在写入任何 TeamUp 数据之前完成，不要复用已有数据的目录。参见
-[`icacls` 参考](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)。
-
-```powershell
-$ErrorActionPreference = "Stop"
-$account = "CONTOSO\teamup"
-$dir = "C:\ProgramData\TeamUp"
-New-Item -ItemType Directory $dir
-# 先授予两项，此时运维人员仍有修改 ACL 的权限；再移除继承并转移所有权。
-icacls $dir /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
-if ($LASTEXITCODE -ne 0) { throw "icacls grant failed" }
-icacls $dir /inheritance:r
-if ($LASTEXITCODE -ne 0) { throw "icacls inheritance failed" }
-icacls $dir /setowner $account
-if ($LASTEXITCODE -ne 0) { throw "icacls setowner failed" }
-```
-
-然后以服务账户身份打开新会话，在新会话中重新设置 `$dir` 和
-`$ErrorActionPreference = "Stop"`，并在不使用 `-Force` 的全新随机子项上验证：
-
-```powershell
-$ErrorActionPreference = "Stop"
-$dir = "C:\ProgramData\TeamUp"
-$child = Join-Path $dir ("probe-" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType File $child
-(Get-Acl $dir).Owner
-(Get-Acl $child).Owner
-icacls $child
-if ($LASTEXITCODE -ne 0) { throw "icacls check failed" }
-Remove-Item $child
-```
-
-两个所有者都必须是服务账户。子项的允许项只能有服务账户和 `LocalSystem`；出现继承的 `Users` 或 `Administrators` 项即为配置失败。`icacls` 输出本身不显示子项所有者，因此还要检查 `(Get-Acl $child).Owner`。该命令序列已在 Windows 上用普通账户做过语法验证；请在目标主机上以服务账户运行并验证 probe 后再写入数据。服务账户相关步骤需要运维人员具备相应权限。
-
-### 兼容性变化：Windows 启动拒绝
-
-数据目录不私有时，Server 拒绝启动。这是 Windows 上新增的拒绝，也是需要记录的兼容性变化：已有 Windows 部署必须先修正 ACL 再升级。POSIX 启动行为不变。错误会指出路径和失败的规则。
-
-**快照、恢复与迁移。** `snapshot_sqlite.py`、`restore_backup.py` 和 Native migration 单元使用同一检查。Windows 发布路径先在目标目录中暂存私有临时文件，验证后再以不覆盖、不跟随重解析点的原子操作发布；POSIX 的目录 FD 与 link 路径保持不变。目标已存在、并发创建、sidecar 冲突或写入中断都会失败，原文件保持不变，不留下部分目标。Linux receiver、定时异地备份和服务端更新服务在 v1 仍仅支持 POSIX；Windows 主机不运行它们。
-
-其余 POSIX 依赖是明确的，未单独决定前在 Windows 上保持不支持：`snapshot_sqlite.py` 的目录 FD 与 `os.link`，`pull_backup.py` 的 `fcntl` 锁与 `O_NOFOLLOW`，以及 `admin_updates/runner.py` 与 `scripts/ops/server_update/worker.py` 的 AF_UNIX 传输。`pull_backup.py`、`dispatch_backup.py` 和 receiver timer 不安装到 Windows。
-
-**测试。** 私有目录可启动并响应一次 loopback 请求；存在继承的 `Users` 或 `Administrators` ACE 时以类型化错误拒绝启动。helper 覆盖所有者匹配/不匹配、继承 ACE、显式 `Administrators` 授权、`LocalSystem`、DACL 缺失或不可读、重解析点和 sidecar。Windows 上完成快照/恢复往返，检查失败时不留下目标文件。Native `migration` parity 单元在 Windows 上运行。现有 POSIX 套件保持不变。
-
-备份是由运维人员按需启用的功能。TeamUp Server、Client 和 MCP 的安装与升级独立于备份任务。在线数据库保留在源主机，应用内由 Collaboration 负责访问。备份任务以数据库所有者的操作系统身份，通过 SQLite 在线备份 API 获取只读快照。
+**测试。** 仅所有者可访问的单人目录可启动并响应一次 loopback 请求。所有者不匹配、`SYSTEM`、
+`Administrators`、继承或仅继承授权、重解析点、额外硬链接和不安全 sidecar 均被拒绝。发布出的文件
+通过同一检查，`accounts` 在不安全目录上拒绝且不创建任何文件。Windows 上完成快照/恢复往返；
+Native `migration` 单元在 Windows 上运行。POSIX 套件保持不变。
 
 ## 获取快照
 
