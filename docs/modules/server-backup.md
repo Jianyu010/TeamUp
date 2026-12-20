@@ -35,10 +35,12 @@ This section states only how backup, restore and migration fit that policy.
 - **Existing deployment.** Stop the Server cleanly, confirm no sidecars
   remain, and copy the database and the maintenance-notice database as the
   owning account into a new private directory. Verify the copy, then start
-  there. Deployments with a configured `private_archive_dir` cannot migrate
-  yet: the database stores each archive's full path in `artifact_path`, so a
+  there. Deployments with any recorded `artifact_path` cannot migrate yet, even if
+  `private_archive_dir` is no longer configured: the database stores each archive's full path in `artifact_path`, so a
   database-only copy leaves the archives in the old location and moving them
-  breaks those paths. Refuse such a migration with a clear category and leave
+  breaks those paths. Affected operators stay on the current release until
+  migration is supported and check for recorded paths before installing the
+  new version. Refuse such a migration with a clear category and leave
   the original intact. Keep the original until the new copy serves, then
   delete or secure the old copy because it is still readable private data.
 - **Publication.** Stage a private temporary file in the destination
