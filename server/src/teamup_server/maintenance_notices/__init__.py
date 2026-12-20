@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, cast, get_args
+from typing import Literal, Protocol, TypedDict, cast, get_args
 
 from ..private_paths import (
     PrivatePathError,
@@ -42,6 +42,10 @@ class Notice(TypedDict):
 
 class MaintenanceNoticesUnavailable(RuntimeError):
     """The local maintenance state could not be read or written."""
+
+
+class _StorageGuard(Protocol):
+    def verify(self) -> None: ...
 
 
 def _stamp(value: datetime) -> str:
@@ -174,7 +178,7 @@ class MaintenanceNotices:
     @contextmanager
     def _guarded_path(
         self, *, create: bool
-    ) -> Iterator[tuple[Path | None, WindowsStorageGuard | None]]:
+    ) -> Iterator[tuple[Path | None, _StorageGuard | None]]:
         guard = None
         try:
             require_windows_private(self._path.parent)
