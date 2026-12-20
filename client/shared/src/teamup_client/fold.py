@@ -54,6 +54,8 @@ class _State:
     holds: dict[str, int] = field(default_factory=dict)
     history_through_us: int = 0
     unsettled_since: int | None = None
+    anchor_position: int | None = None
+    anchor_chain: str = ""
 
     def diverge(self, reason):
         self.status = "diverged"
@@ -160,6 +162,14 @@ class Fold:
 
     def member_id(self, account, member_key):
         return str(uuid5(NAMESPACE_URL, _pack([*self._scope[:2], account, member_key])))
+
+    def anchor(self):
+        """The backend position of the last applied row."""
+        with write_transaction(self._path) as db:
+            state = self._load(db)
+            if state.cursor == 0 or state.anchor_position is None:
+                return None
+            return state.anchor_position
 
     def _load(self, db):
         row = db.execute("SELECT reader,cursor,state FROM fold_state").fetchone()
@@ -529,12 +539,14 @@ class Fold:
         started: float,
         gap=False,
         expected_cursor=None,
+        full=True,
     ):
-        """Consume a complete prefix through a known backend time.
+        """Consume a full prefix or a bounded anchor-to-head range.
 
-        The ACL read has its own timestamp. History fetched before that
-        instant cannot settle an unknown reader. A gapped fetch supplies
-        only the contiguous part.
+        A bounded range returns ``full_walk`` when the anchor is missing, a
+        held digest differs, or the range is short or gapped; the caller then
+        repeats the read from genesis. Only a full walk may diverge on a
+        mismatch below the cursor.
         """
         now = self._timer()
         observed: dict[str, float] = {}
@@ -555,23 +567,61 @@ class Fold:
                 raise ValueError("Broken fold prefix")
             if type(history_through_us) is not int:
                 raise ValueError("Expected history coverage time")
+
+            base = 0
+            if not full:
+                if old and (state.anchor_position is None or not state.anchor_chain):
+                    return "full_walk"
+                anchor_at = next(
+                    (
+                        i
+                        for i, row in enumerate(rows)
+                        if row.position == state.anchor_position
+                    ),
+                    None,
+                )
+                if anchor_at is None:
+                    return "full_walk"
+                base = old - 1 - anchor_at
+                if base < 0 or len(rows) <= anchor_at:
+                    return "full_walk"
+                for i in range(1, len(rows)):
+                    if rows[i - 1].position >= rows[i].position:
+                        return "full_walk"
+
             state.history_through_us = history_through_us
             # Backend timestamps may regress even though positions never do.
             suffix_min = [row.micros for row in rows]
             for i in reversed(range(len(rows) - 1)):
                 suffix_min[i] = min(suffix_min[i], suffix_min[i + 1])
-            prefix = ""
+            stored_chain = state.anchor_chain
+            chain = state.anchor_chain if not full else ""
             for index, row in enumerate(rows):
                 if index and rows[index - 1].position >= row.position:
                     gap = True
                     break
                 digest = _digest(asdict(row))
-                prefix = _digest([prefix, digest])
-                if index < old:
-                    if digest != prior[index]:
-                        state.diverge(row.sender if row.edited else "history_lost")
+                absolute = base + index
+                if full:
+                    chain = _digest([chain, digest])
+                if absolute < old:
+                    if digest != prior[absolute]:
+                        if full:
+                            state.diverge(row.sender if row.edited else "history_lost")
+                        else:
+                            return "full_walk"
                         break
+                    if full and absolute == old - 1:
+                        if stored_chain and chain != stored_chain:
+                            state.diverge(
+                                row.sender if row.edited else "history_lost"
+                            )
+                            break
+                        state.anchor_position = row.position
+                        state.anchor_chain = chain
                     continue
+                if not full:
+                    chain = _digest([chain, digest])
                 if (
                     row.edited
                     and not row.thread
@@ -579,11 +629,11 @@ class Fold:
                 ):
                     state.diverge(row.sender or "edited")
                     break
-                observed[prefix] = self._first.get(prefix, now)
+                observed[chain] = self._first.get(chain, now)
                 if (
-                    index != state.cursor
-                    or prefix not in self._first
-                    or started - observed[prefix] < self._settle
+                    absolute != state.cursor
+                    or chain not in self._first
+                    or started - observed[chain] < self._settle
                 ):
                     continue
                 if state.holds and not gap:
@@ -595,14 +645,17 @@ class Fold:
                 self._apply(db, projection, state, row)
                 if state.status in ("unsupported_version", "incomplete"):
                     break
-                db.execute("INSERT INTO fold_rows VALUES(?,?)", (index, digest))
+                db.execute("INSERT INTO fold_rows VALUES(?,?)", (absolute, digest))
                 state.cursor += 1
-            if not gap and len(rows) < old:
+                state.anchor_position = row.position
+                state.anchor_chain = chain
+            if full and not gap and len(rows) < old:
                 state.diverge("history_lost")
             if gap and state.status == "ready":
                 state.status = "catching_up"
+            position = state.cursor - base
             state.unsettled_since = (
-                suffix_min[state.cursor] if state.cursor < len(rows) else None
+                suffix_min[position] if 0 <= position < len(rows) else None
             )
             self._acl(state, projection, readers, snapshot_us)
             self._save(db, state, old)

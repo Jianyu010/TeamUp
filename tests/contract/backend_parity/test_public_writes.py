@@ -61,8 +61,18 @@ class Simulated:
             rows = self.history[::-1]
             if self.unordered:
                 rows.reverse()
+            latest = request.url.params.get("latest")
+            if latest is not None:
+                rows = [row for row in rows if float(row["ts"]) <= float(latest)]
+            limit = int(request.url.params.get("limit", "100"))
+            page = rows[:limit]
             return httpx.Response(
-                200, json={"ok": True, "messages": rows, "has_more": False}
+                200,
+                json={
+                    "ok": True,
+                    "messages": page,
+                    "has_more": len(rows) > len(page),
+                },
             )
         assert method == "chat.postMessage"
         body = json.loads(request.content)
@@ -924,5 +934,46 @@ def test_concurrent_board_writes_have_one_winner(tmp_path):
                     board["version"] == 2
                     and board["rules"] == ("left", "right")[winner]
                 )
+
+    asyncio.run(scenario())
+
+
+def test_bounded_absence_and_post_budget_over_100_rows(tmp_path, monkeypatch):
+    full = []
+
+    async def scenario():
+        api = Simulated()
+        for n in range(150):
+            api.add(f"chat {n}")
+        async with backend(tmp_path, api) as server:
+            room = await create(server)
+            await call(server, "register", "b")
+            await call(server, "join_room", "b", room_id=room)
+            await ack(server, room, "b")
+            fold = server.public.fold
+            refresh = fold.refresh
+
+            def record(*args, **kwargs):
+                full.append(kwargs.get("full", True))
+                return refresh(*args, **kwargs)
+
+            monkeypatch.setattr(fold, "refresh", record)
+            posts = len(api.posts)
+            api.walks = 0
+            full.clear()
+            api.failure = "outcome_unknown"
+            with pytest.raises(ClientError) as lost:
+                await message(server, room, who="b")
+            assert lost.value.code == "outcome_unknown"
+            assert api.walks == 2
+            assert len(api.posts) == posts + 1
+            sent = await message(server, room, who="b")
+            assert api.walks == 5
+            assert len(api.posts) == posts + 2
+            assert api.posts[-1] == api.posts[-2]
+            assert sum(row["text"] == api.posts[-1] for row in api.history) == 1
+            assert await message(server, room, who="b") == sent
+            assert len(api.posts) == posts + 2
+            assert full and not any(full)
 
     asyncio.run(scenario())

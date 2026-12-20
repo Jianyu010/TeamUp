@@ -28,14 +28,19 @@ class PublicRoom:
             settle=evidence.settle,
         )
         self.walk: asyncio.Task | None = None
+        self.full_walk_at: float | None = None
 
     def check(self):
         if self.provider.fold_evidence() != self.evidence:
             raise unsupported()
 
-    async def _walk(self):
+    async def _walk(self, full=False):
         self.check()
         started = monotonic()
+        due = self.full_walk_at is None or started - self.full_walk_at >= 86400
+        anchor = None if full or due else self.fold.anchor()
+        reached = anchor is None
+        reached_start = False
         cursor = None
         seen: set[str] = set()
         rows: list[Row] = []
@@ -62,18 +67,34 @@ class PublicRoom:
                 rows.append(
                     Row(pos, pos, sender, change.text, change.edited, change.thread)
                 )
+                if anchor is not None and pos <= anchor:
+                    reached = True
             cursor = page.continuation
             if cursor is None:
+                reached_start = True
+                break
+            if anchor is not None and reached:
                 break
             if cursor in seen or not page.changes:
                 raise ProviderError("history_gap")
             seen.add(cursor)
+        if reached_start:
+            full = True
         rows.reverse()
         self.check()
         # No ACL cutoff is used for public rooms. Private state is never disclosed.
-        self.fold.refresh(
-            rows, readers=(), snapshot_us=0, history_through_us=0, started=started
+        status = self.fold.refresh(
+            rows,
+            readers=(),
+            snapshot_us=0,
+            history_through_us=0,
+            started=started,
+            full=full,
         )
+        if status == "full_walk":
+            return await self._walk(full=True)
+        if full and status == "ready":
+            self.full_walk_at = started
         return started, rows
 
     async def refresh(self, *, since=None):

@@ -1253,3 +1253,448 @@ def test_empty_credentials_never_resolve(tmp_path):
     ):
         with pytest.raises(CollaborationError, match="unauthorized"):
             call()
+
+
+def test_bounded_refresh_matches_a_full_walk(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0), account="B"))
+    commit(f, h)
+    anchor = f.anchor()
+    assert anchor is not None
+    h.append(row(3, op(3, "join_room", key="three", membership_revision=0), account="B"))
+    bounded = [r for r in h if r.position >= anchor]
+    for _ in range(2):
+        status = f.refresh(
+            bounded,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        )
+    assert status == "ready"
+    assert f.anchor() == h[-1].position
+    cold = replica(tmp_path / "cold")
+    commit(cold, h)
+    assert snapshot(f) == snapshot(cold)
+
+
+def test_bounded_refresh_asks_for_a_full_walk(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0), account="B"))
+    commit(f, h)
+    anchor = f.anchor()
+    h.append(row(3, op(3, "join_room", key="three", membership_revision=0), account="B"))
+    bounded = [r for r in h if r.position >= anchor]
+    missing = [
+        f.refresh(
+            bounded[1:],
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        ),
+        f.refresh(
+            [replace(bounded[0], text="changed"), *bounded[1:]],
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        ),
+    ]
+    assert missing == ["full_walk", "full_walk"]
+    assert f.refresh(
+        bounded[1:],
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    ) == "diverged"
+
+
+def test_bounded_walk_page_count(tmp_path):
+    import asyncio
+
+    from teamup_client.communication import Change
+
+    def add(provider, start, count):
+        provider.changes.extend(
+            Change(
+                event_id=start + n, kind="message", conversation="C",
+                text=f"chat {start + n}", sender_user="A", sender_team="T",
+                ordered_at=start + n,
+            )
+            for n in range(count)
+        )
+
+    async def run(k):
+        room, provider = _public_room(tmp_path, 100, f"k{k}")
+        await room._walk()
+        await room._walk()
+        provider.calls = 0
+        add(provider, 101, k)
+        await room._walk()
+        return provider.calls
+
+    assert asyncio.run(run(99)) == 1
+    assert asyncio.run(run(100)) == 2
+
+def test_existing_fold_file_gains_an_anchor_on_a_full_walk(tmp_path):
+    import json
+
+    f, h, _mid = start(tmp_path)
+    commit(f, h)
+    with closing(sqlite3.connect(f._path)) as db, db:
+        row = db.execute("SELECT state FROM fold_state").fetchone()
+        state = json.loads(row[0])
+        state.pop("anchor_position", None)
+        state.pop("anchor_chain", None)
+        db.execute("UPDATE fold_state SET state=?", (json.dumps(state),))
+    reopened = replica(tmp_path)
+    status = reopened.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert status == "ready"
+    assert reopened.anchor() == h[-1].position
+
+
+def test_first_observation_is_dropped_when_a_row_disappears(tmp_path):
+    f, h, _mid = start(tmp_path)
+    f._settle = 10
+    clock = [100]
+    f._timer = lambda: clock[0]
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    f.refresh(h, readers=("A",), snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, started=100)
+    clock[0] = 105
+    f.refresh(h[:1], readers=("A",), snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, started=105)
+    clock[0] = 111
+    f.refresh(h, readers=("A",), snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, started=111)
+    assert f.anchor() == h[0].position
+
+
+def test_warm_and_cold_diverge_after_a_late_row_below_the_anchor(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(3, op(3, "join_room", key="three", membership_revision=0)))
+    commit(f, h)
+    cold = replica(tmp_path / "cold")
+    cold_rows = [
+        h[0],
+        row(2, op(2, "join_room", key="two", membership_revision=0)),
+        h[1],
+    ]
+    commit(cold, cold_rows)
+    assert cold.anchor() == 3
+    f.refresh(
+        cold_rows,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert f.read(snapshot_us=SNAPSHOT, readers=("A",))["status"] == "diverged"
+
+
+def test_full_walk_on_reopen_and_after_a_day(tmp_path):
+    import asyncio
+    from time import monotonic
+
+    room, provider = _public_room(tmp_path, 150, "reopen")
+
+    async def run():
+        await room._walk()
+        await room._walk()
+        provider.calls = 0
+        room.full_walk_at = None
+        await room._walk()
+        assert provider.calls == 2
+        provider.calls = 0
+        room.full_walk_at = monotonic() - 86401
+        await room._walk()
+        assert provider.calls == 2
+        provider.calls = 0
+        await room._walk()
+        assert provider.calls == 1
+
+    asyncio.run(run())
+
+@pytest.mark.parametrize("rows", [100, 1000, 10000])
+def test_bounded_walk_budget(tmp_path, rows):
+    import asyncio
+
+    from teamup_client.communication import Change
+
+    room, provider = _public_room(tmp_path, rows, f"budget{rows}")
+
+    def add(start, count):
+        provider.changes.extend(
+            Change(
+                event_id=start + n, kind="message", conversation="C",
+                text=f"chat {start + n}", sender_user="A", sender_team="T",
+                ordered_at=start + n,
+            )
+            for n in range(count)
+        )
+
+    async def run():
+        await room._walk()
+        await room._walk()
+        provider.calls = 0
+        room.full_walk_at = None
+        await room._walk()
+        assert provider.calls == (rows + 99) // 100
+        add(rows + 1, 99)
+        provider.calls = 0
+        await room._walk()
+        assert provider.calls == 1
+        add(rows + 100, 1)
+        provider.calls = 0
+        await room._walk()
+        assert provider.calls == 2
+
+    asyncio.run(run())
+
+def test_first_observation_key_restarts_on_a_late_row(tmp_path):
+    f, h, _mid = start(tmp_path)
+    f._settle = 10
+    clock = [0]
+    f._timer = lambda: clock[0]
+    h.extend(
+        [
+            row(2, op(2, "join_room", key="two", membership_revision=0)),
+            row(4, op(4, "join_room", key="four", membership_revision=0)),
+        ]
+    )
+    for started in (5, 6):
+        clock[0] = started
+        if started == 6:
+            h.insert(2, row(3, op(3, "join_room", key="three", membership_revision=0)))
+        f.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=started,
+            full=False,
+        )
+    clock[0] = 15
+    f.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=15,
+        full=False,
+    )
+    assert f.anchor() == 2
+
+
+def _public_room(tmp_path, changes, name="room"):
+    from teamup_client._fold_writes import PublicRoom
+    from teamup_client.communication import Change, FoldEvidence, Page
+
+    evidence = FoldEvidence(
+        tenant="T", user="A", channel="C",
+        single_workspace=True, unique_order=True, full_history=True,
+        editing_disabled=True, deletion_restricted=True,
+    )
+
+    class Provider:
+        def __init__(self, changes):
+            self.changes = changes
+            self.calls = 0
+            self.fail = False
+
+        def fold_evidence(self):
+            return evidence
+
+        async def read_changes(self, cursor):
+            if self.fail:
+                from teamup_client.communication import ProviderError
+
+                raise ProviderError("history_gap")
+            self.calls += 1
+            end = len(self.changes) if cursor is None else int(cursor)
+            start = max(0, end - 100)
+            return Page(
+                tuple(reversed(self.changes[start:end])),
+                str(start) if start > 0 else None,
+                order="contract_newest_first",
+            )
+
+    def change(position):
+        return Change(
+            event_id=position, kind="message", conversation="C",
+            text=f"chat {position}", sender_user="A", sender_team="T",
+            ordered_at=position,
+        )
+
+    directory = tmp_path / name
+    directory.mkdir()
+    provider = Provider([change(position) for position in range(1, changes + 1)])
+    return PublicRoom(provider, directory, evidence), provider
+
+
+def test_small_room_deleting_the_oldest_row_diverges(tmp_path):
+    import asyncio
+
+    room, provider = _public_room(tmp_path, 5)
+    asyncio.run(room._walk())
+    asyncio.run(room._walk())
+    provider.changes.pop(0)
+    asyncio.run(room._walk())
+    assert room.fold.read(snapshot_us=SNAPSHOT, readers=("A",))["status"] == "diverged"
+
+
+def test_reopen_finds_a_deletion_below_the_anchor_page(tmp_path):
+    import asyncio
+
+    from teamup_client._fold_writes import PublicRoom
+
+    room, provider = _public_room(tmp_path, 150)
+    asyncio.run(room._walk())
+    asyncio.run(room._walk())
+    provider.changes.pop(0)
+    reopened = PublicRoom(provider, room.fold._path.parent, room.evidence)
+    asyncio.run(reopened._walk())
+    assert (
+        reopened.fold.read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
+        == "diverged"
+    )
+
+
+def test_a_failed_full_walk_stays_due(tmp_path):
+    import asyncio
+    from time import monotonic
+
+    from teamup_client.communication import ProviderError
+
+    room, provider = _public_room(tmp_path, 150)
+    due = monotonic() - 86401
+    room.full_walk_at = due
+    provider.fail = True
+    with pytest.raises(ProviderError):
+        asyncio.run(room._walk())
+    assert room.full_walk_at == due
+    provider.fail = False
+    provider.calls = 0
+    asyncio.run(room._walk())
+    assert provider.calls == 2
+
+
+def _strip_anchor(f):
+    import json
+
+    with closing(sqlite3.connect(f._path)) as db, db:
+        row = db.execute("SELECT state FROM fold_state").fetchone()
+        state = json.loads(row[0])
+        state.pop("anchor_position", None)
+        state.pop("anchor_chain", None)
+        db.execute("UPDATE fold_state SET state=?", (json.dumps(state),))
+
+
+def test_missing_anchor_with_a_changed_row_diverges_and_persists(tmp_path):
+    f, h, _mid = start(tmp_path)
+    commit(f, h)
+    _strip_anchor(f)
+    changed = [replace(h[0], text="changed")]
+    status = f.refresh(
+        changed,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert status == "diverged"
+    assert (
+        replica(tmp_path).read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
+        == "diverged"
+    )
+
+
+def test_missing_anchor_with_a_missing_row_diverges_and_persists(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    commit(f, h)
+    _strip_anchor(f)
+    status = f.refresh(
+        h[:-1],
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert status == "diverged"
+    assert (
+        replica(tmp_path).read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
+        == "diverged"
+    )
+
+
+def test_crash_before_commit_on_a_bounded_read(tmp_path, monkeypatch):
+    import json
+
+    from teamup_client.fold import Fold
+
+    f, h, _mid = start(tmp_path)
+    commit(f, h)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    f.refresh(
+        h,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=False,
+    )
+    with closing(sqlite3.connect(f._path)) as db:
+        before = json.loads(db.execute("SELECT state FROM fold_state").fetchone()[0])
+    calls = 0
+    original = Fold._save
+
+    def fail_once(self, db, state, expected):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("crash")
+        return original(db, state, expected)
+
+    monkeypatch.setattr(Fold, "_save", fail_once)
+    with pytest.raises(RuntimeError):
+        f.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        )
+    reopened = replica(tmp_path)
+    with closing(sqlite3.connect(reopened._path)) as db:
+        after = json.loads(db.execute("SELECT state FROM fold_state").fetchone()[0])
+    assert (after["cursor"], after["anchor_chain"]) == (
+        before["cursor"],
+        before["anchor_chain"],
+    )
+    for _ in range(2):
+        reopened.refresh(
+            h,
+            readers=("A",),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            started=0,
+            full=False,
+        )
+    cold = replica(tmp_path / "cold")
+    commit(cold, h)
+    assert snapshot(reopened) == snapshot(cold)
