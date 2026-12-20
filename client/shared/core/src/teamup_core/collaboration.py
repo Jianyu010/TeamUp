@@ -2215,8 +2215,25 @@ class Collaboration:
     """
 
     _fold_db: sqlite3.Connection | None = None
+    _storage: GuardedStorage | None = None
 
     def __init__(
+        self,
+        db_path: str | Path,
+        enrollment_keys: Mapping[str, str],
+        **kwargs,
+    ):
+        try:
+            self._initialize(db_path, enrollment_keys, **kwargs)
+        except BaseException:
+            storage = getattr(self, "_storage", None)
+            if storage is not None:
+                self._storage = None
+                self._storage_closed = True
+                storage.close()
+            raise
+
+    def _initialize(
         self,
         db_path: str | Path,
         enrollment_keys: Mapping[str, str],

@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -327,4 +328,29 @@ def test_constructor_releases_the_guard_when_verification_fails(tmp_path):
 
     with pytest.raises(PrivatePathError):
         Collaboration(Storage.path, {}, storage_guard=Guard())
+    assert closed == [True]
+
+
+def test_constructor_closes_the_guard_on_connect_failure(tmp_path):
+    from teamup_core import Collaboration
+
+    closed = []
+    database = tmp_path / "not-a-database"
+    database.mkdir()
+
+    class Storage:
+        path = database
+
+        def verify(self):
+            return None
+
+        def close(self):
+            closed.append(True)
+
+    class Guard:
+        def acquire(self, path, *, create):
+            return Storage()
+
+    with pytest.raises((sqlite3.OperationalError, ValueError)):
+        Collaboration(database, {}, storage_guard=Guard())
     assert closed == [True]
