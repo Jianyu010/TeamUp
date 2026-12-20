@@ -26,6 +26,10 @@ MANIFEST_HEADING = "## Label inventory"
 LINT_MARKER = "<!-- label-lint -->"
 TRIAGE_MARKER = "<!-- issue-triage -->"
 BOT_LOGIN = "github-actions[bot]"
+CLAIM_HINT = (
+    "想做这个 issue？评论 `/claim` 认领；不做了请评论 `/unclaim`。 / "
+    "Want to work on this? Comment `/claim` to take it, or `/unclaim` to release it."
+)
 TRIAGE = "status/triage"
 HUMAN_ONLY = "agent/human-only"
 REVIEW_NEEDED = "status/review-needed"
@@ -194,13 +198,20 @@ def lint(gh: GitHub, number: int) -> str:
             LINT_MARKER,
             "这个 issue 还不符合[标签规范](../blob/main/docs/ci/labeling.md)，还缺：\n\n"
             + "\n".join(f"- {p}" for p in missing)
-            + "\n\n补齐之前 `status/triage` 会一直保留，请不要开工。",
+            + "\n\n补齐之前 `status/triage` 会一直保留，请不要开工。"
+            "标签补齐后才能使用 `/claim`。 / Use `/claim` once the labels are complete."
+            + "\n\n"
+            + CLAIM_HINT,
         )
         return "triage: " + "; ".join(missing)
     if TRIAGE in names:
         _remove(gh, number, TRIAGE)
     _write_comment(
-        gh, number, LINT_MARKER, "标签已齐全，已移除 `status/triage`。", create=False
+        gh,
+        number,
+        LINT_MARKER,
+        f"标签已齐全，已移除 `status/triage`。\n\n{CLAIM_HINT}",
+        create=False,
     )
     return "labels complete"
 
@@ -211,7 +222,7 @@ def is_bot(issue: dict[str, Any]) -> bool:
 
 
 def triage(gh: GitHub, number: int, owner: str) -> str:
-    """A human-filed issue gets both review labels, an assignee and one comment."""
+    """A human-filed issue gets both review labels and one comment."""
     issue = gh.call("GET", f"/issues/{number}")
     if "pull_request" in issue:
         return "skipped: a pull request"
@@ -221,14 +232,12 @@ def triage(gh: GitHub, number: int, owner: str) -> str:
     if AGENT_OK in names:
         return "skipped: a maintainer already granted agent/ok"
     _add(gh, number, [x for x in (HUMAN_ONLY, REVIEW_NEEDED) if x not in names])
-    if not issue.get("assignees") and owner:
-        gh.call("POST", f"/issues/{number}/assignees", {"assignees": [owner]})
     _write_comment(
         gh,
         number,
         TRIAGE_MARKER,
         f"@{owner} 这是人提交的 issue，已标为 `agent/human-only` 和 `status/review-needed`。"
-        "维护者看过之后再决定是否交给 agent（`agent/ok`）。",
+        f"维护者看过之后再决定是否交给 agent（`agent/ok`）。\n\n{CLAIM_HINT}",
     )
     return "triaged"
 
