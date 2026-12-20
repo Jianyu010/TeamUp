@@ -1529,3 +1529,66 @@ def test_full_walk_on_reopen_and_after_a_day(tmp_path):
         assert provider.calls == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("rows", [100, 1000, 10000])
+def test_bounded_walk_budget(tmp_path, rows):
+    import asyncio
+
+    from teamup_client._fold_writes import PublicRoom
+    from teamup_client.communication import Change, FoldEvidence, Page
+
+    evidence = FoldEvidence(
+        tenant="T", user="A", channel="C",
+        single_workspace=True, unique_order=True, full_history=True,
+        editing_disabled=True, deletion_restricted=True,
+    )
+
+    class Provider:
+        def __init__(self, changes):
+            self.changes = changes
+            self.calls = 0
+
+        def fold_evidence(self):
+            return evidence
+
+        async def read_changes(self, cursor):
+            self.calls += 1
+            end = len(self.changes) if cursor is None else int(cursor)
+            start = max(0, end - 100)
+            return Page(
+                tuple(reversed(self.changes[start:end])),
+                str(start) if start > 0 else None,
+                order="contract_newest_first",
+            )
+
+    def change(position):
+        return Change(
+            event_id=position, kind="message", conversation="C",
+            text=f"chat {position}", sender_user="A", sender_team="T",
+            ordered_at=position,
+        )
+
+    changes = [change(position) for position in range(1, rows + 1)]
+    provider = Provider(changes)
+    directory = tmp_path / f"budget{rows}"
+    directory.mkdir()
+    room = PublicRoom(provider, directory, evidence)
+
+    async def run():
+        await room._walk()
+        await room._walk()
+        provider.calls = 0
+        room.full_walk_at = None
+        await room._walk()
+        assert provider.calls == (rows + 99) // 100
+        changes.extend(change(rows + 1 + n) for n in range(99))
+        provider.calls = 0
+        await room._walk()
+        assert provider.calls == 1
+        changes.append(change(rows + 100))
+        provider.calls = 0
+        await room._walk()
+        assert provider.calls == 2
+
+    asyncio.run(run())
