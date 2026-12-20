@@ -6,8 +6,6 @@ import sys
 from contextlib import AsyncExitStack
 from uuid import uuid4
 
-import pytest
-
 from _stack import deploy, tool
 
 
@@ -22,10 +20,6 @@ async def acknowledge(session, room):
     await tool(session, "ack_board", room_id=room, version=board["version"])
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
-)
 def test_handoff_refusal_reasons_over_mcp(ws):
     from teamup_server.collaboration import Collaboration
 
@@ -40,16 +34,19 @@ def test_handoff_refusal_reasons_over_mcp(ws):
         cfg.pop("enrollment_key", None)
         cfg["account_token"] = token
         dev.config_path.write_text(json.dumps(cfg))
-    for dev in developers[1:]:
-        dev.reachable()
+    wake_harness = sys.platform != "win32"
+    if wake_harness:
+        for dev in developers[1:]:
+            dev.reachable()
     server.start()
     for dev in developers:
         dev.start()
 
     async def scenario():
         async with AsyncExitStack() as stack:
-            for dev in developers[1:]:
-                await stack.enter_async_context(dev.harnesses[0].running())
+            if wake_harness:
+                for dev in developers[1:]:
+                    await stack.enter_async_context(dev.harnesses[0].running())
             owner = await stack.enter_async_context(developers[0].agent())
             peer = await stack.enter_async_context(developers[1].agent())
             owner_id = await registered(owner, "Coordinator")

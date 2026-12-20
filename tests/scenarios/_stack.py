@@ -560,7 +560,7 @@ def _run_with_tty_windows(argv, answers, env, timeout):
         }
     ).encode("utf-8")
     result = subprocess.run(
-        [sys.executable, "-c", _WINDOWS_TTY_WRAPPER],
+        [argv[0], "-c", _WINDOWS_TTY_WRAPPER],
         input=payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
