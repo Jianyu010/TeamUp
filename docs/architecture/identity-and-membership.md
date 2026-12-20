@@ -239,7 +239,11 @@ Without proof, an ordinary group treats even a valid genesis envelope as
 chat. Ordinary sends still work and other fold commands are unsupported.
 With proof, sends use only the fold path even before genesis. Once this
 reader's fold database holds a genesis, losing proof blocks writes with
-`unsupported_capability` and never restores ordinary sending.
+`unsupported_capability` and never restores ordinary sending. An outstanding create reservation
+also pins fold mode until a definite first failure releases it or genesis
+takes over. Test a lost create response followed by unknown proof and a
+send with zero further POSTs. If this reader's database is discarded while
+proof is unknown, the channel is treated as an ordinary group.
 
 Only the adapter can attest single-workspace scope, unique order, complete
 history, disabled editing and admin-only deletion. Missing proof blocks every
