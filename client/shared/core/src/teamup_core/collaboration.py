@@ -6527,6 +6527,7 @@ class Collaboration:
             else:
                 candidates = self._rank_successors(connection, state, now)
                 if mode == "choose":
+                    assert member_id is not None and membership_id is not None
                     candidates = [
                         row for row in candidates
                         if (row["member_id"], row["membership_id"]) == (member_id, membership_id)
@@ -6534,6 +6535,8 @@ class Collaboration:
                 if not candidates:
                     if (
                         mode == "choose"
+                        and member_id is not None
+                        and membership_id is not None
                         and not self._handoff_target_member(
                             connection, room_id, member_id, membership_id
                         )
