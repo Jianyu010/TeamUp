@@ -78,6 +78,8 @@ function element(tag = "div", id = "", {linked = true} = {}) {
     getBoundingClientRect() { return {top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0}; },
     scrollIntoView() {},
     focus() {},
+    reset() {},
+    toggleAttribute(name, on) { if (on) this.setAttribute(name, ""); else this.removeAttribute(name); },
     blur() {},
     animate() { return {finished: Promise.resolve(), cancel() {}}; },
     showModal() { this.open = true; },
@@ -176,12 +178,12 @@ async function loadConsole(answers) {
     `from "${pathToFileURL(join(consoleDir, name)).href}"`);
   const directory = await mkdtemp(join(tmpdir(), "teamup-console-harness-"));
   const file = join(directory, "console-harness.mjs");
-  await writeFile(file, `${rewritten}\nexport const harness = {state, show, refresh, changeSessionView, dms, get};\n`);
+  await writeFile(file, `${rewritten}\nexport const harness = {state, show, openRoom, refresh, changeSessionView, dms, get};\n`);
   const requests = [];
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
     const target = new URL(url);
     requests.push({path: target.pathname, query: target.search});
-    const answer = answers(target.pathname);
+    const answer = answers(target.pathname, init);
     return {
       ok: true,
       status: 200,
@@ -348,3 +350,75 @@ test("a session removed from the workspace clears the DM transcript and module s
   assert.equal(harness.get("dm-nav").hidden, true, "a revoked session offers no DM entry");
   await assertModuleStateEmpty(harness, answersByPath, "revoked session");
 })(), "a session removed from the workspace clears the DM transcript and module state"));
+
+test("provider boards refresh on open and version change, with only board settings", async () => {
+  installDom();
+  let version = 1, editable = true, publication = "outcome_unknown";
+  const requests = [];
+  const harness = await loadConsole((path, init) => {
+    if (path === "/api/workspace") return {
+      ...liveWorkspace(), capabilities: ["board", "room_settings", "provider_board"],
+      rooms: [{id: DM, name: "Board", memberships: [{session: session.id, current: version,
+        acknowledged: null, membership_id: "membership", can_edit: editable}]}],
+    };
+    if (path !== "/api/room-board") return {};
+    requests.push(init);
+    if (init.method === "POST") return {state: publication};
+    return {state: "ready", board: {version, rules: "rules " + version, protocol: "protocol", can_edit: editable}};
+  });
+  const {get, refresh, openRoom} = harness;
+  await refresh();
+  openRoom(DM);
+  for (const id of ["pool", "invite", "visibility"]) assert.ok(get("settings-open-" + id).hidden);
+  assert.equal(get("settings-open-board").hidden, false);
+  assert.equal(get("room-settings-btn").hidden, false);
+  assert.ok(get("board-edit").hidden);
+  assert.match(get("board-status").textContent, /Last refresh: unknown/);
+  const click = async (id) => { get(id).fire("click"); await flush(); };
+  await click("board-toggle");
+  assert.equal(get("board-rules").textContent, "rules 1");
+  for (let i = 0; i < 3; ++i) await refresh();
+  assert.equal(requests.length, 1);
+  version++;
+  await refresh();
+  await refresh();
+  assert.equal(requests.length, 2);
+  assert.equal(get("board-rules").textContent, "rules 2");
+  // A stale response may not reuse the cached, editable version.
+  version = 1;
+  await click("settings-open-board");
+  assert.ok(get("board-form").hidden);
+  await click("room-settings-close");
+  version = 2;
+  editable = false;
+  await click("settings-open-board");
+  assert.equal(requests.length, 4);
+  assert.ok(get("board-form").hidden);
+  await click("room-settings-close");
+  editable = true;
+  version++;
+  await click("settings-open-board");
+  assert.equal(get("board-rules-input").value, "rules 3");
+  get("board-rules-input").value = "new draft";
+  for (const [state, hint] of [["outcome_unknown", /unconfirmed/], ["pending", /earlier operation/],
+    ["too_large", /Shorten/], ["conflict", /newer version/]]) {
+    publication = state;
+    get("board-form").fire("submit");
+    await flush();
+    assert.match(get("board-drawer-feedback").textContent, hint);
+    assert.equal(get("board-rules-input").value, "new draft");
+    assert.equal(JSON.parse(requests.at(-1).body).version, 3);
+  }
+  assert.ok(get("board-publish").disabled);
+  await click("room-settings-close");
+  await click("settings-open-board");
+  publication = "member_identity_changed";
+  get("board-form").fire("submit");
+  await flush();
+  assert.ok(get("board-form").hidden);
+  assert.equal(get("board-rules").textContent, "");
+  assert.equal(harness.requests.some(({path}) => ["/api/room", "/api/room-members"].includes(path)), false);
+  harness.show("workspace");
+  assert.ok(get("board-form").hidden);
+  assert.equal(get("board-rules").textContent, "");
+});

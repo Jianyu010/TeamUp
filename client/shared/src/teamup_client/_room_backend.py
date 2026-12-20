@@ -218,7 +218,9 @@ class RoomBackend:
         self.public.check()
         return self.public
 
-    async def publish_board(self, key, room_id, draft, session=None):
+    async def publish_board(
+        self, key, room_id, draft, session=None, *, console_sid=None
+    ):
         self._check(key)
         if (
             not isinstance(draft, dict)
@@ -228,9 +230,10 @@ class RoomBackend:
             or not BOARD_TEXT(draft["protocol"])
         ):
             raise ClientError("invalid_request", "Invalid board draft")
-        return await self._execute(
-            "publish_board", {"room_id": room_id, **draft}, session
-        )
+        params = {"room_id": room_id, **draft}
+        if console_sid is not None:
+            return await self._console_board(console_sid, room_id, params)
+        return await self._execute("publish_board", params, session)
 
     async def execute(self, key, method, params, session=None):
         self._check(key)
@@ -301,9 +304,7 @@ class RoomBackend:
             raise _unsupported()
         sid = hashlib.sha256(json.dumps(session, sort_keys=True).encode()).hexdigest()
         if public:
-            self.author = json.dumps(
-                ["slack", public.evidence.tenant, public.evidence.user]
-            )
+            self.author = self._account(public)
         else:
             await self._sync()
         actor = self.db.execute(
@@ -444,7 +445,126 @@ class RoomBackend:
         ]
         return {"matches" if method == "search_room" else "messages": messages}
 
-    async def view(self, path, params):
+    @staticmethod
+    def _account(public):
+        return json.dumps(["slack", public.evidence.tenant, public.evidence.user])
+
+    def _board_workspace(self, public):
+        actors = self.db.execute(
+            "SELECT * FROM agents WHERE author=? ORDER BY rowid",
+            (self._account(public),),
+        ).fetchall()
+        sessions, rooms = {}, []
+        available = True
+        for channel in self.multi.bindings if self.multi else (self.mail.room,):
+            try:
+                room = self.multi.bind(channel) if self.multi else public
+                room.check()
+                memberships = []
+                for actor in actors:
+                    sid = actor["session"]
+                    try:
+                        view = room.fold.view_board(sid, local=True)
+                    except ClientError as exc:
+                        if exc.code != "not_found":
+                            available = False
+                        continue
+                    board = view["board"]
+                    memberships.append(
+                        {
+                            "session": sid,
+                            "membership_id": view["membership_id"],
+                            "current": board["version"],
+                            "acknowledged": view["acknowledged"],
+                            "can_edit": board["can_edit"],
+                        }
+                    )
+                    sessions[sid] = {
+                        "id": sid,
+                        "label": actor["name"],
+                        "state": "ready",
+                        "harness": actor["harness"],
+                        "member_id": provider_member_id(
+                            "slack", room.evidence.tenant, room.evidence.user, sid
+                        ),
+                    }
+                if memberships:
+                    rooms.append(
+                        {
+                            "id": board["room_id"],
+                            "name": view["name"],
+                            "memberships": memberships,
+                            "refreshed_at": room.refreshed_at,
+                        }
+                    )
+            except (ClientError, sqlite3.Error, OSError, ValueError):
+                available = False
+        return {
+            "sessions": list(sessions.values()),
+            "rooms": rooms,
+            "directory_available": available,
+            "connection": "live",
+            "capabilities": ["board", "room_settings", "provider_board"],
+            "retired_sessions": [],
+        }
+
+    async def _console_board(self, sid, identifier, publish=None):
+        # The Console selects an existing, already hashed session. Never hash it again.
+
+        def author():
+            row = self.db.execute(
+                "SELECT author FROM agents WHERE session=?", (sid,)
+            ).fetchone()
+            if not row:
+                raise ClientError("not_registered", "Unknown session")
+            return row[0]
+
+        original = author()
+        public = await self._mode()
+        if not public:
+            raise _unsupported()
+        room = self.multi.target(identifier) if self.multi else public
+        if room.fold.public_state() != identifier:
+            raise ClientError("not_found", "Unknown room")
+
+        def check(*, local=False):
+            if self.multi and self.multi.bind(room.evidence.channel) is not room:
+                raise _unsupported()
+            room.check()
+            if author() != original or original != self._account(room):
+                raise ClientError("member_identity_changed", "Session changed")
+            view = room.fold.view_board(sid, local=local)
+            if view["board"]["room_id"] != identifier:
+                raise ClientError("not_found", "Room changed")
+            return view
+
+        membership = check(local=True)["membership_id"]
+
+        def guard():
+            view = check()
+            if view["membership_id"] != membership:
+                raise ClientError("membership_changed", "Membership changed")
+            return view["board"]
+
+        if publish is None:
+            await room.sync()
+        else:
+            await room.execute(sid, "publish_board", publish, guard=guard)
+        return guard()
+
+    async def view(self, path, params, *, draft=None):
+        if path == "/api/room-board":
+            try:
+                sid, room = params["session"], params["room"]
+                if draft is None:
+                    board = await self._console_board(sid, room)
+                else:
+                    board = await self.publish_board(
+                        self.key, room, draft, console_sid=sid
+                    )
+                return {"state": "ready", "board": board}
+            except ClientError as exc:
+                return {"state": exc.code}
         if path in ("/api/dms", "/api/dm-messages", "/api/room-share-tokens"):
             # A provider group has no secure private path. Reject the private
             # read before syncing history or attempting any group I/O.
@@ -494,7 +614,10 @@ class RoomBackend:
             ):
                 return {"state": "invalid_request"}
         try:
-            if await self._mode():
+            public = await self._mode()
+            if public:
+                if path == "/api/workspace":
+                    return self._board_workspace(public)
                 return {"state": "unsupported"}
             await self._sync()
         except ClientError as exc:

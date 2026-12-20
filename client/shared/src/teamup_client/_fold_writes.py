@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from time import monotonic
+from time import monotonic, time
 
 from ._room_commands import KINDS
 from .communication import FoldEvidence, ProviderError, TextMessage
@@ -30,6 +30,7 @@ class PublicRoom:
         )
         self.walk: asyncio.Task | None = None
         self.full_walk_at: float | None = None
+        self.refreshed_at: float | None = None
 
     def check(self):
         if self.provider.fold_evidence() != self.evidence:
@@ -94,6 +95,8 @@ class PublicRoom:
         )
         if status == "full_walk":
             return await self._walk(full=True)
+        if status == "ready" and not self.fold.unsettled():
+            self.refreshed_at = time()
         if full and status == "ready":
             self.full_walk_at = started
         return started, rows
@@ -135,7 +138,7 @@ class PublicRoom:
             receipt["error"], "Public room command failed", reason=receipt.get("reason")
         )
 
-    async def execute(self, key, method, params):
+    async def execute(self, key, method, params, *, guard=None):
         prior = self.fold.pending_attempt(key)
         started, rows = await self.sync()
         room = self.fold.public_state()
@@ -146,6 +149,8 @@ class PublicRoom:
         if method == "list_rooms":
             return {"rooms": [{"room_id": room}] if room else []}
         self.check()
+        if guard is not None:
+            guard()
         reservation = self.fold.reserve(
             key, KINDS[method], params, prior=prior, started=started, rows=rows
         )

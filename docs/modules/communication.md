@@ -120,10 +120,10 @@ pagination, a slow or denied channel alongside known rooms, and missing grants.
 
 ### Console board on a public provider room (#524)
 
-**Proposed.** Use the [existing Console board contract](client-console.md#room-board)
+Use the [existing Console board contract](client-console.md#room-board)
 on a verified public fold binding. Native stays unchanged. Ordinary
 groups, private rooms and bindings without evidence cannot publish.
-The proposal adds no agent operation.
+Agents cannot publish boards.
 
 - Both `GET` and `POST /api/room-board?session=ID&room=UUID` require the
   Console launch credential and existing origin checks. POST requires

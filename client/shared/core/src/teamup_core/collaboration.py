@@ -12575,6 +12575,16 @@ class _FoldProjection:
             "SELECT member_id, owner_id FROM room_members JOIN members USING(member_id)"
         ))
 
+    def view_board(self, room: str, member: str) -> dict:
+        """Console projection only. Viewing does not satisfy a member read."""
+        record = _room_member(self._db, room, member)
+        return {
+            "name": record["name"],
+            "membership_id": record["membership_id"],
+            "acknowledged": record["acked_board_version"],
+            "board": self._core._view_board_projection(self._db, room, member, record),
+        }
+
     def command_context(self, room: str, member: str) -> dict:
         """Read public command preconditions without mutating the replicated board."""
         db = self._db
