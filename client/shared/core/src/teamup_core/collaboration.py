@@ -2346,10 +2346,15 @@ class Collaboration:
         self._storage_drain_timed_out = False
         self._storage_active = 0
         self._storage_condition = Condition(Lock())
+        if allow_create is None:
+            allow_create = storage_guard is None
         if storage_guard is not None:
             requested = Path(db_path)
+            exists = requested.exists()
+            if not exists and not allow_create:
+                raise CollaborationError("private_path_database_missing")
             self._storage = storage_guard.acquire(
-                requested, create=not requested.exists()
+                requested, create=not exists and allow_create
             )
             self._storage_state = "open"
             db_path = self._storage.path

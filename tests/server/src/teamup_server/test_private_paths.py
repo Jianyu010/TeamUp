@@ -285,7 +285,7 @@ def test_guard_blocks_replacement_until_close(tmp_path):
 
     private = create_private_directory(tmp_path / "private")
     database = private / "teamup.sqlite3"
-    core = Collaboration(database, {}, storage_guard=WindowsStorageGuard())
+    core = Collaboration(database, {}, storage_guard=WindowsStorageGuard(), allow_create=True)
     try:
         with pytest.raises(OSError):
             os.rename(database, private / "moved.sqlite3")
@@ -301,7 +301,10 @@ def test_closed_collaboration_refuses_new_operations(tmp_path):
     from teamup_server.private_paths import WindowsStorageGuard
 
     private = create_private_directory(tmp_path / "private")
-    core = Collaboration(private / "teamup.sqlite3", {}, storage_guard=WindowsStorageGuard())
+    core = Collaboration(
+        private / "teamup.sqlite3", {},
+        storage_guard=WindowsStorageGuard(), allow_create=True,
+    )
     core.close()
     core.close()
     with pytest.raises(CollaborationError) as failure, core._transaction():
@@ -329,7 +332,7 @@ def test_constructor_releases_the_guard_when_verification_fails(tmp_path):
             return Storage()
 
     with pytest.raises(PrivatePathError):
-        Collaboration(Storage.path, {}, storage_guard=Guard())
+        Collaboration(Storage.path, {}, storage_guard=Guard(), allow_create=True)
     assert closed == [True]
 
 
@@ -381,7 +384,7 @@ def test_close_timeout_keeps_the_guard_and_refuses_new_work(tmp_path):
         def acquire(self, path, *, create):
             return Storage()
 
-    core = Collaboration(Storage.path, {}, storage_guard=Guard())
+    core = Collaboration(Storage.path, {}, storage_guard=Guard(), allow_create=True)
     entered.set()
     # Hold one transaction open while close waits.
     started = threading.Event()
@@ -447,3 +450,30 @@ def test_migration_root_has_no_marker(tmp_path):
     with pytest.raises(ValueError) as failure:
         _require_windows_database(target / "teamup.sqlite3")
     assert str(failure.value) == "private_path_marker_missing"
+
+
+def test_existing_only_never_creates_a_missing_database(tmp_path):
+    from teamup_core import Collaboration, CollaborationError
+
+    acquired = []
+    closed = []
+
+    class Storage:
+        path = tmp_path / "teamup.sqlite3"
+
+        def verify(self):
+            return None
+
+        def close(self):
+            closed.append(True)
+
+    class Guard:
+        def acquire(self, path, *, create):
+            acquired.append(create)
+            return Storage()
+
+    with pytest.raises(CollaborationError) as failure:
+        Collaboration(Storage.path, {}, storage_guard=Guard(), allow_create=False)
+    assert failure.value.code == "private_path_database_missing"
+    assert acquired == [] and closed == []
+    assert not Storage.path.exists()

@@ -435,7 +435,7 @@ def main() -> None:
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
         )
-    except ValueError as exc:
+    except (ValueError, CollaborationError, PrivatePathError) as exc:
         parser.error(str(exc))
     config = uvicorn.Config(
         gateway.app,

@@ -380,8 +380,14 @@ if sys.platform == "win32":
             _windows_private(self._path, directory=False)
             for suffix in ("-wal", "-shm", "-journal"):
                 sidecar = self._path.with_name(self._path.name + suffix)
-                if sidecar.exists():
+                if not sidecar.exists():
+                    continue
+                try:
                     _windows_private(sidecar, directory=False)
+                except PrivatePathError as exc:
+                    if exc.category == "private_path_type" and not sidecar.exists():
+                        continue
+                    raise
             if private_identity(self._path) != self._identity:
                 raise PrivatePathError("private_path_identity_changed")
 
