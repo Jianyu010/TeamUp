@@ -341,8 +341,14 @@ If that run remains queued for 15 minutes without an observed start, the
 collector fails with `queued_timeout`. A run observed in progress keeps the
 existing 105-minute total collection budget. Its timeout is `running_timeout`.
 Other collection failures use `collection_error`. A queue timeout does not
-prove a runner is offline or that a scenario failed. Check the private queue
-before redispatching, since a timed-out run may still execute.
+prove a runner is offline or that a scenario failed.
+
+On `queued_timeout` only, the collector requests cancellation once for the
+private weekly run returned by its own dispatch. This can race a start or
+fail, so the verdict stays red regardless of the cancellation response.
+There is no automatic retry of cancellation or dispatch. Check the private
+queue and restore capacity before rerunning the failed public lane. The
+new attempt requires its own matching result. Other private runs are untouched.
 
 The collector passes only these reason codes through the `agent_failure` job
 output. The report uses `TEAMUP_WEEKLY_AGENT_FAILURE` only to explain a missing
