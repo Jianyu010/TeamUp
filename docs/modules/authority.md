@@ -46,6 +46,10 @@ See [fold storage](../architecture/identity-and-membership.md#fold-driver-and-st
 
 ## Public fold reservations (#502)
 
+The driver reads membership, board and leadership metadata through
+`FoldProjection.command_context` in its transaction. It records the local
+board read separately from replicated state.
+
 One fold entry takes caller intent. After a complete read, derive a stable
 operation UUID from the provider channel scope, authenticated account,
 member key, kind and caller retry key. This works before genesis. Look up

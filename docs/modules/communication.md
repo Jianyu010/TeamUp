@@ -74,6 +74,11 @@ response, non-final row or incomplete observation cannot establish success.
 Use `outcome_unknown` while delivery remains uncertain. Follow the
 [reservation rules](authority.md#public-fold-reservations-502) for retries.
 
+Board publishing uses a bound `RoomBackend.publish_board` call with the same
+session checks and reservation as other writes. The provider Console rejects
+projection POSTs, so this method has no user entry yet. No agent IPC or MCP
+command can publish the board.
+
 ### Private transport capability (#398)
 
 The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. Group-only connections report false, including bots in invitation-only provider channels. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary group text.
