@@ -149,7 +149,9 @@ def pip_install(venv, requirements, *options):
     assert installed.returncode == 0, installed.stderr[-1500:]
 
 
-def build_wheels(out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")):
+def build_wheels(
+    out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")
+):
     """Build one wheel per package directory; return {package: wheel path}."""
     out_dir = Path(out_dir)
     wheels = {}
@@ -176,7 +178,9 @@ def install_venv(venv, packages):
     """
     create_venv(venv)
     # A workspace source would silently install editable copies from the checkout.
-    pip_install(venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources")
+    pip_install(
+        venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources"
+    )
     return Path(venv) / "bin"
 
 
@@ -564,6 +568,7 @@ def _run_with_tty_windows(argv, answers, env, timeout):
         input=payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        check=False,
         env=clean_env() | (env or {}),
         cwd=ROOT,
         timeout=timeout,
@@ -602,7 +607,9 @@ class FakeHarness:
                 yield self
 
     def env(self):
-        assert self.socket_path is not None, "enter running() before launching the agent"
+        assert self.socket_path is not None, (
+            "enter running() before launching the agent"
+        )
         return {
             "CLAUDE_CODE_SESSION_ID": self.session_id,
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
@@ -628,7 +635,9 @@ class _ReadinessFailure:
     IDENTITY = "identity_changed_not_accepted"
     HUNG = "call_hung"
     EXITED = "process_exited"
-    ALLOWED = frozenset((MISSING, STALE, CHANGED, DENIED, UNAVAILABLE, IDENTITY, HUNG, EXITED))
+    ALLOWED = frozenset(
+        (MISSING, STALE, CHANGED, DENIED, UNAVAILABLE, IDENTITY, HUNG, EXITED)
+    )
 
 
 def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
@@ -697,7 +706,11 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             if isinstance(exc, KeyboardInterrupt):
                 interruption = KeyboardInterrupt()
             elif isinstance(exc, SystemExit):
-                interruption = SystemExit(0 if exc.code is None or (type(exc.code) is int and exc.code == 0) else 1)
+                interruption = SystemExit(
+                    0
+                    if exc.code is None or (type(exc.code) is int and exc.code == 0)
+                    else 1
+                )
             else:
                 # Cancellation in the private loop must not cancel the caller's task.
                 unexpected = True
@@ -715,7 +728,9 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             raise AssertionError(last)
         if unexpected:
             raise AssertionError(f"Client readiness failed: {last}")
-        raise AssertionError(f"Timed out after {timeout}s waiting for client socket: {last}")
+        raise AssertionError(
+            f"Timed out after {timeout}s waiting for client socket: {last}"
+        )
 
 
 class Developer:
@@ -797,9 +812,21 @@ class Developer:
         binding = self.bindings[index]
         argv, env = command("client", self.bin_dir)
         result = subprocess.run(
-            [*argv, "wake", "--config", str(self.config_path), binding["harness_instance_id"],
-             binding["session_key"], *(f"--room={room}" for room in rooms)],
-            capture_output=True, text=True, env=clean_env() | env, cwd=ROOT, timeout=60, check=False,
+            [
+                *argv,
+                "wake",
+                "--config",
+                str(self.config_path),
+                binding["harness_instance_id"],
+                binding["session_key"],
+                *(f"--room={room}" for room in rooms),
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env() | env,
+            cwd=ROOT,
+            timeout=60,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
 
@@ -835,7 +862,9 @@ class Developer:
     async def agent(self, index=0):
         argv, env = command("mcp", self.bin_dir)
         harness = (
-            self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}
+            self.harnesses[index].env()
+            if index in getattr(self, "harnesses", {})
+            else {}
         )
         source = identity_source_for(harness)
         launch = StdioServerParameters(

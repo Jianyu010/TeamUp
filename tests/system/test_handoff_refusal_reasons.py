@@ -10,9 +10,9 @@ from _stack import deploy, tool
 
 
 async def registered(session, name):
-    return (
-        await tool(session, "register", name=name, description="Checks refusals.")
-    )["member_id"]
+    return (await tool(session, "register", name=name, description="Checks refusals."))[
+        "member_id"
+    ]
 
 
 async def acknowledge(session, room):
@@ -59,9 +59,9 @@ def test_handoff_refusal_reasons_over_mcp(ws):
             membership_id = next(
                 row["membership_id"] for row in members if row["member_id"] == peer_id
             )
-            epoch = (
-                await tool(owner, "room_leadership_candidates", room_id=room)
-            )["leadership_epoch"]
+            epoch = (await tool(owner, "room_leadership_candidates", room_id=room))[
+                "leadership_epoch"
+            ]
 
             async def refusal(**arguments):
                 response = await owner.call_tool(
@@ -70,9 +70,7 @@ def test_handoff_refusal_reasons_over_mcp(ws):
                 assert response.isError, response.content
                 return response.content[0].text
 
-            text = await refusal(
-                room_id=room, leadership_epoch=epoch + 1, mode="auto"
-            )
+            text = await refusal(room_id=room, leadership_epoch=epoch + 1, mode="auto")
             assert "reason: stale_epoch" in text, text
 
             text = await refusal(

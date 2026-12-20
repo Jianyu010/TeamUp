@@ -83,9 +83,12 @@ def transcript(ws):
             headers = {"Origin": origin.rstrip("/")}
             credentials = {"username": "carol", "password": password}
             assert console.post(endpoint, json=credentials).status_code == 403
-            assert console.post(
-                endpoint, headers={**headers, "Authorization": ""}, json=credentials
-            ).status_code == 401
+            assert (
+                console.post(
+                    endpoint, headers={**headers, "Authorization": ""}, json=credentials
+                ).status_code
+                == 401
+            )
             failures = (
                 {"username": "unknown", "password": password},
                 {"username": "carol", "password": new_secret()},
@@ -123,14 +126,19 @@ def transcript(ws):
             wake = "/api/wake-settings"
             assert console.get(wake).json() == {"state": "ready", "enabled": True}
             assert console.post(wake, json={"enabled": False}).status_code == 403
-            assert console.post(wake, headers=headers, json={"enabled": "false"}).status_code == 400
-            assert console.post(wake, headers=headers, json={"enabled": False}).json() == {
-                "state": "ready", "enabled": False
-            }
+            assert (
+                console.post(
+                    wake, headers=headers, json={"enabled": "false"}
+                ).status_code
+                == 400
+            )
+            assert console.post(
+                wake, headers=headers, json={"enabled": False}
+            ).json() == {"state": "ready", "enabled": False}
             assert console.get(wake).json() == {"state": "ready", "enabled": False}
-            assert console.post(wake, headers=headers, json={"enabled": True}).json() == {
-                "state": "ready", "enabled": True
-            }
+            assert console.post(
+                wake, headers=headers, json={"enabled": True}
+            ).json() == {"state": "ready", "enabled": True}
             response = console.get("/api/workspace")
             response.raise_for_status()
             (session,) = response.json()["sessions"]

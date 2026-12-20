@@ -27,7 +27,9 @@ def read_previews(console, **params):
 def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
     with room_sync_stack(ws, desktop=True) as stack:
         room = stack.create_room(name="Warm history", history_policy="since_joining")
-        other = stack.create_room(name="Unopened neighbor", history_policy="since_joining")
+        other = stack.create_room(
+            name="Unopened neighbor", history_policy="since_joining"
+        )
         history = [
             stack.api.send(stack.writer, room, f"Message {number}")
             for number in range(105)
@@ -38,7 +40,8 @@ def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
         with console_listener(stack.first_reader, desktop=True) as (console, _):
             origin = {"Origin": str(console.base_url).rstrip("/")}
             sign_in = console.post(
-                "/api/login", headers=origin,
+                "/api/login",
+                headers=origin,
                 json={"username": stack.account, "password": stack.password},
             )
             assert sign_in.status_code == 200 and sign_in.json()["state"] == "ready"
@@ -48,7 +51,8 @@ def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
             def warmed():
                 batch = read_previews(console)
                 complete = {
-                    entry["room"]: entry for entry in batch.get("previews", ())
+                    entry["room"]: entry
+                    for entry in batch.get("previews", ())
                     if "chat" in entry and "members" in entry
                 }
                 return complete if complete.keys() == {room, other} else None
@@ -62,14 +66,32 @@ def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
             assert views[room]["member_id"] == stack.reader.member_id
 
             calls_before = len(stack.relay.calls(history_path))
-            assert transcript(console_room(
-                console, session, room, before=history[-20]["message_id"], limit=20,
-            )) == expected[-40:-20]
+            assert (
+                transcript(
+                    console_room(
+                        console,
+                        session,
+                        room,
+                        before=history[-20]["message_id"],
+                        limit=20,
+                    )
+                )
+                == expected[-40:-20]
+            )
             assert len(stack.relay.calls(history_path)) == calls_before
 
-            assert transcript(console_room(
-                console, session, room, before=history[5]["message_id"], limit=20,
-            )) == expected[:5]
+            assert (
+                transcript(
+                    console_room(
+                        console,
+                        session,
+                        room,
+                        before=history[5]["message_id"],
+                        limit=20,
+                    )
+                )
+                == expected[:5]
+            )
             [fallback] = stack.relay.calls(history_path)[calls_before:]
             assert fallback.query["limit"] == "20"
             assert fallback.query["before"] == str(history[5]["message_id"])
@@ -78,7 +100,8 @@ def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
             leave = console.post(
                 "/api/sessions/leave",
                 params={
-                    "session": session, "room": room,
+                    "session": session,
+                    "room": room,
                     "membership_id": views[room]["membership_id"],
                 },
                 headers=origin,
@@ -86,6 +109,12 @@ def test_private_console_warms_unopened_rooms_and_pages_authorized_history(ws):
             assert leave.json()["state"] == "ready"
             batch = read_previews(console, after=revision)
             assert room not in {entry["room"] for entry in batch.get("scopes", ())}
-            denied = console_room(console, session, room, before=history[-20]["message_id"], limit=20)
-            assert denied["state"] in {"not_found", "membership_changed", "unauthorized"}
+            denied = console_room(
+                console, session, room, before=history[-20]["message_id"], limit=20
+            )
+            assert denied["state"] in {
+                "not_found",
+                "membership_changed",
+                "unauthorized",
+            }
             assert denied.get("messages", []) == []

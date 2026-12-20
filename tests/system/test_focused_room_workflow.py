@@ -6,7 +6,6 @@ from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 
 import pytest
-
 from _stack import deploy, tool
 
 
@@ -48,7 +47,11 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
     async def trust(room_id, leader_agent, lead_account_token, *usernames):
         pool = await tool(leader_agent, "room_trusted_pool", room_id=room_id)
         add_ids = [
-            next(c["owner_id"] for c in pool["candidate_accounts"] if c["username"] == name)
+            next(
+                c["owner_id"]
+                for c in pool["candidate_accounts"]
+                if c["username"] == name
+            )
             for name in usernames
         ]
         prop = await tool(
@@ -241,7 +244,9 @@ def test_invite_handoff_and_child_close_over_stdio(ws):
     server.start()
     for dev in developers:
         dev.start()
-    asyncio.run(asyncio.wait_for(exercise_focused_room(server, accounts, *developers), 65))
+    asyncio.run(
+        asyncio.wait_for(exercise_focused_room(server, accounts, *developers), 65)
+    )
 
 
 FOCUSED_TOOLS = {
@@ -252,7 +257,12 @@ FOCUSED_TOOLS = {
     "teamup_room_leadership_candidates": {"room_id"},
     "teamup_handoff_room_leadership": {"room_id", "leadership_epoch", "mode"},
     "teamup_confirm_room_leadership": {"room_id", "leadership_epoch"},
-    "teamup_appoint_room_deputy": {"room_id", "leadership_epoch", "member_id", "membership_id"},
+    "teamup_appoint_room_deputy": {
+        "room_id",
+        "leadership_epoch",
+        "member_id",
+        "membership_id",
+    },
 }
 
 
