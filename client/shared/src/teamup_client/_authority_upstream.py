@@ -13,7 +13,7 @@ from ._authority_projection import RETRY_BASE_SECONDS
 from ._protocol import is_integer, is_secret, is_string, is_uuid
 from ._upstream import ERROR_MESSAGES, unavailable
 from .communication import ProviderError
-from .ipc import ClientError
+from .ipc import ClientError, refusal_reason
 
 
 def _require(condition):
@@ -27,13 +27,15 @@ def _flags(values, *keys):
     return {key: v is True or v == "true" for key, v in values.items()}
 
 
-def _error(code, member_auth=True):
+def _error(code, member_auth=True, reason=None):
     if member_auth and code in ("unauthorized", "session_expired", "session_revoked"):
         return ClientError(
             "not_registered", "This binding has not registered with TeamUp"
         )
     return ClientError(
-        code, ERROR_MESSAGES.get(code, "Local authority rejected the request")
+        code,
+        ERROR_MESSAGES.get(code, "Local authority rejected the request"),
+        reason=refusal_reason(reason),
     )
 
 
@@ -201,7 +203,7 @@ class LocalAuthorityUpstream:
             try:
                 core.require_public_rooms_only()
             except CollaborationError as exc:
-                raise _error(exc.code) from None
+                raise _error(exc.code, reason=exc.reason) from None
         self.public_rooms_only = not secure_private
         self.server_socket = None
         self._core = core
@@ -379,7 +381,7 @@ class LocalAuthorityUpstream:
                 {} if body is None else body,
             )
         except CollaborationError as exc:
-            raise _error(exc.code, member_auth) from None
+            raise _error(exc.code, member_auth, exc.reason) from None
         except (JournalError, sqlite3.Error, OSError):
             raise unavailable() from None
         except (TypeError, ValueError, OverflowError):
@@ -409,7 +411,7 @@ class LocalAuthorityUpstream:
         try:
             subscribe = await self._submit(self._core.inbox_changes, token)
         except CollaborationError as exc:
-            raise _error(exc.code) from None
+            raise _error(exc.code, reason=exc.reason) from None
         except (JournalError, sqlite3.Error, OSError):
             raise unavailable() from None
 

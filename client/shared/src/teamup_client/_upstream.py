@@ -11,7 +11,7 @@ import httpx
 
 from ._local import LocalError, private_forward_socket
 from ._protocol import decode_json, is_integer, is_secret, is_string
-from .ipc import HANDOFF_REFUSAL_REASONS, ClientError
+from .ipc import ClientError, refusal_reason
 
 
 class Request(Protocol):
@@ -107,13 +107,6 @@ _SERVER_SEND_REJECTIONS = frozenset({
 })
 
 
-def _refusal_reason(error) -> str | None:
-    reason = error.get("reason") if isinstance(error, dict) else None
-    if isinstance(reason, str) and reason in HANDOFF_REFUSAL_REASONS:
-        return reason
-    return None
-
-
 def _send_status_error(response, *, member_auth):
     """Pass through only a defined 4xx Server rejection; anything else is unknown."""
     status = response.status_code
@@ -135,7 +128,9 @@ def _send_status_error(response, *, member_auth):
     return ClientError(
         code,
         ERROR_MESSAGES.get(code, "Server rejected the request"),
-        reason=_refusal_reason(error),
+        reason=refusal_reason(
+            error.get("reason") if isinstance(error, dict) else None
+        ),
     )
 
 
@@ -153,7 +148,9 @@ def _status_error(response, *, member_auth):
             return ClientError(
                 code,
                 ERROR_MESSAGES.get(code, "Server rejected the request"),
-                reason=_refusal_reason(error),
+                reason=refusal_reason(
+                    error.get("reason") if isinstance(error, dict) else None
+                ),
             )
     except (KeyError, TypeError, ValueError, RecursionError):
         pass

@@ -13,7 +13,7 @@ from teamup_core import CollaborationError, FoldProjection, envelope
 
 from ._authority_rooms import command_parameters
 from .authority import write_transaction
-from .ipc import ClientError
+from .ipc import ClientError, refusal_reason
 
 
 @dataclass(frozen=True)
@@ -400,6 +400,9 @@ class Fold:
             )
         except (CollaborationError, ClientError) as exc:
             receipt = {"error": exc.code}
+            reason = refusal_reason(getattr(exc, "reason", None))
+            if reason is not None:
+                receipt["reason"] = reason
         else:
             receipt = {"result": result}
             if recipients:
