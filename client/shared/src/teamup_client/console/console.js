@@ -196,6 +196,8 @@ const maintenanceNotice = maintenanceNoticePanel({
   dismiss: get("dismiss-maintenance-notice"),
 });
 
+const providerBoard = () => state.workspace?.capabilities?.includes("provider_board") === true;
+
 function supports(capability) {
   return !state.workspace.capabilities || state.workspace.capabilities.includes(capability);
 }
@@ -336,7 +338,7 @@ function applyRoomPreview(preview, {paint = true} = {}) {
 }
 
 function refreshRoomRoster({revalidate = false} = {}) {
-  if (readOnly()) return;
+  if (providerBoard() || readOnly()) return;
   if (revalidate || !warmRooms() || !activePreviewRoster) {
     void members.refresh({preservePresence: warmRooms()});
   }
@@ -449,7 +451,7 @@ function roomAuthority(room) {
 }
 
 const boardPanel = roomBoard({
-  get, request: read, roomCommandError, readOnly,
+  get, request: read, roomCommandError, readOnly, providerBoard,
   onEditorClosed: () => closeRoomSettingsDrawer(),
   onPublished: () => closeRoomSettingsDrawer(),
 });
@@ -619,7 +621,7 @@ const roomShare = roomShareDialog({
   get, renderSessionChoices, request: read, refresh,
   workspace: () => state.workspace,
   focused: () => state.focused,
-  available: () => !readOnly() && supports("room_settings"),
+  available: () => !readOnly() && supports("room_settings") && !providerBoard(),
   connectionName: async () => {
     if (!desktop) return location.host;
     if (state.workspace.native_shell) return "Current session connection";
@@ -766,20 +768,21 @@ function renderRoomView() {
   const view = state.roomView;
   get("detail").toggleAttribute("data-preview", !joined);
   get("room-preview").hidden = joined;
-  get("chat-heading").hidden = !joined;
-  get("member-rail").hidden = !joined;
-  get("settings-open-board").hidden = !joined;
-  get("settings-open-pool").hidden = !joined;
-  get("settings-open-invite").hidden = !joined;
-  get("settings-open-visibility").hidden = !joined;
-  get("settings-menu-divider").hidden = !joined;
+  const boardOnly = providerBoard();
+  get("chat-heading").hidden = !joined || boardOnly;
+  get("member-rail").hidden = !joined || boardOnly;
+  get("settings-open-board").hidden = !joined || !supports("board");
+  get("settings-open-pool").hidden = !joined || !supports("focused_rooms");
+  get("settings-open-invite").hidden = !joined || boardOnly;
+  get("settings-open-visibility").hidden = !joined || boardOnly;
+  get("settings-menu-divider").hidden = !joined || boardOnly;
   get("tasks-tab").setAttribute("aria-pressed", String(view === "tasks"));
   get("focus-tab").setAttribute("aria-pressed", String(view === "focus"));
   get("chats-tab").setAttribute("aria-pressed", String(view === "chats"));
   get("chat-refresh-status").hidden = view !== "chats";
   get("task-board").hidden = !joined || view !== "tasks";
   get("focus-board").hidden = !joined || view !== "focus";
-  get("chat-scroll").hidden = !joined || view !== "chats";
+  get("chat-scroll").hidden = !joined || boardOnly || view !== "chats";
 }
 
 const roomSettingsBtn = get("room-settings-btn");
@@ -818,7 +821,7 @@ function closeRoomSettingsDrawer() {
 }
 
 function openRoomSettingsDrawer(pane) {
-  if (!roomSettingsDrawer) return;
+  if (!roomSettingsDrawer || get("settings-open-" + pane).hidden) return;
   closeRoomSettingsMenu();
   activeSettingsPane = pane;
   get("room-settings-drawer-title").textContent = roomSettingsTitles[pane] ?? "Room settings";
@@ -850,6 +853,7 @@ async function saveViewedChat() {
 }
 
 function refreshRoomView({revalidate = false, entering = false, background = false} = {}) {
+  if (providerBoard()) return true;
   if (state.roomView === "tasks") {
     return tasks.refresh({force: revalidate || entering, revalidate, background});
   }
@@ -1183,8 +1187,11 @@ function renderRoomHeader() {
     current: entry.current,
     acknowledged: entry.acknowledged,
     membership_id: entry.membership_id,
+    refreshed_at: room.refreshed_at,
   }));
-  const preferredBoardSession = roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
+  const preferredBoardSession = providerBoard()
+    ? room.memberships.find((entry) => entry.can_edit)?.session ?? state.reader
+    : roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
   if (supports("board")) boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
@@ -1618,6 +1625,7 @@ function changeAuthority() {
 }
 
 function clearCachedViews() {
+  boardPanel.reconcile(null);
   changeAuthority();
   clearRoomViews();
   state.requestNumber++;
@@ -1806,6 +1814,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     clearCachedViews();
   }
   state.workspace = snapshot;
+  boardPanel.reconcile(snapshot);
   renderCapabilities();
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();

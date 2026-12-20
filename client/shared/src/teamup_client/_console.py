@@ -49,6 +49,7 @@ NATIVE_GENERATION_PROBE_SECONDS = 3
 NATIVE_GENERATION_TOTAL_SECONDS = 6
 REJECT_DRAIN_SECONDS = 1
 CONSOLE_REQUEST_SECONDS = 18
+PROVIDER_BOARD_SECONDS = 60
 ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
 ROOM_READ_PATHS = {
     "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
@@ -1122,6 +1123,9 @@ class Handler(BaseHTTPRequestHandler):
         if self._projection is not None:
             try:
                 params = self._params(target.query)
+                if target.path == "/api/room-board":
+                    self._board_params(params)
+                    self._action_body(required=False)
             except ValueError:
                 self._json(400, {"state":"invalid_request"})
                 return
@@ -1204,7 +1208,7 @@ class Handler(BaseHTTPRequestHandler):
         self._run(operation)
 
     def do_POST(self):
-        if self._projection is not None:
+        if self._projection is not None and self.path.partition("?")[0] != "/api/room-board":
             self._json(403, {"state":"forbidden"})
             return
         if not self._origin_allowed(write=True):
@@ -1215,6 +1219,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             target = urlsplit(self.path)
+            if self._projection is not None:
+                params = self._params(target.query)
+                self._board_params(params)
+                self._run(self._projection(target.path, params, draft=self._board_draft()), write=True)
+                return
             if target.path == "/api/connection/stop-for-update":
                 if self._loopback_host is None or self._session.finish_update is None:
                     self._json(404, {"state": "not_found"})
@@ -1287,6 +1296,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._run(operation, write=True)
 
+    @staticmethod
+    def _board_params(params):
+        if (set(params) != {"session", "room"} or not is_uuid(params["room"])
+                or not is_string(params["session"])):
+            raise ValueError
+
+    def _board_draft(self):
+        draft = self._action_body(required=True)
+        if (
+            set(draft) != {"version", "rules", "protocol"}
+            or not is_integer(draft["version"], 1)
+            or not is_string(draft["rules"], 8000)
+            or not is_string(draft["protocol"], 8000)
+        ):
+            raise ValueError
+        return draft
+
     def _write_operation(self, path, query):
         if path == "/api/admin/session" and self._loopback_host is not None:
             if query:
@@ -1343,17 +1369,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/room-board":
             params = self._params(query)
-            if set(params) != {"room", "session"} or not is_uuid(params["room"]):
-                raise ValueError
-            draft = self._action_body(required=True)
-            if (
-                set(draft) != {"version", "rules", "protocol"}
-                or not is_integer(draft["version"], 1)
-                or not is_string(draft["rules"], 8000)
-                or not is_string(draft["protocol"], 8000)
-            ):
-                raise ValueError
-            return self._reader.room_board(params["session"], params["room"], draft)
+            self._board_params(params)
+            return self._reader.room_board(params["session"], params["room"], self._board_draft())
 
         if path in {
             "/api/room-share-tokens", "/api/room-share-tokens/revoke", "/api/room-share-tokens/redeem",
@@ -1727,7 +1744,8 @@ class Handler(BaseHTTPRequestHandler):
             pending = operation
         future = asyncio.run_coroutine_threadsafe(pending, self._loop)
         try:
-            timeout = (
+            provider_post = write and self._projection is not None
+            timeout = PROVIDER_BOARD_SECONDS if provider_post else (
                 ROOM_REQUEST_SECONDS
                 if not write and urlsplit(self.path).path in ROOM_READ_PATHS
                 else CONSOLE_REQUEST_SECONDS
@@ -1735,7 +1753,7 @@ class Handler(BaseHTTPRequestHandler):
             data = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._json(503, {"state": "unavailable"})
+            self._json(503, {"state": "outcome_unknown" if provider_post else "unavailable"})
         except (
             ClientError,
             OSError,
@@ -1745,7 +1763,7 @@ class Handler(BaseHTTPRequestHandler):
             sqlite3.Error,
             concurrent.futures.CancelledError,
         ):
-            self._json(503, {"state": "unavailable"})
+            self._json(503, {"state": "outcome_unknown" if provider_post else "unavailable"})
         else:
             status = (
                 {
@@ -1818,8 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             return self._reader.archived_room(params["session"], params["room"], before)
         if path == "/api/room-board":
-            if set(params) != {"session", "room"} or not is_uuid(params["room"]):
-                raise ValueError
+            self._board_params(params)
             return self._reader.room_board(params["session"], params["room"])
         if path == "/api/room-members":
             if set(params) != {"session", "room"} or not is_uuid(params["room"]):

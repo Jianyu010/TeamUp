@@ -306,6 +306,26 @@ class Fold:
             self._save(db, state, state.cursor)
             return {"room_id": state.room, **context["board"]}
 
+    def view_board(self, key, *, local=False):
+        """Use the applied prefix for workspace metadata and confirmed publishes."""
+        with write_transaction(self._path) as db:
+            state = self._load(db)
+            if state.private:
+                raise ClientError("private_transport_unavailable", "Private room")
+            if state.status != "ready":
+                raise ClientError(state.status, "Room unavailable")
+            if not state.room:
+                raise ClientError("not_found", "No room")
+            member = self.member_id(self._reader, key)
+            if member in state.incomplete or state.revoking:
+                raise ClientError("unavailable", "Membership unavailable")
+            if not local and state.unsettled_since is not None:
+                raise ClientError("catching_up", "Board not settled")
+            try:
+                return FoldProjection(db, self._scope).view_board(state.room, member)
+            except CollaborationError as exc:
+                raise ClientError(exc.code, "Board unavailable") from None
+
     def public_membership(self, key):
         """List a session from the same projection used by command dispatch."""
         with write_transaction(self._path) as db:

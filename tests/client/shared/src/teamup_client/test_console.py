@@ -2572,6 +2572,7 @@ def test_group_only_transport_denies_the_private_read_before_any_group_io():
                     assert denied.accesses == 0
                 finally:
                     await denied_backend.shutdown()
+                    denied_backend.mail.close()
 
                 workspace = await backend.view("/api/workspace", {})
                 assert "dm_index" not in workspace["capabilities"]
@@ -2579,6 +2580,7 @@ def test_group_only_transport_denies_the_private_read_before_any_group_io():
                 assert provider.accesses > 0
             finally:
                 await backend.shutdown()
+                backend.mail.close()
 
     asyncio.run(scenario())
 
