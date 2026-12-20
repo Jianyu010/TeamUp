@@ -4,6 +4,75 @@
 
 > POSIX hosts only until #492: the ops tooling (backup, restore, server update) checks ownership with POSIX-only `os.geteuid()`, so it does not run on Windows.
 
+## Windows host (#492)
+
+Status: contract proposed; the code, the Windows server-startup refusal and the
+Windows migration cell land together. Until then the banner above stays
+accurate.
+
+A Windows host runs `teamup-server` and the snapshot/restore tools under the
+service account that owns the data directory. POSIX owner and mode checks stay
+exactly as they are. Windows uses the equivalent ACL rule:
+
+- **Owner.** The data directory and the database file must be owned by the
+  service account that runs the Server.
+- **DACL.** Only that account and `LocalSystem` may hold an allow ACE.
+  Ordinary allow grants to `Administrators`, `Users`, `Authenticated Users`,
+  `Everyone` or any other account or group are refused, even though an
+  administrator can take ownership: privileged takeover is not the same as an
+  existing grant to read private data.
+- **Inheritance.** Unsafe inherited allow ACEs are refused, including
+  inheritance that would reach files created later. Create the directory with
+  inheritance disabled and grant only the service account and `LocalSystem`.
+- **Fail closed.** A missing, null, unreadable or unsupported DACL, an
+  unsupported permission, or an API failure is a refusal. The tool never skips
+  the check.
+- **Links and sidecars.** A reparse point (junction or symbolic link) at the
+  data directory or database is refused. SQLite sidecars are checked like the
+  database.
+- **Where it runs.** The same check applies before the Server opens SQLite,
+  before a snapshot is published, before a restore replaces a file, and before
+  the maintenance-notice store is opened.
+
+Operators create the directory like this, replacing the account:
+
+```powershell
+$account = "CONTOSO\teamup"
+New-Item -ItemType Directory C:\ProgramData\TeamUp
+icacls C:\ProgramData\TeamUp /inheritance:r
+icacls C:\ProgramData\TeamUp /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+```
+
+### Compatibility change: Windows startup refusal
+
+The Server refuses to start when the data directory is not private. That is a
+new refusal on Windows and a documented compatibility change: an existing
+Windows deployment with a permissive directory must fix the ACL before
+upgrading. POSIX startup behavior is unchanged. The error names the path and
+the failing rule.
+
+**Snapshot, restore and migration.** `snapshot_sqlite.py`,
+`restore_backup.py` and the Native migration cell use the shared check. The
+Windows publish path opens the destination exclusively, writes and flushes it,
+then replaces it without following a reparse point; the POSIX directory-FD and
+link path stays as it is. A failed check or capture publishes nothing. The
+Linux receiver, scheduled off-host backups and the server update service
+remain POSIX-only in v1; a Windows host does not run them.
+
+The remaining POSIX dependencies are explicit and stay unsupported on Windows
+until separately decided: `snapshot_sqlite.py` directory FDs and `os.link`,
+`pull_backup.py` `fcntl` locking and `O_NOFOLLOW`, and the AF_UNIX transport
+in `admin_updates/runner.py`. `pull_backup.py`, `dispatch_backup.py` and the
+receiver timer are not installed on Windows.
+
+**Tests.** A private directory starts and serves a loopback request; an
+inherited `Users` or `Administrators` ACE refuses startup with the typed error.
+The helper is tested for owner match and mismatch, inherited ACE, an explicit
+`Administrators` grant, `LocalSystem`, a missing or unreadable DACL, a reparse
+point and a sidecar. Snapshot and restore round-trip on Windows, and a failed
+check leaves no destination. The Native `migration` parity cell runs on
+Windows. The existing POSIX suite runs unchanged.
+
 Backups are opt-in operational tooling. TeamUp Server, Client, and MCP can be installed and upgraded independently of the backup job. Collaboration owns application access to the live database, which stays on the source host. A backup is a read-only snapshot taken through SQLite’s online backup API under the OS identity that owns the database.
 
 ## Take a snapshot

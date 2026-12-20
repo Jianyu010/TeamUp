@@ -4,6 +4,38 @@
 
 > 在 #492 解决之前仅支持 POSIX 主机：运维工具（备份、恢复、服务端更新）使用仅 POSIX 可用的 `os.geteuid()` 检查所有权，因此无法在 Windows 上运行。
 
+## Windows 主机（#492）
+
+状态：契约提案；代码、Windows 启动拒绝和 Windows migration 单元会在同一次变更中落地。在此之前，上面的提示仍然准确。
+
+Windows 主机以拥有数据目录的服务账户运行 `teamup-server` 和快照/恢复工具。POSIX 的所有者与权限位检查保持原样；Windows 使用等价的 ACL 规则：
+
+- **所有者。** 数据目录和数据库文件必须归运行 Server 的服务账户所有。
+- **DACL。** 只允许该账户和 `LocalSystem` 持有允许 ACE。对 `Administrators`、`Users`、`Authenticated Users`、`Everyone` 或其他任何账户/组的普通允许授权都会被拒绝；管理员可以取得所有权，但“特权接管”与“已存在的读取授权”不是一回事。
+- **继承。** 不安全继承来的允许 ACE 会被拒绝，包括会传给后续新建文件的继承。创建目录时应关闭继承，只授权服务账户和 `LocalSystem`。
+- **失败即拒绝。** DACL 缺失、为 null、不可读、包含不支持的权限或 API 调用失败，都按拒绝处理。工具不得跳过检查。
+- **链接与 sidecar。** 数据目录或数据库是重解析点（junction 或符号链接）时拒绝。SQLite sidecar 与数据库同样检查。
+- **检查位置。** Server 打开 SQLite 前、发布快照前、恢复替换文件前、打开维护通知存储前，都执行同一检查。
+
+运维人员可按以下方式创建目录，并替换账户：
+
+```powershell
+$account = "CONTOSO\teamup"
+New-Item -ItemType Directory C:\ProgramData\TeamUp
+icacls C:\ProgramData\TeamUp /inheritance:r
+icacls C:\ProgramData\TeamUp /grant:r "${account}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F"
+```
+
+### 兼容性变化：Windows 启动拒绝
+
+数据目录不私有时，Server 拒绝启动。这是 Windows 上新增的拒绝，也是需要记录的兼容性变化：已有 Windows 部署必须先修正 ACL 再升级。POSIX 启动行为不变。错误会指出路径和失败的规则。
+
+**快照、恢复与迁移。** `snapshot_sqlite.py`、`restore_backup.py` 和 Native migration 单元使用同一检查。Windows 发布路径以独占方式打开目标，写入并刷新后替换，且不跟随重解析点；POSIX 的目录 FD 与 link 路径保持不变。检查或捕获失败时不发布任何文件。Linux receiver、定时异地备份和服务端更新服务在 v1 仍仅支持 POSIX；Windows 主机不运行它们。
+
+其余 POSIX 依赖是明确的，未单独决定前在 Windows 上保持不支持：`snapshot_sqlite.py` 的目录 FD 与 `os.link`，`pull_backup.py` 的 `fcntl` 锁与 `O_NOFOLLOW`，以及 `admin_updates/runner.py` 的 AF_UNIX 传输。`pull_backup.py`、`dispatch_backup.py` 和 receiver timer 不安装到 Windows。
+
+**测试。** 私有目录可启动并响应一次 loopback 请求；存在继承的 `Users` 或 `Administrators` ACE 时以类型化错误拒绝启动。helper 覆盖所有者匹配/不匹配、继承 ACE、显式 `Administrators` 授权、`LocalSystem`、DACL 缺失或不可读、重解析点和 sidecar。Windows 上完成快照/恢复往返，检查失败时不留下目标文件。Native `migration` parity 单元在 Windows 上运行。现有 POSIX 套件保持不变。
+
 备份是由运维人员按需启用的功能。TeamUp Server、Client 和 MCP 的安装与升级独立于备份任务。在线数据库保留在源主机，应用内由 Collaboration 负责访问。备份任务以数据库所有者的操作系统身份，通过 SQLite 在线备份 API 获取只读快照。
 
 ## 获取快照
