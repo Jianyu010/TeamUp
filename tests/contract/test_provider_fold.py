@@ -1670,12 +1670,69 @@ def test_reopen_finds_a_deletion_below_the_anchor_page(tmp_path):
 
 def test_a_failed_full_walk_stays_due(tmp_path):
     import asyncio
+    from time import monotonic
 
     from teamup_client.communication import ProviderError
 
-    room, provider = _public_room(tmp_path, 5)
-    room.full_walk_at = None
+    room, provider = _public_room(tmp_path, 150)
+    due = monotonic() - 86401
+    room.full_walk_at = due
     provider.fail = True
     with pytest.raises(ProviderError):
         asyncio.run(room._walk())
-    assert room.full_walk_at is None
+    assert room.full_walk_at == due
+    provider.fail = False
+    provider.calls = 0
+    asyncio.run(room._walk())
+    assert provider.calls == 2
+
+
+def _strip_anchor(f):
+    import json
+
+    with closing(sqlite3.connect(f._path)) as db, db:
+        row = db.execute("SELECT state FROM fold_state").fetchone()
+        state = json.loads(row[0])
+        state.pop("anchor_position", None)
+        state.pop("anchor_chain", None)
+        db.execute("UPDATE fold_state SET state=?", (json.dumps(state),))
+
+
+def test_missing_anchor_with_a_changed_row_diverges_and_persists(tmp_path):
+    f, h, _mid = start(tmp_path)
+    commit(f, h)
+    _strip_anchor(f)
+    changed = [replace(h[0], text="changed")]
+    status = f.refresh(
+        changed,
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert status == "diverged"
+    assert (
+        replica(tmp_path).read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
+        == "diverged"
+    )
+
+
+def test_missing_anchor_with_a_missing_row_diverges_and_persists(tmp_path):
+    f, h, _mid = start(tmp_path)
+    h.append(row(2, op(2, "join_room", key="two", membership_revision=0)))
+    commit(f, h)
+    _strip_anchor(f)
+    status = f.refresh(
+        h[:-1],
+        readers=("A",),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        started=0,
+        full=True,
+    )
+    assert status == "diverged"
+    assert (
+        replica(tmp_path).read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
+        == "diverged"
+    )

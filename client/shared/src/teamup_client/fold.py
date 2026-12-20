@@ -569,7 +569,6 @@ class Fold:
                 raise ValueError("Expected history coverage time")
 
             base = 0
-            chains: dict[int, str] = {}
             if not full:
                 if old and (state.anchor_position is None or not state.anchor_chain):
                     return "full_walk"
@@ -612,13 +611,14 @@ class Fold:
                         else:
                             return "full_walk"
                         break
-                    if full:
-                        chains[absolute] = chain
-                        if absolute == old - 1 and stored_chain and chain != stored_chain:
+                    if full and absolute == old - 1:
+                        if stored_chain and chain != stored_chain:
                             state.diverge(
                                 row.sender if row.edited else "history_lost"
                             )
                             break
+                        state.anchor_position = row.position
+                        state.anchor_chain = chain
                     continue
                 if not full:
                     chain = _digest([chain, digest])
@@ -649,14 +649,8 @@ class Fold:
                 state.cursor += 1
                 state.anchor_position = row.position
                 state.anchor_chain = chain
-                chains[absolute] = chain
-            if full:
-                if not gap and len(rows) < old:
-                    state.diverge("history_lost")
-                if state.cursor and state.anchor_position is None:
-                    last = state.cursor - 1
-                    state.anchor_position = rows[last].position
-                    state.anchor_chain = chains[last]
+            if full and not gap and len(rows) < old:
+                state.diverge("history_lost")
             if gap and state.status == "ready":
                 state.status = "catching_up"
             position = state.cursor - base

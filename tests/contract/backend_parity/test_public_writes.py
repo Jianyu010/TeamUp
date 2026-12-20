@@ -926,3 +926,25 @@ def test_concurrent_board_writes_have_one_winner(tmp_path):
                 )
 
     asyncio.run(scenario())
+
+
+def test_bounded_absence_and_post_budget_over_100_rows(tmp_path):
+    async def scenario():
+        api = Simulated()
+        for n in range(150):
+            api.add(f"chat {n}")
+        async with backend(tmp_path, api) as server:
+            room = await create(server)
+            await call(server, "register", "b")
+            await call(server, "join_room", "b", room_id=room)
+            await ack(server, room, "b")
+            posts = len(api.posts)
+            api.walks = 0
+            api.failure = "lost"
+            sent = await message(server, room, who="b")
+            assert 3 <= api.walks <= 4
+            assert len(api.posts) == posts + 1
+            assert await message(server, room, who="b") == sent
+            assert len(api.posts) == posts + 1
+
+    asyncio.run(scenario())
