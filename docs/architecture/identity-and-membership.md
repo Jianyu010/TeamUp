@@ -205,46 +205,41 @@ without assuming byte-identical digests for different observed prefixes.
 ### Bounded history reads
 
 A warm replica does not read the channel from genesis for every command. It
-keeps an anchor: the backend position and digest of the row at its cursor,
-stored with the cursor. A read fetches newest first until it reaches the
-anchor and a fixed overlap window of 200 rows older than it, reverses the
-pages, verifies the anchor and every overlap digest, and folds only the rows
-after the cursor. The anchor index is the cursor minus one, so `fold_rows`
-keeps `(idx, digest)` and needs no new column; the anchor position and digest
-live in the fold state.
+keeps an anchor: the backend position and chained digest of the row at its
+cursor, stored with the cursor. A read fetches newest first through the page
+that contains the anchor, compares every row on that page for which it holds
+a digest, and folds only the rows after the cursor. In a quiet room that is
+one page. The anchor index is the cursor minus one, so `fold_rows` keeps
+`(idx, digest)` and needs no new column; the anchor position and the chained
+digest at the cursor live in the fold state.
 
-If the anchor is missing, its digest differs, an overlap digest differs, the
-pages have a gap, or the read cannot reach back to the anchor, the Client
-performs one full walk from genesis. If the full walk still cannot reproduce
-the stored prefix, the room is `diverged` (`history_lost`). It never guesses.
+If the anchor is missing, a digest differs, the pages have a gap, or history
+is shorter than the cursor, the Client performs one full walk from genesis.
+If the full walk still cannot reproduce the stored chain, the room is
+`diverged` (`history_lost`). It never guesses.
 
-A bounded read cannot detect a row inserted, edited or deleted at a backend
-position older than the overlap window. Such a change stays invisible until
-the next full check, at most 100 commands or 24 hours after the last one,
-whichever comes first; a room with no commands runs no periodic check. Rows
-newer than the anchor are always covered. History immutability remains a
-provider requirement, and this bound covers an admin violation, not a
-supported workflow.
+`settle` is the promise that no row sorts before a finalized one. A late row
+below the cursor, an edit or a deletion breaks a provider precondition we
+require, so a bounded read cannot detect one below the anchor page. It stays
+undetected until the next full walk, which runs at first join, on reopening
+the profile, on any mismatch, missing anchor or short history, and 24 hours
+after the last full walk. There is no background job and no `catching_up`
+state: when one is due, the next read is a full walk, shared like any other,
+and if it follows a POST it is also the confirming read. Rows newer than the
+anchor are always covered.
 
-During that window a running replica that missed the late row can accept an
-operation that a cold replica, which read it at bootstrap, rejects. Each
-replica reports its own local result, so they can report success for
-different operations. A full check that finds the prefix mismatch marks the
-room `diverged` (`history_lost`); it does not retract a receipt already
+A warm replica that missed the late row can accept an operation a cold
+replica, which read it at bootstrap, rejects. Each replica reports its own
+local result, so they can report success for different operations. The full
+walk detects the mismatch and stops; it does not retract a receipt already
 reported, and the room must be recreated. There is no in-place repair.
 
-A full walk still runs at bootstrap, on every reopen, after the interval, on
-any anchor or overlap mismatch or gap, and when a pending operation's absence
-must be proven at a position older than the window. While a full check is
-due, reads continue from the last folded state; new writes and confirmations
-are refused with `catching_up` until it completes. A pending operation is
-confirmed absent only by a walk that reaches its recorded submission anchor;
-otherwise the Client performs a full walk before reposting. Finality, one
-receipt per operation, repost-after-absence and cold-replica digest rules are
-unchanged.
+A gap-free read from the anchor to the head proves absence for a pending
+operation. Finality, one receipt per operation, repost-after-absence and
+cold-replica digest rules are unchanged.
 
 See [bounded history reads](../modules/authority.md#bounded-history-reads-522)
-for the algorithm, fallback rules, request counts and Phase B tests.
+for the algorithm, request counts and Phase B tests.
 
 ### Invitations and share tokens
 

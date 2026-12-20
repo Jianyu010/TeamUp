@@ -117,86 +117,95 @@ retries together post once at the next index.
 ## Bounded history reads (#522)
 
 The fold keeps one read path. A warm replica reads newest first from the
-backend, back to a stored anchor plus a fixed overlap window, instead of
-from genesis on every command.
+backend, through the page that contains its anchor, instead of from genesis
+on every command.
 
 **Anchor.** The fold state stores `anchor_position` (the backend order value
-of the row at `cursor - 1`) and `anchor_digest` (the digest of that `Row`).
-`fold_rows` stays `(idx, digest)`; no column is added. The anchor index is
-`cursor - 1`. The base index of a fetched range is the anchor index minus
-the number of overlap rows fetched before the anchor, or 0 at genesis.
+of the row at `cursor - 1`) and `anchor_chain` (the chained digest of every
+row through that cursor). `fold_rows` stays `(idx, digest)`; no column is
+added. The anchor index is `cursor - 1`. The chain starts empty at genesis
+and is `sha256(previous_chain, row_digest)` per row.
 
-**Read.** Fetch pages newest first until one contains a row at or before
-`anchor_position`, then continue until at least `OVERLAP = 200` rows older
-than the anchor are present or history ends. Reverse to ascending order and
-require strictly increasing positions with no gap. Find the anchor by
-position and compare its digest; compare every fetched row with an index
-below the cursor against `fold_rows`. Fold rows at or after the cursor
+**Read.** Fetch pages newest first until a page contains the anchor row.
+Reverse to ascending order and require strictly increasing positions with no
+gap. For every fetched row whose index is below the cursor, compare its
+digest with `fold_rows`; a missing row, a different digest or a page that
+does not reach the anchor is a mismatch. Fold rows at or after the cursor
 exactly as the full walk does, with the same finality rule
-`started - first_observed >= settle`, and commit the new anchor with the same
-cursor CAS. A range whose oldest index is neither 0 nor covered by the
-overlap is a gap, not a partial success.
+`started - first_observed >= settle`, extend `anchor_chain`, and commit the
+new anchor with the same cursor CAS. A quiet room reads one page. More than
+one page of new rows reads as many pages as needed plus the anchor page.
 
-**Fallback.** A missing anchor, a digest mismatch, an overlap mismatch, a
-gap, or a window that cannot reach the anchor runs one full walk from
-genesis. If the full walk cannot reproduce the stored prefix, the room
-diverges with `history_lost`. No bounded read may silently skip a comparison.
+**Fallback.** A missing anchor, any digest mismatch, a gap, or history
+shorter than the cursor runs one full walk from genesis. The full walk
+recomputes the chain and compares it with `anchor_chain` at the cursor. If it
+does not match, the room diverges with `history_lost`. No bounded read may
+silently skip a comparison.
 
-**Full checks.** A full walk runs at bootstrap, on reopen, after
-`FULL_CHECK_COMMANDS = 100` bounded reads or `FULL_CHECK_SECONDS = 86400`,
-on any fallback trigger, and when a pending operation needs absence proof
-older than the window. While one is due, reads use the last folded state;
-new writes and confirmations return `catching_up` until it completes.
+**Full walks.** A full walk runs at first join, on reopening the profile, on
+any mismatch, missing anchor or short history, and 24 hours after the last
+full walk. There is no background job and no `catching_up` state: when one is
+due, the next read simply is a full walk, shared like any other, and if it
+follows a POST it is also the confirming read.
 
-**Limits.** A row inserted, edited or deleted at a backend position older
-than the overlap window is not seen by a bounded read. It remains
-undetected until the next full check, at most 100 commands or 24 hours after
-the last one, and a room with no commands runs no periodic check. Rows newer
-than the anchor are always covered. History immutability remains a provider
+**Limits.** `settle` is the promise that no row sorts before a finalized
+one. A late row below the anchor page, an edit or a deletion breaks a
+provider precondition we require, so a bounded read cannot detect it. It
+stays undetected until the next full walk, at most 24 hours after the last
+one; a room with no commands runs no periodic walk. Rows newer than the
+anchor are always covered. History immutability remains a provider
 requirement; this bound covers an admin violation, not a supported workflow.
 
-While that window is open, replicas can disagree. A running replica that
-missed a late row can accept an operation that a cold replica, which read the
-row at bootstrap, rejects; each replica reports its own local result, so both
-can report success for different operations. The channel order remains the
+While that window is open, replicas can disagree. A warm replica that missed
+the late row can accept an operation a cold replica, which read it at
+bootstrap, rejects; each replica reports its own local result, so both can
+report success for different operations. The channel order remains the
 authority, but the submitting replica's receipt is only its local fold of
-that order. A full check that finds the prefix mismatch marks the room
-`diverged` (`history_lost`). It does not retract or rewrite a receipt already
-reported. Commands reported successful before divergence are not
-authoritative, and the room must be recreated; there is no in-place repair.
-This is why a full check is periodic and why history immutability is a
-provider requirement.
+that order. The full walk detects the mismatch and stops; it does not retract
+or rewrite a receipt already reported. Commands reported successful before
+divergence are not authoritative, and the room must be recreated. There is
+no in-place repair.
 
-**Absence proof.** When an operation is reserved, record the backend position
-of its actor's `prev` row, or 0 for its first operation. A walk proves
-absence only if its oldest fetched position is at or before that recorded
-position. Otherwise the Client performs a full walk before reposting. The
-receipt rules do not change: one effect, one receipt, and a repost only
-after a walk that proves absence.
+**Absence proof.** A gap-free read from the anchor to the head proves absence
+for a pending operation. A row older than the anchor is covered by the
+`settle` promise, not by the bounded read; if it appears, that is the
+divergence case above. The receipt rules do not change: one effect, one
+receipt, and a repost only after a walk that proves absence.
 
-**Request counts.** Slack `conversations.history` accepts `limit` up to 1000
-and recommends 200
-(https://api.slack.com/methods/conversations.history). Non-Marketplace apps
-are limited to 1 request per minute for that method, while Marketplace apps
-use Tier 3 at 50+ per minute
-(https://api.slack.com/apis/rate-limits). With page size 1000, before this
-change each command needs two full walks, `2 * ceil(N/1000)` requests: 100
-rows -> 2, 1000 -> 2, 10000 -> 20. After, one bounded read is one page (the
-overlap of 200 fits in one page), plus a full check every 100 commands: 100
-rows -> 1.01, 1000 -> 1.02, 10000 -> 1.2 amortized. At 1 request per minute a
-10,000-row command drops from about 20 minutes to about 1 minute.
+**Request counts.** The Slack adapter uses `_LIMIT = 100` rows per page.
+Slack `conversations.history` allows up to 1000 per page and recommends 200
+(https://api.slack.com/methods/conversations.history). Before this change, a
+read is one full walk and a posting command is two full walks (before and
+after `settle`), each `ceil(N/100)` pages. After, a read is one bounded page
+and a posting command is two bounded pages, plus one full walk per 24 hours.
 
-**Phase B tests.** Anchor hit reads one page and reaches the same digest as a
-full walk. A missing anchor or digest mismatch triggers exactly one full walk;
-a prefix still not reproduced diverges. A late row older than the overlap is
-invisible until the full check, after which the digest matches. An edit or
-deletion inside the overlap is detected; outside it, only at the full check.
-A late row before the overlap lets a running replica accept an operation a
-cold replica rejects; the full check diverges and no reported receipt is
-retracted. A pending operation whose `prev` is older than the window forces a
-full walk
-and still yields one receipt. Replicas using different overlap windows reach
-the same digest after a full check. Reopen runs the full check; a crash before
-commit reuses the anchor and receipts. A fake adapter counts 100, 1000 and
-10000 rows and asserts the request budget. A cold replica still bootstraps
-from genesis.
+| Rows | Before, read | Before, post | After, read | After, post |
+|---|---|---|---|---|
+| 100 | 1 | 2 | 1 | 2 |
+| 1,000 | 10 | 20 | 1 | 2 |
+| 10,000 | 100 | 200 | 1 | 2 |
+
+The after column assumes at most 100 new rows between commands; more new
+rows add one page per 100. The daily full walk is not per command.
+
+Slack limits non-Marketplace apps to 1 request per minute for
+`conversations.history`; Marketplace apps use Tier 3 at 50+ per minute
+(https://api.slack.com/apis/rate-limits). A fold room requires the
+Marketplace tier: two requests per posting command and a full walk of
+`ceil(N/100)` pages cannot run at one request per minute. The 1-request tier
+is unsupported for fold rooms. A user can tell from the app's distribution
+status in Slack app management: Marketplace-distributed apps get the higher
+tier; internal or unlisted apps get the 1-request tier for this method.
+
+**Phase B tests.** An anchor-page hit reads one page and reaches the same
+chain as a full walk. A missing anchor or digest mismatch triggers exactly
+one full walk; a chain still not reproduced diverges. A late row below the
+anchor lets a warm replica accept an operation a cold replica rejects; the
+full walk diverges and no reported receipt is retracted. An edit or deletion
+on the anchor page is detected; below it, only at the full walk, and it
+diverges. A gap-free anchor-to-head read proves absence and a repost yields
+one receipt. Reopen and the 24-hour rule run a full walk with no
+`catching_up` state. Replicas at different cursors reach the same chain
+after a full walk. A fake adapter counts 100, 1,000 and 10,000 rows at page
+size 100 for reads and posts and asserts the budget. A crash before commit
+reuses the anchor and chain. A cold replica still bootstraps from genesis.
