@@ -100,7 +100,8 @@ class PublicRoom:
         walk = await self.refresh(since=since)
         if self.fold.unsettled():
             deadline = monotonic() + self.evidence.settle
-            await asyncio.sleep(self.evidence.settle)
+            while (remaining := deadline - monotonic()) > 0:
+                await asyncio.sleep(remaining)
             walk = await self.refresh(since=deadline)
         return walk
 
@@ -140,6 +141,8 @@ class PublicRoom:
             ):
                 self.fold.release_first(key, op_id)
                 raise ClientError(exc.code, "Provider refused submission") from None
+        finally:
+            self.fold.attempt_ended(key, op_id, reservation["attempt"])
         try:
             await self.sync(since=monotonic())
         except ClientError:

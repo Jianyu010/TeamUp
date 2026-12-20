@@ -314,13 +314,18 @@ class Fold:
             "INSERT OR REPLACE INTO fold_pending VALUES(?,?,?,?)",
             (member, op_id, wire, attempts + 1),
         )
-        self._attempts[member] = (op_id, attempts + 1, self._timer())
+        self._attempts[member] = (op_id, attempts + 1, float("inf"))
         return {
             "wire": wire,
             "op_id": op_id,
             "attempt": attempts + 1,
             "error": "outcome_unknown",
         }
+
+    def attempt_ended(self, key, op_id, attempt):
+        member = self.member_id(self._reader, key)
+        if self._attempts.get(member) == (op_id, attempt, float("inf")):
+            self._attempts[member] = (op_id, attempt, self._timer())
 
     def reserve(self, key, kind, supplied, *, prior, started, rows):
         """Bind one IPC intent after a complete walk. Only dispatch returned wire."""

@@ -810,3 +810,52 @@ def test_ordinary_offline_checks_are_local(tmp_path, method, params, code):
             await refused(call(server, method, **params), code)
 
     asyncio.run(scenario())
+
+
+def test_held_post_restarts_wait_on_return_or_cancellation(tmp_path, monkeypatch):
+    class Held(Simulated):
+        hold = False
+
+        async def http(self, request):
+            if self.hold and request.url.path.endswith("chat.postMessage"):
+                self.hold = False
+                self.posts.append(json.loads(request.content)["text"])
+                self.posting.set()
+                await self.release.wait()
+                raise httpx.ReadTimeout("lost")
+            return await super().http(request)
+
+    async def scenario(cancel):
+        api = Held()
+        async with backend(tmp_path / str(cancel), api) as server:
+            room = await create(server)
+            await ack(server, room)
+            now = 10
+            monkeypatch.setattr(server.public.fold, "_timer", lambda: now)
+            monkeypatch.setattr(server.public.fold, "_settle", 5)
+            monkeypatch.setattr("teamup_client._fold_writes.monotonic", lambda: now)
+            api.posting, api.release = asyncio.Event(), asyncio.Event()
+            api.hold = True
+            first = asyncio.create_task(message(server, room))
+            await asyncio.wait_for(api.posting.wait(), timeout=5)
+            now = 20
+            api.failure = "outcome_unknown"
+            await refused(message(server, room), "outcome_unknown")
+            assert len(api.posts) == 3
+            if cancel:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                api.release.set()
+                await refused(first, "outcome_unknown")
+            now = 24
+            await refused(message(server, room), "outcome_unknown")
+            assert len(api.posts) == 3
+            now = 25
+            await refused(message(server, room), "outcome_unknown")
+            assert len(api.posts) == 4 and api.posts[-1] == api.posts[-2]
+
+    for cancel in (False, True):
+        asyncio.run(scenario(cancel))
+        monkeypatch.undo()

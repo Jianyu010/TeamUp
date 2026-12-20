@@ -45,7 +45,11 @@ class Change[Id]:
 
 @dataclass(frozen=True)
 class FoldEvidence:
-    """Adapter evidence only. Unknown policy never authorizes public writes."""
+    """Only adapter evidence authorizes public writes.
+
+    single_workspace must be known before authorization. If learning it
+    requires an API call, change the initial mode check before enabling it.
+    """
 
     tenant: str
     user: str
