@@ -50,6 +50,12 @@ The driver reads membership, board and leadership metadata through
 `FoldProjection.command_context` in its transaction. It records the local
 board read separately from replicated state.
 
+A history walk supplies its monotonic start time to `Fold.refresh`.
+First observation uses the end of that walk. Only a reread that started
+at least `settle` later can finalize the row. A confirming read must also
+start after the POST returns. Wait out an older shared walk before starting
+or sharing a sufficiently recent one.
+
 One fold entry takes caller intent. After a complete read, derive a stable
 operation UUID from the provider channel scope, authenticated account,
 member key, kind, caller retry key and index n. Starting at zero, skip

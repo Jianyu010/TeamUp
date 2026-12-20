@@ -243,7 +243,10 @@ reader's fold database holds a genesis, losing proof blocks writes with
 also pins fold mode until a definite first failure releases it or genesis
 takes over. Test a lost create response followed by unknown proof and a
 send with zero further POSTs. If this reader's database is discarded while
-proof is unknown, the channel is treated as an ordinary group.
+proof is unknown, the channel is treated as an ordinary group. If the
+current user ID is missing, any fold file under the profile prevents that
+fallback without opening another reader's database. Unpinned ordinary
+profiles still check room identity and unsupported operations locally.
 
 Only the adapter can attest single-workspace scope, unique order, complete
 history, disabled editing and admin-only deletion. Missing proof blocks every
