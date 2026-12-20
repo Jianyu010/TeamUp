@@ -28,8 +28,10 @@
 - **所有打开数据库的命令。** `teamup-server`、`accounts`、`rotate-sync-generation`、`reconcile-restore` 和
   `maintenance-notice` 在打开 SQLite 前验证目录、数据库、sidecar、维护通知存储和私有归档。拒绝时使用稳定
   错误类别，不打印原始路径。
-- **已有部署。** 这是迁移，不是首次安装。干净停止 Server 并保持所有写入方停止。先运行安装前检查；
-  exit 2（不确定）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal` 和 `-shm`（SHM 不一定为空）原地保留，不复制也不删除。检查器只针对主数据库运行；
+- **已有部署。** 这是迁移，不是首次安装。顺序为：停止旧 Server 和所有写入方 → 用当前版本运行独立检查器
+  （只从目标 release 的 tagged source 复制 `scripts/ops/check_windows_migration.py`，仅用标准库）→ 成功后安装新版本但不要启动
+  → 运行 `provision --for-migration` → 逐源复查并只复制数据库文件 → 验证副本 → 启动新 Server。合成通知可读性检查属于验收，不写入生产数据。
+  exit 2（不确定）或 exit 3（被阻止）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal` 和 `-shm`（SHM 不一定为空）原地保留，不复制也不删除。检查器只针对主数据库运行；
   对 `<db>.maintenance-notices.sqlite3`，仅当文件不存在且无 sidecar 时跳过；出现孤立 sidecar、0 字节或不可读文件、
   任何 rollback journal、非空 WAL 或不确定状态即停止。用
   `teamup-server provision --path C:\ProgramData\TeamUp --for-migration` 创建无首次安装 marker 的新根。
@@ -47,7 +49,7 @@ exit 5 为 `shutdown_drain_timeout`，停止新写入并保持进程存活直到
 
 - **发布。** 在目标目录内暂存私有临时文件，验证后用经过验证句柄的同卷 rename 发布，绝不替换已存在的名称。
   已存在的名称（包括重解析点）视为冲突。重新获取后再次校验身份；若目标无法重新验证，报告“已发布但未确认”。
-  检查或捕获失败时保留原文件，不留下部分目标。
+  发布前检查或捕获失败时保留原文件，不留下部分目标；rename 之后保留目标以便检查。
 - **范围。** 快照、恢复和 Native migration 单元使用同一检查。POSIX 的目录 FD 与 `os.link`
   仅保留在 POSIX；Windows 使用上述发布路径。Linux receiver、定时异地备份和更新服务在 v1
   仍仅支持 POSIX。

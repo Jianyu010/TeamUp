@@ -36,20 +36,26 @@ This section states only how backup, restore and migration fit that policy.
   the directory, database, sidecars, maintenance-notice store and private
   archive before opening SQLite. A refusal uses
   a stable error category and never prints a raw path.
-- **Existing deployment.** This is a migration, not first setup. Stop the
-  Server cleanly and keep all writers stopped. Run the pre-install checker; an
-  exit 2 (inconclusive) stops the migration, and a nonempty WAL or any rollback
-  journal also stops it even if a disposable copy recovers. A 0-byte `-wal`
-  and a `-shm` (which need not be empty) left by the checker stay in place and
-  are not copied or deleted. Run the checker only against the main database.
-  For `<db>.maintenance-notices.sqlite3`, skip only when it is absent with no
-  sidecars; stop on orphan sidecars, a zero-length or unreadable file, any
-  rollback journal, a nonempty WAL or any uncertain state. Create a fresh root with
-  `teamup-server provision --path C:\ProgramData\TeamUp --for-migration`
-  (no first-setup marker). Copy the database and the maintenance-notice
-  database as the owning account, recheck the actual file and its own sidecars
-  before each copy, copy only the database files, verify both copies and test
-  that a synthetic notice remains readable after restart, then start there. Restore and migration may populate this marker-free root;
+- **Existing deployment.** This is a migration, not first setup. The order is:
+  stop the old Server and all writers; run the standalone checker against the
+  stopped main database; on success install the new release without starting
+  it; run `teamup-server provision --path C:\ProgramData\TeamUp
+  --for-migration`; recheck each source and copy only the database files;
+  verify the copies; start the new Server. A synthetic notice readability
+  check belongs in acceptance, not in production data. Copy only
+  `scripts/ops/check_windows_migration.py` from the target release's tagged
+  source and run it with the current release still installed; it uses only the
+  Python standard library. Exit 2 (inconclusive) or 3 (blocked) stops the
+  migration, as do a nonempty WAL or any rollback journal, even if a disposable
+  copy recovers. A 0-byte `-wal` and a `-shm` (which need not be empty) left by
+  the checker stay in place and are not copied or deleted. Run the checker only
+  against the main database. For `<db>.maintenance-notices.sqlite3`, skip only
+  when it is absent with no sidecars; stop on orphan sidecars, a zero-length or
+  unreadable file, any rollback journal, a nonempty WAL or any uncertain state.
+  The fresh root has no first-setup marker. Copy the database and the
+  maintenance-notice database as the owning account, rechecking the actual
+  file and its own sidecars before each copy. Restore and migration may
+  populate this marker-free root;
   if a marker exists, consume it durably first or refuse. Deployments with any
   recorded `artifact_path` cannot migrate yet, even if `private_archive_dir`
   is no longer configured: the database stores each archive's full path in
@@ -65,9 +71,11 @@ This section states only how backup, restore and migration fit that policy.
   It opens the database read-only, prints no paths, and returns `status: ok`
   or `status: migration_blocked` with a count of recorded archive paths.
   Exit 2 is inconclusive: stop. Exit 3 is blocked: stay on the current release.
-  Exit 4 is `published_unconfirmed`: inspect the destination, never retry
-  automatically. Exit 5 is `shutdown_drain_timeout`: stop new writers and keep
-  the process alive until it exits. Put these in the release notes.
+  These two belong to the checker. Exit 4 is `published_unconfirmed` from
+  snapshot/restore: inspect the destination, never retry automatically. Exit 5
+  is `shutdown_drain_timeout` from serve: stop new writers, wait for confirmed
+  process exit before copying, restoring or restarting. Put these in the
+  release notes.
 
 - **Publication.** Stage a private temporary file in the destination
   directory, verify it, then publish with a verified-handle, same-volume
