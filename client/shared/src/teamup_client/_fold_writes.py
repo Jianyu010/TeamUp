@@ -70,10 +70,10 @@ class PublicRoom:
                 if anchor is not None and pos <= anchor:
                     reached = True
             cursor = page.continuation
-            if anchor is not None and reached:
-                break
             if cursor is None:
                 reached_start = True
+                break
+            if anchor is not None and reached:
                 break
             if cursor in seen or not page.changes:
                 raise ProviderError("history_gap")

@@ -1592,3 +1592,90 @@ def test_bounded_walk_budget(tmp_path, rows):
         assert provider.calls == 2
 
     asyncio.run(run())
+
+
+def _public_room(tmp_path, changes, name="room"):
+    from teamup_client._fold_writes import PublicRoom
+    from teamup_client.communication import Change, FoldEvidence, Page
+
+    evidence = FoldEvidence(
+        tenant="T", user="A", channel="C",
+        single_workspace=True, unique_order=True, full_history=True,
+        editing_disabled=True, deletion_restricted=True,
+    )
+
+    class Provider:
+        def __init__(self, changes):
+            self.changes = changes
+            self.calls = 0
+            self.fail = False
+
+        def fold_evidence(self):
+            return evidence
+
+        async def read_changes(self, cursor):
+            if self.fail:
+                from teamup_client.communication import ProviderError
+
+                raise ProviderError("history_gap")
+            self.calls += 1
+            end = len(self.changes) if cursor is None else int(cursor)
+            start = max(0, end - 100)
+            return Page(
+                tuple(reversed(self.changes[start:end])),
+                str(start) if start > 0 else None,
+                order="contract_newest_first",
+            )
+
+    def change(position):
+        return Change(
+            event_id=position, kind="message", conversation="C",
+            text=f"chat {position}", sender_user="A", sender_team="T",
+            ordered_at=position,
+        )
+
+    directory = tmp_path / name
+    directory.mkdir()
+    provider = Provider([change(position) for position in range(1, changes + 1)])
+    return PublicRoom(provider, directory, evidence), provider
+
+
+def test_small_room_deleting_the_oldest_row_diverges(tmp_path):
+    import asyncio
+
+    room, provider = _public_room(tmp_path, 5)
+    asyncio.run(room._walk())
+    asyncio.run(room._walk())
+    provider.changes.pop(0)
+    asyncio.run(room._walk())
+    assert room.fold.read(snapshot_us=SNAPSHOT, readers=("A",))["status"] == "diverged"
+
+
+def test_reopen_finds_a_deletion_below_the_anchor_page(tmp_path):
+    import asyncio
+
+    from teamup_client._fold_writes import PublicRoom
+
+    room, provider = _public_room(tmp_path, 150)
+    asyncio.run(room._walk())
+    asyncio.run(room._walk())
+    provider.changes.pop(0)
+    reopened = PublicRoom(provider, room.fold._path.parent, room.evidence)
+    asyncio.run(reopened._walk())
+    assert (
+        reopened.fold.read(snapshot_us=SNAPSHOT, readers=("A",))["status"]
+        == "diverged"
+    )
+
+
+def test_a_failed_full_walk_stays_due(tmp_path):
+    import asyncio
+
+    from teamup_client.communication import ProviderError
+
+    room, provider = _public_room(tmp_path, 5)
+    room.full_walk_at = None
+    provider.fail = True
+    with pytest.raises(ProviderError):
+        asyncio.run(room._walk())
+    assert room.full_walk_at is None
