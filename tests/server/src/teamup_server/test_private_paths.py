@@ -351,6 +351,52 @@ def test_constructor_closes_the_guard_on_connect_failure(tmp_path):
         def acquire(self, path, *, create):
             return Storage()
 
-    with pytest.raises((sqlite3.OperationalError, ValueError)):
+    with pytest.raises((OSError, sqlite3.OperationalError, ValueError)):
         Collaboration(database, {}, storage_guard=Guard())
+    assert closed == [True]
+
+
+def test_close_timeout_keeps_the_guard_and_refuses_new_work(tmp_path):
+    import threading
+    import time
+
+    from teamup_core import Collaboration, CollaborationError
+
+    closed = []
+    entered = threading.Event()
+
+    class Storage:
+        path = tmp_path / "teamup.sqlite3"
+
+        def verify(self):
+            if entered.is_set():
+                time.sleep(0.2)
+
+        def close(self):
+            closed.append(True)
+
+    class Guard:
+        def acquire(self, path, *, create):
+            return Storage()
+
+    core = Collaboration(Storage.path, {}, storage_guard=Guard())
+    entered.set()
+    # Hold one transaction open while close waits.
+    started = threading.Event()
+
+    def hold():
+        with core._transaction():
+            started.set()
+            time.sleep(0.2)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    started.wait(1)
+    assert core.close(timeout=0.01) is False
+    assert closed == []
+    with pytest.raises(CollaborationError) as failure, core._transaction():
+        pass
+    assert failure.value.code == "storage_closed"
+    thread.join()
+    assert core.close(timeout=1) is True
     assert closed == [True]

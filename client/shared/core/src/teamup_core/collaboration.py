@@ -3401,20 +3401,34 @@ class Collaboration:
             raise
         return connection
 
-    def close(self) -> None:
-        """Stop new operations, drain active transactions, release once."""
+    def close(self, timeout: float | None = None) -> bool:
+        """Stop new operations, drain active transactions, release once.
+
+        Returns False when the timeout expires; the guard then stays held and
+        new operations remain refused until process exit.
+        """
         with self._storage_condition:
             if self._storage_state in ("closed", "unguarded"):
                 self._storage_closed = True
-                return
+                return True
             self._storage_state = "closing"
-            while self._storage_active:
-                self._storage_condition.wait()
+            if timeout is None:
+                while self._storage_active:
+                    self._storage_condition.wait()
+            else:
+                deadline = monotonic() + timeout
+                while self._storage_active:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        self._storage_state = "drain_timeout"
+                        return False
+                    self._storage_condition.wait(remaining)
             storage, self._storage = self._storage, None
             self._storage_state = "closed"
             self._storage_closed = True
         if storage is not None:
             storage.close()
+        return True
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
