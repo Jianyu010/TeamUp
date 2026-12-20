@@ -2413,7 +2413,12 @@ class Collaboration:
                                 "SELECT name FROM sqlite_master WHERE type='table'"
                             )
                         }
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
+                    if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+                        sqlite3.SQLITE_BUSY,
+                        sqlite3.SQLITE_LOCKED,
+                    ):
+                        raise CollaborationError("private_path_database_busy") from None
                     raise CollaborationError(
                         "private_path_database_uninitialized"
                     ) from None

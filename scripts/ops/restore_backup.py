@@ -66,12 +66,17 @@ def restore_database(
                     raise RestoreError(
                         "snapshot failed SQLite validation. Choose a different backup"
                     ) from exc
-                try:
-                    consume_first_setup_marker(parent)
-                except PrivatePathError as exc:
-                    raise RestoreError(exc.category) from None
+                def consume_marker():
+                    try:
+                        consume_first_setup_marker(parent)
+                    except PrivatePathError as exc:
+                        raise RestoreError(exc.category) from None
+
                 snapshot_database(
-                    staged, parent / destination.name, timeout_seconds=timeout_seconds
+                    staged,
+                    parent / destination.name,
+                    timeout_seconds=timeout_seconds,
+                    before_publish=consume_marker,
                 )
         except PrivatePathError as exc:
             raise RestoreError(exc.category) from None

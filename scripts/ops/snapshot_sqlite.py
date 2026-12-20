@@ -56,7 +56,11 @@ def copy_database(source: Path, snapshot: Path, timeout_seconds: float) -> None:
 
 
 def snapshot_database(
-    source: Path, destination: Path, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    source: Path,
+    destination: Path,
+    *,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    before_publish=None,
 ) -> None:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("SQLite snapshot timeout must be a positive finite number")
@@ -86,6 +90,8 @@ def snapshot_database(
                     os.fsync(file.fileno())
                 require_windows_private(staging, directory=False)
                 staged_identity = private_identity(staging)
+                if before_publish is not None:
+                    before_publish()
                 os.rename(staging, destination)
                 try:
                     require_windows_private(destination, directory=False)
