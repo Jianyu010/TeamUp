@@ -147,7 +147,6 @@ ALLOWED_IMPORTS = {
     "datetime",
     "hashlib",
     "http.server",
-    "importlib",
     "json",
     "math",
     "os",
@@ -298,6 +297,13 @@ def audit_sources():
             scoped = WINPROC_IMPORTS
         elif path == root / "tests/integration/test_loop.py":
             scoped = (WINPROC_MODULE,)
+        elif path in {
+            root / "scripts/ops/snapshot_sqlite.py",
+            root / "scripts/ops/restore_backup.py",
+        }:
+            # The Windows-only branch shares the Server's published private-path
+            # contract; POSIX standalone installs never import it (#492).
+            scoped = ("teamup_server.private_paths",)
         for forbidden in prohibited_imports(
             code, integration=integration, tracer=tracer, scoped=scoped
         ):

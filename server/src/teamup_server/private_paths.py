@@ -223,7 +223,7 @@ if sys.platform == "win32":
         ]
 
     def _windows_ancestry(path: Path) -> None:
-        parent = path.resolve().parent
+        parent = Path(path).parent
         while parent != parent.parent:
             attributes = _kernel32.GetFileAttributesW(str(parent))
             if attributes == 0xFFFFFFFF:

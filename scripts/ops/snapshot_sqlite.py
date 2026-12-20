@@ -1,7 +1,6 @@
 """Take a validated SQLite snapshot as a database host operator."""
 
 import argparse
-import importlib
 import math
 import os
 import sqlite3
@@ -57,13 +56,17 @@ def snapshot_database(
 ) -> None:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("SQLite snapshot timeout must be a positive finite number")
-    parent = destination.parent.resolve(strict=True)
+    parent = destination.parent
     if sys.platform == "win32":
-        private = importlib.import_module("teamup_server.private_paths")
+        from teamup_server.private_paths import (
+            PrivatePathError,
+            private_identity,
+            require_windows_private,
+        )
         try:
-            private.require_windows_private(parent)
+            require_windows_private(parent)
             if source.exists():
-                private.require_windows_private(source, directory=False)
+                require_windows_private(source, directory=False)
             destination = parent / destination.name
             if os.path.lexists(destination):
                 raise FileExistsError("destination already exists")
@@ -77,16 +80,20 @@ def snapshot_database(
                 copy_database(source, staging, timeout_seconds)
                 with staging.open("rb+") as file:
                     os.fsync(file.fileno())
-                private.require_windows_private(staging, directory=False)
+                require_windows_private(staging, directory=False)
+                staged_identity = private_identity(staging)
                 os.rename(staging, destination)
-                private.require_windows_private(destination, directory=False)
+                require_windows_private(destination, directory=False)
+                if private_identity(destination) != staged_identity:
+                    raise ValueError("private_path_identity_changed")
             except BaseException:
                 if staging.exists():
                     staging.unlink()
                 raise
             return
-        except private.PrivatePathError as exc:
+        except PrivatePathError as exc:
             raise ValueError(exc.category) from None
+    parent = parent.resolve(strict=True)
     info = parent.stat()
     if (
         not stat.S_ISDIR(info.st_mode)

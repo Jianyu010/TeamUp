@@ -175,7 +175,7 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
     if sys.platform != "win32":
         return identities
     try:
-        require_windows_private(db.resolve().parent)
+        require_windows_private(db.parent)
         if db.exists():
             require_windows_private(db, directory=False)
             identities["db"] = private_identity(db)
@@ -191,6 +191,11 @@ def _require_windows_database(db: Path, archive: Path | None = None) -> dict:
     except PrivatePathError as exc:
         raise ValueError(exc.category) from None
     return identities
+
+
+def _recheck_windows_identity(identities: dict, db: Path) -> None:
+    if identities.get("db") is not None and private_identity(db) != identities["db"]:
+        raise ValueError("private_path_identity_changed")
 
 
 def main() -> None:
@@ -229,8 +234,9 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            _require_windows_database(args.db)
+            identities = _require_windows_database(args.db)
             Collaboration(args.db, {}).rotate_server_generation()
+            _recheck_windows_identity(identities, args.db)
         except ValueError as exc:
             parser.error(str(exc))
         return
@@ -250,11 +256,12 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            _require_windows_database(args.db)
+            identities = _require_windows_database(args.db)
             summary = Collaboration(args.db, {}).reconcile_restored_database(
                 ledger_path=args.ledger,
                 require_ledger=True,
             )
+            _recheck_windows_identity(identities, args.db)
         except ValueError as exc:
             parser.error(str(exc))
         print(json.dumps(summary))
@@ -264,8 +271,9 @@ def main() -> None:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
         try:
-            _require_windows_database(args.db)
+            identities = _require_windows_database(args.db)
             account_cli.run(args, Collaboration(args.db, {}))
+            _recheck_windows_identity(identities, args.db)
         except ValueError as exc:
             parser.error(str(exc))
         return

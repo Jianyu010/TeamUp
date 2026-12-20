@@ -54,6 +54,7 @@ def test_release_import_boundaries():
         "import helpers.native_double",
         "from .test_faults import NativeWire",
         "from tests.fixtures import FakeAuthority",
+        "from teamup_server.private_paths import require_private",
     ],
 )
 def test_rejects_imported_standins(bad):

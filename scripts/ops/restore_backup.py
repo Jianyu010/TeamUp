@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import importlib
 import os
 import re
 import sqlite3
@@ -38,25 +37,30 @@ def restore_database(
 ) -> None:
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise RestoreError("SHA-256 must be 64 lowercase hexadecimal characters")
-    parent = destination.parent.resolve(strict=True)
+    parent = destination.parent
     if sys.platform == "win32":
-        private = importlib.import_module("teamup_server.private_paths")
+        from teamup_server.private_paths import (
+            PrivatePathError,
+            private_tempdir,
+            require_windows_private,
+        )
         try:
-            private.require_windows_private(parent)
-            private.require_windows_private(source, directory=False)
-            with private.private_tempdir(parent) as staging:
+            require_windows_private(parent)
+            require_windows_private(source, directory=False)
+            with private_tempdir(parent) as staging:
                 staged = staging / "verified.sqlite3"
                 copy_verified_snapshot(source, staged, expected_digest)
                 snapshot_database(
                     staged, parent / destination.name, timeout_seconds=timeout_seconds
                 )
-        except private.PrivatePathError as exc:
+        except PrivatePathError as exc:
             raise RestoreError(exc.category) from None
         except (ValueError, sqlite3.Error) as exc:
             raise RestoreError(
                 "snapshot failed SQLite validation. Choose a different backup"
             ) from exc
         return
+    parent = parent.resolve(strict=True)
     info = parent.stat()
     if (
         not stat.S_ISDIR(info.st_mode)
