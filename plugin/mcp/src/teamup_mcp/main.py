@@ -10,13 +10,13 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 from teamup_client.ipc import (
-    HANDOFF_REFUSAL_REASONS,
     ClientError,
     argument_digest,
     attach,
     call,
     invalid_authorization,
     profile_binding,
+    refusal_reason,
 )
 
 UUID = {"type": "string", "format": "uuid"}
@@ -779,11 +779,9 @@ def create_mcp(
             return content, result
         except ClientError as error:
             detail = error.message
-            if (
-                isinstance(error.reason, str)
-                and error.reason in HANDOFF_REFUSAL_REASONS
-            ):
-                detail += f" (reason: {error.reason})"
+            reason = refusal_reason(error.reason)
+            if reason is not None:
+                detail += f" (reason: {reason})"
             if error.code == "member_retired" and session and session["kind"] == "antigravity":
                 if identity_source == "antigravity-per-call":
                     detail += (

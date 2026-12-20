@@ -297,6 +297,26 @@ def test_handoff_refusal_carries_a_typed_reason(team):
     )
 
 
+def test_handoff_retry_after_unavailable_can_succeed(team):
+    peer = team.join("peer", heartbeat=False)
+    with closing(sqlite3.connect(team.path)) as conn:
+        membership_id = conn.execute(
+            "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+            (team.room, team.id(peer)),
+        ).fetchone()[0]
+    epoch = team.candidates()["leadership_epoch"]
+    with pytest.raises(CollaborationError) as unavailable:
+        team.handoff(
+            epoch, "choose", member_id=team.id(peer), membership_id=membership_id
+        )
+    assert unavailable.value.reason == "successor_unavailable"
+    team.db.record_leadership_heartbeat(peer)
+    receipt = team.handoff(
+        epoch, "choose", member_id=team.id(peer), membership_id=membership_id
+    )
+    assert receipt["leader_member_id"] == team.id(peer)
+
+
 def test_deferred_departure_commits_after_restart_exactly_at_deadline(team):
     peer = team.join("peer")
     epoch = team.candidates()["leadership_epoch"]

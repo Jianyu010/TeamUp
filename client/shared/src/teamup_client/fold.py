@@ -22,7 +22,7 @@ from ._room_commands import (
     intent_targets,
 )
 from .authority import write_transaction
-from .ipc import ClientError
+from .ipc import ClientError, refusal_reason
 
 
 @dataclass(frozen=True)
@@ -655,6 +655,9 @@ class Fold:
             )
         except (CollaborationError, ClientError) as exc:
             receipt = {"error": exc.code}
+            reason = refusal_reason(getattr(exc, "reason", None))
+            if reason is not None:
+                receipt["reason"] = reason
         else:
             receipt = {"result": result}
             if recipients:
