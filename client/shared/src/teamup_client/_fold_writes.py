@@ -71,10 +71,21 @@ class PublicRoom:
         rows.reverse()
         self.check()
         # No ACL cutoff is used for public rooms. Private state is never disclosed.
-        self.fold.refresh(rows, readers=(), snapshot_us=0, history_through_us=0)
+        self.fold.refresh(
+            rows, readers=(), snapshot_us=0, history_through_us=0, started=started
+        )
         return started, rows
 
-    async def refresh(self):
+    async def refresh(self, *, since=None):
+        """Join only a walk whose first page was requested after the cutoff."""
+        if since is not None and self.walk and not self.walk.done():
+            # A shared walk may be older than this caller's POST or settle deadline.
+            prior = self.walk
+            result = await asyncio.gather(asyncio.shield(prior), return_exceptions=True)
+            # Equal clock ticks cannot prove that an already running walk
+            # began after a POST. A new walk below is ordered by construction.
+            if not isinstance(result[0], BaseException) and result[0][0] > since:
+                return result[0]
         if self.walk is None or self.walk.done():
             self.walk = asyncio.create_task(self._walk())
             self.walk.add_done_callback(
@@ -85,11 +96,12 @@ class PublicRoom:
         except ProviderError as exc:
             raise ClientError(exc.code, "Cannot refresh public room") from None
 
-    async def sync(self):
-        walk = await self.refresh()
+    async def sync(self, *, since=None):
+        walk = await self.refresh(since=since)
         if self.fold.unsettled():
+            deadline = monotonic() + self.evidence.settle
             await asyncio.sleep(self.evidence.settle)
-            walk = await self.refresh()
+            walk = await self.refresh(since=deadline)
         return walk
 
     @staticmethod
@@ -101,7 +113,7 @@ class PublicRoom:
         )
 
     async def execute(self, key, method, params):
-        prior = self.fold.pending_id(key)
+        prior = self.fold.pending_attempt(key)
         started, rows = await self.sync()
         room = self.fold.public_state()
         if params.get("room_id", room) != room:
@@ -129,7 +141,7 @@ class PublicRoom:
                 self.fold.release_first(key, op_id)
                 raise ClientError(exc.code, "Provider refused submission") from None
         try:
-            await self.sync()
+            await self.sync(since=monotonic())
         except ClientError:
             raise ClientError("outcome_unknown", "Cannot confirm delivery") from None
         return self.result(self.fold.outcome(key, op_id, KINDS[method], params))

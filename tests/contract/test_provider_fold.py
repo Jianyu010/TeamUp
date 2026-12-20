@@ -55,11 +55,19 @@ def genesis(private=False):
 
 def commit(f, history, readers=("A",), status="ready"):
     f.refresh(
-        history, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers=readers
+        history,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers=readers,
     )
     assert (
         f.refresh(
-            history, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers=readers
+            history,
+            started=f._timer(),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            readers=readers,
         )
         == status
     )
@@ -307,18 +315,42 @@ def test_reorder_and_finality(tmp_path):
     g = genesis()
     h = [row(1, g)]
     assert f._prepare(g, snapshot_us=SNAPSHOT, readers="A")["wire"] == h[0].text
-    f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+    f.refresh(
+        h,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
+    )
     t[0] = 9
-    f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+    f.refresh(
+        h,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
+    )
     t[0] = 12
     assert f._prepare(g, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "outcome_unknown"
     }
     f = open_fold()
-    f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+    f.refresh(
+        h,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
+    )
     assert f.read(snapshot_us=SNAPSHOT, readers="A")["cursor"] == 0
     t[0] = 22
-    f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+    f.refresh(
+        h,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
+    )
     mid = result(f, g)["membership_id"]
     loser, win = publish(3, mid), publish(2, mid)
     assert "wire" in f._prepare(loser, snapshot_us=SNAPSHOT, readers="A")
@@ -330,27 +362,44 @@ def test_reorder_and_finality(tmp_path):
     )
     f.refresh(
         h + [row(3, loser)],
+        started=f._timer(),
         snapshot_us=SNAPSHOT,
         history_through_us=SNAPSHOT,
         readers="A",
     )
     t[0] = 32
     h.extend([row(2, win), row(3, loser)])
-    f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+    f.refresh(
+        h,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
+    )
     assert f._prepare(loser, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "outcome_unknown"
     }
     for n in range(4, 7):
         t[0] += 5
         h.append(Row(n, n, "A", "chat"))
-        f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+        f.refresh(
+            h,
+            started=f._timer(),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            readers="A",
+        )
     assert result(f, win)["version"] == 2
     assert open_fold()._prepare(loser, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "conflict"
     }
     assert (
         f.refresh(
-            h + [h[-2]], snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A"
+            h + [h[-2]],
+            started=f._timer(),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            readers="A",
         )
         == "catching_up"
     )
@@ -358,7 +407,13 @@ def test_reorder_and_finality(tmp_path):
         "error": "catching_up"
     }
     assert (
-        f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+        f.refresh(
+            h,
+            started=f._timer(),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            readers="A",
+        )
         == "ready"
     )
 
@@ -372,6 +427,7 @@ def test_gap_loss_and_actor_scoping(tmp_path):
     assert (
         f.refresh(
             h[:2],
+            started=f._timer(),
             snapshot_us=SNAPSHOT,
             history_through_us=SNAPSHOT,
             readers="A",
@@ -382,6 +438,7 @@ def test_gap_loss_and_actor_scoping(tmp_path):
     assert (
         f.refresh(
             h[:2],
+            started=f._timer(),
             snapshot_us=SNAPSHOT,
             history_through_us=SNAPSHOT,
             readers="A",
@@ -394,7 +451,11 @@ def test_gap_loss_and_actor_scoping(tmp_path):
     truncated = h[:2] + h[3:] + [row(5, op(5, "join_room", membership_revision=0), "B")]
     assert (
         f.refresh(
-            truncated, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A"
+            truncated,
+            started=f._timer(),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            readers="A",
         )
         == "diverged"
     )
@@ -493,7 +554,13 @@ def test_crash_and_race(tmp_path, monkeypatch):
     before = snapshot(f)
     invalid = op(2, "publish_board", membership_id=mid)
     h.extend([row(2, invalid), row(3, publish(3, mid))])
-    f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+    f.refresh(
+        h,
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
+    )
 
     def crash(*_):
         raise RuntimeError("crash")
@@ -501,16 +568,29 @@ def test_crash_and_race(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(f, "_save", crash)
         with pytest.raises(RuntimeError, match="crash"):
-            f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+            f.refresh(
+                h,
+                started=f._timer(),
+                snapshot_us=SNAPSHOT,
+                history_through_us=SNAPSHOT,
+                readers="A",
+            )
     assert snapshot(f) == before
     peers = [replica(tmp_path) for _ in range(2)]
     for peer in peers:
-        peer.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
+        peer.refresh(
+            h,
+            started=peer._timer(),
+            snapshot_us=SNAPSHOT,
+            history_through_us=SNAPSHOT,
+            readers="A",
+        )
     with ThreadPoolExecutor(2) as pool:
         statuses = list(
             pool.map(
                 lambda p: p.refresh(
                     h,
+                    started=p._timer(),
                     snapshot_us=SNAPSHOT,
                     history_through_us=SNAPSHOT,
                     readers="A",
@@ -792,7 +872,11 @@ def test_late_revoke_and_remove_before_add(tmp_path):
     one, two = [result(f, share(n))["share_id"] for n in (2, 3)]
     late = row(5, claim(5, one))
     f.refresh(
-        h + [late], snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A"
+        h + [late],
+        started=f._timer(),
+        snapshot_us=SNAPSHOT,
+        history_through_us=SNAPSHOT,
+        readers="A",
     )
     assert not f.read(snapshot_us=SNAPSHOT, readers="A")["admissions"]
     h.extend([row(4, op(4, "revoke_share", share_id=one)), late])
@@ -898,7 +982,12 @@ def test_lagged_acl(tmp_path, gap):
     h.append(row(3, claim(3, result(f, share(2))["share_id"])))
     h.append(Row(4, 4_000_000, "B", membership="join"))
     f.refresh(
-        h, history_through_us=4000000, readers="AB", gap=gap, snapshot_us=4_000_000
+        h,
+        started=f._timer(),
+        history_through_us=4000000,
+        readers="AB",
+        gap=gap,
+        snapshot_us=4_000_000,
     )
     assert f.read(snapshot_us=SNAPSHOT, readers="AB") == {
         "status": "catching_up",
@@ -910,7 +999,13 @@ def test_lagged_acl(tmp_path, gap):
     assert not f.outbox(snapshot_us=SNAPSHOT, readers="AB")
     h.append(Row(5, 5_000_000, "A", "chat"))
     assert (
-        f.refresh(h, history_through_us=5000000, readers="AB", snapshot_us=5_000_000)
+        f.refresh(
+            h,
+            started=f._timer(),
+            history_through_us=5000000,
+            readers="AB",
+            snapshot_us=5_000_000,
+        )
         == "ready"
     )
     assert (
@@ -925,11 +1020,23 @@ def test_unexplained_reader_at_fixed_cutoff(tmp_path):
     commit(f, h)
     sid = result(f, share(2))["share_id"]
     h.extend([row(3, claim(3, sid, "B")), row(4, claim(4, sid, "C"))])
-    f.refresh(h, history_through_us=4000000, readers="ABC", snapshot_us=4_000_000)
+    f.refresh(
+        h,
+        started=f._timer(),
+        history_through_us=4000000,
+        readers="ABC",
+        snapshot_us=4_000_000,
+    )
     assert f.read(snapshot_us=SNAPSHOT, readers="ABC")["status"] == "catching_up"
     h.append(Row(5, 5_000_000, "A", "chat"))
     assert (
-        f.refresh(h, history_through_us=5000000, readers="ABC", snapshot_us=5_000_000)
+        f.refresh(
+            h,
+            started=f._timer(),
+            history_through_us=5000000,
+            readers="ABC",
+            snapshot_us=5_000_000,
+        )
         == "diverged"
     )
     assert f.read(snapshot_us=SNAPSHOT, readers="ABC") == {
@@ -944,10 +1051,16 @@ def test_admission_between_fetches(tmp_path):
     commit(f, h)
     sid = result(f, share(2))["share_id"]
     with pytest.raises(TypeError, match="snapshot_us"):
-        f.refresh(h, readers="AB", history_through_us=2_000_000)
+        f.refresh(h, started=f._timer(), readers="AB", history_through_us=2_000_000)
     with pytest.raises(TypeError, match="snapshot_us"):
         f.read(readers="AB")
-    f.refresh(h, readers="AB", history_through_us=2_000_000, snapshot_us=4_000_000)
+    f.refresh(
+        h,
+        started=f._timer(),
+        readers="AB",
+        history_through_us=2_000_000,
+        snapshot_us=4_000_000,
+    )
     assert f.read(readers="AB", snapshot_us=4_000_000) == {
         "status": "catching_up",
         "notice": None,
@@ -956,7 +1069,11 @@ def test_admission_between_fetches(tmp_path):
     for n in (5, 6):
         h.append(Row(n, n * 1000000, "A", "chat"))
         f.refresh(
-            h, readers="AB", snapshot_us=n * 1000000, history_through_us=n * 1000000
+            h,
+            started=f._timer(),
+            readers="AB",
+            snapshot_us=n * 1000000,
+            history_through_us=n * 1000000,
         )
     assert f.read(readers="AB", snapshot_us=6_000_000)["status"] == "ready"
 

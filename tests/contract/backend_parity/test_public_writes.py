@@ -663,3 +663,150 @@ def test_agent_board_publication_is_absent():
         )
     )["tools"]
     assert "teamup_get_board" in tools and "teamup_publish_board" not in tools
+
+
+def test_confirmation_requires_a_walk_started_after_post(tmp_path, monkeypatch):
+    class Busy(Simulated):
+        pause = False
+
+        async def http(self, request):
+            if self.pause:
+                if request.url.path.endswith("chat.postMessage"):
+                    self.posting.set()
+                    await asyncio.wait_for(self.reading.wait(), timeout=5)
+                    response = await super().http(request)
+                    self.pause = False
+                    self.committed.set()
+                    return response
+                if (
+                    request.url.path.endswith("conversations.history")
+                    and self.posting.is_set()
+                ):
+                    # B has read the last page just before A's message commits.
+                    before = await super().http(request)
+                    self.reading.set()
+                    await asyncio.wait_for(self.committed.wait(), timeout=5)
+                    return before
+            return await super().http(request)
+
+    async def scenario():
+        api = Busy()
+        async with backend(tmp_path, api) as server:
+            room = await create(server)
+            await ack(server, room)
+            await call(server, "register", "b")
+            await call(server, "join_room", "b", room_id=room)
+            api.posting, api.reading, api.committed = (
+                asyncio.Event() for _ in range(3)
+            )
+            monkeypatch.setattr(server.public.fold, "_timer", lambda: 100)
+            monkeypatch.setattr("teamup_client._fold_writes.monotonic", lambda: 100)
+            api.pause = True
+            before = len(api.posts)
+            posted = asyncio.create_task(message(server, room))
+            await asyncio.wait_for(api.posting.wait(), timeout=5)
+            await call(server, "list_rooms", "b")
+            try:
+                result = await posted
+            except ClientError as exc:
+                pytest.fail(
+                    f"confirmation returned {exc.code} after {len(api.posts) - before} POSTs"
+                )
+            assert result["message_id"]
+            assert len(api.posts) == before + 1
+
+    asyncio.run(scenario())
+
+
+def test_long_walk_cannot_settle_an_early_page(tmp_path, monkeypatch):
+    class Slow(Simulated):
+        now_read = 0
+
+        async def http(self, request):
+            result = await super().http(request)
+            if request.url.path.endswith("conversations.history"):
+                self.now_read += 10
+            return result
+
+    async def scenario():
+        api = Slow()
+        async with backend(tmp_path, api) as server:
+            room = await create(server)
+            history = server.public
+            original = envelope.decode(api.posts[0])
+            original["op_id"] = "00000000-0000-0000-0000-000000000123"
+            api.add(envelope.encode(original))
+            api.now_read = 0
+            monkeypatch.setattr(history.fold, "_timer", lambda: api.now_read)
+            monkeypatch.setattr(
+                "teamup_client._fold_writes.monotonic", lambda: api.now_read
+            )
+            monkeypatch.setattr(history.fold, "_settle", 5)
+            await history.refresh()
+            assert history.fold.unsettled()
+            api.now_read = 10.1
+            await history.refresh()
+            assert history.fold.unsettled()
+            await history.refresh()
+            assert not history.fold.unsettled()
+            assert history.fold.public_state() == room
+
+    asyncio.run(scenario())
+
+
+def test_leave_after_pending_ack_settles(tmp_path):
+    async def scenario():
+        api = Simulated()
+        async with backend(tmp_path, api) as server:
+            room = await create(server)
+            await call(server, "register", "b")
+            await call(server, "join_room", "b", room_id=room)
+            api.failure = "outcome_unknown"
+            await refused(ack(server, room, "b"), "outcome_unknown")
+            api.add(api.posts[-1])
+            count = len(api.posts)
+            await call(server, "leave_room", "b", room_id=room)
+            assert (
+                len(api.posts) == count + 1
+                and envelope.decode(api.posts[-1])["kind"] == "leave_room"
+            )
+
+    asyncio.run(scenario())
+
+
+def test_missing_user_on_reopen_blocks_plain_sends(tmp_path):
+    async def scenario():
+        api = Simulated()
+        async with backend(tmp_path, api) as server:
+            await create(server)
+        api.user = None
+        async with backend(tmp_path, api, real=True) as server:
+            await refused(
+                message(server, server.room_id, "text", "new"), "unsupported_capability"
+            )
+            assert len(api.posts) == 1
+        async with backend(tmp_path / "clean", api, real=True) as fresh:
+            await call(fresh, "register")
+            await message(fresh, fresh.room_id)
+            assert api.posts[-1].startswith("[TeamUp ")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "method,params,code",
+    [
+        ("create_room", {"name": "Demo"}, "unsupported_capability"),
+        ("get_board", {"room_id": "10000000-0000-4000-8000-000000000001"}, "not_found"),
+    ],
+)
+def test_ordinary_offline_checks_are_local(tmp_path, method, params, code):
+    class Offline(Simulated):
+        async def http(self, request):
+            pytest.fail("Unexpected authorization request")
+
+    async def scenario():
+        async with backend(tmp_path, Offline(), real=True) as server:
+            await refused(call(server, method, **params), code)
+
+    asyncio.run(scenario())

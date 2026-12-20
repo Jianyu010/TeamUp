@@ -292,14 +292,14 @@ class Fold:
             self._save(db, state, state.cursor)
             return {"room_id": state.room, **context["board"]}
 
-    def pending_id(self, key):
+    def pending_attempt(self, key):
         # Observe before the walk. It might finalize an unkeyed retry.
         member = self.member_id(self._reader, key)
         with write_transaction(self._path) as db:
             row = db.execute(
-                "SELECT op FROM fold_pending WHERE member=?", (member,)
+                "SELECT op,attempts FROM fold_pending WHERE member=?", (member,)
             ).fetchone()
-            return row[0] if row else None
+            return row
 
     def release_first(self, key, op_id):
         with write_transaction(self._path) as db:
@@ -331,7 +331,7 @@ class Fold:
             else fields.get(RETRY_KEYS.get(kind))
         )
         member = self.member_id(self._reader, key)
-        op_id = prior
+        op_id = prior[0] if prior else None
 
         with write_transaction(self._path) as db:
             state = self._load(db)
@@ -341,7 +341,7 @@ class Fold:
                 return {"error": state.status}
             if retry is not None:
                 op_id = _keyed_id(
-                    db, (*self._scope, self._reader, key, kind, retry), member, prior
+                    db, (*self._scope, self._reader, key, kind, retry), member, op_id
                 )
             if op_id:
                 hit = db.execute(
@@ -354,6 +354,7 @@ class Fold:
                         return json.loads(hit[1])
                     if retry is not None:
                         return {"error": "idempotency_conflict"}
+                    op_id = None  # A different unkeyed intent may now proceed.
             if member in state.incomplete or state.revoking:
                 return {"error": "revoking" if state.revoking else "incomplete"}
             pending = db.execute(
@@ -385,7 +386,7 @@ class Fold:
                 if not last or last[:2] != (old_id, count):
                     self._attempts[member] = (old_id, count, self._timer())
                     return {"error": "outcome_unknown"}
-                if prior != old_id or started < last[2] + self._settle:
+                if prior != (old_id, count) or started < last[2] + self._settle:
                     return {"error": "outcome_unknown"}
                 return self._dispatch(db, member, old, wire, count)
             if (kind == "create_room") != (state.room is None):
@@ -520,6 +521,7 @@ class Fold:
         readers,
         snapshot_us: int,
         history_through_us: int,
+        started: float,
         gap=False,
         expected_cursor=None,
     ):
@@ -576,7 +578,7 @@ class Fold:
                 if (
                     index != state.cursor
                     or prefix not in self._first
-                    or now - observed[prefix] < self._settle
+                    or started - observed[prefix] < self._settle
                 ):
                     continue
                 if state.holds and not gap:

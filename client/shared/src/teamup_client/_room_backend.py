@@ -171,6 +171,11 @@ class RoomBackend:
         evidence = getattr(self.mail.provider, "fold_evidence", None)
         if evidence is None:
             return None
+        has_file = any(self.directory.glob("*.fold"))
+        if not has_file and not evidence().single_workspace:
+            # Ordinary groups reject unknown rooms and unsupported operations
+            # before any network request. Their regular sync authorizes later.
+            return None
         try:
             await self.mail.provider.authorize()
         except ProviderError as exc:
@@ -179,6 +184,8 @@ class RoomBackend:
         if proof.channel != self.mail.room:
             raise _unsupported()
         if not proof.verified:
+            if not proof.user and has_file:
+                raise _unsupported()
             if (self.public and self.public.fold.pins_mode()) or Fold.pinned(
                 self.directory, "slack", proof.tenant, proof.channel, proof.user
             ):
