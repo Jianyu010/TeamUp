@@ -1,14 +1,16 @@
 """Ordered authenticated history fixtures. No provider connections or real identities."""
 
+import secrets
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from uuid import UUID
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 import pytest
 from teamup_client.fold import Fold, Row
 from teamup_client.ipc import ClientError
-from teamup_core import Collaboration, FoldProjection, envelope
+from teamup_core import Collaboration, CollaborationError, FoldProjection, envelope
 
 SNAPSHOT = 100_000_000_000
 
@@ -166,6 +168,93 @@ def test_handoff_reason_persists_and_old_receipts_load(tmp_path):
     assert f.prepare(stale, snapshot_us=SNAPSHOT, readers={"A"}) == {
         "error": "conflict"
     }
+
+
+def _native_handoff_refusal(tmp_path, reason):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    db = Collaboration(tmp_path / "native.db", {}, clock=lambda: now)
+    password = secrets.token_urlsafe(32)
+    db.create_account("alice", password)
+    alice = db.login("alice", password)["access_token"]
+    db.create_account("bob", password)
+    bob = db.login("bob", password)["access_token"]
+    leader, peer = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    db.enroll(
+        alice, harness_instance_id="demo", session_key="leader",
+        member_token=leader, name="Leader", description="Contract leader",
+    )
+    peer_id = db.enroll(
+        bob, harness_instance_id="demo", session_key="peer",
+        member_token=peer, name="Peer", description="Contract peer",
+    )["member_id"]
+    room = db.create_room(leader, "Demo", None, None, visibility="public")["room_id"]
+    db.read_board(leader, room)
+    db.confirm_board(leader, room, 1)
+    db.record_leadership_heartbeat(leader, {"state": "ready", "rooms": None})
+    db.join_room(peer, room)
+    if reason == "stale_epoch":
+        call = {"leadership_epoch": 2, "mode": "auto"}
+    elif reason == "not_a_member":
+        call = {
+            "leadership_epoch": 1,
+            "mode": "choose",
+            "member_id": str(uuid4()),
+            "membership_id": "0" * 32,
+        }
+    else:
+        call = {
+            "leadership_epoch": 1,
+            "mode": "choose",
+            "member_id": peer_id,
+            "membership_id": db.list_rooms(peer, include_membership=True)[0][
+                "membership_id"
+            ],
+        }
+    with pytest.raises(CollaborationError) as failure:
+        db.handoff_room_leadership(leader, room, **call)
+    return failure.value.code, failure.value.reason
+
+
+def _fold_handoff_refusal(tmp_path, reason):
+    f, h, mid = start(tmp_path)
+    join = op(2, "join_room", key="two", membership_revision=0)
+    h.append(row(2, join, account="B"))
+    commit(f, h)
+    peer = replica(tmp_path / "peer", account="B")
+    commit(peer, h, readers=("B",))
+    target_membership = result(peer, join)["membership_id"]
+    if reason == "stale_epoch":
+        bad = op(
+            3, "handoff_leadership", membership_id=mid,
+            leadership_epoch=2, mode="auto",
+        )
+    elif reason == "not_a_member":
+        bad = op(
+            3, "handoff_leadership", membership_id=mid, leadership_epoch=1,
+            mode="choose", target_member_id=str(uuid4()),
+            target_membership_id="0" * 32,
+        )
+    else:
+        bad = op(
+            3, "handoff_leadership", membership_id=mid, leadership_epoch=1,
+            mode="choose", target_member_id=f.member_id("B", "two"),
+            target_membership_id=target_membership,
+        )
+    h.append(row(3, bad, seconds=2))
+    commit(f, h)
+    receipt = f.prepare(bad, snapshot_us=SNAPSHOT, readers={"A"})
+    replay(tmp_path, f, h)
+    return receipt["error"], receipt.get("reason")
+
+
+@pytest.mark.parametrize(
+    "reason", ["stale_epoch", "not_a_member", "successor_unavailable"]
+)
+def test_native_and_fold_handoff_refusal_reasons_match(tmp_path, reason):
+    native = _native_handoff_refusal(tmp_path / "native", reason)
+    fold = _fold_handoff_refusal(tmp_path / "fold", reason)
+    assert native == fold == ("conflict", reason)
 
 
 @pytest.mark.parametrize("age", [44, 45, 46])
