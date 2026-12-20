@@ -18,6 +18,29 @@ from .run_matrix import (
 )
 
 
+def test_room_backend_import_is_local_to_the_public_write_suite(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    here = tmp_path / "tests" / "contract" / "backend_parity"
+    (here / "sub").mkdir(parents=True)
+    monkeypatch.setattr(run_matrix, "HERE", here)
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", ())
+    code = "from teamup_client._room_backend import RoomBackend"
+    allowed = here / "test_public_writes.py"
+    allowed.write_text(code, encoding="utf-8")
+    assert not audit_sources()
+    for path in (here / "other.py", here / "sub" / allowed.name):
+        path.write_text(code, encoding="utf-8")
+        assert audit_sources() == {
+            f"{path.name} unapproved import teamup_client._room_backend"
+        }
+        path.write_text("", encoding="utf-8")
+    allowed.write_text("from teamup_client._ipc_operations import OPERATIONS", encoding="utf-8")
+    assert audit_sources() == {
+        f"{allowed.name} unapproved import teamup_client._ipc_operations"
+    }
+
+
 def test_release_import_boundaries():
     assert not audit_sources()
 
