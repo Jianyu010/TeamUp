@@ -1,0 +1,135 @@
+"""Public room transport. Only the fold can return a command outcome."""
+
+import asyncio
+from time import monotonic
+
+from ._room_commands import KINDS
+from .communication import FoldEvidence, ProviderError, TextMessage
+from .fold import Fold, Row
+from .ipc import ClientError
+
+
+def unsupported():
+    return ClientError("unsupported_capability", "No verified public room transport")
+
+
+class PublicRoom:
+    def __init__(self, provider, directory, evidence: FoldEvidence):
+        self.provider = provider
+        self.evidence = evidence
+        self.fold = Fold(
+            directory,
+            "slack",
+            evidence.tenant,
+            evidence.channel,
+            evidence.user,
+            verified_order=evidence.verified,
+            immutable=evidence.verified,
+            settle=evidence.settle,
+        )
+        self.walk: asyncio.Task | None = None
+
+    def check(self):
+        if self.provider.fold_evidence() != self.evidence:
+            raise unsupported()
+
+    async def _walk(self):
+        self.check()
+        started = monotonic()
+        cursor = None
+        seen: set[str] = set()
+        rows: list[Row] = []
+        while True:
+            page = await self.provider.read_changes(cursor)
+            if page.order != "contract_newest_first":
+                raise ProviderError("history_gap")
+            for change in page.changes:
+                pos = change.ordered_at
+                if (
+                    change.conversation != self.evidence.channel
+                    or type(pos) is not int
+                    or (rows and rows[-1].position <= pos)
+                ):
+                    raise ProviderError("history_gap")
+                sender = change.sender_user
+                if (
+                    not sender
+                    or not sender.strip()
+                    or change.system
+                    or change.sender_team not in (None, self.evidence.tenant)
+                ):
+                    sender = None
+                rows.append(
+                    Row(pos, pos, sender, change.text, change.edited, change.thread)
+                )
+            cursor = page.continuation
+            if cursor is None:
+                break
+            if cursor in seen or not page.changes:
+                raise ProviderError("history_gap")
+            seen.add(cursor)
+        rows.reverse()
+        self.check()
+        # No ACL cutoff is used for public rooms. Private state is never disclosed.
+        self.fold.refresh(rows, readers=(), snapshot_us=0, history_through_us=0)
+        return started, rows
+
+    async def refresh(self):
+        if self.walk is None or self.walk.done():
+            self.walk = asyncio.create_task(self._walk())
+            self.walk.add_done_callback(
+                lambda t: None if t.cancelled() else t.exception()
+            )
+        try:
+            return await asyncio.shield(self.walk)
+        except ProviderError as exc:
+            raise ClientError(exc.code, "Cannot refresh public room") from None
+
+    async def sync(self):
+        walk = await self.refresh()
+        if self.fold.unsettled():
+            await asyncio.sleep(self.evidence.settle)
+            walk = await self.refresh()
+        return walk
+
+    @staticmethod
+    def result(receipt):
+        if "result" in receipt:
+            return receipt["result"]
+        raise ClientError(
+            receipt["error"], "Public room command failed", reason=receipt.get("reason")
+        )
+
+    async def execute(self, key, method, params):
+        prior = self.fold.pending_id(key)
+        started, rows = await self.sync()
+        room = self.fold.public_state()
+        if params.get("room_id", room) != room:
+            raise ClientError("not_found", "Unknown public room")
+        if method == "get_board":
+            return self.fold.public_state(key, read_board=True)
+        if method == "list_rooms":
+            return {"rooms": [{"room_id": room}] if room else []}
+        self.check()
+        reservation = self.fold.reserve(
+            key, KINDS[method], params, prior=prior, started=started, rows=rows
+        )
+        if "wire" not in reservation:
+            return self.result(reservation)
+        op_id = reservation["op_id"]
+        try:
+            await self.provider.send_message(
+                TextMessage(self.evidence.channel, op_id, reservation["wire"])
+            )
+        except ProviderError as exc:
+            if (
+                exc.code in {"not_sent", "rate_limited", "access_denied"}
+                and reservation["attempt"] == 1
+            ):
+                self.fold.release_first(key, op_id)
+                raise ClientError(exc.code, "Provider refused submission") from None
+        try:
+            await self.sync()
+        except ClientError:
+            raise ClientError("outcome_unknown", "Cannot confirm delivery") from None
+        return self.result(self.fold.outcome(key, op_id, KINDS[method], params))

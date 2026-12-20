@@ -37,6 +37,38 @@ class Change[Id]:
     # timestamp. The shared core compares these integers and never parses or
     # compares the opaque provider reference.
     ordered_at: int | None = None
+    sender_user: str | None = None
+    sender_team: str | None = None
+    thread: bool = False
+    edited: bool = False
+
+
+@dataclass(frozen=True)
+class FoldEvidence:
+    """Adapter evidence only. Unknown policy never authorizes public writes."""
+
+    tenant: str
+    user: str
+    channel: str
+    single_workspace: bool = False
+    unique_order: bool = False
+    full_history: bool = False
+    editing_disabled: bool = False
+    deletion_restricted: bool = False
+    settle: float = 0
+
+    @property
+    def verified(self) -> bool:
+        return bool(self.user and self.tenant and self.channel) and all(
+            item is True
+            for item in (
+                self.single_workspace,
+                self.unique_order,
+                self.full_history,
+                self.editing_disabled,
+                self.deletion_restricted,
+            )
+        )
 
 
 @dataclass(frozen=True)

@@ -67,7 +67,7 @@ def commit(f, history, readers=("A",), status="ready"):
 
 
 def result(f, operation, readers=("A",)):
-    return f.prepare(operation, snapshot_us=SNAPSHOT, readers=readers)["result"]
+    return f._prepare(operation, snapshot_us=SNAPSHOT, readers=readers)["result"]
 
 
 def test_genesis(tmp_path):
@@ -170,11 +170,11 @@ def test_choose(tmp_path, age):
     loser = {**choice, "op_id": str(UUID(int=4))}
     h.extend([row(3, choice, seconds=2 + age), row(4, loser, seconds=2 + age)])
     commit(f, h)
-    receipt = f.prepare(choice, snapshot_us=SNAPSHOT, readers={"A"})
+    receipt = f._prepare(choice, snapshot_us=SNAPSHOT, readers={"A"})
     assert ("result" in receipt) == native_eligible(tmp_path, age) == (age < 45), (
         receipt
     )
-    assert "error" in f.prepare(loser, snapshot_us=SNAPSHOT, readers={"A"})
+    assert "error" in f._prepare(loser, snapshot_us=SNAPSHOT, readers={"A"})
     replay(tmp_path, f, h)
 
 
@@ -234,8 +234,8 @@ def test_mediated(tmp_path):
     data = commit(f, h)
     assert data["admissions"] == {"B": f.member_id("B", "one")}
     assert (
-        f.prepare(wrong, snapshot_us=SNAPSHOT, readers="A")
-        == f.prepare(lose, snapshot_us=SNAPSHOT, readers="A")
+        f._prepare(wrong, snapshot_us=SNAPSHOT, readers="A")
+        == f._prepare(lose, snapshot_us=SNAPSHOT, readers="A")
         == {"error": "forbidden"}
     )
     assert result(f, win)["room_id"] == data["room"]
@@ -250,10 +250,10 @@ def test_publish(tmp_path):
     win, lose = publish(2, mid), publish(3, mid)
     h.extend([row(2, win), row(3, lose)])
     commit(f, h)
-    assert "result" in f.prepare(win, snapshot_us=SNAPSHOT, readers="A"), f.prepare(
+    assert "result" in f._prepare(win, snapshot_us=SNAPSHOT, readers="A"), f._prepare(
         win, snapshot_us=SNAPSHOT, readers="A"
     )
-    assert replica(tmp_path).prepare(lose, snapshot_us=SNAPSHOT, readers="A") == {
+    assert replica(tmp_path)._prepare(lose, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "conflict"
     }
     replay(tmp_path, f, h)
@@ -285,7 +285,7 @@ def test_pin_noise_scope_and_prefix(tmp_path):
         ("prev", str(UUID(int=3))),
         ("kind", "join_room"),
     ):
-        assert f.prepare({**g, field: value}, snapshot_us=SNAPSHOT, readers="A") == {
+        assert f._prepare({**g, field: value}, snapshot_us=SNAPSHOT, readers="A") == {
             "error": "idempotency_conflict"
         }
     elsewhere = replica(tmp_path, room="elsewhere")
@@ -294,7 +294,7 @@ def test_pin_noise_scope_and_prefix(tmp_path):
     for name, head in [("incomplete", row(1, other)), ("unsupported_version", v2)]:
         broken = replica(tmp_path, room=name)
         commit(broken, [head], status=name)
-        assert broken.prepare(g, snapshot_us=SNAPSHOT, readers="A") == {"error": name}
+        assert broken._prepare(g, snapshot_us=SNAPSHOT, readers="A") == {"error": name}
 
 
 def test_reorder_and_finality(tmp_path):
@@ -306,12 +306,12 @@ def test_reorder_and_finality(tmp_path):
     f = open_fold()
     g = genesis()
     h = [row(1, g)]
-    assert f.prepare(g, snapshot_us=SNAPSHOT, readers="A")["wire"] == h[0].text
+    assert f._prepare(g, snapshot_us=SNAPSHOT, readers="A")["wire"] == h[0].text
     f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
     t[0] = 9
     f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
     t[0] = 12
-    assert f.prepare(g, snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(g, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "outcome_unknown"
     }
     f = open_fold()
@@ -321,9 +321,9 @@ def test_reorder_and_finality(tmp_path):
     f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
     mid = result(f, g)["membership_id"]
     loser, win = publish(3, mid), publish(2, mid)
-    assert "wire" in f.prepare(loser, snapshot_us=SNAPSHOT, readers="A")
-    assert f.prepare(win, snapshot_us=SNAPSHOT, readers="A") == {"error": "pending"}
-    assert "wire" in f.prepare(
+    assert "wire" in f._prepare(loser, snapshot_us=SNAPSHOT, readers="A")
+    assert f._prepare(win, snapshot_us=SNAPSHOT, readers="A") == {"error": "pending"}
+    assert "wire" in f._prepare(
         op(2, "join_room", key="two", membership_revision=0),
         snapshot_us=SNAPSHOT,
         readers="A",
@@ -337,7 +337,7 @@ def test_reorder_and_finality(tmp_path):
     t[0] = 32
     h.extend([row(2, win), row(3, loser)])
     f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
-    assert f.prepare(loser, snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(loser, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "outcome_unknown"
     }
     for n in range(4, 7):
@@ -345,7 +345,7 @@ def test_reorder_and_finality(tmp_path):
         h.append(Row(n, n, "A", "chat"))
         f.refresh(h, snapshot_us=SNAPSHOT, history_through_us=SNAPSHOT, readers="A")
     assert result(f, win)["version"] == 2
-    assert open_fold().prepare(loser, snapshot_us=SNAPSHOT, readers="A") == {
+    assert open_fold()._prepare(loser, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "conflict"
     }
     assert (
@@ -354,7 +354,7 @@ def test_reorder_and_finality(tmp_path):
         )
         == "catching_up"
     )
-    assert f.prepare(publish(9, mid, 2), snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(publish(9, mid, 2), snapshot_us=SNAPSHOT, readers="A") == {
         "error": "catching_up"
     }
     assert (
@@ -402,10 +402,10 @@ def test_gap_loss_and_actor_scoping(tmp_path):
     data = commit(cold, truncated)
     assert data["incomplete"] == [f.member_id("A", "one")]
     assert f.member_id("B", "one") in data["roster"]
-    assert cold.prepare(publish(6, mid), snapshot_us=SNAPSHOT, readers="A") == {
+    assert cold._prepare(publish(6, mid), snapshot_us=SNAPSHOT, readers="A") == {
         "error": "incomplete"
     }
-    assert f.prepare(publish(6, mid), snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(publish(6, mid), snapshot_us=SNAPSHOT, readers="A") == {
         "error": "diverged"
     }
 
@@ -416,7 +416,7 @@ def test_private_acl_and_edit(tmp_path):
         "status": "forbidden",
         "notice": "unknown_reader",
     }
-    assert f.prepare(publish(4, mid), snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(publish(4, mid), snapshot_us=SNAPSHOT, readers="A") == {
         "error": "forbidden"
     }
     public, h, mid = start(tmp_path / "public")
@@ -426,7 +426,7 @@ def test_private_acl_and_edit(tmp_path):
     for other in (public, replica(tmp_path / "cold")):
         data = commit(other, h, "AX", "diverged")
         assert data["notice"] == "A"
-        assert other.prepare(
+        assert other._prepare(
             op(3, "join_room", key="two", membership_revision=0),
             snapshot_us=SNAPSHOT,
             readers="A",
@@ -474,12 +474,12 @@ def test_gateway_parity(tmp_path, kind, bad):
     invalid = op(2, kind, membership_id=mid, **bad)
     with pytest.raises(ValidationError):
         _ROOM_COMMAND_PARAMETERS[kind].model_validate(invalid["args"])
-    assert f.prepare(invalid, snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(invalid, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "invalid_request"
     }
     h.extend([row(2, invalid), row(3, publish(3, mid))])
     commit(f, h)
-    assert f.prepare(invalid, snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(invalid, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "invalid_request"
     }
     assert result(f, publish(3, mid))["version"] == 2
@@ -547,11 +547,11 @@ def test_capabilities_and_size(tmp_path):
     assert not list(tmp_path.iterdir())
     f = replica(tmp_path)
     with pytest.raises(envelope.EnvelopeError) as exc:
-        f.prepare(
+        f._prepare(
             op(1, "create_room", name="a" * 40000), snapshot_us=SNAPSHOT, readers="A"
         )
     assert exc.value.code == "too_large"
-    assert "wire" in f.prepare(genesis(), snapshot_us=SNAPSHOT, readers="A")
+    assert "wire" in f._prepare(genesis(), snapshot_us=SNAPSHOT, readers="A")
 
 
 def membership(f, account, key):
@@ -593,7 +593,7 @@ def test_departure_fences(tmp_path, voluntary):
     h.extend([Row(7, 7000000, "A", "chat"), Row(8, 8000000, "C", membership="leave")])
     assert commit(f, h, "AB")["revoking"] == ["B"]
     assert commit(b, h, "AB")["status"] == "forbidden"
-    assert f.prepare(publish(10, mid), snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(publish(10, mid), snapshot_us=SNAPSHOT, readers="A") == {
         "error": "revoking"
     }
     h.extend(
@@ -643,7 +643,7 @@ def test_member_scope_and_rejection(tmp_path):
     h.append(row(5, publish(2, mid)))
     b = replica(tmp_path, "B")
     commit(b, h)
-    assert "error" in b.prepare(stolen, snapshot_us=SNAPSHOT, readers="B")
+    assert "error" in b._prepare(stolen, snapshot_us=SNAPSHOT, readers="B")
     commit(f, h)
     assert result(f, stolen)["version"] == 2
     assert len(snapshot(f)["fold_receipts"]) == 4
@@ -693,15 +693,15 @@ def test_acknowledgement_and_message(tmp_path):
     f, h, mid = start(tmp_path)
     bad = op(2, "acknowledge_board", membership_id=mid, version=2)
     good = op(3, "acknowledge_board", membership_id=mid, version=1)
-    assert f.prepare(good, snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(good, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "board_read_required"
     }
     before = snapshot(f)["room_members"]
     h.append(row(2, bad))
     commit(f, h)
-    assert f.prepare(bad, snapshot_us=SNAPSHOT, readers="A") == {"error": "conflict"}
+    assert f._prepare(bad, snapshot_us=SNAPSHOT, readers="A") == {"error": "conflict"}
     assert snapshot(f)["room_members"] == before
-    assert "wire" in f.prepare(good, snapshot_us=SNAPSHOT, readers="A", read_version=1)
+    assert "wire" in f._prepare(good, snapshot_us=SNAPSHOT, readers="A", read_version=1)
     send = op(
         4,
         "send_message",
@@ -822,7 +822,7 @@ def test_archived_ack(tmp_path):
         db.execute("UPDATE rooms SET archived_at='2026-12-01T00:00:00Z'")
     ack = op(2, "acknowledge_board", membership_id=mid, version=1)
     commit(f, [*h, row(2, ack)])
-    assert f.prepare(ack, snapshot_us=SNAPSHOT, readers="A") == {
+    assert f._prepare(ack, snapshot_us=SNAPSHOT, readers="A") == {
         "error": "room_archived"
     }
 
@@ -884,7 +884,7 @@ def test_pending_actor_cannot_post_and_other_account_cannot_open(tmp_path):
     h.extend([row(4, ack, "B"), Row(5, 5000000, "B", membership="join")])
     b = replica(tmp_path, "B")
     commit(b, h, "AB")
-    assert b.prepare(ack, snapshot_us=SNAPSHOT, readers="AB") == {"error": "forbidden"}
+    assert b._prepare(ack, snapshot_us=SNAPSHOT, readers="AB") == {"error": "forbidden"}
     b._path = f._path
     with pytest.raises(ValueError, match="reader"):
         b.read(snapshot_us=SNAPSHOT, readers="AB")
@@ -904,7 +904,7 @@ def test_lagged_acl(tmp_path, gap):
         "status": "catching_up",
         "notice": None,
     }
-    assert f.prepare(publish(6, mid), snapshot_us=SNAPSHOT, readers="AB") == {
+    assert f._prepare(publish(6, mid), snapshot_us=SNAPSHOT, readers="AB") == {
         "error": "catching_up"
     }
     assert not f.outbox(snapshot_us=SNAPSHOT, readers="AB")

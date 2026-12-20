@@ -2,16 +2,25 @@
 
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Literal
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from teamup_core import CollaborationError, FoldProjection, envelope
 
 from ._authority_rooms import command_parameters
+from ._room_commands import (
+    RETRY_KEYS,
+    Membership,
+    _intent_parameters,
+    capture_context,
+    captures,
+    intent_targets,
+)
 from .authority import write_transaction
 from .ipc import ClientError
 
@@ -37,6 +46,7 @@ class _State:
     notice: str | None = None
     clock: int = 0
     cursor: int = 0
+    reads: dict[str, list] = field(default_factory=dict)
     activity: dict[str, int] = field(default_factory=dict)
     incomplete: list[str] = field(default_factory=list)
     revoking: list[str] = field(default_factory=list)
@@ -67,6 +77,27 @@ def _parameters(kind, room, args):
         raise ClientError("invalid_request", "Invalid room request") from None
 
 
+def _matches(kind, fields, old_kind, args):
+    caller = intent_targets(kind, fields)
+    captured = captures(kind)
+    original = {k: v for k, v in args.items() if k in caller or k not in captured}
+    return old_kind == kind and _pack(original) == _pack(caller)
+
+
+def _keyed_id(db, scope, member, prior):
+    # Skip only previously observed rejections. A retry bound to a pending
+    # operation must report its rejection instead of starting another attempt.
+    index = 0
+    while True:
+        op_id = str(uuid5(NAMESPACE_URL, _pack([*scope, index])))
+        hit = db.execute(
+            "SELECT result FROM fold_receipts WHERE member=? AND op=?", (member, op_id)
+        ).fetchone()
+        if not hit or op_id == prior or "error" not in json.loads(hit[0]):
+            return op_id
+        index += 1
+
+
 class Fold:
     """One reader's durable replica. Adapters supply ordered prefix snapshots and fresh ACLs."""
 
@@ -94,6 +125,7 @@ class Fold:
         self._path = profile / (_digest([*self._scope, reader]) + ".fold")
         self._timer = timer
         self._settle = settle
+        self._attempts: dict[str, tuple[str, int, float]] = {}
         self._first: dict[str, float] = {}
         with write_transaction(self._path) as db:
             fresh = not db.execute("SELECT 1 FROM sqlite_master").fetchone()
@@ -112,12 +144,19 @@ class Fold:
                     member TEXT, op TEXT, payload BLOB, result TEXT,
                     PRIMARY KEY(member,op))""")
                 db.execute(
-                    "CREATE TABLE fold_pending(member TEXT PRIMARY KEY, wire TEXT)"
+                    "CREATE TABLE fold_pending(member TEXT PRIMARY KEY, op TEXT, wire TEXT, attempts INTEGER)"
                 )
                 db.execute("""CREATE TABLE fold_outbox(
                     member TEXT, op TEXT, recipients TEXT, delivered INTEGER DEFAULT 0,
                     PRIMARY KEY(member,op))""")
             self._load(db)
+            if [r[1] for r in db.execute("PRAGMA table_info(fold_pending)")] != [
+                "member",
+                "op",
+                "wire",
+                "attempts",
+            ]:
+                raise ValueError("Incompatible fold reservation schema")
 
     def member_id(self, account, member_key):
         return str(uuid5(NAMESPACE_URL, _pack([*self._scope[:2], account, member_key])))
@@ -187,7 +226,9 @@ class Fold:
             self._save(db, state, state.cursor)
             if denied or state.status == "unsupported_version":
                 return {"status": denied or state.status, "notice": state.notice}
-            return {**asdict(state), "roster": projection.roster()}
+            view = asdict(state)
+            view.pop("reads")  # The issuer's local board read is never replicated.
+            return {**view, "roster": projection.roster()}
 
     @staticmethod
     def _receipt(db, member, operation):
@@ -201,11 +242,219 @@ class Fold:
             return {"error": "idempotency_conflict"}
         return json.loads(row[1])
 
-    def prepare(self, operation, *, readers, snapshot_us, read_version=None):
+    @staticmethod
+    def pinned(profile, provider, tenant, channel, reader):
+        path = profile / (_digest([provider, tenant, channel, reader]) + ".fold")
+        if not path.exists():
+            return False
+        with write_transaction(path) as db:
+            row = db.execute(
+                "SELECT state FROM fold_state WHERE reader=?", (reader,)
+            ).fetchone()
+            if not row:
+                raise ValueError("Incompatible fold reader")
+            state = _State(**json.loads(row[0]))
+            return bool(
+                state.room
+                or state.status != "ready"
+                or db.execute("SELECT 1 FROM fold_pending LIMIT 1").fetchone()
+            )
+
+    def unsettled(self):
+        with write_transaction(self._path) as db:
+            return self._load(db).unsettled_since is not None
+
+    def pins_mode(self):
+        return self.pinned(self._path.parent, *self._scope, self._reader)
+
+    def public_state(self, key=None, *, read_board=False):
+        with write_transaction(self._path) as db:
+            state = self._load(db)
+            if state.private:
+                raise ClientError("private_transport_unavailable", "Private room")
+            if state.status == "unsupported_version":
+                raise ClientError(state.status, "Unsupported room")
+            if not state.room or not read_board:
+                return state.room
+            member = self.member_id(self._reader, key)
+            try:
+                context = FoldProjection(db, self._scope).command_context(
+                    state.room, member
+                )
+            except CollaborationError as exc:
+                raise ClientError(exc.code, "Board unavailable") from None
+            if "board" not in context:
+                raise ClientError("not_found", "No board access")
+            state.reads[member] = [
+                context["membership_id"],
+                context["current_board_version"],
+            ]
+            self._save(db, state, state.cursor)
+            return {"room_id": state.room, **context["board"]}
+
+    def pending_id(self, key):
+        # Observe before the walk. It might finalize an unkeyed retry.
+        member = self.member_id(self._reader, key)
+        with write_transaction(self._path) as db:
+            row = db.execute(
+                "SELECT op FROM fold_pending WHERE member=?", (member,)
+            ).fetchone()
+            return row[0] if row else None
+
+    def release_first(self, key, op_id):
+        with write_transaction(self._path) as db:
+            db.execute(
+                "DELETE FROM fold_pending WHERE member=? AND op=? AND attempts=1",
+                (self.member_id(self._reader, key), op_id),
+            )
+
+    def _dispatch(self, db, member, operation, wire, attempts):
+        op_id = operation["op_id"]
+        db.execute(
+            "INSERT OR REPLACE INTO fold_pending VALUES(?,?,?,?)",
+            (member, op_id, wire, attempts + 1),
+        )
+        self._attempts[member] = (op_id, attempts + 1, self._timer())
+        return {
+            "wire": wire,
+            "op_id": op_id,
+            "attempt": attempts + 1,
+            "error": "outcome_unknown",
+        }
+
+    def reserve(self, key, kind, supplied, *, prior, started, rows):
+        """Bind one IPC intent after a complete walk. Only dispatch returned wire."""
+        fields = _intent_parameters(kind, supplied)
+        retry = (
+            fields.pop("client_request_id", None)
+            if kind in ("join_room", "leave_room")
+            else fields.get(RETRY_KEYS.get(kind))
+        )
+        member = self.member_id(self._reader, key)
+        op_id = prior
+
+        with write_transaction(self._path) as db:
+            state = self._load(db)
+            if state.private:
+                return {"error": "private_transport_unavailable"}
+            if state.status != "ready":
+                return {"error": state.status}
+            if retry is not None:
+                op_id = _keyed_id(
+                    db, (*self._scope, self._reader, key, kind, retry), member, prior
+                )
+            if op_id:
+                hit = db.execute(
+                    "SELECT payload,result FROM fold_receipts WHERE member=? AND op=?",
+                    (member, op_id),
+                ).fetchone()
+                if hit:
+                    old_kind, args, _ = json.loads(hit[0])
+                    if _matches(kind, fields, old_kind, args):
+                        return json.loads(hit[1])
+                    if retry is not None:
+                        return {"error": "idempotency_conflict"}
+            if member in state.incomplete or state.revoking:
+                return {"error": "revoking" if state.revoking else "incomplete"}
+            pending = db.execute(
+                "SELECT op,wire,attempts FROM fold_pending WHERE member=?", (member,)
+            ).fetchone()
+            if pending:
+                old_id, wire, count = pending
+                old = envelope.decode(wire)
+                if retry is not None and old_id != op_id:
+                    return {"error": "pending"}
+                if not _matches(kind, fields, old["kind"], old["args"]):
+                    return {
+                        "error": "pending" if retry is None else "idempotency_conflict"
+                    }
+                op_id = old_id
+            # An observed, unsettled original can still become the winning row
+            # after disk loss. Never race it with a second dispatch.
+            if op_id and any(
+                row.sender == self._reader
+                and not row.thread
+                and (seen := envelope.decode(row.text))
+                and seen["op_id"] == op_id
+                and seen["member_key"] == key
+                for row in rows
+            ):
+                return {"error": "outcome_unknown"}
+            if pending:
+                last = self._attempts.get(member)
+                if not last or last[:2] != (old_id, count):
+                    self._attempts[member] = (old_id, count, self._timer())
+                    return {"error": "outcome_unknown"}
+                if prior != old_id or started < last[2] + self._settle:
+                    return {"error": "outcome_unknown"}
+                return self._dispatch(db, member, old, wire, count)
+            if (kind == "create_room") != (state.room is None):
+                return {"error": "conflict" if state.room else "incomplete"}
+            if kind == "create_room" and state.unsettled_since is not None:
+                return {"error": "catching_up"}
+            context = (
+                FoldProjection(db, self._scope).command_context(state.room, member)
+                if state.room
+                else {}
+            )
+            membership = Membership(
+                context.get("membership_id"), context.get("membership_revision", 0)
+            )
+            args = capture_context(kind, fields, membership, context)
+            read = state.reads.get(member)
+            read_version = (
+                read[1] if read and read[0] == membership.identifier else None
+            )
+            prev = db.execute(
+                "SELECT op FROM fold_receipts WHERE member=? ORDER BY rowid DESC LIMIT 1",
+                (member,),
+            ).fetchone()
+            operation = {
+                "member_key": key,
+                "op_id": op_id if retry is not None else str(uuid4()),
+                "kind": kind,
+                "args": args,
+                "prev": prev[0] if prev else None,
+            }
+            try:
+                return self._prepare(
+                    operation,
+                    readers=(),
+                    snapshot_us=0,
+                    read_version=read_version,
+                    transaction=db,
+                )
+            except envelope.EnvelopeError as exc:
+                return {"error": exc.code}
+
+    def outcome(self, key, op_id, kind, supplied):
+        with write_transaction(self._path) as db:
+            if self._load(db).private:
+                return {"error": "private_transport_unavailable"}
+            row = db.execute(
+                "SELECT payload,result FROM fold_receipts WHERE member=? AND op=?",
+                (self.member_id(self._reader, key), op_id),
+            ).fetchone()
+            if not row:
+                return {"error": "outcome_unknown"}
+            old_kind, args, _ = json.loads(row[0])
+            fields = _intent_parameters(kind, supplied)
+            fields.pop("client_request_id", None)
+            if not _matches(kind, fields, old_kind, args):
+                return {"error": "idempotency_conflict"}
+            return json.loads(row[1])
+
+    def _prepare(
+        self, operation, *, readers, snapshot_us, read_version=None, transaction=None
+    ):
         """Reserve before posting. Only a new reservation returns wire text for delivery."""
         wire = envelope.encode(operation)
         member = self.member_id(self._reader, operation["member_key"])
-        with write_transaction(self._path) as db:
+        with (
+            nullcontext(transaction)
+            if transaction is not None
+            else write_transaction(self._path)
+        ) as db:
             state, denied, _ = self._access(db, readers, snapshot_us)
             self._save(db, state, state.cursor)
             if denied or state.status == "unsupported_version":
@@ -244,8 +493,7 @@ class Fold:
                 return {"error": exc.code}
             if kind == "acknowledge_board" and args["version"] != read_version:
                 return {"error": "board_read_required"}
-            db.execute("INSERT INTO fold_pending VALUES(?,?)", (member, wire))
-            return {"wire": wire, "error": "outcome_unknown"}
+            return self._dispatch(db, member, operation, wire, 0)
 
     def outbox(self, *, readers, snapshot_us, delivered=None):
         with write_transaction(self._path) as db:
@@ -411,9 +659,7 @@ class Fold:
             "INSERT INTO fold_receipts VALUES(?,?,?,?)",
             (member, op_id, envelope.canonical_payload(operation), _pack(receipt)),
         )
-        db.execute(
-            "DELETE FROM fold_pending WHERE member=? AND wire=?", (member, row.text)
-        )
+        db.execute("DELETE FROM fold_pending WHERE member=? AND op=?", (member, op_id))
         if not state.room:
             state.status = "incomplete"
 
