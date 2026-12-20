@@ -3369,20 +3369,26 @@ class Collaboration:
             with (
                 self._write_lock if write else nullcontext(),
                 closing(self._connect()) as connection,
-                connection,
             ):
-                if write and self._storage is not None:
-                    self._storage.verify()
-                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                # The write lock serializes operations. Nested commands share this scope.
-                if write:
-                    self._id_counts.clear()
-                grouped = write and self._room_changes_ready
-                if grouped:
-                    begin_room_change_group(connection, self._new_id)
-                yield connection
-                if grouped:
-                    end_room_change_group(connection)
+                try:
+                    if write and self._storage is not None:
+                        self._storage.verify()
+                    connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                    # The write lock serializes operations. Nested commands share this scope.
+                    if write:
+                        self._id_counts.clear()
+                    grouped = write and self._room_changes_ready
+                    if grouped:
+                        begin_room_change_group(connection, self._new_id)
+                    yield connection
+                    if grouped:
+                        end_room_change_group(connection)
+                    if write and self._storage is not None:
+                        self._storage.verify()
+                    connection.commit()
+                except BaseException:
+                    connection.rollback()
+                    raise
         except sqlite3.Error as error:
             self._record_sqlite_busy(error)
             raise
