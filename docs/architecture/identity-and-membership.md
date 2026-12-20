@@ -369,7 +369,9 @@ profile restriction. Recheck authorization per operation. Explicit private
 intent, a private binding or a pending private create never falls back to
 ordinary group text, even across restart or proof loss. Persist the
 private binding in profile configuration before posting genesis. A failed
-save means zero POSTs. Discarding the fold file preserves this binding.
+save means zero POSTs. Invitees and share winners must save the same binding
+before the first private read or `accept_invitation` and stop if the save fails.
+Discarding the fold file preserves this binding.
 A private channel flag alone cannot distinguish an ordinary group.
 
 #### Named invitations
@@ -412,13 +414,13 @@ membership events. Use [B, S] for drift only. Replay this table on restart.
 | Yes | Yes | Explained reader. Allow only member actions or the named invitation exception. |
 | Yes | No | No access. Finish only a pending add after rechecking authority. Never re-add a departed member. |
 | No | No | Complete immediately without a hold or kick. Remember ended access for a late join. |
-| No | Yes | After removal, revocation or decline, a late join means `revoking`. Block all posts until the ordered leave or kick. Unexplained outsiders follow the drift rule. |
+| No | Yes | Removal or revocation while present, or a late join after removal, revocation or decline, means `revoking`. Block all posts until the ordered leave or kick. Unexplained outsiders follow the drift rule. |
 
 The member whose final row ended access kicks. If unable to act, the acting
 leader kicks. A provider leave or kick ends pending invitations and stops
 re-adds. Decline by leaving only without an entitled sibling. Otherwise
 wait for expiry or leader revocation. Expiry prevents acceptance and new
-adds but leaves an existing reader explained until revocation. At revoke
+adds but leaves an existing reader explained until revocation. On revocation or voluntary leave,
 only a joined sibling or another invite unexpired at fold time retains access.
 
 Removing the last joined member forcibly ends **all** that account's open
