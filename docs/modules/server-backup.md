@@ -4,6 +4,72 @@
 
 > POSIX hosts only until #492: the ops tooling (backup, restore, server update) checks ownership with POSIX-only `os.geteuid()`, so it does not run on Windows.
 
+## Windows host (#492)
+
+Status: contract proposed; no code until agreement. The authoritative privacy
+policy is [Windows Server storage privacy](../architecture/windows-server-storage-proposal.md).
+This section states only how backup, restore and migration fit that policy.
+
+- **Solo install first.** A single user runs Server and Client on their own PC.
+  The signed-in user owns a fresh private directory. Use the proposal's
+  `provision` and `verify` operations as the setup path; they ship in the same
+  release as the Windows startup refusal, never after it. Run them unelevated.
+  Do not run elevated: new files can then be owned by `Administrators` and
+  refused. Service-account provisioning is deferred until an elevated
+  second-account test exists and is not documented as supported here.
+- **Owner-only access.** Only the owner SID may have access. `SYSTEM`,
+  `Administrators`, `Users` and every other trustee are rejected, including
+  inherited and inherit-only grants. Missing, null or unreadable DACLs,
+  reparse points, extra hard links and unsupported filesystems fail closed.
+  The Server verifies before opening SQLite and never repairs silently.
+- **Private creation.** Every private root, staging directory and archive is created with the approved
+  private descriptor; SQLite sidecars inherit that access from the verified
+  directory at creation. A later chmod or ACL rewrite is not enough. Python's `os.mkdir(mode=0o700)` on Windows
+  grants `Administrators` and `OWNER RIGHTS`, so the implementation must create
+  with an explicit descriptor. Test fixtures follow the same rule.
+- **Every database-opening command.** `teamup-server`, `accounts`,
+  `rotate-sync-generation`, `reconcile-restore` and `maintenance-notice` verify
+  the directory, database, sidecars, maintenance-notice store and private
+  archive before opening SQLite. A refusal uses
+  a stable error category and never prints a raw path.
+- **Existing deployment.** Stop the Server cleanly, confirm no sidecars
+  remain, and copy the database and the maintenance-notice database as the
+  owning account into a new private directory. Verify the copy, then start
+  there. Deployments with any recorded `artifact_path` cannot migrate yet, even if
+  `private_archive_dir` is no longer configured: the database stores each archive's full path in `artifact_path`, so a
+  database-only copy leaves the archives in the old location and moving them
+  breaks those paths. Affected operators stay on the current release until
+  migration is supported and check for recorded paths before installing the
+  new version. Refuse such a migration with a clear category and leave
+  the original intact. Keep the original until the new copy serves, then
+  delete or secure the old copy because it is still readable private data.
+- **Publication.** Stage a private temporary file in the destination
+  directory, verify it, then publish with a same-volume `os.rename` (never
+  `os.replace`). An existing name, including a reparse point, is a conflict.
+  A failed check or capture leaves the originals intact and no partial
+  destination.
+- **Scope.** Snapshot, restore and the Native migration cell use the shared
+  check. POSIX directory FDs and `os.link` stay POSIX-only; Windows uses the
+  publish path above. The Linux receiver, scheduled off-host backups and the
+  update service remain POSIX-only in v1.
+
+### Compatibility change: Windows startup refusal
+
+Refusing to start is new on Windows; POSIX startup behavior is unchanged. For
+an existing Windows deployment with a permissive directory, stop the old
+Server, install the new release, run `provision`, copy and `verify` as in the
+existing-deployment steps, then start the new Server. Starting the new Server
+against the old directory will be refused.
+
+**Tests.** A solo owner-only directory starts and serves a loopback request.
+Owner mismatch, `SYSTEM`, `Administrators`, inherited or inherit-only grants,
+a reparse point, an extra hard link and an unsafe sidecar are refused. A
+published file passes the same check, and `accounts` refuses an unsafe
+directory while creating nothing. The new root and staging directory are
+checked at creation, not after a chmod. The offline copy of an existing
+deployment is tested, including the archive refusal case. Snapshot and restore round-trip on Windows;
+the Native `migration` cell runs there. The POSIX suite runs unchanged.
+
 Backups are opt-in operational tooling. TeamUp Server, Client, and MCP can be installed and upgraded independently of the backup job. Collaboration owns application access to the live database, which stays on the source host. A backup is a read-only snapshot taken through SQLite’s online backup API under the OS identity that owns the database.
 
 ## Take a snapshot

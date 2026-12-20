@@ -1,6 +1,11 @@
 # Windows Server storage privacy
 
-**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](../modules/server-backup.md), [update worker](../modules/server-update-worker.md) and [designated Client](../modules/designated-client.md) contracts remain in force. The Windows policy below awaits review.
+**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](../modules/server-backup.md), [update worker](../modules/server-update-worker.md) and [designated Client](../modules/designated-client.md) contracts remain in force. The Windows policy below awaits review. It is the authoritative policy for
+#492; [server-backup](../modules/server-backup.md#windows-host-492) summarizes
+how snapshot, restore and migration follow it. The first supported path is a
+solo, non-elevated install owned by the signed-in user. Service-account
+provisioning is deferred until an elevated second-account test exists and is
+not a supported path yet.
 
 ## Evidence and limits
 
