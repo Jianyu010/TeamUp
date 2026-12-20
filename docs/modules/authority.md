@@ -113,3 +113,34 @@ board acknowledgment, including a rebuilt replica, two rejections then one
 success, and replay after success. A rejected invocation posts once. A retry
 that settles an uncertain rejection posts nothing. Two later concurrent
 retries together post once at the next index.
+
+## Private recovery (#503)
+
+Proposed extension of [step 6](../architecture/identity-and-membership.md#private-provider-flows-step-6).
+A bound room uses the existing actor slot, reservation, cursor, transaction
+and receipt. Rebuild pending membership actions from final decisions and
+ordered presence in that fold. Never maintain a second membership ledger.
+The issuing profile owns share secrets outside the rebuildable projection.
+
+A valid public share claim is a standing request. Serialize it behind the
+mediating member's existing pending operation. Bind retries to the original
+claim and frozen `redeem_share` operation. A duplicate delivery never starts
+a new redemption. Reconcile pending work before switching members. Only
+the original member can retry its wire. A remaining sibling can mediate
+an unresolved claim after the original member leaves only after checking
+the final prefix for a spend, removal or outstanding attempt.
+
+**Single exception to explicit retry.** The mediator may resend the identical
+attestation after proven absence under the [existing timing and attempt
+rules](#public-fold-reservations-502). It waits through an in-flight POST,
+an unsettled match, a gap or uncertain authorization. A final rejection ends
+that attempt. An offline issuer catches up from the public claim history
+when its issuing profile returns. No other operation gains automatic retries.
+
+For add, kick and leave, refresh final history and current access immediately
+before acting. A matching provider event after the decision completes the
+transition. A timeout calls for reconciliation. A snapshot showing the
+requested state can suppress a redundant call but cannot manufacture an
+event. An already-present response counts as a successful add. With a
+missing event, retain the hold. Never retry an add after decline, removal
+or revocation. Never kick while a sibling still has access.

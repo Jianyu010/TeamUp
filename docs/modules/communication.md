@@ -82,6 +82,60 @@ session checks and reservation as other writes. The provider Console rejects
 projection POSTs, so this method has no user entry yet ([#524](https://github.com/Jianyu010/TeamUp/issues/524)). No agent IPC or MCP
 command can publish the board.
 
+### Proposed private adapter contract (#503)
+
+Only the shared Client calls this optional interface. The adapter performs
+one provider action per call and returns authenticated evidence. The
+[private flow](../architecture/identity-and-membership.md#private-provider-flows-step-6)
+owns ordering, admission and recovery. This proposal adds no installed
+scope. The Slack links document individual methods and scope options.
+The table selects scopes for private channels.
+
+| Adapter call | Slack method and scope | Result and failure rule |
+| --- | --- | --- |
+| `create_private(opaque_name)` | [conversations.create](https://docs.slack.dev/reference/methods/conversations.create/), `is_private=true`, `groups:write` | Return the bound channel ID. A name collision refuses this call and proves nothing about an earlier attempt. Never adopt by name. |
+| `add_reader(channel, user)` | [conversations.invite](https://docs.slack.dev/reference/methods/conversations.invite/), `groups:write` (Slack also lists `groups:write.invites`) | A current member adds one user. Already present requires reconciliation. No batch or forced partial success. |
+| `kick_reader(channel, user)` | [conversations.kick](https://docs.slack.dev/reference/methods/conversations.kick/), `groups:write` | Another authorized member removes one account. Self-kick is refused. |
+| `leave_channel(channel)` | [conversations.leave](https://docs.slack.dev/reference/methods/conversations.leave/), `groups:write` | The caller leaves. Even a successful `not_in_channel` reply cannot clear `revoking`. |
+| `private_memberships(cursor)` | [users.conversations](https://docs.slack.dev/reference/methods/users.conversations/), `types=private_channel`, `groups:read` | Page the bound account's own memberships. Failure cannot establish that there are no invitations. |
+| `reader_snapshot(channel)` | [conversations.info](https://docs.slack.dev/reference/methods/conversations.info/) and every page of [conversations.members](https://docs.slack.dev/reference/methods/conversations.members/), `groups:read` | Return private mode, workspace, complete reader IDs and snapshot time S. Missing proof or a partial page means unavailable. |
+| `read_changes(cursor)` | [conversations.history](https://docs.slack.dev/reference/methods/conversations.history/), `groups:history` | Merge ordered operations with [group_join](https://docs.slack.dev/reference/events/message/group_join/) and [group_leave](https://docs.slack.dev/reference/events/message/group_leave/) system rows. A gap cannot certify absence. |
+| `send_message(envelope)` | [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/), `chat:write` | Use the existing reservation and POST failure rules. The only other frame is a public share claim in a different bound channel, using `chat:write` and `channels:history` there. |
+
+For discovery, existing installations must have an administrator grant
+`groups:read` and reauthorize the app if missing. Otherwise return
+`access_denied` identifying the missing scope, never an empty result.
+Private history and mutations additionally need `groups:history` and
+`groups:write`. Public claim access retains the existing public-channel
+scopes. Discovery creates no membership and accepts no invitation.
+
+For create and membership mutations a proven pre-send failure or explicit refusal
+of this attempt (missing permission, invalid arguments or rate limit)
+is definite. Timeout after dispatch, cancellation, 5xx, malformed reply
+or unknown error leaves the outcome uncertain. Reconcile before retrying
+even on a definite refusal if a prior attempt was uncertain. A successful
+API response alone never proves a membership transition. A read error
+supplies no evidence. Never substitute the previous reader list.
+
+Extend `Change` with an optional membership action (`join` or `leave`)
+and affected account. Preserve channel, authenticated workspace, unique
+order and event identity. The affected user can differ from the kicker.
+Only authenticated system metadata can populate the action. Ignore
+lookalike text. [Join](https://docs.slack.dev/reference/events/member_joined_channel/)
+and [leave](https://docs.slack.dev/reference/events/member_left_channel/)
+notifications (`groups:read`) may prompt a refresh. Delivery order cannot
+substitute for replayable history.
+
+**Evidence still missing.** Verify that the relevant bots can manage each
+other, that history includes every join, kick and leave in the same total
+order on every reader, and that pagination yields one coherent roster at
+a known S. [Slack describes join and leave messages](https://slack.com/intl/en-gb/help/articles/115002695043-Manage-join-and-leave-messages-) but does not establish full replay after deactivation.
+Probe adds across apps first under #483. Unknown support for adding another
+app's bot refuses private capability. Bot-to-bot messaging is unproven and
+unnecessary. Real Slack private operations stay disabled. Feishu lacks
+verified order. Only the isolated
+test adapter may supply this evidence.
+
 ### Private transport capability (#398)
 
 The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. Group-only connections report false, including bots in invitation-only provider channels. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary group text.
