@@ -338,8 +338,10 @@ also pins fold mode until a definite first failure releases it or genesis
 takes over. Test a lost create response followed by unknown proof and a
 send with zero further POSTs. If this reader's database is discarded while
 proof is unknown, this public path treats the channel as an ordinary group. This fallback never applies to private intent or a private binding. If the
-current user ID is missing, any fold file under the profile prevents that
-fallback without opening another reader's database. Unpinned ordinary
+current user ID is missing, an existing fold for the primary channel
+prevents fallback without opening another reader's database. Extra
+channels use separate storage below the profile and never count as
+evidence about the primary channel. Unpinned ordinary
 profiles still check room identity and unsupported operations locally.
 
 Only the adapter can attest single-workspace scope, unique order, complete
