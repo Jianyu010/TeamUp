@@ -3370,7 +3370,11 @@ class Collaboration:
         if self._storage_closed:
             raise CollaborationError("storage_closed")
         self._verify_storage()
-        connection = sqlite3.connect(self._db_path, isolation_level=None)
+        try:
+            connection = sqlite3.connect(self._db_path, isolation_level=None)
+        except BaseException:
+            self._storage_failed()
+            raise
         try:
             self._verify_storage()
             self._configure(connection)
@@ -3428,7 +3432,12 @@ class Collaboration:
                         end_room_change_group(connection)
                     if write:
                         self._verify_storage()
-                    connection.commit()
+                        with self._storage_condition:
+                            if self._storage_state not in ("open", "unguarded"):
+                                raise CollaborationError("storage_closed")
+                            connection.commit()
+                    else:
+                        connection.commit()
                 except BaseException:
                     connection.rollback()
                     raise
