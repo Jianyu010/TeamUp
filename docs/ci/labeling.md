@@ -88,7 +88,11 @@ Automatic labeling can suggest only `type`, `source`, `priority`, `area`, and `s
 
 Use GitHub's close reasons for duplicates and issues that will not be fixed.
 
-**Issues opened by people.** New issues whose authors are not bots get both `agent/human-only` and `status/review-needed`. If the issue is unassigned, automation assigns it to the repository owner and mentions the owner in a comment. Reruns are idempotent. Labels removed by a maintainer are restored only on a manual rerun. Skip this step for bot-created issues (such as CI freezes, weekly failures, and dependency updates) and issues already labeled `agent/ok`.
+**Claiming work.** On an open, unassigned issue, including one opened by a bot, comment `/claim` by itself. The workflow assigns you, adds `status/claimed` and verifies the assignment. If GitHub drops the assignment, the workflow removes the label and replies. The person who claims the issue takes responsibility for the work. Claiming does not grant `agent/ok` or change who can merge a PR.
+
+Wait for `status/triage`, `status/blocked` and `status/needs-info` to clear. Neither `agent/human-only` nor `status/review-needed` blocks a claim. Each contributor can hold up to three open issues labeled `status/claimed`. The repository owner has no limit. Only the assignee or repository owner can release the issue with `/unclaim`. Use a new comment for each command. The workflow ignores edits, bot comments and PR comments.
+
+**Issues opened by people.** New issues whose authors are not bots get both `agent/human-only` and `status/review-needed`. Automation mentions the repository owner in a comment and leaves assignments unchanged. Reruns are idempotent. Labels removed by a maintainer are restored only on a manual rerun. Skip this step for bot-created issues (such as CI freezes, weekly failures, and dependency updates) and issues already labeled `agent/ok`.
 
 ## Automatic labeling
 
@@ -134,7 +138,7 @@ Repository-wide status labels
    - Search for an existing issue before filing a new one.
    - If there is already an issue, add your `source/*` and any missing `type/*` labels. Comment on where you encountered the problem and why it matters to your current work.
    - If the new evidence shows greater impact, suggest a priority change in a comment. The highest priority an agent can raise an issue to on its own is `priority/high`.
-3. Reread the issue before starting work. If someone else is assigned, leave them a comment and wait. Otherwise, assign the issue to the developer you represent, apply `status/claimed`, and reread the issue to verify that the developer is the sole assignee. Remove the assignment and label if you give up the issue.
+3. Reread the issue before starting work. If someone else is assigned, leave them a comment and wait. Otherwise, comment `/claim` from the GitHub account that will open the PR. Wait for the assignment before starting. Comment `/unclaim` if you stop.
 4. Do not add or remove `pr/hold`, `ready`, `agent/ok`, `agent/human-only`, or `blocker` at your own discretion. File an issue with `priority/critical` only when you have concrete evidence, and notify a person.
 5. Leave `pr/*` and `gate/*` labels to automation.
 6. Use only the labels in this standard.

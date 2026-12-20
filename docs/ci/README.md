@@ -157,9 +157,11 @@ Results and statistics are published to the `ci-data` branch. GitHub Pages serve
 
 `issues.yml` processes new issues in this order.
 
-1. Apply `agent/human-only` and `status/review-needed` to issues opened by people and assign them to the owner.
+1. Apply `agent/human-only` and `status/review-needed` to issues opened by people and mention the owner in a comment. Leave assignments unchanged.
 2. Use the model on hp-laptop to apply `type`, `source`, `priority`, `area`, and `size` labels according to the [labeling standard](labeling.md).
 3. Check the required label categories and apply `status/triage` if any are missing.
+
+`claims.yml` handles new `/claim` and `/unclaim` comments on issues. See the [claim rules](labeling.md).
 
 The `pr-labels` job in `gate-queue.yml` maintains `gate/*-failed` and `pr/no-issue` on PRs and mirrors `type/*` from linked issues. These are informational labels. The gate checks for linked issues independently via `1 · Linked Issue`, using the same rule as `pr/no-issue`. Release notes group PRs by `type/*`.
 

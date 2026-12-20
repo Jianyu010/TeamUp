@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from scripts.ci import freeze, gate, labels, release
+from scripts.ci import autolabel, claims, freeze, gate, labels, release
 
 MANIFEST = labels.read_manifest()
 DOC = labels.MANIFEST.read_text(encoding="utf-8")
@@ -176,6 +176,8 @@ def test_lint_adds_triage_and_one_comment_then_clears_it() -> None:
     posts = [w for w in gh.writes if w[1] == "/issues/7/comments"]
     assert len(posts) == 1 and posts[0][2]["body"].startswith(labels.LINT_MARKER)
     assert "source/*" in posts[0][2]["body"]
+    assert "once the labels are complete" in posts[0][2]["body"]
+    assert_hint(posts[0][2]["body"])
 
     gh.names += ["source/user", "priority/medium"]
     gh.comments = [
@@ -184,6 +186,8 @@ def test_lint_adds_triage_and_one_comment_then_clears_it() -> None:
     gh.writes.clear()
     assert labels.lint(gh, 7) == "labels complete"
     assert labels.TRIAGE not in gh.names
+    assert "标签已齐全" in gh.writes[-1][2]["body"]
+    assert_hint(gh.writes[-1][2]["body"])
     assert [w[0] for w in gh.writes] == [
         "DELETE",
         "PATCH",
@@ -208,13 +212,14 @@ def test_a_look_alike_comment_by_someone_else_is_not_taken_for_ours() -> None:
 # ---- triage -------------------------------------------------------------------------------
 
 
-def test_triage_marks_a_human_issue_assigns_the_owner_and_mentions_them() -> None:
+def test_triage_marks_a_human_issue_and_mentions_the_owner_without_assigning() -> None:
     gh = FakeGitHub()
     assert labels.triage(gh, 7, "Jianyu010") == "triaged"
     assert {labels.HUMAN_ONLY, labels.REVIEW_NEEDED} <= set(gh.names)
-    assert ("POST", "/issues/7/assignees", {"assignees": ["Jianyu010"]}) in gh.writes
+    assert not any(w[1].endswith("/assignees") for w in gh.writes)
     comment = next(w for w in gh.writes if w[1] == "/issues/7/comments")
     assert "@Jianyu010" in comment[2]["body"]
+    assert_hint(comment[2]["body"])
 
 
 def test_triage_keeps_an_existing_assignee_and_repairs_a_half_pair() -> None:
@@ -393,3 +398,14 @@ def test_release_notes_group_by_mirrored_type(label: str, group: str) -> None:
     change = release.Change(sha="a" * 40, title="Something", labels=[label])
     assert change.group == group
     assert group in release.GROUPS
+
+
+def assert_hint(body: str) -> None:
+    assert body.endswith(labels.CLAIM_HINT)
+    assert claims.command(body, labels.BOT_LOGIN, "Bot", "created", False) is None
+    assert claims.command(body, "alice", "User", "created", False) is None
+
+
+@pytest.mark.parametrize("mode", ["apply", "suggest"])
+def test_autolabel_hint(mode: str) -> None:
+    assert_hint(autolabel.comment_body(["type/ci"], [], "test", mode))
