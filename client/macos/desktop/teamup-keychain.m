@@ -36,15 +36,26 @@ static OSStatus readItem(NSDictionary *query, CFTypeRef *value) {
     return SecItemCopyMatching((__bridge CFDictionaryRef)request, value);
 }
 
-static BOOL keychainIsUnlocked(SecKeychainRef keychain);
+enum LockState { LockUnknown, Locked, Unlocked };
+
+static enum LockState keychainLockState(SecKeychainRef keychain) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    SecKeychainStatus status = 0;
+    if (SecKeychainGetStatus(keychain, &status) != errSecSuccess) return LockUnknown;
+    return (status & kSecUnlockStateStatus) != 0 ? Unlocked : Locked;
+#pragma clang diagnostic pop
+}
 
 static int getItem(SecKeychainRef keychain, NSDictionary *query) {
     CFTypeRef value = NULL;
     OSStatus status = readItem(query, &value);
-    if (status == errSecItemNotFound) return 2;
-    if (status == errSecAuthFailed || status == errSecInteractionNotAllowed ||
-        status == errSecUserCanceled) {
-        return keychainIsUnlocked(keychain) ? 4 : 3;
+    if (status == errSecItemNotFound || status == errSecAuthFailed ||
+        status == errSecInteractionNotAllowed || status == errSecUserCanceled) {
+        enum LockState lock = keychainLockState(keychain);
+        if (lock == LockUnknown) return 1;
+        if (lock == Locked) return 3;
+        return status == errSecItemNotFound ? 2 : 4;
     }
     if (status != errSecSuccess) return 1;
     NSData *data = CFBridgingRelease(value);
@@ -52,15 +63,6 @@ static int getItem(SecKeychainRef keychain, NSDictionary *query) {
         return 1;
     }
     return fwrite(data.bytes, 1, data.length, stdout) == data.length && fflush(stdout) == 0 ? 0 : 1;
-}
-
-static BOOL keychainIsUnlocked(SecKeychainRef keychain) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    SecKeychainStatus status = 0;
-    return SecKeychainGetStatus(keychain, &status) == errSecSuccess &&
-           (status & kSecUnlockStateStatus) != 0;
-#pragma clang diagnostic pop
 }
 
 static int putItem(SecKeychainRef keychain, NSDictionary *query) {
@@ -76,7 +78,7 @@ static int putItem(SecKeychainRef keychain, NSDictionary *query) {
         status = SecItemUpdate((__bridge CFDictionaryRef)query,
                                (__bridge CFDictionaryRef)changes);
     } else if ((status == errSecAuthFailed || status == errSecInteractionNotAllowed) &&
-               keychainIsUnlocked(keychain)) {
+               keychainLockState(keychain) == Unlocked) {
         // An ad hoc rebuild can lose read access to an item created by an older binary.
         // An explicit save replaces that item, so Keychain trusts the current build.
         status = SecItemDelete((__bridge CFDictionaryRef)query);

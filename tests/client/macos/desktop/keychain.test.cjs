@@ -187,3 +187,50 @@ test("an upgrade keeps a scoped record and distinguishes helper refusal from abs
   await writeFile(helper, source + "\n// second build\n");
   assert.deepEqual(await upgrade.get(profile), record);
 });
+
+for (const next of ["forget", "save"]) {
+  test(`a dispatched rotation finishes before explicit ${next}`, {timeout: 3000}, async () => {
+    const {runInNewContext} = require("node:vm");
+    const {resolve} = require("node:path");
+    const source = await readFile(resolve(__dirname, "../../../../client/macos/desktop/keychain.cjs"), "utf8");
+    const storage = fakeStorage();
+    const decrypt = storage.decryptStringAsync;
+    storage.decryptStringAsync = async data => ({...await decrypt(data), shouldReEncrypt: true});
+    const started = Promise.withResolvers();
+    const events = [];
+    let item, finish;
+    const execFile = (_, [op], options, done) => ({stdin: {on() {}, end(input) {
+      events.push(op);
+      if (op === "get") return done(null, item);
+      if (op === "put" && events.length === 3) {
+        finish = () => { item = input; events.push("rotated"); done(null); };
+        started.resolve();
+        return;
+      }
+      item = input;
+      done(null);
+    }}});
+    const fixture = {exports: {}};
+    runInNewContext(source, {
+      module: fixture, Buffer, setTimeout, clearTimeout,
+      require: id => id === "node:child_process" ? {execFile} : require(id),
+    });
+    const store = fixture.exports.createKeychain("synthetic", storage);
+    const profile = "/fixture";
+    const old = {scope: "test", username: "alice", password: "old"};
+    await store.put(profile, old);
+    const reading = store.get(profile);
+    await started.promise;
+    const controller = new AbortController();
+    const pending = store.get(profile, controller.signal);
+    controller.abort();
+    const cancelled = assert.rejects(pending, {name: "AbortError"});
+    const writing = next === "forget" ? store.forget(profile) : store.put(profile, {...old, password: "new"});
+    await new Promise(resolve => setImmediate(resolve));
+    finish();
+    await Promise.all([reading, cancelled, writing]);
+    assert.deepEqual(events, ["put", "get", "put", "rotated", next === "forget" ? "forget" : "put"]);
+    if (next === "forget") assert.equal(item, undefined);
+    else assert.equal(JSON.parse((await decrypt(item)).result).password, "new");
+  });
+}

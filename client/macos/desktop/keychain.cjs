@@ -84,26 +84,35 @@ function createKeychain(executable, safeStorage, encryptionTimeout = 5000) {
     await run("put", account, encrypted);
   }
 
+  async function get(profilePath, signal) {
+    signal?.throwIfAborted();
+    const account = accountFor(profilePath);
+    const encrypted = await run("get", account);
+    signal?.throwIfAborted();
+    if (encrypted === null) return null;
+    const { credentials, shouldReEncrypt } = await withEncryption(async () => {
+      const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(encrypted);
+      const record = JSON.parse(result);
+      if (record?.account !== account) throw unavailable();
+      return { credentials: credentialRecord(record), shouldReEncrypt };
+    });
+    signal?.throwIfAborted();
+    if (shouldReEncrypt) await put(profilePath, credentials, signal);
+    return credentials;
+  }
+
+  // A rotation belongs to the read that requested it. Use the internal put
+  // directly above, so it never queues behind its own unfinished read.
+  let tail = Promise.resolve();
+  function enqueue(operation) {
+    const task = tail.then(operation);
+    tail = task.then(() => {}, () => {});
+    return task;
+  }
   return {
-    async get(profilePath, signal) {
-      const account = accountFor(profilePath);
-      const encrypted = await run("get", account);
-      signal?.throwIfAborted();
-      if (encrypted === null) return null;
-      const { credentials, shouldReEncrypt } = await withEncryption(async () => {
-        const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(encrypted);
-        const record = JSON.parse(result);
-        if (record?.account !== account) throw unavailable();
-        return { credentials: credentialRecord(record), shouldReEncrypt };
-      });
-      signal?.throwIfAborted();
-      if (shouldReEncrypt) await put(profilePath, credentials, signal);
-      return credentials;
-    },
-    put,
-    async forget(profilePath) {
-      await run("forget", accountFor(profilePath));
-    },
+    get: (profile, signal) => enqueue(() => get(profile, signal)),
+    put: (profile, credentials) => enqueue(() => put(profile, credentials)),
+    forget: profile => enqueue(() => run("forget", accountFor(profile))),
   };
 }
 

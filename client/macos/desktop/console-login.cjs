@@ -9,6 +9,7 @@ function createDesktopLogin(keychain, profile) {
   const endpoints = new WeakMap();
   let pending = Promise.resolve();
   let lastEndpoint;
+  let automaticSignInBlocked = false;
 
   function entry(endpoint) {
     if (!endpoints.has(endpoint)) endpoints.set(endpoint, {});
@@ -25,11 +26,14 @@ function createDesktopLogin(keychain, profile) {
     try {
       current.retryUnavailable = false;
       const {result: state} = await requestPrivateLogin(endpoint, undefined, cancellation);
-      current.supported = state.offline_supported === true;
-      current.rememberIssue = undefined;
-      if (typeof state.remember_scope !== "string" ||
-          (state.state !== "sign_in_required" && !(current.supported && state.state === "ready"))) return;
       if (cancellation.aborted) return;
+      current.supported = state.offline_supported === true;
+      if (state.state !== "sign_in_required" && state.state !== "ready") return;
+      if (typeof state.remember_scope !== "string" || (state.state === "ready" && !current.supported)) {
+        current.rememberIssue = undefined;
+        current.grant = undefined;
+        return;
+      }
       let saved;
       try {
         saved = await keychain.get(profile, cancellation);
@@ -40,7 +44,11 @@ function createDesktopLogin(keychain, profile) {
         }
         return;
       }
-      if (!saved || cancellation.aborted) return;
+      if (cancellation.aborted) return;
+      current.rememberIssue = undefined;
+      current.grant = undefined;
+      current.needsCredentials = false;
+      if (!saved) return;
       if (saved.scope !== state.remember_scope) {
         current.rememberIssue = "scope_changed";
         return;
@@ -60,6 +68,7 @@ function createDesktopLogin(keychain, profile) {
           signal.throwIfAborted();
           return requestPrivateLogin(endpoint, credentials, signal, current.grant);
         });
+        if (cancellation.aborted) return;
         if (result.result.state === "profile_unavailable") {
           current.grant = undefined;
         } else if (result.status === 401 && result.result.state === "wrong_credentials") {
@@ -92,7 +101,7 @@ function createDesktopLogin(keychain, profile) {
     if (lastEndpoint && lastEndpoint !== endpoint) entry(lastEndpoint).controller?.abort();
     lastEndpoint = endpoint;
     const current = entry(endpoint);
-    if (current.terminal) return;
+    if (current.terminal || automaticSignInBlocked) return;
     if (current.changingPassword) {
       current.restorePending = true;
       return;
@@ -128,6 +137,7 @@ function createDesktopLogin(keychain, profile) {
       const signInRequired = status === 409 && snapshot.state === "sign_in_required";
       if (signInRequired && ["offline_expired", "session_revoked"].includes(snapshot.reason)) {
         current.terminal = true;
+        automaticSignInBlocked = true;
         current.controller?.abort();
         current.grant = undefined;
         return null;
@@ -140,7 +150,11 @@ function createDesktopLogin(keychain, profile) {
       const renewal = snapshot.reauthenticate === true && (status === 200 || current.online);
       const retry = snapshot.connection === "connecting" && current.retryUnavailable &&
         snapshot.offline_expires_at * 1000 > Date.now();
-      if (current.paused) return null;
+      if (current.paused || automaticSignInBlocked) return null;
+      if (current.rememberIssue) {
+        if (signInRequired) current.grant = undefined;
+        return null;
+      }
       if (renewal && !current.renewalRequested) {
         current.renewalRequested = true;
         if (signInRequired) current.grant = undefined; // Older Clients clear revoked grants.
@@ -179,6 +193,7 @@ function createDesktopLogin(keychain, profile) {
         const {state, authenticated_scope, offline_grant} = result;
         const view = {state};
         if (state === "ready" && Object.hasOwn(result, "authenticated_scope")) {
+          automaticSignInBlocked = false;
           current.terminal = false;
           current.rememberIssue = undefined;
           current.needsCredentials = false;
@@ -219,6 +234,7 @@ function createDesktopLogin(keychain, profile) {
           const state = await requestPrivatePassword(endpoint, currentPassword, newPassword);
           if (state !== "ready") return state;
           current.terminal = true;
+          automaticSignInBlocked = true;
           current.grant = undefined;
           try {
             await keychain.forget(profile);
@@ -237,9 +253,11 @@ function createDesktopLogin(keychain, profile) {
     },
 
     forget(endpoint = lastEndpoint) {
+      automaticSignInBlocked = true;
       const current = endpoint && entry(endpoint);
       current?.controller?.abort();
       return run(async () => {
+        automaticSignInBlocked = true;
         const grant = current?.grant;
         if (current) { current.grant = undefined; current.rememberIssue = undefined; }
         try {

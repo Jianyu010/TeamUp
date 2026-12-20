@@ -69,7 +69,7 @@ try {
   ]);
   const bundles = await packager({
     dir: source,
-    out,
+    out: join(staging, "candidate"),
     name: "TeamUp",
     platform: "darwin",
     arch: process.arch,
@@ -106,6 +106,7 @@ try {
     overwrite: true,
     prune: false,
   });
+  await mkdir(out, { recursive: true });
   const archiveStaging = await mkdtemp(join(out, ".package-"));
   try {
     const app = join(bundles[0], "TeamUp.app");

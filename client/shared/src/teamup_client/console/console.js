@@ -1874,10 +1874,10 @@ const preferenceStatus = get("login-preference-status");
 const rememberLoginLabel = get("remember-login-label");
 
 const savedSignInHints = {
-  locked: "Unlock your login Keychain and reopen this window, or sign in here.",
-  denied: "Keychain access was denied. Check access for TeamUp and reopen this window, or sign in here.",
-  timeout: "Keychain did not respond in time. Check macOS prompts and reopen this window, or sign in here.",
-  unavailable: "Saved sign-in is unavailable. Check Keychain and reopen this window, or sign in here.",
+  locked: "Unlock your login Keychain, then close and reopen this window, or sign in here.",
+  denied: "Keychain access was denied. Check access for TeamUp, then close and reopen this window, or sign in here.",
+  timeout: "Keychain did not respond in time. Check macOS prompts, then close and reopen this window, or sign in here.",
+  unavailable: "Saved sign-in is unavailable. Check Keychain, then close and reopen this window, or sign in here.",
   scope_changed: "The saved sign-in belongs to another connection. Check the Server before signing in.",
 };
 

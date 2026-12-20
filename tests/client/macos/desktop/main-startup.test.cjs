@@ -127,3 +127,65 @@ test("packaged Console opens with a failed launcher and can retry without losing
   assert.deepEqual(await recovered.json(), {sessions: [], rooms: []});
   assert.equal(quit, false);
 });
+
+test("only closing and reopening the window retries a blocked Keychain lookup", async () => {
+  const load = createRequire(main);
+  const app = Object.assign(new EventEmitter(), {
+    isPackaged: true, requestSingleInstanceLock: () => true, whenReady: async () => {},
+    getPath: () => "/fixture", setAboutPanelOptions() {}, quit() { assert.fail("quit"); },
+  });
+  let current, launches = 0, reads = 0;
+  class Window extends EventEmitter {
+    constructor() { super(); current = this; }
+    webContents = {on() {}, setWindowOpenHandler() {}};
+    isMinimized() { return false; }
+    show() {}
+    focus() {}
+    async loadURL() { this.emit("ready-to-show"); }
+  }
+  const protocol = {
+    ...load("./console-protocol.cjs"),
+    parseConsoleEndpoint: () => ({loginSocket: "fixture"}),
+    requestPrivateConnection: async () => null,
+    requestPrivateLogin: async () => ({result: {state: "sign_in_required", remember_scope: "demo"}}),
+  };
+  const login = {exports: {}};
+  runInNewContext(await readFile(resolve(dirname(main), "console-login.cjs"), "utf8"), {
+    module: login, require: id => id === "./console-protocol.cjs" ? protocol : load(id), AbortController,
+  });
+  const fake = {
+    electron: {
+      app, BrowserWindow: Window, protocol: {registerSchemesAsPrivileged() {}},
+      session: {fromPartition: () => ({
+        protocol: {handle() {}}, setPermissionCheckHandler() {}, setPermissionRequestHandler() {},
+      })},
+      Menu: {buildFromTemplate() {}, setApplicationMenu() {}, getApplicationMenu() { return null; }},
+      ipcMain: {handle() {}}, dialog: {showErrorBox() { assert.fail("dialog"); }},
+    },
+    "node:os": {userInfo: () => ({homedir: "/fixture"})},
+    "node:child_process": {execFile(_cmd, _args, _options, done) {
+      launches++; done(null, {stdout: "synthetic"});
+    }},
+    "./settings.cjs": {createSettings: async () => ({config: "/fixture/profile"})},
+    "./console-protocol.cjs": protocol,
+    "./console-login.cjs": login.exports,
+    "./keychain.cjs": {createKeychain: () => ({get: async () => {
+      reads++;
+      throw Object.assign(new Error("fixture"), {reason: "locked"});
+    }})},
+    "./admin-window.cjs": {createAdminWindow: () => ({})},
+    "./package.json": {teamupVersion: "0.3.0"},
+    "./updates/update-service.cjs": {createUpdateService: () => ({})},
+  };
+  runInNewContext(await readFile(main, "utf8"), {
+    require: id => fake[id] ?? load(id), __dirname: dirname(main),
+    process: {platform: "darwin", arch: "arm64", resourcesPath: "/fixture"},
+  });
+  for (const action of ["initial", "show", "reopen"]) {
+    if (action === "reopen") current.emit("closed");
+    if (action !== "initial") app.emit("activate");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(launches, action === "reopen" ? 2 : 1);
+    assert.equal(reads, launches);
+  }
+});

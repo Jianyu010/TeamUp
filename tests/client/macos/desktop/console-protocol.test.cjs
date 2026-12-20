@@ -731,7 +731,7 @@ test("blocked saved sign-in does not hide a live session, leak diagnostics or re
   const directory = await mkdtemp("/tmp/teamup-upgrade-");
   const loginSocket = join(directory, "login.sock");
   const scope = "a".repeat(64);
-  const state = "sign_in_required";
+  let state = "sign_in_required";
   const server = http.createServer((request, response) => {
     assert.equal(request.method, "GET");
     response.setHeader("Content-Type", "application/json");
@@ -764,5 +764,16 @@ test("blocked saved sign-in does not hide a live session, leak diagnostics or re
     assert.deepEqual(result, {state, remember_available: true,
       ...(issue ? {remember_issue: issue === "unknown" ? "unavailable" : issue} : {})});
     assert.equal(reads, 1);
+    if (issue) {
+      manager.workspace(endpoint, 200, {connection: "connecting", reauthenticate: true});
+      state = "unavailable";
+      await manager.restore(endpoint);
+      state = "sign_in_required";
+      assert.deepEqual((await manager.status(endpoint)).result, result);
+      assert.equal(reads, 1);
+      manager.workspace(endpoint, 409, {state, reason: "session_revoked"});
+      await manager.restore({...endpoint});
+      assert.equal(reads, 1);
+    }
   }
 });
