@@ -149,7 +149,9 @@ def pip_install(venv, requirements, *options):
     assert installed.returncode == 0, installed.stderr[-1500:]
 
 
-def build_wheels(out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")):
+def build_wheels(
+    out_dir, packages=("server", CORE_PACKAGE, CLIENT_PACKAGE, "plugin/mcp")
+):
     """Build one wheel per package directory; return {package: wheel path}."""
     out_dir = Path(out_dir)
     wheels = {}
@@ -176,7 +178,9 @@ def install_venv(venv, packages):
     """
     create_venv(venv)
     # A workspace source would silently install editable copies from the checkout.
-    pip_install(venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources")
+    pip_install(
+        venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources"
+    )
     return Path(venv) / "bin"
 
 
@@ -217,9 +221,10 @@ class Proc:
 
 
 def scenario_temp_dir(prefix):
-    # Keep paths short for the local Unix sockets.
+    # Keep paths short for local Unix sockets. A POSIX ``/tmp`` spelling is
+    # not a Windows temp directory; Windows uses the standard temp location.
     base = os.environ.get("TEAMUP_SCENARIO_TMPDIR")
-    if base is None and Path("/tmp").is_dir():
+    if base is None and sys.platform != "win32" and Path("/tmp").is_dir():
         base = "/tmp"
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
 
@@ -471,6 +476,8 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     ``answers`` is a list of strings sent one per "assword" prompt. Returns
     (exit_status, output). The password never appears in argv or the environment.
     """
+    if sys.platform == "win32":
+        return _run_with_tty_windows(argv, answers, env, timeout)
     import pty
     import select
 
@@ -498,6 +505,75 @@ def run_with_tty(argv, answers, env=None, timeout=60):
     finally:
         os.close(fd)
     return status, output.decode(errors="replace")
+
+
+_WINDOWS_TTY_WRAPPER = r"""
+import getpass
+import json
+import runpy
+import sys
+
+payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+module = payload["module"]
+arguments = [str(value) for value in payload["arguments"]]
+answers = [str(value) for value in payload["answers"]]
+
+
+class _TerminalInput:
+    def isatty(self):
+        return True
+
+    def fileno(self):
+        return 0
+
+
+sys.stdin = _TerminalInput()
+
+
+def _prompt(message=""):
+    sys.stdout.write(str(message))
+    sys.stdout.flush()
+    if not answers:
+        raise EOFError
+    return answers.pop(0)
+
+
+getpass.getpass = _prompt
+sys.argv = [module, *arguments]
+runpy.run_module(module, run_name="__main__")
+"""
+
+
+def _run_with_tty_windows(argv, answers, env, timeout):
+    """Run a Python module with a scripted terminal on Windows.
+
+    This is not a real ConPTY: the wrapper replaces ``getpass`` and reports
+    ``isatty()`` true so non-interactive CI can run the public module. It proves
+    password handling stays out of argv and the environment, not terminal echo.
+    """
+    if len(argv) < 3 or argv[1] != "-m":
+        raise AssertionError(
+            "Windows TTY-wrapper tests require the source command form: "
+            "python -m <module> ..."
+        )
+    payload = json.dumps(
+        {
+            "module": argv[2],
+            "arguments": [str(value) for value in argv[3:]],
+            "answers": [str(value) for value in answers],
+        }
+    ).encode("utf-8")
+    result = subprocess.run(
+        [argv[0], "-c", _WINDOWS_TTY_WRAPPER],
+        input=payload,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+        env=clean_env() | (env or {}),
+        cwd=ROOT,
+        timeout=timeout,
+    )
+    return result.returncode, result.stdout.decode(errors="replace")
 
 
 # Client daemon and MCP -------------------------------------------------------
@@ -531,7 +607,9 @@ class FakeHarness:
                 yield self
 
     def env(self):
-        assert self.socket_path is not None, "enter running() before launching the agent"
+        assert self.socket_path is not None, (
+            "enter running() before launching the agent"
+        )
         return {
             "CLAUDE_CODE_SESSION_ID": self.session_id,
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
@@ -557,7 +635,9 @@ class _ReadinessFailure:
     IDENTITY = "identity_changed_not_accepted"
     HUNG = "call_hung"
     EXITED = "process_exited"
-    ALLOWED = frozenset((MISSING, STALE, CHANGED, DENIED, UNAVAILABLE, IDENTITY, HUNG, EXITED))
+    ALLOWED = frozenset(
+        (MISSING, STALE, CHANGED, DENIED, UNAVAILABLE, IDENTITY, HUNG, EXITED)
+    )
 
 
 def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
@@ -626,7 +706,11 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             if isinstance(exc, KeyboardInterrupt):
                 interruption = KeyboardInterrupt()
             elif isinstance(exc, SystemExit):
-                interruption = SystemExit(0 if exc.code is None or (type(exc.code) is int and exc.code == 0) else 1)
+                interruption = SystemExit(
+                    0
+                    if exc.code is None or (type(exc.code) is int and exc.code == 0)
+                    else 1
+                )
             else:
                 # Cancellation in the private loop must not cancel the caller's task.
                 unexpected = True
@@ -644,7 +728,9 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             raise AssertionError(last)
         if unexpected:
             raise AssertionError(f"Client readiness failed: {last}")
-        raise AssertionError(f"Timed out after {timeout}s waiting for client socket: {last}")
+        raise AssertionError(
+            f"Timed out after {timeout}s waiting for client socket: {last}"
+        )
 
 
 class Developer:
@@ -726,9 +812,21 @@ class Developer:
         binding = self.bindings[index]
         argv, env = command("client", self.bin_dir)
         result = subprocess.run(
-            [*argv, "wake", "--config", str(self.config_path), binding["harness_instance_id"],
-             binding["session_key"], *(f"--room={room}" for room in rooms)],
-            capture_output=True, text=True, env=clean_env() | env, cwd=ROOT, timeout=60, check=False,
+            [
+                *argv,
+                "wake",
+                "--config",
+                str(self.config_path),
+                binding["harness_instance_id"],
+                binding["session_key"],
+                *(f"--room={room}" for room in rooms),
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env() | env,
+            cwd=ROOT,
+            timeout=60,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
 
@@ -764,7 +862,9 @@ class Developer:
     async def agent(self, index=0):
         argv, env = command("mcp", self.bin_dir)
         harness = (
-            self.harnesses[index].env() if index in getattr(self, "harnesses", {}) else {}
+            self.harnesses[index].env()
+            if index in getattr(self, "harnesses", {})
+            else {}
         )
         source = identity_source_for(harness)
         launch = StdioServerParameters(

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import AsyncExitStack
 from uuid import uuid4
 
@@ -9,9 +10,9 @@ from _stack import deploy, tool
 
 
 async def registered(session, name):
-    return (
-        await tool(session, "register", name=name, description="Checks refusals.")
-    )["member_id"]
+    return (await tool(session, "register", name=name, description="Checks refusals."))[
+        "member_id"
+    ]
 
 
 async def acknowledge(session, room):
@@ -33,16 +34,19 @@ def test_handoff_refusal_reasons_over_mcp(ws):
         cfg.pop("enrollment_key", None)
         cfg["account_token"] = token
         dev.config_path.write_text(json.dumps(cfg))
-    for dev in developers[1:]:
-        dev.reachable()
+    wake_harness = sys.platform != "win32"
+    if wake_harness:
+        for dev in developers[1:]:
+            dev.reachable()
     server.start()
     for dev in developers:
         dev.start()
 
     async def scenario():
         async with AsyncExitStack() as stack:
-            for dev in developers[1:]:
-                await stack.enter_async_context(dev.harnesses[0].running())
+            if wake_harness:
+                for dev in developers[1:]:
+                    await stack.enter_async_context(dev.harnesses[0].running())
             owner = await stack.enter_async_context(developers[0].agent())
             peer = await stack.enter_async_context(developers[1].agent())
             owner_id = await registered(owner, "Coordinator")
@@ -55,9 +59,9 @@ def test_handoff_refusal_reasons_over_mcp(ws):
             membership_id = next(
                 row["membership_id"] for row in members if row["member_id"] == peer_id
             )
-            epoch = (
-                await tool(owner, "room_leadership_candidates", room_id=room)
-            )["leadership_epoch"]
+            epoch = (await tool(owner, "room_leadership_candidates", room_id=room))[
+                "leadership_epoch"
+            ]
 
             async def refusal(**arguments):
                 response = await owner.call_tool(
@@ -66,9 +70,7 @@ def test_handoff_refusal_reasons_over_mcp(ws):
                 assert response.isError, response.content
                 return response.content[0].text
 
-            text = await refusal(
-                room_id=room, leadership_epoch=epoch + 1, mode="auto"
-            )
+            text = await refusal(room_id=room, leadership_epoch=epoch + 1, mode="auto")
             assert "reason: stale_epoch" in text, text
 
             text = await refusal(

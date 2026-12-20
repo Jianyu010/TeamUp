@@ -1,14 +1,21 @@
 """An owner moves a live room member between independent Codex and Claude Clients."""
 
 import asyncio
+import sys
 from contextlib import closing
 from uuid import uuid4
+
+import pytest
 
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import Api, FakeHarness, Server, new_secret
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="wake over a Unix socket is POSIX-only",
+)
 def test_voluntary_session_handoff_and_owner_override(ws):
     server = Server(ws, {})
     password = new_secret()
