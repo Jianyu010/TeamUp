@@ -107,6 +107,9 @@ if sys.platform == "win32":
     _OPEN_EXISTING = 3
     _ERROR_FILE_EXISTS = 80
     _ERROR_ALREADY_EXISTS = 183
+    _ERROR_FILE_NOT_FOUND = 2
+    _ERROR_PATH_NOT_FOUND = 3
+    _FILE_READ_ATTRIBUTES = 0x80
     _DELETE = 0x00010000
     _FILE_RENAME_INFORMATION_CLASS = 10
     _STATUS_OBJECT_NAME_COLLISION = 0xC0000035 - 0x100000000
@@ -173,6 +176,15 @@ if sys.platform == "win32":
             ("FileName", wintypes.WCHAR * 1),
         ]
 
+    class _FILE_STANDARD_INFO(ctypes.Structure):
+        _fields_ = [
+            ("AllocationSize", ctypes.c_longlong),
+            ("EndOfFile", ctypes.c_longlong),
+            ("NumberOfLinks", wintypes.DWORD),
+            ("DeletePending", wintypes.BOOLEAN),
+            ("Directory", wintypes.BOOLEAN),
+        ]
+
     _ntdll.NtSetInformationFile.argtypes = [
         wintypes.HANDLE, ctypes.POINTER(_IO_STATUS_BLOCK), ctypes.c_void_p,
         wintypes.ULONG, ctypes.c_int,
@@ -230,6 +242,10 @@ if sys.platform == "win32":
     _kernel32.GetFileInformationByHandle.argtypes = [
         wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
     ]
+    _kernel32.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    _kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
 
     _advapi32.ConvertSidToStringSidW.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
@@ -339,12 +355,24 @@ if sys.platform == "win32":
             (info.nFileIndexHigh << 32) | info.nFileIndexLow,
         )
 
+    def _windows_delete_pending(handle) -> bool:
+        standard = _FILE_STANDARD_INFO()
+        if not _kernel32.GetFileInformationByHandleEx(
+            handle, 1, ctypes.byref(standard), ctypes.sizeof(standard)
+        ):
+            return False
+        return bool(standard.DeletePending)
+
     def _windows_private_handle(handle, *, directory: bool) -> None:
         info = _windows_handle_info(handle)
         if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
             raise PrivatePathError("private_path_reparse")
         if bool(info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
             raise PrivatePathError("private_path_type")
+        if not directory and info.nNumberOfLinks == 0:
+            if _windows_delete_pending(handle):
+                raise PrivatePathError("private_path_type")
+            raise PrivatePathError("private_path_acl_unsafe")
         if not directory and info.nNumberOfLinks != 1:
             raise PrivatePathError("private_path_acl_unsafe")
         owner = ctypes.c_void_p()
@@ -427,6 +455,30 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(handle)
 
+    def _windows_sidecar_private(path: Path) -> bool:
+        handle = _kernel32.CreateFileW(
+            str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+            _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            if ctypes.get_last_error() in (
+                _ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND,
+            ):
+                return False
+            raise PrivatePathError("private_path_type")
+        try:
+            try:
+                _windows_private_handle(handle, directory=False)
+            except PrivatePathError as exc:
+                if exc.category == "private_path_type" and _windows_delete_pending(
+                    handle
+                ):
+                    return False
+                raise
+            return True
+        finally:
+            _kernel32.CloseHandle(handle)
+
     class WindowsGuardedStorage:
         def __init__(self, path: Path, handle, identity):
             self._path = path
@@ -445,7 +497,8 @@ if sys.platform == "win32":
                 if not sidecar.exists():
                     continue
                 try:
-                    _windows_private(sidecar, directory=False)
+                    if not _windows_sidecar_private(sidecar):
+                        continue
                 except PrivatePathError as exc:
                     if exc.category == "private_path_type" and not sidecar.exists():
                         continue

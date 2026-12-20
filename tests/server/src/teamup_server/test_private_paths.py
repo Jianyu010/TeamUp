@@ -559,17 +559,16 @@ def test_verify_treats_a_vanished_sidecar_as_absent(tmp_path, monkeypatch):
     try:
         sidecar = private / "teamup.sqlite3-wal"
         sidecar.write_bytes(b"wal")
-        real = private_paths._windows_private
+        real = private_paths._windows_sidecar_private
         vanished = []
 
-        def disappear(path, *, directory):
+        def disappear(path):
             if not vanished and str(path) == str(sidecar):
                 vanished.append(True)
                 sidecar.unlink()
-                raise PrivatePathError("private_path_type")
-            return real(path, directory=directory)
+            return real(path)
 
-        monkeypatch.setattr(private_paths, "_windows_private", disappear)
+        monkeypatch.setattr(private_paths, "_windows_sidecar_private", disappear)
         storage.verify()
         assert vanished == [True]
         assert not sidecar.exists()

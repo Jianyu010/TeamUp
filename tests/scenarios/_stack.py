@@ -226,6 +226,25 @@ def scenario_temp_dir(prefix):
     base = os.environ.get("TEAMUP_SCENARIO_TMPDIR")
     if base is None and sys.platform != "win32" and Path("/tmp").is_dir():
         base = "/tmp"
+    if sys.platform == "win32":
+        # Windows Server storage requires an owner-only root provisioned by the
+        # published command line, including the one-use first-setup marker.
+        base = Path(base) if base else Path(tempfile.gettempdir())
+        target = base / f"{prefix}{secrets.token_hex(6)}"
+        argv, env = command("server")
+        result = subprocess.run(
+            [*argv, "provision", "--path", str(target)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=clean_env() | env,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"provision failed: {result.stderr[-500:]}"
+            )
+        return target
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
 
 
