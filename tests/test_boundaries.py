@@ -1,5 +1,6 @@
 import ast
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -424,9 +425,23 @@ def test_client_and_mcp_spawns_pass_an_explicit_environment():
 
 
 def test_production_code_names_no_retired_chat_backend():
-    """The Slack and Feishu backends live only on the archive branch (#559)."""
-    for package, root in PACKAGES.items():
-        for path in sorted(root.rglob("*.py")):
-            text = f"{path.relative_to(root)}\n{path.read_text(encoding='utf-8')}".lower()
-            for name in ("slack", "feishu"):
-                assert name not in text, (package, str(path.relative_to(root)), name)
+    """The Slack and Feishu backends live only on the archive branch (#559).
+
+    Match plain text, so that strings such as service URLs count too.
+    """
+    suffixes = {".py", ".js", ".mjs", ".cjs", ".html", ".css"}
+    skipped = {"node_modules", "dist", "build", "__pycache__"}
+    scanned, offenders = set(), []
+    for top in ("client", "server", "plugin"):
+        for folder, folders, files in os.walk(ROOT / top):
+            folders[:] = [name for name in folders if name not in skipped and name[0] != "."]
+            for path in (Path(folder, name) for name in files):
+                if path.suffix not in suffixes:
+                    continue
+                scanned.add(path)
+                text = f"{path.relative_to(ROOT)}\n{path.read_text(encoding='utf-8')}".lower()
+                if "slack" in text or "feishu" in text:
+                    offenders.append(str(path.relative_to(ROOT)))
+    assert ROOT / "client/shared/desktop/settings.cjs" in scanned
+    assert all(set(root.rglob("*.py")) <= scanned for root in PACKAGES.values())
+    assert not offenders, "names a retired chat backend:\n" + "\n".join(sorted(offenders))

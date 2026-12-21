@@ -60,7 +60,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   let pending = Promise.resolve();
 
   // Only native connections are supported. A saved record in any other mode,
-  // such as a Slack or Feishu chat connection from an earlier build, is
+  // such as a retired chat connection from an earlier build, is
   // listed as unsupported and can only be removed.
   const unsupported = profile => profile.mode !== "native";
 
