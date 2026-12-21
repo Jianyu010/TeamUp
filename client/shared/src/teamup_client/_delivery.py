@@ -952,23 +952,22 @@ class DeliveryManager:
             return self._keep_dispatch_slot(dispatch_key, slot)
         if not self._earlier_match_confirmed(dispatch_key, slot, observation):
             return self._keep_dispatch_slot(dispatch_key, slot)
-        if observation.status == "completed":
-            digests = (observation.digest, observation.digest_without_final_lf)
-            [taken] = [manifest for manifest in slot.earlier if manifest[1] in digests]
-            settled = self._notices.settle_earlier_batch(dispatch_key, slot, taken)
-            if settled is None:
-                return True
-            await self._finish_batch(target, settled, "submitted")
-            return False
-        if (slot.scope, slot.epoch) != (target.scope, target.binding_epoch):
+        if observation.status == "failed_turn" and (slot.scope, slot.epoch) != (
+            target.scope, target.binding_epoch
+        ):
             await self._finish_batch(target, slot, "waiting")
             return False
-        if slot.confirmed is not None and all(
-            self._notices.mention_handled(slot.scope, event) for event in slot.confirmed[0]
+        digests = (observation.digest, observation.digest_without_final_lf)
+        [taken] = [manifest for manifest in slot.earlier if manifest[1] in digests]
+        if observation.status == "failed_turn" and not all(
+            self._notices.mention_handled(slot.scope, event) for event in taken[0]
         ):
-            await self._finish_batch(target, slot, "submitted")
-            return False
-        return self._keep_dispatch_slot(dispatch_key, slot)
+            return self._keep_dispatch_slot(dispatch_key, slot)
+        settled = self._notices.settle_earlier_batch(dispatch_key, slot, taken)
+        if settled is None:
+            return True
+        await self._finish_batch(target, settled, "submitted")
+        return False
 
     async def _reconcile_batch(
         self, target: WakeTarget, slot: DispatchSlot, *, retract: bool

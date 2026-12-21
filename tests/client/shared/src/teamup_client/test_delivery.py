@@ -776,9 +776,14 @@ def test_earlier_revision_returns_every_later_event(tmp_path, wake_history, take
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("handled, released", [((30,), False), ((30, 31), True)])
-def test_failed_turn_with_an_earlier_revision_needs_every_event_handled(
-    tmp_path, wake_history, handled, released
+@pytest.mark.parametrize(
+    "handled, released",
+    [((), False), ((31,), False), ((30,), True), ((30, 31), True)],
+    ids=["none", "only-later", "taken", "all"],
+)
+@pytest.mark.parametrize("candidate", ["none", "staged", "writing"])
+def test_failed_turn_with_an_earlier_revision_needs_the_taken_events_handled(
+    tmp_path, wake_history, handled, released, candidate
 ):
     harness = wake_history
 
@@ -788,6 +793,13 @@ def test_failed_turn_with_an_earlier_revision_needs_every_event_handled(
             now = [100.0]
             rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: now[0])
             slot = grown_batch(store, harness.thread, "Only A", "A and B")
+            later = [31]
+            if candidate != "none":
+                store.record("scope", notice(32), "", epoch=1)
+                staged = store.stage_batch(harness.thread, slot, (30, 31, 32), digest("All three"))
+                later.append(32)
+                if candidate == "writing":
+                    store.mark_batch_writing(harness.thread, staged)
             for event in handled:
                 store.mark_handled("scope", event)
             harness.turns.append(
@@ -795,12 +807,17 @@ def test_failed_turn_with_an_earlier_revision_needs_every_event_handled(
             )
             assert await settle_twice(rig, now) is not released
             assert (store.dispatch_slot(harness.thread) is None) is released
+            if released:
+                # The failed turn never contained the later events.
+                assert store.state("scope", 30)["harness_state"] == "submitted"
+                assert {store.state("scope", e)["harness_state"] for e in later} == {"waiting"}
+                pending = [row["event_id"] for row in store.undecided("scope", epoch=1)]
+                assert pending == [event for event in later if event not in handled]
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("writing", [False, True], ids=["staged", "writing"])
-def test_failed_turn_returns_an_unconfirmed_candidate_to_pending(tmp_path, wake_history, writing):
+def test_failed_turn_from_an_earlier_binding_returns_every_event(tmp_path, wake_history):
     harness = wake_history
 
     async def run():
@@ -809,19 +826,13 @@ def test_failed_turn_returns_an_unconfirmed_candidate_to_pending(tmp_path, wake_
             now = [100.0]
             rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: now[0])
             slot = grown_batch(store, harness.thread, "Only A", "A and B")
-            store.record("scope", notice(32), "", epoch=1)
-            candidate = store.stage_batch(harness.thread, slot, (30, 31, 32), digest("All three"))
-            if writing:
-                store.mark_batch_writing(harness.thread, candidate)
-            for event in (30, 31):
-                store.mark_handled("scope", event)
             harness.turns.append(
                 codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}", status="failed")
             )
+            rig.view.target = replace(rig.view.target, binding_epoch=2)
             assert not await settle_twice(rig, now)
             assert store.dispatch_slot(harness.thread) is None
-            assert store.state("scope", 32)["harness_state"] == "waiting"
-            assert [row["event_id"] for row in store.undecided("scope", epoch=1)] == [32]
+            assert {store.state("scope", e)["harness_state"] for e in (30, 31)} == {"waiting"}
 
     asyncio.run(run())
 

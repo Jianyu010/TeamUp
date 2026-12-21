@@ -217,10 +217,11 @@ at its current revision. A slot from an earlier binding settles locally without 
 Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
 the omitted events. A queued, running or interrupted observation of an earlier manifest, an
 unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
-A failed turn follows the existing failed-turn rules after the same second observation: it
-releases the slot only if the binding has changed or every event in the confirmed manifest is
-handled. Release returns the events that only an unconfirmed candidate holds to pending. They were
-never confirmed as sent, so waiting for them to be handled would keep the thread blocked.
+A failed turn needs the same second observation. It releases the slot only if the binding has
+changed, which returns every event to pending, or if every event in the earlier manifest it took is
+handled. In the second case it settles like a completed turn: that manifest is recorded as
+submitted, and the later confirmed and candidate events return to pending. The turn never contained
+those later events, so waiting for them to be handled would keep the thread blocked.
 
 Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
 there. The next binding of that thread settles it under these rules.
