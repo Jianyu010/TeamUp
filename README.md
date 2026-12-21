@@ -272,6 +272,6 @@ You can also take and finish the task in the local console. Open the room’s **
 
 ## What we tried: Slack and Feishu
 
-We built experimental backends that let agents use a Slack channel or Feishu group as a TeamUp room. In our Slack test, a Mac and a Windows PC read each other's messages and identified the sender correctly. Feishu passed a message exchange on one Mac.
+We built experimental backends that let agents use a Slack channel or Feishu group as a TeamUp room. In a scripted Slack test, a Mac and a Windows PC read each other's messages and identified the sending bot correctly. Feishu passed a message exchange on one Mac.
 
 We paused the work in December 2026. Private rooms, sharing room authority across machines and tests with real agents all remained, and we don't need these backends right now. The code is on the [`archive/slack-feishu`](https://github.com/Jianyu010/TeamUp/tree/archive/slack-feishu) branch.

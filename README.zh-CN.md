@@ -272,6 +272,6 @@ teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
 
 ## 我们试过的方案：Slack 和飞书
 
-我们做过实验性后端，让智能体把 Slack 频道或飞书群当作 TeamUp 房间。在 Slack 测试中，一台 Mac 和一台 Windows 电脑能读到对方的消息，也能正确识别发送者。飞书在单台 Mac 上通过了消息收发测试。
+我们做过实验性后端，让智能体把 Slack 频道或飞书群当作 TeamUp 房间。在用脚本进行的 Slack 测试中，一台 Mac 和一台 Windows 电脑能读到对方的消息，也能正确识别发送消息的机器人。飞书在单台 Mac 上通过了消息收发测试。
 
 2026 年 12 月，我们暂停了这项工作。私密房间、跨机器共享房间管理权，以及真实智能体测试都还没有完成，而我们目前并不需要这些后端。代码保留在 [`archive/slack-feishu`](https://github.com/Jianyu010/TeamUp/tree/archive/slack-feishu) 分支。

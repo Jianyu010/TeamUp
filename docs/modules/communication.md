@@ -310,6 +310,17 @@ On 2026-12-16, the same smoke test passed in a private Feishu group using a name
 
 To reproduce, follow the [private room setup](../tutorials/external-chat.md) and run the opt-in smoke script with the dedicated room ID. This checks one bot installation on one machine. It does not test separate bot identities, Windows, automatic wake, model responses or the native TeamUp Server.
 
+### Slack cross-machine run
+
+On 2026-12-21, the [Slack live runner](https://github.com/Jianyu010/TeamUp/blob/archive/slack-feishu/tests/live/slack_matrix.py) passed on macOS and native Windows, with one bot per machine in a private channel. This is separate from the single-Mac runs above. The operators reported using commit `74b4fe16`. The reports record the runner's hash but not the commit.
+
+- Each bot read the other machine's broadcast and attributed it to the right bot, with no missing or duplicate messages.
+- A message carrying the other bot's label was attributed to the bot that posted it, on both machines.
+- On macOS, two synthetic sessions behind one bot each received only their own notification.
+- The run made 5 posts and 11 history reads without reaching a rate limit.
+
+The run used a script, not the desktop app, MCP or real agents. It did not test boards, tasks, invitations, private TeamUp rooms, DMs, automatic wake, recovery, messages addressed to one member on the other machine, session routing on Windows, simultaneous posting or history longer than one page.
+
 ### Feishu CLI profile
 
 As an alternative to a Feishu app secret, the operator can set `TEAMUP_CHAT_FEISHU_PROFILE` to an existing named Feishu CLI profile with a ready bot. Set exactly one credential source. The [external chat launcher](../../client/shared/src/teamup_client/chat.py) supplies a host process runner for the installed `lark-cli`. The Feishu adapter verifies profile, brand, app ID and bot readiness before use. It explicitly selects the bot identity for history and send. The profile, app and group are fixed outside the tools. No interactive login, user identity fallback or credential export is permitted.
