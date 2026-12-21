@@ -4,13 +4,13 @@ import asyncio
 import json
 import os
 import secrets
+import sys
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import websockets
-import sys
 from test_loop import (
     Developer,
     available_port,

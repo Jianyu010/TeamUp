@@ -3,8 +3,8 @@
 import asyncio
 import json
 import sqlite3
-import tempfile
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 

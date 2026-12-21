@@ -3,12 +3,12 @@
 import asyncio
 import hashlib
 import json
+import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-import sys
 from test_codex_registration import hook, server
 from test_loop import available_port, tcp_is_ready, tool, wait_for
 from test_wake import InstallDeveloper

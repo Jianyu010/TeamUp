@@ -4,8 +4,8 @@ import asyncio
 import json
 import re
 import sqlite3
-import tempfile
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
