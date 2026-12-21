@@ -223,7 +223,7 @@ def test_per_call_bridge():
                         )
 
     with tempfile.TemporaryDirectory(
-        dir="/tmp" if Path("/tmp").exists() else None
+        dir=None if sys.platform == "win32" else "/tmp" if Path("/tmp").exists() else None
     ) as tmp:
         tmp_path = Path(tmp)
         asyncio.run(exercise())

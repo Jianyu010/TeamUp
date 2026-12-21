@@ -289,12 +289,12 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
             ipc("notifications", {}),
         ]
 
-    with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(run(Path(directory) / "teamup.sock"))
 
 
 def test_collaboration_skill_covers_dm_handoff_and_privacy():
-    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text()
+    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text(encoding="utf-8")
     lowered = skill.lower()
     assert "teamup_open_dm" in lowered
     assert "teamup_send_dm" in lowered
@@ -307,13 +307,13 @@ def test_collaboration_skill_covers_dm_handoff_and_privacy():
 
 
 def test_collaboration_skill_names_teamup_message_references():
-    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text()
+    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text(encoding="utf-8")
     assert "`msg-<message_id>`" in skill
     assert "`msg-42`" in skill
 
 
 def test_collaboration_skill_covers_focused_room_handoffs():
-    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text()
+    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text(encoding="utf-8")
     for name in (
         "teamup_invite_to_room", "teamup_create_linked_room", "teamup_extend_room_lease",
         "teamup_room_leadership_candidates", "teamup_handoff_room_leadership",
@@ -414,7 +414,7 @@ def test_binding_tools_forward_the_calling_session_and_preserve_displacement(mon
 def test_binding_guidance_requires_fresh_human_instruction_after_displacement():
     from teamup_mcp.main import create_mcp
 
-    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text()
+    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text(encoding="utf-8")
     for text in (skill.lower(), create_mcp("test.sock", "installation").instructions.lower()):
         assert "binding_displaced" in text
         assert "new message" in text

@@ -432,7 +432,7 @@ async def https_exchange(root):
 
 
 def test_caddy_https_proxy_login_sse_notice_and_reconnect():
-    with tempfile.TemporaryDirectory(prefix="tu-https-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-https-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(120):

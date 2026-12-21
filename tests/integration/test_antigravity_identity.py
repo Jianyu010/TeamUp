@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
@@ -99,7 +100,7 @@ def test_dedicated_antigravity_conversations_survive_retirement():
         assert dev.config_path.read_bytes() == config
 
     with tempfile.TemporaryDirectory(
-        dir="/tmp" if Path("/tmp").exists() else None
+        dir=None if sys.platform == "win32" else "/tmp" if Path("/tmp").exists() else None
     ) as tmp:
         asyncio.run(exercise(Path(tmp)))
 
@@ -117,6 +118,6 @@ def test_explicit_antigravity_rejects_untyped_static_binding():
             assert "matching typed binding" in result.content[0].text
 
     with tempfile.TemporaryDirectory(
-        dir="/tmp" if Path("/tmp").exists() else None
+        dir=None if sys.platform == "win32" else "/tmp" if Path("/tmp").exists() else None
     ) as tmp:
         asyncio.run(run_with_server(Path(tmp), scenario))
