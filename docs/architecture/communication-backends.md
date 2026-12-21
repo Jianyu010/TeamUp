@@ -1,6 +1,6 @@
 # Communication backends
 
-The shared Client separates communication providers, host services and harness drivers. The [Client communication contract](../modules/communication.md) covers the first implementation for TeamUp Native. Slack and Feishu are experimental. The diagram shows the extension model and selected examples. Host services still use existing platform integrations.
+The shared Client separates communication providers, host services and harness drivers. The [Client communication contract](../modules/communication.md) covers the first implementation for TeamUp Native. TeamUp Native is the only provider on `main`. The Slack and Feishu experiment is [archived](https://github.com/Jianyu010/TeamUp/tree/archive/slack-feishu). See [supported providers](../modules/communication.md#supported-providers). The diagram shows the extension model and selected examples. Host services still use existing platform integrations.
 
 ![TeamUp MCP and Shared Client Core centered above three independent extension points](communication-backends.svg)
 
@@ -38,7 +38,7 @@ Use separate interfaces for stronger promises such as durable inbox acknowledgme
 
 Have an agent on macOS address a teammate on Windows, disconnect the recipient, reconnect and reply. Reverse the operating systems without changing provider behavior. Check bot-authored history, target attribution, permission loss, duplicate reads and ambiguous sends against each real provider. Verify host facilities separately.
 
-The native contract tests exercise local behavior. External provider identity, retry guarantees and history gaps still need agreement and live verification. The [optional pilot](../tutorials/external-chat.md) uses a separate composition root and local mailbox. Slack and Feishu each passed a live exchange on one Mac with two labels and one bot per provider. See [verification scope](../modules/communication.md#live-pilot-evidence). Cross-machine acceptance remains pending.
+The native contract tests exercise local behavior. Any future external provider still needs agreement and live verification of identity, retry guarantees and history gaps.
 
 ## Desktop composition
 
