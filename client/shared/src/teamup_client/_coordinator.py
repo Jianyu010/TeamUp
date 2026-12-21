@@ -31,7 +31,6 @@ class Coordinator:
         self.bindings = bindings
         self._tickets = Tickets()
         self.secure_private = bindings.secure_private
-        self._room_access = self.secure_private or getattr(upstream, "public_rooms_only", False) is True
         self.delivery = delivery
         self.inbox = inbox
         self.lifecycle = lifecycle
@@ -58,9 +57,9 @@ class Coordinator:
 
     async def console_account_post(self, path: str, body: dict | None) -> dict:
         if not self.secure_private and (
-            path.startswith("/account/private-") or path.endswith("/revive")
+            path.startswith(("/account/private-", "/account/rooms/"))
+            or path.endswith("/revive")
             or (body or {}).get("visibility") == "private"
-            or (path.startswith("/account/rooms/") and not self._room_access)
         ):
             raise ClientError("private_transport_unavailable", "Private operations are disabled.")
         token = self.bindings.account_token
@@ -168,11 +167,9 @@ class Coordinator:
             }
             or params.get("visibility") == "private"
             or "invitation_id" in params or "invitation_token" in params
-            or (not self._room_access and (
-                "room_id" in params or "parent_room_id" in params
-                or method in {"list_rooms", "list_joinable_rooms", "list_archived_rooms",
-                              "notifications", "mention_status"}
-            ))
+            or "room_id" in params or "parent_room_id" in params
+            or method in {"list_rooms", "list_joinable_rooms", "list_archived_rooms",
+                          "notifications", "mention_status"}
         ):
             raise ClientError("private_transport_unavailable", "Private operations are disabled.")
 
@@ -637,7 +634,7 @@ class Coordinator:
         return "unavailable" in self.console_inactive_read_errors()
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
-        return self.bindings.console_sessions() if self._room_access else ()
+        return self.bindings.console_sessions() if self.secure_private else ()
 
     def console_secure_private(self, session_id: str) -> bool:
         """The private path that `binding_status.secure_private` reports for a Console session.
@@ -667,7 +664,7 @@ class Coordinator:
         task.add_done_callback(finished)
 
     def start_session(self, session):
-        if not self._room_access:
+        if not self.secure_private:
             return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return

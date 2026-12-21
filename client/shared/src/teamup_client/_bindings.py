@@ -138,10 +138,7 @@ class BindingManager:
         dsh_state_reader=None,
     ):
         self.server_url = config.server_url
-        self.secure_private = (
-            getattr(config, "secure_private", True) is True
-            and getattr(upstream, "public_rooms_only", False) is not True
-        )
+        self.secure_private = getattr(config, "secure_private", True) is True
         self._signed_in_console = signed_in_console and config.account_token is not None
         self.account_token = config.account_token
         self._account_verification = asyncio.Lock()

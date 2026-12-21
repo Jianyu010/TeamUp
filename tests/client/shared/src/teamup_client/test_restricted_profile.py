@@ -8,7 +8,6 @@ from uuid import uuid4
 
 import pytest
 from teamup_client._config import ConfigError, read_config
-from teamup_client._console_data import ConsoleReader
 from teamup_client._notices import open_store
 from teamup_client.ipc import ClientError
 from teamup_client.main import build_coordinator
@@ -51,8 +50,7 @@ def test_profile_boolean_and_cache_scope(tmp_path):
             profile(tmp_path, secure_private=value)
 
 
-@pytest.mark.parametrize("public_only", [True, False])
-def test_explicit_private_requests_rejected_without_io(tmp_path, public_only):
+def test_explicit_private_requests_rejected_without_io(tmp_path):
     async def run():
         cfg = profile(tmp_path, secure_private=False)
         actor = cfg.bindings[0]
@@ -72,7 +70,7 @@ def test_explicit_private_requests_rejected_without_io(tmp_path, public_only):
                 return {"rooms": []}
             pytest.fail(f"Unexpected I/O {path}")
 
-        server = SimpleNamespace(request=request, public_rooms_only=public_only)
+        server = SimpleNamespace(request=request)
         with open_store(cfg.socket_path) as notices:
             client = build_coordinator(cfg, server, notices, None, None, {})
             key = actor.binding_key
@@ -100,20 +98,15 @@ def test_explicit_private_requests_rejected_without_io(tmp_path, public_only):
             )
             assert not client.bindings.dm_allowed(bound.identity, notice)
             assert "unread_dms" not in client.delivery.unread_status(bound.scope)
-            if public_only:
-                page = client.delivery.read_notifications(bound, 0, 1)
-                assert [n["event_id"] for n in page["notifications"]] == [2]
             calls.clear()
             denied = [
                 ("open_dm", {"member_id": member}),
                 ("create_room", {"visibility": "private", "name": "hidden"}),
                 ("list_my_invitations", {}),
                 ("join_room", {"room_id": room, "invitation_id": str(uuid4())}),
+                ("read_messages", {"room_id": room}),
+                ("list_rooms", {}),
             ]
-            if not public_only:
-                denied.extend(
-                    [("read_messages", {"room_id": room}), ("list_rooms", {})]
-                )
             for op, params in denied:
                 with pytest.raises(ClientError) as exc:
                     await client.execute(key, op, params)
@@ -123,26 +116,7 @@ def test_explicit_private_requests_rejected_without_io(tmp_path, public_only):
             assert (await client.console_retired_history("unknown"))[
                 "state"
             ] == "private_transport_unavailable"
-            assert bool(client.console_sessions()) is public_only
-            if public_only:
-                session = client.console_sessions()[0].id
-                assert not client.console_secure_private(session)
-                reader = ConsoleReader(client.console_sessions, request, client)
-                for response in (
-                    await reader.list_my_invitations(session),
-                    await reader.list_direct_messages(session, member),
-                    await reader.private_retention_policy(session),
-                    await reader.accept_room_invitation(
-                        session, room, {"invitation_id": str(uuid4())}
-                    ),
-                    await reader.update_room_visibility(
-                        room, {"visibility": "private"}
-                    ),
-                ):
-                    assert response["state"] == "private_transport_unavailable"
-                assert not calls
-                assert await client.execute(key, "list_rooms", {}) == {"rooms": []}
-            else:
-                assert not calls
+            assert not client.console_sessions()
+            assert not calls
 
     asyncio.run(run())

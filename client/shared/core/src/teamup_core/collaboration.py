@@ -28,7 +28,7 @@ from secrets import token_bytes
 from threading import BoundedSemaphore, Condition, Lock
 from time import monotonic, time
 from typing import NoReturn, Protocol
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError
@@ -1560,9 +1560,6 @@ def _member_available(
     """
     if member_id is None:
         return False
-    ordered = connection.execute("SELECT teamup_ordered_live(?, ?)", (member_id, now)).fetchone()[0]
-    if ordered is not None:
-        return bool(ordered) and _active_room_member(connection, room_id, member_id)
     # 1. An active, nonretired member of the room on an enabled account.
     # 2. A Server heartbeat received less than 45 seconds ago.
     # 3. Reachability `ready` or `polling` for this room, or no report (older Clients).
@@ -2206,6 +2203,11 @@ class _CommandTransaction:
     recipients: set[str]
 
 
+# Marks a derived database left by a retired chat backend. It never held Native
+# authority, so Native refuses to open it.
+_FOLD_MARKER = 0x54464C31
+
+
 class Collaboration:
     """Public operations and post-commit inbox subscriptions.
 
@@ -2214,7 +2216,6 @@ class Collaboration:
     distinct operation namespace. Native callers get independent UUID4s.
     """
 
-    _fold_db: sqlite3.Connection | None = None
     _storage: GuardedStorage | None = None
 
     def __init__(
@@ -2235,7 +2236,6 @@ class Collaboration:
         ordinary_backup_summary: str | None = None,
         reconciliation_ledger_path: str | Path | None = None,
         command_journal: CommandJournal | None = None,
-        projection_room_id: str | None = None,
         storage_guard: StorageGuard | None = None,
         allow_create: bool | None = None,
     ):
@@ -2256,7 +2256,6 @@ class Collaboration:
                 ordinary_backup_summary=ordinary_backup_summary,
                 reconciliation_ledger_path=reconciliation_ledger_path,
                 command_journal=command_journal,
-                projection_room_id=projection_room_id,
                 storage_guard=storage_guard,
                 allow_create=allow_create,
             )
@@ -2286,14 +2285,12 @@ class Collaboration:
         ordinary_backup_summary: str | None = None,
         reconciliation_ledger_path: str | Path | None = None,
         command_journal: CommandJournal | None = None,
-        projection_room_id: str | None = None,
         storage_guard: StorageGuard | None = None,
         allow_create: bool | None = None,
     ):
         if command_journal is not None and reconciliation_ledger_path is not None:
             raise JournalError("Journal cannot cover an out-of-band ledger")
         self._journal = command_journal
-        self._projection_room_id = projection_room_id
         if (task_stall_after is None) != (task_reminder_interval is None):
             raise ValueError(
                 "task_stall_after and task_reminder_interval are both required"
@@ -2376,9 +2373,7 @@ class Collaboration:
         self._login_checks: deque[_LoginCheck] = deque()
         self._login_checks_lock = Lock()
         self._password_checks = BoundedSemaphore(4)
-        self._unknown_password_digest = (
-            _PASSWORD_HASHER.hash(token_bytes(32)) if self._fold_db is None else ""
-        )
+        self._unknown_password_digest = _PASSWORD_HASHER.hash(token_bytes(32))
         self._metrics_lock = Lock()
         self._sqlite_busy_errors_total = 0
         self._transactions_total = 0
@@ -2391,63 +2386,55 @@ class Collaboration:
         self._maintenance_observations = ObservationSource(
             "collaboration", _OBSERVATION_FIELDS, clock=monotonic, timestamp=self._now
         )
-        if self._fold_db is not None:
-            db = self._fold_db
-            self._configure(db)
-            self._command_transaction.set(_CommandTransaction(db, set()))
-            if db.execute("PRAGMA user_version").fetchone()[0] == 19:
-                self._room_changes_ready = True
-                return
-        else:
-            if (
-                self._storage is not None
-                and not self._storage_created
-                and self._db_path.exists()
-                and self._db_path.stat().st_size == 0
-            ):
-                raise CollaborationError("private_path_database_uninitialized")
-            if (
-                self._storage is not None
-                and self._db_path.exists()
-                and self._db_path.stat().st_size
-            ):
-                self._verify_storage()
-                try:
-                    with closing(
-                        sqlite3.connect(
-                            f"{self._db_path.as_uri()}?mode=ro", uri=True
+        if (
+            self._storage is not None
+            and not self._storage_created
+            and self._db_path.exists()
+            and self._db_path.stat().st_size == 0
+        ):
+            raise CollaborationError("private_path_database_uninitialized")
+        if (
+            self._storage is not None
+            and self._db_path.exists()
+            and self._db_path.stat().st_size
+        ):
+            self._verify_storage()
+            try:
+                with closing(
+                    sqlite3.connect(
+                        f"{self._db_path.as_uri()}?mode=ro", uri=True
+                    )
+                ) as check:
+                    self._verify_storage()
+                    names = {
+                        row[0]
+                        for row in check.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
                         )
-                    ) as check:
-                        self._verify_storage()
-                        names = {
-                            row[0]
-                            for row in check.execute(
-                                "SELECT name FROM sqlite_master WHERE type='table'"
-                            )
-                        }
-                except sqlite3.Error as exc:
-                    if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
-                        sqlite3.SQLITE_BUSY,
-                        sqlite3.SQLITE_LOCKED,
-                    ):
-                        raise CollaborationError("private_path_database_busy") from None
-                    raise CollaborationError(
-                        "private_path_database_unreadable"
-                    ) from None
-                self._verify_storage()
-                if not {"rooms", "members"} <= names:
-                    wal = Path(str(self._db_path) + "-wal")
-                    if wal.exists() and wal.stat().st_size:
-                        raise CollaborationError("database_uninitialized_with_wal")
-                    raise CollaborationError("private_path_database_uninitialized")
-            with suppress(FileExistsError):
-                os.close(
-                    os.open(self._db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                )
-            with closing(self._connect()) as connection:
-                if connection.execute("PRAGMA application_id").fetchone()[0] == _FOLD_MARKER:
-                    raise ValueError("Fold database cannot serve Native commands")
-                connection.execute("PRAGMA journal_mode = WAL")
+                    }
+            except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                ):
+                    raise CollaborationError("private_path_database_busy") from None
+                raise CollaborationError(
+                    "private_path_database_unreadable"
+                ) from None
+            self._verify_storage()
+            if not {"rooms", "members"} <= names:
+                wal = Path(str(self._db_path) + "-wal")
+                if wal.exists() and wal.stat().st_size:
+                    raise CollaborationError("database_uninitialized_with_wal")
+                raise CollaborationError("private_path_database_uninitialized")
+        with suppress(FileExistsError):
+            os.close(
+                os.open(self._db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            )
+        with closing(self._connect()) as connection:
+            if connection.execute("PRAGMA application_id").fetchone()[0] == _FOLD_MARKER:
+                raise ValueError("Fold database cannot serve Native commands")
+            connection.execute("PRAGMA journal_mode = WAL")
         self._room_changes_ready = False
         with self._transaction(write=True) as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -2478,11 +2465,10 @@ class Collaboration:
                     secret BLOB NOT NULL
                 )
             """)
-            if self._fold_db is None:
-                connection.execute(
-                    "INSERT OR IGNORE INTO room_command_secret VALUES (1, ?)",
-                    (token_bytes(32),),
-                )
+            connection.execute(
+                "INSERT OR IGNORE INTO room_command_secret VALUES (1, ?)",
+                (token_bytes(32),),
+            )
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS room_command_receipts (
                     server_generation TEXT NOT NULL,
@@ -2751,14 +2737,11 @@ class Collaboration:
                         "leadership_epoch": state["leadership_epoch"] + 1,
                     },
                 )
-            initialize_room_changes(
-                connection, self._db_path.stat() if self._fold_db is None else None, self._new_id
+            initialize_room_changes(connection, self._db_path.stat(), self._new_id)
+            connection.execute(
+                "DELETE FROM room_command_receipts WHERE server_generation <> ?",
+                (_server_generation(connection),),
             )
-            if self._fold_db is None:
-                connection.execute(
-                    "DELETE FROM room_command_receipts WHERE server_generation <> ?",
-                    (_server_generation(connection),),
-                )
             if self._journal is not None:
                 self._initialize_journal(connection, self._journal)
         self._room_changes_ready = True
@@ -3431,12 +3414,7 @@ class Collaboration:
             """
         )
 
-    def _ordered_live(self, member: str, now: int) -> bool | None:
-        # Native delegates to presence, reachability and liveness below.
-        return None
-
     def _configure(self, connection: sqlite3.Connection) -> None:
-        connection.create_function("teamup_ordered_live", 2, self._ordered_live)
         connection.row_factory = sqlite3.Row
         connection.create_function("teamup_now_us", 0, lambda: _utc_micros(self._now_datetime()))
         _register_expiry_clock(connection)
@@ -5897,9 +5875,6 @@ class Collaboration:
             self._check_room_command_preconditions(
                 connection, member_id, kind, room_id, room, parameters
             )
-            if (self._fold_db is not None and kind == "acknowledge_board" and room_id
-                    and self.read_board(actor, room_id)["version"] != parameters["version"]):
-                raise CollaborationError("conflict")
             return self._execute_room_command(actor, kind, room_id, parameters)
         finally:
             self._command_transaction.reset(context)
@@ -6090,14 +6065,6 @@ class Collaboration:
             "ordinary_backup_summary": self._ordinary_backup_summary,
             "policy_digest": digest,
         }
-
-    def require_public_rooms_only(self) -> None:
-        """Check a quiescent single-writer deployment before public-only startup."""
-        with self._transaction() as connection:
-            if connection.execute(
-                "SELECT 1 FROM rooms WHERE visibility = 'private' LIMIT 1"
-            ).fetchone():
-                raise CollaborationError("private_transport_unavailable")
 
     def private_retention_policy(self, token: str) -> dict:
         with self._transaction() as connection:
@@ -7860,8 +7827,6 @@ class Collaboration:
                         actor_member_id = mid
                         break
             if actor_member_id is None:
-                raise CollaborationError("forbidden")
-            if room_id == self._projection_room_id:
                 raise CollaborationError("forbidden")
             if room["policy_revision"] != policy_revision or room["visibility"] == visibility:
                 raise CollaborationError("conflict")
@@ -10257,10 +10222,6 @@ class Collaboration:
                 payload = entry.payload
                 if entry.kind == "private_room_closed":
                     rid = payload["room_id"]
-                    if self._projection_room_id is not None and rid == self._projection_room_id:
-                        raise ReconciliationLedgerError(
-                            "A private closure conflicts with the public projection pin"
-                        )
                     room = connection.execute(
                         "SELECT room_id, visibility, archived_at, production_expires_us, purged_at FROM rooms WHERE room_id = ?",
                         (rid,),
@@ -11175,23 +11136,6 @@ class Collaboration:
                     (watermark, dm_id),
                 )
             return len(due), more_due
-
-    def next_public_projection(self, token: str, room_id: str, after: int) -> dict | None:
-        """One authorized outbound row, omitting all control text and private identifiers."""
-        with self._transaction() as connection:
-            membership = _authorized_membership(connection, token, room_id, active=True)
-            if membership["visibility"] != "public":
-                raise CollaborationError("forbidden")
-            cursor = max(after, membership["joined_after"])
-            boundary = membership["expired_through_message_id"]
-            if boundary is not None and cursor < boundary:
-                raise CollaborationError("history_gap")
-            rows = _room_transcript(connection, room_id, after=cursor, limit=1)
-            if not rows:
-                return None
-            row = rows[0]
-            control = row["system_line"] is not None or _is_assignment_message(connection, row)
-            return {"message_id": row["message_id"], "text": None if control else row["text"]}
 
     def history(
         self,
@@ -12752,168 +12696,3 @@ class Collaboration:
                 listener()
             except Exception:
                 _LOGGER.exception("An inbox subscription listener failed")
-
-
-_FOLD_MARKER = 0x54464C31  # TFL1: a derived database, never a Native authority.
-
-
-class _FoldCore(Collaboration):
-    def _ordered_live(self, member: str, now: int) -> bool:
-        last = self.activity.get(member)
-        return last is not None and last > now - _HEARTBEAT_MICROS
-
-    def __init__(self, db: sqlite3.Connection, scope: tuple[str, str, str]):
-        self._fold_db = db
-        self.activity: Mapping[str, int] = {}
-        self.micros = 0
-        self.namespace = uuid5(NAMESPACE_URL, json.dumps(scope))
-        super().__init__(
-            ".", {}, clock=lambda: _EPOCH + timedelta(microseconds=self.micros),
-            id_factory=lambda purpose: uuid5(self.namespace, purpose),
-        )
-
-
-class _FoldProjection:
-    """Transaction-bound domain projection for the Client history driver only."""
-
-    def __init__(self, db: sqlite3.Connection, scope: tuple[str, str, str]):
-        if not db.in_transaction or not db.execute("PRAGMA foreign_keys").fetchone()[0]:
-            raise ValueError("Fold requires an active transaction with foreign keys")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        marker = db.execute("PRAGMA application_id").fetchone()[0]
-        if not marker and not version and not db.execute("SELECT 1 FROM sqlite_master").fetchone():
-            db.execute(f"PRAGMA application_id = {_FOLD_MARKER}")
-            db.execute("CREATE TABLE fold_origin(scope TEXT PRIMARY KEY)")
-            db.execute("INSERT INTO fold_origin VALUES (?)", (json.dumps(scope),))
-        elif (marker != _FOLD_MARKER or version != 19
-              or not db.execute("SELECT 1 FROM fold_origin WHERE scope=?", (json.dumps(scope),)).fetchone()):
-            raise ValueError("Not a compatible fold database")
-        self._db = db
-        self._scope = scope
-        self._core = _FoldCore(db, scope)
-
-    def _principal(self, member: str, account: str | None) -> None:
-        # A named invite can precede the invitee. Only the derived UUID can
-        # claim that placeholder. Neither record has a usable login credential.
-        if account is not None:
-            self._db.execute(
-                "INSERT OR IGNORE INTO accounts(owner_id, username, password_digest) VALUES(?, ?, '')",
-                (account, account),
-            )
-            self._db.execute(
-                "UPDATE members SET owner_id=? WHERE member_id=? AND owner_id=''", (account, member)
-            )
-        self._db.execute(
-            """INSERT OR IGNORE INTO members(
-                member_id, owner_id, harness_instance_id, session_key,
-                role_description, token_digest, description
-            ) VALUES(?, ?, 'fold', ?, 'fold', ?, '')""",
-            (member, account or "", member, b"fold:" + member.encode()),
-        )
-        if account is not None and self._db.execute(
-            "SELECT owner_id FROM members WHERE member_id=?", (member,)
-        ).fetchone()[0] != account:
-            raise CollaborationError("forbidden")
-
-    def roster(self) -> dict[str, str]:
-        return dict(self._db.execute(
-            "SELECT member_id, owner_id FROM room_members JOIN members USING(member_id)"
-        ))
-
-    def view_board(self, room: str, member: str) -> dict:
-        """Console projection only. Viewing does not satisfy a member read."""
-        record = _room_member(self._db, room, member)
-        return {
-            "name": record["name"],
-            "membership_id": record["membership_id"],
-            "acknowledged": record["acked_board_version"],
-            "board": self._core._view_board_projection(self._db, room, member, record),
-        }
-
-    def command_context(self, room: str, member: str) -> dict:
-        """Read public command preconditions without mutating the replicated board."""
-        db = self._db
-        if not db.in_transaction:
-            raise ValueError("Missing fold transaction")
-        revision = _membership_revision(db, room, member)
-        if member not in self.roster():
-            return {"membership_revision": revision}
-        board = _room_member(db, room, member)
-        leader = _room_leader(db, room)
-        return {
-            "membership_revision": revision,
-            "membership_id": board["membership_id"],
-            "current_board_version": board["version"],
-            "leadership_epoch": leader["leadership_epoch"] if leader else None,
-            "board": {key: board[key] for key in ("version", "rules", "protocol")},
-        }
-
-    def _share(
-        self, command: _CommandTransaction, member: str, account: str, op_id: str,
-        room: str, kind: str, args: dict, claimant: str | None,
-    ) -> dict:
-        core, db = self._core, self._db
-        actor = _member_by_id(db, member)
-        if kind == "revoke_share":
-            return core.revoke_room_share(actor, room, args["share_id"])
-        if kind == "create_share":
-            core._share_issuer(db, actor, room)
-            digest = bytes.fromhex(args["token_hash"])
-            if db.execute("SELECT 1 FROM room_shares WHERE token_digest=?", (digest,)).fetchone():
-                raise CollaborationError("conflict")
-            share_id = core._share_identifier()
-            expires = core.micros + _INVITATION_TTL_MICROS
-            core._insert_share(
-                db, share_id, room, member, op_id, args.get("restricted_account"), digest, expires
-            )
-            return {"share_id": share_id}
-        row = db.execute(
-            """SELECT s.token_digest FROM room_shares s JOIN members m ON m.member_id=s.issuer
-               WHERE s.share_id=? AND s.room_id=? AND m.owner_id=? AND s.claimed_by IS NULL""",
-            (args["share_id"], room, account),
-        ).fetchone()
-        if row is None or claimant is None or account not in self.roster().values():
-            raise CollaborationError("forbidden")
-        self._principal(claimant, args["redeemer_account"])
-        redeemer = db.execute("SELECT * FROM members WHERE member_id=?", (claimant,)).fetchone()
-        return core._claim_share(db, room, redeemer, row[0], command.recipients)
-
-    def apply_folded_command(
-        self, *, member: str, account: str, op_id: str, kind: str, room: str | None,
-        parameters: dict, micros: int, activity: Mapping[str, int], claimant: str | None = None,
-    ) -> tuple[dict, list[str]]:
-        """Run one validated row under its authenticated actor, never a bearer."""
-        db, core = self._db, self._core
-        if not db.in_transaction or not account:
-            raise ValueError("Missing fold transaction or sender")
-        core.namespace = uuid5(NAMESPACE_URL, json.dumps([*self._scope, account, member, op_id]))
-        core.micros = micros
-        core._id_counts.clear()
-        core.activity = activity
-        command = _CommandTransaction(db, set())
-        db.execute("SAVEPOINT apply_row")
-        try:
-            begin_room_change_group(db, core._new_id)
-            self._principal(member, account)
-            if kind == "invite":
-                self._principal(parameters["member_id"], None)
-            if kind in {"create_share", "revoke_share", "redeem_share"}:
-                if room is None:
-                    raise CollaborationError("not_found")
-                result = self._share(command, member, account, op_id, room, kind, parameters, claimant)
-            else:
-                result = core._dispatch_as_member(command, member, kind, room, parameters)
-            if kind in {"remove_member", "leave_room", "handoff_leadership"}:
-                db.execute("""
-                    UPDATE room_shares SET revoked=1 WHERE claimed_by IS NULL
-                    AND issuer IN (SELECT member_id FROM members WHERE owner_id NOT IN (
-                        SELECT owner_id FROM room_members JOIN members USING(member_id)
-                    ))
-                """)
-            end_room_change_group(db)
-            return result, sorted(command.recipients)
-        except BaseException:
-            db.execute("ROLLBACK TO apply_row")
-            raise
-        finally:
-            db.execute("RELEASE apply_row")

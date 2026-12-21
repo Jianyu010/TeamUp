@@ -48,8 +48,6 @@ def imports(path, package_root):
 def allowed_core_import(package, path, imported):
     if package == "teamup_client":
         relative = path.relative_to(PACKAGES[package])
-        if imported in {"teamup_core.FoldProjection", "teamup_core.envelope"}:
-            return relative == Path("fold.py")
         return "providers" not in relative.parts and imported in {
             "teamup_core.Collaboration", "teamup_core.CollaborationError",
             "teamup_core.LivenessPolicy", "teamup_core.Presence", "teamup_core.JournalError",
@@ -272,12 +270,11 @@ def test_group_only_providers_never_reach_the_coordinator():
     """
     directory = PACKAGES["teamup_client"]
     provider_side = {
-        Path("_room_backend.py"), Path("_external.py"), Path("chat.py"),
         Path("communication.py"),
         # Every provider module is covered by default, including a new one.
         *(item.relative_to(directory) for item in sorted((directory / "providers").glob("*.py"))),
     }
-    pure_console_helpers = {"installed_client_version", "transcript_page"}
+    pure_console_helpers = {"installed_client_version"}
     constructed = set()
     for path in directory.rglob("*.py"):
         relative = path.relative_to(directory)
@@ -425,26 +422,11 @@ def test_client_and_mcp_spawns_pass_an_explicit_environment():
                 offenders.append(f"{where}: {name}(env=env) from a helper defaulting to None")
     assert not offenders, "pass minimal_env() or an explicit environment:\n" + "\n".join(offenders)
 
-def test_fold_dispatch_is_client_history_only():
-    import sqlite3
 
-    from teamup_core import Collaboration, FoldProjection
-
-    assert not hasattr(Collaboration, "apply_folded_command")
+def test_production_code_names_no_retired_chat_backend():
+    """The Slack and Feishu backends live only on the archive branch (#559)."""
     for package, root in PACKAGES.items():
-        if package == "teamup_core":
-            continue
-        for path in root.rglob("*.py"):
-            if path != PACKAGES["teamup_client"] / "fold.py":
-                source = path.read_text(encoding="utf-8")
-                assert "apply_folded_command" not in source and "FoldProjection" not in source, path
-
-    from contextlib import closing
-
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.execute("PRAGMA foreign_keys = ON")
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE members(member_id TEXT PRIMARY KEY)")
-        db.execute("PRAGMA user_version = 19")
-        with pytest.raises(ValueError, match="compatible fold database"):
-            FoldProjection(db, ("provider", "tenant", "room"))
+        for path in sorted(root.rglob("*.py")):
+            text = f"{path.relative_to(root)}\n{path.read_text(encoding='utf-8')}".lower()
+            for name in ("slack", "feishu"):
+                assert name not in text, (package, str(path.relative_to(root)), name)
