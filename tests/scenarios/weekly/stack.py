@@ -263,12 +263,14 @@ class Developer:
         self.config_path.write_text(json.dumps(config))
 
     async def start_client(self) -> None:
-        from tests.integration.test_loop import client_is_ready
+        from tests.integration.test_loop import client_is_ready, endpoint_snapshot
 
+        previous = endpoint_snapshot(self.socket_path) if sys.platform == "win32" else None
         child = self.client.start()
+        child.previous_endpoint = previous
         try:
             await wait_until(
-                lambda: client_is_ready(self.socket_path),
+                lambda: client_is_ready(self.socket_path, child),
                 f"{self.name} client socket",
                 child=child,
             )
