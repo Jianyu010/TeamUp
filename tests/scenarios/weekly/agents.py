@@ -13,7 +13,7 @@ import signal
 import sys
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -280,7 +280,7 @@ class OpencodeAgent:
         command.append(prompt)
         # A detached harness helper can inherit both output descriptors. Files let
         # us snapshot completed events without waiting for every writer to exit.
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        with turn_output(self.base) as (stdout, stderr, stdout_path, stderr_path):
             process = await asyncio.create_subprocess_exec(
                 *command,
                 cwd=self.base / "work",
@@ -293,14 +293,14 @@ class OpencodeAgent:
             try:
                 await asyncio.wait_for(process.wait(), self.options["turn_timeout"])
             except (TimeoutError, asyncio.CancelledError) as stop:
-                with_group(process, signal.SIGKILL)
+                with_group(process, getattr(signal, "SIGKILL", signal.SIGTERM))
                 with suppress(TimeoutError):
                     await asyncio.wait_for(process.wait(), timeout=2)
                 if isinstance(stop, asyncio.CancelledError):
                     raise
                 turn.error = f"turn exceeded {self.options['turn_timeout']}s"
-            out = snapshot_output(stdout)
-            err = snapshot_output(stderr)
+            out = snapshot_output(stdout, stdout_path)
+            err = snapshot_output(stderr, stderr_path)
         turn.ended = time.time()
         parse_events(turn, out.decode(errors="replace"))
         if not turn.error and process.returncode:
@@ -313,14 +313,41 @@ class OpencodeAgent:
         return turn
 
 
-def snapshot_output(stream) -> bytes:
+@contextmanager
+def turn_output(base):
+    """Yield stdout/stderr handles and optional paths for the turn output."""
+    if sys.platform == "win32":
+        directory = Path(base)
+        directory.mkdir(parents=True, exist_ok=True)
+        token = f"turn-{time.time_ns()}"
+        stdout_path = directory / f"{token}.out"
+        stderr_path = directory / f"{token}.err"
+        try:
+            with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
+                yield stdout, stderr, stdout_path, stderr_path
+        finally:
+            with suppress(OSError):
+                stdout_path.unlink()
+            with suppress(OSError):
+                stderr_path.unlink()
+    else:
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            yield stdout, stderr, None, None
+
+
+def snapshot_output(stream, path=None) -> bytes:
+    if path is not None:
+        return path.read_bytes()
     fd = stream.fileno()
     return os.pread(fd, os.fstat(fd).st_size, 0)
 
 
 def with_group(process, sig) -> None:
     try:
-        os.killpg(process.pid, sig)
+        if sys.platform == "win32":
+            process.kill()
+        else:
+            os.killpg(process.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
 

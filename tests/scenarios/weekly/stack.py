@@ -13,7 +13,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -264,10 +263,16 @@ class Developer:
         self.config_path.write_text(json.dumps(config))
 
     async def start_client(self) -> None:
+        from tests.integration.test_loop import client_is_ready, endpoint_snapshot
+
+        previous = endpoint_snapshot(self.socket_path) if sys.platform == "win32" else None
         child = self.client.start()
+        child.previous_endpoint = previous
         try:
             await wait_until(
-                self.socket_path.is_socket, f"{self.name} client socket", child=child
+                lambda: client_is_ready(self.socket_path, child),
+                f"{self.name} client socket",
+                child=child,
             )
             await self.hold_attachment()
         except BaseException:
@@ -428,12 +433,11 @@ class Stack:
     ):
         self.accounts = accounts
         self.static_accounts = static_accounts
-        self.root = Path(
-            tempfile.mkdtemp(
-                prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
-            )
-        )
-        self.root.chmod(0o700)
+        from tests.scenarios._stack import scenario_temp_dir
+
+        self.root = scenario_temp_dir("tuw-")
+        if sys.platform != "win32":
+            self.root.chmod(0o700)
         self.port = available_port()
         self.developers = {
             name: Developer(self.root, name, self.port) for name in names
