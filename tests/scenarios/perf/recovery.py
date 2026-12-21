@@ -245,9 +245,8 @@ def _run_cli(script, *args, timeout=35):
 
 
 def _capture_and_receive(source, scratch, receiver):
-    from scripts.ops import pull_backup
-
     """Exercise receiver publication using the production capture process as transport."""
+    from scripts.ops import pull_backup
     host, label = "teamup-recovery-drill", "synthetic"
     options = ["--root", str(receiver), "--source", label]
     ssh_config = scratch / "unused-ssh-config"

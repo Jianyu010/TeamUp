@@ -13,7 +13,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -432,25 +431,11 @@ class Stack:
     ):
         self.accounts = accounts
         self.static_accounts = static_accounts
-        if sys.platform == "win32":
-            from tests.integration.test_loop import private_data_dir
+        from tests.scenarios._stack import scenario_temp_dir
 
-            configured = os.environ.get("TEAMUP_SCENARIO_TMPDIR")
-            if configured:
-                self._cleanup_parent = None
-                self.root = private_data_dir(
-                    Path(configured), f"tuw-{secrets.token_hex(6)}"
-                )
-            else:
-                self._cleanup_parent = Path(tempfile.mkdtemp(prefix="tuw-"))
-                self.root = private_data_dir(self._cleanup_parent)
-        else:
-            self._cleanup_parent = None
-            self.root = Path(
-                tempfile.mkdtemp(
-                    prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
-                )
-            )
+        self._cleanup_parent = None
+        self.root = scenario_temp_dir("tuw-")
+        if sys.platform != "win32":
             self.root.chmod(0o700)
         self.port = available_port()
         self.developers = {
