@@ -264,10 +264,14 @@ class Developer:
         self.config_path.write_text(json.dumps(config))
 
     async def start_client(self) -> None:
+        from tests.integration.test_loop import client_is_ready
+
         child = self.client.start()
         try:
             await wait_until(
-                self.socket_path.is_socket, f"{self.name} client socket", child=child
+                lambda: client_is_ready(self.socket_path, child),
+                f"{self.name} client socket",
+                child=child,
             )
             await self.hold_attachment()
         except BaseException:

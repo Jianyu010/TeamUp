@@ -317,7 +317,7 @@ class OpencodeAgent:
 def turn_output(base):
     """Yield stdout/stderr handles and optional paths for the turn output."""
     if sys.platform == "win32":
-        directory = Path(base) / "work"
+        directory = Path(base)
         directory.mkdir(parents=True, exist_ok=True)
         token = f"turn-{time.time_ns()}"
         stdout_path = directory / f"{token}.out"
@@ -326,7 +326,10 @@ def turn_output(base):
             try:
                 yield stdout, stderr, stdout_path, stderr_path
             finally:
-                pass
+                with suppress(OSError):
+                    stdout_path.unlink()
+                with suppress(OSError):
+                    stderr_path.unlink()
     else:
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             yield stdout, stderr, None, None
