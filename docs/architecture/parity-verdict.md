@@ -1,6 +1,6 @@
 # Collaboration parity verdict (draft)
 
-**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** A parity claim requires a passing release CI job invoking the runner with `--release`. That CI condition is now met: the push run for `74b4fe16` ran `run_matrix.py --release` in its Contract job on Linux, 128 passed, successful at about 13:37Z on 2026-12-20 (run 50631467092, job 156231176859). That run is Linux, single-host and simulated, so this document makes no parity claim for live use, multiple machines or Windows. Evidence through msg-65077. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
+**Status: draft (follow-up to the first verdict, merged as `62ee94d7`).** A parity claim requires a passing release CI job invoking the runner with `--release`. That CI condition is now met: the push run for `74b4fe16` ran `run_matrix.py --release` in its Contract job on Linux, 128 passed, successful at about 13:37Z on 2026-12-20 (run 50631467092, job 156231176859). That run is Linux, single-host and simulated, so this document makes no parity claim for live use, multiple machines or Windows. Evidence through msg-65108. This document records, for every capability, backend and OS, whether parity is reached and on what evidence. It does not claim parity where the evidence is simulated. The [parity target](collaboration-parity-v1.md) and the [parity evidence](parity-evidence.md) documents remain the contracts; this page is the verdict over today's evidence.
 
 Sources: the TeamUp Backend Design room from msg-62736 to msg-65108, and `docs/architecture/parity-evidence.md`. Main SHAs are per row.
 
@@ -17,7 +17,7 @@ Sources: the TeamUp Backend Design room from msg-62736 to msg-65108, and `docs/a
 
 ## Matrix
 
-For the release-gate cells, the macOS isolated run at `74b4fe16` (`run_matrix.py --release`, 128 passed) supersedes the `3c70e199` rows below; it is simulated and single-host.
+Historical rows and current evidence: a row whose Revision names `3c70e199` is a historical measurement at that head and is not re-run per capability. The macOS isolated run at `74b4fe16` (`run_matrix.py --release`, 128 passed, simulated and single-host) supersedes only the aggregate macOS release-gate result measured at `3c70e199`. It does not supersede the per-capability `3c70e199` rows below, and it does not supersede the `CI/Linux` row measured at `3c70e199`, which is a CI result.
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -227,7 +227,18 @@ Stock `run_matrix.py --release` on Windows 26300 x64, Python 3.15.2, at main `74
 | --- | --- | --- | --- |
 | transport | pass | pass | pass |
 | faults | pass | pass | pass |
-| ordering | pass | pass | pass, `order none` |
+| ordering | pass (supporting cells; the adapter declares `order none`, so n/a by declaration) | pass | pass, `order none` |
+| reordered_history | pass | pass | pass |
+| board_cas | 2 pass | 2 pass | 2 pass |
+| task_serialization | pass | pass | pass |
+| secure_private | pass | pass | pass |
+| private_denied | pass | pass | pass |
+| identity_and_replay | 2 pass | pass | pass |
+| migration | 2 fail | pass | pass |
+| crash_recovery | 2 pass | pass | pass |
+| wake_and_invitations | 2 fail | 2 fail | 2 fail |
+
+The Native ordering cells are supporting tests for the Native adapter, which declares `order none`; they are n/a by declaration (named gap 1), not an ordering parity pass.
 | reordered_history | pass | pass | pass |
 | board_cas | 2 pass | 2 pass | 2 pass |
 | task_serialization | pass | pass | pass |
@@ -259,7 +270,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 1. **Native ordering** has cells at main `8cdf260b` (#470, issue #459): `native-late_row`, `native-duplicate_reference` and `native-reordered_history`. The adapter declares `order none`, so the rows are `n/a` by declaration; this is ordering coverage, not a parity claim (msg-63752).
 2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged, and #448 closes the Native send-outcome gap at `8302bc97` (msg-63044, msg-63046, msg-63055); the afc9791f-only limitation is retired.
 3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067). #468 merged at `37935ed7` with the end-to-end version (`teamup-client serve` and `ipc.call`, 4/4 on Windows and macOS, msg-63522, msg-63535). Gap 3 is closed for Native single-host simulated reply loss only; no live or multi-host claim (msg-63560).
-4. **Closed for the simulated release gate at `74b4fe16`.** The negative board CAS case ran on Windows, 6/6 with 0 skipped, in the #94 run (msg-65076); it was macOS-only while Windows lacked AF_UNIX (msg-62860, msg-62864, msg-62899).
+4. **Closed for the simulated release gate at `74b4fe16`.** The negative board CAS case ran on Windows, 6/6 with 0 skipped, in the #94 run (msg-65076); it was macOS-only while the test needed AF_UNIX (msg-62860, msg-62864, msg-62899).
 5. **Native Windows lacks the human-account Console routes**; the sessionless human-account, `/api/access` and `/api/room-previews` routes are recorded as known differences in PR #452 (issue #450, msg-62810, msg-62899).
 6. **DSH bridge session validation is external**: the bridge detects an unserved session by matching controller error text, with no typed signal yet, and the plugin can only map a controller `not_found` to 404. A wake can also reach a session that is not bound; #432 classifies that as an authorization defect and it is in scope as a bug fix (#48, msg-62808, msg-62879, msg-62947, msg-62745, msg-62790, msg-62845).
 7. **No live cross-host, bystander or wake evidence exists** on any backend or OS, and no real provider account or sandbox participates in the gate (msg-62899, msg-62901, parity-evidence.md).
