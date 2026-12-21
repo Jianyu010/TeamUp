@@ -21,7 +21,7 @@ defaults:
 
 jobs:
   server:
-    name: Windows · Server
+    name: 3 · Windows UT · Server
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -36,10 +36,12 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run server tests
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           mkdir -p results
-          uv run --no-sync pytest -q -rs --junitxml=results/server.xml -p no:cacheprovider tests/server 2>&1 | tee results/server.log
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/server.xml -p no:cacheprovider tests/server 2>&1 | tee results/server.log
       - name: Keep server results
         if: always()
         uses: actions/upload-artifact@v4
@@ -50,7 +52,7 @@ jobs:
           if-no-files-found: warn
 
   client:
-    name: Windows · Client
+    name: 3 · Windows UT · Client
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -65,10 +67,12 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run client tests
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           mkdir -p results
-          uv run --no-sync pytest -q -rs --junitxml=results/client.xml -p no:cacheprovider tests/client/shared 2>&1 | tee results/client.log
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/client.xml -p no:cacheprovider tests/client/shared 2>&1 | tee results/client.log
       - name: Keep client results
         if: always()
         uses: actions/upload-artifact@v4
@@ -78,8 +82,70 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-  contract:
-    name: Windows · Contract
+  unit:
+    name: 3 · Windows UT
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run CI unit tests
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/unit.xml -p no:cacheprovider tests/scripts/ci 2>&1 | tee results/unit.log
+      - name: Keep unit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unit-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
+  integration:
+    name: 3 · Windows ST
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run integration and MCP tests
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/integration.xml -p no:cacheprovider tests/integration tests/plugin/mcp 2>&1 | tee results/integration.log
+      - name: Keep integration results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-integration-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
+  system:
+    name: 3 · Windows ST · 跨组件
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -93,11 +159,47 @@ jobs:
         run: python -m pip install uv==0.11.14
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
-      - name: Run contract tests
+      - name: Run cross-component system tests
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           mkdir -p results
-          uv run --no-sync pytest -q -rs --junitxml=results/contract.xml -p no:cacheprovider tests/contract 2>&1 | tee results/contract.log
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/system.xml -p no:cacheprovider tests/system 2>&1 | tee results/system.log
+      - name: Keep system results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-system-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
+  contract:
+    name: 3 · Windows Contract
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run contract tests and the release matrix
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          mkdir -p results
+          status=0
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/contract.xml -p no:cacheprovider tests/contract 2>&1 | tee results/contract.log || status=1
+          uv run --no-sync python tests/contract/backend_parity/run_matrix.py --release 2>&1 | tee results/matrix.log || status=1
+          exit "$status"
       - name: Keep contract results
         if: always()
         uses: actions/upload-artifact@v4
@@ -107,8 +209,39 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+  install:
+    name: 3 · Windows Install
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run install tests
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync pytest -q -rfEs -o faulthandler_timeout=300 \
+            --junitxml=results/install.xml -p no:cacheprovider tests/install 2>&1 | tee results/install.log
+      - name: Keep install results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-install-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
   javascript:
-    name: Windows · JavaScript
+    name: 3 · Windows JavaScript
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -119,9 +252,19 @@ jobs:
         with:
           node-version: '22.12.0'
       - name: Run the focused JavaScript tests
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           mkdir -p results
+          for directory in \
+            tests/client/shared/desktop \
+            tests/client/shared/src/teamup_client/console \
+            tests/client/shared/harnesses \
+            tests/client/windows/native-desktop; do
+            test -d "$directory" || { echo "missing test directory: $directory" >&2; exit 1; }
+          done
+          test -f tests/client/windows-wsl/desktop/console-protocol.test.cjs \
+            || { echo "missing WSL console-protocol test" >&2; exit 1; }
           mapfile -t files < <(
             find \
               tests/client/shared/desktop \
@@ -131,7 +274,10 @@ jobs:
               -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \)
             printf '%s\n' tests/client/windows-wsl/desktop/console-protocol.test.cjs
           )
+          test "${#files[@]}" -gt 0 || { echo "no JavaScript tests found" >&2; exit 1; }
           node --test \
+            --test-reporter=spec \
+            --test-reporter-destination=stdout \
             --test-reporter=junit \
             --test-reporter-destination=results/javascript.xml \
             "${files[@]}" 2>&1 | tee results/javascript.log
