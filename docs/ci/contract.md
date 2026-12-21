@@ -250,6 +250,19 @@ Run load and recovery checks on disposable loopback Servers and synthetic data. 
 - Label values must be scalars. The dashboard distinguishes series by `name` and `labels` together. Round numeric values to one decimal place.
 - The workflow supplies `sha`, `version`, and `host` through `TEAMUP_SHA`, `TEAMUP_VERSION`, and `TEAMUP_HOST` respectively. Write `null` for any missing values.
 
+### Platforms
+
+A scenario or metric may carry `"platform": "linux"` or `"platform": "windows"`. A missing value means Linux, so every existing record stays valid and the schema stays 1. A result is identified by platform and `id` together, so Linux and Windows may report the same ID. Writers do not emit `platform` for Linux, which keeps Linux output unchanged. The nightly validator rejects any other value, and rejects a row whose platform differs from the lane it came from.
+
+The judge stamps the platform, not the Windows runner. `scripts/ci/nightly.py` and `results.py merge` read the Windows artifact as data and set `"platform": "windows"` on every row from it, whatever the file says. The lane that produced a file decides its platform. A Windows artifact whose rows lack the field therefore cannot be counted as Linux, and a runner that forgets to stamp cannot hide a gap.
+
+Windows must cover what Linux covers. Every ID with a result other than `skip` in the Linux lane needs a result other than `skip` from Windows. A missing or skipped Windows result is an `error` entry that names Windows and lists the IDs. `windows_exclusions` in `.github/ci/policy.json` has one object per suite, such as `{"nightly": {"NS-05": "reason"}, "weekly": {}}`, mapping an ID to the reason Windows does not run it. An exclusion applies to its own suite only: a nightly exclusion has no effect on the weekly. An entry with an empty reason, or for an ID the Linux base lane did not report, is an `error` entry. An excluded scenario that runs on Windows and fails is still red. One that passes prints a `::warning::` so an outdated exception gets removed, and is not red. A failed, cancelled, timed-out or missing Windows job, or an unreadable Windows artifact, is an `error` entry that names Windows. One shared function checks coverage for both suites.
+
+- Nightly: the check compares the Linux base lane (`nightly/summary.json`) with `nightly_windows/summary.json`. `NS-32` and the other deployment lanes never count, whether deployment testing is on or off.
+- Weekly: the check compares `perf.json` with the Windows performance file. It never applies to `agents.json`, so the real-agent scenarios (WE-01 to WE-11) are not required on Windows.
+
+The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Records with no platform show as Linux and keep their existing series.
+
 ## The `ci-data` branch
 
 The `scripts/ci/results.py publish` command writes to the branch through the GitHub Contents API, without using `git push`.
