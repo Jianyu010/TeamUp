@@ -194,7 +194,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | transport | 7 pass | 7 pass | 7 pass |
 | faults | 9 pass | 9 pass | 9 pass |
 | ordering | no nodes | 15 pass | n/a by declaration (10 supporting cells pass), `order none` |
-| reordered_history | no nodes | 1 pass | 1 pass |
+| reordered_history | no nodes | 1 pass | n/a by declaration (1 supporting cell passes), `order none` |
 | board_cas | 1 pass, 1 skip | 1 pass, 1 skip | 1 pass, 1 skip |
 | task_serialization | 2 pass | 2 pass | 2 pass |
 | secure_private | 2 pass | 2 pass | 2 pass |
@@ -204,7 +204,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | crash_recovery | 2 fail | 2 pass | 2 pass |
 | wake_and_invitations | 2 fail | 2 fail | 2 fail |
 
-The Feishu ordering cells at this head execute and pass, but the Feishu adapter declares `order none`, so they are n/a by declaration (named gap 10); the per-backend totals count them as executed nodes.
+The Feishu ordering cells at this head execute and pass, but the Feishu adapter declares `order none`, so they are n/a by declaration (named gap 10); the per-backend totals count them as executed nodes. The same applies to the Feishu `reordered_history` cell at this head: the historical count is preserved and the cell is a supporting outcome, not a capability verdict.
 
 - At `1e0c4f04` the board_cas negative node was skipped on Win32 for all three backends, so it was not counted as evidence and the gate put the cell in Invalid and Unverified. That skip was added in `3c7fb5f9` and removed in `f6fd6396`, and #488 is in main. In #94 at `74b4fe16` board_cas is 6/6 and the run has 0 skipped, so the cell is no longer skipped; the tie to #432 is historical.
 - task_serialization never entered `harness.listening()`.
@@ -231,8 +231,8 @@ Stock `run_matrix.py --release` on Windows 26300 x64, Python 3.15.2, at main `74
 | --- | --- | --- | --- |
 | transport | pass | pass | pass |
 | faults | pass | pass | pass |
-| ordering | pass (supporting cells; the adapter declares `order none`, so n/a by declaration) | pass | n/a by declaration (supporting cells pass), `order none` |
-| reordered_history | pass | pass | pass |
+| ordering | n/a by declaration (supporting cells pass), `order none` | pass | n/a by declaration (supporting cells pass), `order none` |
+| reordered_history | n/a by declaration (supporting cell passes), `order none` | pass | n/a by declaration (supporting cell passes), `order none` |
 | board_cas | 2 pass | 2 pass | 2 pass |
 | task_serialization | pass | pass | pass |
 | secure_private | pass | pass | pass |
@@ -242,7 +242,7 @@ Stock `run_matrix.py --release` on Windows 26300 x64, Python 3.15.2, at main `74
 | crash_recovery | 2 pass | pass | pass |
 | wake_and_invitations | 2 fail | 2 fail | 2 fail |
 
-The Native ordering cells are supporting tests for the Native adapter, which declares `order none`; they are n/a by declaration (named gap 1), not an ordering parity pass. The Feishu ordering cells are the same: the Feishu adapter declares `order none`, so they are n/a by declaration (named gap 10), and a passing fixture run is not an ordering claim. The per-backend totals count both as executed nodes.
+The Native ordering cells are supporting tests for the Native adapter, which declares `order none`; they are n/a by declaration (named gap 1), not an ordering parity pass. The Feishu ordering cells are the same: the Feishu adapter declares `order none`, so they are n/a by declaration (named gap 10), and a passing fixture run is not an ordering claim. The per-backend totals count both as executed nodes. The same applies to the `reordered_history` cells for Native and Feishu in this table: a passing cell there is an individual supporting test outcome, not an ordering capability verdict, and the capability verdict stays n/a by declaration.
 
 - msg-65076 itemizes board_cas (6/6, the entire suite including three negatives), the Native identity_and_replay and crash_recovery cells (now pass), Native migration (0/2), wake_and_invitations (0/6 across all backends) and the five additional ordering nodes. Cells marked `pass` without a count are not itemized per node in msg-65076: they pass because the run is 120 passed / 8 failed / 0 skipped and those eight failures are exactly the six wake_and_invitations and the two Native migration nodes (msg-65076, msg-65077). Per-backend pass counts are not itemized either; the 2-failures-per-backend split follows the 0/6 and 0/2 counts and the 2-node-per-cell layout recorded at `1e0c4f04`.
 - msg-65076 gives the failures by cell and count, not by node id; the node ids are the `test_release_wake_and_invitations.py` and `test_release_migration.py::...[native-migration]` nodes listed verbatim in the `1e0c4f04` list above.
