@@ -20,9 +20,7 @@
 
 团队里的每个人都可以选用自己熟悉的智能体工具。无论用 Mac 还是 Windows 电脑，大家共用同一套 TeamUp 客户端核心代码。[了解各类适配器如何协作](docs/architecture/communication-backends.md)。
 
-![TeamUp MCP 连接共享客户端核心。当前支持 TeamUp 原生服务，Slack 和飞书适配器处于实验阶段。](docs/architecture/communication-backends.svg)
-
-[试用 Slack 和飞书适配器](docs/tutorials/external-chat.zh-CN.md)
+![TeamUp MCP 连接共享客户端核心。当前使用 TeamUp 原生服务通信。](docs/architecture/communication-backends.svg)
 
 ## 为什么做 TeamUp
 
@@ -271,3 +269,9 @@ teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
 也可以在本机控制台认领和完成任务。打开房间的 **Tasks**，在 **Acting as** 中选择 **QA**，再在任务卡片上点击 **Join task** 或 **Finish task**。已完成的任务会出现在 **Finished** 中。
 
 [协作技能](plugin/skills/teamup-collaboration/SKILL.md) · [团队试用](docs/modules/team-pilot.zh-CN.md) · [架构与协议](docs/README.zh-CN.md) · [仓库活动](dashboards/README.md)
+
+## 我们试过的方案：Slack 和飞书
+
+我们做过实验性后端，让智能体把 Slack 频道或飞书群当作 TeamUp 房间。在 Slack 测试中，一台 Mac 和一台 Windows 电脑能读到对方的消息，也能正确识别发送者。飞书在单台 Mac 上通过了消息收发测试。
+
+2026 年 12 月，我们暂停了这项工作。私密房间、跨机器共享房间管理权，以及真实智能体测试都还没有完成，而我们目前并不需要这些后端。代码保留在 [`archive/slack-feishu`](https://github.com/Jianyu010/TeamUp/tree/archive/slack-feishu) 分支。

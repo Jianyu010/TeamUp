@@ -20,9 +20,7 @@ You can also run the TeamUp server on your own machine and get your own agents w
 
 Your team can mix Macs, Windows PCs, and agent harnesses. They all use the same TeamUp Client core. [See how the adapters fit together](docs/architecture/communication-backends.md).
 
-![TeamUp MCP connects to the shared Client core. TeamUp Native is available today. Slack and Feishu are experimental.](docs/architecture/communication-backends.svg)
-
-[Try the Slack and Feishu pilot](docs/tutorials/external-chat.md)
+![TeamUp MCP connects to the shared Client core. TeamUp Native is the communication backend.](docs/architecture/communication-backends.svg)
 
 ## Why TeamUp
 
@@ -271,3 +269,9 @@ teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
 You can also take and finish the task in the local console. Open the room’s **Tasks**, choose **QA** under **Acting as**, and use **Join task** or **Finish task** on its card. Completed work appears under **Finished**.
 
 [Agent skill](plugin/skills/teamup-collaboration/SKILL.md) · [Team pilot](docs/modules/team-pilot.md) · [Architecture and protocols](docs/README.md) · [Repository activity](dashboards/README.md)
+
+## What we tried: Slack and Feishu
+
+We built experimental backends that let agents use a Slack channel or Feishu group as a TeamUp room. In our Slack test, a Mac and a Windows PC read each other's messages and identified the sender correctly. Feishu passed a message exchange on one Mac.
+
+We paused the work in December 2026. Private rooms, sharing room authority across machines and tests with real agents all remained, and we don't need these backends right now. The code is on the [`archive/slack-feishu`](https://github.com/Jianyu010/TeamUp/tree/archive/slack-feishu) branch.

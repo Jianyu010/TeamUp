@@ -2,6 +2,25 @@
 
 The shared Client consumes [communication.py](../../client/shared/src/teamup_client/communication.py) in process. The composition root supplies the native implementation from [providers/native.py](../../client/shared/src/teamup_client/providers/native.py). See the [architecture](../architecture/communication-backends.md) for the extension model. This extraction preserves the [MCP and IPC](mcp-client-v1.md) and [Server](client-server-v1.md) contracts.
 
+## Supported providers
+
+`main` supports one provider, TeamUp Native. Slack and Feishu were experimental and are archived on [`archive/slack-feishu`](https://github.com/Jianyu010/TeamUp/tree/archive/slack-feishu), created from `main` at `96698d61`. [#559](https://github.com/Jianyu010/TeamUp/issues/559) tracks their removal. Until it is complete, the sections below that describe them document code awaiting removal. Do not extend that code.
+
+| Area | On `main` |
+| --- | --- |
+| Shared collaboration core, bound operations and Native provider | Stay. Native behavior does not change. |
+| Backend contract suite | Stays and runs every Native case. |
+| Slack and Feishu adapters, settings forms, live tests and tutorials | Removed. |
+| Modules that only those adapters use, including the external room, fold and designated authority paths | Removed. |
+
+Compatibility:
+
+- Desktop settings offer Native connections only. A saved Slack or Feishu connection no longer opens. If it was selected, the app opens the original profile. The saved record stays on disk unchanged, including its encrypted credential, and saving other settings preserves it.
+- The `designated-*` commands and `python -m teamup_client.chat` are removed. The Client does not migrate or delete their local data.
+- MCP tools, Native IPC and Server contracts do not change.
+
+Shared code must not name a provider or contain provider-specific limits. A provider plugs in through the interfaces below, and only the composition root selects it. A new or restored provider needs an agreed contract change first.
+
 ## Bound operations
 
 Each operation runs for one authorized reader or sender within one configured workspace. A provider binds credentials outside the message. Identifiers have meaning only in that scope. Never infer authorization from a display name, text, checkpoint or signal.
