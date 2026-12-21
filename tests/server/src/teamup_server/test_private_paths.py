@@ -1176,3 +1176,45 @@ def test_serve_refuses_missing_marker_without_a_traceback(tmp_path):
     assert "private_path_marker_missing" in result.stderr
     assert "Traceback" not in result.stderr
     assert not database.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_restore_conversion_keeps_retained_staging_note(tmp_path, monkeypatch):
+    import hashlib
+    from contextlib import contextmanager
+
+    from teamup_server import private_paths
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[4] / "scripts" / "ops")
+    )
+    import restore_backup
+
+    root = create_private_directory(tmp_path / "private")
+    source = root / "snapshot.sqlite3"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE t(x)")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    @contextmanager
+    def retained(parent):
+        staging = private_paths.create_private_directory(Path(parent) / "staging")
+        try:
+            yield staging
+        except BaseException as exc:
+            exc.add_note("private_path_staging_retained")
+            raise
+
+    def refuse(*_args, **_kwargs):
+        raise ValueError("private_path_identity_changed")
+
+    monkeypatch.setattr(private_paths, "private_tempdir", retained)
+    monkeypatch.setattr(restore_backup, "snapshot_database", refuse)
+    with pytest.raises(restore_backup.RestoreError) as failure:
+        restore_backup.restore_database(
+            source, root / "restored.sqlite3", digest, 5
+        )
+    assert str(failure.value) == "private_path_identity_changed"
+    assert getattr(failure.value, "__notes__", []) == [
+        "private_path_staging_retained"
+    ]

@@ -125,7 +125,11 @@ Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls
 back; no check after COMMIT may turn a committed write into an error. Sidecars
 are verified before open, and a newly created sidecar must inherit the private
-parent.
+parent. A sidecar that vanishes or is delete-pending is treated as absent. On a
+volume without POSIX delete semantics, a delete-pending sidecar can still exist
+under its name and make the open fail with access denied; that path fails
+storage closed. This fail-closed behavior is an accepted NTFS assumption, not a
+recovery guarantee.
 
 For Windows solo setup, `serve` and `accounts create` may initialize a missing
 database only under a verified private root. Other account commands,

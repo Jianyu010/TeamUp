@@ -216,3 +216,22 @@ def test_unconfirmed_publication_with_retained_staging_exits_4(
     assert captured.out == ""
     assert "Restore published unconfirmed" in captured.err
     assert "private staging retained and could not be removed" in captured.err
+
+
+def test_timeout_with_retained_staging_warns_without_paths(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    def fail(*_args, **_kwargs):
+        error = TimeoutError("SQLite backup timed out")
+        error.add_note("private_path_staging_retained")
+        raise error
+
+    monkeypatch.setattr(restore_backup, "restore_database", fail)
+    monkeypatch.setattr(sys, "argv", _restore_argv())
+    assert restore_backup.main() == 1
+    captured = capsys.readouterr()
+    assert "Restore failed" in captured.err
+    assert "private staging retained" in captured.err
+    assert "snapshot" not in captured.err
+    assert "destination" not in captured.err

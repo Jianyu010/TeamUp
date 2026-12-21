@@ -175,3 +175,19 @@ def test_published_unconfirmed_maps_to_exit_4(monkeypatch):
     monkeypatch.setattr(snapshot_sqlite, "snapshot_database", fail)
     monkeypatch.setattr(sys, "argv", ["snapshot_sqlite.py", "source", "destination"])
     assert snapshot_sqlite.main() == 4
+
+
+def test_timeout_with_retained_staging_warns_without_paths(monkeypatch, capsys):
+    def fail(*_args, **_kwargs):
+        error = TimeoutError("SQLite snapshot deadline exceeded")
+        error.add_note("private_path_staging_retained")
+        raise error
+
+    monkeypatch.setattr(snapshot_sqlite, "snapshot_database", fail)
+    monkeypatch.setattr(sys, "argv", ["snapshot_sqlite.py", "source", "destination"])
+    assert snapshot_sqlite.main() == 1
+    captured = capsys.readouterr()
+    assert "Snapshot failed" in captured.err
+    assert "Private staging was retained" in captured.err
+    assert "source" not in captured.err
+    assert "destination" not in captured.err

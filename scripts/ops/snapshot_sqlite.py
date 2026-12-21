@@ -13,10 +13,24 @@ from time import monotonic
 from uuid import uuid4
 
 DEFAULT_TIMEOUT_SECONDS = 60
+RETAINED_STAGING_NOTE = "private_path_staging_retained"
 
 
 class PublishedUnconfirmed(Exception):
     """The destination was published but cannot be re-verified."""
+
+
+def _copy_retained_note(source, target) -> None:
+    if RETAINED_STAGING_NOTE in getattr(source, "__notes__", []):
+        target.add_note(RETAINED_STAGING_NOTE)
+
+
+def _warn_retained(error) -> None:
+    if RETAINED_STAGING_NOTE in getattr(error, "__notes__", []):
+        print(
+            "Private staging was retained and could not be removed",
+            file=sys.stderr,
+        )
 
 
 def copy_database(source: Path, snapshot: Path, timeout_seconds: float) -> None:
@@ -143,7 +157,9 @@ def snapshot_database(
                 raise
             return
         except PrivatePathError as exc:
-            raise ValueError(exc.category) from None
+            error = ValueError(exc.category)
+            _copy_retained_note(exc, error)
+            raise error from None
         finally:
             if publish_file is not None:
                 publish_file.close()
@@ -208,9 +224,11 @@ def main() -> int:
             args.source, args.destination, timeout_seconds=args.timeout_seconds
         )
     except PublishedUnconfirmed as exc:
+        _warn_retained(exc)
         print(f"Snapshot published unconfirmed: {exc}", file=sys.stderr)
         return 4
     except (OSError, ValueError, sqlite3.Error) as exc:
+        _warn_retained(exc)
         print(f"Snapshot failed: {exc}", file=sys.stderr)
         return 1
     return 0

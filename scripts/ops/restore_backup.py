@@ -29,6 +29,24 @@ class PublishedStagingRetained(Exception):
 _RETAINED_WARNING = (
     "Restore published; private staging retained and could not be removed"
 )
+RETAINED_STAGING_NOTE = "private_path_staging_retained"
+
+
+def _copy_retained_note(source, target) -> None:
+    if RETAINED_STAGING_NOTE in getattr(source, "__notes__", []):
+        target.add_note(RETAINED_STAGING_NOTE)
+
+
+def _restore_error(message: str, source=None) -> RestoreError:
+    error = RestoreError(message)
+    if source is not None:
+        _copy_retained_note(source, error)
+    return error
+
+
+def _warn_retained(error) -> None:
+    if RETAINED_STAGING_NOTE in getattr(error, "__notes__", []):
+        print(_RETAINED_WARNING, file=sys.stderr)
 
 
 def copy_verified_snapshot(source: Path, staged: Path, expected_digest: str) -> None:
@@ -92,17 +110,19 @@ def restore_database(
         except PrivatePathError as exc:
             if exc.category == "private_path_staging_retained" and published:
                 raise PublishedStagingRetained() from None
-            raise RestoreError(exc.category) from None
+            raise _restore_error(exc.category, exc) from None
         except ValueError as exc:
             if str(exc).startswith("private_path_"):
-                raise RestoreError(str(exc)) from None
-            raise RestoreError(
-                "snapshot failed SQLite validation. Choose a different backup"
-            ) from exc
+                raise _restore_error(str(exc), exc) from None
+            raise _restore_error(
+                "snapshot failed SQLite validation. Choose a different backup",
+                exc,
+            ) from None
         except sqlite3.Error as exc:
-            raise RestoreError(
-                "snapshot failed SQLite validation. Choose a different backup"
-            ) from exc
+            raise _restore_error(
+                "snapshot failed SQLite validation. Choose a different backup",
+                exc,
+            ) from None
         return
     parent = parent.resolve(strict=True)
     info = parent.stat()
@@ -152,19 +172,20 @@ def main() -> int:
         print(_RETAINED_WARNING, file=sys.stderr)
         return 0
     except PublishedUnconfirmed as exc:
-        if "private_path_staging_retained" in getattr(exc, "__notes__", []):
-            print(_RETAINED_WARNING, file=sys.stderr)
+        _warn_retained(exc)
         print(f"Restore published unconfirmed: {exc}", file=sys.stderr)
         return 4
     except RestoreError as exc:
-        if "private_path_staging_retained" in getattr(exc, "__notes__", []):
-            print(_RETAINED_WARNING, file=sys.stderr)
+        _warn_retained(exc)
         message = str(exc)
-    except FileExistsError:
+    except FileExistsError as exc:
+        _warn_retained(exc)
         message = "choose a new destination with no existing SQLite sidecars"
-    except TimeoutError:
+    except TimeoutError as exc:
+        _warn_retained(exc)
         message = "SQLite backup timed out. Retry the restore"
-    except OSError:
+    except OSError as exc:
+        _warn_retained(exc)
         message = (
             "check snapshot access and free space in the private destination directory"
         )
