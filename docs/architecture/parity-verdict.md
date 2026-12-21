@@ -239,15 +239,6 @@ Stock `run_matrix.py --release` on Windows 26300 x64, Python 3.15.2, at main `74
 | wake_and_invitations | 2 fail | 2 fail | 2 fail |
 
 The Native ordering cells are supporting tests for the Native adapter, which declares `order none`; they are n/a by declaration (named gap 1), not an ordering parity pass.
-| reordered_history | pass | pass | pass |
-| board_cas | 2 pass | 2 pass | 2 pass |
-| task_serialization | pass | pass | pass |
-| secure_private | pass | pass | pass |
-| private_denied | pass | pass | pass |
-| identity_and_replay | 2 pass | pass | pass |
-| migration | 2 fail | pass | pass |
-| crash_recovery | 2 pass | pass | pass |
-| wake_and_invitations | 2 fail | 2 fail | 2 fail |
 
 - msg-65076 itemizes board_cas (6/6), the Native identity_and_replay and crash_recovery cells (now pass), Native migration (0/2), wake_and_invitations (0/6 across all backends) and the five additional ordering nodes. Cells marked `pass` without a count are not itemized per node in msg-65076: they pass because the run is 120 passed / 8 failed / 0 skipped and those eight failures are exactly the six wake_and_invitations and the two Native migration nodes (msg-65076, msg-65077). Per-backend pass counts are not itemized either; the 2-failures-per-backend split follows the 0/6 and 0/2 counts and the 2-node-per-cell layout recorded at `1e0c4f04`.
 - msg-65076 gives the failures by cell and count, not by node id; the node ids are the `test_release_wake_and_invitations.py` and `test_release_migration.py::...[native-migration]` nodes listed verbatim in the `1e0c4f04` list above.
