@@ -35,13 +35,14 @@ All checks below are enabled and follow this contract. Checks marked required ap
 | `3 · Install` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/install` builds wheels for all three packages, installs them in a fresh virtual environment, and checks their CLI entry points | Yes | `gate/install-failed` | Enabled |
 | Coverage minimum for `3 · Linux UT` | 3 | `ubuntu-24.04` | `pytest --cov` enforces `fail_under` in `[tool.coverage.report]` in the root `pyproject.toml` (currently 48%, with measured coverage around 50%) | Yes, as part of `3 · Linux UT` | `gate/linux-ut-failed` | Enabled |
 | `3 · Linux ST · 跨组件` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/system` starts the Server, Client daemon, and MCP together, then exercises registration, room creation, announcements, messaging, and notifications | Yes | `gate/linux-st-cross-failed` | Enabled |
-| `3 · Windows UT · Server` | 3 | `windows-2025` | `pytest -q -rfEs tests/server` reports native Windows Server results | No, informational | – | Enabled |
-| `3 · Windows UT · Client` | 3 | `windows-2025` | `pytest -q -rfEs tests/client/shared` reports native Windows Client results | No, informational | – | Enabled |
-| `3 · Windows UT` | 3 | `windows-2025` | `pytest -q -rfEs tests/scripts/ci` reports CI-policy and helper results | No, informational | – | Enabled |
-| `3 · Windows ST` | 3 | `windows-2025` | `pytest -q -rfEs tests/integration tests/plugin/mcp` reports cross-process and MCP results | No, informational | – | Enabled |
-| `3 · Windows ST · 跨组件` | 3 | `windows-2025` | `pytest -q -rfEs tests/system` reports cross-component system results | No, informational | – | Enabled |
-| `3 · Windows Contract` | 3 | `windows-2025` | `pytest -q -rfEs tests/contract` plus `python tests/contract/backend_parity/run_matrix.py --release` reports contract and release-matrix results | No, informational | – | Enabled |
-| `3 · Windows Install` | 3 | `windows-2025` | `pytest -q -rfEs tests/install` reports wheel installation and CLI entry-point results | No, informational | – | Enabled |
+| `3 · Windows UT · Server Members` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/server/src/teamup_server/test_member_*.py` reports member-server results | No, informational | – | Enabled |
+| `3 · Windows UT · Server` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/server --ignore-glob='*test_member_*.py'` reports the remaining native Windows Server results | No, informational | – | Enabled |
+| `3 · Windows UT · Client` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/client/shared` reports native Windows Client results | No, informational | – | Enabled |
+| `3 · Windows UT` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/scripts/ci` reports CI-policy and helper results | No, informational | – | Enabled |
+| `3 · Windows ST` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/integration tests/plugin/mcp` reports cross-process and MCP results | No, informational | – | Enabled |
+| `3 · Windows ST · 跨组件` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/system` reports cross-component system results | No, informational | – | Enabled |
+| `3 · Windows Contract` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/contract` plus `python tests/contract/backend_parity/run_matrix.py --release` reports contract and release-matrix results | No, informational | – | Enabled |
+| `3 · Windows Install` | 3 | `windows-2025` | `pytest -v -rfEs --continue-on-collection-errors tests/install` reports wheel installation and CLI entry-point results | No, informational | – | Enabled |
 | `3 · Windows JavaScript` | 3 | `windows-2025` | Focused `node --test` set: shared desktop, Client Console, harnesses, native Windows desktop and the WSL Console protocol test | No, informational | – | Enabled |
 
 The four layer 2 checks above also run on drafts. Layer 3 starts only once a PR is marked ready for review. The gate writes the three layer 1 statuses without running PR code. Branch protection uses only `merge-gate` for the merge decision.
@@ -94,7 +95,7 @@ The hosted PR jobs use a read-only token and no repository secrets. GitHub may r
 
 ### Windows test runs
 
-`.github/workflows/windows.yml` runs the native Windows suites nightly on `main` and by manual dispatch on any branch, including a contributor's fork. Eight independent parallel jobs cover Server UT, Client UT, other unit tests, integration/MCP ST, cross-component ST, Contract plus the release matrix, Install, and the focused JavaScript set; one failure does not cancel the others. Every job has a job and test-step time limit and uploads its JUnit XML and console log as an artifact, including the IDs of failing tests. Python runs with `-rfEs` and `faulthandler_timeout=300` so failures and hangs remain diagnosable.
+`.github/workflows/windows.yml` runs the native Windows suites nightly on `main` and by manual dispatch on any branch, including a contributor's fork. Nine independent parallel jobs cover Server Members UT, the remaining Server UT, Client UT, other unit tests, integration/MCP ST, cross-component ST, Contract plus the release matrix, Install, and the focused JavaScript set; one failure does not cancel the others. Every job has a job and test-step time limit and uploads its JUnit XML and console log as an artifact, including the IDs of failing tests. Python runs with `-v -rfEs --continue-on-collection-errors` and `faulthandler_timeout=300` so test names, failures and hangs remain diagnosable.
 
 The JavaScript job uses the focused set that runs on Windows: the shared desktop tests, Client Console tests, harness tests, native Windows desktop tests, and the WSL Console protocol test. It checks that every directory and file exists before running, so a renamed path cannot silently shrink the set. It excludes the full `tests/client/**` tree, which hangs on Windows, and the macOS desktop tests.
 
