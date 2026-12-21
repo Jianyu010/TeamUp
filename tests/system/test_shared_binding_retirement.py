@@ -296,9 +296,9 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
 
             # A member bearer can record its own departure, while only the
             # local owner action can send a message into an attached harness.
-            # The Unix-socket wake harness is POSIX-only (#535): outside POSIX
-            # the same departures are recorded without an attached lease, and
-            # the harness frame assertions run in the POSIX-only case below.
+            # The Unix-socket wake harness is POSIX-only (#535): the no-harness
+            # case runs on both platforms without an attached lease, and the
+            # harness frame assertions run in the unix-harness case below.
             binding = developer.bindings[0]
             messages = asyncio.Queue() if with_harness_messages else None
             harness = developer.ws.path("claude.sock")
@@ -313,7 +313,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
             async with AsyncExitStack() as stack:
                 if with_harness_messages:
                     await stack.enter_async_context(
-                        asyncio.start_unix_server(receive, harness)
+                        await asyncio.start_unix_server(receive, harness)
                     )
                     await stack.enter_async_context(
                         attach(
@@ -429,10 +429,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
 
 @pytest.mark.skipif(
     sys.platform == "win32",
-    reason=(
-        "wake over a Unix socket is POSIX-only; on Windows the sessions have no "
-        "identified wake driver, so grant_wake fails and no successor is eligible"
-    ),
+    reason="wake over a Unix socket is POSIX-only",
 )
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
     developer, password = developer
