@@ -2,6 +2,115 @@
 
 [简体中文](server-backup.zh-CN.md)
 
+> POSIX hosts only until #492: the ops tooling (backup, restore, server update) checks ownership with POSIX-only `os.geteuid()`, so it does not run on Windows.
+
+## Windows host (#492)
+
+Status: contract proposed; no code until agreement. The authoritative privacy
+policy is [Windows Server storage privacy](../architecture/windows-server-storage-proposal.md).
+This section states only how backup, restore and migration fit that policy.
+
+- **Solo install first.** A single user runs Server and Client on their own PC.
+  The signed-in user owns a fresh private directory. Use the proposal's
+  `provision` and `verify` operations as the setup path; they ship in the same
+  release as the Windows startup refusal, never after it. Run them unelevated:
+  `teamup-server provision --path C:\ProgramData\TeamUp` once on a fresh
+  directory, then `teamup-server verify --path C:\ProgramData\TeamUp`.
+  Standalone Windows operators install the `teamup_server` package alongside
+  the ops scripts; the POSIX receiver does not need it.
+  Do not run elevated: new files can then be owned by `Administrators` and
+  refused. Service-account provisioning is deferred until an elevated
+  second-account test exists and is not documented as supported here.
+- **Owner-only access.** Only the owner SID may have access. `SYSTEM`,
+  `Administrators`, `Users` and every other trustee are rejected, including
+  inherited and inherit-only grants. Missing, null or unreadable DACLs,
+  reparse points, extra hard links and unsupported filesystems fail closed.
+  The Server verifies before opening SQLite and never repairs silently.
+- **Private creation.** Every private root, staging directory and archive is created with the approved
+  private descriptor; SQLite sidecars inherit that access from the verified
+  directory at creation. A later chmod or ACL rewrite is not enough. Python's `os.mkdir(mode=0o700)` on Windows
+  grants `Administrators` and `OWNER RIGHTS`, so the implementation must create
+  with an explicit descriptor. Test fixtures follow the same rule.
+- **Every database-opening command.** `teamup-server`, `accounts`,
+  `rotate-sync-generation`, `reconcile-restore` and `maintenance-notice` verify
+  the directory, database, sidecars, maintenance-notice store and private
+  archive before opening SQLite. A refusal uses
+  a stable error category and never prints a raw path.
+- **Existing deployment.** This is a migration, not first setup. The order is:
+  stop the old Server and all writers; run the standalone checker against the
+  stopped main database; on success install the new release without starting
+  it; run `teamup-server provision --path C:\ProgramData\TeamUp
+  --for-migration`; recheck each source and copy only the database files;
+  verify the copies; start the new Server. A synthetic notice readability
+  check belongs in acceptance, not in production data. Copy only
+  `scripts/ops/check_windows_migration.py` from the target release's tagged
+  source and run it with the current release still installed; it uses only the
+  Python standard library. Exit 2 (inconclusive) or 3 (blocked) stops the
+  migration, as do a nonempty WAL or any rollback journal, even if a disposable
+  copy recovers. A 0-byte `-wal` and a `-shm` (which need not be empty) left by
+  the checker stay in place and are not copied or deleted. Run the checker only
+  against the main database. For `<db>.maintenance-notices.sqlite3`, skip only
+  when it is absent with no sidecars; stop on orphan sidecars, a zero-length or
+  unreadable file, any rollback journal, a nonempty WAL or any uncertain state.
+  The fresh root has no first-setup marker. Copy the database and the
+  maintenance-notice database as the owning account, rechecking the actual
+  file and its own sidecars before each copy. Restore and migration may
+  populate this marker-free root;
+  if a marker exists, consume it durably first or refuse. Deployments with any
+  recorded `artifact_path` cannot migrate yet, even if `private_archive_dir`
+  is no longer configured: the database stores each archive's full path in
+  `artifact_path`, so a database-only copy leaves the archives in the old
+  location and moving them breaks those paths. Affected operators stay on the
+  current release until migration is supported and check for recorded paths
+  before installing the new version. Refuse such a migration with a clear
+  category and leave the original intact. Keep the original until the new copy
+  serves, then delete or secure the old copy because it is still readable
+  private data.
+- **Before installing the Windows release.** With the current release still
+  installed, run `python scripts/ops/check_windows_migration.py --db PATH`.
+  It opens the database read-only, prints no paths, and returns `status: ok`
+  or `status: migration_blocked` with a count of recorded archive paths.
+  Exit 2 is inconclusive: stop. Exit 3 is blocked: stay on the current release.
+  These two belong to the checker. Exit 4 is `published_unconfirmed` from
+  snapshot/restore: inspect the destination, never retry automatically. Exit 5
+  is `shutdown_drain_timeout` from serve: stop new writers, wait for confirmed
+  process exit before copying, restoring or restarting. Put these in the
+  release notes.
+
+- **Publication.** Stage a private temporary file in the destination
+  directory, verify it, then publish with a verified-handle, same-volume
+  rename that never replaces an existing name. An existing name, including a
+  reparse point, is a conflict. Recheck identity after reacquisition; if the
+  destination cannot be re-verified, report `published_unconfirmed` (exit 4)
+  and do not retry automatically. A pre-publication failure leaves the
+  originals intact and no partial destination; after a rename, retain the
+  destination for inspection. If the database was published but staging
+  cleanup then fails, keep exit 0 and print no success text on stdout; print
+  one path-free stderr warning that private staging was retained. If
+  publication was unconfirmed, keep exit 4 and print the same warning. A
+  pre-publication failure keeps its original error. A clean check can leave a
+  zero-byte `-wal` and a nonempty `-shm`; leave both in place.
+- **Scope.** Snapshot, restore and the Native migration cell use the shared
+  check. POSIX directory FDs and `os.link` stay POSIX-only; Windows uses the
+  publish path above. The Linux receiver, scheduled off-host backups and the
+  update service remain POSIX-only in v1.
+
+### Compatibility change: Windows startup refusal
+
+Refusing to start is new on Windows; POSIX startup behavior is unchanged. For
+an existing Windows deployment with a permissive directory, follow the
+existing-deployment steps above in order. Starting the new Server against the
+old directory will be refused.
+
+**Tests.** A solo owner-only directory starts and serves a loopback request.
+Owner mismatch, `SYSTEM`, `Administrators`, inherited or inherit-only grants,
+a reparse point, an extra hard link and an unsafe sidecar are refused. A
+published file passes the same check, and `accounts` refuses an unsafe
+directory while creating nothing. The new root and staging directory are
+checked at creation, not after a chmod. The offline copy of an existing
+deployment is tested, including the archive refusal case. Snapshot and restore round-trip on Windows;
+the Native `migration` cell runs there. The POSIX suite runs unchanged.
+
 Backups are opt-in operational tooling. TeamUp Server, Client, and MCP can be installed and upgraded independently of the backup job. Collaboration owns application access to the live database, which stays on the source host. A backup is a read-only snapshot taken through SQLite’s online backup API under the OS identity that owns the database.
 
 ## Take a snapshot
@@ -15,7 +124,7 @@ python3 scripts/ops/snapshot_sqlite.py \
   "$HOME/teamup-backup-staging/teamup-20261126T081500Z.sqlite3"
 ```
 
-Use a new destination path for each run. The command captures committed writes even when they still reside in the WAL. The live database keeps its journal mode. The command creates a standalone destination with mode `0600`. Success means SQLite's integrity and foreign-key checks passed and the destination was published. An existing destination or SQLite sidecar is an error and stays intact. If capture or validation fails, the command returns a nonzero exit code and publishes no snapshot. Take another snapshot at a fresh path if a run fails.
+Use a new destination path for each run. The command captures committed writes even when they still reside in the WAL. The live database keeps its journal mode. The command creates a standalone destination with mode `0600`. Success means SQLite's integrity and foreign-key checks passed and the destination was published. An existing destination or SQLite sidecar is an error and stays intact. If capture or validation fails before publication, the command returns a nonzero exit code and publishes no snapshot. If publication succeeded but the destination cannot be re-verified, it reports published-but-unconfirmed, retains the destination, and forbids automatic retry; inspect it before choosing a fresh path.
 
 Treat the snapshot as production data. It includes private conversations and authentication records. Restrict access to recovery operators. Transfer snapshots only over the authenticated SSH connection to the backup host.
 
@@ -25,7 +134,7 @@ Treat the snapshot as production data. It includes private conversations and aut
 2. Make a disposable working copy and start the matching TeamUp Server on loopback with an isolated runtime configuration. Use an authorized recovery identity to verify representative room and task history through the TeamUp API.
 3. Record the recovery point and time needed to recover. Keep the original backup for further attempts. Review credentials, retention, and pending delivery state before reopening a restored service to clients.
 
-When a restore publishes a new database file, TeamUp detects the file change at startup and rotates the room synchronization generation. If you restore data in place while preserving the file identity, run `teamup-server rotate-sync-generation --db /path/to/teamup.sqlite3` while the Server is stopped and before reconnecting any Client. Previous-generation cursors and durable commands then require recovery through the room sync contract.
+When a restore publishes a new database file, TeamUp detects the file change at startup and rotates the room synchronization generation. If you restore data in place while preserving the file identity, run `teamup-server rotate-sync-generation --db /path/to/teamup.sqlite3` while the Server is stopped and before reconnecting any Client. Previous-generation cursors and durable commands then require recovery through the room sync contract. A restore to a point before a private-room share redemption drops the admitted member and revokes the share, with no notice to that member; review affected memberships after promotion.
 
 Off-host storage, hourly scheduling, and alerting are tracked in [issue #88](https://github.com/Jianyu010/TeamUp/issues/88).
 

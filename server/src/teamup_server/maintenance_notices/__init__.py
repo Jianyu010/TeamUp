@@ -4,11 +4,18 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, cast, get_args
+from typing import Literal, Protocol, TypedDict, cast, get_args
+
+from ..private_paths import (
+    PrivatePathError,
+    WindowsStorageGuard,
+    require_windows_private,
+)
 
 Outcome = Literal["completed", "rolled_back", "failed"]
 OUTCOMES = get_args(Outcome)
@@ -35,6 +42,10 @@ class Notice(TypedDict):
 
 class MaintenanceNoticesUnavailable(RuntimeError):
     """The local maintenance state could not be read or written."""
+
+
+class _StorageGuard(Protocol):
+    def verify(self) -> None: ...
 
 
 def _stamp(value: datetime) -> str:
@@ -108,6 +119,11 @@ def _private_entry(path: Path, user: int) -> bool:
     return True
 
 
+@contextmanager
+def _plain_path(path: Path | None) -> Iterator[tuple[Path | None, None]]:
+    yield path, None
+
+
 class MaintenanceNotices:
     """Publish, finish, and read notices for one configured Server data path."""
 
@@ -119,6 +135,28 @@ class MaintenanceNotices:
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def _storage_path(self, *, create: bool) -> Path | None:
+        if sys.platform == "win32":
+            try:
+                require_windows_private(self._path.parent)
+                for suffix in _JOURNAL_SUFFIXES:
+                    sidecar = self._path.with_name(self._path.name + suffix)
+                    if sidecar.exists():
+                        require_windows_private(sidecar, directory=False)
+                if self._path.exists():
+                    require_windows_private(self._path, directory=False)
+                    return self._path
+                if not create:
+                    return None
+                try:
+                    os.close(os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                except FileExistsError:
+                    pass
+                require_windows_private(self._path, directory=False)
+                return self._path
+            except PrivatePathError as exc:
+                raise MaintenanceNoticesUnavailable(
+                    f"Maintenance notice storage refused: {exc.category}"
+                ) from None
         if not hasattr(os, "geteuid"):
             raise MaintenanceNoticesUnavailable("Maintenance notice storage requires a POSIX service identity.")
         user = os.geteuid()
@@ -138,28 +176,68 @@ class MaintenanceNotices:
         return path
 
     @contextmanager
+    def _guarded_path(
+        self, *, create: bool
+    ) -> Iterator[tuple[Path | None, _StorageGuard | None]]:
+        guard = None
+        try:
+            require_windows_private(self._path.parent)
+            for suffix in _JOURNAL_SUFFIXES:
+                sidecar = self._path.with_name(self._path.name + suffix)
+                if sidecar.exists():
+                    require_windows_private(sidecar, directory=False)
+            if self._path.exists():
+                guard = WindowsStorageGuard().acquire(self._path, create=False)
+            elif not create:
+                yield None, None
+                return
+            else:
+                guard = WindowsStorageGuard().acquire(self._path, create=True)
+            guard.verify()
+            yield self._path, guard
+        except PrivatePathError as exc:
+            raise MaintenanceNoticesUnavailable(
+                f"Maintenance notice storage refused: {exc.category}"
+            ) from None
+        finally:
+            if guard is not None:
+                guard.close()
+
+    @contextmanager
     def _write(self, *, create: bool) -> Iterator[sqlite3.Connection | None]:
         try:
-            path = self._storage_path(create=create)
-            if path is None:
-                yield None
-                return
-            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection, connection:
-                connection.row_factory = sqlite3.Row
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute("""
-                    CREATE TABLE IF NOT EXISTS maintenance_notices (
-                        sequence INTEGER PRIMARY KEY,
-                        id TEXT NOT NULL UNIQUE,
-                        starts_at TEXT NOT NULL,
-                        ends_at TEXT NOT NULL,
-                        message TEXT NOT NULL,
-                        outcome TEXT,
-                        finished_at TEXT,
-                        expires_at TEXT NOT NULL
-                    )
-                """)
-                yield connection
+            paths = (
+                self._guarded_path(create=create)
+                if sys.platform == "win32"
+                else _plain_path(self._storage_path(create=create))
+            )
+            with paths as (path, guard):
+                if path is None:
+                    yield None
+                    return
+                with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        connection.execute("""
+                            CREATE TABLE IF NOT EXISTS maintenance_notices (
+                                sequence INTEGER PRIMARY KEY,
+                                id TEXT NOT NULL UNIQUE,
+                                starts_at TEXT NOT NULL,
+                                ends_at TEXT NOT NULL,
+                                message TEXT NOT NULL,
+                                outcome TEXT,
+                                finished_at TEXT,
+                                expires_at TEXT NOT NULL
+                            )
+                        """)
+                        yield connection
+                        if guard is not None:
+                            guard.verify()
+                        connection.commit()
+                    except BaseException:
+                        connection.rollback()
+                        raise
         except (OSError, sqlite3.Error) as exc:
             raise MaintenanceNoticesUnavailable("Maintenance notice storage is unavailable.") from exc
 
@@ -173,21 +251,32 @@ class MaintenanceNotices:
         row = connection.execute(f"{_SELECT} ORDER BY sequence DESC LIMIT 1").fetchone()
         return cast(Notice, dict(row)) if row is not None else None
 
+    def _current_at(self, path: Path) -> Notice | None:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            # The first writer can create the file before committing its schema.
+            table = connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'maintenance_notices'"
+            ).fetchone()
+            if table is None:
+                return None
+            latest = self._latest(connection)
+            return latest if latest and latest["expires_at"] > _stamp(self._clock()) else None
+
     def current(self) -> Notice | None:
         try:
-            path = self._storage_path(create=False)
-            if path is None:
-                return None
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
-                connection.row_factory = sqlite3.Row
-                # The first writer can create the file before committing its schema.
-                table = connection.execute(
-                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'maintenance_notices'"
-                ).fetchone()
-                if table is None:
+            paths = (
+                self._guarded_path(create=False)
+                if sys.platform == "win32"
+                else _plain_path(self._storage_path(create=False))
+            )
+            with paths as (path, guard):
+                if path is None:
                     return None
-                latest = self._latest(connection)
-                return latest if latest and latest["expires_at"] > _stamp(self._clock()) else None
+                notice = self._current_at(path)
+                if guard is not None:
+                    guard.verify()
+                return notice
         except (OSError, sqlite3.Error) as exc:
             raise MaintenanceNoticesUnavailable("Maintenance notice storage is unavailable.") from exc
 

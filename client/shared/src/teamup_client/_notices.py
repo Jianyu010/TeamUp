@@ -63,6 +63,7 @@ _DISPATCH_SLOT_COLUMNS = {
     "unresolved_since": "REAL",
     "confirmed": "TEXT",
     "candidate": "TEXT",
+    "earlier": "TEXT NOT NULL DEFAULT '[]'",
 }
 BatchManifest = tuple[tuple[int, ...], str]
 
@@ -95,6 +96,8 @@ class DispatchSlot(NamedTuple):
     unresolved_since: float | None = None
     confirmed: BatchManifest | None = None
     candidate: BatchManifest | None = None
+    # Confirmed manifests this batch has replaced, oldest first.
+    earlier: tuple[BatchManifest, ...] = ()
 
     @property
     def marker(self) -> str:
@@ -903,6 +906,14 @@ class NoticeStore:
             )
         ]
 
+    def is_check_in(self, scope, event_id) -> bool:
+        return self._db.execute(
+            """SELECT 1 FROM room_control_notices
+               WHERE binding_scope = ? AND event_id = ?
+                 AND kind IN ('liveness_check', 'idle_check')""",
+            (scope, event_id),
+        ).fetchone() is not None
+
     def legacy_liveness_check(self, scope, event_id) -> dict | None:
         """Return the persisted check if its room and text identify one local notice."""
         row = self._db.execute(
@@ -930,7 +941,7 @@ class NoticeStore:
                 (scope, event_id),
             )
 
-    def page(self, scope, after, limit, late=True, *, rooms=None, arrivals=()):
+    def page(self, scope, after, limit, late=True, *, rooms=None, arrivals=(), include_dms=True):
         """Notices after the cursor, in event order.
 
         With `late`, the page also holds notices recorded behind an event that an
@@ -958,7 +969,7 @@ class NoticeStore:
                 FROM notices WHERE {wanted}
                 UNION ALL
                 SELECT event_id, NULL, dm_id, message_id, sender_member_id, 'dm', NULL
-                FROM dm_notices WHERE {wanted}
+                FROM dm_notices WHERE {wanted} AND :include_dms
                 UNION ALL
                 SELECT event_id, room_id, NULL, NULL, NULL, 'room_left', NULL
                 FROM room_departure_notices WHERE {wanted}
@@ -978,6 +989,7 @@ class NoticeStore:
             """,
             {
                 "scope": scope, "after": after, "late": int(late), "limit": limit,
+                "include_dms": int(include_dms),
                 "rooms": json.dumps(sorted(rooms or ())),
                 "arrivals": json.dumps(sorted(arrivals)),
             },
@@ -1160,11 +1172,18 @@ class NoticeStore:
             """SELECT binding_scope, binding_epoch, kind, event_id, phase, submission_id,
                       server_tracked, notice_read, attempt, batch_revision, batch_sealed,
                       candidate_writing, control_digest, unresolved_since,
-                      confirmed, candidate
+                      confirmed, candidate, earlier
                FROM codex_dispatch_slots WHERE thread_id = ?""",
             (thread_id,),
         ).fetchone()
-        return DispatchSlot(*row[:-2], *map(_decode_manifest, row[-2:])) if row else None
+        if row is None:
+            return None
+        *fields, confirmed, candidate, earlier = row
+        return DispatchSlot(*fields)._replace(
+            confirmed=_decode_manifest(confirmed),
+            candidate=_decode_manifest(candidate),
+            earlier=tuple((tuple(events), digest) for events, digest in json.loads(earlier)),
+        )
 
     def begin_dispatch_slot(self, thread_id, scope, epoch, kind, event_id, server_tracked, candidate=None):
         counter_event = 0 if candidate is not None else event_id
@@ -1210,19 +1229,40 @@ class NoticeStore:
     def confirm_batch(self, thread_id, slot, phase, submission_id=None):
         if slot.candidate is None:
             return slot
+        earlier = slot.earlier if slot.confirmed is None else (*slot.earlier, slot.confirmed)
         with self._db:
             changed = self._db.execute(
                 """UPDATE codex_dispatch_slots
                    SET confirmed = candidate, candidate = NULL, candidate_writing = 0, phase = ?,
-                       submission_id = COALESCE(?, submission_id)
+                       submission_id = COALESCE(?, submission_id), earlier = ?
                    WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
                        AND attempt = ? AND batch_revision = ? AND candidate IS NOT NULL""",
-                (phase, submission_id, thread_id, slot.scope, slot.epoch,
+                (phase, submission_id, json.dumps(earlier), thread_id, slot.scope, slot.epoch,
                  slot.attempt, slot.batch_revision),
             )
             if not changed.rowcount:
                 return None
             self._set_batch_states(slot, slot.candidate[0], "in_flight")
+            return self.dispatch_slot(thread_id)
+
+    def settle_earlier_batch(self, thread_id, slot, manifest):
+        """Record the earlier manifest a turn took and return the other events to pending."""
+        with self._db:
+            changed = self._db.execute(
+                """UPDATE codex_dispatch_slots
+                   SET confirmed = ?, candidate = NULL, candidate_writing = 0, earlier = '[]',
+                       phase = 'submitted'
+                   WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
+                       AND attempt = ? AND batch_revision = ?""",
+                (json.dumps(manifest), thread_id, slot.scope, slot.epoch,
+                 slot.attempt, slot.batch_revision),
+            )
+            if not changed.rowcount:
+                return None
+            for replaced in (slot.confirmed, slot.candidate):
+                if replaced is not None:
+                    self._set_batch_states(slot, replaced[0], "waiting")
+            self._set_batch_states(slot, manifest[0], "submitted")
             return self.dispatch_slot(thread_id)
 
     def mark_one_shot_unknown(self, thread_id, slot):

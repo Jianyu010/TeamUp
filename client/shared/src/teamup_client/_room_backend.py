@@ -1,4 +1,4 @@
-"""One provider-backed room shared by the Console and ordinary Client IPC."""
+"""Provider-backed rooms shared by the Console and ordinary Client IPC."""
 
 import asyncio
 import hashlib
@@ -10,8 +10,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from ._console_data import installed_client_version, transcript_page
 from ._external import Mailbox
-from ._ipc_operations import OPERATIONS, valid_params
+from ._fold_writes import PublicDirectory, PublicRoom
+from ._ipc_operations import BOARD_TEXT, OPERATIONS, valid_params
+from ._protocol import is_integer
+from ._room_commands import KINDS
 from .communication import ProviderError
+from .fold import Fold, provider_member_id
 from .ipc import ClientError
 
 
@@ -26,6 +30,13 @@ class RoomBackend:
         self, mailbox: Mailbox, key: str, directory: Path, name: str, namespace: str
     ):
         self.mail = mailbox
+        self.directory = directory
+        self.public: PublicRoom | None = None
+        self.multi = (
+            PublicDirectory(mailbox.provider, directory)
+            if getattr(mailbox.provider, "additional", ())
+            else None
+        )
         self.key = key
         self.name = name
         self.room_id = str(uuid5(NAMESPACE_URL, namespace))
@@ -44,6 +55,17 @@ class RoomBackend:
             task = self.pending
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if self.multi and self.multi.reading:
+            _, read = self.multi.reading
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+        rooms = list(self.multi.rooms.values()) if self.multi else []
+        if self.public:
+            rooms.append(self.public)
+        for room in rooms:
+            if room.walk:
+                room.walk.cancel()
+                await asyncio.gather(room.walk, return_exceptions=True)
         self.db.close()
 
     def _member_id(self, author, label):
@@ -158,10 +180,68 @@ class RoomBackend:
             "provider_message_id": ref,
         }
 
+    async def _mode(self):
+        evidence = getattr(self.mail.provider, "fold_evidence", None)
+        if evidence is None:
+            return None
+        # Only primary files live directly here, including older installations.
+        # Before auth we have no reader ID. This hint can require an identity
+        # check, but only the exact authenticated fold can pin a known reader.
+        has_primary = not self.multi and any(
+            path.suffix == ".fold" for path in self.directory.iterdir()
+        )
+        if not self.multi and not has_primary and not evidence().single_workspace:
+            # Ordinary groups reject unknown rooms and unsupported operations
+            # before any network request. Their regular sync authorizes later.
+            return None
+        try:
+            await self.mail.provider.authorize()
+        except ProviderError as exc:
+            raise ClientError(exc.code, "Provider authorization failed") from None
+        proof = evidence()
+        if proof.channel != self.mail.room:
+            raise _unsupported()
+        if self.multi:
+            if not proof.user or not proof.tenant:
+                raise _unsupported()
+            return self.multi
+        if not proof.verified:
+            if not proof.user and has_primary:
+                raise _unsupported()
+            if (self.public and self.public.fold.pins_mode()) or Fold.pinned(
+                self.directory, "slack", proof.tenant, proof.channel, proof.user
+            ):
+                raise _unsupported()
+            return None
+        if self.public is None:
+            self.public = PublicRoom(self.mail.provider, self.directory, proof)
+        self.public.check()
+        return self.public
+
+    async def publish_board(
+        self, key, room_id, draft, session=None, *, console_sid=None
+    ):
+        self._check(key)
+        if (
+            not isinstance(draft, dict)
+            or set(draft) != {"version", "rules", "protocol"}
+            or not is_integer(draft["version"], 1)
+            or not BOARD_TEXT(draft["rules"])
+            or not BOARD_TEXT(draft["protocol"])
+        ):
+            raise ClientError("invalid_request", "Invalid board draft")
+        params = {"room_id": room_id, **draft}
+        if console_sid is not None:
+            return await self._console_board(console_sid, room_id, params)
+        return await self._execute("publish_board", params, session)
+
     async def execute(self, key, method, params, session=None):
         self._check(key)
         if method not in OPERATIONS or not valid_params(OPERATIONS[method], params):
             raise ClientError("invalid_request", "Invalid operation or parameters")
+        return await self._execute(method, params, session)
+
+    async def _execute(self, method, params, session):
         # A provider group has no private delivery path. Reject private
         # intent before syncing history or attempting any provider operation.
         if (
@@ -184,9 +264,24 @@ class RoomBackend:
                 "private_transport_unavailable",
                 "This connection has no secure path for private operations.",
             )
-        if params.get("room_id", self.room_id) != self.room_id:
+        public = await self._mode()
+        if public:
+            if (
+                method not in KINDS
+                and not (self.multi and method == "list_joinable_rooms")
+                and method
+                not in {
+                    "get_board",
+                    "list_rooms",
+                    "register",
+                    "register_session",
+                    "binding_status",
+                }
+            ) or "wake_event_id" in params:
+                raise _unsupported()
+        elif params.get("room_id", self.room_id) != self.room_id:
             raise ClientError("not_found", "No such room in this profile")
-        if (
+        if not public and (
             method
             not in {
                 "register",
@@ -208,7 +303,10 @@ class RoomBackend:
         ):
             raise _unsupported()
         sid = hashlib.sha256(json.dumps(session, sort_keys=True).encode()).hexdigest()
-        await self._sync()
+        if public:
+            self.author = self._account(public)
+        else:
+            await self._sync()
         actor = self.db.execute(
             "SELECT * FROM agents WHERE session=?", (sid,)
         ).fetchone()
@@ -247,8 +345,22 @@ class RoomBackend:
             ).fetchone()
         if not actor:
             raise ClientError("not_registered", "Register this session first.")
-        members = self._members()
-        member = members[self._member_id(self.author, actor["label"])]
+        if public:
+            if method not in {"register", "register_session", "binding_status"}:
+                return await public.execute(sid, method, params)
+            member = {
+                "member_id": provider_member_id(
+                    "slack", public.evidence.tenant, public.evidence.user, sid
+                ),
+                "name": actor["name"],
+                "description": actor["description"],
+                "role_description": actor["name"],
+                "label": actor["label"],
+                "provider_author": self.author,
+            }
+        else:
+            members = self._members()
+            member = members[self._member_id(self.author, actor["label"])]
         if method in ("register", "register_session"):
             return member
         if method == "turn_settled":
@@ -333,8 +445,129 @@ class RoomBackend:
         ]
         return {"matches" if method == "search_room" else "messages": messages}
 
-    async def view(self, path, params):
-        if path in ("/api/dms", "/api/dm-messages"):
+    @staticmethod
+    def _account(public):
+        return json.dumps(["slack", public.evidence.tenant, public.evidence.user])
+
+    def _board_workspace(self, public):
+        actors = self.db.execute(
+            "SELECT * FROM agents WHERE author=? ORDER BY rowid",
+            (self._account(public),),
+        ).fetchall()
+        sessions, rooms = {}, []
+        available = True
+        for channel in self.multi.bindings if self.multi else (self.mail.room,):
+            try:
+                room = self.multi.bind(channel) if self.multi else public
+                room.check()
+                memberships = []
+                for actor in actors:
+                    sid = actor["session"]
+                    try:
+                        view = room.fold.view_board(sid, local=True)
+                    except ClientError as exc:
+                        if exc.code != "not_found":
+                            available = False
+                        continue
+                    board = view["board"]
+                    memberships.append(
+                        {
+                            "session": sid,
+                            "membership_id": view["membership_id"],
+                            "current": board["version"],
+                            "acknowledged": view["acknowledged"],
+                            "can_edit": board["can_edit"],
+                        }
+                    )
+                    sessions[sid] = {
+                        "id": sid,
+                        "label": actor["name"],
+                        "state": "ready",
+                        "harness": actor["harness"],
+                        "member_id": provider_member_id(
+                            "slack", room.evidence.tenant, room.evidence.user, sid
+                        ),
+                    }
+                if memberships:
+                    rooms.append(
+                        {
+                            "id": board["room_id"],
+                            "name": view["name"],
+                            "memberships": memberships,
+                            "refreshed_at": room.refreshed_at,
+                        }
+                    )
+            except (ClientError, sqlite3.Error, OSError, ValueError):
+                available = False
+        return {
+            "sessions": list(sessions.values()),
+            "rooms": rooms,
+            "directory_available": available,
+            "connection": "live",
+            "capabilities": ["board", "room_settings", "provider_board"],
+            "retired_sessions": [],
+        }
+
+    async def _console_board(self, sid, identifier, publish=None):
+        # The Console selects an existing, already hashed session. Never hash it again.
+
+        def author():
+            row = self.db.execute(
+                "SELECT author FROM agents WHERE session=?", (sid,)
+            ).fetchone()
+            if not row:
+                raise ClientError("not_registered", "Unknown session")
+            return row[0]
+
+        original = author()
+        public = await self._mode()
+        if not public:
+            raise _unsupported()
+        room = self.multi.target(identifier) if self.multi else public
+        if room.fold.public_state() != identifier:
+            raise ClientError("not_found", "Unknown room")
+
+        def check(*, local=False):
+            if self.multi and self.multi.bind(room.evidence.channel) is not room:
+                raise _unsupported()
+            room.check()
+            if author() != original or original != self._account(room):
+                raise ClientError("member_identity_changed", "Session changed")
+            view = room.fold.view_board(sid, local=local)
+            if view["board"]["room_id"] != identifier:
+                raise ClientError("not_found", "Room changed")
+            return view
+
+        membership = check(local=True)["membership_id"]
+
+        def guard(*, committed=False):
+            # A settled publish may have an unrelated, still settling suffix.
+            # Keep checking room and membership against the applied prefix.
+            view = check(local=committed)
+            if view["membership_id"] != membership:
+                raise ClientError("membership_changed", "Membership changed")
+            return view["board"]
+
+        if publish is None:
+            await room.sync()
+        else:
+            await room.execute(sid, "publish_board", publish, guard=guard)
+        return guard(committed=publish is not None)
+
+    async def view(self, path, params, *, draft=None):
+        if path == "/api/room-board":
+            try:
+                sid, room = params["session"], params["room"]
+                if draft is None:
+                    board = await self._console_board(sid, room)
+                else:
+                    board = await self.publish_board(
+                        self.key, room, draft, console_sid=sid
+                    )
+                return {"state": "ready", "board": board}
+            except ClientError as exc:
+                return {"state": exc.code}
+        if path in ("/api/dms", "/api/dm-messages", "/api/room-share-tokens"):
             # A provider group has no secure private path. Reject the private
             # read before syncing history or attempting any group I/O.
             return {"state": "private_transport_unavailable"}
@@ -383,6 +616,11 @@ class RoomBackend:
             ):
                 return {"state": "invalid_request"}
         try:
+            public = await self._mode()
+            if public:
+                if path == "/api/workspace":
+                    return self._board_workspace(public)
+                return {"state": "unsupported"}
             await self._sync()
         except ClientError as exc:
             if exc.code in {

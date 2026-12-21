@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from tests.scenarios import _results
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._leadership import READY, accounts_cli
+from tests.scenarios._legacy_invitations import seed_legacy_invitation
 from tests.scenarios._stack import new_secret
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
@@ -338,15 +339,13 @@ async def _exercise(ws, plans, quick, counts, trace):
         }
         revive = rooms["revive"]
         blue = agents["blue", 0][1]
-        stale = await api.call(
-            "POST",
-            f"/v1/rooms/{revive}/invitations",
-            blue,
-            json={
-                "member_id": agents["core", 0][0],
-                "client_request_id": "stale",
-                "issue_token": True,
-            },
+        stale = seed_legacy_invitation(
+            server.db,
+            room_id=revive,
+            invitee_member_id=agents["core", 0][0],
+            issuer_token=blue,
+            client_request_id="stale",
+            now=clock.now,
         )
 
         async def send(rid, token, text):

@@ -214,7 +214,7 @@ Use model-free, bounded workloads for both load profiles. Nightly uses hundreds 
 
 `python -m tests.scenarios.perf --suite weekly` writes `results/weekly/perf.json`, with `suite: "weekly"` and workload labels that distinguish scale. The weekly agent step writes `results/weekly/agents.json`. The workflow merges both files into `results/weekly/summary.json` and publishes the existing schema. Missing parts are errors. The standalone agent command keeps its existing default output. The weekly report records failures without freezing merges.
 
-Desktop browser scenarios and warm-room performance cases require Playwright 1.65.2 and its Chromium headless shell. Nightly and weekly install the same browser tooling. If setup fails, the affected browser cases report errors under their own IDs. The warm-room cases keep the existing report schema and distinguish the Server load, browser observations, and local process resource metrics.
+Desktop browser scenarios and warm-room performance cases require Playwright 1.65.2 and its Chromium headless shell. Nightly and weekly install the same browser tooling. Each Linux nightly job sets `PLAYWRIGHT_BROWSERS_PATH` to a fresh private directory under `RUNNER_TEMP` before installing Chromium. The installer and the browser scenarios use the same directory even when pytest isolates `HOME`. For local runs, export `PLAYWRIGHT_BROWSERS_PATH="$(mktemp -d)"` before installing the shell and keep it set through pytest. If setup fails, the affected browser cases report errors under their own IDs. The warm-room cases keep the existing report schema and distinguish the Server load, browser observations, and local process resource metrics.
 
 Run load and recovery checks on disposable loopback Servers and synthetic data. Keep databases, browser profiles, and snapshots in runner-owned temporary workspaces. Clean them after the checks and publish only results and bounded diagnostics. The recovery drill verifies restored data through the public API and does not use deployment data or credentials.
 
@@ -333,6 +333,28 @@ Release CI owns [`releases/v1.json`](https://jianyu010.github.io/TeamUp/releases
 ## Hosted-runner rollout
 
 See [TeamUp Actions runner cutover](hosted-runner-cutover.md) for the trust boundary and rollout order. The eleven CI check names and the `merge-gate` status remain stable. The Weekly workflow publishes the existing schema 1 summary. Its report combines two separate artifacts, the real-agent `agents.json` and the model-free `perf.json`. A missing artifact or failed lane fails the weekly verdict. A successful lane's artifact can be reused when GitHub reruns only the failed lane. The private model worker owns weekly real-agent execution, review payloads, and model suggestions for issue labels. Public workflows remain responsible for publishing reviews, labels, and verdicts.
+
+### Weekly agent collection
+
+The public collector dispatches once and polls only the returned private run.
+If that run remains queued for 15 minutes without an observed start, the
+collector fails with `queued_timeout`. A run observed in progress keeps the
+existing 105-minute total collection budget. Its timeout is `running_timeout`.
+Other collection failures use `collection_error`. A queue timeout does not
+prove a runner is offline or that a scenario failed.
+
+On `queued_timeout` only, the collector requests cancellation once for the
+private weekly run returned by its own dispatch. This can race a start or
+fail, so the verdict stays red regardless of the cancellation response.
+There is no automatic retry of cancellation or dispatch. Check the private
+queue and restore capacity before rerunning the failed public lane. The
+new attempt requires its own matching result. Other private runs are untouched.
+
+The collector passes only these reason codes through the `agent_failure` job
+output. The report uses `TEAMUP_WEEKLY_AGENT_FAILURE` only to explain a missing
+`agents.json` on a failed weekly lane. Missing or unknown values retain the
+generic error. No diagnostic supplies evidence, changes the required cases,
+or allows a release. The verification of successful artifacts is unchanged.
 
 ## Local contributor checks
 

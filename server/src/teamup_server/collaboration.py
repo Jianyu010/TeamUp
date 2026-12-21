@@ -6,9 +6,11 @@ from teamup_core.collaboration import (
     ChangeListener,
     Collaboration,
     CollaborationError,
+    GuardedStorage,
     ObserveInbox,
     PresenceBinding,
     RetentionPass,
+    StorageGuard,
 )
 
 __all__ = [
@@ -17,7 +19,9 @@ __all__ = [
     "ChangeListener",
     "Collaboration",
     "CollaborationError",
+    "GuardedStorage",
     "ObserveInbox",
     "PresenceBinding",
     "RetentionPass",
+    "StorageGuard",
 ]

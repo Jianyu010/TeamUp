@@ -25,13 +25,15 @@ from ._binding_types import (
     TransitionListener,
     WakeTarget,
 )
-from ._config import Binding, owner_key
+from ._config import Binding, ConfigError, owner_key
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
 from ._reachability import (
+    DSH_BLOCKER_ACTIONS,
     POLL_FRESH_SECONDS,
     WakeOutcomes,
+    dsh_driver_blocker,
     reachability_report,
     restricts_senders,
     wake_readiness,
@@ -132,8 +134,14 @@ class BindingManager:
         drivers,
         *,
         signed_in_console: bool = False,
+        dsh_connect=None,
+        dsh_state_reader=None,
     ):
         self.server_url = config.server_url
+        self.secure_private = (
+            getattr(config, "secure_private", True) is True
+            and getattr(upstream, "public_rooms_only", False) is not True
+        )
         self._signed_in_console = signed_in_console and config.account_token is not None
         self.account_token = config.account_token
         self._account_verification = asyncio.Lock()
@@ -153,6 +161,9 @@ class BindingManager:
         )
         self._upstream = upstream
         self._notices = notices
+        self._dsh_state = getattr(config, "dsh_state", None)
+        self._dsh_connect = dsh_connect
+        self._dsh_state_reader = dsh_state_reader
         self._notifier = notifier
         self._drivers = drivers
         self._static = {
@@ -473,6 +484,10 @@ class BindingManager:
 
     def is_static(self, identity: tuple[str, str]) -> bool:
         return identity in self._static.values()
+
+    def installation_id(self, key: str) -> str | None:
+        install = self._installs.get(key)
+        return install.harness_instance_id if install else None
 
     def install_harnesses(self) -> set[str]:
         return set(self._install_harnesses)
@@ -1065,6 +1080,14 @@ class BindingManager:
             self._notices.session_member_binding(self.state_profile, identity),
         )
 
+    def _refresh_dsh_state(self, kind) -> None:
+        """Re-read the DSH state configuration the connect writer owns."""
+        if kind != "dsh" or self._dsh_connect is None:
+            return
+        read, value = self._dsh_connect()
+        if read:
+            self._dsh_state = value
+
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)
         if lease.kind not in PERSISTED_LEASE_KINDS or lease.token is not None:
@@ -1079,6 +1102,7 @@ class BindingManager:
         if lease.kind in PERSISTED_LEASE_KINDS and lease.token is None:
             self._notices.set_session_lease(*identity, lease.kind, lease.address)
         self.leases[identity] = lease
+        self._refresh_dsh_state(lease.kind)
         if session := self.sessions.get(identity):
             session.harness_changed.set()
             session.reachability_changed.set()
@@ -1123,6 +1147,8 @@ class BindingManager:
 
     def dm_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         sender = notice.get("sender_member_id")
+        if not self.secure_private:
+            return False
         if notice.get("kind") != "dm" or not isinstance(sender, str) or not is_uuid(sender):
             return False
         session = self.sessions.get(identity)
@@ -1304,7 +1330,7 @@ class BindingManager:
 
     def wake_readiness(self, session: Session) -> dict:
         """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
-        return wake_readiness(
+        readiness = wake_readiness(
             self._base_reachability(session),
             wake_connected=session.wake_connected,
             polling=self.polling(session),
@@ -1314,6 +1340,26 @@ class BindingManager:
                 member_id=session.member_id,
             ),
         )
+        lease = self.leases.get(session.identity)
+        kind = lease.kind if lease is not None else getattr(session, "kind", None)
+        dsh_state = self._dsh_state
+        if self._dsh_state_reader is not None:
+            try:
+                # The same profile the connect writer updates, read at report time.
+                dsh_state = self._dsh_state_reader()
+            except (ConfigError, OSError, ValueError):
+                dsh_state = self._dsh_state
+        override = dsh_driver_blocker(
+            kind, self._drivers.get("dsh") is not None, dsh_state
+        )
+        if override is not None and readiness["blocker"] == "no_driver":
+            # A DSH binding without a usable path names the reason and the fix.
+            readiness = {
+                **readiness,
+                "blocker": override,
+                "action": DSH_BLOCKER_ACTIONS[override],
+            }
+        return readiness
 
     # Swappable Member & Wake Binding Operations ----------------------------
 
@@ -1420,7 +1466,7 @@ class BindingManager:
                 account_members = listing["members"]
                 account_members_status = "ready"
         private_status = {}
-        if bound_member is None:
+        if bound_member is None or not self.secure_private:
             require_snapshot()
         else:
             require_recipient(bound_member)

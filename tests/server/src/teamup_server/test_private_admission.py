@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from legacy_invitations import seed_legacy_invitation
 from teamup_server.main import create_app
 
 
@@ -174,26 +175,30 @@ def test_tokenized_invitation_lifecycle_and_security(tmp_path: Path) -> None:
     ).json()["room_id"]
 
     req_id = str(uuid4())
-    inv = client.post(
-        f"/v1/rooms/{room_a}/invitations",
-        headers=_auth(alice_tok),
-        json={"member_id": bob_id, "client_request_id": req_id, "issue_token": True},
+    legacy = seed_legacy_invitation(
+        db_path,
+        room_id=room_a,
+        invitee_member_id=bob_id,
+        issuer_token=alice_tok,
+        client_request_id=req_id,
+        now=clock.now,
     )
-    assert inv.status_code == 200, inv.text
-    inv_body = inv.json()
-    inv_id = inv_body["invitation_id"]
-    raw_token = inv_body["invitation_token"]
-    assert isinstance(raw_token, str) and len(raw_token) >= 32
+    inv_id = legacy["invitation_id"]
+    raw_token = legacy["invitation_token"]
 
-    # Idempotent retry never returns raw invitation_token again.
-    retry = client.post(
+    # The retired option is refused and creates no invitation or DM.
+    retired = client.post(
         f"/v1/rooms/{room_a}/invitations",
         headers=_auth(alice_tok),
-        json={"member_id": bob_id, "client_request_id": req_id, "issue_token": True},
+        json={"member_id": carol_id, "client_request_id": str(uuid4()), "issue_token": True},
     )
-    assert retry.status_code == 200
-    assert retry.json()["invitation_id"] == inv_id
-    assert "invitation_token" not in retry.json()
+    assert retired.status_code == 409
+    assert retired.json()["error"]["code"] == "invitation_token_retired"
+    with sqlite3.connect(db_path) as con:
+        assert con.execute(
+            "SELECT COUNT(*) FROM room_invitations WHERE invitee_member_id = ?",
+            (carol_id,),
+        ).fetchone()[0] == 0
 
     # Raw token is never stored in SQLite or returned by list endpoints.
     with sqlite3.connect(db_path) as con:
@@ -307,13 +312,15 @@ def test_removal_revokes_invites_and_durable_join_strips_token(tmp_path: Path) -
         json={"name": "Durable Private", "visibility": "private"},
     ).json()["room_id"]
 
-    inv = client.post(
-        f"/v1/rooms/{room_id}/invitations",
-        headers=_auth(alice_tok),
-        json={"member_id": bob_id, "client_request_id": str(uuid4()), "issue_token": True},
-    ).json()
-    inv_id = inv["invitation_id"]
-    raw_token = inv["invitation_token"]
+    legacy = seed_legacy_invitation(
+        db_path,
+        room_id=room_id,
+        invitee_member_id=bob_id,
+        issuer_token=alice_tok,
+        client_request_id=str(uuid4()),
+    )
+    inv_id = legacy["invitation_id"]
+    raw_token = legacy["invitation_token"]
 
     caps = client.get("/v1/sync/capabilities", headers=_auth(bob_tok)).json()
     gen = caps["server_generation"]

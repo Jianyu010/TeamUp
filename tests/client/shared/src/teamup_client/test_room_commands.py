@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -38,6 +39,7 @@ class Server:
         self.fail_before_commit = False
         self.deny = False
         self.denial_code = "forbidden"
+        self.denial_reason = None
         self.revoke_after_commit = False
         self.restore_on_hydration = False
         self.task = {"room_id": ROOM, "task_id": TASK, "title": "Private task"}
@@ -95,7 +97,7 @@ class Server:
             self.fail_before_commit = False
             raise ClientError("unavailable", "request dropped")
         if self.deny:
-            raise ClientError(self.denial_code, "server denial")
+            raise ClientError(self.denial_code, "server denial", reason=self.denial_reason)
         operation = body["operation_id"]
         if operation not in self.receipts:
             kind = body["kind"]
@@ -115,6 +117,9 @@ class Server:
                     }
                 )
                 receipt["message_id"] = message_id
+                receipt["membership_id"] = self.membership
+                receipt["member_id"] = MEMBER
+                receipt["version"] = self.version
             elif kind in {"create_task", "record_task_progress"}:
                 receipt["task_id"] = TASK
             elif kind == "join_room":
@@ -131,6 +136,13 @@ class Server:
                 self.membership = None
                 self.membership_revision += 1
                 receipt["departure_event_id"] = 71
+            elif kind == "handoff_leadership":
+                receipt.update(
+                    leader_member_id=MEMBER,
+                    leadership_epoch=2,
+                    pending=False,
+                    left=False,
+                )
             else:
                 receipt["version"] = body["parameters"]["version"]
             self.receipts[operation] = {
@@ -217,6 +229,28 @@ def test_ambiguous_retry_keeps_unknown_when_replay_is_blocked(tmp_path, changed)
             assert still_blocked.value.code == "command_outcome_unknown"
         assert len(server.attempts) == (2 if changed == "deny" else 1)
         assert not server.hydrations
+
+    asyncio.run(scenario())
+
+
+def test_uncertain_attempt_then_handoff_refusal_has_no_reason(tmp_path):
+    async def scenario():
+        server = Server()
+        server.commands.append("handoff_leadership")
+        server.fail_after_commit = True
+        handoff = {"room_id": ROOM, "leadership_epoch": 1, "mode": "auto"}
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = server.client(store)
+            with pytest.raises(ClientError) as lost:
+                await client.execute(Binding(), "handoff_room_leadership", handoff)
+            assert lost.value.code == "command_outcome_unknown"
+            server.deny = True
+            server.denial_code = "conflict"
+            server.denial_reason = "stale_epoch"
+            with pytest.raises(ClientError) as blocked:
+                await client.execute(Binding(), "handoff_room_leadership", handoff)
+            assert blocked.value.code == "command_outcome_unknown"
+            assert blocked.value.reason is None
 
     asyncio.run(scenario())
 
@@ -361,7 +395,7 @@ def test_late_receipt_cannot_release_row_after_local_revocation(tmp_path):
     asyncio.run(scenario())
 
 
-def test_reconnect_reconciles_receipt_without_hydrating_private_result(tmp_path):
+def test_reconnect_does_not_resend_unknown_and_explicit_retry_recovers_receipt(tmp_path):
     async def scenario():
         server = Server()
         server.fail_after_commit = True
@@ -376,14 +410,16 @@ def test_reconnect_reconciles_receipt_without_hydrating_private_result(tmp_path)
             await client.retry_pending(Binding())
             await client.retry_pending(Binding())
             assert not server.hydrations
-            assert server.attempts == [server.attempts[0]] * 2
+            assert len(server.attempts) == 1, "unknown is never resent automatically"
+            # The explicit authorized same-key retry is an idempotent write that
+            # recovers the original receipt and hydrates the original result.
             assert await send(client) == server.messages[0]
-            assert len(server.attempts) == 2
+            assert server.attempts == [server.attempts[0]] * 2
 
     asyncio.run(scenario())
 
 
-def test_ambiguous_background_retry_runs_only_once_across_restarts(tmp_path):
+def test_ambiguous_unknown_is_never_resent_automatically_across_restarts(tmp_path):
     async def scenario():
         server = Server()
         server.fail_after_commit = True
@@ -393,15 +429,14 @@ def test_ambiguous_background_retry_runs_only_once_across_restarts(tmp_path):
             pytest.raises(ClientError, match="outcome"),
         ):
             await send(server.client(store))
-        server.fail_after_commit = True
         with open_room_store(socket_path) as store:
             await server.client(store).retry_pending(Binding())
         with open_room_store(socket_path) as store:
             client = server.client(store)
             await client.retry_pending(Binding())
-            assert server.attempts == [server.attempts[0]] * 2
+            assert len(server.attempts) == 1
             assert await send(client) == server.messages[0]
-        assert server.attempts == [server.attempts[0]] * 3
+        assert server.attempts == [server.attempts[0]] * 2
 
     asyncio.run(scenario())
 
@@ -687,3 +722,410 @@ def test_wake_reply_can_follow_an_ordinary_post_with_the_same_key(tmp_path, expl
         assert "wake_event_id" not in server.attempts[0]["parameters"]
         assert server.attempts[1]["parameters"].get("wake_event_id") == (42 if explicit else None)
     asyncio.run(scenario())
+
+
+def test_identity_kinds_use_the_room_command_queue_only(tmp_path):
+    invitation = "00000000-0000-4000-8000-000000000004"
+    peer = "00000000-0000-4000-8000-000000000005"
+    dm = "00000000-0000-4000-8000-000000000006"
+    paths = []
+
+    async def request(method, path, token, *, query=None, body=None):
+        paths.append((method, path))
+        if (method, path) == ("GET", "/sync/capabilities"):
+            return {
+                "version": 1,
+                "server_generation": "generation-1",
+                "commands": ["invite", "revoke_invitation", "handoff_leadership"],
+            }
+        if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+            return {
+                "server_generation": "generation-1",
+                "member_id": MEMBER,
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "membership_revision": 1,
+            }
+        if (method, path) == ("GET", "/rooms"):
+            return {
+                "rooms": [
+                    {
+                        "room_id": ROOM,
+                        "membership_id": "1" * 32,
+                        "current_board_version": 1,
+                        "acked_board_version": 1,
+                    }
+                ]
+            }
+        if (method, path) == ("GET", f"/dms/{dm}/messages"):
+            assert query == {"after": 0, "limit": 1}
+            return {
+                "messages": [
+                    {
+                        "message_id": 1,
+                        "dm_id": dm,
+                        "sender_member_id": MEMBER,
+                        "client_message_id": "invitation-message-1",
+                        "text": "You are invited to join the TeamUp room.",
+                        "created_at": "2026-12-19T00:00:00Z",
+                    }
+                ]
+            }
+        assert (method, path) == ("POST", "/room-commands")
+        kind = body["kind"]
+        if kind == "invite":
+            receipt = {
+                "kind": kind,
+                "room_id": ROOM,
+                "message_id": 1,
+                "dm_id": dm,
+                "invitation_id": invitation,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            }
+        elif kind == "revoke_invitation":
+            receipt = {
+                "kind": kind,
+                "room_id": ROOM,
+                "invitation_id": invitation,
+                "invitee_member_id": peer,
+                "issuer_member_id": MEMBER,
+                "status": "revoked",
+                "created_at": "2026-12-19T00:00:00Z",
+                "expires_at": "2026-12-20T00:00:00Z",
+            }
+        else:
+            receipt = {
+                "kind": kind,
+                "room_id": ROOM,
+                "leader_member_id": peer,
+                "leadership_epoch": 2,
+                "pending": False,
+                "left": False,
+            }
+        return {
+            "operation_id": body["operation_id"],
+            "server_generation": "generation-1",
+            "receipt": receipt,
+        }
+
+    async def scenario():
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = RoomCommands(store, request, lambda _binding: True)
+            invited = await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            )
+            assert invited == {
+                "message_id": 1,
+                "dm_id": dm,
+                "sender_member_id": MEMBER,
+                "client_message_id": "invitation-message-1",
+                "text": "You are invited to join the TeamUp room.",
+                "created_at": "2026-12-19T00:00:00Z",
+                "invitation_id": invitation,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            }
+            assert await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            ) == invited
+            revoked = await client.execute(
+                Binding(),
+                "revoke_room_invitation",
+                {"room_id": ROOM, "invitation_id": invitation},
+            )
+            assert revoked["status"] == "revoked"
+            handed = await client.execute(
+                Binding(),
+                "handoff_room_leadership",
+                {"room_id": ROOM, "leadership_epoch": 1, "mode": "auto"},
+            )
+            assert handed["leadership_epoch"] == 2
+        assert all(path == "/room-commands" for method, path in paths if method == "POST")
+        assert not any("/invitations" in path or "leadership/handoff" in path for _, path in paths)
+
+    from teamup_client._room_commands import RoomCommands
+
+    asyncio.run(scenario())
+
+
+def test_invite_result_degrades_to_the_receipt_when_the_dm_is_gone(tmp_path):
+    from teamup_client._room_commands import RoomCommands
+
+    invitation = "00000000-0000-4000-8000-000000000004"
+    peer = "00000000-0000-4000-8000-000000000005"
+    dm = "00000000-0000-4000-8000-000000000006"
+    posts = []
+
+    async def request(method, path, token, *, query=None, body=None):
+        if (method, path) == ("GET", "/sync/capabilities"):
+            return {
+                "version": 1,
+                "server_generation": "generation-1",
+                "commands": ["invite"],
+            }
+        if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+            return {
+                "server_generation": "generation-1",
+                "member_id": MEMBER,
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "membership_revision": 1,
+            }
+        if (method, path) == ("GET", "/rooms"):
+            return {
+                "rooms": [
+                    {
+                        "room_id": ROOM,
+                        "membership_id": "1" * 32,
+                        "current_board_version": 1,
+                        "acked_board_version": 1,
+                    }
+                ]
+            }
+        if (method, path) == ("GET", f"/dms/{dm}/messages"):
+            return {"messages": []}
+        assert (method, path) == ("POST", "/room-commands")
+        posts.append(body["operation_id"])
+        return {
+            "operation_id": body["operation_id"],
+            "server_generation": "generation-1",
+            "receipt": {
+                "kind": "invite",
+                "room_id": ROOM,
+                "message_id": 1,
+                "dm_id": dm,
+                "invitation_id": invitation,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            },
+        }
+
+    async def scenario():
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = RoomCommands(store, request, lambda _binding: True)
+            expected = {
+                "room_id": ROOM,
+                "invitation_id": invitation,
+                "message_id": 1,
+                "dm_id": dm,
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            }
+            first = await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            )
+            assert first == expected
+            assert await client.execute(
+                Binding(),
+                "invite_to_room",
+                {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+            ) == expected
+            # A replay is a fresh submission; the Server returns the same receipt
+            # and the Client rebuilds the same degraded result.
+            assert len(posts) == 2 and posts[0] != posts[1]
+
+    asyncio.run(scenario())
+
+
+def test_invite_result_rejects_a_foreign_dm_sender(tmp_path):
+    from teamup_client._room_commands import RoomCommands
+
+    peer = "00000000-0000-4000-8000-000000000005"
+    dm = "00000000-0000-4000-8000-000000000006"
+
+    async def request(method, path, token, *, query=None, body=None):
+        if (method, path) == ("GET", "/sync/capabilities"):
+            return {
+                "version": 1,
+                "server_generation": "generation-1",
+                "commands": ["invite"],
+            }
+        if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+            return {
+                "server_generation": "generation-1",
+                "member_id": MEMBER,
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "membership_revision": 1,
+            }
+        if (method, path) == ("GET", "/rooms"):
+            return {
+                "rooms": [
+                    {
+                        "room_id": ROOM,
+                        "membership_id": "1" * 32,
+                        "current_board_version": 1,
+                        "acked_board_version": 1,
+                    }
+                ]
+            }
+        if (method, path) == ("GET", f"/dms/{dm}/messages"):
+            return {
+                "messages": [
+                    {
+                        "message_id": 1,
+                        "dm_id": dm,
+                        "sender_member_id": peer,
+                        "client_message_id": "invitation-message-1",
+                        "text": "You are invited to join the TeamUp room.",
+                        "created_at": "2026-12-19T00:00:00Z",
+                    }
+                ]
+            }
+        assert (method, path) == ("POST", "/room-commands")
+        return {
+            "operation_id": body["operation_id"],
+            "server_generation": "generation-1",
+            "receipt": {
+                "kind": "invite",
+                "room_id": ROOM,
+                "message_id": 1,
+                "dm_id": dm,
+                "invitation_id": "00000000-0000-4000-8000-000000000004",
+                "expires_at": "2026-12-20T00:00:00Z",
+                "status": "pending",
+            },
+        }
+
+    async def scenario():
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = RoomCommands(store, request, lambda _binding: True)
+            with pytest.raises(ClientError) as failure:
+                await client.execute(
+                    Binding(),
+                    "invite_to_room",
+                    {"room_id": ROOM, "member_id": peer, "client_request_id": "invite-1"},
+                )
+            assert failure.value.code == "command_result_unavailable"
+
+    asyncio.run(scenario())
+
+
+def test_client_has_no_direct_handoff_or_invitation_write_routes():
+    import ast
+
+    import teamup_client
+
+    root = Path(teamup_client.__file__).resolve().parent
+    allowed = {
+        "_room_commands.py",
+        "_authority_inbox.py",
+        "_authority_rooms.py",
+        "_authority_upstream.py",
+    }
+    forbidden_literals = (
+        "/leadership/handoff",
+        "/leadership/confirm",
+        "/invitations/{invitation_id}/revoke",
+    )
+    forbidden_post_routes = {
+        "/rooms/{room_id}/invitations",
+        "/rooms/{room_id}/leadership/handoff",
+        "/rooms/{room_id}/leadership/confirm",
+        "/rooms/{room_id}/invitations/{invitation_id}/revoke",
+    }
+    from teamup_client._console import FOCUSED_ROOM_WRITES
+
+    assert not {"invitations", "leadership/handoff", "leadership/confirm"} & set(
+        FOCUSED_ROOM_WRITES.values()
+    )
+    for path in root.rglob("*.py"):
+        if path.name in allowed:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for route in forbidden_literals:
+            assert route not in text, f"{path.name} still defines {route}"
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "Operation"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[1], ast.Constant)
+            ):
+                continue
+            assert not (
+                node.args[0].value == "POST"
+                and node.args[1].value in forbidden_post_routes
+            ), f"{path.name} still defines a direct POST {node.args[1].value}"
+
+
+def test_receipt_field_tables_match_and_hide_text_or_tokens():
+    from teamup_client._room_commands import RECEIPT_FIELDS
+    from teamup_core.collaboration import _COMMAND_RECEIPT_FIELDS
+
+    assert RECEIPT_FIELDS == _COMMAND_RECEIPT_FIELDS
+    old = {
+        "room_id", "membership_id", "member_id", "version", "message_id",
+        "task_id", "departure_event_id",
+    }
+    for kind in (
+        "create_room", "join_room", "leave_room", "remove_member",
+        "publish_board", "acknowledge_board", "send_message", "create_task",
+        "join_task", "record_task_progress", "finish_task",
+    ):
+        assert RECEIPT_FIELDS[kind] == old
+    for fields in RECEIPT_FIELDS.values():
+        assert "text" not in fields
+        assert not any(field.endswith("_token") for field in fields)
+
+
+def test_main_era_receipt_shapes_are_still_accepted():
+    from teamup_client._room_commands import RoomCommands
+    from teamup_client._room_store import StoredCommand
+
+    generation = "generation-1"
+    shapes = {
+        "create_room": ({"room_id": ROOM, "membership_id": "1" * 32}, {}),
+        "join_room": ({"room_id": ROOM, "membership_id": "1" * 32}, {}),
+        "leave_room": ({"room_id": ROOM, "departure_event_id": 7}, {}),
+        "remove_member": (
+            {"room_id": ROOM, "member_id": MEMBER, "departure_event_id": 7},
+            {"target_member_id": MEMBER},
+        ),
+        "publish_board": ({"room_id": ROOM, "version": 6}, {"version": 5}),
+        "acknowledge_board": ({"room_id": ROOM, "version": 5}, {"version": 5}),
+        "send_message": (
+            {
+                "room_id": ROOM,
+                "membership_id": "1" * 32,
+                "member_id": MEMBER,
+                "message_id": 42,
+            },
+            {},
+        ),
+        "create_task": ({"room_id": ROOM, "task_id": TASK}, {}),
+        "join_task": ({"room_id": ROOM, "task_id": TASK}, {}),
+        "record_task_progress": ({"room_id": ROOM, "task_id": TASK}, {}),
+        "finish_task": ({"room_id": ROOM, "task_id": TASK}, {}),
+    }
+    for kind, (receipt, parameters) in shapes.items():
+        command = StoredCommand(
+            operation_id="op",
+            room_id=ROOM,
+            generation=generation,
+            membership_id=None,
+            intent="",
+            request={"kind": kind, "parameters": parameters},
+            attempts=0,
+            blocked=False,
+            receipt=None,
+        )
+        result = {
+            "operation_id": "op",
+            "server_generation": generation,
+            "receipt": {"kind": kind, **receipt},
+        }
+        assert RoomCommands._validate_receipt(command, command.request, result) == {
+            "kind": kind,
+            **receipt,
+        }

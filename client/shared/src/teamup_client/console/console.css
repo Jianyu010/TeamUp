@@ -548,7 +548,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   #connection[data-phase]::after { animation: none; }
 }
 :root:is([data-connection="connecting"], [data-connection="updating"]) :is(
-  #team-nav, #open-room-archive, #retired-sessions, #focus-tab, #archive-room,
+  #team-nav, #open-room-archive, #open-room-share, #retired-sessions, #focus-tab, #archive-room,
   #wake-settings, #board-publish, #board-edit, .task-actions, .task-expanded label
 ) { display: none; }
 #task-lanes[data-stale] :is(.task-actions, .task-expanded label) { display: none; }
@@ -734,6 +734,23 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   display: block; padding: 6px 8px; border-radius: 6px; background: #141d1c;
   font: 11.5px/1.35 ui-monospace, monospace; word-break: break-all; color: #b8e3d4;
 }
+#settings-pane-invite :is(h3, h4, p) { margin: 0; }
+#settings-pane-invite .settings-section { min-width: 0; overflow-wrap: anywhere; }
+#focus-share-section { border-top: 1px solid var(--edge); padding-top: 16px; }
+#settings-pane-invite form { gap: 10px; }
+#settings-pane-invite .invite-token-box { min-width: 0; }
+#settings-pane-invite .invite-token-box code { user-select: all; }
+.room-actions { display: flex; gap: 6px 10px; flex-wrap: wrap; justify-content: center; }
+.room-actions button { min-width: 0; white-space: normal; }
+#open-room-share { color: var(--accent); }
+.stage[data-page="room"] #open-room-share { display: none; }
+#room-share-dialog { overflow-wrap: anywhere; }
+#room-share-dialog label { display: grid; gap: 5px; margin-block: 12px; }
+#room-share-dialog :is(input, select, textarea) {
+  width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--edge);
+  border-radius: 7px; background: #1e2929; color: inherit; font: inherit;
+}
+#room-share-dialog .session-dialog-actions { flex-wrap: wrap; }
 .retention-box h4 { margin: 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
 
 #creation-retention, #focus-disclosure { overflow-wrap: anywhere; }
@@ -756,7 +773,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #host-actions:not(:empty) { border-top: 1px solid var(--edge); padding-top: 10px; margin-top: 14px; }
 #profile-form { padding: 20px; min-width: 0; }
 #profile-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
-#profile-grant { display:grid; margin-top:14px; gap:5px; color:var(--muted); font-size:12px; }
 #profile-title { font-size: 17px; font-weight: 620; overflow-wrap: anywhere; }
 #profile-help { color: var(--muted); font-size: 13px; }
 #profile-inputs, .adapter-fields { display: grid; gap: 12px; }
@@ -764,7 +780,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .adapter-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
 #profile-inputs label { display: grid; min-width: 0; gap: 4px; font-size: 13px; }
 .adapter-fields label:only-child, .adapter-fields label:has(input:is([type="password"],[name="url"])), .adapter-fields label:has(.file-field), .adapter-fields label:last-child:nth-child(odd) { grid-column: 1 / -1; }
-#profile-grant input, #profile-inputs :is(input,select) {
+#profile-inputs :is(input,select) {
   font: inherit; color: inherit; padding: 8px 10px; min-width: 0; width: 100%; border-radius: 6px;
   border: 1px solid var(--edge); background: var(--panel);
 }

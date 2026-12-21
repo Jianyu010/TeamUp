@@ -1,0 +1,205 @@
+# Windows Server storage privacy
+
+**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](../modules/server-backup.md), [update worker](../modules/server-update-worker.md) and [designated Client](../modules/designated-client.md) contracts remain in force. The Windows policy below awaits review. It is the authoritative policy for
+#492; [server-backup](../modules/server-backup.md#windows-host-492) summarizes
+how snapshot, restore and migration follow it. The first supported path is a
+solo, non-elevated install owned by the signed-in user. Service-account
+provisioning is deferred until an elevated second-account test exists and is
+not a supported path yet.
+
+## Evidence and limits
+
+Junfei reported two isolated starts in TeamUp Backend Design msg-64145. Windows 10.0.26300 x64, CPython 3.12.10, local wheel installation, Server and Core 0.4.12.dev36, loopback and an ephemeral port. Initial startup and restart on the same synthetic database each returned 200 for /v1/version and 401 for anonymous /v1/members/me. This covers local wheel startup only. Installer, service identity, ACL enforcement, backup, restore and updates remain unverified.
+
+The earlier Windows release trace at f6fd6396 reached scripts/ops/snapshot_sqlite.py:62 in both Native migration nodes. Missing os.geteuid stopped the parent ownership check before publication. Native migration remains Invalid. The following inventory is a source review. No repeat startup or real data access was performed.
+
+## Current checks and write order
+
+### Server and adjacent data
+
+- server/src/teamup_server/main.py:65–111 passes the database path to Collaboration. client/shared/core/src/teamup_core/collaboration.py:3176 opens SQLite and :9414 creates the private archive directory when needed. SQLite may create files at open or write time. These sites do not establish a Windows owner or DACL for the directory, database or sidecars.
+- server/src/teamup_server/maintenance_notices/__init__.py:60–108,121–138 requires an effective UID, checks ancestry and parent ownership and write permissions, and inspects sidecars and the regular owner-only file. It creates a missing file exclusively with mode 0600 and checks again. Without geteuid this path raises MaintenanceNoticesUnavailable before creation.
+- agent.json belongs to the Client. Under client/shared/src/teamup_client/, _designated.py:21–38,65–116 creates the authority directory and database before writing grants. Lines 147–160 check the directory, profile, pin and database on reopen. _room_runtime.py:20–35,45–51 creates and checks the room directory, locks the endpoint and, if needed, writes a temporary grant, links it into place and removes the temporary name. ipc.py:161–181 reads via private_file and validates grant shape and socket location. _local.py:26–91 checks type and symlinks on Windows without checking owner SID or DACL there. Type failure can follow creation. The designated Client separately requires owner-only provisioning.
+
+### Backup and restore
+
+Paths below are relative to scripts/ops/.
+
+| Source | Order and failure impact |
+| --- | --- |
+| dispatch_backup.py:13–41 and capture_backup.py:14–34 | Dispatch reads the configured mapping, restricts request and non-root account syntax and absolute database path, then constructs a sudo command. The mapping selects the run-as identity. Capture creates scratch staging (default /dev/shm) before snapshot_database. Only after success does it hash and stream the snapshot. Unix identities and scratch provisioning are separate prerequisites. |
+| snapshot_sqlite.py:17–50,53–97 | Resolve and stat destination parent. Require a directory, effective UID match and no group/other bits. Reject existing destination and SQLite sidecars. Open the directory, stage a fresh 0600 file, back up the read-only source, validate integrity and foreign keys, sync and hard-link without overwrite. Sync the directory. On OSError after publication attempt to remove the new name. Parent validation does not establish source ownership. Directory descriptors and relative linking remain dependencies. |
+| pull_backup.py:4,54–92,94–141,264–321 | Unix fcntl is imported before CLI handling. Open the repository without following the final link, require effective UID and exact 0700, then take a nonblocking exclusive lock. Create staging, chmod 0700, receive snapshots and write the manifest with exclusive creation and fchmod 0600. Sync files and validated stage before rename. Root sync error triggers an attempted rename back. Retention failure can leave a published generation. |
+| pull_backup.py:144–262,324–349 | Check repository, generation, manifest and expected files. Reads use no-follow opens and require regular files owned by the effective user with exact 0600. Metadata-only checks omit content verification. Cleanup checks abandoned directories before removal. Pruning renames expired generations before deletion. Failure can leave cleanup pending. |
+| restore_backup.py:20–61 | Check digest syntax and resolved destination parent (directory, effective owner, no group/other bits) before staging. Open input with O_NONBLOCK, require a regular file, copy to fresh 0600 staging and check its digest. Delegate SQLite validation and publication to snapshot_database. Digest mismatch can follow a temporary write. Input regularity and digest do not establish owner-only access. |
+
+### Update worker
+
+Paths below are relative to scripts/ops/server_update/. The CLI imports worker.py via __main__.py:10–12. Its fcntl import at worker.py:3 prevents stock Windows Python from reaching these checks. Locking, Unix socket IPC, service control, links and durability require separate platform decisions.
+
+| Source | POSIX order and failure impact |
+| --- | --- |
+| __main__.py:37–80, host.py:41–48,72–116 | Packaging takes a separate branch. Service and acknowledgement set umask 077, read configuration and validate paths, create the state directory with requested 0700, then stat state and socket parent. Require directories owned by the effective UID with no group/other access. Creation may precede refusal. Ordinary stat follows links. Config syntax does not establish config ownership. |
+| worker.py:48–84,129–140, host.py:186–203 | Open or create worker.lock before flock. Worker initialization opens jobs.sqlite3 and creates its table before the serve path calls ensure_paths. A database check failure can leave worker files. Recheck private directories, reject a database symlink, normally require a regular file and require a common filesystem with state. Recovery permits a missing database in specific phases. Same device does not prove private ancestry. |
+| worker.py:465–489 | Before stale socket removal require a socket owned by the effective UID, then probe it. A live listener or unrelated entry blocks binding. A refused connection permits unlink. Bind precedes chmod 0600. Close removes the address. |
+| worker.py:259–339, host.py:257–353,418–451,491–531 | Stage job and release first. Job directories request 0700 with exist_ok. Metadata and aliases may be written before stop. Stop precedes the quiesced snapshot, then switch, start and verify. Snapshot failure can occur with service stopped and staged state present. Metadata and symlink switches use temporary names and replacement. |
+| worker.py:347–415, host.py:453–489 | Recovery can arm a guard, stop, restore, switch back, check prepared state, release the guard and restart. Restore uses the saved digest when constructing a missing staged restore, moves sidecars, links the displaced database, syncs and replaces the database. Interrupted recovery can leave displaced files or a staged restore. The resume path depends on existing names. |
+
+Three distinctions matter for recovery.
+
+- pull_backup.py:113–141 in the parent ops directory checks the SSH result, receipt, nonzero size and digest before syncing the received file. A rejected stream may already have written staging bytes.
+- artifact.py:152–173,204–254 downloads into staging and checks the bundle and wheels. Those checks concern content. They do not establish ownership of the job directory. In worker.py:319–338 handled failures during restarting enter reconciliation. Other handled deployment failures mark the job failed.
+- host.py:418–441 checks a recovery guard's job ID before writing or removing it. This is deployment identity, separate from filesystem ownership. worker.py:431–440 records operator recovery only after a rollback failure and checks of the previous release and running version.
+
+## Proposed Windows contract
+
+1. **Identity.** Bind each private root to one provisioned user SID. Use the launching user's token user SID for a solo install or a dedicated account selected at service installation. Require the execution token user and object owner to match that expected SID. Never derive it from the target file. Separate Server data, backup repository, restore staging, worker state and Client grant roots. The backup receiver owns its repository. Transfers across identities require a separately approved protected handoff. A worker touching live data must use its approved owner or refuse.
+2. **Access.** In this initial profile only the owner SID may receive access to private objects. Require a protected root DACL granting that SID full control with file and directory inheritance. Require owner-only full control on descendants, either directly protected or inherited solely through the verified private tree. Check explicit, inherited and inherit-only entries, including propagation to future children. Reject absent, null or empty DACLs, other trustees including groups, Administrators and SYSTEM, deny entries, conditional or unknown ACEs, and missing owner rights. No implicit service exception. Privileged OS takeover and compromise of the owner account are outside this boundary.
+3. **Namespace.** Require persistent ACLs on a local volume. Validate ancestry from a trusted root. Reject rights permitting an untrusted principal to replace the tree or alter protection. Reject reparse points including junctions and symlinks at every private component, remote paths, alternate streams and ambiguous names. Require the expected object type and a single link on persistent private files. Existing POSIX release symlinks and temporary hard-link publication need separately reviewed Windows mechanisms. Protect configuration and executable integrity separately from private data.
+4. **Order.** Check caller, trusted parent and existing targets before reading secrets, opening SQLite, acquiring a writable lock, stopping a service or mutating state. Create missing objects exclusively with a private descriptor at creation. Verify owner, DACL and object identity on handles before use. Cover temporary files, SQLite sidecars, archives, credentials, manifests, locks, jobs, guards and displaced copies. Prevent path substitution across checks, including SQLite path reopens. Revalidate at publication, restart, recovery and deletion. If identity stability cannot be guaranteed, refuse.
+5. **Failure.** Refuse on missing identity, ACL query failure, unsupported host primitive or ambiguity. Never silently repair permissions or downgrade checks. Before publication preserve existing data and remove only verified new staging objects. After uncertain publication or interrupted cutover retain protected recovery evidence and block writes pending verified recovery. Report phase and stable category without raw paths, descriptors or credentials.
+
+### First use and verification
+
+The following operation names describe proposed behavior only. No such CLI is delivered here.
+
+- **verify** runs read-only under the expected identity. Inspect every path component, root, descendant, existing sidecar and discovery record. Reject incomplete enumeration, a changed object, an unsafe grant or an unsupported filesystem. Normal startup must verify before opening protected data. A missing root or one inheriting extra access requires explicit owner action. Startup must never repair it.
+- **provision** runs offline under the intended owner, with an explicit target and a trusted, non-replaceable parent. Confirm the token SID first. For a missing root, create it exclusively with its protected owner-only descriptor in the creation call. For an existing empty root, require matching owner, stable identity, safe ancestry and exclusive control against concurrent mutation. Show the proposed change and require explicit confirmation before replacing the DACL on that root alone. Refuse if emptiness cannot be guaranteed. Never take ownership.
+- For a nonempty tree allow only a fully verified no-op. Refuse unverified contents without recursive changes. A separate reviewed migration must handle populated legacy roots. After creation or change reopen and verify before returning success. On failure block use and require inspection. Record the operation, time, root identifier, change category (created, DACL replaced, unchanged or refused) and verification outcome in a protected audit log. Never log grant contents, raw paths or descriptors.
+
+### Windows primitives and inheritance
+
+Proposed dependency: Python ctypes calling Windows Advapi32 for token and descriptor operations, including [SetSecurityInfo](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo) for the approved empty-root change. Use explicit signatures, checked return values, deterministic handle and descriptor cleanup, and fail closed if the APIs are unavailable. No pywin32 dependency is proposed. A descriptor query alone provides no synchronization.
+
+Require both file and directory inheritance on every verified SQLite parent, with propagation to nested children. SQLite creates its own -wal, -shm and -journal files. Each must inherit the owner-only DACL at creation from that parent. Verify the parent before any SQLite open and check existing sidecars before reuse. Reject suppressed propagation or foreign grants. A later chmod or ACL rewrite cannot establish privacy at creation.
+
+### Local command endpoints
+
+At this revision client/shared/src/teamup_client/_local.py:95–111,269–286,306–352 checks loopback addresses, opens a local TCP port and uses a transport token. Loopback alone does not identify a Windows SID. The Client profile grant is a separate binding check. The update worker currently uses a Unix socket.
+
+For a future Windows implementation, require distinct local named pipes for the worker and Client control endpoints. Keep the owner SID policy above for each pipe. Supply an explicit owner-only DACL at creation, reject remote clients with PIPE_REJECT_REMOTE_CLIENTS and acquire the first instance using FILE_FLAG_FIRST_PIPE_INSTANCE. Keep the first instance alive while serving. Refuse a collision before publishing discovery information. Never attach to, remove or reuse a pre-existing endpoint. Restrict client rights to the individual data and security-query rights needed, excluding instance creation. Preserve operation and binding authorization after transport authentication.
+
+Publish a fresh unpredictable instance name only after successful creation, via the verified private root. Check the current discovery record and the pipe object's owner and DACL. These checks cannot establish the identity of the process at either end of the connection.
+
+On every connection, both sides must verify the peer before exchanging credentials or commands. The client uses [GetNamedPipeServerProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid) and the server uses [GetNamedPipeClientProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid) on the connected pipe. Each side must bind the result to the live peer process, read its process token's user SID and compare it with the independently provisioned SID for that peer. A PID alone is insufficient. Reject the connection and close the handle on either side's failure, including a stale record, SID mismatch, inaccessible token, process exit or unresolved PID reuse. Never dispatch a command on an unverified connection.
+
+Withdraw discovery before closing on shutdown. A foreign process may reserve a guessed name and cause refusal. It must never be accepted as the service. No silent fallback to an unauthenticated port. See [CreateNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea) and [pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
+
+### Proposed acceptance on disposable Windows fixtures
+
+| Case | Required observation |
+| --- | --- |
+| Provision and verify | Start refuses an empty owner directory inheriting SYSTEM or Administrators access. Verify leaves it unchanged. Explicit provision protects it, records the change and permits verify and start. Repeat provision makes no change. Refuse a populated unverifiable tree, owner mismatch or concurrent insertion without altering descendants. |
+| IPC isolation | The owner can connect with a valid grant. Reject an invalid binding. A second account cannot open the live pipe or add an instance. Force a first-instance collision and stale discovery in isolation. Startup refuses the collision and no secret or command reaches a substitute. Reject remote access. |
+| Peer identity | With a valid pipe descriptor, test a wrong server SID and a wrong client SID separately. Repeat with token lookup denied and peer replacement during verification. Each case must close the connection without credential disclosure or command execution. Reconnect and verify both peers again. |
+| SQLite creation during use | Exercise WAL and rollback journal modes separately. While writes are active inspect newly created -wal, -shm and -journal files for owner-only inherited access. A second account cannot open them. With child inheritance disabled refuse before SQLite creates a sidecar. |
+| Owner-only fresh and reopened roots | Initial start and restart succeed. Inspect every created file and sidecar under load. A second ordinary account cannot list private contents, read, write, replace, delete or change permissions. |
+| Snapshot, pull, check and restore | Validate source and destination separately, verify digest and SQLite integrity, restore to a fresh name and reopen. Wrong digest, existing target or sidecar leaves the target unchanged. Concurrent pulls admit one writer. |
+| Worker and recovery | Exercise lock contention, job reload, unavailable endpoint, interrupted publication and rollback on a supported service implementation. No stop on failed preflight. Verify guard, database and sidecars after each interruption. |
+| Wrong owner or grant | Test owner mismatch despite apparent access, direct or inherited read/write/delete rights for another SID, inherit-only grants, broad groups, null and empty DACLs, inaccessible descriptors and unsupported filesystems. Each must fail closed before protected use. |
+| Namespace changes | Test ancestor junction, final symlink, external hard link, substitution between validation and open, parent delete-child access and changed ACL on restart. Verify no redirected write or unrelated deletion. |
+| Client boundary | Reject exposed agent.json or profile directory before grant use. Verify Server snapshots exclude Client grants. |
+| Release evidence | Run both Native migration nodes and the full release matrix at the implementation SHA. Retain failures and skips. Record Windows build, Python, storage type, account model and redacted outcomes independently of startup evidence. |
+
+Terminology follows Microsoft's [security descriptors](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptors), [null and empty DACLs](https://learn.microsoft.com/en-us/windows/win32/secauthz/null-dacls-and-empty-dacls), [inherited ACEs](https://learn.microsoft.com/en-us/windows/win32/secauthz/automatic-propagation-of-inheritable-aces), [handle queries](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo) and [reparse points](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points). See also [Python fcntl](https://docs.python.org/3/library/fcntl.html).
+
+## Database-lifetime guard (#492 implementation)
+
+The Server supplies a platform-neutral guard factory to `Collaboration`; Core
+owns exactly one acquired guard for the Collaboration lifetime and no Windows
+code enters Core. The guard is acquired before the first path resolution or
+SQLite open and is released once, after new opens stop and active connections
+drain. A drain timeout is reported and the guard stays held until process exit.
+Client `_designated.py` and caller-owned fold connections keep their existing
+behavior and are outside this Windows Server claim.
+
+`GuardedStorage` exposes the verified path, identity, `verify()`, and `close()`.
+On Windows it holds the database file open with real read access,
+`FILE_SHARE_READ|FILE_SHARE_WRITE` and no `FILE_SHARE_DELETE`, so rename,
+delete and replacement fail while the guard lives. Acquisition validates the
+original path components before resolving, rejects reparse points and unsafe
+ancestors, verifies owner, rights, inheritance, single link and file identity,
+and covers zero-connection gaps.
+
+Checks run before every SQLite open, before the first statement, before a write
+begins and immediately before COMMIT inside the rollback scope. A failure rolls
+back; no check after COMMIT may turn a committed write into an error. Sidecars
+are verified before open, and a newly created sidecar must inherit the private
+parent. A sidecar that vanishes or is delete-pending is treated as absent. On a
+volume without POSIX delete semantics, a delete-pending sidecar can still exist
+under its name and make the open fail with access denied; that path fails
+storage closed. This fail-closed behavior is an accepted NTFS assumption, not a
+recovery guarantee.
+
+For Windows solo setup, `serve` and `accounts create` may initialize a missing
+database only under a verified private root. Other account commands,
+`rotate-sync-generation` and `reconcile-restore` require an initialized TeamUp
+database. A missing prior deployment is never silently initialized. A
+one-use first-setup marker is written only by `provision` on a fresh root;
+provision never re-arms an existing root. `provision --for-migration` creates
+a fresh root without a marker for an explicit migration. Before creating a
+missing database, `serve` and `accounts create` consume the marker exclusively
+and durably; a missing database with no marker is refused. Only new empty
+database creation requires a marker; restore and migration may populate a
+marker-free root. If a marker exists, restore and migration consume it durably
+before populating, or refuse. A leftover marker is consumed before opening an
+existing database; if consumption cannot be confirmed, refuse. Tests:
+simultaneous first starts, consumption failure, copy then loss before first
+start, provision/copy/start/stop/remove/restart, and restore into marker and
+marker-free roots.
+
+An existing empty or incomplete file is refused and preserved for inspection,
+with recovery documented to a fresh path. A zero-length existing main is
+refused before any SQLite open, whether or not a WAL exists. An existing
+nonempty database is inspected through SQLite in guarded `mode=ro` before any
+writable open; `immutable=1` is never used. A busy or locked inspection is
+`private_path_database_busy`; another SQLite inspection failure (failed open,
+I/O or corruption error) is `private_path_database_unreadable`; a readable
+database whose schema is not a recognized TeamUp schema is
+`private_path_database_uninitialized`. No recognized schema plus a
+nonempty WAL yields `database_uninitialized_with_wal`, and both files stay
+together. A visible schema with a damaged WAL is a known startup limitation
+tracked in #554, not a guarantee of detection. Byte comparisons are
+refusal-test evidence, not a recovery mechanism. Older supported schema
+versions count as initialized and still upgrade; fold databases are refused.
+
+The offline migration checker requires a cleanly stopped database with all
+writers stopped through the copy. It refuses a missing or zero-length main
+before any SQLite open. A nonempty WAL or any rollback journal stops the
+migration in v1 even if a disposable copy recovers; the checker returns an
+explicit inconclusive result (exit 2). In that uncertain state it never opens
+the originals. A 0-byte `-wal` and a `-shm` left by a clean
+read-only check may remain in place; they are neither copied nor deleted. The
+checker never reports safe from uncertain sidecar state and never deletes a
+sidecar. Seeing a schema alone cannot prove the absence of archive paths, so
+it covers an archive path that is only in a valid WAL and the damaged-WAL case
+with an archive record.
+
+Publication holds the verified destination parent throughout. The staged
+identity is recorded before the SQLite guard is released and compared after
+reacquisition; the reacquired handle revalidates and performs the
+non-replacing rename. Cleanup removes only verified staging objects. A
+pre-publication failure leaves no partial destination; after the rename, an
+unconfirmed destination is retained and automatic retry is prohibited. When
+publication succeeded but staging cleanup then failed, keep exit 0, print no
+success text on stdout, and print one path-free stderr warning that private
+staging was retained; an unconfirmed publication stays exit 4 and prints the
+same warning. A pre-publication failure keeps its original error. Stable
+exit results: `published_unconfirmed` is exit 4 and is propagated unchanged by
+restore; `shutdown_drain_timeout` is exit 5. For exit 4, inspect the
+destination and do not retry automatically; for exit 5, stop writers and
+retain protection until process exit. The source read and the separate
+maintenance-notice store use their own guards. POSIX remains unchanged.
+
+Tests: exclusive creation and reuse; handle transition; post-rename failure;
+parent-directory change; simultaneous Server and `accounts` access;
+snapshot/restore to fresh destinations; sidecar creation, cleanup and recovery;
+pre-commit crash with refusal and byte preservation, distinguished from a
+permission change immediately before COMMIT that must roll back; shutdown
+during a transaction; staging replacement; check then copy then start with an
+empty WAL and SHM left in place; crash after the first schema commit but
+before checkpoint; empty
+main plus unrecoverable WAL; archive path only in a valid WAL; marker
+consumption and missing-database restart; refusal before mutation when
+stability is unavailable. Record the filesystem, Windows build, Python and the
+owner-only threat model.

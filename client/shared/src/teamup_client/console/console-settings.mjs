@@ -1,6 +1,8 @@
 const get = id => document.getElementById(id);
 const messages = {
   not_sent: "Could not connect. Your message was not sent. Retry when the connection returns.",
+  unsupported_capability: "Multiple channels require verified public room support on every channel.",
+  unsupported_connection: "This connection type is no longer supported. Remove it to delete its saved record.",
   invalid_configuration: "Check the address, port and required fields.",
   invalid_name: "Enter a unique connection name.",
   host_verification_failed: "Verify the host key with your operator and add it to OpenSSH known hosts.",
@@ -46,12 +48,17 @@ async function request(op, body = {}) {
     if (response?.status === 401 || response?.status === 403) throw new Error("access_denied");
     throw new Error(op === "send" ? "outcome_unknown" : "unavailable");
   }
-  if (!response.ok || result.error) throw new Error(result.error || "unavailable");
+  if (!response.ok || result.error) {
+    const error = new Error(result.error || "unavailable");
+    if (/^[CG][A-Za-z0-9]*$/.test(result.channel)) error.channel = result.channel;
+    throw error;
+  }
   return result;
 }
 
 function report(error) {
-  return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
+  const reason = messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
+  return error.channel ? error.channel + " - " + reason : reason;
 }
 
 export function startSettings() {
@@ -103,6 +110,27 @@ export function startSettings() {
     return label;
   }
 
+  function removeButton(profile) {
+    return button("Remove", () => {
+      if (!window.confirm("Remove this unsupported connection and its saved credential? " +
+          "The record is deleted locally. The provider token is not revoked.")) return;
+      void run(async () => {
+        await request("remove", {id: profile.id});
+        data = undefined;
+        await reload();
+      }, "Removing connection…");
+    });
+  }
+
+  async function reload() {
+    data = await request("list");
+    populate(false);
+  }
+
+  function unsupported(profile) {
+    return Boolean(profile?.mode && profile.mode !== "native");
+  }
+
   function edit(profile) {
     selected = profile;
     showStatus("");
@@ -112,11 +140,20 @@ export function startSettings() {
     add.setAttribute("aria-pressed", String(!profile));
     get("profile-title").textContent = profile?.name ?? "Add connection";
     const active = profile && profile.id === data.active;
-    const grant = get("profile-grant");
-    grant.hidden = !(active && data.mcpProfile);
-    grant.querySelector("input").value = grant.hidden ? "" : data.mcpProfile;
+    // An unsupported record offers removal only. Handle it before the
+    // empty provider list and type lookup, so removal also works when no
+    // connection types are offered at all.
+    if (profile && unsupported(profile)) {
+      get("profile-help").textContent = messages.unsupported_connection;
+      actions.append(removeButton(profile));
+      return;
+    }
     if (!data.providers.length) {
-      get("profile-help").textContent = "Install or update the shared TeamUp Client runtime to manage connections.";
+      // An app that offers no connection types says so; elsewhere an empty
+      // list means the shared runtime is missing.
+      get("profile-help").textContent = data.noConnectionTypes
+        ? "TeamUp finds the Clients on this computer automatically. There are no connection types to add here."
+        : "Install or update the shared TeamUp Client runtime to manage connections.";
       if (profile && !active) actions.append(switchButton(profile));
       return;
     }
@@ -157,7 +194,17 @@ export function startSettings() {
 
   function switchButton(profile) {
     return button("Connect", () => run(async () => {
-      await request("select", {id: profile.id});
+      try {
+        await request("select", {id: profile.id});
+      } catch (error) {
+        if (error.message === "unsupported_connection") {
+          data = undefined;
+          await reload();
+          showStatus(messages.unsupported_connection, true);
+          return;
+        }
+        throw error;
+      }
     }, "Switching profiles…"), true);
   }
 
@@ -167,14 +214,26 @@ export function startSettings() {
     nameBox.required = op === "save";
     if (!form.reportValidity()) return;
     void run(async () => {
-      const result = await request(op, {id: selected?.id, name, provider, fields});
-      showStatus(result.state === "ready" ? "Connection verified." : "Opening connection…");
+      try {
+        const result = await request(op, {id: selected?.id, name, provider, fields});
+        showStatus(result.state === "ready" ? "Connection verified." : "Opening connection…");
+      } catch (error) {
+        if (error.message === "unsupported_connection" && selected) {
+          data = undefined;
+          await reload();
+          showStatus(messages.unsupported_connection, true);
+          return;
+        }
+        throw error;
+      }
     }, "Testing connection…");
   }
 
   function populate(adding = false) {
     host.replaceChildren();
     profiles.replaceChildren();
+    // An app with no connection types cannot add one.
+    add.hidden = Boolean(data.noConnectionTypes);
     for (const profile of data.profiles) {
       const row = button(profile.name, () => { if (!busy) edit(profile); });
       row.dataset.id = profile.id;
@@ -192,8 +251,6 @@ export function startSettings() {
           data = undefined;
           profiles.replaceChildren();
           host.replaceChildren();
-          get("profile-grant").hidden = true;
-          get("profile-grant").querySelector("input").value = "";
           panel.close();
         } else panel.close();
       })));
@@ -202,7 +259,7 @@ export function startSettings() {
   }
 
   form.onsubmit = event => { event.preventDefault(); submit("save"); };
-  add.onclick = () => { if (!busy && data) edit(); };
+  add.onclick = () => { if (!busy && data && !data.noConnectionTypes) edit(); };
   get("settings-close").onclick = () => { if (!busy) panel.close(); };
   panel.oncancel = event => { if (busy) event.preventDefault(); };
   panel.onclose = () => controls.replaceChildren();

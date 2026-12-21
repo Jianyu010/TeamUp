@@ -1,4 +1,4 @@
-"""Composition and CLI for an opt-in, single-conversation external Client."""
+"""Composition and CLI for an opt-in external Client."""
 
 import argparse
 import asyncio
@@ -41,8 +41,17 @@ async def configured_chat(
     async with AsyncExitStack() as resources:
         provider = await ADAPTERS[name].connect_room(resources, fields, _runner(name))
         if probe:
-            await provider.authorize()
-            await provider.read_changes(None)
+            extra = getattr(provider, "additional", ())
+            for binding in (provider, *extra):
+                try:
+                    await binding.authorize()
+                    if extra and not binding.fold_evidence().verified:
+                        raise ProviderError("unsupported_capability")
+                    await binding.read_changes(None)
+                except ProviderError as error:
+                    if extra:
+                        error.channel = binding.channel
+                    raise
             yield None
             return
         root = Path.home() / ".teamup" / "external"

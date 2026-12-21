@@ -3,11 +3,12 @@
 import sqlite3
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as DecodeError
+from collections.abc import Callable
 from hashlib import sha256
 from hmac import compare_digest, digest
 from os import stat_result
 from secrets import token_bytes
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 _GROUP_RETENTION = 10_000
 _PAGE_GROUPS = 100
@@ -238,7 +239,13 @@ _TRIGGERS = (
 )
 
 
-def initialize_room_changes(connection: sqlite3.Connection, stat: stat_result) -> None:
+def random_id(purpose: str) -> UUID:
+    return uuid4()
+
+
+def initialize_room_changes(
+    connection: sqlite3.Connection, stat: stat_result | None, id_factory: Callable[[str], UUID] = random_id
+) -> None:
     existing = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server_sync_metadata'"
     ).fetchone()
@@ -249,6 +256,8 @@ def initialize_room_changes(connection: sqlite3.Connection, stat: stat_result) -
         connection.execute(
             f"CREATE TRIGGER IF NOT EXISTS sync_{name} AFTER {event} {condition} BEGIN {changes} END"
         )
+    if stat is None:  # Fold storage has no Native sync credentials.
+        return
     # A backup stores the source file identity. A restored copy acquires a new
     # identity when published. Checking it before serving also covers a restored
     # file moved into the original path while the Server was stopped.
@@ -260,14 +269,16 @@ def initialize_room_changes(connection: sqlite3.Connection, stat: stat_result) -
             database_inode = excluded.database_inode
         WHERE database_device <> excluded.database_device OR database_inode <> excluded.database_inode
         """,
-        (uuid4().hex, token_bytes(32), str(stat.st_dev), str(stat.st_ino)),
+        (id_factory("sync_generation").hex, token_bytes(32), str(stat.st_dev), str(stat.st_ino)),
     )
 
 
-def rotate_generation(connection: sqlite3.Connection) -> None:
+def rotate_generation(
+    connection: sqlite3.Connection, id_factory: Callable[[str], UUID] = random_id
+) -> None:
     connection.execute(
         "UPDATE server_sync_metadata SET generation = ?, cursor_secret = ? WHERE singleton = 1",
-        (uuid4().hex, token_bytes(32)),
+        (id_factory("rotated_generation").hex, token_bytes(32)),
     )
 
 
@@ -287,9 +298,11 @@ def membership_revision(
     return 0 if row is None else int(row[0])
 
 
-def begin_room_change_group(connection: sqlite3.Connection) -> None:
+def begin_room_change_group(
+    connection: sqlite3.Connection, id_factory: Callable[[str], UUID] = random_id
+) -> None:
     connection.execute(
-        "INSERT INTO room_change_transaction VALUES (1, ?)", (uuid4().hex,)
+        "INSERT INTO room_change_transaction VALUES (1, ?)", (id_factory("change_group").hex,)
     )
 
 

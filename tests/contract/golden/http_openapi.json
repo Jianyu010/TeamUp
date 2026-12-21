@@ -5367,6 +5367,227 @@
         "summary": "Search Room"
       }
     },
+    "/v1/rooms/{room_id}/share-tokens": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Room Shares V1 Rooms  Room Id  Share Tokens Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Room Shares"
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_RoomShare"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Room Share V1 Rooms  Room Id  Share Tokens Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Create Room Share"
+      }
+    },
+    "/v1/rooms/{room_id}/share-tokens/redeem": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_RedeemRoomShare"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Redeem Room Share V1 Rooms  Room Id  Share Tokens Redeem Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Redeem Room Share"
+      }
+    },
+    "/v1/rooms/{room_id}/share-tokens/{share_id}/revoke": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "share_id",
+            "required": true,
+            "schema": {
+              "title": "Share Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revoke Room Share V1 Rooms  Room Id  Share Tokens  Share Id  Revoke Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Revoke Room Share"
+      }
+    },
     "/v1/rooms/{room_id}/sync": {
       "get": {
         "parameters": [
@@ -6438,6 +6659,12 @@
       "title": "_BindMember",
       "type": "object"
     },
+    "_Body": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "_Body",
+      "type": "object"
+    },
     "_BuildVersion": {
       "properties": {
         "version": {
@@ -7210,6 +7437,21 @@
       "title": "_RecoverRoomLeadership",
       "type": "object"
     },
+    "_RedeemRoomShare": {
+      "additionalProperties": false,
+      "properties": {
+        "share_token": {
+          "maxLength": 128,
+          "title": "Share Token",
+          "type": "string"
+        }
+      },
+      "required": [
+        "share_token"
+      ],
+      "title": "_RedeemRoomShare",
+      "type": "object"
+    },
     "_ReleaseBinding": {
       "additionalProperties": false,
       "properties": {
@@ -7381,6 +7623,7 @@
           "enum": [
             "create_room",
             "join_room",
+            "accept_invitation",
             "leave_room",
             "remove_member",
             "publish_board",
@@ -7389,7 +7632,11 @@
             "create_task",
             "join_task",
             "record_task_progress",
-            "finish_task"
+            "finish_task",
+            "handoff_leadership",
+            "confirm_room_leadership",
+            "invite",
+            "revoke_invitation"
           ],
           "title": "Kind",
           "type": "string"
@@ -7482,6 +7729,25 @@
         "description"
       ],
       "title": "_RoomResponsibility",
+      "type": "object"
+    },
+    "_RoomShare": {
+      "additionalProperties": false,
+      "properties": {
+        "client_request_id": {
+          "title": "Client Request Id",
+          "type": "string"
+        },
+        "username": {
+          "maxLength": 128,
+          "title": "Username",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client_request_id"
+      ],
+      "title": "_RoomShare",
       "type": "object"
     },
     "_SessionRenewal": {

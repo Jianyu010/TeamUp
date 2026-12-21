@@ -16,7 +16,7 @@ from fastapi import FastAPI
 
 from . import account_cli
 from .admin_updates import ServerUpdateSocket
-from .collaboration import Collaboration
+from .collaboration import Collaboration, CollaborationError
 from .gateway import Gateway
 from .host_observations import HostObservations
 from .liveness import LivenessPolicy
@@ -25,6 +25,16 @@ from .maintenance_notices import MaintenanceNotices
 from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
 from .presence import Presence
+from .private_paths import (
+    FIRST_SETUP_MARKER,
+    PrivatePathError,
+    WindowsStorageGuard,
+    consume_first_setup_marker,
+    create_private_directory,
+    private_identity,
+    require_windows_private,
+    verify_private_tree,
+)
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
@@ -45,6 +55,8 @@ def create_app(
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
 ) -> FastAPI:
+    archive = Path(private_archive_dir) if private_archive_dir is not None else None
+    setup = _require_windows_database(Path(db_path), archive, allow_create=True)
     return _compose(
         db_path,
         enrollment_keys or {},
@@ -58,6 +70,7 @@ def create_app(
         private_archive_destination=private_archive_destination,
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
+        setup=setup,
     ).app
 
 
@@ -76,7 +89,11 @@ def _compose(
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
     reconciliation_ledger_path: Path | None = None,
+    setup: dict | None = None,
 ) -> Gateway:
+    if setup is None:
+        archive = Path(private_archive_dir) if private_archive_dir is not None else None
+        setup = _require_windows_database(Path(db_path), archive, allow_create=True)
     collaboration = Collaboration(
         db_path,
         enrollment_keys,
@@ -91,6 +108,8 @@ def _compose(
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
         reconciliation_ledger_path=reconciliation_ledger_path,
+        storage_guard=_storage_guard(setup),
+        allow_create=bool(setup.get("allow_create")),
     )
     period = (
         min(
@@ -111,14 +130,19 @@ def _compose(
         maintenance_notice=MaintenanceNotices(db_path, clock=clock).current,
         server_update_runner=ServerUpdateSocket(Path(runner_socket)) if runner_socket else None,
     )
+    gateway._collaboration = collaboration  # type: ignore[attr-defined]
     gateway_lifespan = gateway.app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         collaboration.start_liveness()
-        with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
-            async with gateway_lifespan(app):
-                yield
+        try:
+            with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
+                async with gateway_lifespan(app):
+                    yield
+        finally:
+            if not collaboration.close(timeout=30):
+                collaboration._storage_drain_timed_out = True
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
@@ -128,6 +152,12 @@ class _Server(uvicorn.Server):
     def __init__(self, config: uvicorn.Config, gateway: Gateway):
         super().__init__(config)
         self._gateway = gateway
+        self._collaboration = getattr(gateway, "_collaboration", None)
+
+    def run(self, *args, **kwargs):
+        super().run(*args, **kwargs)
+        if getattr(self._collaboration, "_storage_drain_timed_out", False):
+            raise SystemExit(5)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         self._gateway.stop_streams()
@@ -161,7 +191,93 @@ def _enrollment_keys() -> dict[str, str]:
     raise ValueError("TEAMUP_ENROLLMENT_KEYS must be a JSON object")
 
 
+
+def _consume_marker(root: Path) -> bool:
+    try:
+        return consume_first_setup_marker(root)
+    except PrivatePathError as exc:
+        raise ValueError(exc.category) from None
+
+
+def _require_windows_database(
+    db: Path, archive: Path | None = None, *, allow_create: bool = False
+) -> dict:
+    identities: dict[str, object] = {"allow_create": False}
+    if sys.platform != "win32":
+        return identities
+    try:
+        require_windows_private(db.parent)
+        creating = not db.exists()
+        if not creating:
+            require_windows_private(db, directory=False)
+            if db.stat().st_size == 0:
+                raise ValueError("private_path_database_uninitialized")
+            identities["db"] = private_identity(db)
+        else:
+            for suffix in ("-wal", "-shm", "-journal"):
+                if (db.parent / f"{db.name}{suffix}").exists():
+                    raise ValueError("private_path_sidecar")
+            marker = db.parent / FIRST_SETUP_MARKER
+            if not allow_create or not marker.exists():
+                raise ValueError("private_path_marker_missing")
+            require_windows_private(marker, directory=False)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(db) + suffix)
+            if sidecar.exists():
+                require_windows_private(sidecar, directory=False)
+        if archive is not None:
+            if archive.exists():
+                require_windows_private(archive)
+            else:
+                create_private_directory(archive)
+        if creating:
+            if db.exists():
+                raise ValueError("private_path_identity_changed")
+            if not _consume_marker(db.parent):
+                raise ValueError("private_path_marker_missing")
+            identities["allow_create"] = True
+        else:
+            _consume_marker(db.parent)
+    except PrivatePathError as exc:
+        raise ValueError(exc.category) from None
+    return identities
+
+
+def _storage_guard(setup: dict):
+    if sys.platform != "win32":
+        return None
+    return WindowsStorageGuard(
+        expected_identity=setup.get("db"),
+        expect_absent=bool(setup.get("allow_create")),
+    )
+
+
 def main() -> None:
+    if sys.argv[1:2] in (["provision"], ["verify"]):
+        command = sys.argv[1]
+        parser = argparse.ArgumentParser(
+            description="Create or verify an owner-only private directory"
+        )
+        parser.add_argument("--path", required=True, type=Path)
+        parser.add_argument("--for-migration", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            if command == "provision":
+                if args.path.exists():
+                    parser.error("private_path_exists")
+                create_private_directory(args.path)
+                if not args.for_migration:
+                    marker = args.path / FIRST_SETUP_MARKER
+                    if marker.exists():
+                        parser.error("private_path_marker")
+                    marker.touch(exist_ok=False)
+            else:
+                verify_private_tree(args.path)
+        except PrivatePathError as exc:
+            parser.error(exc.category)
+        print("ok")
+        return
+
     if sys.argv[1:2] == ["maintenance-notice"]:
         maintenance_notice_cli.main(sys.argv[2:])
         return
@@ -175,8 +291,17 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            Collaboration(args.db, {}).rotate_server_generation()
-        except ValueError as exc:
+            setup = _require_windows_database(args.db)
+            core = Collaboration(
+                args.db, {},
+                storage_guard=_storage_guard(setup),
+                allow_create=bool(setup.get("allow_create")),
+            )
+            try:
+                core.rotate_server_generation()
+            finally:
+                core.close()
+        except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
 
@@ -195,11 +320,20 @@ def main() -> None:
         if not args.db.is_file():
             parser.error("--db must point to the existing restored database")
         try:
-            summary = Collaboration(args.db, {}).reconcile_restored_database(
-                ledger_path=args.ledger,
-                require_ledger=True,
+            setup = _require_windows_database(args.db)
+            core = Collaboration(
+                args.db, {},
+                storage_guard=_storage_guard(setup),
+                allow_create=bool(setup.get("allow_create")),
             )
-        except ValueError as exc:
+            try:
+                summary = core.reconcile_restored_database(
+                    ledger_path=args.ledger,
+                    require_ledger=True,
+                )
+            finally:
+                core.close()
+        except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         print(json.dumps(summary))
         return
@@ -208,8 +342,19 @@ def main() -> None:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
         try:
-            account_cli.run(args, Collaboration(args.db, {}))
-        except ValueError as exc:
+            setup = _require_windows_database(
+                args.db, allow_create=args.command == "create"
+            )
+            core = Collaboration(
+                args.db, {},
+                storage_guard=_storage_guard(setup),
+                allow_create=bool(setup.get("allow_create")),
+            )
+            try:
+                account_cli.run(args, core)
+            finally:
+                core.close()
+        except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
 
@@ -284,6 +429,9 @@ def main() -> None:
     if not _loopback(host) and not args.tls_cert:
         parser.error("Non-loopback listeners require TLS")
     try:
+        setup = _require_windows_database(
+            args.db, args.private_archive_dir, allow_create=True
+        )
         gateway = _compose(
             args.db,
             _enrollment_keys(),
@@ -301,8 +449,9 @@ def main() -> None:
             allow_private_room_creation=args.allow_private_rooms,
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
+            setup=setup,
         )
-    except ValueError as exc:
+    except (ValueError, CollaborationError, PrivatePathError) as exc:
         parser.error(str(exc))
     config = uvicorn.Config(
         gateway.app,

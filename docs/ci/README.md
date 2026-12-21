@@ -31,7 +31,7 @@ All checks below are enabled and follow this contract. Checks marked required ap
 | `2 · Secrets` | 2 | `ubuntu-24.04` | `gitleaks dir . --config .gitleaks.toml --redact --exit-code 1` | Yes | `gate/secrets-failed` | Enabled |
 | `2 · Workflow Lint` | 2 | `ubuntu-24.04` | `actionlint -config-file .github/actionlint.yaml` (lists self-hosted runner labels) and `zizmor --offline .github/workflows` (uses `.github/zizmor.yml`) | Yes | `gate/workflow-lint-failed` | Enabled |
 | `2 · Dependencies` | 2 | `ubuntu-24.04` | `uv lock --check` verifies that `uv.lock` agrees with each `pyproject.toml`, using the committed package sources. `pip-audit` reports vulnerabilities in the job summary without failing the job | Yes, lockfile check only | `gate/dependencies-failed` | Enabled |
-| `3 · Contract` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/contract` checks HTTP APIs, SSE events, and MCP tool schemas against the snapshots in `tests/contract/golden/` | Yes | `gate/contract-failed` | Enabled |
+| `3 · Contract` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/contract` checks HTTP APIs, SSE events, and MCP tool schemas against the snapshots in `tests/contract/golden/`. The same job runs `python tests/contract/backend_parity/run_matrix.py --release` and requires all positive and negative cases on the three single-host profiles. The runner, its witnesses and its validation tests are protected paths | Yes | `gate/contract-failed` | Enabled |
 | `3 · Install` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/install` builds wheels for all three packages, installs them in a fresh virtual environment, and checks their CLI entry points | Yes | `gate/install-failed` | Enabled |
 | Coverage minimum for `3 · Linux UT` | 3 | `ubuntu-24.04` | `pytest --cov` enforces `fail_under` in `[tool.coverage.report]` in the root `pyproject.toml` (currently 48%, with measured coverage around 50%) | Yes, as part of `3 · Linux UT` | `gate/linux-ut-failed` | Enabled |
 | `3 · Linux ST · 跨组件` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/system` starts the Server, Client daemon, and MCP together, then exercises registration, room creation, announcements, messaging, and notifications | Yes | `gate/linux-st-cross-failed` | Enabled |
@@ -157,9 +157,11 @@ Results and statistics are published to the `ci-data` branch. GitHub Pages serve
 
 `issues.yml` processes new issues in this order.
 
-1. Apply `agent/human-only` and `status/review-needed` to issues opened by people and assign them to the owner.
+1. Apply `agent/human-only` and `status/review-needed` to issues opened by people and mention the owner in a comment. Leave assignments unchanged.
 2. Use the model on hp-laptop to apply `type`, `source`, `priority`, `area`, and `size` labels according to the [labeling standard](labeling.md).
 3. Check the required label categories and apply `status/triage` if any are missing.
+
+`claims.yml` handles new `/claim` and `/unclaim` comments on issues. See the [claim rules](labeling.md).
 
 The `pr-labels` job in `gate-queue.yml` maintains `gate/*-failed` and `pr/no-issue` on PRs and mirrors `type/*` from linked issues. These are informational labels. The gate checks for linked issues independently via `1 · Linked Issue`, using the same rule as `pr/no-issue`. Release notes group PRs by `type/*`.
 

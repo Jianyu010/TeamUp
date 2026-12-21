@@ -193,3 +193,12 @@ test('room roster keeps the liveness fields for the flagged marker',async()=>{
   const result=await api('GET',url(roomPath));
   assert.deepEqual(result.members.map(m=>m.liveness),[liveness,undefined]);
 });
+
+test('the MCP-only bridge rejects share operations before reading credentials or calling tools', async () => {
+  const {api, calls, scope} = focusedEndpoint([], () => assert.fail('unexpected tool'));
+  for (const [method, suffix] of [['GET',''], ['POST',''], ['POST','/redeem'], ['POST','/revoke']]) {
+    const state = await api(method, url('/api/room-share-tokens' + suffix + scope), () => assert.fail('unexpected body'));
+    assert.equal(state.state, 'unsupported');
+  }
+  assert.deepEqual(calls, []);
+});

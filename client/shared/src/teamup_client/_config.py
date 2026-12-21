@@ -64,12 +64,17 @@ class ClientConfig:
     codex_queue_tracking: bool | None = None
     codex_homes: tuple[str, ...] = ()
     zcode_state: str | None = None
+    secure_private: bool = True
+    dsh_state_pinned: str | None = None
+    dsh_pin_migrated: bool = False
 
     @property
     def remember_scope(self) -> str | None:
         if self.server_socket is None and not self.server_url.startswith("https://"):
             return None
         transport = f"{self.server_url}\0{self.server_socket or ''}"
+        if not self.secure_private:
+            transport += "\0public-only"
         if self.managed_ssh is not None:
             transport += f"\0{self.managed_ssh.host}\0{self.managed_ssh.remote_port}"
             if self.managed_ssh.ssh_port or self.managed_ssh.identity_file:
@@ -137,7 +142,10 @@ def _read(path):
         "kimi_state",
         "console_port",
         "dsh_state",
+        "dsh_state_pinned",
+        "dsh_pin_migrated",
         "zcode_state",
+        "secure_private",
         "installs",
     }
     if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
@@ -281,6 +289,16 @@ def _parse(path, data):
         or dsh_state and not Path(dsh_state).is_absolute()
     ):
         raise ConfigError("dsh_state must be an absolute path or an empty string")
+    dsh_state_pinned = data.get("dsh_state_pinned")
+    if dsh_state_pinned is not None and (
+        not is_string(dsh_state_pinned, require_content=False)
+        or "\0" in dsh_state_pinned
+        or dsh_state_pinned and not Path(dsh_state_pinned).is_absolute()
+    ):
+        raise ConfigError("dsh_state_pinned must be an absolute path or an empty string")
+    dsh_pin_migrated = data.get("dsh_pin_migrated", False)
+    if type(dsh_pin_migrated) is not bool:
+        raise ConfigError("dsh_pin_migrated must be a boolean")
     codex_queue_tracking = data.get("codex_queue_tracking")
     if "codex_queue_tracking" in data and type(codex_queue_tracking) is not bool:
         raise ConfigError("codex_queue_tracking must be a boolean")
@@ -292,6 +310,9 @@ def _parse(path, data):
         or zcode_state and not Path(zcode_state).is_absolute()
     ):
         raise ConfigError("zcode_state must be an absolute path or an empty string")
+    secure_private = data.get("secure_private", True)
+    if type(secure_private) is not bool:
+        raise ConfigError("secure_private must be a boolean")
     return ClientConfig(
         server_url,
         socket_path,
@@ -311,6 +332,9 @@ def _parse(path, data):
         codex_queue_tracking,
         codex_homes,
         zcode_state,
+        secure_private=secure_private,
+        dsh_state_pinned=dsh_state_pinned,
+        dsh_pin_migrated=dsh_pin_migrated,
     )
 
 
@@ -414,7 +438,11 @@ def read_config(path):
 
 
 def read_locked_profile(path, socket_path):
-    """Read a profile without releasing the lock for its configured socket."""
+    """Read and parse a profile without taking the endpoint lock.
+
+    The caller keeps whatever lock it already holds; this function only reads,
+    parses and checks that the configured socket path is unchanged.
+    """
     data, contents = _read(path)
     config = _parse(path, data)
     if config.socket_path != socket_path:
@@ -452,6 +480,15 @@ def save_account_token(path, config, data, contents, token):
         raise ConfigError("Account token conflicts with an existing binding secret")
     updated = {key: value for key, value in data.items() if key != "enrollment_key"}
     updated["account_token"] = token
+    _write_config(path, updated, previous=contents)
+
+
+def write_dsh_pin(path, data, contents, *, pinned: str | None, migrated: bool):
+    """Record the DSH pin and its one-time migration marker in one atomic write."""
+    updated = {key: value for key, value in data.items() if key not in ("dsh_state_pinned", "dsh_pin_migrated")}
+    if pinned is not None:
+        updated["dsh_state_pinned"] = pinned
+    updated["dsh_pin_migrated"] = migrated
     _write_config(path, updated, previous=contents)
 
 

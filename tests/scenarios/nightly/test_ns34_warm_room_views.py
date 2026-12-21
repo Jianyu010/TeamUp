@@ -477,3 +477,41 @@ def test_expanded_history_expires_while_the_other_room_is_open():
         assert "Alpha message 01" not in painted["messages"]
         assert "Alpha message 40" in painted["messages"]
         assert painted["members"] == {"peer-Alpha": "unknown"}
+
+
+@pytest.mark.scenario(
+    "NS-34I", "A warm preview cannot consume a queued scroll to older history"
+)
+def test_preview_keeps_the_pending_top_transition():
+    rooms = ControlledRooms()
+    with browser_page(ORIGIN) as (page, expect):
+        open_alpha(page, expect, rooms)
+        # Scroll events run after promise continuations. Arrange a real scroll
+        # immediately before the renderer consumes an updated preview.
+        page.evaluate("""() => {
+          const scroll = document.querySelector("#chat-scroll");
+          if (scroll.scrollTop <= 8) throw new Error("Expected a scrollable transcript");
+          const json = Response.prototype.json;
+          Response.prototype.json = async function () {
+            const body = await json.call(this);
+            if (new URL(this.url).pathname === "/api/room-previews" && body.revision === "2") {
+              Response.prototype.json = json;
+              scroll.scrollTop = 0;
+            }
+            return body;
+          };
+        }""")
+        rooms.send(ALPHA)
+        with page.expect_request(lambda req: "before=" in req.url):
+            page.evaluate('window.dispatchEvent(new Event("focus"))')
+        expect(page.get_by_text("Alpha message 41", exact=True)).to_be_attached()
+        page.locator("#chat-scroll").evaluate('node => node.dispatchEvent(new Event("scroll"))')
+        expect(page.locator("#older")).to_have_attribute("aria-disabled", "true")
+        assert len(rooms.older) == 1
+        pending, room, params = rooms.older[0]
+        assert room == ALPHA
+        assert params["limit"] == "20"
+        assert params["before"] == "21"
+        pending.fulfill(json=rooms.chat(room, before="21"))
+        expect(page.locator("#messages > article")).to_have_count(41)
+        assert len(rooms.older) == 1

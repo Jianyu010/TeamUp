@@ -49,6 +49,10 @@ _ERRORS = {
     "board_read_required": (409, "Read the current board version first."),
     "board_ack_required": (409, "Confirm the current board version first."),
     "conflict": (409, "The request conflicts with the existing state."),
+    "invitation_token_retired": (
+        409,
+        "Member-bound invitation tokens are retired; create a room share with create_room_share.",
+    ),
     "update_unavailable": (503, "The Server update runner is unavailable."),
     "member_retired": (409, "This member's binding has been retired."),
     "room_archived": (409, "This room is archived."),
@@ -338,6 +342,23 @@ class _RoomInvitation(_Body):
     issue_token: Annotated[bool, Field(strict=True)] = False
 
 
+class _RoomShare(_Body):
+    client_request_id: _Identifier
+    username: _ShortText | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+    @field_validator("username")
+    @classmethod
+    def require_explicit_username(cls, value: str | None) -> str:
+        # Only omission may issue an unrestricted token.
+        if value is None:
+            raise ValueError("Expected a username")
+        return value
+
+
+class _RedeemRoomShare(_Body):
+    share_token: _ShortText
+
+
 class _JoinRoom(_Body):
     invitation_id: _Identifier | None = None
     invitation_token: _ShortText | None = None
@@ -510,9 +531,43 @@ class _CommandTaskProgress(_CommandTask, _TaskProgress):
     pass
 
 
+class _CommandHandoff(_CommandMembership):
+    leadership_epoch: Annotated[int, Field(strict=True, gt=0)]
+    mode: Literal["choose", "auto", "defer"]
+    target_member_id: _Identifier | None = None
+    target_membership_id: Annotated[
+        str, StringConstraints(strict=True, pattern=_MEMBERSHIP_PATTERN)
+    ] | None = None
+    leave: Annotated[bool, Field(strict=True)] = False
+
+    @model_validator(mode="after")
+    def validate_choice(self) -> "_CommandHandoff":
+        if self.mode == "choose":
+            if self.target_member_id is None or self.target_membership_id is None:
+                raise ValueError("A chosen successor requires both member and membership IDs")
+        elif {"target_member_id", "target_membership_id"} & self.model_fields_set:
+            raise ValueError("Only choose mode accepts member and membership IDs")
+        return self
+
+
+class _CommandConfirm(_CommandMembership, _LeadershipEpoch):
+    pass
+
+
+class _CommandInvite(_CommandMembership):
+    member_id: _Identifier
+    client_request_id: _ShortText
+    issue_token: Annotated[bool, Field(strict=True)] = False
+
+
+class _CommandRevoke(_CommandMembership):
+    invitation_id: _Identifier
+
+
 _ROOM_COMMAND_PARAMETERS: dict[str, type[_Body]] = {
     "create_room": _Room,
     "join_room": _CommandJoin,
+    "accept_invitation": _CommandJoin,
     "leave_room": _CommandLeave,
     "remove_member": _CommandRemove,
     "publish_board": _CommandPublish,
@@ -522,15 +577,20 @@ _ROOM_COMMAND_PARAMETERS: dict[str, type[_Body]] = {
     "join_task": _CommandTask,
     "record_task_progress": _CommandTaskProgress,
     "finish_task": _CommandTask,
+    "handoff_leadership": _CommandHandoff,
+    "confirm_room_leadership": _CommandConfirm,
+    "invite": _CommandInvite,
+    "revoke_invitation": _CommandRevoke,
 }
 
 
 class _RoomCommand(_SyncRetirement):
     operation_id: _Identifier
     kind: Literal[
-        "create_room", "join_room", "leave_room", "remove_member", "publish_board",
-        "acknowledge_board", "send_message", "create_task", "join_task",
-        "record_task_progress", "finish_task",
+        "create_room", "join_room", "accept_invitation", "leave_room", "remove_member",
+        "publish_board", "acknowledge_board", "send_message", "create_task", "join_task",
+        "record_task_progress", "finish_task", "handoff_leadership",
+        "confirm_room_leadership", "invite", "revoke_invitation",
     ]
     room_id: _Identifier | None = None
     parameters: dict
@@ -592,11 +652,14 @@ def _event_kinds(value: str | None) -> tuple[str, ...]:
     return kinds
 
 
-def _error(code: str, *, status_code: int | None = None) -> JSONResponse:
+def _error(
+    code: str, *, status_code: int | None = None, reason: str | None = None
+) -> JSONResponse:
     status, message = _ERRORS[code]
-    return JSONResponse(
-        {"error": {"code": code, "message": message}}, status_code or status
-    )
+    body = {"error": {"code": code, "message": message}}
+    if reason is not None:
+        body["error"]["reason"] = reason
+    return JSONResponse(body, status_code or status)
 
 
 async def _reject_body(request: Request) -> None:
@@ -718,7 +781,7 @@ class Gateway:
             request: Request, exc: CollaborationError
         ) -> JSONResponse:
             request.scope[ERROR_CODE_KEY] = exc.code
-            response = _error(exc.code)
+            response = _error(exc.code, reason=exc.reason)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             if _error_route(request) in {
@@ -1280,6 +1343,46 @@ class Gateway:
         ) -> dict:
             _no_store(response)
             return collaboration.revoke_room_invitation(token, room_id, invitation_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/share-tokens", dependencies=[Depends(_require_utf8)]
+        )
+        def create_room_share(
+            token: _Bearer, room_id: _Identifier, body: _RoomShare, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.create_room_share(
+                token, room_id, **body.model_dump(exclude_unset=True)
+            )
+
+        @app.get(
+            "/v1/rooms/{room_id}/share-tokens", dependencies=[Depends(_reject_body)]
+        )
+        def list_room_shares(
+            token: _Bearer, room_id: _Identifier, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.list_room_shares(token, room_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/share-tokens/{share_id}/revoke",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def revoke_room_share(
+            token: _Bearer, room_id: _Identifier, share_id: _Identifier,
+            body: _Body, response: Response,
+        ) -> dict:
+            _no_store(response)
+            return collaboration.revoke_room_share(token, room_id, share_id)
+
+        @app.post(
+            "/v1/rooms/{room_id}/share-tokens/redeem", dependencies=[Depends(_require_utf8)]
+        )
+        def redeem_room_share(
+            token: _Bearer, room_id: _Identifier, body: _RedeemRoomShare, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.redeem_room_share(token, room_id, body.share_token)
 
         @app.get("/v1/invitations", dependencies=[Depends(_reject_body)])
         def list_my_invitations(token: _Bearer, response: Response) -> dict:

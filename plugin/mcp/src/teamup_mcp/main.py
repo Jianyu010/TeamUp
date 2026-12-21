@@ -9,7 +9,15 @@ from typing import Any
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
-from teamup_client.ipc import ClientError, attach, call, profile_binding
+from teamup_client.ipc import (
+    ClientError,
+    argument_digest,
+    attach,
+    call,
+    invalid_authorization,
+    profile_binding,
+    refusal_reason,
+)
 
 UUID = {"type": "string", "format": "uuid"}
 MEMBERSHIP_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
@@ -207,11 +215,10 @@ TOOLS = [
     tool(
         "invite_to_room",
         "Create a durable named room invitation (valid for 24 hours) and notify the teammate. "
-        "Requires leader authority (the current acting leader). Set issue_token to true to "
-        "return a one-time invitation_token on initial creation only. Use a fresh "
-        "client_request_id and reuse it on retry.",
+        "Requires leader authority (the current acting leader). Use a fresh "
+        "client_request_id and reuse it on retry. Member-bound invitation tokens are retired; "
+        "use create_room_share for a one-use private-room token.",
         ROOM | {"member_id": UUID, "client_request_id": RETRY},
-        {"issue_token": {"type": "boolean", "default": False}},
     ),
     tool(
         "list_room_invitations",
@@ -259,7 +266,9 @@ TOOLS = [
         "handoff_room_leadership",
         "Transfer or defer room leadership using the current epoch. Choose requires both "
         "candidate IDs. Auto appoints the top eligible candidate. Defer allows two minutes "
-        "for a choice before TeamUp appoints a successor. Set leave to depart on transfer.",
+        "for a choice before TeamUp appoints a successor. Set leave to depart on transfer. "
+        "A conflict refusal carries a reason: stale_epoch, not_a_member, "
+        "successor_unavailable, defer_pending or deadline_expired.",
         LEADERSHIP | {
             "mode": {"type": "string", "enum": ["choose", "auto", "defer"]},
         },
@@ -524,6 +533,25 @@ def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str]
     return {"id": values[0], "kind": "antigravity"}
 
 
+def _check_per_call_environment():
+    if "ANTIGRAVITY_CONVERSATION_ID" in os.environ or "TEAMUP_ANTIGRAVITY_CONVERSATION" in os.environ:
+        raise SystemExit("Remove conversation pins before starting Antigravity per-call mode.")
+
+
+async def _redeem(socket_path, binding_key, tool, arguments):
+    ticket = arguments.pop("teamup_authorization", None)
+    if not isinstance(ticket, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
+        raise invalid_authorization()
+    try:
+        payload_digest = argument_digest(arguments)
+    except (ValueError, RecursionError):
+        raise invalid_authorization() from None
+    result = await call(socket_path, binding_key, "antigravity_redeem_ticket", {
+        "ticket": ticket, "payload_digest": payload_digest, "tool": tool,
+    })
+    return {"kind": "antigravity", "id": result["conversation"]}
+
+
 def dsh_session(environ=os.environ) -> dict[str, str] | None:
     """DeepSeek Harness Desktop identifies a session by its session ID."""
     session_id = (
@@ -704,7 +732,12 @@ def create_mcp(
                     "local Claude Code version that provides CLAUDE_CODE_SESSION_ID, or "
                     "launch teamup-mcp with --identity-source standalone for a scripted peer.",
                 )
-            if identity_source == "standalone":
+            if identity_source == "antigravity-per-call":
+                arguments = dict(arguments)
+                session = await _redeem(socket_path, binding_key, name, arguments)
+            elif "teamup_authorization" in arguments:
+                raise invalid_authorization()
+            elif identity_source == "standalone":
                 session = None
             elif identity_source == "antigravity":
                 session = antigravity_session(explicit=True)
@@ -746,12 +779,21 @@ def create_mcp(
             return content, result
         except ClientError as error:
             detail = error.message
+            reason = refusal_reason(error.reason)
+            if reason is not None:
+                detail += f" (reason: {reason})"
             if error.code == "member_retired" and session and session["kind"] == "antigravity":
-                detail += (
-                    " A retired conversation cannot be reused. For a new Antigravity chat, "
-                    "remove any global conversation pin and reconnect with its own dedicated "
-                    "launch and the existing installation key."
-                )
+                if identity_source == "antigravity-per-call":
+                    detail += (
+                        " A retired conversation cannot be reused. Start a fresh Antigravity "
+                        "conversation on the same shared launcher."
+                    )
+                else:
+                    detail += (
+                        " A retired conversation cannot be reused. For a new Antigravity chat, "
+                        "remove any global conversation pin and reconnect with its own dedicated "
+                        "launch and the existing installation key."
+                    )
             return CallToolResult(
                 isError=True,
                 content=[
@@ -785,7 +827,9 @@ async def serve(
         token = os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
         kimi = antigravity = dsh = None
         require_claude_session = True
-    elif identity_source in ("codex", "antigravity"):
+    elif identity_source in ("codex", "antigravity", "antigravity-per-call"):
+        if identity_source == "antigravity-per-call":
+            _check_per_call_environment()
         # Dedicated launch modes isolate their source.
         # Native Codex: identity comes only from the thread ID supplied with
         # each tool call. Calls without one fail in invoke.
@@ -831,7 +875,7 @@ async def serve(
                 await holder
 
 
-IDENTITY_SOURCES = ("standalone", "claude-code", "codex", "antigravity")
+IDENTITY_SOURCES = ("standalone", "claude-code", "codex", "antigravity", "antigravity-per-call")
 
 
 def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
@@ -854,6 +898,8 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
                 "environment and skips native wake attachment; 'antigravity', 'claude-code' or "
                 "'codex' for native harness sessions, which fail clearly when the "
                 "identity is missing instead of falling back to another source. "
+                "For a shared native Antigravity host, 'antigravity-per-call' "
+                "requires a matching TeamUp PreToolUse ticket on every invocation. "
                 "Omit to keep the existing autodetection behavior."
             ),
         )
@@ -862,6 +908,8 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
             parser.error("--zcode and --identity-source cannot be combined")
         zcode = args.zcode
         identity_source = args.identity_source
+    if identity_source == "antigravity-per-call":
+        _check_per_call_environment()
     socket_path = os.environ.get("TEAMUP_SOCKET")
     binding_key = os.environ.get("TEAMUP_BINDING_KEY")
     if profile := os.environ.get("TEAMUP_PROFILE"):

@@ -91,6 +91,12 @@ The Client authorizes and dispatches notices through the driver for the selected
 
 A successful socket write or queue submission records a harness handoff. A matching turn can settle the Codex slot. Event handling requires the member’s explicit completion or a matching room reply. A closed session stays `waiting` until it attaches again. The Client does not start a new process for it.
 
+## Test isolation
+
+Test fixtures must never reach a live harness destination. A fixture starts every process with the explicit, minimal environment from `tests/_env.py`: an allowlist of the ambient environment plus explicit extras, and an isolated `HOME` by default. It never passes the ambient environment, so no harness session identity, wake state path, Client socket or binding key is inherited. Every MCP process gets an explicit identity: a scripted peer passes `--identity-source standalone`, a Claude fixture passes `--identity-source claude-code` with its own socket, and DSH, Kimi and Antigravity, which have no dedicated source, receive their identity variable as the only identity variable in that environment. Every test Client configuration is written through the same module, which disables the discoverable drivers (`codex_command`, `kimi_state`, `antigravity_command`, `dsh_state`, `zcode_state`) and asserts the driver kinds the Client constructs. The `claude-code` driver is always constructed; it is bounded by the address a session attaches with, which is a fixture socket under these rules. Production discovery for the DSH Driver is pinned rather than repeated: an installation that omits `dsh_state` resolves the state path once and pins it in `dsh_state_pinned`, with `dsh_pin_migrated` recording that the one-time migration ran, and later starts and deliveries never consult `DSH_HOME` or `~/.dsh`. An empty `dsh_state` still disables the DSH Driver and clears any pin in the same binding-connect writer. The state-file bearer and the unused DSH lease token are not an authorization boundary; same-OS-user access stays inside the trust boundary. See [MCP–Client v1](mcp-client-v1.md).
+
+`tests/contract/test_fixture_isolation.py` proves the rule with offline recorders that stand in for each sidecar, and `tests/test_boundaries.py` fails when a fixture passes the ambient environment to a process.
+
 ## Contract changes
 
 Before implementation, update [MCP–Client v1](mcp-client-v1.md) and get agreement from the Client and plugin owners.
@@ -185,6 +191,44 @@ input. Queue reads, queue updates, and nonterminal turn observations use the exa
 An edited payload or conflicting manifests keep the slot occupied. The same evidence rule
 applies during binding displacement.
 
+An acknowledged queue update can still lose the race with a turn that already took the earlier
+input. Keep every confirmed manifest and fingerprint of the current batch: confirming an update
+moves the previous confirmed manifest into the slot's history in the same local transaction that
+promotes the candidate. History belongs to one batch number and is removed with its slot, so a
+fingerprint from another batch never matches. An earlier manifest settles the slot only when all
+of these hold:
+
+- the latest turn carrying the exact client user message ID is `completed`, and the exact item is
+  no longer in the queue
+- its fingerprint, or the final-LF variant, matches one saved manifest and no other
+- the slot still has the observed batch number and revision
+- a later observation, at least five seconds after the first, finds the same match
+
+The second observation covers an item that has left the queue but whose turn is not yet visible.
+Measure the wait on a monotonic clock. Any other result in between starts it again, as does
+displacement, a Client restart, or more than 30 seconds between observations, which indicates
+that the computer slept. Time alone never releases the slot.
+
+In one local transaction, record the matched manifest as the submitted one and return the events
+outside it to pending. A restart before cleanup therefore cannot mark those events submitted.
+They can lead a later batch under the ordinary permission, readability and handled-event checks,
+so a handled event is not sent again. While the slot's binding is current, finish the Server batch
+at its current revision. A slot from an earlier binding settles locally without a Server finish.
+Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
+the omitted events. A queued, running or interrupted observation of an earlier manifest, an
+unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
+A failed turn needs the same second observation. It releases the slot only if the binding has
+changed, which returns every event to pending, or if every event in the earlier manifest it took is
+handled. In the second case it settles like a completed turn: that manifest is recorded as
+submitted, and the later confirmed and candidate events return to pending. The turn never contained
+those later events, so waiting for them to be handled would keep the thread blocked.
+
+Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
+there. The next binding of that thread settles it under these rules.
+
+A slot saved before this rule has no history. It stays occupied unless its confirmed or candidate
+manifest matches.
+
 The local Client owner can configure `codex_homes` as a list of distinct absolute Codex home
 directories when one Client serves multiple Codex profiles. An omitted or empty list inherits
 the launch environment. With configured homes, the Codex Driver asks the configured binary's
@@ -206,7 +250,22 @@ submission receipt once the event is handled and an independent routed queue rea
 item. This also applies if the receipt was lost. A nonempty queue or an unhandled event keeps
 the gate occupied. The Client only retracts a queue item with an exact TeamUp receipt or marker.
 
-Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
+Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation, subject to the narrow read-control rule below. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
+
+For a tracked room control only, the Codex driver can report
+`interrupted_control` when the exact client ID and single plain-text digest match
+an interrupted turn, a distinct newer completed turn is present in newest-first
+history, and a fresh queue read is empty. This observation does not assert success.
+Delivery may settle the slot without replay only for a control read by that thread,
+under the same binding scope, epoch and still-current wake lease. For a durable
+`liveness_check` or `idle_check` only, the read requirement can be omitted after
+60 seconds unresolved with all the same positive evidence. This leaves the notice
+unread. Log redacted blocked and recovery reasons without message or identity data.
+The rule never
+applies during retraction or to CLI fallback, batches, DMs or mentions. A timeout or
+a restart alone cannot settle a slot. The ordinary dispatch lock and conditional
+slot transition protect against concurrent reconciliation. Other notices and
+message handling are unchanged.
 
 When the experimental interface is unsupported, use the same binary's `codex queue` once. Use `--resume` only when that CLI supports it. Reserve the slot across uncertain results and restarts. A rebind retracts only the specific TeamUp item if it is still queued. A successor verifies the Server epoch, wake toggle, device permissions, and target lease and recovers unprocessed mentions before dispatch. An ambiguous event from the former session carries a banner with its original `wake-<event_id>` key. No probe or resume step may enqueue a second copy.
 

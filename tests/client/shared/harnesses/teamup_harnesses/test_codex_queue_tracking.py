@@ -20,19 +20,20 @@ BATCH_TEXT = "Wake batch\nPreserve the body: 测试\n"
 
 @pytest.fixture
 def codex_profiles(tmp_path):
+    """Match the UTF-8 Codex wire and preserve queued text across host locales."""
     import sys
 
     homes = [tmp_path / "primary", tmp_path / "secondary"]
     threads = [THREAD, "00000000-0000-4000-8000-000000000008"]
     for home, address in zip(homes, threads, strict=True):
         home.mkdir()
-        (home / "thread").write_text(address)
+        (home / "thread").write_text(address, encoding="utf-8")
     script = tmp_path / "codex.py"
     script.write_text(
         """import json, os, sys
 from pathlib import Path
 home = Path(os.environ["CODEX_HOME"])
-address = (home / "thread").read_text()
+address = (home / "thread").read_text(encoding="utf-8")
 queue = home / "queue"
 if sys.argv[1] == "queue":
     has_resume = not (home / "no-resume").exists()
@@ -41,10 +42,10 @@ if sys.argv[1] == "queue":
     else:
         assert ("--resume" in sys.argv) == has_resume or sys.argv[-1] == "displaced"
         assert sys.argv[sys.argv.index("--thread") + 1] == address
-        (home / "cli").write_text(sys.argv[sys.argv.index("--message") + 1])
+        (home / "cli").write_text(sys.argv[sys.argv.index("--message") + 1], encoding="utf-8")
     sys.exit(0)
-for line in sys.stdin:
-    request = json.loads(line)
+for line in sys.stdin.buffer:
+    request = json.loads(line.decode("utf-8"))
     if "id" not in request:
         continue
     method = request["method"]
@@ -63,22 +64,22 @@ for line in sys.stdin:
             if method == "thread/queue/list" and (home / "no-queue-rpc").exists():
                 error = {"code": -32601, "message": "method not found"}
             elif method == "thread/queue/list":
-                result = {"data": [json.loads(queue.read_text())] if queue.exists() else []}
+                result = {"data": [json.loads(queue.read_text(encoding="utf-8"))] if queue.exists() else []}
             elif method == "thread/queue/add":
                 item = {"id": "q7", "clientUserMessageId": params["clientUserMessageId"],
                         "input": params["input"]}
-                queue.write_text(json.dumps(item, ensure_ascii=False))
+                queue.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
                 result = {"queuedSubmission": item}
             elif method == "thread/queue/update":
-                item = json.loads(queue.read_text())
+                item = json.loads(queue.read_text(encoding="utf-8"))
                 assert params["queuedSubmissionId"] == item["id"]
                 item["input"] = params["input"]
-                queue.write_text(json.dumps(item, ensure_ascii=False))
+                queue.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
                 result = {"queuedSubmission": item}
             elif method == "thread/queue/delete" and (home / "no-delete").exists():
                 error = {"code": -32601, "message": "method not found"}
             elif method == "thread/queue/delete":
-                assert json.loads(queue.read_text())["id"] == params["queuedSubmissionId"]
+                assert json.loads(queue.read_text(encoding="utf-8"))["id"] == params["queuedSubmissionId"]
                 queue.unlink()
                 result = {"deleted": True}
             elif method == "thread/turns/list" and (home / "no-turns").exists():
@@ -89,7 +90,8 @@ for line in sys.stdin:
                 raise AssertionError(method)
     payload = {"error": error} if error else {"result": result}
     print(json.dumps({"id": request["id"], **payload}), flush=True)
-"""
+""",
+        encoding="utf-8",
     )
     return (sys.executable, str(script)), homes, threads
 
@@ -111,7 +113,7 @@ def test_codex_queue_operations_use_the_thread_home(codex_profiles):
             assert await codex.update_batch(address, BATCH_MARKER, "q7", updated) == "updated"
         for home, address in zip(homes, threads, strict=True):
             queue = home / "queue"
-            assert json.loads(queue.read_text()) == {
+            assert json.loads(queue.read_text(encoding="utf-8")) == {
                 "id": "q7",
                 "clientUserMessageId": BATCH_CLIENT_ID,
                 "input": [{"type": "text", "text": updated}],
@@ -125,7 +127,7 @@ def test_codex_queue_operations_use_the_thread_home(codex_profiles):
             )
             assert not queue.exists()
             assert await codex.submit_notice(address, None, "displaced")
-            assert (home / "cli").read_text() == "displaced"
+            assert (home / "cli").read_text(encoding="utf-8") == "displaced"
 
     asyncio.run(run())
 
@@ -134,7 +136,7 @@ def test_codex_queue_operations_use_the_thread_home(codex_profiles):
 def test_codex_only_routes_to_a_unique_verified_home(codex_profiles, other):
     command, homes, threads = codex_profiles
     if other == "duplicate":
-        (homes[1] / "thread").write_text(threads[0])
+        (homes[1] / "thread").write_text(threads[0], encoding="utf-8")
     if other == "unavailable":
         (homes[1] / "unavailable").touch()
     driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
@@ -151,16 +153,18 @@ def test_codex_cli_fallback_stays_in_the_verified_profile(codex_profiles):
     driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
 
     async def run():
-        assert await driver.submit_tracked(threads[1], 42, "fallback") == {
+        assert await driver.submit_tracked(threads[1], 42, "fallback 测试") == {
             "status": "in_flight",
             "submission_id": None,
         }
-        assert (homes[1] / "cli").read_text() == "fallback"
+        assert (homes[1] / "cli").read_text(encoding="utf-8") == "fallback 测试"
         assert not (homes[0] / "cli").exists()
         assert await driver.submit_batch(threads[0], BATCH_MARKER, BATCH_TEXT) == {
             "status": "in_flight",
             "submission_id": "q7",
         }
+        queued = json.loads((homes[0] / "queue").read_text(encoding="utf-8"))
+        assert queued["input"] == [{"type": "text", "text": BATCH_TEXT}]
 
     asyncio.run(run())
 
@@ -201,7 +205,7 @@ def test_upgrading_old_cli_slots_waits_for_an_empty_routed_queue(codex_profiles)
     command, homes, threads = codex_profiles
     driver = codex_adapter.CodexDriver(command, queue_tracking=True, homes=homes)
     queue = homes[1] / "queue"
-    queue.write_text(json.dumps(queued_batch(client_id="other-input")))
+    queue.write_text(json.dumps(queued_batch(client_id="other-input")), encoding="utf-8")
 
     async def run():
         assert await driver.inspect_in_flight(threads[1], "legacy", None) == "ambiguous"
@@ -740,16 +744,17 @@ def test_fallback_probes_resume_and_submits_once(
         "import json, sys\n"
         f"log = {str(log)!r}\n"
         "args = sys.argv[1:]\n"
-        "with open(log, 'a') as f: f.write(json.dumps(args) + '\\n')\n"
+        "with open(log, 'a', encoding='utf-8') as f: f.write(json.dumps(args) + '\\n')\n"
         "if args == ['queue', '--help']:\n"
-        f" print('Usage: codex queue --thread ID --message TEXT' + {' --resume' if supports_resume else ''!r})\n"
+        f" print('Usage: codex queue --thread ID --message TEXT' + {' --resume' if supports_resume else ''!r})\n",
+        encoding="utf-8",
     )
     driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=False)
     assert (driver.delivery_mode, driver.max_in_flight) == ("queue", 1)
     result = asyncio.run(driver.submit_tracked(THREAD, tag, "wake prompt"))
     assert result["status"] == outcome
     runs = (
-        [json.loads(line) for line in log.read_text().splitlines()]
+        [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         if log.exists()
         else []
     )
@@ -817,7 +822,7 @@ def test_lost_rpc_reply_is_recoverable_without_a_second_write(tmp_path, operatio
 
     script = tmp_path / "cli.py"
     if operation == "batch_update":
-        (tmp_path / "queue").write_text(json.dumps(queued_batch("previous batch")))
+        (tmp_path / "queue").write_text(json.dumps(queued_batch("previous batch")), encoding="utf-8")
     script.write_text(
         """import json, sys
 from pathlib import Path
@@ -827,8 +832,8 @@ queue = root / "queue"
 def respond(req, result):
     print(json.dumps({"id": req["id"], "result": result}), flush=True)
 ready = False
-for line in sys.stdin:
-    req = json.loads(line)
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
     method = req["method"]
     if method == "initialize":
         assert req["params"]["capabilities"]["experimentalApi"] is True
@@ -837,10 +842,10 @@ for line in sys.stdin:
         ready = True
     else:
         assert ready
-        with (root / "rpc.log").open("a") as f:
+        with (root / "rpc.log").open("a", encoding="utf-8") as f:
             f.write(method + "\\n")
         if method == "thread/queue/list":
-            respond(req, {"data": [json.loads(queue.read_text())] if queue.exists() else []})
+            respond(req, {"data": [json.loads(queue.read_text(encoding="utf-8"))] if queue.exists() else []})
         elif method == "thread/turns/list":
             respond(req, {"data": []})
         elif method == "thread/queue/add":
@@ -848,19 +853,20 @@ for line in sys.stdin:
                 "id": "q8",
                 "clientUserMessageId": req["params"]["clientUserMessageId"],
                 "input": req["params"]["input"],
-            }))
+            }), encoding="utf-8")
             sys.exit(0)
         elif method == "thread/queue/update":
-            queued = json.loads(queue.read_text())
+            queued = json.loads(queue.read_text(encoding="utf-8"))
             assert req["params"]["queuedSubmissionId"] == queued["id"]
             queued["input"] = req["params"]["input"]
-            queue.write_text(json.dumps(queued))
+            queue.write_text(json.dumps(queued), encoding="utf-8")
             sys.exit(0)
         elif method == "thread/queue/delete":
-            assert req["params"]["queuedSubmissionId"] == json.loads(queue.read_text())["id"]
+            assert req["params"]["queuedSubmissionId"] == json.loads(queue.read_text(encoding="utf-8"))["id"]
             queue.unlink()
             respond(req, {"deleted": True})
-"""
+""",
+        encoding="utf-8",
     )
     driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=True)
 
@@ -900,7 +906,7 @@ for line in sys.stdin:
         ) == WakeObservation("retracted", digest, observed_id)
 
     asyncio.run(scenario())
-    methods = (tmp_path / "rpc.log").read_text().splitlines()
+    methods = (tmp_path / "rpc.log").read_text(encoding="utf-8").splitlines()
     writes = [
         method
         for method in methods
@@ -925,18 +931,19 @@ if sys.argv[1:] == ["queue", "--help"]:
     print("queue --thread ID --message TEXT")
 elif sys.argv[1] == "queue":
     assert "--resume" not in sys.argv
-    with (root / "submitted").open("a") as f:
+    with (root / "submitted").open("a", encoding="utf-8") as f:
         f.write("wake\\n")
     time.sleep(30)
 else:
     assert sys.argv[1] == "app-server"
-    for line in sys.stdin:
-        req = json.loads(line)
+    for line in sys.stdin.buffer:
+        req = json.loads(line.decode("utf-8"))
         if req["method"] == "initialize":
             print(json.dumps({"id":req["id"], "result":{}}), flush=True)
         elif req["method"] != "initialized":
             print(json.dumps({"id":req["id"], "error":{"code":-32601,"message":"method not found"}}), flush=True)
-"""
+""",
+        encoding="utf-8",
     )
     monkeypatch.setattr(codex_adapter, "CODEX_TIMEOUT", 0.2)
     driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=True)
@@ -944,7 +951,7 @@ else:
         "status": "unknown"
     }
     assert asyncio.run(driver.inspect_in_flight(THREAD, 9, None)) == "unsupported"
-    assert (tmp_path / "submitted").read_text().splitlines() == ["wake"]
+    assert (tmp_path / "submitted").read_text(encoding="utf-8").splitlines() == ["wake"]
 
 
 def test_killed_cli_cannot_report_a_definite_rejection(monkeypatch):
@@ -974,14 +981,15 @@ if "--help" in sys.argv:
     sys.exit(2)
 assert "--resume" not in sys.argv
 assert sys.argv[1] == "queue" and "--message" in sys.argv
-Path(__file__).with_suffix(".called").write_text(sys.argv[-1])
-"""
+Path(__file__).with_suffix(".called").write_text(sys.argv[-1], encoding="utf-8")
+""",
+        encoding="utf-8",
     )
     driver = codex_adapter.CodexDriver((sys.executable, str(script)), queue_tracking=False)
     assert (
         asyncio.run(driver.submit_tracked(THREAD, 17, "wake"))["status"] == "in_flight"
     )
-    assert script.with_suffix(".called").read_text() == "wake"
+    assert script.with_suffix(".called").read_text(encoding="utf-8") == "wake"
 
 
 
@@ -1037,15 +1045,16 @@ def test_cancelled_rpc_reaps_observer_after_ambiguous_queue_add(monkeypatch, tmp
     script.write_text(
         """import json, sys, time
 from pathlib import Path
-for line in sys.stdin:
-    req = json.loads(line)
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
     if "id" not in req:
         continue
     if req["method"] == "thread/queue/add":
         Path(sys.argv[1]).touch()
         time.sleep(30)
     print(json.dumps({"id": req["id"], "result": {"data":[]}}), flush=True)
-"""
+""",
+        encoding="utf-8",
     )
     processes = []
     create_process = asyncio.create_subprocess_exec
@@ -1110,3 +1119,44 @@ def test_old_completed_turn_cannot_release_a_new_attempt_of_the_same_event(monke
     assert (
         asyncio.run(driver.inspect_in_flight(THREAD, slot.marker, None)) == "completed"
     )
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "current", "stale", "wrong_id", "digest", "duplicate", "occupied",
+    "fallback", "dm", "retract", "same_turn",
+])
+def test_interrupted_control_requires_later_completion_and_empty_queue(monkeypatch, case):
+    marker = "dm-12" if case == "dm" else "control-12"
+    item = {
+        "type": "userMessage", "clientId": "teamup-wake-" + marker,
+        "content": [{"type": "text", "text": "check in"}],
+    }
+    if case == "wrong_id":
+        item["clientId"] += "-other"
+    interrupted = {
+        "id": "before", "status": "interrupted",
+        "items": [item, item] if case == "duplicate" else [item],
+    }
+    completed = {
+        "id": "before" if case == "same_turn" else "after", "status": "completed", "items": [],
+    }
+
+    def dispatch(method, params):
+        if method == "thread/queue/list":
+            occupied = case == "occupied" and params["limit"] == 1
+            return {"data": [queued_batch()] if occupied else []}
+        if case == "current":
+            return {"data": [interrupted]}
+        if case == "stale":
+            return {"data": [interrupted, completed]}
+        if "cursor" not in params:
+            return {"data": [completed], "nextCursor": "older"}
+        return {"data": [interrupted]}
+
+    rpc_fixture(monkeypatch, dispatch)
+    driver = codex_adapter.CodexDriver(("scratch-cli",), queue_tracking=True)
+    result = asyncio.run(driver.inspect_in_flight(
+        THREAD, marker, None if case == "fallback" else "q7", retract=case == "retract",
+        control_digest=hashlib.sha256(b"wrong" if case == "digest" else b"check in").hexdigest(),
+    ))
+    assert result == ("interrupted_control" if case == "exact" else "ambiguous")

@@ -14,6 +14,7 @@ const assets = new Map([
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-room-share.mjs", ["console-room-share.mjs", "text/javascript; charset=utf-8"]],
   ["/console-dms.mjs", ["console-dms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-focused-rooms.mjs", ["console-focused-rooms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-members.js", ["console-members.js", "text/javascript; charset=utf-8"]],
@@ -28,16 +29,23 @@ const assets = new Map([
 // reads (client-console.md#direct-messages-read-only). Their full query,
 // including the required expected_member, travels unchanged to the selected
 // source Client.
+// Member-scoped invitation, trusted-pool and private-retention routes mirror
+// the macOS bridge. For invitation accept and revoke, the native router checks
+// expected_member and strips it before forwarding to the source Client.
 const reads = new Set([
+  "/api/room-share-tokens",
   "/api/workspace", "/api/maintenance-notice", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-count", "/api/task-events",
   "/api/child-rooms", "/api/room-leadership",
+  "/api/my-invitations", "/api/room-invitations", "/api/room-trusted-pool", "/api/private-retention-policy",
   "/api/dms", "/api/dm-messages",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
+  "/api/room-share-tokens", "/api/room-share-tokens/revoke", "/api/room-share-tokens/redeem",
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
-  "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-lease", "/api/room-deputy",
+  "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/accept", "/api/room-invitations/revoke",
+  "/api/room-trusted-pool/proposals", "/api/room-lease", "/api/room-deputy",
 ]);
 const requestLimit = 128 * 1024;
 const slowReads = new Set([
@@ -143,9 +151,10 @@ async function forward(request, target, { port, token }, expectedMember = null) 
   });
 }
 
-function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, handleRequest = null) {
+function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, handleRequest = null, settings = null) {
   return async (request) => {
     const target = new URL(request.url);
+    if (settings && target.pathname === "/api/settings") return settings.handle(request);
     if (target.protocol !== "teamup:" || target.host !== "console" || target.username || target.password) {
       return failure(404, "not_found");
     }

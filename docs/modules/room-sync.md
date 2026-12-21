@@ -34,9 +34,11 @@ The existing member-self and account capability reads accept `include_owner=true
 
 An explicit register can establish the first confirmed identity for a static binding with no prior pin. A background read cannot enroll it. A configured Unix forwarding socket is part of the Server profile, so different gateways sharing a loopback URL have separate session and notice state. Prior URL-only local state does not identify its gateway. The Client can recover a configured retired binding through an authorized Server lookup.
 
-The existing local callers keep their successful operation result shapes. Local errors distinguish `command_blocked` for an unsent operation blocked from replay, `command_outcome_unknown` for possible dispatch without a definitive result, `command_pending` when an earlier command occupies the queue, and `command_result_unavailable` when a confirmed commit cannot be hydrated into the caller's authorized result.
+The existing local callers keep their successful operation result shapes. Local errors distinguish `command_blocked` for an unsent operation blocked from replay, `command_not_sent` for a provably unsent transport failure whose dispatch marker was rolled back and may be retried with the same request key, `command_outcome_unknown` for possible dispatch without a definitive result, `command_pending` when an earlier command occupies the queue, and `command_result_unavailable` when a confirmed commit cannot be hydrated into the caller's authorized result.
 
-A verified reconnect can automatically attempt each eligible unresolved intent once. An explicit same-key retry can recover the original result later with its captured request. Existing unkeyed callers correlate the same intent while it is unresolved and can submit a new operation after the prior result has been returned.
+`command_not_sent` is produced only when the transport proves the `/v1/room-commands` request was never transmitted (see [Native send failure classification](communication.md#native-send-failure-classification-417)). The Client rolls back the dispatch marker with one compare-and-set update in one transaction; a concurrent dispatch or restart that changed the attempt leaves `command_outcome_unknown`. The captured operation ID and intent stay staged, so a same-key retry reuses them while the captured Server generation still matches. A rotated generation leaves the command blocked for review and never allocates a new operation ID automatically. An uncertain command stays pending or blocked with an owner-visible reason until a matching receipt is recovered by an explicit authorized same-key retry; that retry is an idempotent write that may commit the first effect, not a read-only lookup. `not_found`, `forbidden`, `server_generation_changed` and unavailable retry responses never release it. The durable command queue has no dedicated owner abandon/resolve interface today; its owner-visible recovery surface is the local error/status reporting and explicit same-key retry. A row blocked by access loss or a rotated generation therefore stays blocked until the same authorized key can retry again; this is a documented #417 gap alongside the authority projection's owner-only `status()`/`abandon(message_id)` and `designated-status`/`designated-abandon` commands.
+
+A verified reconnect can automatically attempt each eligible staged intent that has no dispatch attempt once. A command with any dispatch attempt and no definitive result is unknown and is never resent automatically, including by the reconnect queue. An explicit authorized same-key retry is an idempotent write that can recover the original receipt later with its captured request. Existing unkeyed callers correlate the same intent while it is unresolved and can submit a new operation after the prior result has been returned.
 
 Use the optional local `client_request_id` on Join and Leave to distinguish a new deliberate intent from an earlier interrupted one. Reuse that key for a retry. A new key after confirming the current membership creates a new intent and preserves the old outcome. On the durable path, a keyed Leave with no current membership records a blocked, unsent intent so that its key cannot end a later membership. The Client strips the local key on the legacy HTTP path. Local approval revocation or an identity mismatch blocks earlier captured work even if the original member later becomes available.
 
@@ -45,3 +47,19 @@ The [guard matrix](../architecture/local-storage-and-sync.md#scheduled-guards) m
 For invite-only rooms ([Focused rooms](focused-rooms.md#invite-only-room-admission-290)), durable `join_room` commands accept optional `invitation_id` and `invitation_token` for the live Server call, strip any raw `invitation_token` before persisting command records or receipts, and never restore a removed membership on retry. Sync and room reads remain scoped to current room membership.
 
 The [experimental core command journal](command-journal.md) records minimized receipts atomically when explicitly configured by a trusted host. No change to the public wire protocol.
+
+## Designated Client routing (#398)
+
+The opt-in single-host authority uses the same member-authenticated room reads,
+board, task and command envelopes as the native Client. The local upstream
+translates the validated requests to public Collaboration methods. The trusted
+caller supplies the member credential out of band. Member identity, revision,
+board, leadership, task transitions, authorization and command receipts remain
+owned by Collaboration. The provider never handles these requests.
+
+The existing durable command path remains the sole receipt owner for synchronized
+writes. The local route applies the same field defaults before submission.
+Invalid inputs fail before mutation. The host refuses to activate a public-only
+authority over private room state. Local room routes reject private creation
+without a secure path and never support visibility changes. The local host
+lacks the administrative recovery and visibility endpoints.

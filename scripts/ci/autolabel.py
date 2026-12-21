@@ -31,7 +31,7 @@ from collections.abc import Callable
 from typing import Any
 
 from scripts.ci.gate import GitHub as _GitHub
-from scripts.ci.labels import meets_lint, read_manifest
+from scripts.ci.labels import CLAIM_HINT, meets_lint, read_manifest
 
 MARKER = "<!-- auto-label -->"
 RECORD = (
@@ -204,7 +204,8 @@ def comment_body(labels: list[str], notes: list[str], reason: str, mode: str) ->
         )
     tail = "".join(f"\n- {n}" for n in notes)
     record = f"{RECORD}{','.join(labels)} -->"
-    return f"{MARKER}\n{record}\n{head}" + (f"\n\n校验调整：{tail}" if tail else "")
+    body = f"{MARKER}\n{record}\n{head}" + (f"\n\n校验调整：{tail}" if tail else "")
+    return f"{body}\n\n{CLAIM_HINT}"
 
 
 def recorded_labels(text: str) -> list[str]:

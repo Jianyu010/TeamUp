@@ -23,14 +23,48 @@ REMINDERS = "/v1/task-reminders"
 
 
 class TaskTraffic:
-    def __init__(self, client):
+    def __init__(self, client, *, server=None, phase="task"):
         self.client = client
+        self.server = server
+        self.phase = phase
 
     async def request(self, method, path, member, *, expected=None, **kwargs):
         started = time.perf_counter()
-        response = await self.client.request(
-            method, path, headers={"Authorization": f"Bearer {member.token}"}, **kwargs
-        )
+        connection = "unknown"
+
+        async def trace(event, _info):
+            nonlocal connection
+            if event == "connection.connect_tcp.started":
+                connection = "new"
+            elif (
+                event == "http11.send_request_headers.started"
+                and connection == "unknown"
+            ):
+                connection = "reused"
+
+        if self.server is not None:
+            kwargs["extensions"] = {"trace": trace}
+        try:
+            response = await self.client.request(
+                method,
+                path,
+                headers={"Authorization": f"Bearer {member.token}"},
+                **kwargs,
+            )
+        except httpx.TransportError as exc:
+            if self.server is None:
+                raise
+            # Keep identifiers, headers, request bodies and exception text out
+            # of the verdict, including inside a concurrent ExceptionGroup.
+            endpoint = path.rsplit("/", 1)[-1]
+            if endpoint not in {"tasks", "messages", "join", "task-reminders", "claim"}:
+                endpoint = "task"
+            code = self.server.proc.returncode()
+            state = "running" if code is None else f"exit={code}"
+            raise RuntimeError(
+                f"{self.phase} {method} {endpoint}: {type(exc).__name__}, "
+                f"elapsed={time.perf_counter() - started:.3f}s, server={state}, connection={connection}"
+            ) from None
         elapsed = ms(time.perf_counter() - started)
         status = response.status_code
         allowed = {200: None} if expected is None else expected
@@ -88,12 +122,20 @@ def joined_room(api, members, label):
     return room
 
 
-def http_client(server):
+def http_client(server, *, tracer=False):
     return httpx.AsyncClient(
         base_url=server.url,
         verify=server.verify,
-        limits=httpx.Limits(max_connections=64, max_keepalive_connections=64),
+        # Uvicorn starts its five-second idle timer when it finishes
+        # sending. HTTPX starts its timer later, after reading the response.
+        # Retire idle burst connections early before the next sparse request.
+        limits=httpx.Limits(
+            max_connections=64,
+            max_keepalive_connections=64,
+            keepalive_expiry=2.0 if tracer else 5.0,
+        ),
         timeout=30,
+        trust_env=False,
     )
 
 
@@ -414,8 +456,9 @@ async def tracer_pattern(ws, quick, profile, *, enabled):
     finally:
         api.close()
 
-    async with http_client(server) as client:
-        traffic = TaskTraffic(client)
+    async with http_client(server, tracer=True) as client:
+        traffic = TaskTraffic(client, server=server, phase="seed-create")
+        load = TaskTraffic(client, server=server, phase="foreground")
         room_tasks = f"/v1/rooms/{room}/tasks"
         tasks = await asyncio.gather(
             *(
@@ -426,6 +469,7 @@ async def tracer_pattern(ws, quick, profile, *, enabled):
         expected = {task["task_id"]: task["title"] for task in tasks}
 
         async def seed():
+            traffic.phase = "seed-join"
             for start in range(0, task_count, 16):
                 await asyncio.gather(
                     *(
@@ -438,6 +482,7 @@ async def tracer_pattern(ws, quick, profile, *, enabled):
 
         async def collect():
             await seed()
+            traffic.phase = "reminders"
             if enabled:
                 try:
                     async with asyncio.timeout(45):
@@ -472,7 +517,7 @@ async def tracer_pattern(ws, quick, profile, *, enabled):
 
         async with asyncio.TaskGroup() as group:
             foreground_task = group.create_task(
-                foreground(traffic, foreground_room, creator, foreground_count, window)
+                foreground(load, foreground_room, creator, foreground_count, window)
             )
             claims_task = group.create_task(collect())
         operations = foreground_task.result()

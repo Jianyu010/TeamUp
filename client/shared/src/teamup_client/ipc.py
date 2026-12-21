@@ -8,6 +8,23 @@ from pathlib import Path
 from ._local import LocalError, open_endpoint
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
+HANDOFF_REFUSAL_REASONS = frozenset(
+    {
+        "stale_epoch",
+        "not_a_member",
+        "successor_unavailable",
+        "defer_pending",
+        "deadline_expired",
+    }
+)
+
+
+def refusal_reason(value) -> str | None:
+    """Return a documented handoff reason, or None for anything else."""
+    if isinstance(value, str) and value in HANDOFF_REFUSAL_REASONS:
+        return value
+    return None
+
 _HISTORY_OPERATIONS = frozenset(
     {
         "register",
@@ -30,10 +47,11 @@ _HISTORY_OPERATIONS = frozenset(
 class ClientError(Exception):
     """A failed TeamUp Client call."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, reason: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.reason = reason
 
 
 def _encode(socket_path, binding_key, method, params, session):
@@ -149,12 +167,13 @@ def _decode(response):
         if set(payload) == {"result"} and isinstance(payload["result"], dict):
             return payload["result"]
         if set(payload) == {"error"} and isinstance(payload["error"], dict):
-            code, message = (
+            code, message, reason = (
                 payload["error"].get("code"),
                 payload["error"].get("message"),
+                payload["error"].get("reason"),
             )
             if isinstance(code, str) and isinstance(message, str):
-                raise ClientError(code, message)
+                raise ClientError(code, message, reason=refusal_reason(reason))
     raise ValueError
 
 
@@ -183,3 +202,34 @@ def profile_binding(filename: str) -> tuple[str, str]:
         raise ClientError(
             "unauthorized", "Cannot open the private TeamUp connection profile."
         ) from None
+
+
+def argument_digest(arguments: dict) -> str:
+    """Digest strict, portable MCP arguments before hook authorization."""
+    import hashlib
+    import json
+
+    def check(value):
+        if value is None or isinstance(value, (str, bool)):
+            return
+        if type(value) is int and -(2**53) < value < 2**53:
+            return
+        if isinstance(value, dict) and all(isinstance(k, str) for k in value):
+            for item in value.values():
+                check(item)
+            return
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+            return
+        raise ValueError("Unsupported argument value")
+
+    if not isinstance(arguments, dict):
+        raise TypeError("Expected MCP arguments")
+    check(arguments)
+    canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def invalid_authorization() -> ClientError:
+    return ClientError("invalid_request", "Invalid Antigravity authorization")

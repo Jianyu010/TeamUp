@@ -13,6 +13,14 @@ below it, for example `%LOCALAPPDATA%/TeamUp/worker/client.json`. The shell
 attaches to these existing Clients; it does not enroll sessions, start a WSL
 Client, change bindings, or combine account credentials.
 
+Settings no longer offers Slack or Feishu connections. A saved one from an
+earlier build is listed as unsupported; the app opens the original profile
+without decrypting its credential, and the only action is to remove it.
+Choose an absolute `TEAMUP_DESKTOP_CLIENT` with a sibling `python.exe` in the
+installed virtual environment, or set `TEAMUP_DESKTOP_PYTHON` to that
+interpreter's absolute path. The helper never searches PATH for Python. A
+missing helper leaves the unified Workspace available.
+
 From this directory, with Node.js 22.12 or newer:
 
 ```powershell

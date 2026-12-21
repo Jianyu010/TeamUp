@@ -94,12 +94,35 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
-This shell opens the shared renderer with the presentation-only
-`#no-host-settings` startup fragment. The desktop renderer hides Settings and
-additional connection options for this host because it does not implement the
-privileged Settings bridge; Client and Server versions remain visible. Other
-desktop hosts and browser credentials retain their existing startup behavior.
-The fragment grants no access and does not alter protocol authorization.
+#### Native Windows connection host (#442)
+
+The original selection opens the unified Windows Workspace. Shared Settings
+offers the installed Client's chat forms. Native server configuration stays
+with the existing profile owner. WSL and the MCP bridge remain separate.
+The dedicated permission-denied partition accepts Settings only at the exact
+`teamup://console/api/settings` URL from `teamup://console`. The host handles
+this request locally and never forwards it to a Client.
+
+The shared manager uses a native-only namespace even when WSL and native
+hosts share the same user data directory. Neither reads or overwrites the
+other catalog. Unavailable encryption visibly refuses a credential save with
+`secure_storage_unavailable`, without remembering it or writing plaintext.
+Saved credentials require OS encryption. Test never persists a profile.
+Failed saves preserve the selection. The Python runtime
+(absolute `TEAMUP_DESKTOP_PYTHON` or sibling `python.exe` of an absolute
+`TEAMUP_DESKTOP_CLIENT`, never a PATH lookup) receives helper requests on stdin
+only. Launch in isolated Python mode with an allowlisted environment that
+excludes Python override variables. If the interpreter is missing, a saved
+chat can still be deselected in favor of the original Workspace.
+Form values stay out of arguments, environment, logs and error dialogs.
+
+Selection relaunches the desktop. Only the desktop-owned chat helper ends
+with its pipe. A switch during startup ends the old helper and invalidates
+its pending endpoint for every waiting request, including concurrent reads.
+Existing native daemons, sockets, profiles and agent bindings
+remain untouched across switches. Chat requests use only the selected
+helper's validated loopback endpoint. On failure Settings remains available
+to select the original Workspace. Requests never fall back to another account.
 
 The profile directory defaults to `%LOCALAPPDATA%/TeamUp`. Each full Workspace
 read rediscovers `client.json` in that directory and its immediate, non-linked
@@ -134,6 +157,8 @@ not retain actor routes. An all-source failure clears those routes and reports
 unavailable; the visible Console retries. The native shell does not expose a
 combined login or wake-policy mutation. Sign in and approve sessions through each
 Client's existing owner interfaces before attaching.
+
+The native shell forwards the member-scoped invitation, trusted-pool, and private-retention routes `GET /api/my-invitations`, `GET /api/room-invitations`, `GET /api/room-trusted-pool`, `GET /api/private-retention-policy`, `POST /api/room-invitations/accept`, `POST /api/room-invitations/revoke`, and `POST /api/room-trusted-pool/proposals` to the selected source Client through the same session routing, membership and history-epoch checks, and `X-TeamUp-Expected-Member` actor guard as other named routes. For `POST /api/room-invitations/accept` and `POST /api/room-invitations/revoke`, the shared Console includes `expected_member` when the Workspace advertises `native_shell: true`. The native shell requires `session` and `expected_member` to appear once each and to equal the member of the source session named by `session`; missing, duplicate, or mismatched values return 409 `membership_changed` without forwarding. After validation, the native shell removes `expected_member` from the forwarded query and rewrites only `session` to the source local session ID, because the Python Console focused-room routes accept only `session` and `room`. Browser, macOS, and Python Console request shapes remain unchanged. The native shell does not provide the sessionless human-account routes `POST /api/room-trusted-pool/confirm`, `POST /api/room-trusted-pool/reject`, `POST /api/room-trusted-pool/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive`, and `POST /api/private-retention-approvals`, or the `GET /api/access` and `GET /api/room-previews` routes; these are known differences from the macOS desktop bridge.
 
 On Windows, room-pane reads can wait up to 60 seconds for authorized history,
 roster, Board, task, or archive data; the bridge and renderer allow 65 and 70
@@ -178,7 +203,12 @@ On launch, TeamUp.app checks the private login socket for a pending sign-in and 
 
 Remember me is available over verified HTTPS or HTTP through a configured private Unix socket. A bare loopback TCP listener still supports manual sign-in. The Client accepts optional `server_socket` in the profile for HTTP loopback origins. All Server requests then use that socket. It must be owned by the current user and private, inside a private directory whose path other users cannot replace, and distinct from the Client IPC socket. An unavailable socket never falls back to TCP. For the pilot, use a private local OpenSSH forward to the same Server so the origin, member bindings, and local notice scope stay stable.
 
-The private desktop listener extends `GET /api/login` with `remember_scope`, an opaque identifier for the HTTPS origin or the origin and the private Unix socket. Plain loopback TCP reports null. Its private `POST` accepts an optional `remember_scope` and checks it against the same profile snapshot used for authentication. A mismatch returns `profile_unavailable` before sending credentials. A fresh successful private login reports `authenticated_scope` for the actual transport. Electron removes the scope identifier and exposes only whether Remember me is available. Electron encrypts the record before passing it to the Keychain helper through its private input pipe. The installed app trusts its signed bundle, the current OS user's private profile and launcher state, and the Client runtime installed for that user. It ignores development environment overrides for these locations. The browser and CLI keep their current login requests and responses. Server login keeps its existing contract.
+The private desktop listener extends `GET /api/login` with `remember_scope`, an opaque identifier for the HTTPS origin or the origin and the private Unix socket. Plain loopback TCP reports null. Its private `POST` accepts an optional `remember_scope` and checks it against the same profile snapshot used for authentication. A mismatch returns `profile_unavailable` before sending credentials. A fresh successful private login reports `authenticated_scope` for the actual transport. Electron removes the scope identifier and exposes whether Remember me is available and an optional recovery category. Electron encrypts the record before passing it to the Keychain helper through its private input pipe. The installed app trusts its signed bundle, the current OS user's private profile and launcher state, and the Client runtime installed for that user. It ignores development environment overrides for these locations. The browser and CLI keep their current login requests and responses. Server login keeps its existing contract.
+
+On macOS, the optional Keychain lookup runs after Client startup. It never gates an already active Workspace, IPC or MCP. On cold startup a saved account token alone still cannot open the Console or start its IPC. If remembered sign-in fails, that Client waits for interactive sign-in. Each helper invocation and each asynchronous encryption or decryption stage (including availability) has its own five-second deadline. A read has a ten-second local storage budget plus ten seconds for optional key rotation. These budgets apply once the operation reaches the front of the queue and assume a responsive event loop. They do not bound transport time, OS scheduling or synchronous process stalls. The desktop serializes the entire Keychain read, including a rotation write already dispatched to the helper, with explicit saves and Forget. Once Forget succeeds, an earlier rotation cannot recreate the item. The separate 35-second retry budget applies to private login submissions. Expired or cancelled reads cannot submit credentials or begin a later rewrite. A timeout never implies that an item is missing. A missing item opens ordinary sign-in.
+
+Desktop login status may include `remember_issue` with one of `locked`, `denied`, `timeout`, `unavailable` or `scope_changed` after a blocked lookup. Unknown backend failures map to `unavailable`. Show a recovery hint on the sign-in form. No password, grant, profile, OS diagnostic or scope is returned. Do not automatically clear the item or repeatedly prompt on polling. After resolving a prompt or unlocking Keychain, close the window and open it again for one fresh lookup. Showing a hidden window or polling does not retry a blocked lookup. Keep its hint until a conclusive new result or an explicit change. A revoked or expired session, password change or Forget suppresses automatic restoration until deliberate sign-in in this desktop process. Revocation and offline expiry still end access. Browser, Server and MCP contracts are unchanged.
+
 
 ### Offline workspace on macOS
 
@@ -235,7 +265,7 @@ order within each group.
 The Client's live Workspace response includes optional `wake_unconfirmed: true` on a
 registered Codex session when a persisted dispatch slot has gone 60 seconds without
 confirmed progress. The console shows **Wake unconfirmed** on that session card.
-The field is optional for older Clients and affects display only. It uses the same current lease, member scope, binding epoch and unresolved timer as [wake_delivery.unconfirmed](mcp-client-v1.md#wake-delivery-progress-402). An absent warning does not prove delivery.
+The field is optional for older Clients and affects display only. It uses the same current lease, physical thread and unresolved timer as [wake_delivery.unconfirmed](mcp-client-v1.md#wake-delivery-progress-402). An absent warning does not prove delivery.
 
 Refresh keeps the selected session visible. Changing search or scope clears the
 selected session and returns the panel to the top. The All sessions entry remains
@@ -385,7 +415,7 @@ In an open room, a gear button in the top-right corner of the room header opens 
 
 - **Edit board** — opens a slide-out drawer to edit the room's Rules and Protocol; changes are projected to the live Board only when published.
 - **Trusted accounts** — opens a slide-out drawer showing the current trusted accounts (without an exposed remove button; privileged humans can right-click a trusted account to remove it), an **Add trusted user** checklist of all team accounts with checkboxes for direct human multi-account updates via `POST /api/room-trusted-pool/update`, pending AI agent proposals with consequence warnings, per-account checkboxes, dynamic **Add selected** (visible when any checkbox is checked) or **Add all** (visible when none are checked) confirmation, and **Disapprove** (`POST /api/room-trusted-pool/reject`), plus **Recover leadership** only when both trusted leader and deputy are unavailable.
-- **Invite members** — opens a slide-out drawer for inviting teammates (with an optional one-time token shown once for deliberate copying and immediately cleared on copy or close) and listing/revoking pending room invitations (`GET /api/room-invitations`, `POST /api/room-invitations/revoke`).
+- **Invite members** — opens a slide-out drawer for inviting existing members by DM and listing/revoking pending room invitations (`GET /api/room-invitations`, `POST /api/room-invitations/revoke`).
 - **Room ID** — displays the copyable Room ID inside the settings popover instead of the main room header.
 - **Room visibility** — opens a slide-out drawer allowing a signed-in human owning the room's trusted leader or deputy to switch an active room between public and private via `POST /api/room-visibility?room=<room_id>` (forwarding to `POST /v1/account/rooms/{room_id}/visibility`), disclosing copy-retention limits, private retention policy (`GET /api/private-retention-policy` and explicit human approval `POST /api/private-retention-approvals` for opt-in indefinite archive), history policy (defaulting to `since_joining` when reopening), pending invitation revocation, and child-room constraints.
 
@@ -437,3 +467,34 @@ The host invokes `python -I -m teamup_client.settings` from its configured runti
 The desktop always opens Workspace. Provider selection is a composition decision. A host-owned child receives a single selected configuration over a private pipe. The pipe lifetime bounds access. Closing it stops that profile’s listeners. Forgetting an external secret ends the active connection. Only the host can supply provider credentials. The renderer receives profile metadata and the path of the local MCP connection file, never its contents.
 
 A room page accepts at most one of `before` or `after`, a bounded decimal cursor and a limit from 1 to 100. Invalid paging returns HTTP 400. The Client provides authenticated read-only Console views at the existing workspace, versions, team, room and room-members paths. The workspace may include `capabilities` listing supported operations. Omission retains the existing full native behavior. Controls for unsupported operations are unavailable. The renderer uses the existing session cards, room graph, transcript, roster and Team view. There is no separate provider inbox or manual send operation. Unverified sender labels have no authority over a local session. No native account, board, presence, tasks, archive or wake receipt is synthesized.
+
+### Private room share tokens
+
+The shared Invite pane offers separate direct DM and share actions. Never send
+`issue_token` for direct invitations. Show share creation for an eligible private
+room independently of the member list, when listing shares succeeds. Default to
+any signed-in account, with an explicit option to restrict to one username.
+Show the token once, clear on successful copy, close or authority change, and
+offer pending share revocation. Workspace accepts pasted tokens independently
+of named invitations. Show the selected profile, room ID and approved member
+before confirmation. Explain how to create a member first when none is available.
+
+GET and POST `/api/room-share-tokens` and POST suffixes `/revoke` and `/redeem`
+take query parameters `session`, `room` and `expected_member` (member UUID).
+Mirror the [server contract](focused-rooms.md#shareable-private-room-tokens-422)
+with the usual `state` envelope. Revoke takes `share_id` in the body. Validate
+the session and expected member before and after access. Never send a token to a
+group transport. The renderer discards stale responses and clears sensitive data
+on authority changes. The named MCP interface remains compatible.
+
+On native Windows, ready session summaries include `profile_name`, the local
+display name of their source profile, so the join confirmation can distinguish
+profiles. This display field never selects a backend or authorizes an operation.
+
+A profile with private operations disabled returns `private_transport_unavailable`
+for each well-formed share request before session lookup. This applies even
+when Native hides the session inventory.
+
+Share requests require both an explicit true profile-level private-path flag and
+a positive check for the selected session. Missing or indeterminate flags deny
+access even if a session resolver independently reports a private path.

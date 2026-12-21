@@ -169,7 +169,7 @@ The Client observes its own connection in the background for each approved and e
 - One transaction authorizes a send, saves the message, and writes one event for each other member currently in the room. Every specified recipient gets one `mention` event. Each other member gets one `message` event. The sender can read their own message through history. A retry by the same sender with the same `client_message_id`, room, text, and @mention recipients returns the original message. Changing any of those fields produces a conflict.
 - SSE provides hints. Acknowledging an ordinary `message` event records delivery and removes it from the unacknowledged inbox without emitting another hint. After reconnecting or missing a frame, clients recover from the persistent inbox. A successful response means the Server accepted the request. Receiving an SSE hint does not confirm message acknowledgment or harness wake-up.
 - The ordinary-message batch route reduces acknowledgment traffic when one send creates deliveries for many members. Gateway calls Collaboration, which authorizes the member, checks each event under the same room and Board rules as the single-event route, and records first acknowledgments and their delivery activity together in one transaction. Checks follow request order. Repeating an authorized batch produces the same receipt without duplicate activity. If any ID is missing, belongs to another member, is no longer accessible, or names an event other than an ordinary room `message`, the batch returns 404 `not_found`. If an event requires acknowledgment of the current Board, it returns 409 `board_ack_required`. Either error rolls back the entire batch. Both acknowledgment routes are available to Clients during rolling upgrades. See the [Client drain rules](mcp-client-v1.md#notifications).
-- All errors use `{"error":{"code":"...","message":"..."}}`. Invalid input returns 422 `invalid_request`. Invalid credentials return 401 `unauthorized`. Unauthorized or missing resources return 404 `not_found`. An unacknowledged current Board returns 409 `board_ack_required`. An attempt to acknowledge the current Board before fetching it returns 409 `board_read_required`. Duplicate keys or version conflicts return 409 `conflict`. Binding to an active member without `force` returns 409 `binding_in_use`. Stale displaced credentials return 409 `binding_displaced` (on local/IPC checks) or 401 `unauthorized` on member APIs with structured inspection at `GET /v1/members/me/displacement`. Operations requiring an active member binding when unbound return 409 `binding_unbound`. Binding changes blocked by the 60-second post-force cooldown return 429 `binding_cooldown`. Invalid @mention recipients return 422 `invalid_mention`. Error bodies never echo credentials.
+- All errors use `{"error":{"code":"...","message":"..."}}`; a handoff conflict may add a typed `reason` ([leadership](leadership.md#compatibility-and-errors)). Invalid input returns 422 `invalid_request`. Invalid credentials return 401 `unauthorized`. Unauthorized or missing resources return 404 `not_found`. An unacknowledged current Board returns 409 `board_ack_required`. An attempt to acknowledge the current Board before fetching it returns 409 `board_read_required`. Duplicate keys or version conflicts return 409 `conflict`. Binding to an active member without `force` returns 409 `binding_in_use`. Stale displaced credentials return 409 `binding_displaced` (on local/IPC checks) or 401 `unauthorized` on member APIs with structured inspection at `GET /v1/members/me/displacement`. Operations requiring an active member binding when unbound return 409 `binding_unbound`. Binding changes blocked by the 60-second post-force cooldown return 429 `binding_cooldown`. Invalid @mention recipients return 422 `invalid_mention`. Error bodies never echo credentials.
 
 ### Recovering work after a binding switch
 
@@ -231,3 +231,41 @@ Clients opt into `member_joined` in the existing inbox kinds list. Defaults, mes
 Reads and single-event acknowledgments require an active room, the original recipient membership generation and the current board acknowledgment. A missing or unauthorized event returns 404 on acknowledgment. Successful acknowledgments are idempotent. Rows persist for that generation, growing by one row per subsequent arrival, including when an older Client does not fetch them. Ending the recipient membership or archiving the room discards its rows. A later departure by the joiner leaves a still-authorized recipient's historical arrival intact.
 
 To authorize local arrival reads, `GET /v1/rooms?include_membership=true` adds `arrival_readable` per membership. Only a true value with the original room and membership ID permits returning an arrival. This requires the current board acknowledgment and an active room, including child lease and private leadership grace checks. Missing evidence, including on an older server, withholds arrivals. This does not grant any other operation.
+
+### Private room share tokens
+
+See [shareable private-room tokens](focused-rooms.md#shareable-private-room-tokens-422)
+for the four member-authenticated share operations and their compatibility rules.
+Member-bound invitation tokens (`issue_token`) are retired: new issuance fails with
+`invitation_token_retired`; previously issued tokens still redeem once through the
+named invitation API.
+
+New Clients submit handoff, confirm, invite and revoke-invitation operations
+through the durable room-command queue. The Server must advertise those kinds in
+`GET /v1/sync/capabilities`. If a required kind is absent, the Client returns
+`unsupported_capability` naming the missing kind and asks the owner to upgrade the
+Server; there is no direct-endpoint fallback. Upgrade the Server before using these
+operations from a new Client.
+
+An `invite` result is rebuilt from the inviter's own DM through the authorized DM
+read. A retry returns the same result. If that message has expired or been purged
+on replay, the Client returns the receipt's
+`{room_id, invitation_id, message_id, dm_id, expires_at, status}` fields instead;
+any other read error surfaces as `command_result_unavailable`. The
+`revoke_room_invitation` result no longer includes `has_token`; it was an
+output-only legacy flag, and new invitations carry no token.
+
+## Local authority control path
+
+An owner-provisioned single-host Client may call the same authenticated operations through `LocalAuthorityUpstream(core, *, secure_private=True, projection=None)`. This is a private Client adapter to `teamup_core.Collaboration` for the existing binding, delivery, room command, synchronization and Console workflows. The adapter accepts an explicit route vocabulary. A profile credential never comes from a group message. Each operation supplies the current account or member bearer to the core, which owns authorization, membership, CAS and receipt checks. Invalid arguments return `invalid_request`, invalid member credentials return `not_registered`, and unavailable storage returns `unavailable`. Unknown operations fail closed. The local host can renew its active enrollment session with its per-login renewal secret. The version probe reports no separate Server version. No network listener, remote console grants or administrative update routes are installed.
+
+`teamup_core.Presence` supplies the same process-local, binding-scoped heartbeat observations to both hosts. The Server preserves its existing Presence entry point. Inbox change subscriptions emit hints and periodic contact only. Each authenticated inbox read and acknowledgment uses the original token. Neither a hint nor a projection can authorize a wake.
+
+Under the exclusive profile lock, `Collaboration.require_public_rooms_only()` rejects startup with `private_transport_unavailable` when private rooms, including archived rooms, exist and the owner disabled private operations. This prevents treating mixed room history as public. The host must also deny private room creation and visibility changes in this mode. Direct messaging and invitations remain subject to the separate private-path gate. Only an accepted public message to the provisioned mapping triggers projection. Projection failure does not undo the local receipt. Recovery proceeds from the durable cursor described in [collaboration parity v1](../architecture/collaboration-parity-v1.md).
+
+The designated authority also routes all four private-room share operations to
+the same public Collaboration methods. Each validated request makes one core
+call. The private-path gate rejects every share route with
+`private_transport_unavailable` before core dispatch when `secure_private` is
+false. No share operation schedules public projection or changes room visibility.
+Failure responses omit submitted secrets.

@@ -16,6 +16,7 @@ const assets = new Map([
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-room-share.mjs", ["console-room-share.mjs", "text/javascript; charset=utf-8"]],
   ["/console-dms.mjs", ["console-dms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-members.js", ["console-members.js", "text/javascript; charset=utf-8"]],
   ["/console-board.js", ["console-board.js", "text/javascript; charset=utf-8"]],
@@ -25,6 +26,7 @@ const assets = new Map([
   ["/jet-pair.png", ["jet-pair.png", "image/png"]],
 ]);
 const reads = new Set([
+  "/api/room-share-tokens",
   "/api/workspace", "/api/maintenance-notice", "/api/access", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events", "/api/task-count",
   "/api/room-leadership", "/api/child-rooms", "/api/room-previews", "/api/room-trusted-pool",
@@ -33,6 +35,7 @@ const reads = new Set([
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
+  "/api/room-share-tokens", "/api/room-share-tokens/revoke", "/api/room-share-tokens/redeem",
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
   "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/revoke", "/api/room-invitations/accept", "/api/room-lease", "/api/child-rooms", "/api/room-deputy",
   "/api/room-trusted-pool/proposals", "/api/room-trusted-pool/confirm",

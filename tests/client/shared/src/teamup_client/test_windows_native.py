@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import secrets
 import socket
 import subprocess
@@ -22,6 +23,8 @@ from teamup_client._daemon import handle
 from teamup_client._local import LocalError, listen, lock_endpoint
 from teamup_client.ipc import ClientError, attach, call
 from teamup_server.main import create_app
+
+from tests._env import minimal_env
 
 
 def _secret() -> str:
@@ -232,6 +235,7 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
                 str(config_path),
                 "--console",
             ],
+            env=minimal_env({"PYTHONPATH": os.pathsep.join(path for path in sys.path if path)}),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

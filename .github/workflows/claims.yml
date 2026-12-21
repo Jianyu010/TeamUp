@@ -1,0 +1,50 @@
+name: Issue claims
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+
+# Serialize quota checks across different issues for the same commenter.
+concurrency:
+  group: claim-user-${{ github.event.comment.user.id }}
+  cancel-in-progress: false
+
+jobs:
+  claim:
+    if: >-
+      !github.event.issue.pull_request && github.event.comment.user.type != 'Bot' &&
+      (contains(github.event.comment.body, '/claim') || contains(github.event.comment.body, '/unclaim'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: claim-issue-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Fetch scripts from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p scripts/ci
+          for module in claims labels gate fork_policy; do
+            file="scripts/ci/$module.py"
+            curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$file" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$file?ref=$REF"
+          done
+      - name: Process the complete comment
+        working-directory: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          ACTION: ${{ github.event.action }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          USER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: python3 -E -s -m scripts.ci.claims

@@ -25,7 +25,7 @@ test("serves the bundled console without a running Client", async () => {
   assert.match(html, /id="board-toggle"[^>]*aria-controls="board-panel"[^>]*aria-expanded="false"/);
   assert.match(html, /id="room-id"[\s\S]*id="board-panel"[^>]*hidden/);
   assert.doesNotMatch(html, /id="room-session-actions"/);
-  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs"]) {
+  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs", "/console-room-share.mjs"]) {
     const script = await handle(new Request(origin + asset));
     assert.equal(script.status, 200);
     assert.equal(script.headers.get("Content-Type"), "text/javascript; charset=utf-8");
@@ -374,6 +374,7 @@ test("remembered sign-in stays on the desktop side of the bridge", async (t) => 
   const attemptCount = calls.length;
   await manager.restore(endpoint);
   assert.equal(calls.length, attemptCount);
+  assert.equal((await manager.status(endpoint)).result.remember_issue, "scope_changed");
   saved = {...credentials, scope: remember_scope};
   const scope = remember_scope;
   remember_scope = null;
@@ -692,3 +693,87 @@ for (const success of [true, false]) {
     assert.deepEqual(events, success ? ["forget"] : ["read"]);
   });
 }
+
+test("room share operations preserve session and actor, with secrets only in the body", async t => {
+  const received = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    received.push([req.method, req.url, body]);
+    res.writeHead(200, {"Content-Type": "application/json"});
+    res.end('{"state":"ready"}');
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const handle = createConsoleHandler(assets, () => ({port: server.address().port, token}));
+  const path = "/api/room-share-tokens";
+  const query = "?session=local&room=247629c4-8e54-4d0e-8b25-7a8c43bf85b2&expected_member=93e57f02-b2d7-4145-a968-9f0b60319c71";
+  const id = "daa42a57-731d-4772-8365-a995b5f26922";
+  for (const [suffix, payload] of [
+    [""], ["", {client_request_id: id, username: "account"}],
+    ["/revoke", {share_id: id}], ["/redeem", {share_token: "synthetic"}],
+  ]) {
+    const method = payload ? "POST" : "GET";
+    const url = path + suffix + query;
+    const body = JSON.stringify(payload);
+    const options = {method, body, headers: {"Content-Type": "application/json"}};
+    assert.equal((await handle(consoleRequest(url, options, "https://example.org"))).status, 403);
+    assert.equal((await handle(consoleRequest(url, options))).status, 200);
+    assert.deepEqual(received.shift(), [method, url, body ?? ""]);
+  }
+  assert.equal((await handle(consoleRequest(path + "/redeem" + query))).status, 404);
+  assert.equal(received.length, 0);
+});
+
+test("blocked saved sign-in does not hide a live session, leak diagnostics or retry on poll", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const directory = await mkdtemp("/tmp/teamup-upgrade-");
+  const loginSocket = join(directory, "login.sock");
+  const scope = "a".repeat(64);
+  let state = "sign_in_required";
+  const server = http.createServer((request, response) => {
+    assert.equal(request.method, "GET");
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({state, remember_scope: scope}));
+  });
+  server.listen(loginSocket);
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await rm(directory, {recursive: true});
+  });
+  const endpoint = {port: 1234, token, loginSocket};
+  for (const issue of ["timeout", "denied", "locked", "unknown", "scope_changed", null]) {
+    let reads = 0;
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const manager = createDesktopLogin({get() { reads++; started.resolve(); return pending.promise; }}, "/profile");
+    const restoring = manager.restore(endpoint);
+    await started.promise;
+    assert.equal(manager.workspace(endpoint, 200, {connection: "live"}), null);
+    const snapshot = {state};
+    assert.equal(manager.workspace(endpoint, 409, snapshot).connection, "connecting");
+    if (issue === "scope_changed") pending.resolve({scope: "different", password: "stale"});
+    else if (issue === null) pending.resolve(null);
+    else pending.reject(Object.assign(new Error("sensitive detail"), {reason: issue}));
+    await restoring;
+    assert.equal(manager.workspace(endpoint, 409, snapshot), null);
+    const {result} = await manager.status(endpoint);
+    assert.deepEqual(result, {state, remember_available: true,
+      ...(issue ? {remember_issue: issue === "unknown" ? "unavailable" : issue} : {})});
+    assert.equal(reads, 1);
+    if (issue) {
+      manager.workspace(endpoint, 200, {connection: "connecting", reauthenticate: true});
+      state = "unavailable";
+      await manager.restore(endpoint);
+      state = "sign_in_required";
+      assert.deepEqual((await manager.status(endpoint)).result, result);
+      assert.equal(reads, 1);
+      manager.workspace(endpoint, 409, {state, reason: "session_revoked"});
+      await manager.restore({...endpoint});
+      assert.equal(reads, 1);
+    }
+  }
+});

@@ -14,11 +14,26 @@ PACKAGES = {
 }
 
 
+def test_boundary_source_io_uses_utf8():
+    """Source scans and their fixtures must work even on non-UTF-8 hosts."""
+    tree = ast.parse(Path(__file__).read_bytes())
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr in {"read_text", "write_text"}:
+            assert any(
+                kw.arg == "encoding"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value == "utf-8"
+                for kw in call.keywords
+            ), call.lineno
+
+
 def imports(path, package_root):
     package = ".".join(
         (package_root.name, *path.parent.relative_to(package_root).parts)
     )
-    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -33,12 +48,14 @@ def imports(path, package_root):
 def allowed_core_import(package, path, imported):
     if package == "teamup_client":
         relative = path.relative_to(PACKAGES[package])
+        if imported in {"teamup_core.FoldProjection", "teamup_core.envelope"}:
+            return relative == Path("fold.py")
         return "providers" not in relative.parts and imported in {
             "teamup_core.Collaboration", "teamup_core.CollaborationError",
-            "teamup_core.LivenessPolicy",
+            "teamup_core.LivenessPolicy", "teamup_core.Presence", "teamup_core.JournalError",
         }
     if package == "teamup_server" and path.parent == PACKAGES[package] and path.stem in {
-        "collaboration", "liveness", "ops_metrics", "reconciliation_ledger",
+        "collaboration", "liveness", "ops_metrics", "reconciliation_ledger", "presence",
     }:
         facade = f"teamup_core.{path.stem}"
         if imported == facade:
@@ -54,6 +71,25 @@ def test_native_facade_reexports_the_shared_authority():
 
     assert native.Collaboration is Collaboration
     assert native.CollaborationError is CollaborationError
+
+
+def test_no_fixture_passes_the_ambient_environment():
+    """Every test process gets an explicit environment from tests/_env.py."""
+    patterns = (
+        "env=" + "os.environ",
+        "**" + "os.environ",
+        "dict(" + "os.environ)",
+        "os.environ" + " |",
+        "os.environ" + ".copy(",
+    )
+    offenders = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path == ROOT / "tests/_env.py":
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if any(pattern in line for pattern in patterns):
+                offenders.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+    assert not offenders, "build environments with tests/_env.py:\n" + "\n".join(offenders)
 
 
 def test_core_imports_require_public_host_boundaries():
@@ -128,7 +164,7 @@ def test_harness_package_root_import_checks_the_named_module(tmp_path, monkeypat
     monkeypatch.setitem(PACKAGES, "teamup_harnesses", package)
     adapter = package / "example.py"
 
-    adapter.write_text("from teamup_client import wake_driver as wake\n")
+    adapter.write_text("from teamup_client import wake_driver as wake\n", encoding="utf-8")
     test_production_imports_follow_published_package_boundaries()
 
     for statement, forbidden in (
@@ -136,7 +172,7 @@ def test_harness_package_root_import_checks_the_named_module(tmp_path, monkeypat
         ("from teamup_client import *", "teamup_client.*"),
         ("import teamup_client", "teamup_client"),
     ):
-        adapter.write_text(statement + "\n")
+        adapter.write_text(statement + "\n", encoding="utf-8")
         with pytest.raises(AssertionError) as error:
             test_production_imports_follow_published_package_boundaries()
         assert repr(forbidden) in str(error.value)
@@ -148,7 +184,7 @@ def test_room_store_file_and_table_names_are_private():
     private_names = (".rooms.sqlite3", "room_scopes", "room_records", "room_commands")
     for path in directory.rglob("*.py"):
         if path != owner:
-            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     assert all(name not in node.value for name in private_names), (
                         path,
@@ -166,7 +202,7 @@ def test_maintenance_notice_sidecar_is_private_to_its_owner():
                 for imported in imports(path, directory)
             ), path
         else:
-            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     assert ".maintenance-notices.sqlite3" not in node.value, (path, node.lineno)
             if path.stem != "main":
@@ -198,7 +234,7 @@ def test_client_binding_and_queue_tables_belong_to_the_notice_store():
     for path in directory.rglob("*.py"):
         if path.stem == "_notices":
             continue
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert all(table not in node.value for table in tables), (path, node.lineno)
 
@@ -245,7 +281,7 @@ def test_group_only_providers_never_reach_the_coordinator():
     constructed = set()
     for path in directory.rglob("*.py"):
         relative = path.relative_to(directory)
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if not isinstance(node, ast.Call):
                 continue
             name = node.func.id if isinstance(node.func, ast.Name) else (
@@ -268,7 +304,7 @@ def test_group_only_providers_never_reach_the_coordinator():
 
 def test_inbox_workflow_does_not_decode_server_frames_or_routes():
     path = PACKAGES["teamup_client"] / "_inbox.py"
-    for node in ast.walk(ast.parse(path.read_text())):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             assert not node.value.startswith(("/inbox", "event:", "data:")), node.lineno
 
@@ -291,7 +327,7 @@ def test_native_authority_facades_preserve_module_definitions(module):
     original = import_module(f"teamup_core.{module}")
     facade = import_module(f"teamup_server.{module}")
     source = PACKAGES["teamup_core"] / f"{module}.py"
-    for node in ast.parse(source.read_text()).body:
+    for node in ast.parse(source.read_text(encoding="utf-8")).body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             name = node.name
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
@@ -303,3 +339,112 @@ def test_native_authority_facades_preserve_module_definitions(module):
         if not name.startswith("_"):
             assert name in facade.__all__
             assert getattr(facade, name) is getattr(original, name)
+
+
+SUBPROCESS_CALLS = frozenset({"Popen", "run", "call", "check_call", "check_output"})
+ASYNC_SPAWNS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+OS_EXECS = frozenset({"execvpe", "execvp", "execve"})
+
+
+def _spawn_name(node):
+    """The spawn function a call invokes, or None when it starts no process."""
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        base = func.value.id if isinstance(func.value, ast.Name) else None
+        if base == "subprocess" and func.attr in SUBPROCESS_CALLS:
+            return f"subprocess.{func.attr}"
+        if base == "asyncio" and func.attr in ASYNC_SPAWNS:
+            return f"asyncio.{func.attr}"
+        if base == "os" and func.attr in OS_EXECS:
+            return f"os.{func.attr}"
+        return None
+    if isinstance(func, ast.Name) and (
+        func.id == "StdioServerParameters" or func.id in ASYNC_SPAWNS
+    ):
+        return func.id
+    return None
+
+
+LAUNCH_TOKENS = ("teamup_client.main", "teamup-client", "teamup_mcp.main", "teamup-mcp")
+
+
+def _enclosing_function(parents, node):
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+    return None
+
+
+def _env_defaults_to_none(function):
+    if function is None:
+        return False
+    args = function.args
+    defaults = dict(
+        zip((arg.arg for arg in args.args[len(args.args) - len(args.defaults):]), args.defaults)
+    )
+    defaults.update(zip((arg.arg for arg in args.kwonlyargs), args.kw_defaults))
+    default = defaults.get("env")
+    return isinstance(default, ast.Constant) and default.value is None
+
+
+def test_client_and_mcp_spawns_pass_an_explicit_environment():
+    """A Client or MCP launch passes an environment; a helper default is not None."""
+    offenders = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path == ROOT / "tests/_env.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        if not any(token in source for token in LAUNCH_TOKENS):
+            continue
+        tree = ast.parse(source)
+        parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _spawn_name(node)
+            if name is None:
+                continue
+            keyword = next((kw for kw in node.keywords if kw.arg == "env"), None)
+            if keyword is None and name.startswith("os.exec") and len(node.args) >= 3:
+                continue
+            where = f"{path.relative_to(ROOT)}:{node.lineno}"
+            if keyword is None:
+                offenders.append(f"{where}: {name}() without env")
+            elif isinstance(keyword.value, ast.Constant) and keyword.value.value is None:
+                offenders.append(f"{where}: {name}(env=None)")
+            elif (
+                isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "env"
+                and _env_defaults_to_none(_enclosing_function(parents, node))
+            ):
+                offenders.append(f"{where}: {name}(env=env) from a helper defaulting to None")
+    assert not offenders, "pass minimal_env() or an explicit environment:\n" + "\n".join(offenders)
+
+def test_fold_dispatch_is_client_history_only():
+    import sqlite3
+
+    from teamup_core import Collaboration, FoldProjection
+
+    assert not hasattr(Collaboration, "apply_folded_command")
+    for package, root in PACKAGES.items():
+        if package == "teamup_core":
+            continue
+        for path in root.rglob("*.py"):
+            if path != PACKAGES["teamup_client"] / "fold.py":
+                source = path.read_text(encoding="utf-8")
+                assert "apply_folded_command" not in source and "FoldProjection" not in source, path
+
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE members(member_id TEXT PRIMARY KEY)")
+        db.execute("PRAGMA user_version = 19")
+        with pytest.raises(ValueError, match="compatible fold database"):
+            FoldProjection(db, ("provider", "tenant", "room"))

@@ -11,11 +11,19 @@ import sqlite3
 import stat
 import sys
 import time
-from contextlib import AsyncExitStack, ExitStack, nullcontext, suppress
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from teamup_core import Collaboration, CollaborationError
 from teamup_harnesses import drivers
 from teamup_harnesses.antigravity import default_antigravity_command
 from teamup_harnesses.codex import default_codex_command
@@ -23,9 +31,12 @@ from teamup_harnesses.dsh import default_dsh_state
 from teamup_harnesses.kimi import default_kimi_state
 from teamup_harnesses.zcode import default_zcode_state
 
-from . import _headless_renewal
+from . import _designated, _headless_renewal
+from ._authority_projection import Projection
+from ._authority_upstream import LocalAuthorityUpstream
 from ._bindings import BindingManager
 from ._config import (
+    ClientConfig,
     ConfigError,
     append_install,
     canonical_profile_path,
@@ -35,6 +46,7 @@ from ._config import (
     owner_key,
     read_config,
     read_locked_profile,
+    write_dsh_pin,
 )
 from ._connection import Connection, SSHProvider, SSHSettings, TransportError
 from ._console import desktop_console, serve_console
@@ -50,12 +62,15 @@ from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
 from ._notices import open_store
 from ._protocol import is_string, is_uuid
+from ._provider_process import run_json_command, run_slack_command
 from ._room_commands import RoomCommands
 from ._room_store import open_room_store
 from ._room_sync import RoomSync
-from ._session_hook import register_session
+from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
+from .chat import ADAPTERS
+from .communication import HistoryRoom, ProviderError
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -63,9 +78,12 @@ from .providers.native import NativeInbox, NativeSender, NativeWatcher
 def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
+    dsh_connect=None, dsh_state_reader=None,
 ):
     bindings = BindingManager(
         config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
+        dsh_connect=dsh_connect,
+        dsh_state_reader=dsh_state_reader,
     )
     delivery = DeliveryManager(
         bindings, upstream, notices, notice_output, notifier, drivers,
@@ -86,12 +104,61 @@ def build_coordinator(
     return coordinator
 
 
+def _dsh_connect_hook(path, socket_path):
+    """The one in-process writer of the DSH pin, used when a DSH session connects."""
+
+    def hook():
+        try:
+            config, data, contents = read_locked_profile(path, socket_path)
+        except ConfigError:
+            # A transient read failure keeps the last known value.
+            return False, None
+        if config.dsh_state is not None:
+            if config.dsh_state == "" and config.dsh_state_pinned is not None:
+                write_dsh_pin(path, data, contents, pinned=None, migrated=True)
+            return True, config.dsh_state
+        resolved = default_dsh_state()
+        if resolved and resolved != config.dsh_state_pinned:
+            write_dsh_pin(path, data, contents, pinned=resolved, migrated=True)
+        return True, None
+
+    return hook
+
+
+def _dsh_state_reader(path):
+    """Read the profile's explicit dsh_state for binding status.
+
+    Uses the documented lock-free load, so no wake_readiness call takes the
+    profile endpoint lock or contends with the connect writer.
+    """
+
+    def read():
+        return read_config(path).dsh_state
+
+    return read
+
+
+def _migrate_dsh_pin(path, config, data, contents):
+    """Resolve and pin the DSH state path once, and record that it never repeats."""
+    if (
+        config.dsh_state is not None
+        or config.dsh_state_pinned is not None
+        or config.dsh_pin_migrated
+    ):
+        return config
+    resolved = default_dsh_state()
+    write_dsh_pin(path, data, contents, pinned=resolved or None, migrated=True)
+    return read_config(path)
+
+
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
-    renewal_secret: str | None = None, headless_secret: str | None = None,
+    renewal_secret: str | None = None, headless_secret: str | None = None, upstream=None,
+    profile_path=None,
 ):
     async with AsyncExitStack() as startup:
-        upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
+        if upstream is None:
+            upstream = await startup.enter_async_context(connect(config, transport_ready=transport_ready))
         if headless_secret is not None and config.account_token is not None:
             await startup.enter_async_context(_headless_renewal.renewing(
                 WorkspaceRenewal(upstream, config.account_token, headless_secret, required=True)
@@ -106,7 +173,7 @@ async def _activate_client(
         codex = config.codex_command
         kimi = config.kimi_state
         antigravity = config.antigravity_command
-        dsh = config.dsh_state
+        dsh = config.dsh_state if config.dsh_state is not None else config.dsh_state_pinned
 
         async def open_console(profile):
             return await open_desktop(profile, reader, remember_scope=config.remember_scope)
@@ -121,7 +188,7 @@ async def _activate_client(
                 default_codex_command() if codex is None else codex,
                 default_kimi_state() if kimi is None else kimi,
                 default_antigravity_command() if antigravity is None else antigravity,
-                default_dsh_state() if dsh is None else dsh,
+                dsh or "",
                 codex_queue_tracking=config.codex_queue_tracking,
                 codex_homes=config.codex_homes,
                 zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
@@ -129,6 +196,14 @@ async def _activate_client(
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
+            dsh_connect=(
+                _dsh_connect_hook(profile_path, config.socket_path)
+                if profile_path is not None
+                else None
+            ),
+            dsh_state_reader=(
+                _dsh_state_reader(profile_path) if profile_path is not None else None
+            ),
         )
         startup.push_async_callback(coordinator.delivery.close)
         room_sync = RoomSync(
@@ -165,6 +240,109 @@ async def _activate_client(
         return reader
 
 
+@dataclass(repr=False)
+class DesignatedClient:
+    config: ClientConfig
+    core: Collaboration
+    projection: Projection
+    room_id: str
+    db_path: Path
+    reader: ConsoleReader
+    console_url: str
+    owner: str
+
+
+async def _designated_transport(resources, name, fields):
+    run = {"slack": run_slack_command, "feishu": partial(run_json_command, "lark-cli")}
+    return await ADAPTERS[name].connect_room(resources, fields, run[name])
+
+
+@asynccontextmanager
+async def _projector(root, transport, clock=None, *, verify=True):
+    async with AsyncExitStack() as resources:
+        installation = resources.enter_context(_designated.locked_installation(root, clock=clock))
+        profile = installation.profile
+        fields = profile["fields"]
+        if transport is None:
+            transport = await _designated_transport(resources, profile["provider"], fields)
+        if verify:
+            await transport.authorize()
+            if transport.author_id != profile["author_id"]:
+                raise ProviderError("pin_mismatch")
+        projection = Projection(
+            installation.core, transport, root, room_id=profile["room_id"],
+            projection_id=profile["projection_id"],
+            group_id=fields["room"], deployment=profile["deployment"], epoch=profile["epoch"],
+            writer=profile["writer"], author_id=profile["author_id"], token=profile["projection_token"],
+        )
+        resources.callback(projection.close)
+        yield installation, projection
+
+
+@asynccontextmanager
+async def designated_client(
+    root: Path, *, transport: HistoryRoom | None = None, clock=None, notify_command=None,
+):
+    """Activate the same authenticated Client pipeline with an in-process authority."""
+    async with _projector(root, transport, clock) as (installation, projection):
+        secret = secrets.token_urlsafe(32)
+        config = installation.config(notify_command, renewal_secret=secret)
+        key = owner_key(config)
+        upstream = LocalAuthorityUpstream(
+            installation.core, secure_private=config.secure_private, projection=projection,
+        )
+        await upstream.start_reconciliation()
+        async with AsyncExitStack() as resources:
+            resources.push_async_callback(upstream.close)
+            desktop = await resources.enter_async_context(desktop_console(str(root)))
+            reader = await _activate_client(
+                resources, config, desktop, upstream=upstream, headless_secret=secret,
+            )
+            url = await resources.enter_async_context(serve_console(reader))
+            resources.enter_context(_designated.owner_grant(root, key))
+            yield DesignatedClient(
+                config, installation.core, projection, projection.room_id,
+                root / "authority.sqlite3", reader, url, key,
+            )
+
+
+async def _run_designated(args):
+    if args.command == "designated-init":
+        fields = _designated.read_private(args.fields)
+        if not fields.keys() <= {"room", "workspace", "profile", "credential"} or not all(
+            isinstance(v, str) for v in fields.values()
+        ):
+            raise ConfigError("Invalid designated provider settings")
+        if args.root.exists():
+            raise ConfigError("Choose a new authority directory")
+        async with AsyncExitStack() as resources:
+            transport = await _designated_transport(resources, args.provider, fields)
+            await transport.authorize()
+            if transport.author_id != args.author_id:
+                raise ProviderError("pin_mismatch")
+        _designated.provision(
+            args.root, provider=args.provider, fields=fields,
+            author_id=args.author_id, auto_approve=args.auto_approve,
+            secure_private=not args.disable_private,
+        )
+        print(args.root / "agent.json")
+    elif args.command == "designated-serve":
+        async with designated_client(args.root) as active:
+            print(active.console_url, flush=True)
+            await asyncio.Event().wait()
+    else:
+        async with _projector(args.root, None, verify=False) as (_, projection):
+            if args.command == "designated-status":
+                result = projection.status()
+                if args.audit_after is not None:
+                    result["audit"] = projection.audit(after=args.audit_after)
+            elif args.command == "designated-abandon":
+                result = projection.abandon(args.message_id)
+            else:
+                result = await projection.flush()
+            print(json.dumps(result))
+
+
 async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow_stop_for_update=False):
     stop = asyncio.Event()
     updating = False
@@ -189,7 +367,10 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
     try:
         path = canonical_profile_path(path)
         with ExitStack() as profile_lock:
-            config, _, _ = profile_lock.enter_context(locked_config(path, remove_stale_socket=True))
+            config, data, contents = profile_lock.enter_context(
+                locked_config(path, remove_stale_socket=True)
+            )
+            config = _migrate_dsh_pin(path, config, data, contents)
             async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
@@ -242,6 +423,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
                                         transport_ready=transport_ready, renewal_secret=renewal_secret,
+                                        profile_path=path,
                                     )
 
                                 updated = await sign_in_profile(
@@ -253,7 +435,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     await activation.aclose()
                     reader = await _activate_client(
                         activation, updated, open_desktop, signed_in_console=True,
-                        transport_ready=transport_ready,
+                        transport_ready=transport_ready, profile_path=path,
                     )
                     return reader, updated.remember_scope
 
@@ -261,6 +443,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 reader = None if needs_login else await _activate_client(
                     activation, config, open_desktop, transport_ready=transport_ready,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
+                    profile_path=path,
                 )
                 if desktop:
                     endpoint = await open_desktop(
@@ -342,8 +525,11 @@ async def _console_endpoint(path):
 
 
 async def _owner(args):
-    config = read_config(args.config)
-    key = owner_key(config)
+    if args.config.is_dir():
+        socket_path, key = _designated.owner_endpoint(args.config)
+    else:
+        config = read_config(args.config)
+        socket_path, key = config.socket_path, owner_key(config)
     if key is None:
         raise ConfigError("Owner commands need account_token or enrollment_key")
     if args.command == "wake":
@@ -392,7 +578,7 @@ async def _owner(args):
         else:
             method = "decide_session"
             params["state"] = {"approve": "approved", "reject": "rejected"}[args.decision]
-    return await call(config.socket_path, key, method, params)
+    return await call(socket_path, key, method, params)
 
 
 async def _manage_member(args):
@@ -482,6 +668,11 @@ def main(argv=None):
         "--config", type=Path,
         help="Append to this private profile while the Client is stopped (macOS and Linux)",
     )
+    authorize = commands.add_parser("antigravity-authorize", help="Authorize one native PreToolUse request")
+    authorize.add_argument("--config", required=True, type=Path)
+    authorize.add_argument("--install", required=True)
+    authorize.add_argument("--workspace", required=True, type=Path)
+    authorize.add_argument("--server-name", required=True)
     for name in ("codex", "claude", "antigravity"):
         hook = commands.add_parser(
             f"{name}-hook", help=f"Register a local {name.capitalize()} session"
@@ -530,12 +721,34 @@ def main(argv=None):
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
+    for operation in ("init", "serve", "status", "flush", "abandon"):
+        authority = commands.add_parser(f"designated-{operation}")
+        authority.add_argument("--root", required=True, type=Path)
+        if operation == "init":
+            authority.add_argument("--provider", required=True, choices=tuple(ADAPTERS))
+            authority.add_argument("--fields", required=True, type=Path)
+            authority.add_argument("--author-id", required=True)
+            authority.add_argument("--auto-approve", action="store_true")
+            authority.add_argument("--disable-private", action="store_true")
+        elif operation == "status":
+            authority.add_argument("--audit-after", type=int)
+        elif operation == "abandon":
+            authority.add_argument("--message-id", type=int, required=True)
     args = parser.parse_args(argv)
     if args.command == "sessions" and not hasattr(args, "config"):
         sessions.error("the following arguments are required: --config")
 
     try:
-        if args.command == "init-binding":
+        if args.command.startswith("designated-"):
+            try:
+                asyncio.run(_run_designated(args))
+            except (ProviderError, CollaborationError) as exc:
+                raise ConfigError(f"Designated Client failed ({exc.code})") from None
+            except (ValueError, TypeError, KeyError):
+                raise ConfigError("Invalid designated settings or action") from None
+            except KeyboardInterrupt:
+                return 0
+        elif args.command == "init-binding":
             print(
                 json.dumps(
                     {
@@ -559,6 +772,10 @@ def main(argv=None):
             if args.config is not None:
                 append_install(args.config, snippet)
             print(json.dumps(snippet, indent=2))
+        elif args.command == "antigravity-authorize":
+            print(json.dumps(asyncio.run(authorize_antigravity(
+                args.config, args.install, args.server_name, args.workspace, sys.stdin.buffer
+            ))))
         elif args.command in ("codex-hook", "claude-hook", "antigravity-hook"):
             kind = {
                 "codex-hook": "codex",

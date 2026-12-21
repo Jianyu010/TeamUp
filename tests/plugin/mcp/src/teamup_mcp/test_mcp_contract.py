@@ -440,6 +440,74 @@ def test_room_message_accepts_an_optional_bounded_wake_event_id():
     assert "wake_event_id" not in schemas["teamup_send_dm"]["properties"]
 
 
+def test_handoff_conflict_reason_reaches_the_mcp_error_text(monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_client.ipc import ClientError
+    from teamup_mcp import main
+
+    async def ipc(socket, binding_key, method, params, session):
+        assert method == "handoff_room_leadership"
+        raise ClientError(
+            "conflict",
+            "Request conflicts with existing server state",
+            reason="stale_epoch",
+        )
+
+    monkeypatch.setattr(main, "call", ipc)
+
+    async def run():
+        server = main.create_mcp("test.sock", "installation")
+        async with create_connected_server_and_client_session(server) as session:
+            result = await session.call_tool(
+                "teamup_handoff_room_leadership",
+                {
+                    "room_id": "12345678-1234-4567-abcd-123456789abc",
+                    "leadership_epoch": 1,
+                    "mode": "auto",
+                },
+            )
+            assert result.isError
+            assert result.content[0].text == (
+                "conflict: Request conflicts with existing server state "
+                "(reason: stale_epoch)"
+            )
+
+    asyncio.run(run())
+
+
+def test_unknown_handoff_reason_is_not_echoed(monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_client.ipc import ClientError
+    from teamup_mcp import main
+
+    async def ipc(socket, binding_key, method, params, session):
+        raise ClientError(
+            "conflict",
+            "Request conflicts with existing server state",
+            reason="made_up",
+        )
+
+    monkeypatch.setattr(main, "call", ipc)
+
+    async def run():
+        server = main.create_mcp("test.sock", "installation")
+        async with create_connected_server_and_client_session(server) as session:
+            result = await session.call_tool(
+                "teamup_handoff_room_leadership",
+                {
+                    "room_id": "12345678-1234-4567-abcd-123456789abc",
+                    "leadership_epoch": 1,
+                    "mode": "auto",
+                },
+            )
+            assert result.isError
+            assert result.content[0].text == (
+                "conflict: Request conflicts with existing server state"
+            )
+
+    asyncio.run(run())
+
+
 def test_dm_and_invitation_discovery_uses_recipient_only_counts(monkeypatch):
     from mcp.shared.memory import create_connected_server_and_client_session
     from teamup_mcp import main

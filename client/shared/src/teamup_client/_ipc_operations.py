@@ -142,7 +142,7 @@ OPERATIONS = {
     ),
     "invite_to_room": Operation(
         "POST",
-        "/rooms/{room_id}/invitations",
+        "",
         {**ROOM, "member_id": is_uuid, "client_request_id": MESSAGE_KEY},
         {"issue_token": lambda value: type(value) is bool},
     ),
@@ -151,7 +151,7 @@ OPERATIONS = {
     ),
     "revoke_room_invitation": Operation(
         "POST",
-        "/rooms/{room_id}/invitations/{invitation_id}/revoke",
+        "",
         {**ROOM, "invitation_id": is_uuid},
     ),
     "list_my_invitations": Operation("GET", "/invitations"),
@@ -171,7 +171,7 @@ OPERATIONS = {
     ),
     "handoff_room_leadership": Operation(
         "POST",
-        "/rooms/{room_id}/leadership/handoff",
+        "",
         {**LEADERSHIP, "mode": lambda value: value in HANDOFF_MODES},
         {"member_id": is_uuid, "membership_id": _membership_id, "leave": lambda value: type(value) is bool},
     ),
@@ -191,7 +191,7 @@ OPERATIONS = {
         },
     ),
     "confirm_room_leadership": Operation(
-        "POST", "/rooms/{room_id}/leadership/confirm", LEADERSHIP
+        "POST", "", LEADERSHIP
     ),
     "check_in": Operation(
         "POST",
@@ -289,7 +289,24 @@ def _uuids(value):
 
 
 IDENTITY = {"harness_instance_id": SESSION_KEY, "session_key": SESSION_KEY}
+# All agent operations except Client-internal helpers are published as MCP tools.
+# A cross-component contract test checks this against the actual plugin catalog.
+MCP_TOOL_NAMES = frozenset(
+    f"teamup_{method}"
+    for method in OPERATIONS.keys() - {"register_session", "turn_settled", "mention_status"}
+)
+
+
+TICKET_FIELDS = {
+    "tool": lambda v: isinstance(v, str) and v in MCP_TOOL_NAMES,
+    "payload_digest": lambda v: isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) is not None,
+}
+REDEEM_TICKET = Operation(required={**TICKET_FIELDS, "ticket": SESSION_KEY})
 OWNER_OPERATIONS = {
+    "antigravity_mint_ticket": Operation(
+        required={**TICKET_FIELDS, "harness_instance_id": SESSION_KEY, "conversation": is_uuid},
+        optional={"tool_call_id": partial(is_string, limit=256)},
+    ),
     "sessions": Operation(),
     "decide_session": Operation(
         required={

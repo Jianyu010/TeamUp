@@ -22,6 +22,7 @@ import pytest
 
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock, until
 from tests.scenarios._leadership import READY, accounts_cli, operator
+from tests.scenarios._legacy_invitations import seed_legacy_invitation
 from tests.scenarios._stack import Developer, new_secret, tool
 
 NO_DRIVER = {"state": "no_driver", "rooms": None}
@@ -244,15 +245,13 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 await _invite_and_join(
                     api, alice_a1_tok, priv_revive, carol_id, carol_tok, "inv-carol-rev"
                 )
-                stale_inv = await api.call(
-                    "POST",
-                    f"/v1/rooms/{priv_revive}/invitations",
-                    alice_a1_tok,
-                    json={
-                        "member_id": bob_b1_id,
-                        "client_request_id": "inv-bob-stale",
-                        "issue_token": True,
-                    },
+                stale_inv = seed_legacy_invitation(
+                    server.db,
+                    room_id=priv_revive,
+                    invitee_member_id=bob_b1_id,
+                    issuer_token=alice_a1_tok,
+                    client_request_id="inv-bob-stale",
+                    now=clock.now,
                 )
                 stale_token = stale_inv["invitation_token"]
 

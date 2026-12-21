@@ -324,9 +324,10 @@ def test_browser_client_signs_in(client_workspace):
         page.goto(url, wait_until="domcontentloaded")
         heading = page.get_by_role("heading", name="Sign in to TeamUp")
         expect(heading).to_be_visible()
-        page.get_by_label("Username").fill("alice")
-        page.get_by_label("Password").fill(password)
-        page.get_by_role("button", name="Sign in", exact=True).click()
+        login = page.locator("#sign-in")
+        login.get_by_label("Username", exact=True).fill("alice")
+        login.get_by_label("Password", exact=True).fill(password)
+        login.get_by_role("button", name="Sign in", exact=True).click()
         expect(heading).to_be_hidden()
         room_session(console, local)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -65,6 +66,12 @@ def artifact_json(archive: bytes) -> dict[str, Any]:
     return value
 
 
+class WeeklyTimeout(TimeoutError):
+    def __init__(self, run_id: int, reason: str):
+        self.reason = reason
+        super().__init__(f"private weekly run {run_id}: {reason}")
+
+
 def result(kind: str, **inputs: str) -> dict[str, Any]:
     token = os.environ.get("TEAMUP_MODEL_WORKER_TOKEN")
     if not token:
@@ -77,6 +84,8 @@ def result(kind: str, **inputs: str) -> dict[str, Any]:
     )
     run_id = int(dispatch["workflow_run_id"])
     deadline = time.monotonic() + TIMEOUT[kind]
+    started = False
+    queued_since = None
     while time.monotonic() < deadline:
         run = json.loads(worker_api(token, f"/actions/runs/{run_id}"))
         if run["status"] == "completed":
@@ -85,8 +94,28 @@ def result(kind: str, **inputs: str) -> dict[str, Any]:
                     f"private {kind} run {run_id} concluded {run['conclusion']}"
                 )
             break
+        if kind == "weekly":
+            started |= run["status"] == "in_progress"
+            if not started and run["status"] == "queued":
+                now = time.monotonic()
+                if queued_since is None:
+                    queued_since = now
+                if now - queued_since >= 15 * 60:
+                    # The collector is ending. Cancel only this dispatch, once,
+                    # even if it starts between the last poll and cancellation.
+                    try:
+                        worker_api(token, f"/actions/runs/{run_id}/cancel", b"{}")
+                    except (OSError, ValueError, http.client.HTTPException):
+                        print(
+                            "::warning::Weekly cancellation unconfirmed. Check the private queue."
+                        )
+                    raise WeeklyTimeout(run_id, "queued_timeout")
+            else:
+                queued_since = None
         time.sleep(15)
     else:
+        if kind == "weekly" and started:
+            raise WeeklyTimeout(run_id, "running_timeout")
         raise TimeoutError(f"private {kind} run {run_id} did not finish")
     artifacts = json.loads(worker_api(token, f"/actions/runs/{run_id}/artifacts"))[
         "artifacts"
@@ -205,7 +234,15 @@ def main() -> None:
         )
     else:
         sha = os.environ["TEAMUP_SHA"]
-        value = weekly_result(result("weekly", sha=sha), sha)
+        try:
+            value = weekly_result(result("weekly", sha=sha), sha)
+        except Exception as error:  # noqa: BLE001 - keep private exceptions out of public logs
+            timed_out = isinstance(error, WeeklyTimeout)
+            reason = error.reason if timed_out else "collection_error"
+            if output := os.environ.get("GITHUB_OUTPUT"):
+                with Path(output).open("a", encoding="utf-8") as stream:
+                    stream.write(f"agent_failure={reason}\n")
+            raise SystemExit(str(error) if timed_out else "weekly collection failed") from None
         Path("agents.json").write_text(json.dumps(value), encoding="utf-8")
 
 

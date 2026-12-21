@@ -37,6 +37,18 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _missing_title(suite: str, part: Path) -> str:
+    if suite == "weekly" and part.name == "agents.json":
+        title = {
+            "queued_timeout": "private worker queued for 15 minutes without an observed start",
+            "running_timeout": "private worker observed in progress but exceeded the collection deadline",
+            "collection_error": "private worker collection failed",
+        }.get(os.environ.get("TEAMUP_WEEKLY_AGENT_FAILURE", ""))
+        if title:
+            return title
+    return f"{part.name} was not produced"
+
+
 def merge(suite: str, parts: list[Path]) -> dict[str, Any]:
     """One schema-1 summary from the suite's part files; a missing part is an ``error`` entry."""
     summary: dict[str, Any] = {
@@ -55,7 +67,7 @@ def merge(suite: str, parts: list[Path]) -> dict[str, Any]:
             summary["scenarios"].append(
                 {
                     "id": part.stem,
-                    "title": f"{part.name} was not produced",
+                    "title": _missing_title(suite, part),
                     "status": "error",
                     "duration_s": 0,
                     "detail": "the step that writes it crashed or timed out",

@@ -1,3 +1,4 @@
+import {roomShareDialog} from "/console-room-share.mjs";
 import {startSettings} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
@@ -15,7 +16,7 @@ import {sessionPage} from "/console-sessions.mjs";
 import {startDesktopUpdates} from "/console-updates.mjs";
 import {
   creationRetentionDialog, deputyAppointmentBody, deputyAppointmentMessage, focusedRoomPanel, hasRoomAuthority, isRoomLeader,
-  leadershipDialog, offersMakeDeputy, offersRemoval, renderLeadershipHeader,
+  leadershipDialog, offersMakeDeputy, offersRemoval, privateAcceptParams, renderLeadershipHeader,
 } from "/console-focused-rooms.mjs";
 
 const get = (id) => document.getElementById(id);
@@ -195,11 +196,14 @@ const maintenanceNotice = maintenanceNoticePanel({
   dismiss: get("dismiss-maintenance-notice"),
 });
 
+const providerBoard = () => state.workspace?.capabilities?.includes("provider_board") === true;
+
 function supports(capability) {
   return !state.workspace.capabilities || state.workspace.capabilities.includes(capability);
 }
 
 function renderCapabilities() {
+  roomShare.observe();
   for (const [id, capability] of [
     ["tasks-tab", "tasks"], ["focus-tab", "focused_rooms"], ["room-settings-btn", "room_settings"],
     ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
@@ -334,7 +338,7 @@ function applyRoomPreview(preview, {paint = true} = {}) {
 }
 
 function refreshRoomRoster({revalidate = false} = {}) {
-  if (readOnly()) return;
+  if (providerBoard() || readOnly()) return;
   if (revalidate || !warmRooms() || !activePreviewRoster) {
     void members.refresh({preservePresence: warmRooms()});
   }
@@ -447,7 +451,7 @@ function roomAuthority(room) {
 }
 
 const boardPanel = roomBoard({
-  get, request: read, roomCommandError, readOnly,
+  get, request: read, roomCommandError, readOnly, providerBoard,
   onEditorClosed: () => closeRoomSettingsDrawer(),
   onPublished: () => closeRoomSettingsDrawer(),
 });
@@ -509,6 +513,7 @@ const focused = focusedRoomPanel({
   sessions: () => state.workspace.sessions,
   rooms: () => state.workspace.rooms,
   active: () => state.page === "room" && state.roomView === "focus",
+  nativeShell: () => state.workspace?.native_shell === true,
   openRoom,
   changed: refresh,
 });
@@ -611,6 +616,19 @@ async function removeRoomMember(room, session, member) {
   }
   await refresh();
 }
+
+const roomShare = roomShareDialog({
+  get, renderSessionChoices, request: read, refresh,
+  workspace: () => state.workspace,
+  focused: () => state.focused,
+  available: () => !readOnly() && supports("room_settings") && !providerBoard(),
+  connectionName: async () => {
+    if (!desktop) return location.host;
+    if (state.workspace.native_shell) return "Current session connection";
+    const data = await read("/api/settings", {}, {body: {op: "list"}});
+    return data.profiles?.find(profile => profile.id === data.active)?.name;
+  },
+});
 
 const archiveDialog = get("room-archive-dialog");
 const archiveSession = get("room-archive-session");
@@ -750,20 +768,21 @@ function renderRoomView() {
   const view = state.roomView;
   get("detail").toggleAttribute("data-preview", !joined);
   get("room-preview").hidden = joined;
-  get("chat-heading").hidden = !joined;
-  get("member-rail").hidden = !joined;
-  get("settings-open-board").hidden = !joined;
-  get("settings-open-pool").hidden = !joined;
-  get("settings-open-invite").hidden = !joined;
-  get("settings-open-visibility").hidden = !joined;
-  get("settings-menu-divider").hidden = !joined;
+  const boardOnly = providerBoard();
+  get("chat-heading").hidden = !joined || boardOnly;
+  get("member-rail").hidden = !joined || boardOnly;
+  get("settings-open-board").hidden = !joined || !supports("board");
+  get("settings-open-pool").hidden = !joined || !supports("focused_rooms");
+  get("settings-open-invite").hidden = !joined || boardOnly;
+  get("settings-open-visibility").hidden = !joined || boardOnly;
+  get("settings-menu-divider").hidden = !joined || boardOnly;
   get("tasks-tab").setAttribute("aria-pressed", String(view === "tasks"));
   get("focus-tab").setAttribute("aria-pressed", String(view === "focus"));
   get("chats-tab").setAttribute("aria-pressed", String(view === "chats"));
   get("chat-refresh-status").hidden = view !== "chats";
   get("task-board").hidden = !joined || view !== "tasks";
   get("focus-board").hidden = !joined || view !== "focus";
-  get("chat-scroll").hidden = !joined || view !== "chats";
+  get("chat-scroll").hidden = !joined || boardOnly || view !== "chats";
 }
 
 const roomSettingsBtn = get("room-settings-btn");
@@ -802,7 +821,7 @@ function closeRoomSettingsDrawer() {
 }
 
 function openRoomSettingsDrawer(pane) {
-  if (!roomSettingsDrawer) return;
+  if (!roomSettingsDrawer || get("settings-open-" + pane).hidden) return;
   closeRoomSettingsMenu();
   activeSettingsPane = pane;
   get("room-settings-drawer-title").textContent = roomSettingsTitles[pane] ?? "Room settings";
@@ -834,6 +853,7 @@ async function saveViewedChat() {
 }
 
 function refreshRoomView({revalidate = false, entering = false, background = false} = {}) {
+  if (providerBoard()) return true;
   if (state.roomView === "tasks") {
     return tasks.refresh({force: revalidate || entering, revalidate, background});
   }
@@ -1099,6 +1119,7 @@ function drawWires() {
 }
 
 function show(page) {
+  if (page !== "workspace") roomShare.reset();
   if (page !== "room") {
     leaveRoomChat();
     state.chat = null;
@@ -1166,8 +1187,11 @@ function renderRoomHeader() {
     current: entry.current,
     acknowledged: entry.acknowledged,
     membership_id: entry.membership_id,
+    refreshed_at: room.refreshed_at,
   }));
-  const preferredBoardSession = roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
+  const preferredBoardSession = providerBoard()
+    ? room.memberships.find((entry) => entry.can_edit)?.session ?? state.reader
+    : roomAuthority(room)?.session ?? roomLeader(room)?.session ?? state.reader;
   if (supports("board")) boardPanel.setRoom(room.id, boardSessions, preferredBoardSession);
   const history = room.history_policy === "retained"
     ? "Retained messages can be read after joining and acknowledging the board."
@@ -1212,7 +1236,7 @@ async function loadPrivateInvitationForRoom(roomId) {
         (inv) => inv.room_id === roomId && inv.status === "pending",
       );
       if (match) {
-        pendingPrivateAccept = {roomId, sessionId: session.id, invitationId: match.invitation_id};
+        pendingPrivateAccept = {roomId, sessionId: session.id, memberId: session.member_id, invitationId: match.invitation_id};
         summary.textContent = "Pending invitation for " + session.label +
           " (expires " + new Date(match.expires_at).toLocaleString() + ").";
         btn.disabled = false;
@@ -1234,7 +1258,7 @@ get("private-accept-btn")?.addEventListener("click", async () => {
   try {
     const res = await read(
       "/api/room-invitations/accept",
-      {session: current.sessionId, room: current.roomId},
+      privateAcceptParams(current, state.workspace),
       {body: {invitation_id: current.invitationId}},
     );
     if (res.state === "ready") {
@@ -1383,7 +1407,11 @@ function renderChat(options = {}) {
   else if (options.prepend) page.scrollTop = prior + (page.scrollHeight - priorHeight);
   else if (options.reset || nearEnd) page.scrollTop = page.scrollHeight;
   else page.scrollTop = prior;
-  topScroll = page.scrollTop;
+  // A preview can render after a scroll to the top but before its scroll event.
+  // Preserve the previous position until that event observes the transition.
+  const queuedTop = !options.reset && !options.prepend && !anchor &&
+    prior <= 8 && prior < topScroll && page.scrollTop === prior;
+  if (!queuedTop) topScroll = page.scrollTop;
   if (warmRooms()) roomViews.trim(currentViewKey(), roomViewBytes(chat) + otherBytes);
 }
 
@@ -1589,6 +1617,7 @@ function setConnection(message, live) {
 }
 
 function changeAuthority() {
+  roomShare.reset();
   creationRetention.close();
   roomDenials.clear();
   authorityEpoch++;
@@ -1596,6 +1625,7 @@ function changeAuthority() {
 }
 
 function clearCachedViews() {
+  boardPanel.reconcile(null);
   changeAuthority();
   clearRoomViews();
   state.requestNumber++;
@@ -1784,6 +1814,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
     clearCachedViews();
   }
   state.workspace = snapshot;
+  boardPanel.reconcile(snapshot);
   renderCapabilities();
   if (warmRooms()) reconcileRoomViews();
   else if (usedWarmRooms) clearRoomViews();
@@ -1855,6 +1886,14 @@ const wakeOnMention = get("wake-on-mention");
 const preferenceStatus = get("login-preference-status");
 const rememberLoginLabel = get("remember-login-label");
 
+const savedSignInHints = {
+  locked: "Unlock your login Keychain, then close and reopen this window, or sign in here.",
+  denied: "Keychain access was denied. Check access for TeamUp, then close and reopen this window, or sign in here.",
+  timeout: "Keychain did not respond in time. Check macOS prompts, then close and reopen this window, or sign in here.",
+  unavailable: "Saved sign-in is unavailable. Check Keychain, then close and reopen this window, or sign in here.",
+  scope_changed: "The saved sign-in belongs to another connection. Check the Server before signing in.",
+};
+
 async function loadRememberOption() {
   rememberLogin.checked = false;
   rememberLoginLabel.hidden = true;
@@ -1862,6 +1901,10 @@ async function loadRememberOption() {
   try {
     const result = await read("/api/login");
     rememberLoginLabel.hidden = signIn.hidden || result.remember_available !== true;
+    const status = get("sign-in-status");
+    if (!signIn.hidden && !status.textContent && Object.hasOwn(savedSignInHints, result.remember_issue)) {
+      status.textContent = savedSignInHints[result.remember_issue];
+    }
   } catch {
     // Interactive sign-in is available while the preference check is retried.
   }
