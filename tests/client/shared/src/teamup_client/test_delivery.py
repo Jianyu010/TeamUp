@@ -536,6 +536,152 @@ def test_unproven_batch_stays_fenced_and_visible_after_restart(tmp_path, wake_hi
     asyncio.run(run())
 
 
+def digest(text):
+    return sha256(text.encode()).hexdigest()
+
+
+def grown_batch(store, thread, *texts):
+    """Confirm one queued batch, then one acknowledged update per further text."""
+    for event in range(30, 30 + len(texts)):
+        store.record("scope", notice(event), "", epoch=1)
+    slot = store.begin_dispatch_slot(
+        thread, "scope", 1, "mention-batch", 30, True, ((30,), digest(texts[0])),
+    )
+    slot = store.confirm_batch(thread, slot, "queued", "saved-receipt")
+    for count, text in enumerate(texts[1:], 2):
+        candidate = store.stage_batch(thread, slot, tuple(range(30, 30 + count)), digest(text))
+        store.mark_batch_writing(thread, candidate)
+        slot = store.confirm_batch(thread, candidate, "queued")
+    return slot
+
+
+@pytest.mark.parametrize("handled", [(), (30,), (30, 31)], ids=["none", "prefix", "all"])
+@pytest.mark.parametrize("ending", ["", "\n"], ids=["exact", "final-lf"])
+def test_turn_that_took_an_earlier_revision_frees_the_slot(tmp_path, wake_history, handled, ending):
+    harness = wake_history
+    path = tmp_path / "notices"
+
+    async def run():
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            slot = grown_batch(store, harness.thread, "Only A", "A and B")
+            for event in handled:
+                store.mark_handled("scope", event)
+        harness.turns.append(
+            codex_turn("Only A" + ending, client_id=f"teamup-wake-{slot.marker}")
+        )
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            assert not await rig.manager._settle_in_flight(rig.session)
+            assert store.dispatch_slot(harness.thread) is None
+            assert store.state("scope", 30)["harness_state"] == "submitted"
+            # The turn never contained B, so B must not be recorded as delivered.
+            assert store.state("scope", 31)["harness_state"] == "waiting"
+            pending = [row["event_id"] for row in store.undecided("scope", epoch=1)]
+            assert pending == ([] if 31 in handled else [31])
+            store.record("scope", notice(32), "", epoch=1)
+            assert (await rig.hand_off(32))[0] == "in_flight"
+            assert len(harness.adds) == 1
+
+    asyncio.run(run())
+
+
+def test_earlier_revision_settlement_survives_a_restart_before_cleanup(
+    tmp_path, wake_history, monkeypatch
+):
+    harness = wake_history
+    path = tmp_path / "notices"
+
+    async def run():
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            slot = grown_batch(store, harness.thread, "Only A", "A and B")
+            harness.turns.append(codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}"))
+
+            async def lost(*args, **kwargs):
+                raise ClientError("unavailable", "Connection lost")
+
+            monkeypatch.setattr(rig.manager, "_wake_batch_attempt", lost)
+            with pytest.raises(ClientError):
+                await rig.manager._settle_in_flight(rig.session)
+        harness.turns.clear()
+        with closing(sqlite3.connect(path)) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            finished = []
+
+            async def finish(target, slot, action):
+                finished.append((slot.attempt, slot.batch_revision, action))
+
+            monkeypatch.setattr(rig.manager, "_wake_batch_attempt", finish)
+            assert not await rig.manager._settle_in_flight(rig.session)
+            assert finished == [(slot.attempt, slot.batch_revision, "finish")]
+            assert store.state("scope", 30)["harness_state"] == "submitted"
+            assert store.state("scope", 31)["harness_state"] == "waiting"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "unknown-text", "wrong-client-id", "running", "failed", "interrupted", "still-queued",
+    "repeated-digest", "previous-batch",
+])
+def test_earlier_revision_without_exact_evidence_stays_fenced(tmp_path, wake_history, case):
+    harness = wake_history
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            store = NoticeStore(db)
+            rig = Rig(store, view=harness.view, queue=harness.driver)
+            if case == "previous-batch":
+                old = grown_batch(store, harness.thread, "Only A", "A and B")
+                store.clear_dispatch_slot(harness.thread, old, "waiting")
+                texts = ("Other A", "Other A and B")
+            elif case == "repeated-digest":
+                texts = ("Only A", "Only A", "A and B")
+            else:
+                texts = ("Only A", "A and B")
+            slot = grown_batch(store, harness.thread, *texts)
+            client_id = f"teamup-wake-{slot.marker}"
+            if case == "still-queued":
+                harness.queued.append({
+                    "id": "saved-receipt", "clientUserMessageId": client_id,
+                    "input": [{"type": "text", "text": "Only A"}],
+                })
+            else:
+                harness.turns.append(codex_turn(
+                    "Something else" if case == "unknown-text" else "Only A",
+                    client_id="unrelated" if case == "wrong-client-id" else client_id,
+                    status={"running": "inProgress", "failed": "failed",
+                            "interrupted": "interrupted"}.get(case, "completed"),
+                ))
+            assert await rig.manager._settle_in_flight(rig.session)
+            assert store.dispatch_slot(harness.thread).marker == slot.marker
+            assert store.state("scope", 31)["harness_state"] == "in_flight"
+            assert (await rig.hand_off(31))[0] == "busy"
+            assert not harness.adds
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("changed", [{"binding_epoch": 2}, {"scope": "successor"}])
+def test_dispatch_left_by_an_earlier_binding_is_not_reported_idle(changed):
+    with closing(sqlite3.connect(":memory:")) as db:
+        store = NoticeStore(db)
+        rig = Rig(store, clock=lambda: 200)
+        slot = store.begin_dispatch_slot("thread", "scope", 1, "mention", 40, True)
+        store.update_dispatch_slot("thread", slot, "in_flight", "sensitive-submission")
+        store.note_dispatch_wait("thread", slot, 100)
+        rig.view.target = replace(rig.view.target, **changed)
+        delivery = rig.manager.wake_delivery(IDENTITY, READY)
+        assert delivery["state"] == "ambiguous" and delivery["unconfirmed"]
+        assert "sensitive-submission" not in str(delivery)
+        rig.view.target = replace(rig.view.target, lease=Lease("codex", "other"))
+        assert rig.manager.wake_delivery(IDENTITY, READY)["state"] == "idle"
+
+
 def test_batch_capability_uses_shared_policy_and_a_harness_scoped_slot(tmp_path):
     class BatchBindingView(BindingView):
         async def verify_session_member(self, identity):
