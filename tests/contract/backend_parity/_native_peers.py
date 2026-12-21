@@ -39,6 +39,20 @@ def _preserve_failure(resource):
 
 
 @asynccontextmanager
+async def _successor_environment(harness):
+    """Expose the successor session to the fixture agents.
+
+    Windows cannot open the Unix messaging socket, so the Client polls instead.
+    Tests inject startup failures through this seam on both platforms.
+    """
+    if needs_polled_successor():
+        yield {"CLAUDE_CODE_SESSION_ID": harness.session_id}
+        return
+    async with harness.listening() as env:
+        yield env
+
+
+@asynccontextmanager
 async def native_room(provider, count, *, successor=False):
     assert provider == "native"
     temporary = TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp")
@@ -65,10 +79,7 @@ async def native_room(provider, count, *, successor=False):
             server = stack.enter_context(service)
             wait_for(lambda: tcp_is_ready(port), server)
             if harness:
-                if needs_polled_successor():
-                    env = {"CLAUDE_CODE_SESSION_ID": harness.session_id}
-                else:
-                    env = await stack.enter_async_context(harness.listening())
+                env = await stack.enter_async_context(_successor_environment(harness))
             peers, ids = [], []
             for index, dev in enumerate(developers):
                 stack.enter_context(dev.daemon())

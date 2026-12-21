@@ -22,11 +22,16 @@ from teamup_client.ipc import ClientError
 from teamup_core import Collaboration
 from teamup_server.main import create_app
 
+from tests.integration.test_loop import provision_private_root
+
 
 @pytest.fixture
 def profile():
     with TemporaryDirectory(dir="/tmp" if os.name == "posix" else None) as directory:
         root = Path(directory).resolve()
+        if os.name != "posix":
+            # The product guards its database with an owner-only directory.
+            root = provision_private_root(root / "private")
         path = root / "client.json"
         path.write_text(json.dumps({
             "server_url": "https://teamup.test",
@@ -35,6 +40,17 @@ def profile():
         }))
         path.chmod(0o600)
         yield path
+
+
+def _shutdown(core, app):
+    """Release the fixture database handles Windows keeps open after the test."""
+    core.close()
+
+    async def drain():
+        async with app.router.lifespan_context(app):
+            pass
+
+    asyncio.run(drain())
 
 
 def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, capsys, caplog):
@@ -47,96 +63,99 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
     core = Collaboration(db, {})
     core.create_account("alice", password)
     app = create_app(db)
-    renewals = []
+    try:
+        renewals = []
 
-    class Server(httpx.ASGITransport):
-        async def handle_async_request(self, request):
-            response = await super().handle_async_request(request)
-            if request.url.path == "/v1/auth/session/renew":
-                renewals.append(response.status_code)
-            return response
-
-    @asynccontextmanager
-    async def connect(config, **kwargs):
-        async with httpx.AsyncClient(
-            base_url=config.server_url, transport=Server(app=app)
-        ) as http:
-            yield Upstream([http], http)
-
-    monkeypatch.setattr(_login, "connect", connect)
-    monkeypatch.setattr(cli, "connect", connect)
-    command = ["login", "--config", str(profile), "--username", "alice"]
-    result = cli.main([*command, "--renewable"])
-    if os.name != "posix":
-        assert result == 1 and not renewals
-        return
-    assert result == 0
-    config = read_config(profile)
-    token = config.account_token
-    secret = _headless_renewal.load_secret(profile, config)
-    assert token and secret and secret != token
-    assert secret not in profile.read_text()
-    assert renewals == [200]
-
-    # An absolute login and a relative serve must find the same sidecar,
-    # even when a restart reaches the directory through a symlink.
-    assert profile.is_absolute()
-    monkeypatch.chdir(profile.parent)
-    Path("alias").symlink_to(profile.parent, target_is_directory=True)
-
-    async def exercise():
-        nonlocal now
-        sleeps = asyncio.Queue()
-        tick = asyncio.Event()
-
-        async def wait(seconds):
-            sleeps.put_nowait(seconds)
-            await tick.wait()
-            tick.clear()
-
-        monkeypatch.setattr(_headless_renewal, "sleep", wait)
+        class Server(httpx.ASGITransport):
+            async def handle_async_request(self, request):
+                response = await super().handle_async_request(request)
+                if request.url.path == "/v1/auth/session/renew":
+                    renewals.append(response.status_code)
+                return response
 
         @asynccontextmanager
-        async def running(relative_path):
-            daemon = asyncio.create_task(cli._serve(relative_path))
-            try:
+        async def connect(config, **kwargs):
+            async with httpx.AsyncClient(
+                base_url=config.server_url, transport=Server(app=app)
+            ) as http:
+                yield Upstream([http], http)
+
+        monkeypatch.setattr(_login, "connect", connect)
+        monkeypatch.setattr(cli, "connect", connect)
+        command = ["login", "--config", str(profile), "--username", "alice"]
+        result = cli.main([*command, "--renewable"])
+        if os.name != "posix":
+            assert result == 1 and not renewals
+            return
+        assert result == 0
+        config = read_config(profile)
+        token = config.account_token
+        secret = _headless_renewal.load_secret(profile, config)
+        assert token and secret and secret != token
+        assert secret not in profile.read_text()
+        assert renewals == [200]
+
+        # An absolute login and a relative serve must find the same sidecar,
+        # even when a restart reaches the directory through a symlink.
+        assert profile.is_absolute()
+        monkeypatch.chdir(profile.parent)
+        Path("alias").symlink_to(profile.parent, target_is_directory=True)
+
+        async def exercise():
+            nonlocal now
+            sleeps = asyncio.Queue()
+            tick = asyncio.Event()
+
+            async def wait(seconds):
+                sleeps.put_nowait(seconds)
+                await tick.wait()
+                tick.clear()
+
+            monkeypatch.setattr(_headless_renewal, "sleep", wait)
+
+            @asynccontextmanager
+            async def running(relative_path):
+                daemon = asyncio.create_task(cli._serve(relative_path))
+                try:
+                    assert await asyncio.wait_for(sleeps.get(), 5) == 60
+                    yield
+                finally:
+                    daemon.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await daemon
+
+            async with running(Path(profile.name)):
+                now += 7 * 3600
+                tick.set()
                 assert await asyncio.wait_for(sleeps.get(), 5) == 60
-                yield
-            finally:
-                daemon.cancel()
-                with suppress(asyncio.CancelledError):
-                    await daemon
+                now += 2 * 3600
+                async with connect(config) as upstream:
+                    await upstream.request("GET", "/account/members", token, member_auth=False)
+            assert renewals == [200, 200, 200]
+            now += 5 * 3600
+            async with running(Path("alias") / profile.name):
+                now += 2 * 3600
+                async with connect(config) as upstream:
+                    await upstream.request("GET", "/account/members", token, member_auth=False)
+                core.change_password(token, password, "Changed test password")
+                tick.set()
+                async with asyncio.timeout(5):
+                    while renewals[-1] != 401:
+                        await asyncio.sleep(0.01)
+                assert sleeps.empty()
+            assert renewals == [200, 200, 200, 200, 401]
 
-        async with running(Path(profile.name)):
-            now += 7 * 3600
-            tick.set()
-            assert await asyncio.wait_for(sleeps.get(), 5) == 60
-            now += 2 * 3600
-            async with connect(config) as upstream:
-                await upstream.request("GET", "/account/members", token, member_auth=False)
-        assert renewals == [200, 200, 200]
-        now += 5 * 3600
-        async with running(Path("alias") / profile.name):
-            now += 2 * 3600
-            async with connect(config) as upstream:
-                await upstream.request("GET", "/account/members", token, member_auth=False)
-            core.change_password(token, password, "Changed test password")
-            tick.set()
-            async with asyncio.timeout(5):
-                while renewals[-1] != 401:
-                    await asyncio.sleep(0.01)
-            assert sleeps.empty()
-        assert renewals == [200, 200, 200, 200, 401]
-
-    asyncio.run(exercise())
-    assert "Headless renewal stopped" in caplog.text
-    monkeypatch.setattr(_login.getpass, "getpass", lambda _: "Changed test password")
-    assert cli.main(command) == 0
-    assert _headless_renewal.load_secret(profile, read_config(profile)) is None
-    assert not list(profile.parent.glob('.teamup-renew-*'))
-    printed = capsys.readouterr()
-    for sensitive in (password, token, secret):
-        assert sensitive not in printed.out + printed.err + caplog.text
+        asyncio.run(exercise())
+        assert "Headless renewal stopped" in caplog.text
+        monkeypatch.setattr(_login.getpass, "getpass", lambda _: "Changed test password")
+        assert cli.main(command) == 0
+        assert _headless_renewal.load_secret(profile, read_config(profile)) is None
+        assert not list(profile.parent.glob('.teamup-renew-*'))
+        printed = capsys.readouterr()
+        for sensitive in (password, token, secret):
+            assert sensitive not in printed.out + printed.err + caplog.text
+    finally:
+        _shutdown(core, app)
 
 
 def test_storage_is_private_and_bound_to_transport_profile_and_account(profile):

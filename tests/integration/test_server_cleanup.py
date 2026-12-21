@@ -22,12 +22,12 @@ def test_failure_after_server_ready(monkeypatch):
             servers.append((child, args[3].parent, args[2][-1]))
             yield child
 
-    def fail(_self):
+    def fail(_harness):
         assert servers[0][0].poll() is None
         raise failure
 
     monkeypatch.setattr(native, "process", observe)
-    monkeypatch.setattr(native.Harness, "listening", fail)
+    monkeypatch.setattr(native, "_successor_environment", fail)
 
     async def enter():
         async with native.native_room("native", 2, successor=True):
