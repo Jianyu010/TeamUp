@@ -62,9 +62,11 @@ test("a saved chat record is unsupported and removable with no connection types 
     {profiles: [{id: "legacy", name: "Legacy chat", provider: "slack", mode: "chat",
       fields: {room: "C1"}, secret}], active}));
   let restarts = 0;
+  const helperCalls = [];
   const options = {
     directory, storage, python: process.execPath, restart: () => restarts++,
     manager: {...manager, runHelper: async (command, input) => {
+      helperCalls.push(input.op);
       assert.equal(command[0], process.execPath);
       if (input.op === "describe") return {providers: [
         {id: "server", mode: "native"},
@@ -87,6 +89,9 @@ test("a saved chat record is unsupported and removable with no connection types 
   // The selected chat record opens the original profile, not a helper serve.
   const selected = await open("legacy");
   assert.deepEqual(selected.list.providers, []);
+  assert.equal(selected.list.noConnectionTypes, true);
+  // No connection types are offered, so listing never starts the helper.
+  assert.deepEqual(helperCalls, []);
   assert.equal(selected.list.active, "default");
   const record = selected.list.profiles.find(p => p.id === "legacy");
   assert.equal(record.mode, "chat");
@@ -98,11 +103,12 @@ test("a saved chat record is unsupported and removable with no connection types 
   assert.deepEqual(await (await selected.handle(workspace)).json(), {member: "bound"});
   assert.equal((await selected.send({op:"select", id:"legacy"})).error, "unsupported_connection");
   assert.equal((await selected.send({name:"Edit", op:"save", id:"legacy", provider:"slack",
-    fields})).error, "invalid_request");
+    fields})).error, "unsupported_connection");
   assert.equal((await selected.send({op:"test", id:"legacy", provider:"slack", fields})).error,
+    "unsupported_connection");
+  assert.equal((await selected.send({name:"New", op:"save", provider:"slack", fields})).error,
     "invalid_request");
-  assert.equal((await selected.send({op:"save", name:"New", provider:"slack", fields})).error,
-    "invalid_request");
+  assert.deepEqual(helperCalls, []);
   assert.equal(restarts, 0);
 
   // An unselected record behaves the same and only removal changes the catalog.

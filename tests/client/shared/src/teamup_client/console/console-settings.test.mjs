@@ -36,7 +36,7 @@ function documentFixture(listResponse) {
   const nodes = new Map();
   const ids = ["open-settings", "app-settings", "profile-status", "profile-inputs",
     "profile-actions", "profile-form", "host-actions", "profile-list", "add-profile",
-    "profile-title", "profile-fields", "profile-grant", "profile-help", "settings-close",
+    "profile-title", "profile-fields", "profile-help", "settings-close",
     "versions", "setup-options"];
   for (const id of ids) nodes.set(id, element("div"));
   const form = nodes.get("profile-form");
@@ -68,9 +68,11 @@ test("an unsupported record is listed with removal only, even with no connection
   const state = {removed: false};
   const fx = documentFixture(() => {
     if (state.removed) {
-      return {providers: [], profiles: [ORIGINAL], active: "default", actions: []};
+      return {providers: [], profiles: [ORIGINAL], active: "default", actions: [],
+        noConnectionTypes: true};
     }
-    return {providers: [], profiles: [ORIGINAL, CHAT_RECORD], active: "default", actions: []};
+    return {providers: [], profiles: [ORIGINAL, CHAT_RECORD], active: "default", actions: [],
+      noConnectionTypes: true};
   });
   const {startSettings} = await import(
     "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
@@ -78,6 +80,8 @@ test("an unsupported record is listed with removal only, even with no connection
     startSettings();
     fx.nodes.get("open-settings").fire("click");
     await flush();
+    // An app with no connection types hides the add entry.
+    assert.equal(fx.nodes.get("add-profile").hidden, true);
     // Selecting the record from the list renders the unsupported view even
     // though no connection types are offered.
     const rows = fx.nodes.get("profile-list").children;
@@ -99,10 +103,11 @@ test("an unsupported record is listed with removal only, even with no connection
     const list = fx.requests.filter(r => r.body?.op === "list");
     assert.ok(list.length >= 2);
     // After removal the active original profile is edited again; no
-    // unsupported actions remain.
+    // unsupported actions remain, and the dialog explains that this app
+    // offers no connection types.
     assert.equal(fx.nodes.get("profile-actions").children.length, 0);
     assert.equal(fx.nodes.get("profile-help").textContent,
-      "Install or update the shared TeamUp Client runtime to manage connections.");
+      "TeamUp finds the Clients on this computer automatically. There are no connection types to add here.");
   } finally {
     await fx.restore();
   }
@@ -123,6 +128,8 @@ test("cancelling removal sends no request and keeps the record", async () => {
     await flush();
     assert.equal(fx.requests.filter(r => r.body?.op === "remove").length, 0);
     assert.equal(fx.requests.filter(r => r.body?.op === "list").length, 1);
+    // Cancelling asks first, so no working status is left behind.
+    assert.equal(fx.nodes.get("profile-status").textContent, "");
     assert.equal(fx.nodes.get("profile-help").textContent,
       "This connection type is no longer supported. Remove it to delete its saved record.");
     assert.equal(fx.nodes.get("profile-actions").children[0].textContent, "Remove");

@@ -91,9 +91,16 @@ test("credentials never appear in summaries or plaintext and cannot cross destin
   assert.equal((await send({...input,op:"save"})).state,"switching");
   const next = await open();
   assert.ok(!JSON.stringify(next.list).includes("fixture-secret"));
+  const raw = await readFile(catalogFile(directory), "utf8");
+  assert.ok(!raw.includes("fixture-secret"));
   assert.equal((await next.send({op:"send",id:"default"})).error,"invalid_request");
   assert.equal((await next.send({op:"read",id:next.list.active,params:{}})).error,"invalid_request");
   assert.equal((await next.send({op:"send",id:next.list.active,params:{}})).error,"invalid_request");
+  // The saved credential is reused only while the destination is unchanged.
+  await next.send({...input, op:"test", id: next.list.active, fields:{url:"localhost"}});
+  assert.equal(calls.at(-1).values.credential, "fixture-secret");
+  await next.send({...input, op:"test", id: next.list.active, fields:{url:"elsewhere"}});
+  assert.equal(calls.at(-1).values.credential, undefined);
   assert.equal((await next.send({op:"select",id:next.list.active})).state,"current");
   assert.equal((await open()).list.profiles[1].remembered,true);
 });
@@ -112,18 +119,23 @@ test("generated backup names fit and avoid case-insensitive collisions", async t
   assert.equal(new Set(names).size, names.length);
 });
 
-async function writeCatalog(directory, storage, {provider = "chat-test", mode = "chat",
-    fields = {room:"C1"}, credential = "saved-secret", active}) {
-  const secret = JSON.stringify({id: "chat-record", provider, credential});
-  const catalog = {profiles: [{id:"chat-record", name:"Old chat", provider, mode, fields,
-    secret: storage.encryptString(secret).toString("base64")}], active: active ?? "chat-record"};
+const CHAT_RECORD = {id: "chat-record", name: "Old chat", provider: "chat-test", mode: "chat",
+  fields: {room: "C1"}};
+
+async function writeCatalog(directory, storage, {records = [CHAT_RECORD], active} = {}) {
+  const profiles = records.map(({credential = "saved-secret", ...record}) => ({
+    ...record,
+    secret: storage.encryptString(JSON.stringify(
+      {id: record.id, provider: record.provider, credential})).toString("base64"),
+  }));
+  const catalog = {profiles, active: active ?? profiles[0].id};
   await writeFile(catalogFile(directory), JSON.stringify(catalog));
   return catalog;
 }
 
 test("a selected chat record opens the original profile without decrypting the credential", async t => {
   const {directory, open, options, calls} = await fixture(t);
-  await writeCatalog(directory, options.storage, {});
+  await writeCatalog(directory, options.storage);
   let decrypted = 0;
   const storage = options.storage;
   storage.decryptString = bytes => { decrypted++; return bytes.toString(); };
@@ -143,14 +155,21 @@ test("a selected chat record opens the original profile without decrypting the c
 test("select, edit and test on a chat record are refused, and a later save preserves it", async t => {
   const {directory, open, options, calls} = await fixture(t);
   const catalog = await writeCatalog(directory, options.storage, {active: "default"});
+  const before = await readFile(catalogFile(directory), "utf8");
   const restored = await open();
   const id = "chat-record";
   assert.equal((await restored.send({op:"select", id})).error, "unsupported_connection");
   assert.equal((await restored.send({op:"select", id})).state, undefined);
   assert.equal((await restored.send({name:"Edited", op:"save", id, provider:"chat-test",
-    fields:{room:"C2", credential:""}})).error, "invalid_request");
+    fields:{room:"C2", credential:""}})).error, "unsupported_connection");
   assert.equal((await restored.send({op:"test", id, provider:"chat-test", fields:{room:"C2"}}))
-    .error, "invalid_request");
+    .error, "unsupported_connection");
+  // A native provider must not reach the record either.
+  assert.equal((await restored.send({name:"Replaced", op:"save", id, provider:"native-test",
+    fields:{url:"localhost"}})).error, "unsupported_connection");
+  assert.equal((await restored.send({op:"test", id, provider:"native-test", fields:{url:"localhost"}}))
+    .error, "unsupported_connection");
+  assert.equal(await readFile(catalogFile(directory), "utf8"), before);
   assert.equal(calls.filter(x => x.op === "serve").length, 0);
   await restored.send({op:"save", name:"Native", provider:"native-test", fields:{url:"localhost"}});
   const after = await open();
@@ -162,6 +181,27 @@ test("select, edit and test on a chat record are refused, and a later save prese
   const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
   const saved = stored.profiles.find(p => p.id === id);
   assert.equal(saved.secret, catalog.profiles[0].secret);
+});
+
+test("removing one of two chat records keeps the running profile", async t => {
+  const {directory, open, options} = await fixture(t);
+  await writeCatalog(directory, options.storage, {active: "a", records: [
+    {id: "a", name: "Chat A", provider: "chat-test", mode: "chat", fields: {room: "C1"}},
+    {id: "b", name: "Chat B", provider: "chat-test", mode: "chat", fields: {room: "C2"}},
+  ]});
+  const session = await open();
+  assert.equal(session.list.active, "default");
+  assert.equal((await session.send({op:"remove", id:"b"})).state, "removed");
+  // The catalog still selects A, but the app runs the original profile in
+  // its place: the same session must not present A as the current connection.
+  const relisted = await session.send({op:"list"});
+  assert.equal(relisted.active, "default");
+  assert.equal(session.settings.current.id, "default");
+  assert.equal(session.settings.config, "/home/test/client.json");
+  assert.equal(relisted.profiles.some(p => p.id === "b"), false);
+  assert.equal(relisted.profiles.some(p => p.id === "a"), true);
+  const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  assert.equal(stored.active, "a");
 });
 
 test("removing a chat record deletes it and its encrypted credential only", async t => {
@@ -215,7 +255,8 @@ test("an older helper that still lists chat providers does not bring them back",
       return {state:"ready"};
     },
   });
-  await writeCatalog(directory, options.storage, {active: "default", provider: "slack"});
+  await writeCatalog(directory, options.storage, {active: "default",
+    records: [{...CHAT_RECORD, provider: "slack"}]});
   const session = await open();
   assert.deepEqual(session.list.providers.map(p => p.id), ["native-test"]);
   assert.equal((await send({...{name:"S", provider:"slack", op:"test"}, fields:{room:"C1", credential:"x"}}))

@@ -33,7 +33,8 @@ function runHelper(command, request, environment) {
   });
 }
 
-async function createSettings({base, directory, namespace = "", storage, invoke, actions, restart}) {
+async function createSettings({base, directory, namespace = "", storage, invoke, actions, restart,
+    noConnectionTypes = false}) {
   const key = createHash("sha256").update(JSON.stringify([base, namespace])).digest("hex").slice(0, 16);
   const file = join(directory, "connections-" + key + ".json");
   const original = {id: "default", name: "Original TeamUp profile", mode: "native", config: base};
@@ -100,7 +101,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       // still lists chat providers must not bring them back.
       const supported = (providers ?? []).filter(p => p.mode === "native");
       return {providers: supported, profiles: [original, ...catalog.profiles].map(publicProfile),
-        active: current.id, actions: Object.keys(actions)};
+        active: current.id, actions: Object.keys(actions), noConnectionTypes};
     }
     if (Object.hasOwn(actions, op)) return (await actions[op]()) ?? {state: "done"};
     let selected = find(id);
@@ -108,13 +109,16 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     if (op === "remove") {
       if (!selected || selected === original || !unsupported(selected)) return {error: "invalid_request"};
       // Removing the selected record must not leave the catalog pointing at
-      // it: the app already runs the original profile in its place.
+      // it: the app already runs the original profile in its place. Removing
+      // any other record leaves the running profile exactly as it is.
       const active = catalog.active === selected.id ? original.id : catalog.active;
       await persist({...catalog, profiles: profiles.filter(p => p.id !== selected.id), active});
-      current = find(catalog.active);
       return {state: "removed"};
     }
     if (op === "test" || op === "save") {
+      // Editing or testing an unsupported record is refused, whatever
+      // provider the request names.
+      if (id && selected && unsupported(selected)) return {error: "unsupported_connection"};
       const form = providers?.find(x => x.id === input.provider);
       if (!form || form.mode !== "native" || !input.fields || typeof input.fields !== "object" || Array.isArray(input.fields)
           || (id && (!selected || selected === original))) return {error: "invalid_request"};

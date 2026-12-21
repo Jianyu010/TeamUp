@@ -111,13 +111,15 @@ export function startSettings() {
   }
 
   function removeButton(profile) {
-    return button("Remove", () => run(async () => {
+    return button("Remove", () => {
       if (!window.confirm("Remove this unsupported connection and its saved credential? " +
           "The record is deleted locally. The provider token is not revoked.")) return;
-      await request("remove", {id: profile.id});
-      data = undefined;
-      await reload();
-    }, "Removing connection…"));
+      void run(async () => {
+        await request("remove", {id: profile.id});
+        data = undefined;
+        await reload();
+      }, "Removing connection…");
+    });
   }
 
   async function reload() {
@@ -147,7 +149,11 @@ export function startSettings() {
       return;
     }
     if (!data.providers.length) {
-      get("profile-help").textContent = "Install or update the shared TeamUp Client runtime to manage connections.";
+      // An app that offers no connection types says so; elsewhere an empty
+      // list means the shared runtime is missing.
+      get("profile-help").textContent = data.noConnectionTypes
+        ? "TeamUp finds the Clients on this computer automatically. There are no connection types to add here."
+        : "Install or update the shared TeamUp Client runtime to manage connections.";
       if (profile && !active) actions.append(switchButton(profile));
       return;
     }
@@ -226,6 +232,8 @@ export function startSettings() {
   function populate(adding = false) {
     host.replaceChildren();
     profiles.replaceChildren();
+    // An app with no connection types cannot add one.
+    add.hidden = Boolean(data.noConnectionTypes);
     for (const profile of data.profiles) {
       const row = button(profile.name, () => { if (!busy) edit(profile); });
       row.dataset.id = profile.id;
@@ -251,7 +259,7 @@ export function startSettings() {
   }
 
   form.onsubmit = event => { event.preventDefault(); submit("save"); };
-  add.onclick = () => { if (!busy && data) edit(); };
+  add.onclick = () => { if (!busy && data && !data.noConnectionTypes) edit(); };
   get("settings-close").onclick = () => { if (!busy) panel.close(); };
   panel.oncancel = event => { if (busy) event.preventDefault(); };
   panel.onclose = () => controls.replaceChildren();

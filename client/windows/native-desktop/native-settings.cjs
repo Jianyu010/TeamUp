@@ -26,15 +26,15 @@ async function nativeSettings({ manager, directory, storage, python, executable,
     storage,
     actions: {},
     restart,
+    // The native Workspace owns discovery of configured servers, and chat
+    // connections are no longer supported: no connection types are offered
+    // here, and the dialog says so instead of asking for a runtime.
+    noConnectionTypes: true,
     async invoke(input) {
-      const result = await manager.runHelper(
+      if (input.op === "describe") return { providers: [] };
+      return manager.runHelper(
         helperCommand(python, executable), input, helperEnvironment(process.env),
       );
-      if (input.op !== "describe") return result;
-      // The native Workspace owns discovery of configured servers, and chat
-      // connections are no longer supported. No connection types are offered,
-      // even if an older helper still lists them.
-      return { providers: [] };
     },
   });
   if (settings.current.id !== "default") {
@@ -45,9 +45,10 @@ async function nativeSettings({ manager, directory, storage, python, executable,
 
 function connectionHandler(assets, settings, workspaces) {
   // Settings cannot select anything but the unified Workspace here: saved
-  // chat records are unsupported and fall back to the original profile.
+  // chat records are unsupported and fall back to the original profile. The
+  // Workspace handles every Console route, so no endpoint is ever requested.
   return createConsoleHandler(assets,
-    () => workspaces.first("/api/workspace"),
+    () => { throw new Error("The unified Workspace serves every Console route."); },
     () => {},
     (request, target) => workspaces.handle(request, target),
     settings);
