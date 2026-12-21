@@ -202,15 +202,25 @@ of these hold:
   no longer in the queue
 - its fingerprint, or the final-LF variant, matches one saved manifest and no other
 - the slot still has the observed batch number and revision
+- a later observation, at least five seconds after the first, finds the same match
+
+The second observation covers an item that has left the queue but whose turn is not yet visible.
+Any other result in between starts the wait again, as does a Client restart. Time alone never
+releases the slot.
 
 In one local transaction, record the matched manifest as the submitted one and return the events
 outside it to pending. A restart before cleanup therefore cannot mark those events submitted.
 They can lead a later batch under the ordinary permission, readability and handled-event checks,
-so a handled event is not sent again. Finish the Server batch at its current revision. Finish
-releases the reservation and records neither delivery nor handling, so it makes no claim about
-the omitted events. A queued, running, failed or interrupted observation of an earlier manifest,
-an unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
-There is no timeout-only release.
+so a handled event is not sent again. While the slot's binding is current, finish the Server batch
+at its current revision. A slot from an earlier binding settles locally without a Server finish.
+Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
+the omitted events. A queued, running or interrupted observation of an earlier manifest, an
+unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
+A failed turn follows the existing failed-turn rules after the same second observation: it
+releases the slot only if the binding has changed or every event in the slot is handled.
+
+Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
+there. The next binding of that thread settles it under these rules.
 
 A slot saved before this rule has no history. It stays occupied unless its confirmed or candidate
 manifest matches.
