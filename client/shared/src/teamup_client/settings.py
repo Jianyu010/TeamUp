@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from typing import cast
 
 import httpx
 
@@ -14,7 +15,7 @@ from ._config import ConfigError
 from ._connection import TransportError
 from .communication import ProviderError
 
-FORMS = [*_server_settings.FORMS]
+FORMS: list[dict] = cast(list[dict], [*_server_settings.FORMS])
 
 
 def validate(form: dict, values: dict) -> None:
