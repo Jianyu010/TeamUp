@@ -103,7 +103,7 @@ function resetEndpoint(stale) {
 function getEndpoint() {
   if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
   if (!endpointPromise) {
-    const pending = settings.config ? prepareConsole() : settings.launch().then(parseConsoleEndpoint);
+    const pending = prepareConsole();
     endpointPromise = pending;
     pending.catch(() => resetEndpoint(pending));
   }
@@ -295,7 +295,7 @@ async function prepareForUpdate() {
     if (setupPending) await setupPending;
     cached = endpointPromise;
     endpoint = unconfirmedUpdate ?? await cached ?? lastEndpoint;
-    const ready = settings.current.mode === "chat" || endpoint?.setupStatus ||
+    const ready = endpoint?.setupStatus ||
       await requestUpdateStop(endpoint, {retry: Boolean(unconfirmedUpdate)});
     unconfirmedUpdate = null;
     if (ready) {
@@ -445,7 +445,6 @@ if (!app.requestSingleInstanceLock()) {
         {role: "windowMenu"},
       ]));
     }
-    app.on("before-quit", () => settings.stop());
     app.on("activate", showConsole);
     app.on("second-instance", showConsole);
     showConsole();

@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
-const {mkdtemp, readFile, readdir, rm} = require("node:fs/promises");
+const {mkdtemp, readFile, readdir, rm, writeFile} = require("node:fs/promises");
+const {createHash} = require("node:crypto");
 const {join, resolve} = require("node:path");
 const {tmpdir} = require("node:os");
 const test = require("node:test");
@@ -8,6 +9,9 @@ const mac = require("../../../../client/macos/desktop/console-protocol.cjs");
 const win = require("../../../../client/windows-wsl/desktop/console-protocol.cjs");
 const origin = "teamup://console";
 const assets = resolve(__dirname, "../../../../client/shared/src/teamup_client/console");
+const base = "/home/test/client.json";
+const catalogFile = directory => join(directory,
+  "connections-" + createHash("sha256").update(JSON.stringify([base, ""])).digest("hex").slice(0, 16) + ".json");
 
 function request(body, source = origin, suffix = "") {
   return Object.assign(new Request(origin + "/api/settings" + suffix, {
@@ -15,19 +19,18 @@ function request(body, source = origin, suffix = "") {
   }), {initiatorOrigin: source});
 }
 
-async function fixture(t) {
+async function fixture(t, overrides = {}) {
   const directory = await mkdtemp(join(tmpdir(), "teamup-settings-"));
   t.after(() => rm(directory, {recursive:true, force:true}));
   const calls = [];
   const providers = [
-    {id:"slack", mode:"chat", fields:[{id:"room"},{id:"additional_channels"},{id:"credential",type:"password"}]},
-    {id: "native-test", mode: "native", fields:[{id:"url"}]},
-    {id: "chat-test", mode: "chat", fields:[{id:"room"}, {id:"credential", type:"password"}]},
+    {id: "native-test", mode: "native", fields:[{id:"url"},{id:"credential",type:"password"}]},
+    {id: "chat-test", mode: "chat", fields:[{id:"room"}, {id:"credential", type: "password"}]},
   ];
   const storage = {isEncryptionAvailable: () => true,
     encryptString: value => Buffer.from(value), decryptString: bytes => bytes.toString()};
   const options = {
-    base:"/home/test/client.json", directory, storage,
+    base, directory, storage,
     actions: {password: () => calls.push("password"), forget: () => calls.push("forget")},
     invoke: async input => {
       calls.push(input);
@@ -36,6 +39,7 @@ async function fixture(t) {
       return {state:"ready"};
     },
     restart: () => calls.push("restart"),
+    ...overrides,
   };
   const open = async () => {
     const settings = await createSettings(options);
@@ -80,26 +84,25 @@ test("only one concurrent activation commits and it cannot replace the original 
 
 test("credentials never appear in summaries or plaintext and cannot cross destinations", async t => {
   const {open, send, calls, directory, options} = await fixture(t);
-  const input = {name:"Pilot", provider:"chat-test",fields:{room:"one",credential:"fixture-secret"}};
+  const input = {name:"Pilot", provider:"native-test",fields:{url:"localhost",credential:"fixture-secret"}};
   options.storage.isEncryptionAvailable = () => false;
   assert.equal((await send({...input,op:"save"})).error,"secure_storage_unavailable");
   options.storage.isEncryptionAvailable = () => true;
   assert.equal((await send({...input,op:"save"})).state,"switching");
   const next = await open();
   assert.ok(!JSON.stringify(next.list).includes("fixture-secret"));
-  const raw = await readFile(join(directory,(await readdir(directory))[0]),"utf8");
+  const raw = await readFile(catalogFile(directory), "utf8");
   assert.ok(!raw.includes("fixture-secret"));
   assert.equal((await next.send({op:"send",id:"default"})).error,"invalid_request");
   assert.equal((await next.send({op:"read",id:next.list.active,params:{}})).error,"invalid_request");
   assert.equal((await next.send({op:"send",id:next.list.active,params:{}})).error,"invalid_request");
-  await next.send({...input,op:"test",id:next.list.active,fields:{room:"one"}});
-  assert.equal(calls.at(-1).values.credential,"fixture-secret");
-  await next.send({...input,op:"test",id:next.list.active,fields:{room:"two"}});
-  assert.equal(calls.at(-1).values.credential,undefined);
-  assert.equal((await next.send({op:"forget"})).state,"forgotten");
-  assert.equal(next.settings.current.remembered,false);
+  // The saved credential is reused only while the destination is unchanged.
+  await next.send({...input, op:"test", id: next.list.active, fields:{url:"localhost"}});
+  assert.equal(calls.at(-1).values.credential, "fixture-secret");
+  await next.send({...input, op:"test", id: next.list.active, fields:{url:"elsewhere"}});
+  assert.equal(calls.at(-1).values.credential, undefined);
   assert.equal((await next.send({op:"select",id:next.list.active})).state,"current");
-  assert.equal((await open()).list.profiles[1].remembered,false);
+  assert.equal((await open()).list.profiles[1].remembered,true);
 });
 
 test("generated backup names fit and avoid case-insensitive collisions", async t => {
@@ -116,93 +119,150 @@ test("generated backup names fit and avoid case-insensitive collisions", async t
   assert.equal(new Set(names).size, names.length);
 });
 
-test("room connections launch a single scoped Client and never expose a manual send API", async t => {
-  const {EventEmitter} = require("node:events");
-  const {send, options, open} = await fixture(t);
-  await send({op:"save", name:"Room", provider:"chat-test", fields:{room:"one",credential:"fixture-secret"}});
-  const original = options.invoke;
-  let launches = 0, stopped = 0;
-  const child = new EventEmitter();
-  child.stdin = {end: () => stopped++};
-  options.invoke = async input => {
-    if (input.op !== "serve") return original(input);
-    assert.equal(input.values.credential, "fixture-secret");
-    launches++;
-    return {child, endpoint:"private-endpoint",profile:"/private/agent.json"};
-  };
-  const next = await open();
-  assert.deepEqual(await Promise.all([next.settings.launch(),next.settings.launch()]),["private-endpoint","private-endpoint"]);
-  const summary = await next.send({op:"list"});
-  assert.equal(summary.mcpProfile,"/private/agent.json");
-  assert.equal(launches,1);
-  assert.doesNotMatch(JSON.stringify(summary),/private-endpoint|fixture-secret/);
-  assert.equal((await next.send({op:"serve",id:summary.active})).error,"invalid_request");
-  await next.send({op:"select",id:"default"});
-  await new Promise(setImmediate);
-  assert.equal(stopped,1);
+const CHAT_RECORD = {id: "chat-record", name: "Old chat", provider: "chat-test", mode: "chat",
+  fields: {room: "C1"}};
+
+async function writeCatalog(directory, storage, {records = [CHAT_RECORD], active} = {}) {
+  const profiles = records.map(({credential = "saved-secret", ...record}) => ({
+    ...record,
+    secret: storage.encryptString(JSON.stringify(
+      {id: record.id, provider: record.provider, credential})).toString("base64"),
+  }));
+  const catalog = {profiles, active: active ?? profiles[0].id};
+  await writeFile(catalogFile(directory), JSON.stringify(catalog));
+  return catalog;
+}
+
+test("a selected chat record opens the original profile without decrypting the credential", async t => {
+  const {directory, open, options, calls} = await fixture(t);
+  await writeCatalog(directory, options.storage);
+  let decrypted = 0;
+  const storage = options.storage;
+  storage.decryptString = bytes => { decrypted++; return bytes.toString(); };
+  const restored = await open();
+  assert.equal(restored.settings.config, "/home/test/client.json");
+  assert.equal(decrypted, 0);
+  assert.equal(restored.list.active, "default");
+  const record = restored.list.profiles.find(p => p.id === "chat-record");
+  assert.equal(record.mode, "chat");
+  assert.equal(record.remembered, true);
+  assert.deepEqual(restored.list.providers.map(p => p.id), ["native-test"]);
+  assert.ok(!JSON.stringify(restored.list).includes("saved-secret"));
+  assert.equal(calls.filter(x => x.op === "serve").length, 0);
+  assert.deepEqual(restored.list.actions, ["password", "forget"]);
 });
 
-test("a launched Client drains later output without treating it as another handshake", async () => {
-  const {runHelper} = require("../../../../client/shared/desktop/settings.cjs");
-  const source = `
-    process.stdin.once("data", () => {
-      process.stdout.write(JSON.stringify({endpoint:"fixture",profile:"agent.json"})+"\\n"+"x".repeat(10000));
-    });
-    process.stdin.resume();`;
-  const {endpoint,child} = await runHelper([process.execPath,"-e",source],{op:"serve"});
-  assert.equal(endpoint,"fixture");
-  const closed = new Promise(resolve=>child.once("close",resolve));
-  child.stdin.end();
-  assert.equal(await closed,0);
+test("select, edit and test on a chat record are refused, and a later save preserves it", async t => {
+  const {directory, open, options, calls} = await fixture(t);
+  const catalog = await writeCatalog(directory, options.storage, {active: "default"});
+  const before = await readFile(catalogFile(directory), "utf8");
+  const restored = await open();
+  const id = "chat-record";
+  assert.equal((await restored.send({op:"select", id})).error, "unsupported_connection");
+  assert.equal((await restored.send({op:"select", id})).state, undefined);
+  assert.equal((await restored.send({name:"Edited", op:"save", id, provider:"chat-test",
+    fields:{room:"C2", credential:""}})).error, "unsupported_connection");
+  assert.equal((await restored.send({op:"test", id, provider:"chat-test", fields:{room:"C2"}}))
+    .error, "unsupported_connection");
+  // A native provider must not reach the record either.
+  assert.equal((await restored.send({name:"Replaced", op:"save", id, provider:"native-test",
+    fields:{url:"localhost"}})).error, "unsupported_connection");
+  assert.equal((await restored.send({op:"test", id, provider:"native-test", fields:{url:"localhost"}}))
+    .error, "unsupported_connection");
+  assert.equal(await readFile(catalogFile(directory), "utf8"), before);
+  assert.equal(calls.filter(x => x.op === "serve").length, 0);
+  await restored.send({op:"save", name:"Native", provider:"native-test", fields:{url:"localhost"}});
+  const after = await open();
+  const record = after.list.profiles.find(p => p.id === id);
+  assert.equal(record.name, "Old chat");
+  assert.deepEqual(record.fields, {room:"C1"});
+  assert.equal(record.remembered, true);
+  assert.equal(after.list.active, after.list.profiles.find(p => p.name === "Native").id);
+  const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  const saved = stored.profiles.find(p => p.id === id);
+  assert.equal(saved.secret, catalog.profiles[0].secret);
 });
 
-test("Slack extras preserve installation independently of saved credential reuse", async t => {
-  const {EventEmitter} = require("node:events");
-  const {open, options, send, calls} = await fixture(t);
-  const base = {op:"save", name:"Slack", provider:"slack"};
-  const original = options.invoke;
-  const launches = [];
-  let stopped = 0;
-  options.invoke = async input => {
-    if (input.op === "serve") {
-      launches.push(input);
-      const child = new EventEmitter();
-      child.stdin = {end: () => stopped++};
-      return {child, endpoint:"online", profile:input.installation + "/agent.json"};
-    }
-    if (input.values?.additional_channels === "Cbad") {
-      return {error:"unsupported_capability", channel:"Cbad"};
-    }
-    return original(input);
-  };
-  const fields = {room:"C1",credential:"fixture"};
-  assert.equal((await send({...base,fields})).state, "switching");
-  const first = await open();
-  const id = first.list.active;
-  assert.deepEqual(first.settings.current.fields, {room:"C1"});
-  await first.settings.launch();
-  assert.equal(launches[0].installation,id);
-  await first.send({...base,id,op:"test",fields:{room:"C1",additional_channels:""}});
-  assert.equal(calls.at(-1).values.credential,"fixture");
-  await first.send({...base,id,op:"test",fields:{room:"C1",additional_channels:"C2"}});
-  assert.equal(calls.at(-1).values.credential,undefined);
-  assert.deepEqual(await first.send({...base,id,fields:{...fields,additional_channels:"Cbad"}}),
-    {error:"unsupported_capability",channel:"Cbad"});
-  assert.equal((await open()).list.active,id);
-  assert.equal(await first.settings.launch(),"online");
-  assert.equal(stopped,0);
-  let current = first;
-  for (const next of [
-    {...fields,additional_channels:"C2"},
-    {...fields,additional_channels:"C2",credential:"new-token"},
-    {...fields,additional_channels:""},
-    {...fields,room:"C3"}
-  ]) {
-    assert.equal((await current.send({...base,id:current.list.active,fields:next})).state,"switching");
-    current = await open();
-    await current.settings.launch();
-    const expected = next.room === "C3" ? current.list.active : id;
-    assert.equal(launches.at(-1).installation,expected);
-    assert.equal((await current.send({op:"list"})).mcpProfile,expected + "/agent.json");
-  }
+test("removing one of two chat records keeps the running profile", async t => {
+  const {directory, open, options} = await fixture(t);
+  await writeCatalog(directory, options.storage, {active: "a", records: [
+    {id: "a", name: "Chat A", provider: "chat-test", mode: "chat", fields: {room: "C1"}},
+    {id: "b", name: "Chat B", provider: "chat-test", mode: "chat", fields: {room: "C2"}},
+  ]});
+  const session = await open();
+  assert.equal(session.list.active, "default");
+  assert.equal((await session.send({op:"remove", id:"b"})).state, "removed");
+  // The catalog still selects A, but the app runs the original profile in
+  // its place: the same session must not present A as the current connection.
+  const relisted = await session.send({op:"list"});
+  assert.equal(relisted.active, "default");
+  assert.equal(session.settings.current.id, "default");
+  assert.equal(session.settings.config, "/home/test/client.json");
+  assert.equal(relisted.profiles.some(p => p.id === "b"), false);
+  assert.equal(relisted.profiles.some(p => p.id === "a"), true);
+  const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  assert.equal(stored.active, "a");
+});
+
+test("removing a chat record deletes it and its encrypted credential only", async t => {
+  const {directory, open, options} = await fixture(t);
+  await writeCatalog(directory, options.storage, {active: "default"});
+  await open().then(s => s.send({op:"save", name:"Native", provider:"native-test",
+    fields:{url:"localhost"}}));
+  const before = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  const session = await open();
+  assert.equal((await session.send({op:"remove", id:"native-keep"})).error, "invalid_request");
+  const native = session.list.profiles.find(p => p.name === "Native");
+  assert.equal((await session.send({op:"remove", id: native.id})).error, "invalid_request");
+  assert.equal((await session.send({op:"remove"})).error, "invalid_request");
+  assert.equal((await session.send({op:"remove", id:"chat-record"})).state, "removed");
+  assert.equal((await session.send({op:"remove", id:"chat-record"})).error, "invalid_request");
+  const after = await open();
+  assert.equal(after.list.profiles.some(p => p.id === "chat-record"), false);
+  const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  assert.equal(stored.profiles.some(p => p.id === "chat-record"), false);
+  assert.equal(stored.profiles.some(p => p.id === before.profiles.find(p => p.name === "Native").id), true);
+  assert.ok(!JSON.stringify(after.list).includes("saved-secret"));
+});
+
+test("removing the selected chat record leaves the app on the original profile", async t => {
+  const {directory, open, options, calls} = await fixture(t);
+  await writeCatalog(directory, options.storage, {active: "chat-record"});
+  const session = await open();
+  assert.equal(session.list.active, "default");
+  assert.equal((await session.send({op:"remove", id:"chat-record"})).state, "removed");
+  assert.equal(calls.filter(x => x === "restart").length, 0);
+  const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  assert.deepEqual(stored, {profiles: [], active: "default"});
+  // A later start opens normally instead of failing on a missing selection.
+  const reopened = await open();
+  assert.equal(reopened.list.active, "default");
+  assert.equal(reopened.settings.config, "/home/test/client.json");
+  assert.equal(reopened.list.profiles.length, 1);
+});
+
+test("an older helper that still lists chat providers does not bring them back", async t => {
+  const providers = [
+    {id: "slack", mode: "chat", fields:[{id:"room"},{id:"additional_channels"},{id:"credential",type:"password"}]},
+    {id: "feishu", mode: "chat", fields:[{id:"room"},{id:"credential",type:"password"}]},
+    {id: "native-test", mode: "native", fields:[{id:"url"}]},
+    {id: "other-mode", mode: "future", fields:[{id:"url"}]},
+  ];
+  const {open, send, directory, options} = await fixture(t, {
+    invoke: async input => {
+      if (input.op === "describe") return {providers};
+      if (input.values.url === "offline") return {error:"unavailable"};
+      return {state:"ready"};
+    },
+  });
+  await writeCatalog(directory, options.storage, {active: "default",
+    records: [{...CHAT_RECORD, provider: "slack"}]});
+  const session = await open();
+  assert.deepEqual(session.list.providers.map(p => p.id), ["native-test"]);
+  assert.equal((await send({...{name:"S", provider:"slack", op:"test"}, fields:{room:"C1", credential:"x"}}))
+    .error, "invalid_request");
+  assert.equal((await session.send({name:"S", provider:"slack", op:"save", fields:{room:"C1", credential:"x"}}))
+    .error, "invalid_request");
+  const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
+  assert.equal(stored.profiles.length, 1);
 });

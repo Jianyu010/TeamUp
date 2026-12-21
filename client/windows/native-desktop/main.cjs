@@ -36,7 +36,6 @@ async function openConsole() {
     executable, python: process.env.TEAMUP_DESKTOP_PYTHON,
     restart: () => { app.relaunch(); app.quit(); },
   });
-  app.once("before-quit", () => settings.stop());
   const consoleSession = session.fromPartition("teamup-native-unified");
   consoleSession.setPermissionCheckHandler(() => false);
   consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
