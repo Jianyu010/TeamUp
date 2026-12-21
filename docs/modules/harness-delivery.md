@@ -218,7 +218,9 @@ Finish releases the reservation and records neither delivery nor handling, so it
 the omitted events. A queued, running or interrupted observation of an earlier manifest, an
 unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
 A failed turn follows the existing failed-turn rules after the same second observation: it
-releases the slot only if the binding has changed or every event in the slot is handled.
+releases the slot only if the binding has changed or every event in the confirmed manifest is
+handled. Release returns the events that only an unconfirmed candidate holds to pending. They were
+never confirmed as sent, so waiting for them to be handled would keep the thread blocked.
 
 Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
 there. The next binding of that thread settles it under these rules.

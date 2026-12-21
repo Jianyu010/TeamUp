@@ -799,6 +799,33 @@ def test_failed_turn_with_an_earlier_revision_needs_every_event_handled(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("writing", [False, True], ids=["staged", "writing"])
+def test_failed_turn_returns_an_unconfirmed_candidate_to_pending(tmp_path, wake_history, writing):
+    harness = wake_history
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            store = NoticeStore(db)
+            now = [100.0]
+            rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: now[0])
+            slot = grown_batch(store, harness.thread, "Only A", "A and B")
+            store.record("scope", notice(32), "", epoch=1)
+            candidate = store.stage_batch(harness.thread, slot, (30, 31, 32), digest("All three"))
+            if writing:
+                store.mark_batch_writing(harness.thread, candidate)
+            for event in (30, 31):
+                store.mark_handled("scope", event)
+            harness.turns.append(
+                codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}", status="failed")
+            )
+            assert not await settle_twice(rig, now)
+            assert store.dispatch_slot(harness.thread) is None
+            assert store.state("scope", 32)["harness_state"] == "waiting"
+            assert [row["event_id"] for row in store.undecided("scope", epoch=1)] == [32]
+
+    asyncio.run(run())
+
+
 def test_displacement_leaves_an_earlier_revision_for_the_next_binding(
     tmp_path, wake_history, monkeypatch
 ):
@@ -840,9 +867,11 @@ def test_dispatch_left_by_an_earlier_binding_is_not_reported_idle(changed):
         rig.view.target = replace(rig.view.target, **changed)
         delivery = rig.manager.wake_delivery(IDENTITY, READY)
         assert delivery["state"] == "ambiguous" and delivery["unconfirmed"]
+        assert rig.manager.wake_unconfirmed(IDENTITY)
         assert "sensitive-submission" not in str(delivery)
         rig.view.target = replace(rig.view.target, lease=Lease("codex", "other"))
         assert rig.manager.wake_delivery(IDENTITY, READY)["state"] == "idle"
+        assert not rig.manager.wake_unconfirmed(IDENTITY)
 
 
 def test_batch_capability_uses_shared_policy_and_a_harness_scoped_slot(tmp_path):
