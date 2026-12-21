@@ -1,5 +1,5 @@
 const { dirname, join, isAbsolute } = require("node:path");
-const { createConsoleHandler, parseConsoleEndpoint } = require("./console-protocol.cjs");
+const { createConsoleHandler } = require("./console-protocol.cjs");
 
 function helperCommand(python, executable) {
   const path = python || (isAbsolute(executable) && join(dirname(executable), "python.exe"));
@@ -31,22 +31,25 @@ async function nativeSettings({ manager, directory, storage, python, executable,
         helperCommand(python, executable), input, helperEnvironment(process.env),
       );
       if (input.op !== "describe") return result;
-      // The native Workspace already owns discovery of configured servers.
-      return { providers: result.providers.filter(form => form.mode === "chat") };
+      // The native Workspace owns discovery of configured servers, and chat
+      // connections are no longer supported. No connection types are offered,
+      // even if an older helper still lists them.
+      return { providers: [] };
     },
   });
-  if (settings.current.id !== "default" && settings.current.mode !== "chat") {
+  if (settings.current.id !== "default") {
     throw new Error("Unsupported native selection");
   }
   return settings;
 }
 
 function connectionHandler(assets, settings, workspaces) {
-  const unified = settings.current.id === "default";
+  // Settings cannot select anything but the unified Workspace here: saved
+  // chat records are unsupported and fall back to the original profile.
   return createConsoleHandler(assets,
-    () => settings.launch().then(parseConsoleEndpoint),
-    () => settings.stop(),
-    unified ? (request, target) => workspaces.handle(request, target) : null,
+    () => workspaces.first("/api/workspace"),
+    () => {},
+    (request, target) => workspaces.handle(request, target),
     settings);
 }
 

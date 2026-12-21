@@ -12,38 +12,11 @@ const limit = 65536;
 
 function runHelper(command, request, environment) {
   return new Promise((resolve, reject) => {
-    const persistent = request.op === "serve";
     const child = spawn(command[0], command.slice(1), {
-      windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: persistent ? 0 : 115000,
+      windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: 115000,
       env: environment ?? {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
     });
     let result = "";
-    if (persistent) {
-      const timer = setTimeout(() => child.kill(), 30000);
-      child.once("close", () => clearTimeout(timer));
-      child.stdout.setEncoding("utf8").on("data", function handshake(chunk) {
-        const end = chunk.indexOf("\n");
-        result += end < 0 ? chunk : chunk.slice(0, end);
-        if (result.length > 8192) return child.kill();
-        if (end < 0) return;
-        child.stdout.off("data", handshake);
-        child.stdout.resume();
-        clearTimeout(timer);
-        try {
-          const {endpoint, profile} = JSON.parse(result);
-          if (!endpoint || !profile) throw new Error();
-          resolve({endpoint, profile, child});
-        } catch {
-          child.stdin.end();
-          reject(new Error("The Client could not open this connection."));
-        }
-      });
-      child.on("error", reject);
-      child.stdin.on("error", reject);
-      child.on("close", () => reject(new Error("Client stopped.")));
-      child.stdin.write(JSON.stringify(request) + "\n");
-      return;
-    }
     child.on("error", reject);
     child.stdin.on("error", reject);
     child.stdout.setEncoding("utf8").on("data", chunk => {
@@ -75,9 +48,20 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   const find = id => id === original.id ? original : catalog.profiles.find(p => p.id === id);
   let current = find(catalog.active);
   if (!current) throw new Error("Missing selected profile");
+  if (current.mode !== "native") {
+    // A saved chat connection no longer opens. Fall back to the original
+    // profile without decrypting the stored credential. The record stays in
+    // the catalog until the owner removes it.
+    current = original;
+  }
   let switching = false;
   let providers;
   let pending = Promise.resolve();
+
+  // Only native connections are supported. A saved record in any other mode,
+  // such as a Slack or Feishu chat connection from an earlier build, is
+  // listed as unsupported and can only be removed.
+  const unsupported = profile => profile.mode !== "native";
 
   async function persist(next) {
     await mkdir(directory, {recursive: true, mode: 0o700});
@@ -102,35 +86,6 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     return record.credential;
   }
 
-  let runtime;
-  let generation = 0;
-  function stop() {
-    generation++;
-    runtime?.then(({child}) => child.stdin.end(), () => {});
-    runtime = undefined;
-  }
-  async function launch() {
-    if (current.mode !== "chat" || switching) throw new Error("Invalid connection");
-    const epoch = generation;
-    if (!runtime) {
-      const pending = invoke({op:"serve", name:current.name, installation:current.installation ?? current.id,
-        provider:current.provider, values:{...current.fields, credential:unseal(current)}});
-      runtime = pending;
-      try {
-        const {child} = await pending;
-        if (epoch !== generation) throw new Error("Connection closed");
-        child.once("close", () => { if (runtime === pending) runtime = undefined; });
-      } catch (error) {
-        if (runtime === pending) runtime = undefined;
-        throw error;
-      }
-    }
-    // A second reader may already be awaiting this handshake when stop runs.
-    const {endpoint} = await runtime;
-    if (epoch !== generation) throw new Error("Connection closed");
-    return endpoint;
-  }
-
   async function apply(input) {
     if (switching) return {error: "switching"};
     const {op, id} = input;
@@ -141,35 +96,33 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
           if (Array.isArray(result.providers)) providers = result.providers;
         } catch { /* Settings actions stay available during runtime failures. */ }
       }
-      const available = Object.keys(actions).filter(op => current.mode !== "chat" ||
-        (op !== "password" && op !== "forget"));
-      if (current.mode === "chat" && current.secret) available.push("forget");
-      return {providers: providers ?? [], profiles: [original, ...catalog.profiles].map(publicProfile),
-        active: current.id, actions: available, mcpProfile: await runtime?.then(r => r.profile, () => null)};
+      // Only offer connection types this build supports; an older helper that
+      // still lists chat providers must not bring them back.
+      const supported = (providers ?? []).filter(p => p.mode === "native");
+      return {providers: supported, profiles: [original, ...catalog.profiles].map(publicProfile),
+        active: current.id, actions: Object.keys(actions)};
     }
-    if (op === "forget" && current.mode === "chat" && current.secret) {
-      const profiles = catalog.profiles.map(p => p === current ? {...p, secret: undefined} : p);
-      await persist({...catalog, profiles});
-      current = find(catalog.active);
-      stop();
-      setImmediate(restart);
-      return {state: "forgotten"};
-    }
-    if (current.mode === "chat" && (op === "password" || op === "forget")) return {error:"invalid_request"};
     if (Object.hasOwn(actions, op)) return (await actions[op]()) ?? {state: "done"};
     let selected = find(id);
     let profiles = catalog.profiles;
+    if (op === "remove") {
+      if (!selected || selected === original || !unsupported(selected)) return {error: "invalid_request"};
+      // Removing the selected record must not leave the catalog pointing at
+      // it: the app already runs the original profile in its place.
+      const active = catalog.active === selected.id ? original.id : catalog.active;
+      await persist({...catalog, profiles: profiles.filter(p => p.id !== selected.id), active});
+      current = find(catalog.active);
+      return {state: "removed"};
+    }
     if (op === "test" || op === "save") {
       const form = providers?.find(x => x.id === input.provider);
-      if (!form || !input.fields || typeof input.fields !== "object" || Array.isArray(input.fields)
+      if (!form || form.mode !== "native" || !input.fields || typeof input.fields !== "object" || Array.isArray(input.fields)
           || (id && (!selected || selected === original))) return {error: "invalid_request"};
       const fields = {...input.fields};
       const credential = fields.credential || "";
       delete fields.credential;
       if (Object.keys(fields).some(k => !form.fields.some(f => f.id === k && f.type !== "password")) ||
           typeof credential !== "string") return {error: "invalid_request"};
-      if (form.id === "slack" && typeof fields.additional_channels === "string" &&
-          !fields.additional_channels.trim()) delete fields.additional_channels;
       const same = selected?.provider === form.id && isDeepStrictEqual(selected.fields, fields);
       const secret = credential || (same ? unseal(selected) : "");
       const values = secret ? {...fields, credential: secret} : fields;
@@ -178,12 +131,6 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       if (!name || name.length > 64 || [original,...profiles].some(p => p.id !== id &&
           p.name.toLowerCase() === name.toLowerCase())) return {error: "invalid_name"};
       const entry = {id: randomUUID(), name, provider: form.id, mode: form.mode, fields};
-      // Adding channels preserves the agent profile, never permission to reuse a secret.
-      const baseFields = ({additional_channels, ...rest}) => rest;
-      if (same || (form.id === "slack" && selected?.provider === form.id &&
-          isDeepStrictEqual(baseFields(selected.fields), baseFields(fields)))) {
-        entry.installation = selected.installation ?? selected.id;
-      }
       if (secret) {
         if (!storage.isEncryptionAvailable() || (process.platform === "linux" && storage.getSelectedStorageBackend?.() === "basic_text"))
           return {error: "secure_storage_unavailable"};
@@ -213,9 +160,9 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       selected = entry;
     } else if (op !== "select" || !selected) return {error: "invalid_request"};
     if (selected === current) return {state: "current"};
+    if (unsupported(selected)) return {error: "unsupported_connection"};
     await persist({profiles, active: selected.id});
     switching = true;
-    stop();
     setImmediate(restart);
     return {state: "switching"};
   }
@@ -239,7 +186,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     catch { return respond({error:input.op === "send" ? "outcome_unknown" : "unavailable"},503); }
   }
 
-  return {launch, stop, get current() { return publicProfile(current); }, config: current.config, handle};
+  return {get current() { return publicProfile(current); }, config: current.config, handle};
 }
 
 module.exports = {createSettings, runHelper};

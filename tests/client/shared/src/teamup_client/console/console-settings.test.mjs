@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+
+const CHAT_RECORD = {
+  id: "chat-record", name: "Old chat", provider: "slack", mode: "chat",
+  fields: {room: "C1"}, remembered: true,
+};
+const ORIGINAL = {id: "default", name: "Original TeamUp profile", mode: "native"};
+
+function element(tag, text, className) {
+  const el = {
+    tag, className: className ?? "", textContent: text ?? "", children: [],
+    dataset: {}, hidden: false, title: "", type: "", disabled: false,
+    attributes: {}, listeners: {}, value: "",
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); },
+    fire(type) { for (const handler of this.listeners[type] ?? []) handler(); },
+    add(option) { (this.options ??= []).push(option); },
+    querySelector() { return null; },
+    removeAttribute() {},
+  };
+  for (const prop of ["onclick", "onsubmit", "oncancel", "onclose"]) {
+    const event = prop.slice(2);
+    Object.defineProperty(el, prop, {
+      set(fn) { (el.listeners[event] ??= []).push(fn); },
+      get() { return (el.listeners[event] || []).at(-1); },
+    });
+  }
+  return el;
+}
+
+function documentFixture(listResponse) {
+  const nodes = new Map();
+  const ids = ["open-settings", "app-settings", "profile-status", "profile-inputs",
+    "profile-actions", "profile-form", "host-actions", "profile-list", "add-profile",
+    "profile-title", "profile-fields", "profile-grant", "profile-help", "settings-close",
+    "versions", "setup-options"];
+  for (const id of ids) nodes.set(id, element("div"));
+  const form = nodes.get("profile-form");
+  form.elements = {namedItem: () => element("input")};
+  form.reportValidity = () => true;
+  const panel = nodes.get("app-settings");
+  panel.showModal = () => { panel.open = true; };
+  panel.close = () => { panel.open = false; };
+  const requests = [];
+  globalThis.document = {getElementById: id => nodes.get(id), createElement: tag => element(tag)};
+  globalThis.window = {confirm: () => true};
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (path, options) => {
+    requests.push({path, body: options?.body ? JSON.parse(options.body) : null});
+    return Response.json(typeof listResponse === "function" ? listResponse(requests.length) : listResponse);
+  };
+  return {nodes, requests, form, async restore() {
+    delete globalThis.document;
+    delete globalThis.window;
+    globalThis.fetch = realFetch;
+  }};
+}
+
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test("an unsupported record is listed with removal only, even with no connection types offered", async () => {
+  const state = {removed: false};
+  const fx = documentFixture(() => {
+    if (state.removed) {
+      return {providers: [], profiles: [ORIGINAL], active: "default", actions: []};
+    }
+    return {providers: [], profiles: [ORIGINAL, CHAT_RECORD], active: "default", actions: []};
+  });
+  const {startSettings} = await import(
+    "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
+  try {
+    startSettings();
+    fx.nodes.get("open-settings").fire("click");
+    await flush();
+    // Selecting the record from the list renders the unsupported view even
+    // though no connection types are offered.
+    const rows = fx.nodes.get("profile-list").children;
+    assert.equal(rows.length, 2);
+    rows[1].fire("click");
+    const actions = fx.nodes.get("profile-actions");
+    assert.equal(fx.nodes.get("profile-help").textContent,
+      "This connection type is no longer supported. Remove it to delete its saved record.");
+    assert.equal(actions.children.length, 2);
+    assert.equal(actions.children[0].textContent, "Connect");
+    assert.equal(actions.children[1].textContent, "Remove");
+    assert.equal(fx.nodes.get("profile-title").textContent, "Old chat");
+    actions.children[1].fire("click");
+    await flush();
+    state.removed = true;
+    await flush();
+    const remove = fx.requests.find(r => r.body?.op === "remove");
+    assert.equal(remove.body.id, "chat-record");
+    const list = fx.requests.filter(r => r.body?.op === "list");
+    assert.ok(list.length >= 2);
+    // After removal the active original profile is edited again; no
+    // unsupported actions remain.
+    assert.equal(fx.nodes.get("profile-actions").children.length, 0);
+    assert.equal(fx.nodes.get("profile-help").textContent,
+      "Install or update the shared TeamUp Client runtime to manage connections.");
+  } finally {
+    await fx.restore();
+  }
+});
+
+test("cancelling removal sends no request and keeps the record", async () => {
+  const fx = documentFixture({providers: [], profiles: [ORIGINAL, CHAT_RECORD],
+    active: "default", actions: []});
+  const {startSettings} = await import(
+    "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
+  try {
+    startSettings();
+    fx.nodes.get("open-settings").fire("click");
+    await flush();
+    globalThis.window.confirm = () => false;
+    fx.nodes.get("profile-list").children[1].fire("click");
+    fx.nodes.get("profile-actions").children[1].fire("click");
+    await flush();
+    assert.equal(fx.requests.filter(r => r.body?.op === "remove").length, 0);
+    assert.equal(fx.requests.filter(r => r.body?.op === "list").length, 1);
+    assert.equal(fx.nodes.get("profile-help").textContent,
+      "This connection type is no longer supported. Remove it to delete its saved record.");
+    assert.equal(fx.nodes.get("profile-actions").children[1].textContent, "Remove");
+  } finally {
+    await fx.restore();
+  }
+});
+
+test("refused select and test requests surface the unsupported message", async () => {
+  const fx = documentFixture({providers: [{id: "ssh", mode: "native", label: "SSH",
+      fields: [], help: ""}],
+    profiles: [ORIGINAL, CHAT_RECORD], active: "default", actions: []});
+  const {startSettings} = await import(
+    "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
+  const status = fx.nodes.get("profile-status");
+  try {
+    startSettings();
+    fx.nodes.get("open-settings").fire("click");
+    await flush();
+    fx.nodes.get("profile-list").children[1].fire("click");
+    const actions = fx.nodes.get("profile-actions");
+    assert.equal(actions.children.length, 2);
+    assert.equal(actions.children[1].textContent, "Remove");
+    // Selecting the unsupported record is refused by the backend and the
+    // dialog reloads into the unsupported presentation instead of opening it.
+    const refused = Response.json({error: "unsupported_connection"});
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (path, options) => {
+      if (options?.body && JSON.parse(options.body).op === "select") return refused;
+      return realFetch(path, options);
+    };
+    actions.children[0].fire("click");
+    await flush();
+    await flush();
+    assert.equal(status.textContent, "This connection type is no longer supported. Remove it to delete its saved record.");
+    assert.equal(status.dataset.error, "true");
+  } finally {
+    await fx.restore();
+  }
+});

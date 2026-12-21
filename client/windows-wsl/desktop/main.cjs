@@ -44,7 +44,7 @@ function resetEndpoint(stale) {
 
 function getEndpoint() {
   if (!endpointPromise) {
-    const pending = settings.config ? prepareConsole() : settings.launch().then(parseConsoleEndpoint);
+    const pending = prepareConsole();
     endpointPromise = pending;
     pending.catch(() => resetEndpoint(pending));
   }
@@ -121,7 +121,6 @@ if (!app.requestSingleInstanceLock()) {
     consoleSession.setPermissionCheckHandler(() => false);
     consoleSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     consoleSession.protocol.handle("teamup", createConsoleHandler(assetDirectory, getEndpoint, resetEndpoint, settings));
-    app.on("before-quit", () => settings.stop());
     app.on("activate", showConsole);
     app.on("second-instance", showConsole);
     showConsole();

@@ -773,7 +773,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #host-actions:not(:empty) { border-top: 1px solid var(--edge); padding-top: 10px; margin-top: 14px; }
 #profile-form { padding: 20px; min-width: 0; }
 #profile-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
-#profile-grant { display:grid; margin-top:14px; gap:5px; color:var(--muted); font-size:12px; }
 #profile-title { font-size: 17px; font-weight: 620; overflow-wrap: anywhere; }
 #profile-help { color: var(--muted); font-size: 13px; }
 #profile-inputs, .adapter-fields { display: grid; gap: 12px; }
@@ -781,7 +780,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .adapter-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
 #profile-inputs label { display: grid; min-width: 0; gap: 4px; font-size: 13px; }
 .adapter-fields label:only-child, .adapter-fields label:has(input:is([type="password"],[name="url"])), .adapter-fields label:has(.file-field), .adapter-fields label:last-child:nth-child(odd) { grid-column: 1 / -1; }
-#profile-grant input, #profile-inputs :is(input,select) {
+#profile-inputs :is(input,select) {
   font: inherit; color: inherit; padding: 8px 10px; min-width: 0; width: 100%; border-radius: 6px;
   border: 1px solid var(--edge); background: var(--panel);
 }
