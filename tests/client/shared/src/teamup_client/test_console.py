@@ -1,8 +1,6 @@
 import asyncio
 import sys
 from importlib.metadata import version
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import httpx
@@ -12,7 +10,6 @@ from teamup_client._console import serve_console
 from teamup_client._console_cache import OFFLINE_VIEWS, open_console_cache
 from teamup_client._console_data import ConsoleReader, ConsoleSession
 from teamup_client._upstream import Upstream as ServerTransport
-from teamup_client.communication import Page
 from teamup_client.ipc import ClientError
 
 ROOM = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
