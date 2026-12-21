@@ -78,10 +78,19 @@ PR checks, the merge gate, nightly, weekly performance, dashboards, and release 
 | Runner | Jobs |
 | --- | --- |
 | Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, model-free performance, merge gate and queue, scheduling, releases, and reporting |
+| Standard GitHub-hosted `windows-2025` | Nightly native Windows test suites and manual Windows runs from any branch or fork; results only |
 | Private hp-laptop `ai-review` | OpenCode review and issue label suggestions |
 | Private hp-laptop `e2e` | Weekly real-agent scenarios |
 
 The hosted PR jobs use a read-only token and no repository secrets. GitHub may require workflow approval for outside contributors. Model jobs use the local relay at `127.0.0.1:18081`. Their sandboxed runner homes have local tools, and the gateway credential stays with the relay.
+
+### Windows test runs
+
+`.github/workflows/windows.yml` runs the native Windows suites nightly on `main` and by manual dispatch on any branch, including a contributor's fork. Server, Client, Contract, and the focused JavaScript files run as independent parallel jobs, so one failure does not cancel the others. Every job has a time limit and uploads its JUnit results and console log as an artifact, including the IDs of failing tests.
+
+The JavaScript job uses the focused set that runs on Windows: the shared desktop tests, Client Console tests, harness tests, native Windows desktop tests, and the WSL Console protocol test. It excludes the full `tests/client/**` tree, which hangs on Windows, and the macOS desktop tests.
+
+This workflow is informational. A red Windows run does not freeze auto-merge, hold a release, or fail a pull request. It is not a required check and has read-only repository permissions and no secrets.
 
 ## Scenario checks and performance
 
