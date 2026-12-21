@@ -354,14 +354,22 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
             ]
             if messages is not None:
                 assert messages.empty()
+            # Without an attached harness lease the sessions never become
+            # reachable, so the Client may also surface leadership_at_risk
+            # notices for the rooms; the member_joined evidence is unaffected.
             async with asyncio.timeout(10):
                 while (
-                    len(rows := (await tool(peer, "notifications"))["notifications"])
+                    len(
+                        joined := [
+                            n
+                            for n in (await tool(peer, "notifications"))["notifications"]
+                            if n["kind"] == "member_joined"
+                        ]
+                    )
                     < 3
                 ):
                     await asyncio.sleep(0.05)
-            assert len(rows) == 3
-            assert {(n["kind"], n["member_id"], n["room_id"]) for n in rows} == {
+            assert {(n["kind"], n["member_id"], n["room_id"]) for n in joined} == {
                 ("member_joined", target_id, room_id) for room_id in paths.values()
             }
             await tool(target, "get_board", room_id=paths["Depart"], error="not_found")
