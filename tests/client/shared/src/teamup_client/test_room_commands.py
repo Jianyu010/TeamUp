@@ -1016,7 +1016,6 @@ def test_client_has_no_direct_handoff_or_invitation_write_routes():
     root = Path(teamup_client.__file__).resolve().parent
     allowed = {
         "_room_commands.py",
-        "_authority_rooms.py",
     }
     forbidden_literals = (
         "/leadership/handoff",
