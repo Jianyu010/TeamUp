@@ -314,24 +314,22 @@ class OpencodeAgent:
 
 
 def snapshot_output(stream) -> bytes:
+    name = stream.name
+    if isinstance(name, (str, bytes, os.PathLike)):
+        with open(name, "rb") as copy:
+            return copy.read()
     fd = stream.fileno()
-    size = os.fstat(fd).st_size
-    if hasattr(os, "pread"):
-        return os.pread(fd, size, 0)
-    position = os.lseek(fd, 0, os.SEEK_CUR)
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        return os.read(fd, size)
-    finally:
-        os.lseek(fd, position, os.SEEK_SET)
+    return os.pread(fd, os.fstat(fd).st_size, 0)
 
 
 def with_group(process, sig) -> None:
     try:
-        if hasattr(os, "killpg"):
-            os.killpg(process.pid, sig)
+        if sys.platform == "win32":
+            from tests.integration._windows_server import kill_process_tree
+
+            kill_process_tree(process)
         else:
-            process.kill()
+            os.killpg(process.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
 

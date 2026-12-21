@@ -431,8 +431,15 @@ class Stack:
         if sys.platform == "win32":
             from tests.integration.test_loop import private_data_dir
 
-            self._cleanup_parent = Path(tempfile.mkdtemp(prefix="tuw-"))
-            self.root = private_data_dir(self._cleanup_parent)
+            configured = os.environ.get("TEAMUP_SCENARIO_TMPDIR")
+            if configured:
+                self._cleanup_parent = None
+                self.root = private_data_dir(
+                    Path(configured), f"tuw-{secrets.token_hex(6)}"
+                )
+            else:
+                self._cleanup_parent = Path(tempfile.mkdtemp(prefix="tuw-"))
+                self.root = private_data_dir(self._cleanup_parent)
         else:
             self._cleanup_parent = None
             self.root = Path(

@@ -38,7 +38,6 @@ def test_delivery_counts_are_specific_to_each_recipient():
     assert (missing, duplicate, unexpected) == (1, 1, 1)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="pull_backup requires POSIX fcntl")
 def test_codex_batching_load_runs_in_both_scheduled_suites():
     nightly = perf.benchmark_registry("nightly")
     weekly = perf.benchmark_registry("weekly")

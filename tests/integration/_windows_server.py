@@ -81,6 +81,15 @@ def _stop(job, child):
             raise subprocess.TimeoutExpired(child.args, 5)
 
 
+def kill_process_tree(process) -> None:
+    """Terminate a process and its children on Windows."""
+    subprocess.run(
+        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+        check=False,
+        capture_output=True,
+    )
+
+
 @contextmanager
 def process_tree(*args, **kwargs):
     create = _api("CreateJobObjectW", w.HANDLE, w.LPVOID, w.LPCWSTR)
