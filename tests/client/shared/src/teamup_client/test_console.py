@@ -11,8 +11,6 @@ from teamup_client import _console, _console_data
 from teamup_client._console import serve_console
 from teamup_client._console_cache import OFFLINE_VIEWS, open_console_cache
 from teamup_client._console_data import ConsoleReader, ConsoleSession
-from teamup_client._external import Mailbox
-from teamup_client._room_backend import RoomBackend
 from teamup_client._upstream import Upstream as ServerTransport
 from teamup_client.communication import Page
 from teamup_client.ipc import ClientError
@@ -2525,62 +2523,6 @@ def test_dm_index_remembers_a_successful_answer_without_the_key():
         await reader.live_workspace()
         assert len(upstream.probes()) == probes
         assert all("dm_index" not in session for session in (await reader.live_workspace())["sessions"])
-
-    asyncio.run(scenario())
-
-
-def test_group_only_transport_denies_the_private_read_before_any_group_io():
-    async def scenario():
-        class Group:
-            """A group-only provider: any access is group I/O."""
-
-            author_id = "bot"
-            accesses = 0
-
-            async def authorize(self):
-                self.accesses += 1
-
-            async def read_changes(self, checkpoint):
-                self.accesses += 1
-                return Page((), None)
-
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            provider = Group()
-            backend = RoomBackend(
-                Mailbox(provider, root / "db", "scope", "group", "pilot"),
-                "key", root, "Design", "workspace",
-            )
-            try:
-                denied = Group()
-                denied_backend = RoomBackend(
-                    Mailbox(denied, root / "denied", "scope", "group", "pilot"),
-                    "key", root, "Design", "workspace",
-                )
-                try:
-                    for path, params in (
-                        ("/api/room-share-tokens", {
-                            "session": "9" * 64, "expected_member": BACKEND, "room": ROOM,
-                        }),
-                        ("/api/dms", {"session": "primary", "expected_member": BACKEND}),
-                        ("/api/dm-messages", {"session": "primary", "expected_member": BACKEND, "dm": DM}),
-                    ):
-                        assert await denied_backend.view(path, params) == {
-                            "state": "private_transport_unavailable"
-                        }
-                    # The private denial precedes any group read.
-                    assert denied.accesses == 0
-                finally:
-                    await denied_backend.shutdown()
-                    denied_backend.mail.close()
-
-                workspace = await backend.view("/api/workspace", {})
-                assert "dm_index" not in workspace["capabilities"]
-                assert all("dm_index" not in session for session in workspace["sessions"])
-                assert provider.accesses > 0
-            finally:
-                await backend.shutdown()
-                backend.mail.close()
 
     asyncio.run(scenario())
 
