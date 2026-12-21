@@ -10,6 +10,7 @@ from pathlib import Path
 from test_loop import (
     Developer,
     available_port,
+    private_data_dir,
     process,
     seed_accounts,
     tcp_is_ready,
@@ -29,12 +30,12 @@ def server_report(db_path, member_id):
 
 async def run(root, port):
     leader = Developer(root, "alice", port)
-    seed_accounts(root / "server.db", leader)
+    seed_accounts(private_data_dir(root) / "server.db", leader)
     with (
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
         ) as server,
         leader.daemon(),
@@ -61,7 +62,7 @@ async def run(root, port):
             assert status["wake_readiness"]["blocker"] == "no_driver"
             # The Server accepts the new state, so it counts the leader as reachable.
             async with asyncio.timeout(30):
-                while (server_report(root / "server.db", member_id) or {}).get("state") != "polling":
+                while (server_report(private_data_dir(root) / "server.db", member_id) or {}).get("state") != "polling":
                     await asyncio.sleep(0.2)
 
 

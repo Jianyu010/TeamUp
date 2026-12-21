@@ -6,7 +6,14 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from test_loop import available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 from test_wake import InstallDeveloper
 
 
@@ -35,7 +42,7 @@ def test_dedicated_antigravity_conversations_survive_retirement():
         with process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": dev.enrollment_key})},
         ) as server:

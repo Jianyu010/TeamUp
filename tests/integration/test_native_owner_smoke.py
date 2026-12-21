@@ -8,7 +8,15 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 
 from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
@@ -22,7 +30,7 @@ def test_native_owner_workspace_and_guarded_room_reads(tmp_path):
         developer = Developer(root, "synthetic", port)
         keys = json.dumps({"synthetic": developer.enrollment_key})
         with process(
-            "teamup_server.main", "server/src", ["--db", root / "server.db", "--port", port],
+            "teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:
             wait_for(lambda: tcp_is_ready(port), server)

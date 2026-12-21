@@ -19,7 +19,7 @@ import pytest
 from teamup_client.ipc import ClientError, call
 
 from tests.contract.backend_parity.private_release_helpers import fixture_directory
-from tests.integration.test_loop import Developer, process, wait_for
+from tests.integration.test_loop import Developer, private_data_dir, process, wait_for
 from tests.server.src.teamup_server.test_contract import (
     KEYS,
     confirm,
@@ -52,7 +52,7 @@ def _server(root, boot, sender):
     with process(
         "teamup_server.main",
         "server/src",
-        ["--db", root / "server.sqlite3", "--port", "0"],
+        ["--db", private_data_dir(root) / "server.sqlite3", "--port", "0"],
         log,
         env,
         home=root,

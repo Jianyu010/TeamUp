@@ -10,7 +10,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import websockets
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 from test_wake import (
     InstallDeveloper,
     complete_denied,
@@ -90,7 +98,7 @@ async def run_kimi_wake(root, port):
         with (
             process(
                 "teamup_server.main", "server/src",
-                ["--db", root / "server.db", "--port", port], root / "server.log",
+                ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
                 {"TEAMUP_ENROLLMENT_KEYS": keys},
             ) as server,
             alice.daemon(), bob.daemon(),
@@ -174,7 +182,7 @@ def test_kimi_lease_survives_client_restart_without_an_mcp_call():
             with (
                 process(
                     "teamup_server.main", "server/src",
-                    ["--db", root / "server.db", "--port", port], root / "server.log",
+                    ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
                     {"TEAMUP_ENROLLMENT_KEYS": keys},
                 ) as server,
                 alice.daemon(),

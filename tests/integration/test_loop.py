@@ -294,7 +294,7 @@ async def run_exchange(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -517,7 +517,7 @@ async def run_dm_exchange(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "dm-server.db", "--port", port],
+            ["--db", private_data_dir(root, "dm-data") / "dm-server.db", "--port", port],
             root / "dm-server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -651,6 +651,20 @@ def test_dm_mcp_exchange_notices_and_recovery():
         asyncio.run(run())
 
 
+_PRIVATE_DATA_DIRS: dict[Path, Path] = {}
+
+
+def private_data_dir(root, name: str = "data") -> Path:
+    """Return a private data folder on Windows; Linux/macOS keep the same path."""
+    base = Path(root)
+    if sys.platform != "win32":
+        return base
+    folder = base / name
+    if folder not in _PRIVATE_DATA_DIRS:
+        _PRIVATE_DATA_DIRS[folder] = provision_private_root(folder)
+    return _PRIVATE_DATA_DIRS[folder]
+
+
 def provision_private_root(path):
     """Create an owner-only Windows storage root with the published CLI."""
     result = subprocess.run(
@@ -726,12 +740,12 @@ async def run_focused_room_exchange(root, port):
     bob = Developer(root, "bob", port)
     # The successor must be available, so its session is genuinely wakeable.
     harness = bob.reachable()
-    accounts = seed_accounts(root / "server.db", alice, bob)
+    accounts = seed_accounts(private_data_dir(root) / "server.db", alice, bob)
     with (
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
         ) as server,
         alice.daemon(),
@@ -835,12 +849,12 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
     async def run(root, port):
         creator = Developer(root, "creator", port)
         reader = Developer(root, "reader", port)
-        seed_accounts(root / "server.db", creator, reader)
+        seed_accounts(private_data_dir(root) / "server.db", creator, reader)
         with (
             process(
                 "teamup_server.main",
                 "server/src",
-                ["--db", root / "server.db", "--port", port],
+                ["--db", private_data_dir(root) / "server.db", "--port", port],
                 root / "server.log",
             ) as server,
             creator.daemon(),

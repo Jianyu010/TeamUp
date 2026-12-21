@@ -17,6 +17,7 @@ from test_loop import (
     ROOT,
     Developer,
     available_port,
+    private_data_dir,
     process,
     tcp_is_ready,
     tool,
@@ -199,7 +200,7 @@ def test_two_login_accounts_exchange_and_disable_over_public_entry_points():
     with tempfile.TemporaryDirectory(prefix="tu-acct-", dir="/tmp") as directory:
         root = Path(directory)
         port = available_port()
-        database = root / "server.db"
+        database = private_data_dir(root) / "server.db"
 
         def admin(operation, username, password=None):
             args = [
