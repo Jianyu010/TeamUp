@@ -191,6 +191,44 @@ input. Queue reads, queue updates, and nonterminal turn observations use the exa
 An edited payload or conflicting manifests keep the slot occupied. The same evidence rule
 applies during binding displacement.
 
+An acknowledged queue update can still lose the race with a turn that already took the earlier
+input. Keep every confirmed manifest and fingerprint of the current batch: confirming an update
+moves the previous confirmed manifest into the slot's history in the same local transaction that
+promotes the candidate. History belongs to one batch number and is removed with its slot, so a
+fingerprint from another batch never matches. An earlier manifest settles the slot only when all
+of these hold:
+
+- the latest turn carrying the exact client user message ID is `completed`, and the exact item is
+  no longer in the queue
+- its fingerprint, or the final-LF variant, matches one saved manifest and no other
+- the slot still has the observed batch number and revision
+- a later observation, at least five seconds after the first, finds the same match
+
+The second observation covers an item that has left the queue but whose turn is not yet visible.
+Measure the wait on a monotonic clock. Any other result in between starts it again, as does
+displacement, a Client restart, or more than 30 seconds between observations, which indicates
+that the computer slept. Time alone never releases the slot.
+
+In one local transaction, record the matched manifest as the submitted one and return the events
+outside it to pending. A restart before cleanup therefore cannot mark those events submitted.
+They can lead a later batch under the ordinary permission, readability and handled-event checks,
+so a handled event is not sent again. While the slot's binding is current, finish the Server batch
+at its current revision. A slot from an earlier binding settles locally without a Server finish.
+Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
+the omitted events. A queued, running or interrupted observation of an earlier manifest, an
+unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
+A failed turn needs the same second observation. It releases the slot only if the binding has
+changed, which returns every event to pending, or if every event in the earlier manifest it took is
+handled. In the second case it settles like a completed turn: that manifest is recorded as
+submitted, and the later confirmed and candidate events return to pending. The turn never contained
+those later events, so waiting for them to be handled would keep the thread blocked.
+
+Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
+there. The next binding of that thread settles it under these rules.
+
+A slot saved before this rule has no history. It stays occupied unless its confirmed or candidate
+manifest matches.
+
 The local Client owner can configure `codex_homes` as a list of distinct absolute Codex home
 directories when one Client serves multiple Codex profiles. An omitted or empty list inherits
 the launch environment. With configured homes, the Codex Driver asks the configured binary's

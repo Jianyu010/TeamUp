@@ -63,6 +63,7 @@ _DISPATCH_SLOT_COLUMNS = {
     "unresolved_since": "REAL",
     "confirmed": "TEXT",
     "candidate": "TEXT",
+    "earlier": "TEXT NOT NULL DEFAULT '[]'",
 }
 BatchManifest = tuple[tuple[int, ...], str]
 
@@ -95,6 +96,8 @@ class DispatchSlot(NamedTuple):
     unresolved_since: float | None = None
     confirmed: BatchManifest | None = None
     candidate: BatchManifest | None = None
+    # Confirmed manifests this batch has replaced, oldest first.
+    earlier: tuple[BatchManifest, ...] = ()
 
     @property
     def marker(self) -> str:
@@ -1169,11 +1172,18 @@ class NoticeStore:
             """SELECT binding_scope, binding_epoch, kind, event_id, phase, submission_id,
                       server_tracked, notice_read, attempt, batch_revision, batch_sealed,
                       candidate_writing, control_digest, unresolved_since,
-                      confirmed, candidate
+                      confirmed, candidate, earlier
                FROM codex_dispatch_slots WHERE thread_id = ?""",
             (thread_id,),
         ).fetchone()
-        return DispatchSlot(*row[:-2], *map(_decode_manifest, row[-2:])) if row else None
+        if row is None:
+            return None
+        *fields, confirmed, candidate, earlier = row
+        return DispatchSlot(*fields)._replace(
+            confirmed=_decode_manifest(confirmed),
+            candidate=_decode_manifest(candidate),
+            earlier=tuple((tuple(events), digest) for events, digest in json.loads(earlier)),
+        )
 
     def begin_dispatch_slot(self, thread_id, scope, epoch, kind, event_id, server_tracked, candidate=None):
         counter_event = 0 if candidate is not None else event_id
@@ -1219,19 +1229,40 @@ class NoticeStore:
     def confirm_batch(self, thread_id, slot, phase, submission_id=None):
         if slot.candidate is None:
             return slot
+        earlier = slot.earlier if slot.confirmed is None else (*slot.earlier, slot.confirmed)
         with self._db:
             changed = self._db.execute(
                 """UPDATE codex_dispatch_slots
                    SET confirmed = candidate, candidate = NULL, candidate_writing = 0, phase = ?,
-                       submission_id = COALESCE(?, submission_id)
+                       submission_id = COALESCE(?, submission_id), earlier = ?
                    WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
                        AND attempt = ? AND batch_revision = ? AND candidate IS NOT NULL""",
-                (phase, submission_id, thread_id, slot.scope, slot.epoch,
+                (phase, submission_id, json.dumps(earlier), thread_id, slot.scope, slot.epoch,
                  slot.attempt, slot.batch_revision),
             )
             if not changed.rowcount:
                 return None
             self._set_batch_states(slot, slot.candidate[0], "in_flight")
+            return self.dispatch_slot(thread_id)
+
+    def settle_earlier_batch(self, thread_id, slot, manifest):
+        """Record the earlier manifest a turn took and return the other events to pending."""
+        with self._db:
+            changed = self._db.execute(
+                """UPDATE codex_dispatch_slots
+                   SET confirmed = ?, candidate = NULL, candidate_writing = 0, earlier = '[]',
+                       phase = 'submitted'
+                   WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
+                       AND attempt = ? AND batch_revision = ?""",
+                (json.dumps(manifest), thread_id, slot.scope, slot.epoch,
+                 slot.attempt, slot.batch_revision),
+            )
+            if not changed.rowcount:
+                return None
+            for replaced in (slot.confirmed, slot.candidate):
+                if replaced is not None:
+                    self._set_batch_states(slot, replaced[0], "waiting")
+            self._set_batch_states(slot, manifest[0], "submitted")
             return self.dispatch_slot(thread_id)
 
     def mark_one_shot_unknown(self, thread_id, slot):

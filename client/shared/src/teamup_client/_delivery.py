@@ -67,6 +67,11 @@ LOOKUP_TIMEOUT = 2
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
 WAKE_UNCONFIRMED_SECONDS = 60
+# A turn can leave the queue shortly before it becomes visible in thread history.
+EARLIER_REVISION_CONFIRM_SECONDS = 5
+# Polls back off to 8 seconds. A longer silence means the computer or Client paused, and
+# some platforms count that time on the monotonic clock.
+EARLIER_REVISION_MAX_GAP_SECONDS = 30
 DELIVERY_POLL_WINDOW = 600
 DELIVERY_POLL_INSTRUCTION = (
     "Until the deadline, check teamup_binding_status before each poll. Stop if the check "
@@ -97,8 +102,11 @@ def _observed_revision(slot: DispatchSlot, observation: WakeObservation) -> str 
     digests = (observation.digest, observation.digest_without_final_lf)
     confirmed = slot.confirmed is not None and slot.confirmed[1] in digests
     candidate = slot.candidate is not None and slot.candidate[1] in digests
-    if confirmed == candidate:
+    earlier = sum(manifest[1] in digests for manifest in slot.earlier)
+    if confirmed + candidate + earlier != 1:
         return None
+    if earlier:
+        return "earlier"
     if confirmed:
         return "confirmed"
     # A reservation can persist before the process ever calls the harness.
@@ -120,6 +128,7 @@ class DeliveryManager:
         *,
         transport_ready: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
         rebind_hold_seconds: float = DEFAULT_REBIND_HOLD_SECONDS,
     ):
         self._bindings = binding_view
@@ -130,6 +139,7 @@ class DeliveryManager:
         self._drivers = drivers
         self._transport_ready = transport_ready
         self._clock = clock
+        self._monotonic = monotonic
         self._rebind_hold_seconds = rebind_hold_seconds
         self._scope_owners: dict[str, tuple[tuple[str, str], int]] = {}
         self._held_scopes: dict[str, int] = {}
@@ -145,6 +155,10 @@ class DeliveryManager:
             WeakValueDictionary()
         )
         self._batch_checks: dict[DispatchKey, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
+        # The match, first and latest observation of a turn that took an earlier revision.
+        self._earlier_matches: dict[
+            DispatchKey, tuple[tuple[str, int, str, str | None], float, float]
+        ] = {}
         self._sync_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._background_tasks: set[asyncio.Task] = set()
 
@@ -328,13 +342,16 @@ class DeliveryManager:
         )
         dispatch_key = lease.dispatch_key
         self._batch_checks.pop(dispatch_key, None)
+        self._earlier_matches.pop(dispatch_key, None)
         if observation.status == "retracted":
             self._notices.clear_dispatch_slot(dispatch_key, slot, "waiting")
         elif observation.status == "completed":
             revision = _observed_revision(slot, observation)
             if revision == "candidate":
                 slot = self._notices.confirm_batch(dispatch_key, slot, "submitted")
-            if revision is not None and slot is not None:
+            # One observation cannot settle an earlier revision. The thread's next
+            # binding reconciles the slot that stays behind.
+            if revision in ("confirmed", "candidate") and slot is not None:
                 self._notices.clear_dispatch_slot(dispatch_key, slot, "submitted")
 
     async def deliver_departure(
@@ -808,8 +825,8 @@ class DeliveryManager:
             return None
         slot = self._notices.dispatch_slot(target.lease.dispatch_key)
         if (
-            slot is None or (slot.scope, slot.epoch) != (target.scope, target.binding_epoch)
-            or slot.phase in ("submitted", "failed", "waiting")
+            # A slot left by an earlier binding still blocks this physical thread.
+            slot is None or slot.phase in ("submitted", "failed", "waiting")
         ):
             return {"state": "idle", "unconfirmed": False, "poll": None}
 
@@ -902,7 +919,55 @@ class DeliveryManager:
                     raise
                 # An older Server restored from before the feature has no batch to finish.
         self._batch_checks.pop(dispatch_key, None)
+        self._earlier_matches.pop(dispatch_key, None)
         self._notices.clear_dispatch_slot(dispatch_key, slot, state)
+
+    def _earlier_match_confirmed(
+        self, dispatch_key: DispatchKey, slot: DispatchSlot, observation: WakeObservation
+    ) -> bool:
+        """True once a later observation repeats the same terminal match."""
+        key = (slot.marker, slot.batch_revision, observation.status, observation.digest)
+        previous = self._earlier_matches.get(dispatch_key)
+        now = self._monotonic()
+        if (
+            previous is None or previous[0] != key
+            or now - previous[2] > EARLIER_REVISION_MAX_GAP_SECONDS
+        ):
+            self._earlier_matches[dispatch_key] = (key, now, now)
+            return False
+        self._earlier_matches[dispatch_key] = (key, previous[1], now)
+        return now - previous[1] >= EARLIER_REVISION_CONFIRM_SECONDS
+
+    async def _reconcile_earlier_revision(
+        self, target: WakeTarget, slot: DispatchSlot, observation: WakeObservation
+    ) -> bool:
+        """Settle a batch whose turn took a manifest that an update had replaced."""
+        assert target.lease is not None
+        dispatch_key = target.lease.dispatch_key
+        if slot.phase == "queued":
+            # Stop extending a batch whose acknowledged update is in doubt.
+            self._notices.update_dispatch_slot(dispatch_key, slot, "in_flight")
+        if observation.status not in ("completed", "failed_turn"):
+            self._earlier_matches.pop(dispatch_key, None)
+            return self._keep_dispatch_slot(dispatch_key, slot)
+        if not self._earlier_match_confirmed(dispatch_key, slot, observation):
+            return self._keep_dispatch_slot(dispatch_key, slot)
+        if observation.status == "failed_turn" and (slot.scope, slot.epoch) != (
+            target.scope, target.binding_epoch
+        ):
+            await self._finish_batch(target, slot, "waiting")
+            return False
+        digests = (observation.digest, observation.digest_without_final_lf)
+        [taken] = [manifest for manifest in slot.earlier if manifest[1] in digests]
+        if observation.status == "failed_turn" and not all(
+            self._notices.mention_handled(slot.scope, event) for event in taken[0]
+        ):
+            return self._keep_dispatch_slot(dispatch_key, slot)
+        settled = self._notices.settle_earlier_batch(dispatch_key, slot, taken)
+        if settled is None:
+            return True
+        await self._finish_batch(target, settled, "submitted")
+        return False
 
     async def _reconcile_batch(
         self, target: WakeTarget, slot: DispatchSlot, *, retract: bool
@@ -924,6 +989,9 @@ class DeliveryManager:
             await self._finish_batch(target, slot, "waiting")
             return False
         revision = _observed_revision(slot, observation)
+        if revision == "earlier":
+            return await self._reconcile_earlier_revision(target, slot, observation)
+        self._earlier_matches.pop(lease.dispatch_key, None)
         if revision is None:
             # An observer may miss a turn that was just steered. Never release a
             # different submission in the gap between queue and turn reads.
