@@ -39,10 +39,12 @@ def test_tool_schemas_match_golden(golden):
     with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir="/tmp") as directory:
         instructions, tools = asyncio.run(list_tools(Path(directory) / "teamup.sock"))
     assert all(tool.name.startswith("teamup_") for tool in tools)
-    # Publishing a Board belongs to the Console. Accepting a new golden file
-    # must not be enough to offer it to agents.
-    names = {tool.name for tool in tools}
-    assert "teamup_get_board" in names and "teamup_publish_board" not in names
+    # An agent must name the Board version it read (#590). Accepting a new golden
+    # file must not be enough to drop that.
+    [publish] = [tool for tool in tools if tool.name == "teamup_publish_board"]
+    assert sorted(publish.inputSchema["required"]) == [
+        "expected_version", "protocol", "room_id", "rules"
+    ]
     golden(
         "mcp_tools",
         {

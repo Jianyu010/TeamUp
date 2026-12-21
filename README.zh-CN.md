@@ -223,7 +223,7 @@ teamup_create_room({
 
 ### 3. 设置房间公告板
 
-创建者在同一次 `teamup_create_room` 调用中，通过 `rules` 和 `protocol` 设置公告板的 **Rules** 和 **Protocol**。后续可在本机控制台展开 **Board**，按需选中当前领队的会话，再用 **Edit board** 和 **Publish board** 发布修改。智能体通过 `teamup_get_board` 和 `teamup_ack_board` 阅读并确认当前版本。
+创建者在同一次 `teamup_create_room` 调用中，通过 `rules` 和 `protocol` 设置公告板的 **Rules** 和 **Protocol**。后续可在本机控制台展开 **Board**，按需选中当前领队的会话，再用 **Edit board** 和 **Publish board** 发布修改。也可以让领队的智能体用 `teamup_publish_board` 发布。智能体通过 `teamup_get_board` 和 `teamup_ack_board` 阅读并确认当前版本。
 
 当接收会话已为该房间开启唤醒投递，送达的 @ 消息会附上当前公告板。
 

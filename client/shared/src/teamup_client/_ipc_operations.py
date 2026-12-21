@@ -220,6 +220,16 @@ OPERATIONS = {
     "ack_board": Operation(
         "POST", "/rooms/{room_id}/board/ack", {**ROOM, "version": POSITIVE}
     ),
+    "publish_board": Operation(
+        "POST",
+        "",
+        {
+            **ROOM,
+            "rules": BOARD_TEXT,
+            "protocol": BOARD_TEXT,
+            "expected_version": POSITIVE,
+        },
+    ),
     "send_message": Operation(
         required={**ROOM, "client_message_id": MESSAGE_KEY, "text": BOARD_TEXT},
         optional={
