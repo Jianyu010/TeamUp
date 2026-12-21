@@ -87,7 +87,9 @@ def test_nightly_source_declares_unique_scenario_ids():
                 and isinstance(call.args[0], ast.Constant)
                 and isinstance(call.args[0].value, str)
             ):
-                definitions[call.args[0].value].append(f"{file.relative_to(root)}:{call.lineno}")
+                definitions[call.args[0].value].append(
+                    f"{file.relative_to(root)}:{call.lineno}"
+                )
     assert definitions
     assert {name: paths for name, paths in definitions.items() if len(paths) > 1} == {}
 
@@ -210,3 +212,185 @@ def test_nightly_browser_install_survives_pytest_home_isolation(lane, suite):
     ]
     assert setup < install < consume
     assert "TEAMUP_REQUIRE_BROWSER" in job
+
+
+# Windows lane (#601) -----------------------------------------------------------------
+
+
+def _write(path, suite, ids, *, status="pass", platform=None, metrics=()):
+    rows = [
+        _results.scenario_entry(i, f"Scenario {i}", status, 1, platform=platform)
+        for i in ids
+    ]
+    doc = _results.document(suite, _results.utc_now(), rows, list(metrics)) | {
+        "sha": SHA
+    }
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(doc))
+
+
+@pytest.fixture
+def both(incoming):
+    _write(incoming / "nightly_windows/summary.json", "nightly_windows", ("NS-01",))
+    return incoming
+
+
+def windows_report(incoming, *, enabled=True, exclusions=None, windows="success"):
+    return nightly.judge(
+        incoming,
+        expected_sha=SHA,
+        deployment_enabled=enabled,
+        conclusions={"base": "success", "linux-updates": "success", "windows": windows},
+        windows_enabled=True,
+        windows_exclusions=exclusions,
+    )
+
+
+def details(summary):
+    return [(r["id"], r["detail"]) for r in results.red(summary)]
+
+
+@pytest.mark.parametrize("deployment", [True, False])
+def test_windows_covering_linux_is_green_and_both_platforms_stay(both, deployment):
+    summary = windows_report(both, enabled=deployment)
+    assert not results.red(summary)
+    keys = [(results.platform_of(r), r["id"]) for r in summary["scenarios"]]
+    assert ("linux", "NS-01") in keys and ("windows", "NS-01") in keys
+    assert ("linux", "NS-32") in keys or not deployment
+
+
+@pytest.mark.parametrize("deployment", [True, False])
+def test_deployment_lane_ids_never_need_windows(both, deployment):
+    # NS-32 has no Windows result in either case and the suite stays green.
+    assert not results.red(windows_report(both, enabled=deployment))
+
+
+def test_windows_failure_is_red(both):
+    _write(
+        both / "nightly_windows/summary.json",
+        "nightly_windows",
+        ("NS-01",),
+        status="fail",
+    )
+    assert [r["id"] for r in results.red(windows_report(both))] == ["NS-01"]
+
+
+def test_missing_windows_file_names_windows(both):
+    (both / "nightly_windows/summary.json").unlink()
+    [(lane, detail)] = details(windows_report(both))
+    assert lane == "windows" and "Windows" in detail
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", ""])
+def test_failed_windows_job_names_windows(both, conclusion):
+    assert any(
+        "Windows job" in d for _, d in details(windows_report(both, windows=conclusion))
+    )
+
+
+def test_skipped_windows_id_is_red(both):
+    _write(
+        both / "nightly_windows/summary.json",
+        "nightly_windows",
+        ("NS-01",),
+        status="skip",
+    )
+    assert details(windows_report(both)) == [
+        ("windows-coverage", "Windows result missing or skipped: NS-01")
+    ]
+
+
+def test_uncovered_linux_id_is_red(both):
+    _write(both / "nightly_windows/summary.json", "nightly_windows", ("NS-99",))
+    assert details(windows_report(both)) == [
+        ("windows-coverage", "Windows result missing or skipped: NS-01")
+    ]
+
+
+def test_exclusion_covers_an_id_without_a_windows_result(both):
+    _write(both / "nightly_windows/summary.json", "nightly_windows", ("NS-77",))
+    assert not results.red(
+        windows_report(both, exclusions={"NS-01": "no Windows build"})
+    )
+    assert details(windows_report(both, exclusions={}))
+
+
+@pytest.mark.parametrize(
+    "exclusions", [{"NS-01": ""}, {"NS-01": "  "}, {"NS-404": "why"}]
+)
+def test_exclusion_without_reason_or_unknown_id_is_red(both, exclusions):
+    assert any(
+        i == "windows-exclusions"
+        for i, _ in details(windows_report(both, exclusions=exclusions))
+    )
+
+
+def test_excluded_failure_is_red_and_excluded_pass_warns(both, capsys):
+    exclusions = {"NS-01": "flaky on Windows"}
+    _write(
+        both / "nightly_windows/summary.json",
+        "nightly_windows",
+        ("NS-01",),
+        status="fail",
+    )
+    assert [
+        r["id"] for r in results.red(windows_report(both, exclusions=exclusions))
+    ] == ["NS-01"]
+    assert "::warning::" not in capsys.readouterr().out
+    _write(both / "nightly_windows/summary.json", "nightly_windows", ("NS-01",))
+    assert not results.red(windows_report(both, exclusions=exclusions))
+    assert "::warning::NS-01" in capsys.readouterr().out
+
+
+def test_unstamped_windows_rows_are_stamped_not_counted_as_linux(both):
+    rows = windows_report(both)["scenarios"]
+    assert [results.platform_of(r) for r in rows if r["id"] == "NS-01"] == [
+        "linux",
+        "windows",
+    ]
+
+
+@pytest.mark.parametrize("platform", ["macos", "", None, 3])
+def test_unknown_platform_is_rejected(both, platform):
+    path = both / "nightly/summary.json"
+    data = json.loads(path.read_text())
+    data["scenarios"][0]["platform"] = platform
+    path.write_text(json.dumps(data))
+    assert results.red(windows_report(both))[0]["id"] == "base"
+
+
+def test_linux_lane_row_claiming_windows_is_rejected(both):
+    path = both / "nightly/summary.json"
+    data = json.loads(path.read_text())
+    data["scenarios"][0]["platform"] = "windows"
+    path.write_text(json.dumps(data))
+    assert results.red(windows_report(both))[0]["id"] == "base"
+
+
+def test_windows_metrics_are_stamped(both):
+    m = metric("NP-01", "latency", "ms", {"agents": 2}, _results.stats([]))
+    _write(
+        both / "nightly_windows/summary.json",
+        "nightly_windows",
+        ("NS-01",),
+        metrics=[m],
+    )
+    summary = windows_report(both)
+    assert [x.get("platform") for x in summary["metrics"]] == [None, "windows"]
+
+
+def test_windows_off_is_exactly_linux_only_output(incoming):
+    off = report(incoming)
+    # An absent Windows artifact or conclusion has no effect while the lane is off.
+    assert off == nightly.judge(
+        incoming,
+        expected_sha=SHA,
+        deployment_enabled=True,
+        conclusions={
+            "base": "success",
+            "linux-updates": "success",
+            "windows": "failure",
+        },
+        windows_exclusions={"NS-01": ""},
+    )
+    assert all("platform" not in row for row in off["scenarios"] + off["metrics"])

@@ -26,11 +26,14 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from scripts.ci.gate import GitHub
+from scripts.ci.gate import POLICY_PATH, GitHub, load_policy
 
 BRANCH = "ci-data"
 KINDS = ("nightly", "weekly", "repo", "releases", "ci")
 RED = frozenset({"fail", "error"})
+PLATFORMS = ("linux", "windows")
+RAN = frozenset({"pass", "fail", "error"})
+DETAIL_LIMIT = 2000
 
 
 def _now() -> str:
@@ -49,8 +52,106 @@ def _missing_title(suite: str, part: Path) -> str:
     return f"{part.name} was not produced"
 
 
-def merge(suite: str, parts: list[Path]) -> dict[str, Any]:
-    """One schema-1 summary from the suite's part files; a missing part is an ``error`` entry."""
+def platform_of(row: dict[str, Any]) -> str:
+    """The platform a scenario or metric came from; a missing value means Linux."""
+    return str(row.get("platform") or "linux")
+
+
+def stamp_windows(rows: list[Any]) -> list[Any]:
+    """Rows read from the Windows lane, marked Windows whatever the file says."""
+    return [
+        {**row, "platform": "windows"} if isinstance(row, dict) else row for row in rows
+    ]
+
+
+def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
+    return {
+        "id": id_,
+        "title": title,
+        "status": "error",
+        "detail": detail[:DETAIL_LIMIT],
+        "duration_s": 0,
+        "platform": "windows",
+    }
+
+
+def windows_coverage(
+    linux: list[dict[str, Any]], windows: list[dict[str, Any]], exclusions: Any
+) -> list[dict[str, Any]]:
+    """Error entries for Linux results that Windows does not match (docs/ci/contract.md).
+
+    ``linux`` is the Linux base lane only. Every ID with a non-skip Linux result needs a
+    non-skip Windows result unless ``exclusions`` (ID to reason, for this suite) lists it.
+    An empty reason, or an ID Linux did not report, is an error. An excluded ID that passes
+    on Windows prints a warning.
+    """
+    issues: list[dict[str, Any]] = []
+    if not isinstance(exclusions, dict):
+        issues.append(
+            _windows_issue(
+                "windows-exclusions",
+                "Windows exclusions",
+                "windows_exclusions must be an object of ID to reason",
+            )
+        )
+        exclusions = {}
+    reported = {row.get("id") for row in linux}
+    valid = {
+        id_
+        for id_, reason in exclusions.items()
+        if isinstance(reason, str) and reason.strip()
+    }
+    bad = sorted(
+        f"{id_} ({'no reason' if id_ not in valid else 'not reported by Linux'})"
+        for id_ in exclusions
+        if id_ not in valid or id_ not in reported
+    )
+    if bad:
+        issues.append(
+            _windows_issue(
+                "windows-exclusions",
+                "Windows exclusions",
+                "invalid windows_exclusions: " + ", ".join(bad),
+            )
+        )
+    ran = {row.get("id") for row in linux if row.get("status") in RAN}
+    done = {row.get("id") for row in windows if row.get("status") in RAN}
+    uncovered = sorted(str(id_) for id_ in ran - done - valid)
+    if uncovered:
+        issues.append(
+            _windows_issue(
+                "windows-coverage",
+                "Windows coverage",
+                "Windows result missing or skipped: " + ", ".join(uncovered),
+            )
+        )
+    for row in windows:
+        if row.get("id") in valid and row.get("status") == "pass":
+            print(
+                f"::warning::{row['id']} passes on Windows; "
+                "remove it from windows_exclusions"
+            )
+    return issues
+
+
+def windows_exclusions(suite: str, policy: Path = POLICY_PATH) -> Any:
+    """The suite's ``windows_exclusions`` from the policy file; empty when it lists none."""
+    listed = load_policy(policy).get("windows_exclusions", {})
+    return listed.get(suite, {}) if isinstance(listed, dict) else listed
+
+
+def merge(
+    suite: str,
+    parts: list[Path],
+    *,
+    windows_part: Path | None = None,
+    windows_conclusion: str = "success",
+    exclusions: Any = None,
+) -> dict[str, Any]:
+    """One schema-1 summary from the suite's part files; a missing part is an ``error`` entry.
+
+    ``windows_part`` turns the Windows lane on for ``perf.json`` (never ``agents.json``).
+    """
     summary: dict[str, Any] = {
         "schema": 1,
         "suite": suite,
@@ -82,8 +183,40 @@ def merge(suite: str, parts: list[Path]) -> dict[str, Any]:
             summary[key] = pick(values) if values else None
         for key in ("sha", "version", "host"):
             summary[key] = summary[key] or data.get(key)
+    if windows_part is not None:
+        _merge_windows(
+            summary, parts, windows_part, windows_conclusion, exclusions or {}
+        )
     summary["finished_at"] = summary["finished_at"] or _now()
     return summary
+
+
+def _merge_windows(
+    summary: dict[str, Any],
+    parts: list[Path],
+    windows_part: Path,
+    conclusion: str,
+    exclusions: Any,
+) -> None:
+    def issue(detail: str) -> None:
+        summary["scenarios"].append(
+            _windows_issue("windows-perf", "Windows performance evidence", detail)
+        )
+
+    if conclusion != "success":
+        issue(f"required Windows job concluded {conclusion or 'without a verdict'}")
+    try:
+        data = json.loads(windows_part.read_text(encoding="utf-8"))
+        scenarios, metrics = data.get("scenarios") or [], data.get("metrics") or []
+    except (OSError, ValueError, AttributeError):
+        issue(f"Windows {windows_part.name} was not produced or is unreadable")
+        return
+    summary["scenarios"] += stamp_windows(scenarios)
+    summary["metrics"] += stamp_windows(metrics)
+    linux = next((p for p in parts if p.name == "perf.json" and p.exists()), None)
+    if linux is not None:
+        base = json.loads(linux.read_text(encoding="utf-8")).get("scenarios") or []
+        summary["scenarios"] += windows_coverage(base, scenarios, exclusions)
 
 
 def red(summary: dict[str, Any]) -> list[dict[str, Any]]:
@@ -109,8 +242,9 @@ def markdown(summary: dict[str, Any]) -> str:
     ]
     for s in summary.get("scenarios") or []:
         detail = str(s.get("detail") or "").replace("\n", " ").replace("|", "\\|")[:160]
+        windows = " (Windows)" if platform_of(s) == "windows" else ""
         lines.append(
-            f"| {s.get('id')} {s.get('title') or ''} | {s.get('status')} | "
+            f"| {s.get('id')}{windows} {s.get('title') or ''} | {s.get('status')} | "
             f"{s.get('duration_s', '')} s | {detail} |"
         )
     metrics = summary.get("metrics") or []
@@ -259,6 +393,9 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("merge")
     m.add_argument("--suite", required=True)
     m.add_argument("--out", type=Path, required=True)
+    m.add_argument("--windows-perf", type=Path)
+    m.add_argument("--windows-conclusion")
+    m.add_argument("--policy", type=Path, default=POLICY_PATH)
     m.add_argument("parts", type=Path, nargs="+")
     s = sub.add_parser("status")
     s.add_argument("summary", type=Path)
@@ -270,7 +407,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "merge":
-        summary = merge(args.suite, args.parts)
+        windows: dict[str, Any] = {}
+        if args.windows_perf or args.windows_conclusion is not None:
+            if not (args.windows_perf and args.windows_conclusion is not None):
+                parser.error("--windows-perf and --windows-conclusion go together")
+            windows = {
+                "windows_part": args.windows_perf,
+                "windows_conclusion": args.windows_conclusion,
+                "exclusions": windows_exclusions(args.suite, args.policy),
+            }
+        summary = merge(args.suite, args.parts, **windows)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(summary, indent=2) + "\n")
         print(

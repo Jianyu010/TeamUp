@@ -1,0 +1,116 @@
+import json
+
+import pytest
+
+from scripts.ci import results
+from tests.scenarios import _results
+
+
+def part(path, ids, status="pass", name="perf.json"):
+    rows = [_results.scenario_entry(i, i, status, 1) for i in ids]
+    file = path / name
+    file.write_text(json.dumps(_results.document("weekly", None, rows, [])))
+    return file
+
+
+def merged(
+    tmp_path, linux=("NP-01",), win=("NP-01",), status="pass", exclusions=None, **kw
+):
+    parts = [part(tmp_path, ["WE-01"], name="agents.json"), part(tmp_path, linux)]
+    windows = part(tmp_path, win, status, "perf-windows.json")
+    return results.merge(
+        "weekly", parts, windows_part=windows, exclusions=exclusions, **kw
+    )
+
+
+def ids(summary):
+    return [(r["id"], r["detail"]) for r in results.red(summary)]
+
+
+def test_weekly_covered_is_green_and_keeps_both_platforms(tmp_path):
+    summary = merged(tmp_path)
+    assert not results.red(summary)
+    assert [
+        results.platform_of(r) for r in summary["scenarios"] if r["id"] == "NP-01"
+    ] == [
+        "linux",
+        "windows",
+    ]
+
+
+def test_weekly_agents_are_not_required_on_windows(tmp_path):
+    assert not results.red(merged(tmp_path))  # WE-01 has no Windows result
+
+
+def test_weekly_windows_failure_missing_job_skip_and_gap_are_red(tmp_path):
+    assert ids(merged(tmp_path, status="fail")) == [("NP-01", "")]
+    assert ids(merged(tmp_path, status="skip")) == [
+        ("windows-coverage", "Windows result missing or skipped: NP-01")
+    ]
+    assert ids(merged(tmp_path, win=("NP-9",))) == [
+        ("windows-coverage", "Windows result missing or skipped: NP-01")
+    ]
+    [(lane, detail)] = ids(merged(tmp_path, windows_conclusion="cancelled"))
+    assert lane == "windows-perf" and "Windows job" in detail
+
+
+def test_weekly_missing_windows_file_names_windows(tmp_path):
+    parts = [part(tmp_path, ["NP-01"])]
+    summary = results.merge("weekly", parts, windows_part=tmp_path / "nope.json")
+    [(lane, detail)] = ids(summary)
+    assert lane == "windows-perf" and "Windows" in detail
+
+
+@pytest.mark.parametrize("bad", [{"NP-01": ""}, {"NP-404": "why"}])
+def test_weekly_bad_exclusions_are_red(tmp_path, bad):
+    assert any(
+        i == "windows-exclusions" for i, _ in ids(merged(tmp_path, exclusions=bad))
+    )
+
+
+def test_weekly_exclusion_allows_a_gap(tmp_path):
+    assert not results.red(merged(tmp_path, win=("NP-9",), exclusions={"NP-01": "why"}))
+
+
+def test_nightly_exclusions_do_not_reach_the_weekly(tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps({"windows_exclusions": {"nightly": {"NP-01": "why"}, "weekly": {}}})
+    )
+    assert results.windows_exclusions("nightly", policy) == {"NP-01": "why"}
+    weekly = results.windows_exclusions("weekly", policy)
+    assert ids(merged(tmp_path, win=("NP-9",), exclusions=weekly))
+
+
+def test_policy_without_exclusions_is_empty(tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text("{}")
+    assert results.windows_exclusions("nightly", policy) == {}
+
+
+def test_weekly_off_matches_linux_only_merge(tmp_path):
+    parts = [part(tmp_path, ["WE-01"], name="agents.json"), part(tmp_path, ["NP-01"])]
+    summary = results.merge("weekly", parts)
+    assert all("platform" not in r for r in summary["scenarios"])
+    assert not results.red(summary)
+    assert "(Windows)" not in results.markdown(summary)
+
+
+def test_markdown_marks_windows_rows(tmp_path):
+    assert "NP-01 (Windows)" in results.markdown(merged(tmp_path))
+
+
+def test_merge_cli_flags_go_together(tmp_path):
+    with pytest.raises(SystemExit):
+        results.main(
+            [
+                "merge",
+                "--suite",
+                "weekly",
+                "--out",
+                str(tmp_path / "o"),
+                "--windows-perf",
+                "x",
+                str(tmp_path / "p"),
+            ]
+        )
