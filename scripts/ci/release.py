@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.ci.gate import GitHub
+from scripts.ci.results import platform_of
 from scripts.ci.version import Version, first_parents, render, tags
 
 CLOSES = re.compile(
@@ -173,7 +174,17 @@ def _metric_line(metric: dict[str, Any]) -> str:
     if not parts and "mean" in stats:
         parts = [f"mean {stats['mean']} {unit}".strip()]
     name = f"{metric.get('name')}" + (f" ({labels})" if labels else "")
+    if platform_of(metric) == "windows":
+        name += " · Windows"
     return f"| {name} | {' · '.join(parts) or '—'} |"
+
+
+def _tally(scenarios: list[dict[str, Any]]) -> str:
+    passed = sum(1 for s in scenarios if s.get("status") == "pass")
+    skipped = sum(1 for s in scenarios if s.get("status") == "skip")
+    return f"{passed}/{len(scenarios) - skipped} scenarios passed" + (
+        f", {skipped} skipped" if skipped else ""
+    )
 
 
 def notes(
@@ -220,8 +231,8 @@ def notes(
             lines.append(f"- {c.title} {ref}{by}{fixes}")
     if evidence:
         scenarios = evidence.get("scenarios") or []
-        passed = sum(1 for s in scenarios if s.get("status") == "pass")
-        skipped = sum(1 for s in scenarios if s.get("status") == "skip")
+        linux = [s for s in scenarios if platform_of(s) != "windows"]
+        windows = [s for s in scenarios if platform_of(s) == "windows"]
         suite = str(evidence.get("suite") or kind)
         lines += [
             "",
@@ -229,8 +240,8 @@ def notes(
             "",
             f"Proved by the {suite} run on `{str(evidence.get('sha') or '')[:7]}`"
             + (f" ([run]({run_url}))" if run_url else "")
-            + f": {passed}/{len(scenarios) - skipped} scenarios passed"
-            + (f", {skipped} skipped" if skipped else "")
+            + f": {_tally(linux)}"
+            + (f" on Linux; {_tally(windows)} on Windows" if windows else "")
             + ".",
         ]
         metrics = evidence.get("metrics") or []

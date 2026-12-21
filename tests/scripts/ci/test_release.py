@@ -325,3 +325,24 @@ def test_ci_stats_tally_counts_verdicts_only() -> None:
     }
     assert ci_stats.tally(runs, "PR checks", "push")["pass_rate"] == 0.0
     assert ci_stats.tally(runs, "Nightly", None)["pass_rate"] is None
+
+
+def test_notes_count_each_platform_separately():
+    rows = [{"id": "NS-01", "status": "pass"}, {"id": "NS-02", "status": "skip"}]
+    metric = {"name": "latency", "unit": "ms", "stats": {"p50": 1}}
+    windows = {"platform": "windows"}
+
+    def body(scenarios, metrics):
+        evidence = {"suite": "nightly", "scenarios": scenarios, "metrics": metrics}
+        return release.notes("0.1.1", "patch", "v0.1.0", [], evidence, "", "o/r")
+
+    linux_only = body(rows, [metric])
+    assert ": 1/1 scenarios passed, 1 skipped.\n" in linux_only
+    assert "Linux" not in linux_only and "Windows" not in linux_only
+    both = body([*rows, rows[0] | windows], [metric, metric | windows])
+    assert (
+        "1/1 scenarios passed, 1 skipped on Linux; 1/1 scenarios passed on Windows."
+        in both
+    )
+    assert "| latency | p50 1 ms |" in both
+    assert "| latency · Windows | p50 1 ms |" in both

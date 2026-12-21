@@ -56,6 +56,10 @@
     "WE-10",
     "WE-11"
   ],
+  "windows_exclusions": {
+    "nightly": {},
+    "weekly": {}
+  },
   "freeze_label": "ci/freeze",
   "cadence": {
     "utc_offset_hours": 8,

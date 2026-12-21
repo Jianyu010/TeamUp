@@ -68,14 +68,16 @@ def environment():
     }
 
 
-def scenario_entry(id_, title, status, duration_s, detail=""):
-    return {
+def scenario_entry(id_, title, status, duration_s, detail="", platform=None):
+    """A scenario row; ``platform`` is set only for Windows (a missing value means Linux)."""
+    entry = {
         "id": id_,
         "title": title,
         "status": status,
         "duration_s": rounded(duration_s),
         "detail": str(detail)[:DETAIL_LIMIT],
     }
+    return entry | {"platform": platform} if platform else entry
 
 
 def document(suite, started_at, scenarios, metrics):
