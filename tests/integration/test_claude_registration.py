@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
@@ -82,5 +83,5 @@ async def check_registration(root, port, auto_approve):
 
 @pytest.mark.parametrize("auto_approve", [True, False])
 def test_claude_hook_enrollment_reuses_mcp_identity(auto_approve):
-    with tempfile.TemporaryDirectory(prefix="tu-claude-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="tu-claude-", dir=None if sys.platform == "win32" else "/tmp") as root:
         asyncio.run(check_registration(Path(root), available_port(), auto_approve))

@@ -265,7 +265,7 @@ def test_dsh_wake_falls_back_to_polling_until_the_bridge_is_installed():
         async with asyncio.timeout(90):
             await run_dsh_wake(root, available_port())
 
-    with tempfile.TemporaryDirectory(prefix="tu-dsh-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-dsh-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(scenario(Path(directory)))
 
 
@@ -400,5 +400,5 @@ def test_dsh_edits_one_queued_batch_and_preserves_the_claimed_revision():
         async with asyncio.timeout(90):
             await run_dsh_wake_batch(root, available_port())
 
-    with tempfile.TemporaryDirectory(prefix="tu-dsh-batch-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-dsh-batch-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(scenario(Path(directory)))

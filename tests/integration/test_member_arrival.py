@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -77,5 +78,5 @@ def test_offline_arrival_reconnect_and_generation_fence():
         page = await tool(peer, "notifications")
         return [n for n in page["notifications"] if n.get("kind") == "member_joined"]
 
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp") as tmp:
         asyncio.run(exercise(Path(tmp)))

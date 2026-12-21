@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -91,7 +92,7 @@ async def run(root, port):
 
 
 def test_connected_but_ungranted_leader_gets_a_notice_naming_the_blocker():
-    with tempfile.TemporaryDirectory(prefix="tu-ready-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-ready-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def scenario():
             async with asyncio.timeout(90):

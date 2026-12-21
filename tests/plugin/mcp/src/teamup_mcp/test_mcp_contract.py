@@ -289,7 +289,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
             ipc("notifications", {}),
         ]
 
-    with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(run(Path(directory) / "teamup.sock"))
 
 

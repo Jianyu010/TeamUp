@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -147,7 +148,7 @@ async def run_deferred_handoff(root, port):
 
 
 def test_deferred_handoff_wakes_the_incumbent_and_successor():
-    with tempfile.TemporaryDirectory(prefix="tu-room-notice-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-room-notice-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(90):
