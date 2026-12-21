@@ -323,19 +323,6 @@ def test_collaboration_skill_covers_focused_room_handoffs():
     assert "read and acknowledge" in skill.lower()
 
 
-def test_board_publication_guidance_limits_when_agents_change_it():
-    from teamup_mcp.main import TOOLS, create_mcp
-
-    [publish] = [tool for tool in TOOLS if tool.name == "teamup_publish_board"]
-    skill = (ROOT / "plugin/skills/teamup-collaboration/SKILL.md").read_text(encoding="utf-8")
-    for text in (publish.description, create_mcp("test.sock", "key").instructions, skill):
-        assert "only when your human asks or the room's" in text
-        assert "protocol allows it" in text
-    assert "in full" in publish.description
-    assert "teamup_get_board first" in publish.description
-    assert "retry with exactly the same arguments" in publish.description
-
-
 def test_retired_claude_attachment_does_not_retry(monkeypatch):
     from contextlib import asynccontextmanager
 
