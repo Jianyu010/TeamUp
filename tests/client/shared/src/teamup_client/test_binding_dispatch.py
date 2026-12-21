@@ -44,6 +44,27 @@ def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments
 
 
 @pytest.mark.parametrize(
+    "arguments",
+    [
+        ["sessions"],
+        ["wake", "install", "thread"],
+        ["dm-wake", "install", "thread", "--all-senders"],
+    ],
+)
+def test_owner_commands_refuse_a_directory_before_any_request(monkeypatch, capsys, tmp_path, arguments):
+    def unexpected(*args):
+        pytest.fail("a directory must be refused first")
+
+    monkeypatch.setattr(main, "read_config", unexpected)
+    monkeypatch.setattr(main, "call", unexpected)
+    command, *rest = arguments
+    assert main.main([command, "--config", str(tmp_path), *rest]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "--config must name a Client profile file, not a directory\n"
+
+
+@pytest.mark.parametrize(
     ("method", "params"),
     [
         ("release_binding", {"owner_override": True}),
