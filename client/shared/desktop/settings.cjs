@@ -60,7 +60,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   let pending = Promise.resolve();
 
   // Only native connections are supported. A saved record in any other mode,
-  // such as a Slack or Feishu chat connection from an earlier build, is
+  // such as a retired chat connection from an earlier build, is
   // listed as unsupported and can only be removed.
   const unsupported = profile => profile.mode !== "native";
 
@@ -187,7 +187,7 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     const operation = pending.then(() => apply(input));
     pending = operation.catch(() => {});
     try { return respond(await operation); }
-    catch { return respond({error:input.op === "send" ? "outcome_unknown" : "unavailable"},503); }
+    catch { return respond({error:"unavailable"},503); }
   }
 
   return {get current() { return publicProfile(current); }, config: current.config, handle};

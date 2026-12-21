@@ -244,7 +244,7 @@ def random_id(purpose: str) -> UUID:
 
 
 def initialize_room_changes(
-    connection: sqlite3.Connection, stat: stat_result | None, id_factory: Callable[[str], UUID] = random_id
+    connection: sqlite3.Connection, stat: stat_result, id_factory: Callable[[str], UUID] = random_id
 ) -> None:
     existing = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server_sync_metadata'"
@@ -256,8 +256,6 @@ def initialize_room_changes(
         connection.execute(
             f"CREATE TRIGGER IF NOT EXISTS sync_{name} AFTER {event} {condition} BEGIN {changes} END"
         )
-    if stat is None:  # Fold storage has no Native sync credentials.
-        return
     # A backup stores the source file identity. A restored copy acquires a new
     # identity when published. Checking it before serving also covers a restored
     # file moved into the original path while the Server was stopped.

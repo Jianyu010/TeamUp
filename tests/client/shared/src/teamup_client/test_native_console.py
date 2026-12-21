@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -157,5 +158,30 @@ def test_invalid_board_draft_is_refused_before_the_reader(change):
                 accepted = await client.post("/api/room-board", params=params, json=draft)
                 assert accepted.json() == {"state": "ready"}
         assert published == [("a" * 64, ROOM, draft)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("write", [False, True])
+@pytest.mark.parametrize("failure", [
+    sqlite3.OperationalError("database is locked"), OSError("disk failure"),
+])
+def test_local_storage_failure_answers_unavailable(failure, write):
+    async def scenario():
+        class Reader:
+            async def room_board(self, session, room, draft=None):
+                raise failure
+
+        async with _console.serve_console(Reader()) as endpoint:
+            base, token = endpoint.split("/#")
+            headers = {"Authorization": "Bearer " + token, "Origin": base}
+            params = {"session": "a" * 64, "room": ROOM}
+            async with httpx.AsyncClient(base_url=base, trust_env=False, headers=headers) as client:
+                if write:
+                    draft = {"version": 1, "rules": "rules", "protocol": "protocol"}
+                    response = await client.post("/api/room-board", params=params, json=draft)
+                else:
+                    response = await client.get("/api/room-board", params=params)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
 
     asyncio.run(scenario())

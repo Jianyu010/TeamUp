@@ -358,143 +358,76 @@ test("a session removed from the workspace clears the DM transcript and module s
   await assertModuleStateEmpty(harness, answersByPath, "revoked session");
 })(), "a session removed from the workspace clears the DM transcript and module state"));
 
-test("provider boards refresh on open and version change, with only board settings", async () => {
+// The Board editor on Native: each outcome of a publication, as the page shows it.
+async function openBoardEditor(publish) {
   installDom();
-  let version = 1, editable = true, publication = "outcome_unknown";
-  const requests = [];
+  const posts = [];
+  const membership = {session: session.id, current: 1, membership_id: "membership", can_edit: true};
   const harness = await loadConsole((path, init) => {
     if (path === "/api/workspace") return {
-      ...liveWorkspace(), capabilities: ["board", "room_settings", "provider_board"],
-      rooms: [{id: DM, name: "Board", memberships: [{session: session.id, current: version,
-        acknowledged: null, membership_id: "membership", can_edit: editable}]}],
+      ...liveWorkspace(), rooms: [{id: DM, name: "Board", memberships: [membership]}],
     };
     if (path !== "/api/room-board") return {};
-    requests.push(init);
-    if (init.method === "POST") return {state: publication};
-    return {state: "ready", board: {version, rules: "rules " + version, protocol: "protocol", can_edit: editable}};
+    if (init.method === "POST") {
+      posts.push(JSON.parse(init.body));
+      return publish(posts.length);
+    }
+    return {state: "ready", board: {version: 1, rules: "old", protocol: "old", can_edit: true}};
   });
-  const {get, refresh, openRoom} = harness;
-  await refresh();
-  openRoom(DM);
-  for (const id of ["pool", "invite", "visibility"]) assert.ok(get("settings-open-" + id).hidden);
-  assert.equal(get("settings-open-board").hidden, false);
-  assert.equal(get("room-settings-btn").hidden, false);
-  assert.ok(get("board-edit").hidden);
-  assert.match(get("board-status").textContent, /Last refresh: unknown/);
-  const click = async (id) => { get(id).fire("click"); await flush(); };
-  await click("board-toggle");
-  assert.equal(get("board-rules").textContent, "rules 1");
-  for (let i = 0; i < 3; ++i) await refresh();
-  assert.equal(requests.length, 1);
-  version++;
-  await refresh();
-  await refresh();
-  assert.equal(requests.length, 2);
-  assert.equal(get("board-rules").textContent, "rules 2");
-  // A stale response may not reuse the cached, editable version.
-  version = 1;
-  await click("settings-open-board");
-  assert.ok(get("board-form").hidden);
-  await click("room-settings-close");
-  version = 2;
-  editable = false;
-  await click("settings-open-board");
-  assert.equal(requests.length, 4);
-  assert.ok(get("board-form").hidden);
-  await click("room-settings-close");
-  editable = true;
-  version++;
-  await click("settings-open-board");
-  assert.equal(get("board-rules-input").value, "rules 3");
-  get("board-rules-input").value = "new draft";
-  for (const [state, hint] of [["outcome_unknown", /unconfirmed/], ["pending", /earlier operation/],
-    ["too_large", /Shorten/], ["conflict", /newer version/]]) {
-    publication = state;
-    get("board-form").fire("submit");
-    await flush();
-    assert.match(get("board-drawer-feedback").textContent, hint);
-    assert.equal(get("board-rules-input").value, "new draft");
-    assert.equal(JSON.parse(requests.at(-1).body).version, 3);
-  }
-  assert.ok(get("board-publish").disabled);
-  await click("room-settings-close");
-  await click("settings-open-board");
-  publication = "member_identity_changed";
-  get("board-form").fire("submit");
+  await harness.refresh();
+  harness.openRoom(DM);
+  const {get} = harness;
+  get("settings-open-board").fire("click");
   await flush();
-  assert.ok(get("board-form").hidden);
-  assert.equal(get("board-rules").textContent, "");
-  assert.equal(harness.requests.some(({path}) => ["/api/room", "/api/room-members"].includes(path)), false);
-  harness.show("workspace");
-  assert.ok(get("board-form").hidden);
-  assert.equal(get("board-rules").textContent, "");
+  assert.equal(get("board-form").hidden, false);
+  assert.equal(get("board-rules-input").value, "old");
+  get("board-rules-input").value = "draft";
+  const submit = async () => { get("board-form").fire("submit"); await flush(); };
+  return {...harness, posts, submit};
+}
+
+const boardDraft = {version: 1, rules: "draft", protocol: "old"};
+
+test("a Board conflict keeps the draft and blocks a second publication", async () => {
+  const {get, posts, submit} = await openBoardEditor(() => ({state: "conflict"}));
+  await submit();
+  assert.match(get("board-drawer-feedback").textContent, /newer version/);
+  assert.equal(get("board-form").hidden, false);
+  assert.equal(get("board-rules-input").value, "draft");
+  assert.ok(get("board-publish").disabled);
+  await submit();
+  assert.deepEqual(posts, [boardDraft]);
 });
 
-for (const close of ["room-settings-close", "room-settings-backdrop", "Escape", "leave"]) {
-  test("provider publication survives " + close + " during dispatch and after a lost reply", async () => {
-    installDom();
-    const posts = [];
-    let release;
-    const waiting = new Promise((resolve) => { release = resolve; });
-    let membership = "joined";
-    const harness = await loadConsole((path, init) => {
-      if (path === "/api/workspace") return {
-        ...liveWorkspace(), capabilities: ["board", "room_settings", "provider_board"],
-        rooms: [{id: DM, name: "Board", memberships: [{session: session.id, current: 1,
-          membership_id: membership, can_edit: true}]}],
-      };
-      if (path !== "/api/room-board") return {};
-      if (init.method === "POST") {
-        posts.push(init.body);
-        return posts.length === 1 ? waiting : {state: "outcome_unknown"};
-      }
-      return {state: "ready", board: {version: posts.length ? 2 : 1,
-        rules: "old", protocol: "old", can_edit: true}};
-    });
-    const {get, refresh, openRoom, show} = harness;
-    await refresh();
-    openRoom(DM);
-    const open = async () => {
-      openRoom(DM);
-      get("settings-open-board").fire("click");
-      await flush();
-      assert.equal(get("board-form").hidden, false);
-    };
-    const dismiss = () => {
-      if (close === "leave") show("workspace");
-      else if (close === "Escape") window.escape();
-      else get(close).fire("click");
-      assert.ok(get("room-settings-drawer").hidden);
-      assert.ok(get("board-form").hidden);
-    };
-    await open();
-    get("board-rules-input").value = "preserved";
-    get("board-protocol-input").value = "original";
-    get("board-form").fire("submit");
-    dismiss();
-    await open();
-    assert.ok(get("board-publish").disabled);
-    dismiss();
-    release({state: "outcome_unknown"});
-    await flush();
-    await open();
-    assert.match(get("board-drawer-feedback").textContent, /unconfirmed/);
-    dismiss();
-    await open();
-    assert.equal(get("board-rules-input").value, "preserved");
-    assert.equal(get("board-protocol-input").value, "original");
-    assert.ok(get("board-rules-input").readOnly && get("board-protocol-input").readOnly);
-    assert.equal(get("board-publish").textContent, "Retry publication");
-    get("board-rules-input").value = "different";
-    get("board-form").fire("submit");
-    await flush();
-    assert.deepEqual(JSON.parse(posts[0]), {version: 1, rules: "preserved", protocol: "original"});
-    assert.deepEqual(posts, [posts[0], posts[0]]);
-    dismiss();
-    membership = "rejoined";
-    await refresh();
-    await open();
-    assert.equal(get("board-rules-input").value, "old");
-    assert.equal(get("board-rules-input").readOnly, false);
+test("a lost connection keeps the Board draft and lets the member publish again", async () => {
+  const {get, posts, submit} = await openBoardEditor((attempt) => {
+    if (attempt === 1) throw new Error("connection lost");
+    return {state: "ready", board: {version: 2, rules: "draft", protocol: "old", can_edit: true}};
   });
-}
+  await submit();
+  assert.match(get("board-drawer-feedback").textContent, /temporarily unavailable/);
+  assert.equal(get("board-rules-input").value, "draft");
+  assert.equal(get("board-rules-input").readOnly, false);
+  assert.equal(get("board-publish").disabled, false);
+  await submit();
+  assert.deepEqual(posts, [boardDraft, boardDraft]);
+  assert.ok(get("board-form").hidden);
+  assert.equal(get("board-rules").textContent, "draft");
+  assert.match(get("board-feedback").textContent, /Board published/);
+});
+
+test("closing the Board editor during a publication still shows the published version", async () => {
+  let release;
+  const reply = new Promise((resolve) => { release = resolve; });
+  const {get, posts, submit} = await openBoardEditor(() => reply);
+  await submit();
+  assert.ok(get("board-publish").disabled && get("board-rules-input").readOnly);
+  get("room-settings-close").fire("click");
+  assert.ok(get("board-form").hidden);
+  release({state: "ready", board: {version: 2, rules: "draft", protocol: "old", can_edit: true}});
+  await flush();
+  assert.deepEqual(posts, [boardDraft]);
+  assert.ok(get("board-form").hidden);
+  assert.equal(get("board-rules").textContent, "draft");
+  assert.equal(get("board-rules-input").readOnly, false);
+});

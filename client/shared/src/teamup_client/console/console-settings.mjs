@@ -1,7 +1,5 @@
 const get = id => document.getElementById(id);
 const messages = {
-  not_sent: "Could not connect. Your message was not sent. Retry when the connection returns.",
-  unsupported_capability: "Multiple channels require verified public room support on every channel.",
   unsupported_connection: "This connection type is no longer supported. Remove it to delete its saved record.",
   invalid_configuration: "Check the address, port and required fields.",
   invalid_name: "Enter a unique connection name.",
@@ -11,14 +9,7 @@ const messages = {
   server_unavailable: "The endpoint did not respond as a TeamUp server.",
   file_unavailable: "The file is missing or inaccessible. Use an absolute path.",
   access_denied: "Access denied. Check the account, membership and history permissions.",
-  rate_limited: "The provider is limiting requests. Wait before retrying.",
-  outcome_unknown: "Send outcome unknown. Check the conversation before trying again.",
-  missing_configuration: "Enter the required credentials or configure a CLI profile.",
-  ambiguous_configuration: "Specify only one credential source.",
   secure_storage_unavailable: "Protected credential storage is unavailable.",
-  invalid_agent: "Use 1–32 letters, numbers, underscores or hyphens for your agent label.",
-  history_gap: "The previous message is missing from history. Review the conversation in the provider.",
-  conflict: "This request ID was used for a different message.",
   invalid_request: "Check your input and try again.",
 };
 
@@ -46,19 +37,14 @@ async function request(op, body = {}) {
     result = await response.json();
   } catch {
     if (response?.status === 401 || response?.status === 403) throw new Error("access_denied");
-    throw new Error(op === "send" ? "outcome_unknown" : "unavailable");
+    throw new Error("unavailable");
   }
-  if (!response.ok || result.error) {
-    const error = new Error(result.error || "unavailable");
-    if (/^[CG][A-Za-z0-9]*$/.test(result.channel)) error.channel = result.channel;
-    throw error;
-  }
+  if (!response.ok || result.error) throw new Error(result.error || "unavailable");
   return result;
 }
 
 function report(error) {
-  const reason = messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
-  return error.channel ? error.channel + " - " + reason : reason;
+  return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
 }
 
 export function startSettings() {
