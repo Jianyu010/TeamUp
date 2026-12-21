@@ -23,6 +23,7 @@ from test_account_pilot import login, password_command
 from test_loop import (
     ROOT,
     Developer,
+    private_data_dir,
     process,
     tcp_is_ready,
     tool,
@@ -235,7 +236,7 @@ async def https_exchange(root):
         trusted = ssl.create_default_context(cafile=str(ca_path))
         untrusted = ssl.create_default_context(cafile=str(untrusted_path))
 
-        database = root / "server.db"
+        database = private_data_dir(root) / "server.db"
         usernames = ["https-alice", "https-bob"]
 
         app_port_reservation.close()

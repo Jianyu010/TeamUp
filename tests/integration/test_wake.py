@@ -16,6 +16,7 @@ from test_loop import (
     ROOT,
     Developer,
     available_port,
+    private_data_dir,
     process,
     tcp_is_ready,
     tool,
@@ -214,7 +215,7 @@ async def run_wake(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -433,7 +434,7 @@ def test_static_binding_is_reserved_for_its_claude_session():
             process(
                 "teamup_server.main",
                 "server/src",
-                ["--db", root / "server.db", "--port", port],
+                ["--db", private_data_dir(root) / "server.db", "--port", port],
                 root / "server.log",
                 {
                     "TEAMUP_ENROLLMENT_KEYS": json.dumps(
@@ -499,7 +500,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
         with process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:

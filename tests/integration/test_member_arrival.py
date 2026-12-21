@@ -5,7 +5,15 @@ import json
 import tempfile
 from pathlib import Path
 
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 
 
 def test_offline_arrival_reconnect_and_generation_fence():
@@ -17,7 +25,7 @@ def test_offline_arrival_reconnect_and_generation_fence():
         with process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:

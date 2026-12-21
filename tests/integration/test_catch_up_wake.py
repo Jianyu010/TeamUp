@@ -8,7 +8,15 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 from test_wake import FakeClaudeCode, InstallDeveloper, until
 
 SUFFIX = "Read them with teamup_read_messages using after, then answer only where you are needed."
@@ -34,7 +42,7 @@ async def run_catch_up(root, port):
     with (
         process(
             "teamup_server.main", "server/src",
-            ["--db", root / "server.db", "--port", port], root / "server.log",
+            ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
         alice.daemon(),

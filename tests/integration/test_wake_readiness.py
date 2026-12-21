@@ -8,6 +8,7 @@ from pathlib import Path
 from test_loop import (
     Developer,
     available_port,
+    private_data_dir,
     process,
     seed_accounts,
     tcp_is_ready,
@@ -37,13 +38,13 @@ async def run(root, port):
     leader.harness = harness  # The owner CLI addresses this session.
     # A real account makes the creator the room leader; plain `serve` has no
     # signed-in console, so no console default grants wake either.
-    seed_accounts(root / "server.db", leader)
+    seed_accounts(private_data_dir(root) / "server.db", leader)
 
     with (
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
         ) as server,
         leader.daemon(),

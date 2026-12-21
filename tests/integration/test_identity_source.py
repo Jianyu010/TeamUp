@@ -9,7 +9,15 @@ native modes must fail clearly instead of falling back to standalone.
 import asyncio
 import json
 
-from test_loop import Developer, available_port, process, tcp_is_ready, tool, wait_for
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    tool,
+    wait_for,
+)
 
 INHERITED_CLAUDE_ENV = {
     "CLAUDECODE": "1",
@@ -27,7 +35,7 @@ async def run_with_server(root, scenario):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
