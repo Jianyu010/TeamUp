@@ -1,6 +1,6 @@
 # Windows Server storage privacy
 
-**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](../modules/server-backup.md), [update worker](../modules/server-update-worker.md) and [designated Client](../modules/designated-client.md) contracts remain in force. The Windows policy below awaits review. It is the authoritative policy for
+**Draft for [#492](https://github.com/Jianyu010/TeamUp/issues/492).** Source inventory at [6337dfb383306fe1543505d91c5236568b5f59fa](https://github.com/Jianyu010/TeamUp/tree/6337dfb383306fe1543505d91c5236568b5f59fa). Paths and lines refer to that revision. The [backup](../modules/server-backup.md) and [update worker](../modules/server-update-worker.md) contracts remain in force. The Windows policy below awaits review. It is the authoritative policy for
 #492; [server-backup](../modules/server-backup.md#windows-host-492) summarizes
 how snapshot, restore and migration follow it. The first supported path is a
 solo, non-elevated install owned by the signed-in user. Service-account
@@ -19,7 +19,7 @@ The earlier Windows release trace at f6fd6396 reached scripts/ops/snapshot_sqlit
 
 - server/src/teamup_server/main.py:65–111 passes the database path to Collaboration. client/shared/core/src/teamup_core/collaboration.py:3176 opens SQLite and :9414 creates the private archive directory when needed. SQLite may create files at open or write time. These sites do not establish a Windows owner or DACL for the directory, database or sidecars.
 - server/src/teamup_server/maintenance_notices/__init__.py:60–108,121–138 requires an effective UID, checks ancestry and parent ownership and write permissions, and inspects sidecars and the regular owner-only file. It creates a missing file exclusively with mode 0600 and checks again. Without geteuid this path raises MaintenanceNoticesUnavailable before creation.
-- agent.json belongs to the Client. Under client/shared/src/teamup_client/, _designated.py:21–38,65–116 creates the authority directory and database before writing grants. Lines 147–160 check the directory, profile, pin and database on reopen. _room_runtime.py:20–35,45–51 creates and checks the room directory, locks the endpoint and, if needed, writes a temporary grant, links it into place and removes the temporary name. ipc.py:161–181 reads via private_file and validates grant shape and socket location. _local.py:26–91 checks type and symlinks on Windows without checking owner SID or DACL there. Type failure can follow creation. The designated Client separately requires owner-only provisioning.
+- agent.json belongs to the Client. Under client/shared/src/teamup_client/, _designated.py:21–38,65–116 creates the authority directory and database before writing grants. Lines 147–160 check the directory, profile, pin and database on reopen. _room_runtime.py:20–35,45–51 creates and checks the room directory, locks the endpoint and, if needed, writes a temporary grant, links it into place and removes the temporary name. ipc.py:161–181 reads via private_file and validates grant shape and socket location. _local.py:26–91 checks type and symlinks on Windows without checking owner SID or DACL there. Type failure can follow creation. At this revision the designated Client separately required owner-only provisioning. `_designated.py` and `_room_runtime.py` were removed from `main` together with the archived Slack and Feishu experiment, so those two sites no longer exist.
 
 ### Backup and restore
 
@@ -110,8 +110,6 @@ owns exactly one acquired guard for the Collaboration lifetime and no Windows
 code enters Core. The guard is acquired before the first path resolution or
 SQLite open and is released once, after new opens stop and active connections
 drain. A drain timeout is reported and the guard stays held until process exit.
-Client `_designated.py` and caller-owned fold connections keep their existing
-behavior and are outside this Windows Server claim.
 
 `GuardedStorage` exposes the verified path, identity, `verify()`, and `close()`.
 On Windows it holds the database file open with real read access,

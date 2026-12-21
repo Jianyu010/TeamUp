@@ -16,7 +16,7 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 
 ## 管理连接
 
-登录前后都可以点击控制台右下角的 **Settings**。选择 **Add connection**，填写名称，再选择 **SSH tunnel**、**HTTPS**、**Local HTTP**、**Feishu** 或 **Slack**。SSH 端口用于连接 OpenSSH，TeamUp 服务端口是远程主机上的监听端口。可以浏览选择私钥文件，留空则使用 OpenSSH 的默认配置。远程地址请用 HTTPS，Local HTTP 只接受本机回环地址。使用[外部群聊](external-chat.zh-CN.md)前，请先配置机器人和群组。
+登录前后都可以点击控制台右下角的 **Settings**。选择 **Add connection**，填写名称，再选择 **SSH tunnel**、**HTTPS** 或 **Local HTTP**。SSH 端口用于连接 OpenSSH，TeamUp 服务端口是远程主机上的监听端口。可以浏览选择私钥文件，留空则使用 OpenSSH 的默认配置。远程地址请用 HTTPS，Local HTTP 只接受本机回环地址。早期版本保存的 Slack 或 Feishu 连接会显示为不受支持，只能删除（参见[支持的提供方](../modules/communication.md#supported-providers)）。
 
 **Test connection** 不会切换连接。**Save & connect** 会先验证连接，再用保存的配置重新打开桌面应用。选择 **Original TeamUp profile → Connect** 可返回原配置。已有智能体仍连接原来的 Client。下文命令使用原配置。
 

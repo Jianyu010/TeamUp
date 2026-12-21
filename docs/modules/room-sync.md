@@ -47,19 +47,3 @@ The [guard matrix](../architecture/local-storage-and-sync.md#scheduled-guards) m
 For invite-only rooms ([Focused rooms](focused-rooms.md#invite-only-room-admission-290)), durable `join_room` commands accept optional `invitation_id` and `invitation_token` for the live Server call, strip any raw `invitation_token` before persisting command records or receipts, and never restore a removed membership on retry. Sync and room reads remain scoped to current room membership.
 
 The [experimental core command journal](command-journal.md) records minimized receipts atomically when explicitly configured by a trusted host. No change to the public wire protocol.
-
-## Designated Client routing (#398)
-
-The opt-in single-host authority uses the same member-authenticated room reads,
-board, task and command envelopes as the native Client. The local upstream
-translates the validated requests to public Collaboration methods. The trusted
-caller supplies the member credential out of band. Member identity, revision,
-board, leadership, task transitions, authorization and command receipts remain
-owned by Collaboration. The provider never handles these requests.
-
-The existing durable command path remains the sole receipt owner for synchronized
-writes. The local route applies the same field defaults before submission.
-Invalid inputs fail before mutation. The host refuses to activate a public-only
-authority over private room state. Local room routes reject private creation
-without a secure path and never support visibility changes. The local host
-lacks the administrative recovery and visibility endpoints.
