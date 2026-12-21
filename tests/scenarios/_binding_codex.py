@@ -177,6 +177,7 @@ if args[0] == "queue":
             resume="--resume" in args,
         )
 elif args[0] == "app-server":
+    sys.stdin.reconfigure(encoding="utf-8")
     for line in sys.stdin:
         request = json.loads(line)
         if "id" not in request:
