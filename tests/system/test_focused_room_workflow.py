@@ -183,6 +183,13 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
         assert "board" in notice["text"].lower()
         await tool(owner, "archive_room", room_id=room, error="forbidden")
 
+        edit = {"room_id": room, "rules": "Release rules", "protocol": "Release protocol"}
+        await tool(owner, "publish_board", expected_version=1, **edit, error="forbidden")
+        published = await tool(lead, "publish_board", expected_version=1, **edit)
+        assert published == {**edit, "version": 2, "can_edit": True}
+        for agent in (owner, lead, peer):
+            await acknowledge(agent, room)
+
         # Lease renewal follows the HTTP contract: members only, the leader only,
         # the notice window only, and the published bounds.
         lease = {"room_id": room, "expected_expires_at": child["expires_at"]}

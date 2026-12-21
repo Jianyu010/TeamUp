@@ -108,6 +108,7 @@ The Client owner can use `console_open` with the owner credential to attach the 
 | `teamup_leave_room` | `leave_room` | `room_id`, optional `client_request_id` | `{"room_id":"…"}`. Ends only the current member's room membership. A leader's departure applies the [server ranking](focused-rooms.md#leadership) when no handoff already chose a successor. |
 | `teamup_get_board` | `get_board` | `room_id` | Board |
 | `teamup_ack_board` | `ack_board` | `room_id`, `version` | `{"version":1}` |
+| `teamup_publish_board` | `publish_board` | `room_id`, `rules`, `protocol`, `expected_version` | `{room_id,version,rules,protocol,can_edit:true}` with the new version. Requires acting room leadership. See [Board publication](#board-publication-590). |
 | `teamup_send_message` | `send_message` | `room_id`, `client_message_id`, `text`, optional `mention_member_id` or `mention_member_ids`, and optional `wake_event_id` | Message |
 | `teamup_read_messages` | `read_messages` | `room_id`, optional `after`, `before`, `limit` | `{"messages":[Message]}` |
 | `teamup_search_room` | `search_room` | `room_id`, `q`, optional `after`, `limit` | `{"matches":[Match]}` |
@@ -131,6 +132,17 @@ The Client owner can use `console_open` with the owner credential to attach the 
 See [Client–Server v1](client-server-v1.md) for Member, Room, room summaries, Board, Message, and pagination. See [Direct Messages](direct-messages.md) for DM, DM Message, and the inbox `kinds` parameter. A `mention` Notice contains only `event_id`, `room_id`, `message_id`, and `sender_member_id`. A `dm` Notice has five fields and a type discriminator, `{event_id, kind:"dm", dm_id, message_id, sender_member_id}`. It has no message body. A single request can return both types in ascending `event_id` order.
 
 The changes from [#6](https://github.com/Jianyu010/TeamUp/issues/6) limit `history_policy` to `retained` or `since_joining`. If it is omitted, the Client and MCP leave it unset. `before` is a positive integer and an exclusive upper bound. It follows the polling semantics of `after` and `limit`. `q` is 1–200 characters and cannot consist entirely of whitespace. It maps to `GET /v1/rooms/{room_id}/search` and returns `{"matches":[Match]}`. Room search covers room messages only. See [Conversation history, search, and retention](conversation-history.md) for Match and the expiry metadata `expired_through_message_id` and `history_truncated`. The Client and MCP pass the results and any future expiry metadata through unchanged. MCP returns values as structured tool results. An invalid binding or a session declined by the owner returns `unauthorized`. A protocol error, invalid parameter, or unknown method returns `invalid_request`. An unregistered session gets `not_registered`, a session awaiting owner approval gets `session_pending`, and an unreachable upstream returns `unavailable`. The Client passes Server application error codes through, including 422 `invalid_peer`. Tool failures return the same code and a short reason to the Agent. Static bindings can proactively check notifications with `teamup-client notifications` using the same `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` environment variables. Sessions under an installation use `teamup_notifications` through MCP.
+
+## Board publication (#590)
+
+`teamup_publish_board` lets the acting leader's session publish a Board version through the existing durable [`publish_board` command](room-sync.md), which the Console also uses. The Client provides it. The MCP adapter and its agents are the affected callers. The Server and Console contracts are unchanged.
+
+- **Fields.** All are required. `rules` and `protocol` (1–8,000 characters each, not blank) replace both sections in full. `expected_version` is the version the edit is based on, sent as the command's `version`.
+- **Authorization and refusals.** The Server alone decides, under the [acting authority rules](leadership.md#authority). It returns `forbidden` to a caller that is not the acting leader at the time of the write, and `conflict` for a stale version or leadership epoch. A refusal changes nothing.
+- **Effects.** The version rises by one, and the `board_published` system line tells members to read and acknowledge it. The publisher must acknowledge it too.
+- **Retries.** There is no retry key. While a publication is unresolved, a call with identical arguments [replays the original operation](room-sync.md), so it creates at most one version. Raising `expected_version` after an uncertain result is a new publication.
+- **Compatibility.** A Server that does not advertise `publish_board` yields `unsupported_capability`, with no fallback to `POST /v1/rooms/{room_id}/board`. An older Client answers `invalid_request`.
+- **Guidance.** The text reaches every member, so agents are told to change the Board only when their human asks or the room's protocol allows it.
 
 ## Notifications
 

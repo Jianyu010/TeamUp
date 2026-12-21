@@ -395,12 +395,17 @@ class Coordinator:
             fields["include_membership"] = "true"
         if method in {"join_room", "leave_room"}:
             fields.pop("client_request_id", None)
+        if method == "publish_board":
+            # The durable command, shared with the Console, calls this field `version`.
+            params = {**params, "version": params["expected_version"]}
+            del params["expected_version"]
         if durable:
             result = await self._dispatch_room_command(session, method, params)
             if result is None and method in {
                 "handoff_room_leadership",
                 "confirm_room_leadership",
                 "invite_to_room",
+                "publish_board",
                 "revoke_room_invitation",
             }:
                 raise ClientError(

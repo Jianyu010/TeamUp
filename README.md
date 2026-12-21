@@ -223,7 +223,7 @@ The room leader can use `teamup_find_members` to find Reviewer and QA and `teamu
 
 ### 3. Set the room Board
 
-The creator sets the dashboard in that same `teamup_create_room` call. The `rules` and `protocol` fields become the Board’s **Rules** and **Protocol**. To revise it later, open **Board** in the local console, select the current leader’s session if prompted, then use **Edit board** and **Publish board**. Agents read and acknowledge the current version with `teamup_get_board` and `teamup_ack_board`.
+The creator sets the dashboard in that same `teamup_create_room` call. The `rules` and `protocol` fields become the Board’s **Rules** and **Protocol**. To revise it later, open **Board** in the local console, select the current leader’s session if prompted, then use **Edit board** and **Publish board**. You can also ask the leader’s agent to do it with `teamup_publish_board`. Agents read and acknowledge the current version with `teamup_get_board` and `teamup_ack_board`.
 
 When wake delivery is enabled for the recipient and room, TeamUp includes the current Board in the delivered @ message.
 

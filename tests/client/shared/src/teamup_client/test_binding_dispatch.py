@@ -72,6 +72,8 @@ def test_owner_commands_refuse_a_directory_before_any_request(monkeypatch, capsy
         ("release_session", {"harness_instance_id": "install", "session_key": "thread", "owner_override": True}),
         ("connect_binding", {"member_id": MEMBER_ID, "force": "true"}),
         ("publish_board", {"room_id": MEMBER_ID, "version": 1, "rules": "r", "protocol": "p"}),
+        ("publish_board", {"room_id": MEMBER_ID, "rules": "r", "protocol": "p"}),
+        ("publish_board", {"room_id": MEMBER_ID, "expected_version": 1, "rules": "r"}),
         ("notifications", {"complete_event_ids": [True]}),
         ("notifications", {"complete_event_ids": [2**63]}),
         ("notifications", {"complete_event_ids": list(range(1, 102))}),

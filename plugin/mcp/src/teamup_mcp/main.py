@@ -355,6 +355,22 @@ TOOLS = [
         ROOM | {"version": {"type": "integer", "minimum": 1}},
     ),
     tool(
+        "publish_board",
+        "Publish a new Board version as the room's acting leader. This replaces Rules and "
+        "Protocol in full, so call teamup_get_board first, resend any text you want to keep and "
+        "pass the version you read as expected_version. "
+        "Every member receives this text: change it only when your human asks or the room's "
+        "protocol allows it. On conflict nothing changed; read the Board again before deciding. "
+        "After an uncertain result, retry with exactly the same arguments. Then read and "
+        "acknowledge the new version.",
+        ROOM
+        | {
+            "rules": TEXT,
+            "protocol": TEXT,
+            "expected_version": {"type": "integer", "minimum": 1},
+        },
+    ),
+    tool(
         "send_message",
         "Send a room message. Optionally notify one member with mention_member_id "
         "or up to 16 with mention_member_ids. Preserve the target order on retry.",
@@ -675,6 +691,8 @@ def create_mcp(
             "acts only while both are unavailable; a leader is never replaced for being "
             "away. Only the acting leader (acting_member_id in teamup_list_rooms) may publish "
             "the Board, remove members, archive, invite or extend a lease. "
+            "Change the Board with teamup_publish_board only when your human asks or the "
+            "room's protocol allows it. "
             "Address room decisions to the leader by mention; if the leader is unavailable, "
             "address the acting_member_id. Only the leader hands off leadership or "
             "appoints the deputy with teamup_appoint_room_deputy. On appointment, "
