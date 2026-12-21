@@ -322,14 +322,14 @@ def turn_output(base):
         token = f"turn-{time.time_ns()}"
         stdout_path = directory / f"{token}.out"
         stderr_path = directory / f"{token}.err"
-        with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
-            try:
+        try:
+            with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
                 yield stdout, stderr, stdout_path, stderr_path
-            finally:
-                with suppress(OSError):
-                    stdout_path.unlink()
-                with suppress(OSError):
-                    stderr_path.unlink()
+        finally:
+            with suppress(OSError):
+                stdout_path.unlink()
+            with suppress(OSError):
+                stderr_path.unlink()
     else:
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             yield stdout, stderr, None, None
