@@ -138,12 +138,11 @@ export function startSettings() {
     add.setAttribute("aria-pressed", String(!profile));
     get("profile-title").textContent = profile?.name ?? "Add connection";
     const active = profile && profile.id === data.active;
-    // An unsupported record only offers removal. Handle it before the
+    // An unsupported record offers removal only. Handle it before the
     // empty provider list and type lookup, so removal also works when no
     // connection types are offered at all.
     if (profile && unsupported(profile)) {
       get("profile-help").textContent = messages.unsupported_connection;
-      if (!active) actions.append(switchButton(profile));
       actions.append(removeButton(profile));
       return;
     }

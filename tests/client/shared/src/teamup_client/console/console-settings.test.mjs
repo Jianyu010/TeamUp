@@ -19,7 +19,7 @@ function element(tag, text, className) {
     addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); },
     fire(type) { for (const handler of this.listeners[type] ?? []) handler(); },
     add(option) { (this.options ??= []).push(option); },
-    querySelector() { return null; },
+    querySelector(selector) { return this.children.find(child => child.tag === selector) ?? null; },
     removeAttribute() {},
   };
   for (const prop of ["onclick", "onsubmit", "oncancel", "onclose"]) {
@@ -48,6 +48,7 @@ function documentFixture(listResponse) {
   const requests = [];
   globalThis.document = {getElementById: id => nodes.get(id), createElement: tag => element(tag)};
   globalThis.window = {confirm: () => true};
+  globalThis.Option = class { constructor(label, value) { this.label = label; this.value = value; } };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (path, options) => {
     requests.push({path, body: options?.body ? JSON.parse(options.body) : null});
@@ -56,6 +57,7 @@ function documentFixture(listResponse) {
   return {nodes, requests, form, async restore() {
     delete globalThis.document;
     delete globalThis.window;
+    delete globalThis.Option;
     globalThis.fetch = realFetch;
   }};
 }
@@ -84,11 +86,11 @@ test("an unsupported record is listed with removal only, even with no connection
     const actions = fx.nodes.get("profile-actions");
     assert.equal(fx.nodes.get("profile-help").textContent,
       "This connection type is no longer supported. Remove it to delete its saved record.");
-    assert.equal(actions.children.length, 2);
-    assert.equal(actions.children[0].textContent, "Connect");
-    assert.equal(actions.children[1].textContent, "Remove");
+    // Removal is the only action offered for an unsupported record.
+    assert.equal(actions.children.length, 1);
+    assert.equal(actions.children[0].textContent, "Remove");
     assert.equal(fx.nodes.get("profile-title").textContent, "Old chat");
-    actions.children[1].fire("click");
+    actions.children[0].fire("click");
     await flush();
     state.removed = true;
     await flush();
@@ -117,22 +119,24 @@ test("cancelling removal sends no request and keeps the record", async () => {
     await flush();
     globalThis.window.confirm = () => false;
     fx.nodes.get("profile-list").children[1].fire("click");
-    fx.nodes.get("profile-actions").children[1].fire("click");
+    fx.nodes.get("profile-actions").children[0].fire("click");
     await flush();
     assert.equal(fx.requests.filter(r => r.body?.op === "remove").length, 0);
     assert.equal(fx.requests.filter(r => r.body?.op === "list").length, 1);
     assert.equal(fx.nodes.get("profile-help").textContent,
       "This connection type is no longer supported. Remove it to delete its saved record.");
-    assert.equal(fx.nodes.get("profile-actions").children[1].textContent, "Remove");
+    assert.equal(fx.nodes.get("profile-actions").children[0].textContent, "Remove");
   } finally {
     await fx.restore();
   }
 });
 
-test("refused select and test requests surface the unsupported message", async () => {
+test("a refused select reloads the dialog into the unsupported view", async () => {
+  const native = {id: "native-record", name: "Native", provider: "ssh", mode: "native",
+    fields: {}, remembered: false};
   const fx = documentFixture({providers: [{id: "ssh", mode: "native", label: "SSH",
       fields: [], help: ""}],
-    profiles: [ORIGINAL, CHAT_RECORD], active: "default", actions: []});
+    profiles: [ORIGINAL, native], active: "default", actions: []});
   const {startSettings} = await import(
     "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
   const status = fx.nodes.get("profile-status");
@@ -142,14 +146,16 @@ test("refused select and test requests surface the unsupported message", async (
     await flush();
     fx.nodes.get("profile-list").children[1].fire("click");
     const actions = fx.nodes.get("profile-actions");
-    assert.equal(actions.children.length, 2);
-    assert.equal(actions.children[1].textContent, "Remove");
-    // Selecting the unsupported record is refused by the backend and the
-    // dialog reloads into the unsupported presentation instead of opening it.
+    assert.equal(actions.children[0].textContent, "Connect");
+    // The record became unsupported between the list and the request: the
+    // refusal reloads the dialog instead of opening the connection.
     const refused = Response.json({error: "unsupported_connection"});
     const realFetch = globalThis.fetch;
     globalThis.fetch = async (path, options) => {
-      if (options?.body && JSON.parse(options.body).op === "select") return refused;
+      const body = options?.body ? JSON.parse(options.body) : null;
+      if (body?.op === "select") return refused;
+      if (body?.op === "list") return Response.json({providers: [],
+        profiles: [ORIGINAL, {...native, mode: "chat"}], active: "default", actions: []});
       return realFetch(path, options);
     };
     actions.children[0].fire("click");
@@ -157,6 +163,10 @@ test("refused select and test requests surface the unsupported message", async (
     await flush();
     assert.equal(status.textContent, "This connection type is no longer supported. Remove it to delete its saved record.");
     assert.equal(status.dataset.error, "true");
+    // The reloaded dialog shows the record as unsupported with removal only.
+    fx.nodes.get("profile-list").children[1].fire("click");
+    assert.equal(fx.nodes.get("profile-actions").children.length, 1);
+    assert.equal(fx.nodes.get("profile-actions").children[0].textContent, "Remove");
   } finally {
     await fx.restore();
   }
