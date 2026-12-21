@@ -2,6 +2,7 @@
 
 import json
 import socketserver
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -81,7 +82,9 @@ def update_server(tmp_path, monkeypatch, request):
 
     # Use a short absolute path on platforms with a 104-byte Unix socket limit.
     with (
-        TemporaryDirectory(dir="/tmp", prefix="teamup-") as folder,
+        TemporaryDirectory(
+            dir=None if sys.platform == "win32" else "/tmp", prefix="teamup-"
+        ) as folder,
         socketserver.UnixStreamServer(
             str(Path(folder) / "runner.sock"), Handler
         ) as service,
