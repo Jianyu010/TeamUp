@@ -583,6 +583,24 @@ function labelText(labels) {
   return keys.map((key) => `${key}=${labels[key]}`).join(", ");
 }
 
+function isWindows(row) {
+  return Boolean(row) && row.platform === "windows";
+}
+
+// Identity of a scenario or metric: platform and ID (a missing platform means Linux).
+function scenarioKey(scenario) {
+  return `${isWindows(scenario) ? "windows" : "linux"}:${scenario.id}`;
+}
+
+function scenarioName(scenario) {
+  return isWindows(scenario) ? `${scenario.id} (Windows)` : scenario.id;
+}
+
+function seriesKey(metric) {
+  const key = labelText(metric.labels);
+  return isWindows(metric) ? `${key} · windows` : key;
+}
+
 function metricCopy(name) {
   if (Object.hasOwn(METRIC_COPY, name)) {
     return METRIC_COPY[name];
@@ -635,7 +653,7 @@ function renderMetricCharts(runs, stat, charts) {
       if (!entry.unit && metric.unit) {
         entry.unit = metric.unit;
       }
-      const key = labelText(metric.labels);
+      const key = seriesKey(metric);
       if (!entry.series.has(key)) {
         entry.series.set(key, new Map());
       }
@@ -749,7 +767,7 @@ function renderLatestScenarios(run) {
 
   for (const scenario of scenarios) {
     const tr = document.createElement("tr");
-    tr.append(create("td", null, scenario.id || "—"));
+    tr.append(create("td", null, scenario.id ? scenarioName(scenario) : "—"));
     tr.append(create("td", null, scenario.title || "—"));
     const statusCell = document.createElement("td");
     statusCell.append(statusBadge(scenario.status));
@@ -835,10 +853,12 @@ function renderStatusGrid(runs) {
   empty.hidden = true;
 
   const ids = [];
+  const names = new Map();
   for (const run of columns.slice().reverse()) {
     for (const scenario of run.scenarios) {
-      if (scenario && scenario.id && !ids.includes(scenario.id)) {
-        ids.push(scenario.id);
+      if (scenario && scenario.id && !names.has(scenarioKey(scenario))) {
+        ids.push(scenarioKey(scenario));
+        names.set(scenarioKey(scenario), scenarioName(scenario));
       }
     }
   }
@@ -854,7 +874,7 @@ function renderStatusGrid(runs) {
     const map = new Map();
     for (const scenario of run.scenarios || []) {
       if (scenario && scenario.id) {
-        map.set(scenario.id, scenario.status);
+        map.set(scenarioKey(scenario), scenario.status);
       }
     }
     return map;
@@ -864,7 +884,7 @@ function renderStatusGrid(runs) {
     const tr = document.createElement("tr");
     const rowHeader = document.createElement("th");
     rowHeader.scope = "row";
-    rowHeader.textContent = id;
+    rowHeader.textContent = names.get(id);
     tr.append(rowHeader);
 
     for (const lookup of lookups) {
@@ -969,9 +989,9 @@ function renderFlaky(nightly, weekly) {
         if (!scenario || !scenario.id) {
           continue;
         }
-        const key = `${suite}:${scenario.id}`;
+        const key = `${suite}:${scenarioKey(scenario)}`;
         const entry = stats.get(key) || {
-          id: scenario.id,
+          id: scenarioName(scenario),
           title: scenario.title || "",
           suite,
           passed: 0,
