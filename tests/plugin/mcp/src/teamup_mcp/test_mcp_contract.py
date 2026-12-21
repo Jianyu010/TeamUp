@@ -7,6 +7,7 @@ from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from teamup_client._local import listen
 
 from tests._source import MCP_PYTHONPATH
 
@@ -103,8 +104,6 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
             writer.close()
             await writer.wait_closed()
 
-        server = await asyncio.start_unix_server(serve, socket_path)
-        socket_path.chmod(0o600)
         params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "teamup_mcp.main"],
@@ -115,7 +114,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
             },
         )
         async with (
-            server,
+            listen(socket_path, serve),
             stdio_client(params) as (reads, writes),
             ClientSession(reads, writes) as session,
         ):
