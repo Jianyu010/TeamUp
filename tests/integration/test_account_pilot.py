@@ -2,7 +2,6 @@ import asyncio
 import errno
 import json
 import os
-import pty
 import re
 import secrets
 import select
@@ -29,6 +28,17 @@ from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
 
 
 def password_command(args, password, prompts=1, env=None):
+    """Answer the CLI's password prompts without exposing the password in argv."""
+    if sys.platform == "win32":
+        # Windows has no PTY; the scenario harness stands in a scripted terminal.
+        from tests.scenarios._stack import run_with_tty
+
+        status, output = run_with_tty(args, [password] * prompts, env=env)
+        assert password not in output, "Password appeared in CLI output"
+        assert status == 0, output
+        return output
+    import pty
+
     master, slave = pty.openpty()
     child = subprocess.Popen(
         args,
