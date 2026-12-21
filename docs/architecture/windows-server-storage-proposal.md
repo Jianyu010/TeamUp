@@ -102,3 +102,104 @@ Withdraw discovery before closing on shutdown. A foreign process may reserve a g
 | Release evidence | Run both Native migration nodes and the full release matrix at the implementation SHA. Retain failures and skips. Record Windows build, Python, storage type, account model and redacted outcomes independently of startup evidence. |
 
 Terminology follows Microsoft's [security descriptors](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptors), [null and empty DACLs](https://learn.microsoft.com/en-us/windows/win32/secauthz/null-dacls-and-empty-dacls), [inherited ACEs](https://learn.microsoft.com/en-us/windows/win32/secauthz/automatic-propagation-of-inheritable-aces), [handle queries](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo) and [reparse points](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points). See also [Python fcntl](https://docs.python.org/3/library/fcntl.html).
+
+## Database-lifetime guard (#492 implementation)
+
+The Server supplies a platform-neutral guard factory to `Collaboration`; Core
+owns exactly one acquired guard for the Collaboration lifetime and no Windows
+code enters Core. The guard is acquired before the first path resolution or
+SQLite open and is released once, after new opens stop and active connections
+drain. A drain timeout is reported and the guard stays held until process exit.
+Client `_designated.py` and caller-owned fold connections keep their existing
+behavior and are outside this Windows Server claim.
+
+`GuardedStorage` exposes the verified path, identity, `verify()`, and `close()`.
+On Windows it holds the database file open with real read access,
+`FILE_SHARE_READ|FILE_SHARE_WRITE` and no `FILE_SHARE_DELETE`, so rename,
+delete and replacement fail while the guard lives. Acquisition validates the
+original path components before resolving, rejects reparse points and unsafe
+ancestors, verifies owner, rights, inheritance, single link and file identity,
+and covers zero-connection gaps.
+
+Checks run before every SQLite open, before the first statement, before a write
+begins and immediately before COMMIT inside the rollback scope. A failure rolls
+back; no check after COMMIT may turn a committed write into an error. Sidecars
+are verified before open, and a newly created sidecar must inherit the private
+parent. A sidecar that vanishes or is delete-pending is treated as absent. On a
+volume without POSIX delete semantics, a delete-pending sidecar can still exist
+under its name and make the open fail with access denied; that path fails
+storage closed. This fail-closed behavior is an accepted NTFS assumption, not a
+recovery guarantee.
+
+For Windows solo setup, `serve` and `accounts create` may initialize a missing
+database only under a verified private root. Other account commands,
+`rotate-sync-generation` and `reconcile-restore` require an initialized TeamUp
+database. A missing prior deployment is never silently initialized. A
+one-use first-setup marker is written only by `provision` on a fresh root;
+provision never re-arms an existing root. `provision --for-migration` creates
+a fresh root without a marker for an explicit migration. Before creating a
+missing database, `serve` and `accounts create` consume the marker exclusively
+and durably; a missing database with no marker is refused. Only new empty
+database creation requires a marker; restore and migration may populate a
+marker-free root. If a marker exists, restore and migration consume it durably
+before populating, or refuse. A leftover marker is consumed before opening an
+existing database; if consumption cannot be confirmed, refuse. Tests:
+simultaneous first starts, consumption failure, copy then loss before first
+start, provision/copy/start/stop/remove/restart, and restore into marker and
+marker-free roots.
+
+An existing empty or incomplete file is refused and preserved for inspection,
+with recovery documented to a fresh path. A zero-length existing main is
+refused before any SQLite open, whether or not a WAL exists. An existing
+nonempty database is inspected through SQLite in guarded `mode=ro` before any
+writable open; `immutable=1` is never used. A busy or locked inspection is
+`private_path_database_busy`; another SQLite inspection failure (failed open,
+I/O or corruption error) is `private_path_database_unreadable`; a readable
+database whose schema is not a recognized TeamUp schema is
+`private_path_database_uninitialized`. No recognized schema plus a
+nonempty WAL yields `database_uninitialized_with_wal`, and both files stay
+together. A visible schema with a damaged WAL is a known startup limitation
+tracked in #554, not a guarantee of detection. Byte comparisons are
+refusal-test evidence, not a recovery mechanism. Older supported schema
+versions count as initialized and still upgrade; fold databases are refused.
+
+The offline migration checker requires a cleanly stopped database with all
+writers stopped through the copy. It refuses a missing or zero-length main
+before any SQLite open. A nonempty WAL or any rollback journal stops the
+migration in v1 even if a disposable copy recovers; the checker returns an
+explicit inconclusive result (exit 2). In that uncertain state it never opens
+the originals. A 0-byte `-wal` and a `-shm` left by a clean
+read-only check may remain in place; they are neither copied nor deleted. The
+checker never reports safe from uncertain sidecar state and never deletes a
+sidecar. Seeing a schema alone cannot prove the absence of archive paths, so
+it covers an archive path that is only in a valid WAL and the damaged-WAL case
+with an archive record.
+
+Publication holds the verified destination parent throughout. The staged
+identity is recorded before the SQLite guard is released and compared after
+reacquisition; the reacquired handle revalidates and performs the
+non-replacing rename. Cleanup removes only verified staging objects. A
+pre-publication failure leaves no partial destination; after the rename, an
+unconfirmed destination is retained and automatic retry is prohibited. When
+publication succeeded but staging cleanup then failed, keep exit 0, print no
+success text on stdout, and print one path-free stderr warning that private
+staging was retained; an unconfirmed publication stays exit 4 and prints the
+same warning. A pre-publication failure keeps its original error. Stable
+exit results: `published_unconfirmed` is exit 4 and is propagated unchanged by
+restore; `shutdown_drain_timeout` is exit 5. For exit 4, inspect the
+destination and do not retry automatically; for exit 5, stop writers and
+retain protection until process exit. The source read and the separate
+maintenance-notice store use their own guards. POSIX remains unchanged.
+
+Tests: exclusive creation and reuse; handle transition; post-rename failure;
+parent-directory change; simultaneous Server and `accounts` access;
+snapshot/restore to fresh destinations; sidecar creation, cleanup and recovery;
+pre-commit crash with refusal and byte preservation, distinguished from a
+permission change immediately before COMMIT that must roll back; shutdown
+during a transaction; staging replacement; check then copy then start with an
+empty WAL and SHM left in place; crash after the first schema commit but
+before checkpoint; empty
+main plus unrecoverable WAL; archive path only in a valid WAL; marker
+consumption and missing-database restart; refusal before mutation when
+stability is unavailable. Record the filesystem, Windows build, Python and the
+owner-only threat model.

@@ -651,6 +651,29 @@ def test_dm_mcp_exchange_notices_and_recovery():
         asyncio.run(run())
 
 
+def provision_private_root(path):
+    """Create an owner-only Windows storage root with the published CLI."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "teamup_server.main",
+            "provision",
+            "--path",
+            str(path),
+        ],
+        cwd=ROOT,
+        check=False,
+        env=minimal_env({"PYTHONPATH": SERVER_PYTHONPATH}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"provision failed: {result.stderr[-500:]}")
+    return Path(path)
+
+
 def seed_accounts(db_path, *developers):
     """Create real human accounts for integration test developers and save account_token."""
     from teamup_server.collaboration import Collaboration

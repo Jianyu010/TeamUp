@@ -13,7 +13,11 @@ This section states only how backup, restore and migration fit that policy.
 - **Solo install first.** A single user runs Server and Client on their own PC.
   The signed-in user owns a fresh private directory. Use the proposal's
   `provision` and `verify` operations as the setup path; they ship in the same
-  release as the Windows startup refusal, never after it. Run them unelevated.
+  release as the Windows startup refusal, never after it. Run them unelevated:
+  `teamup-server provision --path C:\ProgramData\TeamUp` once on a fresh
+  directory, then `teamup-server verify --path C:\ProgramData\TeamUp`.
+  Standalone Windows operators install the `teamup_server` package alongside
+  the ops scripts; the POSIX receiver does not need it.
   Do not run elevated: new files can then be owned by `Administrators` and
   refused. Service-account provisioning is deferred until an elevated
   second-account test exists and is not documented as supported here.
@@ -32,22 +36,60 @@ This section states only how backup, restore and migration fit that policy.
   the directory, database, sidecars, maintenance-notice store and private
   archive before opening SQLite. A refusal uses
   a stable error category and never prints a raw path.
-- **Existing deployment.** Stop the Server cleanly, confirm no sidecars
-  remain, and copy the database and the maintenance-notice database as the
-  owning account into a new private directory. Verify the copy, then start
-  there. Deployments with any recorded `artifact_path` cannot migrate yet, even if
-  `private_archive_dir` is no longer configured: the database stores each archive's full path in `artifact_path`, so a
-  database-only copy leaves the archives in the old location and moving them
-  breaks those paths. Affected operators stay on the current release until
-  migration is supported and check for recorded paths before installing the
-  new version. Refuse such a migration with a clear category and leave
-  the original intact. Keep the original until the new copy serves, then
-  delete or secure the old copy because it is still readable private data.
+- **Existing deployment.** This is a migration, not first setup. The order is:
+  stop the old Server and all writers; run the standalone checker against the
+  stopped main database; on success install the new release without starting
+  it; run `teamup-server provision --path C:\ProgramData\TeamUp
+  --for-migration`; recheck each source and copy only the database files;
+  verify the copies; start the new Server. A synthetic notice readability
+  check belongs in acceptance, not in production data. Copy only
+  `scripts/ops/check_windows_migration.py` from the target release's tagged
+  source and run it with the current release still installed; it uses only the
+  Python standard library. Exit 2 (inconclusive) or 3 (blocked) stops the
+  migration, as do a nonempty WAL or any rollback journal, even if a disposable
+  copy recovers. A 0-byte `-wal` and a `-shm` (which need not be empty) left by
+  the checker stay in place and are not copied or deleted. Run the checker only
+  against the main database. For `<db>.maintenance-notices.sqlite3`, skip only
+  when it is absent with no sidecars; stop on orphan sidecars, a zero-length or
+  unreadable file, any rollback journal, a nonempty WAL or any uncertain state.
+  The fresh root has no first-setup marker. Copy the database and the
+  maintenance-notice database as the owning account, rechecking the actual
+  file and its own sidecars before each copy. Restore and migration may
+  populate this marker-free root;
+  if a marker exists, consume it durably first or refuse. Deployments with any
+  recorded `artifact_path` cannot migrate yet, even if `private_archive_dir`
+  is no longer configured: the database stores each archive's full path in
+  `artifact_path`, so a database-only copy leaves the archives in the old
+  location and moving them breaks those paths. Affected operators stay on the
+  current release until migration is supported and check for recorded paths
+  before installing the new version. Refuse such a migration with a clear
+  category and leave the original intact. Keep the original until the new copy
+  serves, then delete or secure the old copy because it is still readable
+  private data.
+- **Before installing the Windows release.** With the current release still
+  installed, run `python scripts/ops/check_windows_migration.py --db PATH`.
+  It opens the database read-only, prints no paths, and returns `status: ok`
+  or `status: migration_blocked` with a count of recorded archive paths.
+  Exit 2 is inconclusive: stop. Exit 3 is blocked: stay on the current release.
+  These two belong to the checker. Exit 4 is `published_unconfirmed` from
+  snapshot/restore: inspect the destination, never retry automatically. Exit 5
+  is `shutdown_drain_timeout` from serve: stop new writers, wait for confirmed
+  process exit before copying, restoring or restarting. Put these in the
+  release notes.
+
 - **Publication.** Stage a private temporary file in the destination
-  directory, verify it, then publish with a same-volume `os.rename` (never
-  `os.replace`). An existing name, including a reparse point, is a conflict.
-  A failed check or capture leaves the originals intact and no partial
-  destination.
+  directory, verify it, then publish with a verified-handle, same-volume
+  rename that never replaces an existing name. An existing name, including a
+  reparse point, is a conflict. Recheck identity after reacquisition; if the
+  destination cannot be re-verified, report `published_unconfirmed` (exit 4)
+  and do not retry automatically. A pre-publication failure leaves the
+  originals intact and no partial destination; after a rename, retain the
+  destination for inspection. If the database was published but staging
+  cleanup then fails, keep exit 0 and print no success text on stdout; print
+  one path-free stderr warning that private staging was retained. If
+  publication was unconfirmed, keep exit 4 and print the same warning. A
+  pre-publication failure keeps its original error. A clean check can leave a
+  zero-byte `-wal` and a nonempty `-shm`; leave both in place.
 - **Scope.** Snapshot, restore and the Native migration cell use the shared
   check. POSIX directory FDs and `os.link` stay POSIX-only; Windows uses the
   publish path above. The Linux receiver, scheduled off-host backups and the
@@ -56,10 +98,9 @@ This section states only how backup, restore and migration fit that policy.
 ### Compatibility change: Windows startup refusal
 
 Refusing to start is new on Windows; POSIX startup behavior is unchanged. For
-an existing Windows deployment with a permissive directory, stop the old
-Server, install the new release, run `provision`, copy and `verify` as in the
-existing-deployment steps, then start the new Server. Starting the new Server
-against the old directory will be refused.
+an existing Windows deployment with a permissive directory, follow the
+existing-deployment steps above in order. Starting the new Server against the
+old directory will be refused.
 
 **Tests.** A solo owner-only directory starts and serves a loopback request.
 Owner mismatch, `SYSTEM`, `Administrators`, inherited or inherit-only grants,
@@ -83,7 +124,7 @@ python3 scripts/ops/snapshot_sqlite.py \
   "$HOME/teamup-backup-staging/teamup-20261126T081500Z.sqlite3"
 ```
 
-Use a new destination path for each run. The command captures committed writes even when they still reside in the WAL. The live database keeps its journal mode. The command creates a standalone destination with mode `0600`. Success means SQLite's integrity and foreign-key checks passed and the destination was published. An existing destination or SQLite sidecar is an error and stays intact. If capture or validation fails, the command returns a nonzero exit code and publishes no snapshot. Take another snapshot at a fresh path if a run fails.
+Use a new destination path for each run. The command captures committed writes even when they still reside in the WAL. The live database keeps its journal mode. The command creates a standalone destination with mode `0600`. Success means SQLite's integrity and foreign-key checks passed and the destination was published. An existing destination or SQLite sidecar is an error and stays intact. If capture or validation fails before publication, the command returns a nonzero exit code and publishes no snapshot. If publication succeeded but the destination cannot be re-verified, it reports published-but-unconfirmed, retains the destination, and forbids automatic retry; inspect it before choosing a fresh path.
 
 Treat the snapshot as production data. It includes private conversations and authentication records. Restrict access to recovery operators. Transfer snapshots only over the authenticated SSH connection to the backup host.
 

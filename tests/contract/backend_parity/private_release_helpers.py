@@ -20,6 +20,7 @@ from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
     Developer,
     available_port,
+    provision_private_root,
     seed_accounts,
     tool,
     wait_for,
@@ -80,8 +81,13 @@ def installation(*names):
         root = Path(directory)
         port = available_port()
         peers = [Developer(root, name, port) for name in names]
-        seed_accounts(root / "server.db", *peers)
-        with Authority(root, port).running() as authority:
+        storage = (
+            provision_private_root(root / "data")
+            if sys.platform == "win32"
+            else root
+        )
+        seed_accounts(storage / "server.db", *peers)
+        with Authority(storage, port).running() as authority:
             yield authority, peers
 
 

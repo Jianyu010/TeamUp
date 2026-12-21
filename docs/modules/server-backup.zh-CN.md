@@ -12,7 +12,10 @@
 
 - **先支持单人安装。** 单个用户在自己的电脑上同时运行 Server 和 Client。
   由登录用户拥有一个全新的私有目录。使用提案中的 `provision` 和 `verify` 操作作为设置路径；
-  它们与 Windows 启动拒绝在同一版本发布，绝不晚于后者。以非提升权限运行。
+  它们与 Windows 启动拒绝在同一版本发布，绝不晚于后者。以非提升权限运行：
+  在全新目录上执行一次 `teamup-server provision --path C:\ProgramData\TeamUp`，
+  然后运行 `teamup-server verify --path C:\ProgramData\TeamUp`。Windows 上的独立运维人员
+  需同时安装 `teamup_server` 包；POSIX receiver 不需要。
   不要以提升权限运行：新文件可能归 `Administrators` 所有而被拒绝。服务账户配置在具备
   “提升权限 + 第二账户”实测证据前暂缓，本文不将其列为受支持路径。
 - **仅所有者可访问。** 只允许所有者 SID 访问；拒绝 `SYSTEM`、`Administrators`、
@@ -25,13 +28,30 @@
 - **所有打开数据库的命令。** `teamup-server`、`accounts`、`rotate-sync-generation`、`reconcile-restore` 和
   `maintenance-notice` 在打开 SQLite 前验证目录、数据库、sidecar、维护通知存储和私有归档。拒绝时使用稳定
   错误类别，不打印原始路径。
-- **已有部署。** 干净停止 Server，确认没有残留 sidecar，以拥有者账户把数据库和维护通知数据库
-  复制到新的私有目录，验证后再从新目录启动。只要数据库记录过任何 `artifact_path` 就暂不能迁移，即使现在已不再配置
-  `private_archive_dir`：数据库在 `artifact_path` 中保存每个归档的完整路径，只复制数据库会把归档
-  留在旧位置，移动归档又会破坏这些路径。此类迁移必须以明确的错误类别拒绝，并保留原文件；受影响的运维人员应在迁移获得支持前继续使用当前版本，并在安装新版本前检查是否存在已记录的路径。新副本可用前保留原文件，之后删除
-  或安全保护旧副本，因为它仍是可读的私有数据。
-- **发布。** 在目标目录内暂存私有临时文件，验证后用同卷 `os.rename`（绝不用 `os.replace`）发布。
-  已存在的名称（包括重解析点）视为冲突。检查或捕获失败时保留原文件，不留下部分目标。
+- **已有部署。** 这是迁移，不是首次安装。顺序为：停止旧 Server 和所有写入方 → 用当前版本运行独立检查器
+  （只从目标 release 的 tagged source 复制 `scripts/ops/check_windows_migration.py`，仅用标准库）→ 成功后安装新版本但不要启动
+  → 运行 `provision --for-migration` → 逐源复查并只复制数据库文件 → 验证副本 → 启动新 Server。合成通知可读性检查属于验收，不写入生产数据。
+  exit 2（不确定）或 exit 3（被阻止）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal` 和 `-shm`（SHM 不一定为空）原地保留，不复制也不删除。检查器只针对主数据库运行；
+  对 `<db>.maintenance-notices.sqlite3`，仅当文件不存在且无 sidecar 时跳过；出现孤立 sidecar、0 字节或不可读文件、
+  任何 rollback journal、非空 WAL 或不确定状态即停止。用
+  `teamup-server provision --path C:\ProgramData\TeamUp --for-migration` 创建无首次安装 marker 的新根。
+  以拥有者账户复制数据库和维护通知数据库，每次复制前检查实际文件及其 sidecar，只复制数据库文件，
+  验证两份副本；合成通知可读性在验收中验证，不写入生产数据。再从新目录启动。restore 和迁移
+  可以填充无 marker 的根；若存在 marker，必须先持久消费，否则拒绝。只要数据库记录过任何
+  `artifact_path` 就暂不能迁移，即使现在已不再配置 `private_archive_dir`：数据库在 `artifact_path`
+  中保存每个归档的完整路径，只复制数据库会把归档留在旧位置，移动归档又会破坏这些路径。此类迁移必须以明确的
+  错误类别拒绝，并保留原文件；受影响的运维人员应在迁移获得支持前继续使用当前版本，并在安装新版本前检查是否存在
+  已记录的路径。新副本可用前保留原文件，之后删除或安全保护旧副本，因为它仍是可读的私有数据。
+- **安装 Windows 新版本之前。** 在仍使用当前版本时运行
+  `python scripts/ops/check_windows_migration.py --db PATH`。它只读打开数据库，不打印路径，
+  返回 `status: ok` 或带已记录归档路径数量的 `status: migration_blocked`。exit 2 表示不确定，停止；exit 3 表示被阻止，继续使用当前版本；exit 4 为 snapshot/restore 的 `published_unconfirmed`，检查目标且不得自动重试；
+exit 5 为 serve 的 `shutdown_drain_timeout`，停止新写入并确认进程退出后再复制、恢复或重启。请把该检查写入 release notes。
+
+- **发布。** 在目标目录内暂存私有临时文件，验证后用经过验证句柄的同卷 rename 发布，绝不替换已存在的名称。
+  已存在的名称（包括重解析点）视为冲突。重新获取后再次校验身份；若目标无法重新验证，报告“已发布但未确认”。
+  发布前检查或捕获失败时保留原文件，不留下部分目标；rename 之后保留目标以便检查。如果数据库已发布但随后清理暂存失败，
+  保持 exit 0，stdout 不打印成功文本，只在 stderr 打印一条不含路径的警告，说明私有暂存被保留。若发布未确认，
+  保持 exit 4 并打印同一警告。发布前失败保留原始错误。
 - **范围。** 快照、恢复和 Native migration 单元使用同一检查。POSIX 的目录 FD 与 `os.link`
   仅保留在 POSIX；Windows 使用上述发布路径。Linux receiver、定时异地备份和更新服务在 v1
   仍仅支持 POSIX。
@@ -39,8 +59,7 @@
 ### 兼容性变化：Windows 启动拒绝
 
 拒绝启动是 Windows 上新增的行为；POSIX 启动行为不变。已有 Windows 部署若目录权限过宽，
-应先停止旧 Server、安装新版本、运行 `provision`，按“已有部署”步骤复制并 `verify`，然后启动
-新 Server；直接用旧目录启动新 Server 会被拒绝。
+请按上面的“已有部署”步骤顺序执行。直接用旧目录启动新 Server 会被拒绝。
 
 **测试。** 仅所有者可访问的单人目录可启动并响应一次 loopback 请求。所有者不匹配、`SYSTEM`、
 `Administrators`、继承或仅继承授权、重解析点、额外硬链接和不安全 sidecar 均被拒绝。发布出的文件
@@ -60,7 +79,7 @@ python3 scripts/ops/snapshot_sqlite.py \
   "$HOME/teamup-backup-staging/teamup-20261126T081500Z.sqlite3"
 ```
 
-每次运行都使用新的目标路径。快照包含已提交的写入，包括仍位于 WAL（预写日志）中的写入。在线数据库保持原有日志模式。命令生成一个权限为 `0600` 的独立 SQLite 文件，完整性和外键检查通过后才发布快照。如果目标文件或关联的 SQLite 辅助文件已经存在，命令报错并保留原文件。获取或验证失败时，命令以非零状态退出，目标路径上不会发布快照。重试时使用新的路径。
+每次运行都使用新的目标路径。快照包含已提交的写入，包括仍位于 WAL（预写日志）中的写入。在线数据库保持原有日志模式。命令生成一个权限为 `0600` 的独立 SQLite 文件，完整性和外键检查通过后才发布快照。如果目标文件或关联的 SQLite 辅助文件已经存在，命令报错并保留原文件。发布前捕获或验证失败时，命令以非零状态退出，目标路径上不会发布快照。若已发布但目标无法重新验证，命令报告“已发布但未确认”，保留目标并禁止自动重试；检查后再选择新的路径。
 
 按生产数据管理快照。快照包含私聊和认证记录，只允许负责恢复的运维人员访问，并且只能通过已认证的 SSH 连接传输到备份主机。
 

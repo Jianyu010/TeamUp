@@ -10,6 +10,7 @@ from tests.integration.test_loop import (
     Developer,
     available_port,
     process,
+    provision_private_root,
     seed_accounts,
     tcp_is_ready,
     tool,
@@ -47,7 +48,12 @@ async def native_room(provider, count, *, successor=False):
         users = ("alice", "bob", "carol", "dan")[:count]
         developers = [Developer(root, user, port) for user in users]
         harness = Harness(developers[1]) if successor else None
-        db = root / "server.db"
+        storage = (
+            provision_private_root(root / "data")
+            if sys.platform == "win32"
+            else root
+        )
+        db = storage / "server.db"
         accounts = seed_accounts(db, *developers)
         async with AsyncExitStack() as stack:
             service = process(
