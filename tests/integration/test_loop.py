@@ -86,8 +86,51 @@ def _windows_tree(*args, **kwargs):
     return process_tree(*args, **kwargs)
 
 
+_WINDOWS_PRIVATE_ROOTS: set[Path] = set()
+
+
+def _prepare_windows_server_root(db_path) -> None:
+    """Make the Server data folder owner-only once, without changing test paths."""
+    if sys.platform != "win32":
+        return
+    root = Path(db_path).parent.resolve()
+    if root in _WINDOWS_PRIVATE_ROOTS:
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    user = os.environ.get("USERNAME", "")
+    if not user:
+        raise AssertionError("Windows username is unavailable for private-root setup")
+    result = subprocess.run(
+        [
+            "icacls",
+            str(root),
+            "/inheritance:r",
+            "/grant:r",
+            f"{user}:(OI)(CI)F",
+            "/remove:g",
+            "*S-1-3-4",
+            "*S-1-5-18",
+            "*S-1-5-32-544",
+            "*S-1-1-0",
+            "*S-1-5-11",
+            "*S-1-5-32-545",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=minimal_env(),
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"private-root setup failed: {result.stderr[-500:]}")
+    (root / ".teamup-first-setup").touch(exist_ok=True)
+    _WINDOWS_PRIVATE_ROOTS.add(root)
+
+
 @contextmanager
 def process(module, source, args, log, env=None, home=None):
+    if sys.platform == "win32" and module == "teamup_server.main" and "--db" in args:
+        _prepare_windows_server_root(args[args.index("--db") + 1])
     previous_endpoint = None
     if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
         config = Path(args[args.index("--config") + 1])
