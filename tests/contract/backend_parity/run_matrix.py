@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-PROVIDERS = ("native", "slack", "feishu")
+PROVIDERS = ("native",)
 TRANSPORT_V1 = (
     "send",
     "expired",
@@ -35,55 +35,9 @@ TRANSPORT_V2 = TRANSPORT_V1 + (
 # The ordering and replay cases of the history checkpoint contract (issue #415,
 # task #30). They are collected by test_ordering.py and by the preserved strict
 # regression test_reordered_history.py, which joins the gate with this fix.
-#
-# The ordering evidence exists for the external adapters only: this contract adds
-# no native ordering evidence kind, so the native variant stays with the native
-# owners (#417). Issue #459 adds three Native supporting cells for Native event-ID
-# monotonicity and drain coverage, `order none`, over existing case names; they
-# support the `n/a by declaration` verdict and make no ordering parity claim.
-# The cases that need declared evidence run on Slack alone, because Feishu
-# declares `order none` and the late-row, head-regression and window rules do not
-# apply to it. The one case that needs the Feishu adapter's own page size runs
-# on Feishu alone.
-#
-# `early_end_without_head` is the D1(a) case of issue #439, promoted from the
-# adapter suite into the provider-independent set: it needs no declared evidence
-# and no provider-specific page shape, so the gate collects it for every
-# provider this module has an ordering boundary for. Its native cell is not
-# collected: native ordering coverage is limited to the three supporting cells
-# of issue #459, because the ordering module has no native ordering evidence
-# kind.
-ORDERING_PROVIDERS = ("slack", "feishu")
+# Issue #459 adds these Native cells for event-ID monotonicity and drain coverage.
+# Native declares `order none`, so they make no ordering parity claim.
 ORDERING_NATIVE = ("late_row", "duplicate_reference", "reordered_history")
-ORDERING_SLACK_ONLY = (
-    "history_gap_behind_boundary",
-    "head_regression",
-    "slack_ts_last_digit",
-    "tie_tiebreak",
-    "window_edge",
-    "slack_inclusive_boundary",
-)
-ORDERING_FEISHU_ONLY = ("head_on_second_page",)
-ORDERING_V1 = (
-    "late_row",
-    "history_gap_behind_boundary",
-    "head_regression",
-    "burst_finds_head",
-    "missing_timestamp",
-    "slack_ts_last_digit",
-    "tie_tiebreak",
-    "duplicate_reference",
-    "edited_row",
-    "window_edge",
-    "rebaseline",
-    "rebaseline_skip",
-    "refusal_restart",
-    "concurrent_read_retry",
-    "slack_inclusive_boundary",
-    "head_on_second_page",
-    "reordered_history",
-    "early_end_without_head",
-)
 RELEASE_V1 = (
     "identity_and_replay",
     "board_cas",
@@ -105,7 +59,7 @@ def source(case):
         return HERE / "test_transport.py"
     if case in TRANSPORT_V2:
         return HERE / "test_faults.py"
-    if case in ORDERING_V1:
+    if case in ORDERING_NATIVE:
         # The preserved strict regression owns its own module.
         if case == "reordered_history":
             return HERE / "test_reordered_history.py"
@@ -134,7 +88,6 @@ HARNESS_MODULES = (
 )
 LOCAL_HELPERS = {
     "._native_peers",
-    ".authority_peers",
     ".private_release_helpers",
     ".replay_release_helpers",
     ".run_matrix",
@@ -176,13 +129,9 @@ ALLOWED_IMPORTS = {
     "pytest",
     "uvicorn",
     "teamup_core",
-    "teamup_client._designated",
-    "teamup_client._external",
     "teamup_client.communication",
     "teamup_client.ipc",
     "teamup_client.main",
-    "teamup_client.providers.feishu",
-    "teamup_client.providers.slack",
     "teamup_harnesses",
     "teamup_harnesses.antigravity",
     "teamup_harnesses.codex",
@@ -209,9 +158,6 @@ TRACE_IMPORTS = {
     ".witness",
     "tests.contract.backend_parity.witness",
 }
-
-# Only the cross-process sequence lock of authority_peers.py takes these.
-LOCK_IMPORTS = {"fcntl", "msvcrt"}
 
 
 def prohibited_imports(code, *, integration=False, tracer=False, scoped=()):
@@ -288,12 +234,7 @@ def audit_sources():
         integration = path in helpers and path.parent.name == "integration"
         tracer = path in {HERE / "witness.py", HERE / "test_witness.py"}
         scoped = ()
-        if path == HERE / "authority_peers.py":
-            scoped = LOCK_IMPORTS
-        elif path == HERE / "test_public_writes.py":
-            # Drive the real IPC room implementation, retaining every other audit.
-            scoped = ("teamup_client._room_backend",)
-        elif path == root / "tests/integration/_windows_server.py":
+        if path == root / "tests/integration/_windows_server.py":
             scoped = WINPROC_IMPORTS
         elif path == root / "tests/integration/test_loop.py":
             scoped = (WINPROC_MODULE,)
@@ -330,7 +271,7 @@ class Evidence:
             case = params.get("case", params.get("scenario"))
             if (
                 provider not in PROVIDERS
-                or case not in TRANSPORT_V2 + ORDERING_V1 + RELEASE_V1
+                or case not in TRANSPORT_V2 + ORDERING_NATIVE + RELEASE_V1
             ):
                 self.invalid.add(item.nodeid)
                 continue
@@ -398,7 +339,7 @@ def main():
     files = [source(case) for case in TRANSPORT_V2]
     # The ordering gate: the new ordering cases and the preserved strict
     # regression that joins the gate with this fix.
-    files.extend(source(case) for case in ORDERING_V1)
+    files.extend(source(case) for case in ORDERING_NATIVE)
     if options.release:
         evidence.invalid.update(audit_sources())
         files.extend(source(case) for case in RELEASE_V1 if source(case).is_file())
@@ -407,19 +348,7 @@ def main():
         plugins=[evidence],
     )
     missing = evidence.gaps(TRANSPORT_V2)
-    ordering = (
-        evidence.gaps(
-            tuple(
-                case
-                for case in ORDERING_V1
-                if case not in ORDERING_SLACK_ONLY + ORDERING_FEISHU_ONLY
-            ),
-            ORDERING_PROVIDERS,
-        )
-        | evidence.gaps(ORDERING_SLACK_ONLY, ("slack",))
-        | evidence.gaps(ORDERING_FEISHU_ONLY, ("feishu",))
-        | evidence.gaps(ORDERING_NATIVE, ("native",))
-    )
+    ordering = evidence.gaps(ORDERING_NATIVE)
     pending = evidence.gaps(RELEASE_V1)
     if missing:
         print("Missing transport evidence:", sorted(missing))

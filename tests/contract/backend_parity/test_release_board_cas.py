@@ -10,17 +10,13 @@ import pytest
 
 from tests.integration.test_loop import tool
 
-from ._native_peers import needs_polled_successor, room_peers
+from ._native_peers import native_room, needs_polled_successor
 from .private_release_helpers import native_endpoint
 
 
 @asynccontextmanager
-async def console(provider, developer, member_id, room):
-    endpoint = (
-        await native_endpoint(developer)
-        if provider == "native"
-        else developer.console_url
-    )
+async def console(developer, member_id, room):
+    endpoint = await native_endpoint(developer)
     origin, token = endpoint.split("#")
     async with httpx.AsyncClient(
         base_url=origin,
@@ -49,61 +45,37 @@ def assert_fresh(timestamp):
     assert 0 <= age.total_seconds() < 45
 
 
-async def presence(provider, developer, member_id, room):
-    if provider == "native":
-        # Only the fixture leader's own token, for read-only presence and roster GETs.
-        config = json.loads(developer.config_path.read_text())
-        async with httpx.AsyncClient(
-            base_url=config["server_url"],
-            trust_env=False,
-            headers={
-                "Authorization": "Bearer " + config["bindings"][0]["member_token"]
-            },
-        ) as client:
-            response = await client.get("/v1/presence")
-            response.raise_for_status()
-            snapshot = response.json()
-            assert_fresh(snapshot["as_of"])
-            member = next(m for m in snapshot["members"] if m["member_id"] == member_id)
-            roster = await client.get(
-                f"/v1/rooms/{room}/members", params={"include_membership": "true"}
-            )
-            roster.raise_for_status()
-            (entry,) = [
-                m for m in roster.json()["members"] if m["member_id"] == member_id
-            ]
-            return member, entry["membership_id"]
-    origin, token = developer.console_url.split("#")
+async def presence(developer, member_id, room):
+    # Only the fixture leader's own token, for read-only presence and roster GETs.
+    config = json.loads(developer.config_path.read_text())
     async with httpx.AsyncClient(
-        base_url=origin,
+        base_url=config["server_url"],
         trust_env=False,
-        headers={"Authorization": f"Bearer {token}", "Origin": origin.rstrip("/")},
+        headers={
+            "Authorization": "Bearer " + config["bindings"][0]["member_token"]
+        },
     ) as client:
-        workspace = await client.get("/api/workspace")
-        workspace.raise_for_status()
-        (session,) = [
-            s for s in workspace.json()["sessions"] if s.get("member_id") == member_id
-        ]
-        response = await client.get(
-            "/api/room-members", params={"session": session["id"], "room": room}
-        )
+        response = await client.get("/v1/presence")
         response.raise_for_status()
         snapshot = response.json()
-        assert snapshot["state"] == "ready"
-        assert_fresh(snapshot["presence_as_of"])
-        (member,) = [m for m in snapshot["members"] if m["id"] == member_id]
-        assert member["presence"]
-        return member["presence"], member["membership_id"]
+        assert_fresh(snapshot["as_of"])
+        member = next(m for m in snapshot["members"] if m["member_id"] == member_id)
+        roster = await client.get(
+            f"/v1/rooms/{room}/members", params={"include_membership": "true"}
+        )
+        roster.raise_for_status()
+        (entry,) = [
+            m for m in roster.json()["members"] if m["member_id"] == member_id
+        ]
+        return member, entry["membership_id"]
 
 
-async def poll_successor(provider, developers, leader, peer, ids, room):
+async def poll_successor(developers, leader, peer, ids, room):
     leader_id, member_id = ids
 
     async def observe(state):
         while True:
-            member, membership = await presence(
-                provider, developers[0], member_id, room
-            )
+            member, membership = await presence(developers[0], member_id, room)
             report = member.get("reachability") or {}
             if report.get("state") == state:
                 assert member["state"] == "online" and 0 <= member["age_ms"] < 45000
@@ -146,7 +118,7 @@ async def poll_successor(provider, developers, leader, peer, ids, room):
         (roles,) = [r["leadership"] for r in rooms if r["room_id"] == room]
         assert roles["leader"]["member_id"] == leader_id
         assert roles["leadership_epoch"] == epoch
-        async with console(provider, developers[1], member_id, room) as publish:
+        async with console(developers[1], member_id, room) as publish:
             assert (await publish(board["version"], "Premature"))[
                 "state"
             ] == "forbidden"
@@ -168,15 +140,15 @@ async def retry_handoff(leader, arguments):
     return result.structuredContent
 
 
-async def exercise(provider, negative):
-    async with room_peers(provider, 2, successor=negative) as (
+async def exercise(negative):
+    async with native_room("native", 2, successor=negative) as (
         room,
         peers,
         ids,
         developers,
     ):
         leader, peer = peers
-        async with console(provider, developers[0], ids[0], room) as publish:
+        async with console(developers[0], ids[0], room) as publish:
             if not negative:
                 replies = await asyncio.gather(publish(1, "Alpha"), publish(1, "Beta"))
                 assert sorted(r["state"] for r in replies) == ["conflict", "ready"]
@@ -189,9 +161,7 @@ async def exercise(provider, negative):
                 return
 
             if needs_polled_successor():
-                arguments = await poll_successor(
-                    provider, developers, leader, peer, ids, room
-                )
+                arguments = await poll_successor(developers, leader, peer, ids, room)
             async with asyncio.timeout(20):
                 while True:
                     ranking = await tool(
@@ -232,9 +202,7 @@ async def exercise(provider, negative):
             assert board["version"] == version
             assert board["rules"] == ("Before handoff" if version == 2 else "Rules")
             assert (await publish(version, "Stale leader"))["state"] == "forbidden"
-            async with console(
-                provider, developers[1], ids[1], room
-            ) as successor_publish:
+            async with console(developers[1], ids[1], room) as successor_publish:
                 assert (await successor_publish(version, "Successor"))[
                     "state"
                 ] == "ready"
@@ -243,12 +211,12 @@ async def exercise(provider, negative):
 
 
 @pytest.mark.parametrize("case", ["board_cas"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_v1(provider, case):
-    asyncio.run(exercise(provider, negative=False))
+    asyncio.run(exercise(negative=False))
 
 
 @pytest.mark.parametrize("case", ["board_cas"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_negative(provider, case):
-    asyncio.run(exercise(provider, negative=True))
+    asyncio.run(exercise(negative=True))

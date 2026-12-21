@@ -39,6 +39,10 @@ def test_tool_schemas_match_golden(golden):
     with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir="/tmp") as directory:
         instructions, tools = asyncio.run(list_tools(Path(directory) / "teamup.sock"))
     assert all(tool.name.startswith("teamup_") for tool in tools)
+    # Publishing a Board belongs to the Console. Accepting a new golden file
+    # must not be enough to offer it to agents.
+    names = {tool.name for tool in tools}
+    assert "teamup_get_board" in names and "teamup_publish_board" not in names
     golden(
         "mcp_tools",
         {

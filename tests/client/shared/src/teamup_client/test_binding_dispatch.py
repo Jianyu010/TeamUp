@@ -50,6 +50,7 @@ def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments
         ("connect_binding", {"member_id": MEMBER_ID, "force": True, "owner_override": True}),
         ("release_session", {"harness_instance_id": "install", "session_key": "thread", "owner_override": True}),
         ("connect_binding", {"member_id": MEMBER_ID, "force": "true"}),
+        ("publish_board", {"room_id": MEMBER_ID, "version": 1, "rules": "r", "protocol": "p"}),
         ("notifications", {"complete_event_ids": [True]}),
         ("notifications", {"complete_event_ids": [2**63]}),
         ("notifications", {"complete_event_ids": list(range(1, 102))}),

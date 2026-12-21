@@ -122,6 +122,32 @@ def test_unrestricted_share_has_one_winner_across_connections(team):
             service.redeem_room_share(token, room, share)
 
 
+def test_revoke_racing_a_claim_has_one_winner_across_connections(team):
+    service, leader, room, _, bob, _, reopen = team
+    claimant, _ = enroll(service, bob, "Later")
+    receipt = service.create_room_share(leader, room, str(uuid4()))
+    barrier = Barrier(2)
+
+    def attempt(action):
+        barrier.wait(timeout=10)
+        try:
+            action()
+            return "ready"
+        except CollaborationError as error:
+            return error.code
+
+    other = reopen()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        revoked, claimed = pool.map(attempt, (
+            lambda: service.revoke_room_share(leader, room, receipt["share_id"]),
+            lambda: other.redeem_room_share(claimant, room, receipt["share_token"]),
+        ))
+    assert (revoked, claimed) in {("ready", "forbidden"), ("conflict", "ready")}
+    joined = [item["room_id"] for item in service.list_rooms(claimant)]
+    assert joined == ([room] if claimed == "ready" else [])
+    assert service.list_room_shares(leader, room)["shares"] == []
+
+
 def test_removed_member_cannot_reuse_or_reenter_with_older_share(team):
     service, leader, room, _, bob, advance, _ = team
     claimant, member_id = enroll(service, bob, "Later")

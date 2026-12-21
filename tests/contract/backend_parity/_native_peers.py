@@ -107,11 +107,3 @@ async def native_room(provider, count, *, successor=False):
 
 def needs_polled_successor():
     return sys.platform == "win32" and not hasattr(asyncio, "open_unix_connection")
-
-
-def room_peers(provider, count, *, successor=False):
-    if provider == "native":
-        return native_room(provider, count, successor=successor)
-    from .authority_peers import designated_room
-
-    return designated_room(provider, count, successor=successor)

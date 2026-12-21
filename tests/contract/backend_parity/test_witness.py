@@ -32,40 +32,32 @@ def test_lookalike_class_cannot_submit_core_evidence(tmp_path):
 def test_no_production_calls_cannot_satisfy_node(node):
     with (
         pytest.raises(AssertionError, match="Missing production execution"),
-        observe("slack", "secure_private", node),
+        observe("native", "secure_private", node),
     ):
         pass
 
 
-def test_wrong_adapter_and_unrelated_rejection_are_insufficient():
-    labels = {"core", "coordinator", "slack", "projection"}
-    _validate("slack", "task_serialization", "test_v1", labels)
-    with pytest.raises(AssertionError, match="Missing production execution"):
-        _validate("feishu", "task_serialization", "test_v1", labels)
-    with pytest.raises(AssertionError, match="No production rejection"):
-        _validate(
-            "slack", "task_serialization", "test_negative", labels | {"forbidden"}
-        )
-    _validate("slack", "task_serialization", "test_negative", labels | {"conflict"})
-
-    with pytest.raises(AssertionError, match="No production rejection"):
-        _validate(
-            "slack",
-            "identity_and_replay",
-            "test_negative",
-            labels | {"member_identity_changed"},
-        )
-
-
-def test_designated_private_shares_require_all_four_core_methods():
-    calls = {
-        "create_room_share",
-        "list_room_shares",
-        "revoke_room_share",
-        "redeem_room_share",
-    }
-    labels = {"core", "coordinator", "slack", "projection"} | calls
-    _validate("slack", "secure_private", "test_v1", labels)
-    for call in calls:
+def test_missing_route_and_unrelated_rejection_are_insufficient():
+    labels = {"core", "coordinator", "native"}
+    _validate("native", "task_serialization", "test_v1", labels)
+    for route in labels:
         with pytest.raises(AssertionError, match="Missing production execution"):
-            _validate("slack", "secure_private", "test_v1", labels - {call})
+            _validate("native", "task_serialization", "test_v1", labels - {route})
+    with pytest.raises(AssertionError, match="Missing production execution"):
+        _validate("other", "task_serialization", "test_v1", labels)
+    with pytest.raises(AssertionError, match="No production rejection"):
+        _validate(
+            "native", "task_serialization", "test_negative", labels | {"forbidden"}
+        )
+    _validate("native", "task_serialization", "test_negative", labels | {"conflict"})
+
+    with pytest.raises(AssertionError, match="No production rejection"):
+        _validate(
+            "native", "identity_and_replay", "test_negative", labels | {"conflict"}
+        )
+    _validate(
+        "native",
+        "identity_and_replay",
+        "test_negative",
+        labels | {"member_identity_changed"},
+    )

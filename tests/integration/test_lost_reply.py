@@ -18,7 +18,7 @@ import httpx
 import pytest
 from teamup_client.ipc import ClientError, call
 
-from tests.contract.backend_parity.authority_peers import fixture_directory
+from tests.contract.backend_parity.private_release_helpers import fixture_directory
 from tests.integration.test_loop import Developer, process, wait_for
 from tests.server.src.teamup_server.test_contract import (
     KEYS,

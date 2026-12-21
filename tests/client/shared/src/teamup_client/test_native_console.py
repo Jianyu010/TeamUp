@@ -128,3 +128,34 @@ def test_read_retry_rechecks_explicit_transport_disconnect():
         assert calls == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", [
+    {"version": True}, {"version": 0}, {"rules": " "}, {"protocol": "x" * 8001}, {"actor": "a"},
+])
+def test_invalid_board_draft_is_refused_before_the_reader(change):
+    async def scenario():
+        published = []
+
+        class Reader:
+            async def room_board(self, session, room, draft=None):
+                published.append((session, room, draft))
+                return {"state": "ready"}
+
+        async with _console.serve_console(Reader()) as endpoint:
+            base, token = endpoint.split("/#")
+            headers = {"Authorization": "Bearer " + token, "Origin": base}
+            params = {"session": "a" * 64, "room": ROOM}
+            draft = {"version": 1, "rules": "rules", "protocol": "x" * 8000}
+            async with httpx.AsyncClient(base_url=base, trust_env=False, headers=headers) as client:
+                refused = await client.post("/api/room-board", params=params, json=draft | change)
+                assert refused.status_code == 400
+                unknown = await client.get("/api/room-board", params=params | {"extra": "x"})
+                assert unknown.status_code == 400
+                assert published == []
+                # The same draft without the change is accepted, so only the change is refused.
+                accepted = await client.post("/api/room-board", params=params, json=draft)
+                assert accepted.json() == {"state": "ready"}
+        assert published == [("a" * 64, ROOM, draft)]
+
+    asyncio.run(scenario())

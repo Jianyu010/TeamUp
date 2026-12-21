@@ -73,11 +73,14 @@ class Authority:
             assert not thread.is_alive()
 
 
+def fixture_directory():
+    """Keep Unix socket paths short while using isolated Windows temp storage."""
+    return tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp")
+
+
 @contextmanager
 def installation(*names):
-    with tempfile.TemporaryDirectory(
-        dir=None if sys.platform == "win32" else "/tmp"
-    ) as directory:
+    with fixture_directory() as directory:
         root = Path(directory)
         port = available_port()
         peers = [Developer(root, name, port) for name in names]
@@ -188,22 +191,7 @@ class NativePeers:
 
 
 @asynccontextmanager
-async def peers_for(provider, *, harness=False, secure_private=True):
-    if provider != "native":
-        from .authority_peers import authority_peers
-
-        with tempfile.TemporaryDirectory(
-            dir=None if sys.platform == "win32" else "/tmp"
-        ) as directory:
-            async with authority_peers(
-                provider,
-                Path(directory) / "profile",
-                secure_private=secure_private,
-                harness=harness,
-            ) as peers:
-                yield peers
-        return
-
+async def peers_for(*, harness=False, secure_private=True):
     with installation("alice", "bob", "carol") as (authority, (alice, bob, carol)):
         receiver = Harness(bob) if harness else None
         if harness:
@@ -243,23 +231,6 @@ async def peers_for(provider, *, harness=False, secure_private=True):
             yield peers
 
 
-async def public_baseline(peers):
-    """First prove this profile can post. Private traffic must leave this trace unchanged."""
-    await tool(peers.a, "join_room", room_id=peers.room_id)
-    await board(peers.a, peers.room_id)
-    await tool(
-        peers.a,
-        "send_message",
-        room_id=peers.room_id,
-        client_message_id="public-control",
-        text="Public control",
-    )
-    assert len(peers.wire.posts) == 1
-    assert peers.wire.posts[0].endswith("\nPublic control")
-    assert peers.wire.requests
-    return peers.wire.requests
-
-
 async def native_endpoint(developer):
     # Request a private endpoint using the owner CLI of the already running Client.
     result = await asyncio.to_thread(
@@ -284,12 +255,8 @@ async def native_endpoint(developer):
 
 @asynccontextmanager
 async def share_console(peers, room):
-    """Use the authenticated Workspace session selected by member ID."""
-    endpoint = (
-        await native_endpoint(peers.alice)
-        if hasattr(peers, "alice")
-        else peers.console_url
-    )
+    """Use the authenticated Console of a private-disabled profile."""
+    endpoint = await native_endpoint(peers.alice)
     origin, token = endpoint.split("#")
     async with httpx.AsyncClient(
         base_url=origin,
@@ -298,22 +265,14 @@ async def share_console(peers, room):
         headers={"Authorization": f"Bearer {token}", "Origin": origin.rstrip("/")},
     ) as client:
         workspace = (await client.get("/api/workspace")).json()
-        sessions = workspace["sessions"]
-        if hasattr(peers, "alice"):
-            # Native hides all Console sessions on a private-disabled profile.
-            assert sessions == []
+        # Native hides all Console sessions on a private-disabled profile.
+        assert workspace["sessions"] == []
 
         async def request(member, suffix="", body=None):
-            if hasattr(peers, "alice"):
-                identity = "b" * 64
-            else:
-                (identity,) = [
-                    s["id"] for s in sessions if s.get("member_id") == member
-                ]
             response = await client.request(
                 "GET" if body is None else "POST",
                 "/api/room-share-tokens" + suffix,
-                params={"session": identity, "room": room, "expected_member": member},
+                params={"session": "b" * 64, "room": room, "expected_member": member},
                 json=body,
             )
             assert response.status_code in (200, 403, 409, 503)

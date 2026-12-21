@@ -36,34 +36,7 @@ ROUTES = {
         CLIENT / "_upstream.py",
         {"request"},
     ),
-    "slack": (
-        "teamup_client.providers.slack",
-        "Slack",
-        CLIENT / "providers/slack.py",
-        {"send_message"},
-    ),
-    "feishu": (
-        "teamup_client.providers.feishu",
-        "Feishu",
-        CLIENT / "providers/feishu.py",
-        {"send_message"},
-    ),
-    "projection": (
-        "teamup_client._authority_projection",
-        "Projection",
-        CLIENT / "_authority_projection.py",
-        {"status", "flush"},
-    ),
 }
-SHARE_CALLS = {
-    "create_room_share",
-    "list_room_shares",
-    "revoke_room_share",
-    "redeem_room_share",
-}
-for operation in SHARE_CALLS:
-    ROUTES[operation] = (*ROUTES["core"][:3], {operation})
-
 ERRORS = {
     "teamup_client.ipc": ("ClientError", CLIENT / "ipc.py"),
     "teamup_client.communication": ("ProviderError", CLIENT / "communication.py"),
@@ -84,16 +57,9 @@ DENIALS = {
         "board_changed",
     },
 }
-DESIGNATED_DENIALS = {
-    **DENIALS,
-    "identity_and_replay": {"fenced"},
-    "migration": {"pin_mismatch"},
-    "crash_recovery": {"uncertain"},
-}
 LAUNCHES = {
     "teamup_client.main",
     "teamup_server.main",
-    "tests.contract.backend_parity.authority_peers",
 }
 
 
@@ -134,16 +100,6 @@ def _trace(folder):
             ):
                 mark(label)
 
-    def returned(code, offset, result):
-        if code.co_name != "status":
-            return sys.monitoring.DISABLE
-        if (
-            "projection" in seen
-            and code.co_filename == str(ROUTES["projection"][2])
-            and isinstance(result, dict)
-        ) and result.get("state") in ("fenced", "uncertain"):
-            mark(result["state"])
-
     def raised(code, offset, exc):
         spec = ERRORS.get(type(exc).__module__)
         if not spec:
@@ -156,17 +112,14 @@ def _trace(folder):
         reason = getattr(exc, "code", None)
         if reason in denials:
             mark(reason)
-        elif origin == CLIENT / "_designated.py" and "pin mismatch" in str(exc).lower():
-            mark("pin_mismatch")
 
     methods = set().union(*(route[3] for route in ROUTES.values()))
-    denials = set().union(*DENIALS.values(), *DESIGNATED_DENIALS.values())
+    denials = set().union(*DENIALS.values())
     monitor = sys.monitoring
     slot = next(i for i in (3, 4, 2, 1, 0, 5) if monitor.get_tool(i) is None)
     monitor.use_tool_id(slot, "teamup-release")
     callbacks = {
         monitor.events.PY_START: start,
-        monitor.events.PY_RETURN: returned,
         monitor.events.RAISE: raised,
     }
     try:
@@ -212,14 +165,9 @@ def observe(provider, case, function):
 
 def _validate(provider, case, function, labels):
     missing = {"core", "coordinator", provider} - labels
-    if provider != "native":
-        missing.update({"projection"} - labels)
-        if case == "secure_private" and function == "test_v1":
-            missing.update(SHARE_CALLS - labels)
     if missing:
         raise AssertionError(
             f"Missing production execution {missing}, observed {labels}"
         )
-    expected = DENIALS if provider == "native" else DESIGNATED_DENIALS
-    if function == "test_negative" and not labels & expected[case]:
+    if function == "test_negative" and not labels & DENIALS[case]:
         raise AssertionError(f"No production rejection for {case}, observed {labels}")

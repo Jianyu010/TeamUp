@@ -1,31 +1,16 @@
-"""Transport fault, replay and reservation behavior at the bound provider boundary.
+"""Native transport fault, replay and reservation behavior.
 
-Every case runs the real adapter over an injected transport boundary:
-``httpx.MockTransport`` for Slack and Feishu, and a ``ServerTransport`` over a
-``MockTransport`` for native. The ``Mailbox`` supplies the durable reservation,
-the timeline and the local checkpoint, and the ``RoomBackend`` supplies the
-private denial. Nothing here talks to a live provider.
-
-Ordering evidence used by the cases that observe the Mailbox head:
-
-* E1 page position under the declared ``Page.order``. Slack reads the
-  ``oldest``/``latest`` form and declares ``contract_newest_first``; Feishu and
-  native declare ``order none``, so the Mailbox keeps today's best-effort head,
-  the first change of the first page, with no ordering claim.
-* E2 an explicit provider timestamp. Slack normalizes ``ts`` into ``ordered_at``;
-  Feishu and native carry none.
-* E3 a continuation boundary. The Mailbox stops a replay at the stored head
-  reference.
-
-No case compares opaque provider references as timestamps. ``reordered_history``
-is collected by its own module and joins this gate with the core ordering fix on
-issue #415 / task #30.
+Every case runs production Native code over ``httpx.MockTransport``. Sends go
+through ``NativeSender``, with the durable room-command queue where a case needs
+a reservation. Reads go through ``NativeInbox`` and the ``InboxWatcher`` drain
+into a real ``NoticeStore``, so "nothing applied" means no stored notice and no
+acknowledgment. Nothing here talks to a live Server.
 """
 
 import asyncio
 import json
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -36,59 +21,40 @@ from teamup_client._binding_types import ConfirmedBinding
 from teamup_client._bindings import Session
 from teamup_client._config import Binding
 from teamup_client._coordinator import Coordinator
-from teamup_client._external import Mailbox
 from teamup_client._inbox import InboxWatcher
 from teamup_client._notices import NoticeStore
-from teamup_client._room_backend import RoomBackend
 from teamup_client._room_commands import RoomCommands
 from teamup_client._room_store import open_room_store
 from teamup_client._upstream import Upstream as ServerTransport
-from teamup_client.communication import ProviderError, TextMessage
+from teamup_client.communication import TextMessage
 from teamup_client.ipc import ClientError
-from teamup_client.providers.feishu import Feishu
 from teamup_client.providers.native import NativeInbox, NativeSender
-from teamup_client.providers.slack import Slack
 
-from .run_matrix import PROVIDERS, TRANSPORT_V1, TRANSPORT_V2
+from .run_matrix import TRANSPORT_V1, TRANSPORT_V2
 
 # The fault cases this module owns: exactly the names the gate adds on top of
 # the unchanged v1 transport set, so a drift between the two is a gate gap.
 FAULT_V1 = tuple(name for name in TRANSPORT_V2 if name not in TRANSPORT_V1)
 
-ROOM = "bound-room"
 SECRET = "synthetic-credential"
 PAYLOAD = "provider-payload-marker"
 TEXT = "Parity 🛰 你好"
 REQUEST = "test-request"
-AGENT = "pilot"
-PEER = "peer"
-
 NATIVE_ROOM = "00000000-0000-4000-8000-000000000001"
-NATIVE_AUTHOR = "00000000-0000-4000-8000-000000000002"
 NATIVE_MEMBER = "00000000-0000-4000-8000-000000000003"
-# Native only keeps an author it can read as a member id, so every fixture
-# author in this module is a UUID.
 AUTHOR_A = "00000000-0000-4000-8000-00000000000a"
 AUTHOR_B = "00000000-0000-4000-8000-00000000000b"
 DM = "5f2c1a0e-7c9b-4f2d-9a1e-3b6d5c8a2f41"
-
-FEISHU_TOKEN = "/open-apis/auth/v3/tenant_access_token/internal"
-GROUP_POSTS = {"slack": "/api/chat.postMessage", "feishu": "/open-apis/im/v1/messages"}
 GENERATION = "generation-1"
 MEMBERSHIP = "membership-1"
 
 
-def wire_text(sender, target, body):
-    """The header the Mailbox puts on every outgoing room message."""
-    return f"[TeamUp {sender} -> {target}]\n{body}"
-
-
-def native_event(event_id, text, *, author=NATIVE_AUTHOR, message_id=None):
+def mention(event_id, *, author=AUTHOR_A, text="ping"):
     return {
         "event_id": event_id,
-        "kind": "message",
+        "kind": "mention",
         "message": {
-            "message_id": event_id if message_id is None else message_id,
+            "message_id": event_id,
             "room_id": NATIVE_ROOM,
             "sender_member_id": author,
             "text": text,
@@ -96,110 +62,13 @@ def native_event(event_id, text, *, author=NATIVE_AUTHOR, message_id=None):
     }
 
 
-def page_rows(provider, rows):
-    """Shape (reference, author, text) triples the way each provider returns them."""
-    if provider == "slack":
-        return [
-            {"type": "message", "ts": ref, "text": text, "bot_id": author}
-            for ref, author, text in rows
-        ]
-    if provider == "feishu":
-        return [
-            {
-                "message_id": ref,
-                "chat_id": ROOM,
-                "sender": {"id": author},
-                "msg_type": "text",
-                "body": {"content": json.dumps({"text": text})},
-            }
-            for ref, author, text in rows
-        ]
-    return [native_event(ref, text, author=author) for ref, author, text in rows]
-
-
-def auth_response(provider):
-    if provider == "slack":
-        return httpx.Response(
-            200, json={"ok": True, "team_id": "workspace", "bot_id": "B1"}
-        )
-    return httpx.Response(
-        200, json={"code": 0, "tenant_access_token": "tenant", "expire": 900}
-    )
-
-
-def receipt_response(provider):
-    if provider == "slack":
-        return httpx.Response(200, json={"ok": True, "ts": "42", "channel": ROOM})
-    if provider == "feishu":
-        return httpx.Response(
-            200, json={"code": 0, "data": {"message_id": "42", "chat_id": ROOM}}
-        )
-    return httpx.Response(200, json={"message_id": 42})
-
-
-def is_auth_path(provider, path):
-    if provider == "slack":
-        return path == "/api/auth.test"
-    if provider == "feishu":
-        return path == FEISHU_TOKEN
-    return False
-
-
-class NativeRoom:
-    """The real native adapters wired behind the Mailbox boundary.
-
-    Fixture seam: the production client never puts NativeInbox and NativeSender
-    behind a Mailbox, so this composition exists only for these cases.
-    """
-
-    def __init__(self, request, token, author=NATIVE_AUTHOR):
-        self._inbox = NativeInbox(request, token)
-        self._sender = NativeSender(request, token, None, None)
-        self.author_id = author
-
-    async def authorize(self):
-        # Native carries the member credential on every request; it has no
-        # separate authorize step.
-        return None
-
-    async def read_changes(self, checkpoint):
-        return await self._inbox.read_changes(checkpoint)
-
-    async def send_message(self, message):
-        try:
-            receipt = await self._sender.send_message(message)
-        except ClientError as exc:
-            # Fixture-only translation: the production Native adapter raises
-            # ClientError while the external Mailbox contract uses ProviderError.
-            raise ProviderError(exc.code) from None
-        # Give the external Mailbox a canonical text receipt; it stores text
-        # unchanged and production Native never goes through the Mailbox.
-        return json.dumps(receipt, sort_keys=True, separators=(",", ":"))
-
-
 @asynccontextmanager
-async def boundary(provider, handler):
-    """The real adapter over one injected transport boundary."""
-    mock = httpx.MockTransport(handler)
-    if provider == "native":
-        async with httpx.AsyncClient(
-            base_url="https://teamup.example.test", transport=mock
-        ) as http:
-            server = ServerTransport([http], http)
-            yield SimpleNamespace(
-                http=http,
-                server=server,
-                room=NativeRoom(server.request, SECRET),
-                room_id=NATIVE_ROOM,
-            )
-        return
-    async with httpx.AsyncClient(transport=mock) as http:
-        adapter = (
-            Slack(http, SECRET, "workspace", ROOM)
-            if provider == "slack"
-            else Feishu(http, SECRET, "workspace", ROOM)
-        )
-        yield SimpleNamespace(http=http, server=None, room=adapter, room_id=ROOM)
+async def boundary(handler):
+    """The production Server transport over one injected HTTP boundary."""
+    async with httpx.AsyncClient(
+        base_url="https://teamup.example.test", transport=httpx.MockTransport(handler)
+    ) as http:
+        yield SimpleNamespace(http=http, server=ServerTransport([http], http))
 
 
 class Gate:
@@ -220,24 +89,20 @@ class Gate:
 class FaultWire:
     """A send boundary that refuses the connection or loses the reply."""
 
-    def __init__(self, provider, mode):
-        self.provider = provider
+    def __init__(self, mode):
         self.mode = mode
         self.attempts = []
         self.accepted = []
 
     async def http(self, request):
-        path = request.url.path
-        if is_auth_path(self.provider, path):
-            return auth_response(self.provider)
-        body = json.loads(request.content)
-        self.attempts.append((path, body))
+        post = (request.url.path, json.loads(request.content))
+        self.attempts.append(post)
         if self.mode == "connect":
             raise httpx.ConnectError("connection refused")
-        self.accepted.append((path, body))
+        self.accepted.append(post)
         if self.mode == "timeout":
             raise httpx.ReadTimeout("reply lost after commit")
-        return receipt_response(self.provider)
+        return httpx.Response(200, json={"message_id": 42})
 
 
 class DurableWire:
@@ -407,196 +272,63 @@ class DurableWire:
         )
 
 
-class Replay:
-    """One provider page, served again for every read."""
+class PagedWire:
+    """An inbox of full pages that advances to an end or repeats its first page."""
 
-    def __init__(self, provider, rows, *, gate=None):
-        self.provider = provider
-        self.rows = rows
-        self.gate = gate
-        self.reads = 0
-        self.requests = []
-
-    async def http(self, request):
-        path = request.url.path
-        self.requests.append((request.method, path))
-        if is_auth_path(self.provider, path):
-            return auth_response(self.provider)
-        if self.gate is not None:
-            await self.gate.wait()
-        self.reads += 1
-        if self.provider == "slack":
-            assert path == "/api/conversations.history"
-            return httpx.Response(
-                200,
-                json={
-                    "ok": True,
-                    "messages": self.rows,
-                    "response_metadata": {"next_cursor": ""},
-                },
-            )
-        if self.provider == "feishu":
-            assert path == GROUP_POSTS["feishu"]
-            return httpx.Response(
-                200,
-                json={
-                    "code": 0,
-                    "data": {"items": self.rows, "has_more": False, "page_token": ""},
-                },
-            )
-        assert path == "/v1/inbox"
-        return httpx.Response(200, json={"events": self.rows})
-
-
-class CursorWire:
-    """A page chain that repeats one cursor or never terminates."""
-
-    def __init__(self, provider, mode):
-        self.provider = provider
+    def __init__(self, mode):
         self.mode = mode
-        self.reads = 0
+        self.after = []
+        self.acks = []
 
     async def http(self, request):
-        path = request.url.path
-        if is_auth_path(self.provider, path):
-            return auth_response(self.provider)
-        self.reads += 1
-        if self.provider == "native":
-            after = int(request.url.params.get("after", "0"))
+        if request.url.path == "/v1/inbox":
+            after = int(request.url.params["after"])
+            self.after.append(after)
+            # Fail instead of hanging if the client keeps reading.
+            assert len(self.after) <= 4, "unbounded inbox walk"
             first = 1 if self.mode == "repeat" else after + 1
-            events = [
-                {
-                    "event_id": first + offset,
-                    "kind": "message",
-                    "message": {"room_id": NATIVE_ROOM, "text": "noise"},
-                }
-                for offset in range(100)
-            ]
-            return httpx.Response(200, json={"events": events})
-        cursor = "c1" if self.mode == "repeat" else f"c{self.reads}"
-        if self.provider == "slack":
-            # Slack walks by `latest` alone and never sends a cursor: the
-            # repeat mode answers with the boundary row alone, and the cap mode
-            # answers with one older row per read.
-            latest = request.url.params.get("latest")
-            assert "cursor" not in request.url.params
-            if self.mode == "repeat":
-                rows = [
-                    {
-                        "type": "message",
-                        "ts": latest or "1700000000.999999",
-                        "text": "",
-                        "bot_id": "B1",
-                    }
-                ]
-            else:
-                rows = []
-                if latest:
-                    rows.append(
-                        {"type": "message", "ts": latest, "text": "", "bot_id": "B1"}
-                    )
-                rows.append(
-                    {
-                        "type": "message",
-                        "ts": f"1700000000.{999999 - self.reads:06d}",
-                        "text": "",
-                        "bot_id": "B1",
-                    }
-                )
+            last = 300 if self.mode == "advance" else first + 99
             return httpx.Response(
                 200,
                 json={
-                    "ok": True,
-                    "messages": rows,
-                    "response_metadata": {"next_cursor": cursor},
+                    "events": [
+                        mention(event_id)
+                        for event_id in range(first, min(first + 100, last + 1))
+                    ]
                 },
             )
-        return httpx.Response(
-            200,
-            json={
-                "code": 0,
-                "data": {"items": [], "has_more": True, "page_token": cursor},
-            },
-        )
+        self.acks.append(int(request.url.path.split("/")[3]))
+        return httpx.Response(200, json={})
 
 
 class RevokedWire:
-    """A credential that is refused at the provider, with a payload to leak."""
+    """A credential that the Server refuses, with a payload to leak."""
 
-    def __init__(self, provider, denial):
-        self.provider = provider
-        self.denial = denial
+    def __init__(self):
         self.denied = True
         self.attempts = []
         self.accepted = []
 
-    def refusal(self):
-        if self.provider == "slack":
-            return httpx.Response(
-                200,
-                json={
-                    "ok": False,
-                    "error": self.denial,
-                    "detail": SECRET,
-                    "payload": PAYLOAD,
-                },
-            )
-        if self.provider == "feishu":
-            return httpx.Response(
-                400,
-                json={
-                    "code": 230027,
-                    "msg": "app revoked",
-                    "detail": SECRET,
-                    "payload": PAYLOAD,
-                },
-            )
-        return httpx.Response(
-            401,
-            json={
-                "error": {"code": "unauthorized"},
-                "detail": SECRET,
-                "payload": PAYLOAD,
-            },
-        )
-
     async def http(self, request):
-        path = request.url.path
-        if is_auth_path(self.provider, path):
-            return auth_response(self.provider)
-        if self.denied:
-            if request.method == "POST":
-                self.attempts.append(path)
-            return self.refusal()
         if request.method == "POST":
-            body = json.loads(request.content)
-            self.attempts.append(path)
-            self.accepted.append((path, body))
-            return receipt_response(self.provider)
-        if self.provider == "slack":
+            self.attempts.append((request.url.path, json.loads(request.content)))
+        if self.denied:
             return httpx.Response(
-                200,
-                json={"ok": True, "messages": [], "response_metadata": {"next_cursor": ""}},
+                401,
+                json={
+                    "error": {"code": "unauthorized"},
+                    "detail": SECRET,
+                    "payload": PAYLOAD,
+                },
             )
-        return httpx.Response(
-            200, json={"code": 0, "data": {"items": [], "has_more": False}}
-        )
-
-
-class GroupWire:
-    """A group conversation that raises on every request."""
-
-    def __init__(self, provider):
-        self.provider = provider
-        self.requests = []
-
-    async def http(self, request):
-        self.requests.append((request.method, request.url.path))
-        raise httpx.ConnectError("group I/O during a private send")
+        if request.method == "POST":
+            self.accepted.append(self.attempts[-1])
+            return httpx.Response(200, json={"message_id": 42})
+        return httpx.Response(200, json={"events": []})
 
 
 class PrivateWire:
-    """The private authority path beside a group wire that raises."""
+    """The private authority path. Any other request raises."""
 
     def __init__(self):
         self.requests = []
@@ -616,20 +348,27 @@ class PrivateWire:
 class AckWire:
     """A Server inbox that redelivers every event it has not acknowledged."""
 
-    def __init__(self, events):
+    def __init__(self, events, *, drop=False, gate=None, on_ack=None):
         self.pending = list(events)
         self.reads = []
         self.acks = []
-        self.dropped = False
+        self.dropped = not drop
+        self.on_ack = on_ack
+        self.gate = gate
 
     async def http(self, request):
         path = request.url.path
         if path == "/v1/inbox":
             self.reads.append(dict(request.url.params))
-            return httpx.Response(200, json={"events": list(self.pending)})
+            events = list(self.pending)
+            if self.gate is not None:
+                await self.gate.wait()
+            return httpx.Response(200, json={"events": events})
         assert request.method == "POST"
         body = json.loads(request.content) if request.content else None
         self.acks.append((path, body))
+        if self.on_ack is not None:
+            self.on_ack()
         if not self.dropped:
             self.dropped = True
             raise httpx.ReadTimeout("acknowledgment lost")
@@ -648,9 +387,9 @@ class _Bindings:
 
     owner_key = None
     signed_in_console = False
-    secure_private = True
 
-    def __init__(self, session):
+    def __init__(self, session, secure_private=True):
+        self.secure_private = secure_private
         self._session = session
         self.sessions = {}
         self.leases = {}
@@ -693,328 +432,129 @@ class _NoticeDelivery:
         return self.store.record(session.scope, notice, preview)
 
 
-def rows_of(mail):
-    # Private seam: mail.timeline is public, but it exposes the stored rows.
-    return [(row[0], row[1], row[2], row[3], row[5]) for row in mail.timeline(limit=50)]
+class Consumer:
+    """The production inbox drain over a notice store on disk."""
 
+    def __init__(self, server, database):
+        self.database = database
+        self.connection = sqlite3.connect(database)
+        self.delivery = _NoticeDelivery(NoticeStore(self.connection))
+        # Private seam: InboxWatcher.delivery is the collaborator that persists
+        # a notice before the acknowledgment.
+        self.watcher = InboxWatcher(self.delivery, None, None, None, None)
+        self.inbox = NativeInbox(server.request, SECRET)
 
-def head_of(mail):
-    # Private seam: the Mailbox owns this sqlite handle (mail.db); a refactor of
-    # _external.Mailbox that renames it must update this helper.
-    row = mail.db.execute("SELECT ref FROM timeline_progress").fetchone()
-    return row[0] if row else None
-
-
-async def check_disconnect(provider):
-    """A refused connection and a lost reply, with the reservation and the ids."""
-    for mode, request_id in (("connect", REQUEST), ("timeout", REQUEST + "-lost")):
-        wire = FaultWire(provider, mode)
-        async with boundary(provider, wire.http) as at:
-            with TemporaryDirectory() as directory:
-                mail = Mailbox(
-                    at.room, Path(directory) / "outgoing", "scope", at.room_id, AGENT
-                )
-                try:
-                    native = provider == "native"
-                    with pytest.raises(ProviderError) as failed:
-                        await mail.send(PEER, TEXT, request_id)
-                    # Proven non-transmission is not_sent everywhere; a lost reply is
-                    # outcome_unknown everywhere. Native uses the same vocabulary.
-                    assert failed.value.code == (
-                        "not_sent" if mode == "connect" else "outcome_unknown"
-                    )
-                    assert SECRET not in str(failed.value)
-                    assert PAYLOAD not in str(failed.value)
-                    # One attempt only: no automatic resend.
-                    assert len(wire.attempts) == 1
-                    assert len(wire.accepted) == (0 if mode == "connect" else 1)
-
-                    wire.mode = "accept"
-                    if mode == "connect":
-                        # The reservation was released, so the caller's retry
-                        # carries the same client request id and posts once.
-                        receipt = await mail.send(PEER, TEXT, request_id)
-                        if native:
-                            assert receipt == {
-                                "message_id": json.dumps(
-                                    {"message_id": 42},
-                                    sort_keys=True,
-                                    separators=(",", ":"),
-                                )
-                            }
-                        else:
-                            assert receipt == {"message_id": "42"}
-                        assert len(wire.attempts) == 2
-                        assert len(wire.accepted) == 1
-                        first, second = wire.attempts
-                        if provider == "feishu":
-                            assert first[1]["uuid"] == second[1]["uuid"]
-                        elif provider == "native":
-                            # The Mailbox derives one wire request id; the retry
-                            # must carry the identical body and id.
-                            assert first[1] == second[1]
-                            assert first[1]["client_message_id"]
-                        else:
-                            # Slack carries no request id on the wire; the
-                            # identical body plus one reservation key is the
-                            # evidence that the retry reused the same request.
-                            assert first == second
-                    else:
-                        # An uncertain outcome stays uncertain: a defined error
-                        # and no second effect, never a resend.
-                        with pytest.raises(ProviderError) as blocked:
-                            await mail.send(PEER, TEXT, request_id)
-                        assert blocked.value.code == "outcome_unknown"
-                        assert len(wire.attempts) == 1
-                        assert len(wire.accepted) == (0 if mode == "connect" else 1)
-                finally:
-                    mail.close()
-
-
-async def check_duplicate_history(provider):
-    """A repeated reference in one page, then the same page replayed."""
-    native = provider == "native"
-    if native:
-        # Ascending ids with the second id repeated, so the refusal comes from
-        # the duplicate and not from a descending page.
-        rows = page_rows(
-            provider,
-            [
-                (1, AUTHOR_A, wire_text("peer", AGENT, "first")),
-                (2, AUTHOR_B, wire_text("peer", AGENT, "second")),
-                (2, AUTHOR_B, wire_text("peer", AGENT, "second")),
-            ],
+    async def drain(self):
+        # Private seam: InboxWatcher._drain is the persist-then-acknowledge loop.
+        await self.watcher._drain(
+            self.inbox, SimpleNamespace(scope="scope"), None, lambda room: None
         )
-    else:
-        rows = page_rows(
-            provider,
-            [
-                ("2", AUTHOR_B, wire_text("peer", AGENT, "second")),
-                ("1", AUTHOR_A, wire_text("peer", AGENT, "first")),
-                ("1", AUTHOR_A, wire_text("peer", AGENT, "first")),
-            ],
-        )
-    if native:
-        # The unique (1, 2) prefix applies on its own from the same checkpoint,
-        # which proves the later refusal is caused by the repeated id.
-        prefix = Replay(
-            provider,
-            page_rows(
-                provider,
-                [
-                    (1, AUTHOR_A, wire_text("peer", AGENT, "first")),
-                    (2, AUTHOR_B, wire_text("peer", AGENT, "second")),
-                ],
-            ),
-        )
-        async with boundary(provider, prefix.http) as at_prefix:
-            with TemporaryDirectory() as directory:
-                mail = Mailbox(
-                    at_prefix.room,
-                    Path(directory) / "history",
-                    "scope",
-                    at_prefix.room_id,
-                    AGENT,
-                )
-                try:
-                    await mail.synchronize()
-                    applied_prefix = rows_of(mail)
-                    assert len(applied_prefix) == 2
-                    # Both prefix events are applied, and the head is one of
-                    # them. Which one is the head follows the Mailbox's
-                    # newest-first assumption for a native ascending page, so
-                    # the assertion does not pin that choice.
-                    assert {str(row[1]) for row in applied_prefix} == {"1", "2"}
-                    assert head_of(mail) in {
-                        applied_prefix[0][1],
-                        applied_prefix[-1][1],
-                    }
-                    assert prefix.reads == 1
-                finally:
-                    mail.close()
-    wire = Replay(provider, rows)
-    async with boundary(provider, wire.http) as at:
-        with TemporaryDirectory() as directory:
-            mail = Mailbox(
-                at.room, Path(directory) / "history", "scope", at.room_id, AGENT
-            )
-            try:
-                if native:
-                    # The same page with the repeated id is refused by the
-                    # adapter's monotonic guard at the duplicate, so nothing
-                    # reaches the Mailbox.
-                    with pytest.raises(ClientError) as failed:
-                        await mail.synchronize()
-                    assert failed.value.code == "unavailable"
-                    assert rows_of(mail) == []
-                    assert head_of(mail) is None
-                    assert wire.reads == 1
-                    return
-                await mail.synchronize()
-                applied = rows_of(mail)
-                assert [row[1] for row in applied] == ["1", "2"]
-                assert len(applied) == 2
-                assert mail.unread_count(AGENT) == 2
-                head = head_of(mail)
-                assert head == "2"
-                # The provider replays the same page.
-                await mail.synchronize()
-                assert rows_of(mail) == applied
-                assert mail.unread_count(AGENT) == 2
-                assert head_of(mail) == head
-                assert wire.reads == 2
-            finally:
-                mail.close()
+
+    def stored(self):
+        # A separate connection sees committed rows only.
+        with closing(sqlite3.connect(self.database)) as audit:
+            return audit.execute(
+                "SELECT binding_scope, event_id FROM notices ORDER BY event_id"
+            ).fetchall()
+
+    def close(self):
+        self.connection.close()
 
 
-async def check_dropped_ack(provider):
-    """A lost acknowledgment, redelivery, and the durable local checkpoint."""
-    if provider == "native":
-        event = {
-            "event_id": 7,
-            "kind": "mention",
-            "message": {
-                "message_id": 7,
-                "room_id": NATIVE_ROOM,
-                "sender_member_id": NATIVE_AUTHOR,
-                "text": "ping",
-            },
-        }
-        wire = AckWire([event])
-        async with boundary(provider, wire.http) as at:
-            with TemporaryDirectory() as directory:
-                database = Path(directory) / "notices.sqlite3"
-                connection = sqlite3.connect(database)
-                store = NoticeStore(connection)
-                delivery = _NoticeDelivery(store)
-                # Private seam: InboxWatcher.delivery is the collaborator that
-                # persists a notice before the acknowledgment.
-                watcher = InboxWatcher(delivery, None, None, None, None)
-                session = SimpleNamespace(scope="scope")
-                inbox = NativeInbox(at.server.request, SECRET)
-                try:
-                    with pytest.raises(ClientError) as failed:
-                        # Private seam: InboxWatcher._drain is the persist-then-ack
-                        # loop; a refactor of it must update this case.
-                        await watcher._drain(inbox, session, None, lambda room: None)
-                    assert failed.value.code == "unavailable"
-                    # The lost acknowledgment is not retried automatically.
-                    assert len(wire.acks) == 1
-                    assert len(wire.reads) == 1
-                    # The next read redelivers the unacknowledged event.
-                    # Private seam: the same InboxWatcher._drain loop, second pass.
-                    await watcher._drain(inbox, session, None, lambda room: None)
-                    assert len(wire.reads) == 2
-                    assert wire.reads[0]["after"] == wire.reads[1]["after"] == "0"
-                    # The acknowledgment is retried with the same ids.
-                    assert len(wire.acks) == 2
-                    assert wire.acks[0] == wire.acks[1]
-                    assert wire.acks[0][0] == "/v1/inbox/7/ack"
-                    # One stored notice, even though the redelivery offered it again.
-                    assert delivery.calls == [7, 7]
-                finally:
-                    connection.close()
-                audit = sqlite3.connect(database)
-                try:
-                    stored = audit.execute(
-                        "SELECT binding_scope, event_id FROM notices"
-                    ).fetchall()
-                finally:
-                    audit.close()
-                assert stored == [("scope", 7)]
-        return
-
-    # Slack and Feishu have no acknowledgment protocol. The durable equivalent
-    # is the Mailbox head and the local sequence, which must absorb a replay.
-    rows = page_rows(provider, [("1", AUTHOR_A, wire_text("peer", AGENT, "once"))])
-    wire = Replay(provider, rows)
-    async with boundary(provider, wire.http) as at:
-        assert not hasattr(at.room, "acknowledge")
-        with TemporaryDirectory() as directory:
-            mail = Mailbox(
-                at.room, Path(directory) / "history", "scope", at.room_id, AGENT
-            )
-            try:
-                await mail.synchronize()
-                applied = rows_of(mail)
-                head = head_of(mail)
-                assert [row[0] for row in applied] == [1]
-                assert head == "1"
-                # Nothing was acknowledged, so the provider delivers the page again.
-                await mail.synchronize()
-                assert wire.reads == 2
-                assert rows_of(mail) == applied
-                assert head_of(mail) == head
-                assert mail.unread_count(AGENT) == 1
-                # No acknowledgment-shaped request was ever made: the only
-                # requests are the authorize call and the history reads.
-                allowed = (
-                    {"/api/auth.test", "/api/conversations.history"}
-                    if provider == "slack"
-                    else {FEISHU_TOKEN, GROUP_POSTS["feishu"]}
-                )
-                assert {path for _, path in wire.requests} <= allowed
-            finally:
-                mail.close()
+@asynccontextmanager
+async def consumer(wire):
+    async with boundary(wire.http) as at:
+        with TemporaryDirectory() as directory, closing(
+            Consumer(at.server, Path(directory) / "notices.sqlite3")
+        ) as client:
+            yield client
 
 
-async def check_restart_retry(provider):
-    """A durable reservation across a restart, and an uncertain one that blocks.
+def assert_no_leak(error):
+    for text in (str(error), repr(error)):
+        assert SECRET not in text
+        assert PAYLOAD not in text
 
-    Slack and Feishu keep the Mailbox reservation, which replays the original
-    receipt after a restart with zero new posts.
 
-    Native evidence is the client-side contract only. The Mailbox is
-    external-provider-only and cannot persist a native receipt, so the native
-    variant runs the real durable room-command path instead: a restart is a new
-    ``NativeSender`` created after the first one is discarded, an uncertain
-    reservation is never resent automatically and stays blocked until an
-    explicit authorized same-operation-ID idempotent write recovers the original
-    receipt, and an explicit caller retry after a proven not_sent failure makes
-    exactly one upstream attempt with the same client request id and operation
-    ID. The durable receipt recovery for native rests on Server idempotency by
-    ``operation_id`` within the generation, which these adapter tests exercise
-    at the client boundary only.
-    """
-    if provider == "native":
-        await check_native_restart_retry()
-        return
-
-    wire = FaultWire(provider, "accept")
-    async with boundary(provider, wire.http) as at:
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "outgoing"
-            first = Mailbox(at.room, path, "scope", at.room_id, AGENT)
-            try:
-                receipt = await first.send(PEER, TEXT, REQUEST)
-            finally:
-                first.close()
-            assert len(wire.accepted) == 1
-            # The adapter carries no reservation state; the Mailbox database does.
-            second = Mailbox(at.room, path, "scope", at.room_id, AGENT)
-            try:
-                assert await second.send(PEER, TEXT, REQUEST) == receipt
-                assert len(wire.accepted) == 1
-                assert len(wire.attempts) == 1
-
-                wire.mode = "timeout"
-                with pytest.raises(ProviderError) as failed:
-                    await second.send(PEER, TEXT, REQUEST + "-uncertain")
-                assert failed.value.code == "outcome_unknown"
-                assert len(wire.accepted) == 2
-            finally:
-                second.close()
-            third = Mailbox(at.room, path, "scope", at.room_id, AGENT)
-            try:
-                # The uncertain reservation stays blocked until an authoritative
-                # negative lookup is possible: a defined error and zero posts.
-                with pytest.raises(ProviderError) as blocked:
-                    await third.send(PEER, TEXT, REQUEST + "-uncertain")
-                assert blocked.value.code == "outcome_unknown"
+async def check_disconnect():
+    """A refused connection and a lost reply, with the request identity."""
+    message = TextMessage(NATIVE_ROOM, REQUEST, TEXT)
+    for mode, code in (("connect", "not_sent"), ("timeout", "outcome_unknown")):
+        wire = FaultWire(mode)
+        async with boundary(wire.http) as at:
+            sender = NativeSender(at.server.request, SECRET, None, None)
+            with pytest.raises(ClientError) as failed:
+                await sender.send_message(message)
+            assert failed.value.code == code
+            assert_no_leak(failed.value)
+            # One attempt only: no automatic resend.
+            assert len(wire.attempts) == 1
+            assert len(wire.accepted) == (0 if mode == "connect" else 1)
+            if mode == "connect":
+                # Proven non-transmission: the caller's retry carries the same
+                # body and client request ID, and posts once.
+                wire.mode = "accept"
+                assert await sender.send_message(message) == {"message_id": 42}
                 assert len(wire.attempts) == 2
-                assert len(wire.accepted) == 2
-            finally:
-                third.close()
+                assert len(wire.accepted) == 1
+                first, second = wire.attempts
+                assert first == second
+                assert first[1]["client_message_id"] == REQUEST
+
+
+async def assert_page_refused(wire, client):
+    """The adapter refuses the whole page: no notice and no acknowledgment."""
+    with pytest.raises(ClientError) as failed:
+        await client.drain()
+    assert failed.value.code == "unavailable"
+    assert client.stored() == []
+    assert client.delivery.calls == []
+    assert wire.acks == []
+    assert len(wire.reads) == 1
+
+
+async def check_duplicate_history():
+    """A repeated event ID in one page, and the same inbox delivered again."""
+    # The unique prefix applies on its own, which proves that the repeated ID
+    # causes the refusal below.
+    prefix = AckWire([mention(1), mention(2, author=AUTHOR_B)])
+    async with consumer(prefix) as client:
+        await client.drain()
+        assert client.stored() == [("scope", 1), ("scope", 2)]
+        assert len(prefix.acks) == 2
+        # Both events were acknowledged, so the next drain adds nothing.
+        await client.drain()
+        assert client.stored() == [("scope", 1), ("scope", 2)]
+        assert len(prefix.acks) == 2
+
+    wire = AckWire(
+        [mention(1), mention(2, author=AUTHOR_B), mention(2, author=AUTHOR_B)]
+    )
+    async with consumer(wire) as client:
+        await assert_page_refused(wire, client)
+
+
+async def check_dropped_ack():
+    """A lost acknowledgment, redelivery, and one stored notice."""
+    wire = AckWire([mention(7)], drop=True)
+    async with consumer(wire) as client:
+        with pytest.raises(ClientError) as failed:
+            await client.drain()
+        assert failed.value.code == "unavailable"
+        # The lost acknowledgment is not retried automatically.
+        assert len(wire.acks) == 1
+        assert len(wire.reads) == 1
+        # The next read redelivers the unacknowledged event.
+        await client.drain()
+        assert len(wire.reads) == 2
+        assert wire.reads[0]["after"] == wire.reads[1]["after"] == "0"
+        # The acknowledgment is retried with the same ids.
+        assert len(wire.acks) == 2
+        assert wire.acks[0] == wire.acks[1]
+        assert wire.acks[0][0] == "/v1/inbox/7/ack"
+        # One stored notice, even though the redelivery offered it again.
+        assert client.delivery.calls == [7, 7]
+        assert client.stored() == [("scope", 7)]
 
 
 def assert_equal(actual, expected, message=""):
@@ -1040,7 +580,7 @@ async def check_native_restart_retry():
         with TemporaryDirectory() as directory, open_room_store(
             Path(directory) / "client.sock"
         ) as store:
-            async with boundary("native", wire.http) as at:
+            async with boundary(wire.http) as at:
                 commands = RoomCommands(store, at.server.request, lambda _: True)
 
                 # Private seam: this closure stands in for the
@@ -1167,7 +707,7 @@ async def check_native_restart_retry():
         with TemporaryDirectory() as directory:
             path = Path(directory) / "client.sock"
             with open_room_store(path) as store:
-                async with boundary("native", wire.http) as at:
+                async with boundary(wire.http) as at:
                     commands = RoomCommands(store, at.server.request, lambda _: True)
 
                     def submit(params, commands=commands):
@@ -1180,7 +720,7 @@ async def check_native_restart_retry():
                     assert len(wire.posts) == 1
                     assert len(wire.accepted) == 1
             with open_room_store(path) as store:
-                async with boundary("native", wire.http) as at:
+                async with boundary(wire.http) as at:
                     commands = RoomCommands(store, at.server.request, lambda _: True)
 
                     def submit(params, commands=commands):
@@ -1207,7 +747,7 @@ async def check_native_restart_retry():
         with TemporaryDirectory() as directory:
             path = Path(directory) / "client.sock"
             with open_room_store(path) as store:
-                async with boundary("native", wire.http) as at:
+                async with boundary(wire.http) as at:
                     commands = RoomCommands(store, at.server.request, lambda _: True)
                     with pytest.raises(ClientError) as failed:
                         await commands.execute(binding, kind, params)
@@ -1215,7 +755,7 @@ async def check_native_restart_retry():
                     assert len(wire.posts) == 1
                     assert len(wire.accepted) == 1
             with open_room_store(path) as store:
-                async with boundary("native", wire.http) as at:
+                async with boundary(wire.http) as at:
                     commands = RoomCommands(store, at.server.request, lambda _: True)
                     await commands.retry_pending(binding)
                     assert len(wire.posts) == 1, "no automatic reconnect replay"
@@ -1265,102 +805,56 @@ async def check_native_restart_retry():
         )
 
 
-async def check_revoked(provider):
-    """A revoked credential on the post, and for Feishu also on the read."""
-    denials = ("token_revoked", "not_in_channel") if provider == "slack" else ("revoked",)
-    for denial in denials:
-        wire = RevokedWire(provider, denial)
-        async with boundary(provider, wire.http) as at:
-            with TemporaryDirectory() as directory:
-                mail = Mailbox(
-                    at.room, Path(directory) / "outgoing", "scope", at.room_id, AGENT
-                )
-                try:
-                    native = provider == "native"
-                    with pytest.raises(ProviderError) as failed:
-                        await mail.send(PEER, TEXT, REQUEST)
-                    # Native maps a rejected member credential to not_registered;
-                    # the group adapters map a revoked app to access_denied.
-                    assert failed.value.code == (
-                        "not_registered" if native else "access_denied"
-                    )
-                    assert SECRET not in str(failed.value)
-                    assert PAYLOAD not in str(failed.value)
-                    assert repr(failed.value).count(SECRET) == 0
-                    assert wire.accepted == []
-                    assert len(wire.attempts) == 1
+async def check_revoked():
+    """A revoked member credential on the post and on the read."""
+    message = TextMessage(NATIVE_ROOM, REQUEST, TEXT)
+    wire = RevokedWire()
+    async with boundary(wire.http) as at:
+        sender = NativeSender(at.server.request, SECRET, None, None)
+        inbox = NativeInbox(at.server.request, SECRET)
+        for refused in (sender.send_message(message), inbox.read_changes(None)):
+            with pytest.raises(ClientError) as failed:
+                await refused
+            assert failed.value.code == "not_registered"
+            assert_no_leak(failed.value)
+        assert wire.accepted == []
+        assert len(wire.attempts) == 1
 
-                    if provider == "feishu":
-                        with pytest.raises(ProviderError) as unreadable:
-                            await mail.read()
-                        assert unreadable.value.code == "access_denied"
-                        assert SECRET not in str(unreadable.value)
-
-                    wire.denied = False
-                    if native:
-                        # Native has no releasable outcome: the reservation stays
-                        # uncertain and an identical retry posts nothing.
-                        with pytest.raises(ProviderError) as blocked:
-                            await mail.send(PEER, TEXT, REQUEST)
-                        assert blocked.value.code == "outcome_unknown"
-                        assert wire.accepted == []
-                        assert len(wire.attempts) == 1
-                    else:
-                        # The reservation was released, so the retry posts once.
-                        assert await mail.send(PEER, TEXT, REQUEST) == {
-                            "message_id": "42"
-                        }
-                        assert len(wire.accepted) == 1
-                        assert len(wire.attempts) == 2
-                finally:
-                    mail.close()
+        # Nothing is resent when access returns. An explicit retry posts once.
+        wire.denied = False
+        assert (await inbox.read_changes(None)).changes == ()
+        assert len(wire.attempts) == 1
+        assert await sender.send_message(message) == {"message_id": 42}
+        assert len(wire.accepted) == 1
+        assert wire.attempts[0] == wire.attempts[1]
 
 
 async def _unused(*args, **kwargs):
     return None
 
 
-async def check_private_send_no_leak(provider):
-    """A private send never reaches the group conversation."""
+async def check_private_send_no_leak():
+    """A private send never reaches a room conversation."""
     params = {"dm_id": DM, "client_message_id": REQUEST, "text": TEXT}
-    if provider == "native":
-        wire = PrivateWire()
-    else:
-        wire = GroupWire(provider)
-    async with boundary(provider, wire.http) as at:
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            mail = Mailbox(at.room, root / "history", "scope", at.room_id, AGENT)
-            backend = RoomBackend(mail, "key", root, "Design", "workspace")
-            try:
-                with pytest.raises(ClientError) as denied:
-                    await backend.execute("key", "send_dm", params)
-                assert denied.value.code == "private_transport_unavailable"
-                # The denial precedes every group read and every group post.
-                assert wire.requests == []
-            finally:
-                await backend.shutdown()
-                mail.close()
+    session = Session(
+        binding=Binding(
+            binding_key="key",
+            member_token=SECRET,
+            harness_instance_id="codex",
+            session_key="session",
+        ),
+        scope="scope",
+        revision=1,
+        member_id=NATIVE_MEMBER,
+    )
+    wire = PrivateWire()
+    async with boundary(wire.http) as at:
 
-            if provider != "native":
-                return
-
-            # The same private send over the authorized native private path.
-            session = Session(
-                binding=Binding(
-                    binding_key="key",
-                    member_token=SECRET,
-                    harness_instance_id="codex",
-                    session_key="session",
-                ),
-                scope="scope",
-                revision=1,
-                member_id=NATIVE_MEMBER,
-            )
+        def send(secure_private):
             # Private seam: the Coordinator binding, delivery and lifecycle
             # collaborators are stubs here; only the private send routing is real.
             coordinator = Coordinator(
-                _Bindings(session),
+                _Bindings(session, secure_private),
                 _Delivery(),
                 None,
                 SimpleNamespace(sync_retirement=_unused),
@@ -1370,156 +864,92 @@ async def check_private_send_no_leak(provider):
                 watcher=None,
                 inbox_reader=NativeInbox,
             )
-            receipt = await coordinator.execute(
+            return coordinator.execute(
                 "key", "send_dm", params, session_ref={"kind": "codex", "id": "session"}
             )
-            assert receipt == {"message_id": 42}
-            assert wire.private == [
-                ("POST", f"/v1/dms/{DM}/messages", "Bearer " + SECRET)
-            ]
-            # The authorized private path never touched the group conversation.
-            assert wire.requests == []
+
+        # A profile without a private path refuses before any request.
+        with pytest.raises(ClientError) as denied:
+            await send(False)
+        assert denied.value.code == "private_transport_unavailable"
+        assert wire.requests == [] and wire.private == []
+
+        assert await send(True) == {"message_id": 42}
+        assert wire.private == [("POST", f"/v1/dms/{DM}/messages", "Bearer " + SECRET)]
+        assert wire.requests == []
 
 
-class RacingWire(Replay):
-    """A replay whose read yields, so two syncs really overlap."""
-
-    async def http(self, request):
-        await asyncio.sleep(0)
-        return await super().http(request)
-
-
-async def check_concurrent_read(provider):
-    """Two racing syncs on the same boundary and the same durable mailbox."""
-    ref = 1 if provider == "native" else "1"
-    rows = page_rows(provider, [(ref, AUTHOR_A, wire_text("peer", AGENT, "once"))])
-    wire = RacingWire(provider, rows)
-    async with boundary(provider, wire.http) as at:
+async def check_concurrent_read():
+    """Two drains read the same event before either one acknowledges it."""
+    wire = AckWire([mention(1)], gate=Gate(2))
+    async with boundary(wire.http) as at:
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "history"
-            first = Mailbox(at.room, path, "scope", at.room_id, AGENT)
-            second = Mailbox(at.room, path, "scope", at.room_id, AGENT)
-            try:
-                results = await asyncio.gather(
-                    first.synchronize(), second.synchronize(), return_exceptions=True
-                )
-                # Both syncs succeed: the loser of the head compare-and-set
-                # retries once after re-reading the first page and applies
-                # nothing.
-                assert len(results) == 2
-                assert all(isinstance(result, str) for result in results)
-                # One row per reference, and the head is unchanged.
-                # The timeline and progress columns are TEXT, so a native event
-                # id is stored as its decimal text.
-                assert [row[1] for row in rows_of(first)] == ["1"]
-                assert len(rows_of(second)) == 1
-                assert head_of(first) == head_of(second) == "1"
-                assert first.unread_count(AGENT) == 1
-                # Two reads when the loser scanned after the winner committed,
-                # three when its retry re-read the first page.
-                assert wire.reads in (2, 3)
-            finally:
-                first.close()
-                second.close()
+            database = Path(directory) / "notices.sqlite3"
+            with (
+                closing(Consumer(at.server, database)) as first,
+                closing(Consumer(at.server, database)) as second,
+            ):
+                stored_at_ack = []
+                wire.on_ack = lambda: stored_at_ack.append(first.stored())
+                await asyncio.gather(first.drain(), second.drain())
+                assert len(wire.reads) == 2
+                assert first.delivery.calls == second.delivery.calls == [1]
+                # Both drains succeed and share one stored notice.
+                assert first.stored() == second.stored() == [("scope", 1)]
+                assert wire.acks == [("/v1/inbox/1/ack", None)] * 2
+                # The notice was on disk before each acknowledgment.
+                assert stored_at_ack == [[("scope", 1)]] * 2
 
 
-async def check_continuation_loop(provider):
-    """A repeated cursor and the 999-page cap."""
-    for mode in ("repeat", "cap"):
-        wire = CursorWire(provider, mode)
-        async with boundary(provider, wire.http) as at:
-            with TemporaryDirectory() as directory:
-                mail = Mailbox(
-                    at.room, Path(directory) / "history", "scope", at.room_id, AGENT
-                )
-                try:
-                    if mode == "repeat" and provider == "native":
-                        # The native adapter's monotonic guard refuses a page
-                        # that repeats the boundary before the Mailbox sees a
-                        # repeated cursor.
-                        with pytest.raises(ClientError) as failed:
-                            await mail.synchronize()
-                        assert failed.value.code == "unavailable"
-                    else:
-                        with pytest.raises(ProviderError) as failed:
-                            await mail.synchronize()
-                        assert failed.value.code == "history_gap"
-                    assert rows_of(mail) == []
-                    assert head_of(mail) is None
-                    if mode == "cap":
-                        assert wire.reads == 1000
-                finally:
-                    mail.close()
+async def check_continuation_loop():
+    """The cursor always advances, and a page that repeats is refused."""
+    wire = PagedWire("advance")
+    async with consumer(wire) as client:
+        await client.drain()
+        # The last page is full, so one empty read ends the walk.
+        assert wire.after == [0, 100, 200, 300]
+        assert wire.acks == list(range(1, 301))
+        assert client.stored() == [("scope", event_id) for event_id in wire.acks]
+
+    wire = PagedWire("repeat")
+    async with consumer(wire) as client:
+        with pytest.raises(ClientError) as failed:
+            await client.drain()
+        assert failed.value.code == "unavailable"
+        # The first page applied once. The repeat applied nothing and ended the walk.
+        assert wire.after == [0, 100]
+        assert wire.acks == list(range(1, 101))
+        assert client.stored() == [("scope", event_id) for event_id in wire.acks]
 
 
-async def check_duplicate_ref_first_wins(provider):
-    """A repeated reference with a different body and author."""
-    ref = 9 if provider == "native" else "9"
-    other = 8 if provider == "native" else "8"
-    wire = Replay(
-        provider,
-        page_rows(
-            provider,
-            [
-                (ref, AUTHOR_A, wire_text("first", AGENT, "first body")),
-                (ref, AUTHOR_B, wire_text("second", AGENT, "second body")),
-                (other, AUTHOR_A, wire_text("first", AGENT, "other body")),
-            ],
-        ),
+async def check_duplicate_ref_first_wins():
+    """A repeated event ID with a different body and author."""
+    wire = AckWire(
+        [
+            mention(9, text="first body"),
+            mention(9, author=AUTHOR_B, text="second body"),
+            mention(10, text="other body"),
+        ]
     )
-    async with boundary(provider, wire.http) as at:
-        with TemporaryDirectory() as directory:
-            mail = Mailbox(
-                at.room, Path(directory) / "history", "scope", at.room_id, AGENT
-            )
-            try:
-                if provider == "native":
-                    # A repeated Server event id never reaches the timeline.
-                    with pytest.raises(ClientError) as failed:
-                        await mail.synchronize()
-                    assert failed.value.code == "unavailable"
-                    assert rows_of(mail) == []
-                    assert head_of(mail) is None
-                    return
-                # A stored reference that reappears with a different author is
-                # an anomaly, not a supported shape: the first stored row wins
-                # and the Mailbox refuses.
-                with pytest.raises(ProviderError) as refused:
-                    await mail.synchronize()
-                assert refused.value.code == "duplicate_reference"
-                # The refusal rolls back the whole page, applies no other row
-                # from it and leaves the cursor unchanged.
-                assert rows_of(mail) == []
-                assert mail.unread_count(AGENT) == 0
-                assert head_of(mail) is None
-                refusal = mail.status()["refusal"]
-                assert refusal["code"] == "duplicate_reference"
-                assert refusal["reference"] == "9"
-                # It is sticky: an automatic retry repeats the same refusal.
-                with pytest.raises(ProviderError) as repeated:
-                    await mail.synchronize()
-                assert repeated.value.code == "duplicate_reference"
-                assert rows_of(mail) == []
-                assert head_of(mail) is None
-            finally:
-                mail.close()
+    async with consumer(wire) as client:
+        await assert_page_refused(wire, client)
 
 
-async def exercise(provider, case):
+async def exercise(case):
     await {
         "disconnect": check_disconnect,
         "duplicate_history": check_duplicate_history,
         "dropped_ack": check_dropped_ack,
-        "restart_retry": check_restart_retry,
+        "restart_retry": check_native_restart_retry,
         "revoked": check_revoked,
         "private_send_no_leak": check_private_send_no_leak,
         "concurrent_read": check_concurrent_read,
         "continuation_loop": check_continuation_loop,
         "duplicate_ref_first_wins": check_duplicate_ref_first_wins,
-    }[case](provider)
+    }[case]()
 
 
 @pytest.mark.parametrize("case", FAULT_V1)
-@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("provider", ["native"])
 def test_v1(provider, case):
-    asyncio.run(exercise(provider, case))
+    asyncio.run(exercise(case))
