@@ -385,6 +385,19 @@ def test_self_retirement_can_be_retried_without_restoring_access(lifecycle):
         error(get(restarted, "target", path), 401, "unauthorized")
 
 
+def test_leaving_a_room_refuses_a_request_body(lifecycle):
+    client, *_ = lifecycle
+    path = room(client)
+    join(client, "target", path)
+    confirm(client, "target", path)
+    refused = post(client, "target", f"{path}/leave", json={"reason": "done"})
+    error(refused, 422, "invalid_request")
+    # The refused request changed nothing, and the same request without a body works.
+    assert get(client, "target", f"{path}/members").status_code == 200
+    assert post(client, "target", f"{path}/leave").status_code == 200
+    error(get(client, "target", f"{path}/members"), 404, "not_found")
+
+
 def test_owner_departure_notice_is_durable_and_recipient_scoped(lifecycle):
     client, _, db_path, _, member, _ = lifecycle
     path = room(client)

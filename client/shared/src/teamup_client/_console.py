@@ -49,7 +49,6 @@ NATIVE_GENERATION_PROBE_SECONDS = 3
 NATIVE_GENERATION_TOTAL_SECONDS = 6
 REJECT_DRAIN_SECONDS = 1
 CONSOLE_REQUEST_SECONDS = 18
-PROVIDER_BOARD_SECONDS = 60
 ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
 ROOM_READ_PATHS = {
     "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
@@ -988,8 +987,7 @@ class ConsoleSession:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, loop, session, secret, loopback_host=None, projection=None, **kwargs):
-        self._projection = projection
+    def __init__(self, *args, loop, session, secret, loopback_host=None, **kwargs):
         self._loop = loop
         self._loopback_host = loopback_host
         self._session = session
@@ -1120,17 +1118,6 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"state": "unauthorized"})
             return
-        if self._projection is not None:
-            try:
-                params = self._params(target.query)
-                if target.path == "/api/room-board":
-                    self._board_params(params)
-                    self._action_body(required=False)
-            except ValueError:
-                self._json(400, {"state":"invalid_request"})
-                return
-            self._run(self._projection(target.path, params))
-            return
         if target.path == "/api/connection" and not target.query:
             if self._loopback_host is None or self._session.managed_connection is None:
                 self._json(404, {"state": "not_found"})
@@ -1208,9 +1195,6 @@ class Handler(BaseHTTPRequestHandler):
         self._run(operation)
 
     def do_POST(self):
-        if self._projection is not None and self.path.partition("?")[0] != "/api/room-board":
-            self._json(403, {"state":"forbidden"})
-            return
         if not self._origin_allowed(write=True):
             self._json(403, {"state": "forbidden"})
             return
@@ -1219,11 +1203,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             target = urlsplit(self.path)
-            if self._projection is not None:
-                params = self._params(target.query)
-                self._board_params(params)
-                self._run(self._projection(target.path, params, draft=self._board_draft()), write=True)
-                return
             if target.path == "/api/connection/stop-for-update":
                 if self._loopback_host is None or self._session.finish_update is None:
                     self._json(404, {"state": "not_found"})
@@ -1744,8 +1723,7 @@ class Handler(BaseHTTPRequestHandler):
             pending = operation
         future = asyncio.run_coroutine_threadsafe(pending, self._loop)
         try:
-            provider_post = write and self._projection is not None
-            timeout = PROVIDER_BOARD_SECONDS if provider_post else (
+            timeout = (
                 ROOM_REQUEST_SECONDS
                 if not write and urlsplit(self.path).path in ROOM_READ_PATHS
                 else CONSOLE_REQUEST_SECONDS
@@ -1753,7 +1731,7 @@ class Handler(BaseHTTPRequestHandler):
             data = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._json(503, {"state": "outcome_unknown" if provider_post else "unavailable"})
+            self._json(503, {"state": "unavailable"})
         except (
             ClientError,
             OSError,
@@ -1763,7 +1741,7 @@ class Handler(BaseHTTPRequestHandler):
             sqlite3.Error,
             concurrent.futures.CancelledError,
         ):
-            self._json(503, {"state": "outcome_unknown" if provider_post else "unavailable"})
+            self._json(503, {"state": "unavailable"})
         else:
             status = (
                 {
@@ -1789,8 +1767,6 @@ class Handler(BaseHTTPRequestHandler):
                     "unavailable": 503,
                 }.get(data.get("state"), 503)
                 if write
-                else 400 if self._projection is not None and data.get("state") == "invalid_request"
-                else 403 if self._projection is not None and data.get("state") == "unauthorized"
                 else 409 if data.get("state") == "member_identity_changed" or (desktop and data.get("state") == "sign_in_required") else 200
             )
             self._json(status, data)
@@ -2130,7 +2106,7 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None, projection=None,
+    finish_update=None,
 ):
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
@@ -2139,7 +2115,7 @@ async def serve_console(
         managed_connection=managed_connection, finish_update=finish_update,
     )
     handler = partial(
-        Handler, loop=loop, session=session, projection=projection, secret=f"Bearer {token}".encode()
+        Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
     )
     async with AsyncExitStack() as listeners:
         server = ThreadingHTTPServer(("127.0.0.1", port), handler)
