@@ -433,7 +433,6 @@ class Stack:
         self.static_accounts = static_accounts
         from tests.scenarios._stack import scenario_temp_dir
 
-        self._cleanup_parent = None
         self.root = scenario_temp_dir("tuw-")
         if sys.platform != "win32":
             self.root.chmod(0o700)
@@ -498,5 +497,3 @@ class Stack:
             with suppress(Exception):
                 await asyncio.to_thread(self.server.stop)
             shutil.rmtree(self.root, ignore_errors=True)
-            if self._cleanup_parent is not None:
-                shutil.rmtree(self._cleanup_parent, ignore_errors=True)

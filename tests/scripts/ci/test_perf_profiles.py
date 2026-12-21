@@ -1,7 +1,4 @@
 import json
-import sys
-
-import pytest
 
 from tests.scenarios.perf import __main__ as perf
 
