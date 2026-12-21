@@ -9,16 +9,12 @@ from pathlib import Path
 
 import httpx
 
-from . import _server_settings, chat
+from . import _server_settings
 from ._config import ConfigError
 from ._connection import TransportError
-from ._room_runtime import serve_room
 from .communication import ProviderError
 
-FORMS = [
-    *_server_settings.FORMS,
-    *(adapter.SETTINGS for adapter in chat.ADAPTERS.values()),
-]
+FORMS = _server_settings.FORMS
 
 
 def validate(form: dict, values: dict) -> None:
@@ -47,20 +43,9 @@ async def handle(request: dict, ssh_program: Path) -> dict:
     values = request["values"]
     validate(form, values)
     if op in ("test", "create"):
-        if form["mode"] == "native":
-            path = Path(request["config"]).expanduser() if op == "create" else None
-            await _server_settings.prepare(kind, values, ssh_program, path)
-        else:
-            async with chat.configured_chat(kind, values, probe=True):
-                pass
+        path = Path(request["config"]).expanduser() if op == "create" else None
+        await _server_settings.prepare(kind, values, ssh_program, path)
         return {"state": "ready"}
-    if form["mode"] == "chat" and op == "serve":
-        async with chat.configured_chat(
-            kind, values, installation=request["installation"]
-        ) as mailbox:
-            assert mailbox is not None
-            await serve_room(mailbox, request)
-        return {"state": "closed"}
     raise ProviderError("invalid_request")
 
 

@@ -10,7 +10,7 @@ from ._config import create_connection_profile, server_origin
 from ._connection import SSHProvider, SSHSettings
 from .communication import ProviderError
 
-FORMS = [
+FORMS: list[dict] = [
     {
         "id": "ssh",
         "mode": "native",
