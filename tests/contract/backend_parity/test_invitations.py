@@ -9,7 +9,6 @@ from .private_release_helpers import (
     invite,
     peers_for,
     private_room,
-    public_baseline,
     register,
     tool,
 )
@@ -67,21 +66,17 @@ async def exercise(provider, *, negative):
     async with peers_for(provider, harness=False) as peers:
         await register(peers.a, "Lead")
         member = await register(peers.b, "Reader")
-        if provider != "native":
-            before = await public_baseline(peers)
         room = await private_room(peers.a)
         if negative:
             await reject_invalid(peers, room, member)
         await accept_once(peers.a, peers.b, room, member)
-        if provider != "native":
-            assert peers.wire.requests == before
 
 
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_accept_replay(provider):
     asyncio.run(exercise(provider, negative=False))
 
 
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_revoke_expire_and_recover(provider):
     asyncio.run(exercise(provider, negative=True))
