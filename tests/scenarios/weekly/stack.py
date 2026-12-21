@@ -428,12 +428,19 @@ class Stack:
     ):
         self.accounts = accounts
         self.static_accounts = static_accounts
-        self.root = Path(
-            tempfile.mkdtemp(
-                prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
+        if sys.platform == "win32":
+            from tests.integration.test_loop import private_data_dir
+
+            self._cleanup_parent = Path(tempfile.mkdtemp(prefix="tuw-"))
+            self.root = private_data_dir(self._cleanup_parent)
+        else:
+            self._cleanup_parent = None
+            self.root = Path(
+                tempfile.mkdtemp(
+                    prefix="tuw-", dir=os.environ.get("TEAMUP_SCENARIO_TMPDIR", "/tmp")
+                )
             )
-        )
-        self.root.chmod(0o700)
+            self.root.chmod(0o700)
         self.port = available_port()
         self.developers = {
             name: Developer(self.root, name, self.port) for name in names
@@ -495,3 +502,5 @@ class Stack:
             with suppress(Exception):
                 await asyncio.to_thread(self.server.stop)
             shutil.rmtree(self.root, ignore_errors=True)
+            if self._cleanup_parent is not None:
+                shutil.rmtree(self._cleanup_parent, ignore_errors=True)

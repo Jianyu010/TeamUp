@@ -293,7 +293,7 @@ class OpencodeAgent:
             try:
                 await asyncio.wait_for(process.wait(), self.options["turn_timeout"])
             except (TimeoutError, asyncio.CancelledError) as stop:
-                with_group(process, signal.SIGKILL)
+                with_group(process, getattr(signal, "SIGKILL", signal.SIGTERM))
                 with suppress(TimeoutError):
                     await asyncio.wait_for(process.wait(), timeout=2)
                 if isinstance(stop, asyncio.CancelledError):
@@ -315,12 +315,23 @@ class OpencodeAgent:
 
 def snapshot_output(stream) -> bytes:
     fd = stream.fileno()
-    return os.pread(fd, os.fstat(fd).st_size, 0)
+    size = os.fstat(fd).st_size
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, 0)
+    position = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        return os.read(fd, size)
+    finally:
+        os.lseek(fd, position, os.SEEK_SET)
 
 
 def with_group(process, sig) -> None:
     try:
-        os.killpg(process.pid, sig)
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, sig)
+        else:
+            process.kill()
     except (ProcessLookupError, PermissionError):
         pass
 
