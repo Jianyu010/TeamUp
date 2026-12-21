@@ -69,6 +69,9 @@ IN_FLIGHT_POLL_SECONDS = 0.5
 WAKE_UNCONFIRMED_SECONDS = 60
 # A turn can leave the queue shortly before it becomes visible in thread history.
 EARLIER_REVISION_CONFIRM_SECONDS = 5
+# Polls back off to 8 seconds. A longer silence means the computer or Client paused, and
+# some platforms count that time on the monotonic clock.
+EARLIER_REVISION_MAX_GAP_SECONDS = 30
 DELIVERY_POLL_WINDOW = 600
 DELIVERY_POLL_INSTRUCTION = (
     "Until the deadline, check teamup_binding_status before each poll. Stop if the check "
@@ -125,6 +128,7 @@ class DeliveryManager:
         *,
         transport_ready: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
         rebind_hold_seconds: float = DEFAULT_REBIND_HOLD_SECONDS,
     ):
         self._bindings = binding_view
@@ -135,6 +139,7 @@ class DeliveryManager:
         self._drivers = drivers
         self._transport_ready = transport_ready
         self._clock = clock
+        self._monotonic = monotonic
         self._rebind_hold_seconds = rebind_hold_seconds
         self._scope_owners: dict[str, tuple[tuple[str, str], int]] = {}
         self._held_scopes: dict[str, int] = {}
@@ -150,9 +155,9 @@ class DeliveryManager:
             WeakValueDictionary()
         )
         self._batch_checks: dict[DispatchKey, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
-        # The first terminal observation of a turn that took an earlier batch revision.
+        # The match, first and latest observation of a turn that took an earlier revision.
         self._earlier_matches: dict[
-            DispatchKey, tuple[tuple[str, int, str, str | None], float]
+            DispatchKey, tuple[tuple[str, int, str, str | None], float, float]
         ] = {}
         self._sync_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._background_tasks: set[asyncio.Task] = set()
@@ -337,6 +342,7 @@ class DeliveryManager:
         )
         dispatch_key = lease.dispatch_key
         self._batch_checks.pop(dispatch_key, None)
+        self._earlier_matches.pop(dispatch_key, None)
         if observation.status == "retracted":
             self._notices.clear_dispatch_slot(dispatch_key, slot, "waiting")
         elif observation.status == "completed":
@@ -922,10 +928,14 @@ class DeliveryManager:
         """True once a later observation repeats the same terminal match."""
         key = (slot.marker, slot.batch_revision, observation.status, observation.digest)
         previous = self._earlier_matches.get(dispatch_key)
-        now = self._clock()
-        if previous is None or previous[0] != key:
-            self._earlier_matches[dispatch_key] = (key, now)
+        now = self._monotonic()
+        if (
+            previous is None or previous[0] != key
+            or now - previous[2] > EARLIER_REVISION_MAX_GAP_SECONDS
+        ):
+            self._earlier_matches[dispatch_key] = (key, now, now)
             return False
+        self._earlier_matches[dispatch_key] = (key, previous[1], now)
         return now - previous[1] >= EARLIER_REVISION_CONFIRM_SECONDS
 
     async def _reconcile_earlier_revision(

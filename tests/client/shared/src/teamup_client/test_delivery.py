@@ -193,7 +193,7 @@ def test_queue_displacement_only_uses_non_resuming_transport(tmp_path, safe_noti
 
 
 class Rig:
-    def __init__(self, store, *, view=None, server=None, queue=None, clock=time.time):
+    def __init__(self, store, *, view=None, server=None, queue=None, clock=time.time, monotonic=None):
         self.view = view or BindingView()
         self.store = store
         self.server = server or Server()
@@ -224,6 +224,7 @@ class Rig:
             None,
             {"codex": self.queue},
             clock=clock,
+            monotonic=monotonic or clock,
             rebind_hold_seconds=0,
         )
 
@@ -705,6 +706,47 @@ def test_update_that_surfaces_late_is_not_released_or_sent_twice(tmp_path, wake_
             assert not await rig.manager._settle_in_flight(rig.session)
             assert store.state("scope", 31)["harness_state"] == "submitted"
             assert not harness.adds
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pause", ["wall-clock-jump", "sleep", "client-restart", "displacement"])
+def test_wait_for_an_earlier_revision_counts_only_observed_running_time(
+    tmp_path, wake_history, pause
+):
+    harness = wake_history
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            store = NoticeStore(db)
+            wall, running = [100.0], [100.0]
+
+            def rig():
+                return Rig(
+                    store, view=harness.view, queue=harness.driver,
+                    clock=lambda: wall[0], monotonic=lambda: running[0],
+                )
+
+            current = rig()
+            slot = grown_batch(store, harness.thread, "Only A", "A and B")
+            harness.turns.append(codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}"))
+            assert await current.manager._settle_in_flight(current.session)
+            wall[0] += 3600
+            if pause == "sleep":
+                running[0] += 3600
+            elif pause == "client-restart":
+                running[0] += 6
+                current = rig()
+            elif pause == "displacement":
+                running[0] += 6
+                await current.manager._retract_displaced_batch(
+                    harness.driver, current.view.target.lease, store.dispatch_slot(harness.thread)
+                )
+            assert await current.manager._settle_in_flight(current.session)
+            assert store.state("scope", 31)["harness_state"] == "in_flight"
+            running[0] += 5
+            assert not await current.manager._settle_in_flight(current.session)
+            assert store.state("scope", 31)["harness_state"] == "waiting"
 
     asyncio.run(run())
 

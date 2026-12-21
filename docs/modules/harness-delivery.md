@@ -205,8 +205,9 @@ of these hold:
 - a later observation, at least five seconds after the first, finds the same match
 
 The second observation covers an item that has left the queue but whose turn is not yet visible.
-Any other result in between starts the wait again, as does a Client restart. Time alone never
-releases the slot.
+Measure the wait on a monotonic clock. Any other result in between starts it again, as does
+displacement, a Client restart, or more than 30 seconds between observations, which indicates
+that the computer slept. Time alone never releases the slot.
 
 In one local transaction, record the matched manifest as the submitted one and return the events
 outside it to pending. A restart before cleanup therefore cannot mark those events submitted.
