@@ -673,6 +673,7 @@ def test_earlier_revision_without_exact_evidence_stays_fenced(tmp_path, wake_his
             assert await settle_twice(rig, now)
             assert store.dispatch_slot(harness.thread).marker == slot.marker
             assert store.state("scope", 31)["harness_state"] == "in_flight"
+            assert store.dispatch_slot(harness.thread).phase == "in_flight"
             assert (await rig.hand_off(31))[0] == "busy"
             assert not harness.adds
 
