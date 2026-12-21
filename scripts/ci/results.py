@@ -57,11 +57,9 @@ def platform_of(row: dict[str, Any]) -> str:
     return str(row.get("platform") or "linux")
 
 
-def stamp_windows(rows: list[Any]) -> list[Any]:
+def stamp_windows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Rows read from the Windows lane, marked Windows whatever the file says."""
-    return [
-        {**row, "platform": "windows"} if isinstance(row, dict) else row for row in rows
-    ]
+    return [{**row, "platform": "windows"} for row in rows]
 
 
 def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
@@ -208,6 +206,11 @@ def _merge_windows(
     try:
         data = json.loads(windows_part.read_text(encoding="utf-8"))
         scenarios, metrics = data.get("scenarios") or [], data.get("metrics") or []
+        if not all(
+            isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+            for rows in (scenarios, metrics)
+        ):
+            raise ValueError("rows must be lists of objects")
     except (OSError, ValueError, AttributeError):
         issue(f"Windows {windows_part.name} was not produced or is unreadable")
         return

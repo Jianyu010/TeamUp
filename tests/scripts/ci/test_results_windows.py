@@ -128,3 +128,14 @@ def test_status_names_the_platform_of_each_failure(tmp_path, capsys, monkeypatch
         "::error::NS-07 Messages: fail",
         "::error::NS-07 (Windows) Messages: fail",
     ]
+
+
+@pytest.mark.parametrize("rows", [["not an object"], {"id": "NP-01"}])
+@pytest.mark.parametrize("key", ["scenarios", "metrics"])
+def test_weekly_malformed_windows_rows_name_windows(tmp_path, key, rows):
+    linux = part(tmp_path, ["NP-01"])
+    windows = tmp_path / "perf-windows.json"
+    windows.write_text(json.dumps({"scenarios": [], "metrics": []} | {key: rows}))
+    summary = results.merge("weekly", [linux], windows_part=windows)
+    [(lane, detail)] = ids(summary)
+    assert lane == "windows-perf" and "Windows" in detail

@@ -247,7 +247,7 @@ Run load and recovery checks on disposable loopback Servers and synthetic data. 
 
 - Valid values for `status` are `pass`, `fail`, `error`, and `skip`. The `detail` field summarizes the failure in 2,000 characters or fewer and must be free of secrets.
 - The suite fails if any entry in `scenarios` has status `fail` or `error`. A performance check records metrics and its own verdict. It reports an invariant violation as `fail` and a benchmark execution error as `error`.
-- Label values must be scalars. The dashboard distinguishes series by `name` and `labels` together. Round numeric values to one decimal place.
+- Label values must be scalars. The dashboard distinguishes series by platform, `name` and `labels` together. Round numeric values to one decimal place.
 - The workflow supplies `sha`, `version`, and `host` through `TEAMUP_SHA`, `TEAMUP_VERSION`, and `TEAMUP_HOST` respectively. Write `null` for any missing values.
 
 ### Platforms
@@ -261,7 +261,7 @@ Windows must cover what Linux covers. Every ID with a result other than `skip` i
 - Nightly: the check compares the Linux base lane (`nightly/summary.json`) with `nightly_windows/summary.json`. `NS-32` and the other deployment lanes never count, whether deployment testing is on or off.
 - Weekly: the check compares `perf.json` with the Windows performance file. It never applies to `agents.json`, so the real-agent scenarios (WE-01 to WE-11) are not required on Windows.
 
-The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Failure messages, including the reason in a freeze or `weekly-failure` issue, add `(Windows)` after the ID of a Windows result. Records with no platform show as Linux and keep their existing series.
+The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Failure messages, including the reason in a freeze or `weekly-failure` issue, add `(Windows)` after the ID of a Windows result. Release notes count the scenarios of each platform separately and mark Windows metrics. Records with no platform show as Linux and keep their existing series.
 
 ## The `ci-data` branch
 
