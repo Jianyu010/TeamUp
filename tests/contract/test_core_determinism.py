@@ -255,8 +255,8 @@ def test_wall_time_ids_and_credential_sources():
         )
     assert sorted(credentials) == sorted(
         [
-            "__init__",
-            "__init__",
+            "_initialize",
+            "_initialize",
             "_insert_account_session",
             "create_room_share",
             "initialize_room_changes",
