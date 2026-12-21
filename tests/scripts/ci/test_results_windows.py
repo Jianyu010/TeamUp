@@ -114,3 +114,17 @@ def test_merge_cli_flags_go_together(tmp_path):
                 str(tmp_path / "p"),
             ]
         )
+
+
+def test_status_names_the_platform_of_each_failure(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    failed = {"id": "NS-07", "title": "Messages", "status": "fail"}
+    summary = tmp_path / "summary.json"
+    summary.write_text(
+        json.dumps({"scenarios": [failed, failed | {"platform": "windows"}]})
+    )
+    assert results.main(["status", str(summary)]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "::error::NS-07 Messages: fail",
+        "::error::NS-07 (Windows) Messages: fail",
+    ]

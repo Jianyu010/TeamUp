@@ -431,8 +431,10 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(text)
         failed = red(summary)
         for item in failed:
+            windows = " (Windows)" if platform_of(item) == "windows" else ""
             print(
-                f"::error::{item.get('id')} {item.get('title')}: {item.get('status')}"
+                f"::error::{item.get('id')}{windows} {item.get('title')}: "
+                f"{item.get('status')}"
             )
         return 1 if failed else 0
     gh = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])

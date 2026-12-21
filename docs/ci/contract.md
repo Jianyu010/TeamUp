@@ -261,7 +261,7 @@ Windows must cover what Linux covers. Every ID with a result other than `skip` i
 - Nightly: the check compares the Linux base lane (`nightly/summary.json`) with `nightly_windows/summary.json`. `NS-32` and the other deployment lanes never count, whether deployment testing is on or off.
 - Weekly: the check compares `perf.json` with the Windows performance file. It never applies to `agents.json`, so the real-agent scenarios (WE-01 to WE-11) are not required on Windows.
 
-The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Records with no platform show as Linux and keep their existing series.
+The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Failure messages, including the reason in a freeze or `weekly-failure` issue, add `(Windows)` after the ID of a Windows result. Records with no platform show as Linux and keep their existing series.
 
 ## The `ci-data` branch
 
