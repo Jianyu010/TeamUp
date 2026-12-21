@@ -1,6 +1,6 @@
 # TeamUp Actions runner cutover
 
-The public TeamUp repository runs PR checks, the merge gate and merge worker, schedules, model-free tests, and publishing on standard GitHub-hosted Linux runners. Preserve workflow and job names consumed by the merge gate. GitHub's fork workflow approval remains separate from maintainer approval to merge.
+The public TeamUp repository runs PR checks, the merge gate and merge worker, schedules, model-free tests, and publishing on standard GitHub-hosted Linux runners. Native Windows suites run nightly and on demand on standard GitHub-hosted `windows-2025` runners; they are informational and never gate merges. Preserve workflow and job names consumed by the merge gate. GitHub's fork workflow approval remains separate from maintainer approval to merge.
 
 The private worker repository owns execution of OpenCode review, issue auto-labeling, and the weekly real-agent scenarios. Its hp-laptop runners have access to the existing local model relay. Public workflows own dispatch, GitHub review publication, and weekly verdicts. During the rollout, the current model jobs continue to use their existing runners until replacement jobs pass acceptance.
 

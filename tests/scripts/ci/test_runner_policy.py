@@ -12,7 +12,10 @@ def test_public_workflows_use_standard_hosted_runners():
         if line.lstrip().startswith("runs-on:")
     ]
     assert targets
-    assert all(target == "runs-on: ubuntu-24.04" for _, target in targets)
+    assert all(
+        target in ("runs-on: ubuntu-24.04", "runs-on: windows-2025")
+        for _, target in targets
+    )
 
 
 def test_queue_routes_custom_run_names_by_workflow_path():
