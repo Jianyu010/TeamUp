@@ -36,7 +36,9 @@ async def list_tools(socket_path):
 
 
 def test_tool_schemas_match_golden(golden):
-    with tempfile.TemporaryDirectory(prefix="tu-mcp-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="tu-mcp-", dir=None if sys.platform == "win32" else "/tmp"
+    ) as directory:
         instructions, tools = asyncio.run(list_tools(Path(directory) / "teamup.sock"))
     assert all(tool.name.startswith("teamup_") for tool in tools)
     # An agent must name the Board version it read (#590). Accepting a new golden
