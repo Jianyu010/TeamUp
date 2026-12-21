@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 import pytest
@@ -211,11 +211,26 @@ async def console_client(developer, password):
         await asyncio.to_thread(proc.stop)
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
+@pytest.mark.parametrize(
+    "with_harness_messages",
+    [
+        pytest.param(
+            False,
+            id="no-harness",
+        ),
+        pytest.param(
+            True,
+            id="unix-harness",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason="wake over a Unix socket is POSIX-only",
+            ),
+        ),
+    ],
 )
-def test_console_departure_and_retirement_reach_mcp_and_persist_history(developer):
+def test_console_departure_and_retirement_reach_mcp_and_persist_history(
+    developer, with_harness_messages
+):
     developer, password = developer
 
     async def scenario():
@@ -279,8 +294,14 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
             )
             assert rejected.status_code == 403
 
-            # Attach a real local IPC lease and receive the harness driver's frames.
-            messages = asyncio.Queue()
+            # A member bearer can record its own departure, while only the
+            # local owner action can send a message into an attached harness.
+            # The Unix-socket wake harness is POSIX-only (#535): outside POSIX
+            # the same departures are recorded without an attached lease, and
+            # the harness frame assertions run in the POSIX-only case below.
+            binding = developer.bindings[0]
+            messages = asyncio.Queue() if with_harness_messages else None
+            harness = developer.ws.path("claude.sock")
 
             async def receive(reader, writer):
                 await reader.readline()
@@ -289,21 +310,20 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
                 writer.close()
                 await writer.wait_closed()
 
-            harness = developer.ws.path("claude.sock")
-            socket = await asyncio.start_unix_server(receive, harness)
-            binding = developer.bindings[0]
-            async with (
-                socket,
-                attach(
-                    developer.socket_path,
-                    binding["binding_key"],
-                    {"kind": "claude-code", "id": binding["session_key"]},
-                    str(harness),
-                    new_secret(),
-                ),
-            ):
-                # A member bearer can record its own departure, while only the
-                # local owner action can send a message into an attached harness.
+            async with AsyncExitStack() as stack:
+                if with_harness_messages:
+                    await stack.enter_async_context(
+                        asyncio.start_unix_server(receive, harness)
+                    )
+                    await stack.enter_async_context(
+                        attach(
+                            developer.socket_path,
+                            binding["binding_key"],
+                            {"kind": "claude-code", "id": binding["session_key"]},
+                            str(harness),
+                            new_secret(),
+                        )
+                    )
                 async with httpx.AsyncClient(
                     base_url=developer.server.url,
                     headers={"Authorization": f"Bearer {binding['member_token']}"},
@@ -318,19 +338,22 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
                             "events"
                         ]:
                             await asyncio.sleep(0.02)
-                    assert messages.empty()
+                    if messages is not None:
+                        assert messages.empty()
 
                 for _ in range(2):
                     response = await console.post("/api/sessions/leave", params=params)
                     assert response.status_code == 200, response.text
-                text = await asyncio.wait_for(messages.get(), timeout=10)
-                assert paths["Depart"] in text
+                if messages is not None:
+                    text = await asyncio.wait_for(messages.get(), timeout=10)
+                    assert paths["Depart"] in text
             recorded = (await tool(target, "notifications"))["notifications"]
             assert [(item["kind"], item["room_id"]) for item in recorded] == [
                 ("room_left", paths["Passive"]),
                 ("room_left", paths["Depart"]),
             ]
-            assert messages.empty()
+            if messages is not None:
+                assert messages.empty()
             async with asyncio.timeout(10):
                 while (
                     len(rows := (await tool(peer, "notifications"))["notifications"])
@@ -406,7 +429,10 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(develope
 
 @pytest.mark.skipif(
     sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
+    reason=(
+        "wake over a Unix socket is POSIX-only; on Windows the sessions have no "
+        "identified wake driver, so grant_wake fails and no successor is eligible"
+    ),
 )
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
     developer, password = developer
