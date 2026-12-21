@@ -247,6 +247,9 @@ through the durable room-command queue. The Server must advertise those kinds in
 Server; there is no direct-endpoint fallback. Upgrade the Server before using these
 operations from a new Client.
 
+The `teamup_publish_board` agent tool follows the same rule for the `publish_board`
+kind. See [Board publication](mcp-client-v1.md#board-publication-590).
+
 An `invite` result is rebuilt from the inviter's own DM through the authorized DM
 read. A retry returns the same result. If that message has expired or been purged
 on replay, the Client returns the receipt's
