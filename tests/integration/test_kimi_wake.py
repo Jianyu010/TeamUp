@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import websockets
+import sys
 from test_loop import (
     Developer,
     available_port,
@@ -166,7 +167,7 @@ async def run_kimi_wake(root, port):
 
 
 def test_kimi_wake_targets_only_the_permitted_conversation():
-    with tempfile.TemporaryDirectory(prefix="tu-kimi-wake-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-kimi-wake-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         async def run():
             async with asyncio.timeout(90):
                 await run_kimi_wake(Path(directory), available_port())
@@ -220,7 +221,7 @@ def test_kimi_lease_survives_client_restart_without_an_mcp_call():
                         assert request["params"]["conversationKey"] == first
                         assert "Wake after restart" in request["params"]["text"]
 
-    with tempfile.TemporaryDirectory(prefix="tu-kimi-restart-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-kimi-restart-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         async def scenario():
             async with asyncio.timeout(90):
                 await run(Path(directory), available_port())

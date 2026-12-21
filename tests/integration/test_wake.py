@@ -412,7 +412,7 @@ async def mention_after_close(a, b, alice, room_id, reviewer, first):
 
 
 def test_mention_wakes_only_the_permitted_attached_session():
-    with tempfile.TemporaryDirectory(prefix="tu-wake-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-wake-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(90):
@@ -481,7 +481,7 @@ def test_static_binding_is_reserved_for_its_claude_session():
                     error="Claude Code did not provide a session ID",
                 )
 
-    with tempfile.TemporaryDirectory(prefix="tu-static-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-static-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(run(Path(directory), available_port()))
 
 
@@ -627,5 +627,5 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
                         "messages"
                     ] == [private]
 
-    with tempfile.TemporaryDirectory(prefix="tu-sessions-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-sessions-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(run(Path(directory), available_port()))

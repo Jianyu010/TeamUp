@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import tempfile
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -141,7 +142,7 @@ async def run_catch_up(root, port):
 
 
 def test_restart_after_a_long_outage_sends_one_catch_up_prompt():
-    with tempfile.TemporaryDirectory(prefix="tu-catch-up-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-catch-up-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(120):

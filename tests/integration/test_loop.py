@@ -499,7 +499,7 @@ async def run_exchange(root, port):
 
 
 def test_two_agent_mcp_loop_and_offline_notification():
-    with tempfile.TemporaryDirectory(prefix="tu-loop-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-loop-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(60):
@@ -642,7 +642,7 @@ async def run_dm_exchange(root, port):
 
 
 def test_dm_mcp_exchange_notices_and_recovery():
-    with tempfile.TemporaryDirectory(prefix="tu-dm-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-dm-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(60):
@@ -836,7 +836,7 @@ async def run_focused_room_exchange(root, port):
 
 
 def test_focused_room_mcp_exchange():
-    with tempfile.TemporaryDirectory(prefix="tu-focus-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-focus-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
             async with asyncio.timeout(60):
@@ -901,5 +901,5 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
                 assert [summary["room_id"] for summary in joined_rooms] == [room["room_id"]]
                 assert joined_rooms[0]["acked_board_version"] == board["version"]
 
-    with tempfile.TemporaryDirectory(prefix="tu-dir-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-dir-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(asyncio.wait_for(run(Path(directory), available_port()), timeout=60))

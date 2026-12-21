@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -67,7 +68,7 @@ async def run(root, port):
 
 
 def test_an_unwakeable_session_is_told_to_poll_and_polling_reaches_the_server():
-    with tempfile.TemporaryDirectory(prefix="tu-poll-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="tu-poll-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def scenario():
             async with asyncio.timeout(90):
