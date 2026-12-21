@@ -14,6 +14,7 @@ from test_loop import (
     Developer,
     available_port,
     client_is_ready,
+    private_data_dir,
     process,
     tcp_is_ready,
     tool,
@@ -43,7 +44,7 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
     with (
         process(
             "teamup_server.main", "server/src",
-            ["--db", root / "server.db", "--port", port], root / "server.log",
+            ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
         sender.daemon(),
@@ -155,7 +156,7 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
         env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:12345", "ANTIGRAVITY_CSRF_TOKEN": "fixture-token"}
         keys = json.dumps({"alice": sender.enrollment_key, "bob": recipient.enrollment_key})
         args = ["serve", "--config", recipient.config_path]
-        with process("teamup_server.main", "server/src", ["--db", root / "server.db", "--port", port],
+        with process("teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
                      root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys}) as server:
             wait_for(lambda: tcp_is_ready(port), server)
             with sender.daemon():

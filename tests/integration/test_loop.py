@@ -86,51 +86,8 @@ def _windows_tree(*args, **kwargs):
     return process_tree(*args, **kwargs)
 
 
-_WINDOWS_PRIVATE_ROOTS: set[Path] = set()
-
-
-def _prepare_windows_server_root(db_path) -> None:
-    """Make the Server data folder owner-only once, without changing test paths."""
-    if sys.platform != "win32":
-        return
-    root = Path(db_path).parent.resolve()
-    if root in _WINDOWS_PRIVATE_ROOTS:
-        return
-    root.mkdir(parents=True, exist_ok=True)
-    user = os.environ.get("USERNAME", "")
-    if not user:
-        raise AssertionError("Windows username is unavailable for private-root setup")
-    result = subprocess.run(
-        [
-            "icacls",
-            str(root),
-            "/inheritance:r",
-            "/grant:r",
-            f"{user}:(OI)(CI)F",
-            "/remove:g",
-            "*S-1-3-4",
-            "*S-1-5-18",
-            "*S-1-5-32-544",
-            "*S-1-1-0",
-            "*S-1-5-11",
-            "*S-1-5-32-545",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=minimal_env(),
-        timeout=60,
-    )
-    if result.returncode != 0:
-        raise AssertionError(f"private-root setup failed: {result.stderr[-500:]}")
-    (root / ".teamup-first-setup").touch(exist_ok=True)
-    _WINDOWS_PRIVATE_ROOTS.add(root)
-
-
 @contextmanager
 def process(module, source, args, log, env=None, home=None):
-    if sys.platform == "win32" and module == "teamup_server.main" and "--db" in args:
-        _prepare_windows_server_root(args[args.index("--db") + 1])
     previous_endpoint = None
     if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
         config = Path(args[args.index("--config") + 1])
@@ -337,7 +294,7 @@ async def run_exchange(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -560,7 +517,7 @@ async def run_dm_exchange(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "dm-server.db", "--port", port],
+            ["--db", private_data_dir(root, "dm-data") / "dm-server.db", "--port", port],
             root / "dm-server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -694,6 +651,20 @@ def test_dm_mcp_exchange_notices_and_recovery():
         asyncio.run(run())
 
 
+_PRIVATE_DATA_DIRS: dict[Path, Path] = {}
+
+
+def private_data_dir(root, name: str = "data") -> Path:
+    """Return a private data folder on Windows; Linux/macOS keep the same path."""
+    base = Path(root)
+    if sys.platform != "win32":
+        return base
+    folder = base / name
+    if folder not in _PRIVATE_DATA_DIRS:
+        _PRIVATE_DATA_DIRS[folder] = provision_private_root(folder)
+    return _PRIVATE_DATA_DIRS[folder]
+
+
 def provision_private_root(path):
     """Create an owner-only Windows storage root with the published CLI."""
     result = subprocess.run(
@@ -769,12 +740,12 @@ async def run_focused_room_exchange(root, port):
     bob = Developer(root, "bob", port)
     # The successor must be available, so its session is genuinely wakeable.
     harness = bob.reachable()
-    accounts = seed_accounts(root / "server.db", alice, bob)
+    accounts = seed_accounts(private_data_dir(root) / "server.db", alice, bob)
     with (
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
         ) as server,
         alice.daemon(),
@@ -878,12 +849,12 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
     async def run(root, port):
         creator = Developer(root, "creator", port)
         reader = Developer(root, "reader", port)
-        seed_accounts(root / "server.db", creator, reader)
+        seed_accounts(private_data_dir(root) / "server.db", creator, reader)
         with (
             process(
                 "teamup_server.main",
                 "server/src",
-                ["--db", root / "server.db", "--port", port],
+                ["--db", private_data_dir(root) / "server.db", "--port", port],
                 root / "server.log",
             ) as server,
             creator.daemon(),

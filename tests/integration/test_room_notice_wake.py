@@ -8,6 +8,7 @@ from pathlib import Path
 from test_loop import (
     Developer,
     available_port,
+    private_data_dir,
     process,
     seed_accounts,
     tcp_is_ready,
@@ -43,13 +44,13 @@ async def run_deferred_handoff(root, port):
         config = json.loads(developer.config_path.read_text())
         config["bindings"][0]["session_key"] = session.session_id
         developer.config_path.write_text(json.dumps(config))
-    accounts = seed_accounts(root / "server.db", leader, peer)
+    accounts = seed_accounts(private_data_dir(root) / "server.db", leader, peer)
 
     with (
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
         ) as server,
         leader.daemon(),

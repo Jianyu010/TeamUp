@@ -13,6 +13,7 @@ from test_loop import (
     ROOT,
     Developer,
     available_port,
+    private_data_dir,
     process,
     tcp_is_ready,
     tool,
@@ -64,7 +65,7 @@ def test_zcode_client_delivers_consecutive_mentions_by_platform():
             assert not result.isError, result.content
             return result.structuredContent
         try:
-            with (process("teamup_server.main", "server/src", ["--db", root / "server.db", "--port", port],
+            with (process("teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
                           root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys}) as server,
                   alice.daemon(), bob.daemon()):
                 wait_for(lambda: tcp_is_ready(port), server)

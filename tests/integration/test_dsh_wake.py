@@ -14,6 +14,7 @@ from test_loop import (
     ROOT,
     Developer,
     available_port,
+    private_data_dir,
     process,
     tcp_is_ready,
     tool,
@@ -182,7 +183,7 @@ async def run_dsh_wake(root, port):
     with (
         process(
             "teamup_server.main", "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
         alice.daemon(),
@@ -293,7 +294,7 @@ async def run_dsh_wake_batch(root, port):
         with (
             process(
                 "teamup_server.main", "server/src",
-                ["--db", root / "server.db", "--port", port],
+                ["--db", private_data_dir(root) / "server.db", "--port", port],
                 root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys},
             ) as server,
             alice.daemon(),

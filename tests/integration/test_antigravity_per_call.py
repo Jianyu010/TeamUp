@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from teamup_client.ipc import ClientError, argument_digest, call
-from test_loop import available_port, process, tcp_is_ready, wait_for
+from test_loop import available_port, private_data_dir, process, tcp_is_ready, wait_for
 from test_wake import InstallDeveloper
 
 from tests._env import minimal_env
@@ -84,7 +84,7 @@ def test_per_call_bridge():
         with process(
             "teamup_server.main",
             "server/src",
-            ["--db", tmp_path / "server.db", "--port", port],
+            ["--db", private_data_dir(tmp_path) / "server.db", "--port", port],
             tmp_path / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": dev.enrollment_key})},
         ) as server:

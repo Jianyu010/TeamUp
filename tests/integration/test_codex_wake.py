@@ -21,6 +21,7 @@ from test_loop import (
     Developer,
     available_port,
     endpoint_snapshot,
+    private_data_dir,
     process,
     tcp_is_ready,
     wait_for,
@@ -172,7 +173,7 @@ async def run_codex_wake(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -367,7 +368,7 @@ async def check_signed_in_console_wake(root, port):
     b.config_path.write_text(json.dumps(profile))
     keys = {"alice": a.enrollment_key}
     password, thread = secrets.token_urlsafe(32), str(uuid.uuid4())
-    database = root / "server.db"
+    database = private_data_dir(root) / "server.db"
     Collaboration(database, keys).create_account("bob", password)
 
     with (
@@ -435,7 +436,7 @@ async def run_codex_wake_across_restart(root, port):
         process(
             "teamup_server.main",
             "server/src",
-            ["--db", root / "server.db", "--port", port],
+            ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
@@ -555,7 +556,7 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
             process(
                 "teamup_server.main",
                 "server/src",
-                ["--db", root / "server.db", "--port", port],
+                ["--db", private_data_dir(root) / "server.db", "--port", port],
                 root / "server.log",
                 {"TEAMUP_ENROLLMENT_KEYS": keys},
             ) as server,

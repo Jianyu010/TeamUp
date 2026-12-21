@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from test_codex_wake import call
-from test_loop import available_port, process, tcp_is_ready, wait_for
+from test_loop import available_port, private_data_dir, process, tcp_is_ready, wait_for
 from test_wake import InstallDeveloper
 
 from tests._env import minimal_env
@@ -76,7 +76,7 @@ def server(root, port, developer):
     return process(
         "teamup_server.main",
         "server/src",
-        ["--db", root / "server.db", "--port", port],
+        ["--db", private_data_dir(root) / "server.db", "--port", port],
         root / "server.log",
         {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"operator": developer.enrollment_key})},
     )
