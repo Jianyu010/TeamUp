@@ -84,43 +84,6 @@ def native_deployment():
                 client.stop()
 
 
-def exercise(provider, run):
-    assert provider == "native"
+def exercise(run):
     with native_deployment() as deployment:
         asyncio.run(asyncio.wait_for(run(deployment), timeout=90))
-
-
-def exercise_external(provider, run):
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-
-    from .authority_peers import authority_peers
-
-    async def scenario(root):
-        async with authority_peers(provider, root) as peers:
-            members = []
-            for label, agent in (("Lead", peers.a), ("Peer", peers.b)):
-                member = await tool(
-                    agent, "register", name=label, description="Projection test"
-                )
-                members.append(member["member_id"])
-                room = peers.room_id
-                await tool(agent, "join_room", room_id=room)
-                board = await tool(agent, "get_board", room_id=room)
-                await tool(agent, "ack_board", room_id=room, version=board["version"])
-            assert len(set(members)) == 2
-            await run(peers, *members)
-
-    with TemporaryDirectory(dir="/tmp") as directory:
-        asyncio.run(asyncio.wait_for(scenario(Path(directory) / "profile"), timeout=90))
-
-
-async def post(peers, key):
-    return await tool(
-        peers.a, "send_message", room_id=peers.room_id, client_message_id=key, text=key
-    )
-
-
-async def texts(peers):
-    page = await tool(peers.b, "read_messages", room_id=peers.room_id)
-    return [row["text"] for row in page["messages"] if "system" not in row]

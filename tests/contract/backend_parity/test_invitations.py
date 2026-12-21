@@ -63,7 +63,7 @@ async def reject_invalid(peers, room, member):
 
 
 async def exercise(provider, *, negative):
-    async with peers_for(provider, harness=False) as peers:
+    async with peers_for(harness=False) as peers:
         await register(peers.a, "Lead")
         member = await register(peers.b, "Reader")
         room = await private_room(peers.a)

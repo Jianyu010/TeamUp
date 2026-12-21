@@ -983,45 +983,6 @@ def test_no_secret_minting(tmp_path, monkeypatch):
     replay(tmp_path, f, h)
 
 
-def test_existing_history_transport(tmp_path):
-    import asyncio
-
-    from backend_parity.test_ordering import Pages, boundary, page_rows
-
-    async def history(provider):
-        wire = envelope.encode(genesis())
-        rows = page_rows(
-            provider, [("2.000001", "A", wire), ("1.000001", "A", "hello")]
-        )
-        pages = Pages(provider, [(rows, False)])
-        async with boundary(provider, pages.http) as transport:
-            await transport.room.authorize()
-            return await transport.room.read_changes(None)
-
-    page = asyncio.run(history("slack"))
-    assert page.order == "contract_newest_first"
-    rows = [
-        Row(c.ordered_at, c.ordered_at, c.author, c.text)
-        for c in reversed(page.changes)
-    ]
-    f = replica(tmp_path)
-    assert commit(f, rows)["room"]
-    replay(tmp_path, f, rows)
-    none = asyncio.run(history("feishu"))
-    assert none.order == "none"
-    with pytest.raises(ClientError, match="ordered"):
-        Fold(
-            tmp_path,
-            "feishu",
-            "tenant",
-            "chat",
-            "A",
-            verified_order=none.order,
-            immutable=True,
-            settle=1,
-        )
-
-
 def test_late_revoke_and_remove_before_add(tmp_path):
     f, h, mid = start(tmp_path, True)
     h.extend([row(2, share(2)), row(3, share(3))])

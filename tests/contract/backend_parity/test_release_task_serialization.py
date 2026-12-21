@@ -6,7 +6,7 @@ import pytest
 
 from tests.integration.test_loop import tool
 
-from ._native_peers import room_peers
+from ._native_peers import native_room
 
 
 async def create_tasks(peers, room):
@@ -31,8 +31,8 @@ async def create_tasks(peers, room):
     return results[0]
 
 
-async def exercise(provider, negative):
-    async with room_peers(provider, 3) as (room, peers, ids, _):
+async def exercise(negative):
+    async with native_room("native", 3) as (room, peers, ids, _):
         leader, peer, third = peers
         created = await create_tasks(peers, room)
         target = {"room_id": room, "task_id": created["task_id"]}
@@ -79,12 +79,12 @@ async def exercise(provider, negative):
 
 
 @pytest.mark.parametrize("case", ["task_serialization"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_v1(provider, case):
-    asyncio.run(exercise(provider, negative=False))
+    asyncio.run(exercise(negative=False))
 
 
 @pytest.mark.parametrize("case", ["task_serialization"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_negative(provider, case):
-    asyncio.run(exercise(provider, negative=True))
+    asyncio.run(exercise(negative=True))

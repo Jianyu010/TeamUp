@@ -9,7 +9,6 @@ from .private_release_helpers import (
     invite,
     peers_for,
     private_room,
-    public_baseline,
     register,
     tool,
 )
@@ -26,13 +25,11 @@ async def mention(lead, room, recipient, key):
     )
 
 
-async def run_wake(provider):
-    async with peers_for(provider, harness=True) as peers:
+async def run_wake():
+    async with peers_for(harness=True) as peers:
         lead = peers.a
         await register(lead, "Lead")
         member = await register(peers.b, "Reader")
-        if provider != "native":
-            before = await public_baseline(peers)
         room = await private_room(lead)
         invitation = await invite(lead, room, member, "invite")
         assert (await tool(peers.b, "binding_status"))["pending_invitations"] == 1
@@ -80,17 +77,13 @@ async def run_wake(provider):
         history = (await tool(peers.b, "read_messages", room_id=room))["messages"]
         assert [row["text"] for row in history].count("Reviewed") == 1
         assert len(peers.received) == 1
-        if provider != "native":
-            assert peers.wire.requests == before
 
 
-async def reject(provider):
-    async with peers_for(provider, harness=True) as peers:
+async def reject():
+    async with peers_for(harness=True) as peers:
         lead, peer, successor = peers.a, peers.b, peers.c
         await register(lead, "Lead")
         member = await register(peer, "Reader")
-        if provider != "native":
-            before = await public_baseline(peers)
         room = await private_room(lead)
         revoked = await invite(lead, room, member, "revoke")
         await tool(lead, "revoke_room_invitation", room_id=room, invitation_id=revoked)
@@ -140,17 +133,15 @@ async def reject(provider):
         for row in peers.received:
             assert "permission-denied" not in str(row)
             assert "after-handoff" not in str(row)
-        if provider != "native":
-            assert peers.wire.requests == before
 
 
 @pytest.mark.parametrize("case", ["wake_and_invitations"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_v1(provider, case):
-    asyncio.run(run_wake(provider))
+    asyncio.run(run_wake())
 
 
 @pytest.mark.parametrize("case", ["wake_and_invitations"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_negative(provider, case):
-    asyncio.run(reject(provider))
+    asyncio.run(reject())

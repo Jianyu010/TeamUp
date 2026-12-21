@@ -7,7 +7,6 @@ import pytest
 
 from .private_release_helpers import (
     peers_for,
-    public_baseline,
     register,
     share_console,
     tool,
@@ -17,8 +16,7 @@ from .private_release_helpers import (
 async def denied(agent, peers, actor, offline):
     room, member, dm, invitation = (str(uuid4()) for _ in range(4))
     async with share_console(peers, room) as request:
-        if hasattr(peers, "authority"):
-            peers.authority.offline = offline
+        peers.authority.offline = offline
         for suffix, body in (
             ("", None),
             ("", {"client_request_id": str(uuid4())}),
@@ -63,18 +61,12 @@ async def denied(agent, peers, actor, offline):
         await tool(agent, method, error="private_transport_unavailable", **params)
 
 
-async def check(provider, offline):
-    async with peers_for(provider, secure_private=False) as peers:
+async def check(offline):
+    async with peers_for(secure_private=False) as peers:
         lead = peers.a
         actor = await register(lead, "Lead")
         status = await tool(lead, "binding_status")
         assert status["secure_private"] is False
-        if provider != "native":
-            before = await public_baseline(peers)
-            peers.wire.offline = offline
-            await denied(lead, peers, actor, offline)
-            assert peers.wire.requests == before
-            return
         authority = peers.authority
         assert ("GET", "/v1/members/me") in authority.requests
         await denied(lead, peers, actor, offline)
@@ -92,12 +84,12 @@ async def check(provider, offline):
 
 
 @pytest.mark.parametrize("case", ["private_denied"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_v1(provider, case):
-    asyncio.run(check(provider, offline=False))
+    asyncio.run(check(offline=False))
 
 
 @pytest.mark.parametrize("case", ["private_denied"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_negative(provider, case):
-    asyncio.run(check(provider, offline=True))
+    asyncio.run(check(offline=True))

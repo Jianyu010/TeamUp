@@ -1,4 +1,4 @@
-"""Kill production processes on both sides of a native commit or provider send."""
+"""Kill production processes on both sides of a native commit."""
 
 import asyncio
 
@@ -7,7 +7,7 @@ import pytest
 from tests.scenarios._room_sync import COMMANDS
 from tests.scenarios._stack import tool
 
-from .replay_release_helpers import exercise, exercise_external, post, terminate, texts
+from .replay_release_helpers import exercise, terminate
 
 
 async def interrupt(app, agent, request, before):
@@ -103,90 +103,13 @@ async def deny_replay(app):
         assert not app.tasks()
 
 
-async def wait_for_pass(peers, timeout=10.0):
-    """Wait for the host startup reconciliation pass instead of relying on timing."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        status = await peers.status()
-        if status["pending"] is None:
-            if status.get("last_evidence_at"):
-                return status
-        elif (status.get("reconcile_attempts") or 0) >= 1:
-            return status
-        await asyncio.sleep(0.05)
-    raise AssertionError("the startup reconciliation pass did not run")
-
-
-async def accepted(peers, lead, peer):
-    # Kill after local commit, before projector reads the outbox.
-    peers.wire.fail_reads = True
-    receipt = await post(peers, "first")
-    peers.kill()
-    await peers.restart()
-    assert await post(peers, "first") == receipt
-    assert not peers.wire.posts
-    peers.wire.fail_reads = False
-    peers.wire.crash = "after_post"
-    with pytest.raises(RuntimeError, match="authority exited 88"):
-        await peers.project()
-    peers.wire.crash = None
-    await peers.restart()
-    # The startup pass confirms the delivered copy: no pending row, an advanced
-    # cursor, exactly one existing provider copy and no extra post.
-    status = await wait_for_pass(peers)
-    assert status["pending"] is None
-    assert status["cursor"] == receipt["message_id"]
-    assert len(peers.wire.posts) == 1
-    await post(peers, "second")
-    assert (await peers.project())["state"] == "ready"
-    assert [p.split("\n", 1)[1] for p in peers.wire.posts] == ["first", "second"]
-    assert await texts(peers) == ["first", "second"]
-    peers.kill()
-    await peers.restart()
-    await peers.project()
-    assert len(peers.wire.posts) == 2
-
-
-async def uncertain(peers, lead, peer):
-    peers.wire.fail_reads = True
-    first = await post(peers, "pending")
-    peers.wire.fail_reads = False
-    peers.wire.crash = "before_post"
-    with pytest.raises(RuntimeError, match="authority exited 88"):
-        await peers.project()
-    peers.wire.crash = None
-    await peers.restart()
-    # The marker is absent, so the startup pass leaves the row uncertain.
-    status = await wait_for_pass(peers)
-    assert status["state"] == "uncertain"
-    assert status["pending"] == first["message_id"]
-    assert not peers.wire.posts
-    await post(peers, "later")
-    for fails in (True, False):
-        peers.wire.fail_reads = fails
-        status = await peers.project()
-        assert (
-            status["state"] == "uncertain" and status["pending"] == first["message_id"]
-        )
-        assert not peers.wire.posts
-    assert (await peers.abandon(first["message_id"]))["pending"] is None
-    assert (await peers.project())["state"] == "ready"
-    assert len(peers.wire.posts) == 1 and peers.wire.posts[0].endswith("\nlater")
-    assert await texts(peers) == ["pending", "later"]
-
-
 @pytest.mark.parametrize("case", ["crash_recovery"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_v1(provider, case):
-    if provider != "native":
-        return exercise_external(provider, accepted)
-    exercise(provider, recover)
+    exercise(recover)
 
 
 @pytest.mark.parametrize("case", ["crash_recovery"])
-@pytest.mark.parametrize("provider", ["native", "slack", "feishu"])
+@pytest.mark.parametrize("provider", ["native"])
 def test_negative(provider, case):
-    if provider != "native":
-        return exercise_external(provider, uncertain)
-    exercise(provider, deny_replay)
+    exercise(deny_replay)

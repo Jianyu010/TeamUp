@@ -18,31 +18,33 @@ from .run_matrix import (
 )
 
 
-def test_room_backend_import_is_local_to_the_public_write_suite(tmp_path, monkeypatch):
+def test_release_import_boundaries():
+    assert not audit_sources()
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "teamup_client._authority_projection",
+        "teamup_client._designated",
+        "teamup_client._external",
+        "teamup_client._fold_writes",
+        "teamup_client._room_backend",
+        "teamup_client.providers.feishu",
+        "teamup_client.providers.slack",
+    ],
+)
+def test_external_backends_stay_out_of_every_module(tmp_path, monkeypatch, module):
     from . import run_matrix
 
     here = tmp_path / "tests" / "contract" / "backend_parity"
     (here / "sub").mkdir(parents=True)
     monkeypatch.setattr(run_matrix, "HERE", here)
     monkeypatch.setattr(run_matrix, "HARNESS_MODULES", ())
-    code = "from teamup_client._room_backend import RoomBackend"
-    allowed = here / "test_public_writes.py"
-    allowed.write_text(code, encoding="utf-8")
-    assert not audit_sources()
-    for path in (here / "other.py", here / "sub" / allowed.name):
-        path.write_text(code, encoding="utf-8")
-        assert audit_sources() == {
-            f"{path.name} unapproved import teamup_client._room_backend"
-        }
+    for path in (here / "test_public_sequence.py", here / "sub" / "other.py"):
+        path.write_text(f"import {module}", encoding="utf-8")
+        assert audit_sources() == {f"{path.name} unapproved import {module}"}
         path.write_text("", encoding="utf-8")
-    allowed.write_text("from teamup_client._ipc_operations import OPERATIONS", encoding="utf-8")
-    assert audit_sources() == {
-        f"{allowed.name} unapproved import teamup_client._ipc_operations"
-    }
-
-
-def test_release_import_boundaries():
-    assert not audit_sources()
 
 
 @pytest.mark.parametrize(
@@ -71,7 +73,7 @@ def test_reject_placeholder_with_parameter_decorators():
 
 
 def test_evidence_map_covers_the_frozen_release_matrix():
-    assert PROVIDERS == ("native", "slack", "feishu")
+    assert PROVIDERS == ("native",)
     assert len(set(TRANSPORT_V2)) == 16
     assert len(set(RELEASE_V1)) == 8
     assert not set(TRANSPORT_V2).intersection(RELEASE_V1)
@@ -333,41 +335,30 @@ def test_main_reports_each_ordering_gap(monkeypatch, capsys):
     from . import run_matrix
 
     assert {name for name in vars(run_matrix) if name.startswith("ORDERING_")} == {
-        "ORDERING_PROVIDERS",
-        "ORDERING_NATIVE",
-        "ORDERING_SLACK_ONLY",
-        "ORDERING_FEISHU_ONLY",
-        "ORDERING_V1",
+        "ORDERING_NATIVE"
     }
     monkeypatch.setattr(sys, "argv", ["run_matrix", "--release"])
     for name in list(vars(run_matrix)):
         if name.startswith(("RELEASE_", "TRANSPORT_")):
             monkeypatch.setattr(run_matrix, name, ())
 
-    # Keep the real provider mapping and distinguish each union input.
-    monkeypatch.setattr(
-        run_matrix,
-        "ORDERING_V1",
-        ("burst_finds_head", "slack_ts_last_digit", "head_on_second_page"),
-    )
-    monkeypatch.setattr(run_matrix, "ORDERING_SLACK_ONLY", ("slack_ts_last_digit",))
-    monkeypatch.setattr(run_matrix, "ORDERING_FEISHU_ONLY", ("head_on_second_page",))
-    monkeypatch.setattr(run_matrix, "ORDERING_NATIVE", ("late_row",))
     monkeypatch.setattr(run_matrix, "audit_sources", set)
 
     def no_evidence(args, *, plugins):
-        assert args == ["-q", str(source("burst_finds_head"))]
+        assert args == [
+            "-q",
+            str(source("late_row")),
+            str(source("reordered_history")),
+        ]
         assert len(plugins) == 1 and isinstance(plugins[0], run_matrix.Evidence)
         return 0
 
     monkeypatch.setattr(run_matrix, "pytest", SimpleNamespace(main=no_evidence))
     assert run_matrix.main() == 1
     expected = [
-        "feishu/burst_finds_head",
-        "feishu/head_on_second_page",
+        "native/duplicate_reference",
         "native/late_row",
-        "slack/burst_finds_head",
-        "slack/slack_ts_last_digit",
+        "native/reordered_history",
     ]
     assert capsys.readouterr().out.splitlines() == [
         f"Missing ordering evidence: {expected}"
