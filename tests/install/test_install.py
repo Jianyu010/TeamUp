@@ -5,6 +5,7 @@ interpreter imports.
 """
 
 import asyncio
+import os
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +20,6 @@ from _stack import (
     build_wheels,
     clean_env,
     create_venv,
-    pip_install,
     run_process,
     uv,
 )
@@ -27,9 +27,33 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
+def _venv_bin(venv: Path) -> Path:
+    return venv / ("Scripts" if os.name == "nt" else "bin")
+
+
+def _python_exe(venv: Path) -> Path:
+    return _venv_bin(venv) / ("python.exe" if os.name == "nt" else "python")
+
+
+def _script(bin_dir: Path, name: str) -> Path:
+    return bin_dir / (f"{name}.exe" if os.name == "nt" else name)
+
+
+def _pip_install(venv: Path, requirements) -> None:
+    installed = run_process(
+        [uv(), "pip", "install", "--python", str(_python_exe(venv)), *map(str, requirements)],
+        capture_output=True,
+        text=True,
+        env=clean_env(real_home=True),
+        timeout=600,
+        cwd=ROOT,
+    )
+    assert installed.returncode == 0, installed.stderr[-1500:]
+
+
 @pytest.fixture(scope="module")
 def wheels():
-    root = Path(tempfile.mkdtemp(prefix="tu-whl-", dir="/tmp"))
+    root = Path(tempfile.mkdtemp(prefix="tu-whl-"))
     try:
         yield build_wheels(root)
     finally:
@@ -38,7 +62,7 @@ def wheels():
 
 @pytest.fixture(scope="module")
 def venvs(wheels):
-    root = Path(tempfile.mkdtemp(prefix="tu-inst-", dir="/tmp"))
+    root = Path(tempfile.mkdtemp(prefix="tu-inst-"))
     try:
         out = {}
         for name, packages in {
@@ -47,8 +71,8 @@ def venvs(wheels):
             "mcp": ["plugin/mcp", CLIENT_PACKAGE],
         }.items():
             create_venv(root / name)
-            pip_install(root / name, [wheels[CORE_PACKAGE], *(wheels[p] for p in packages)])
-            out[name] = root / name / "bin"
+            _pip_install(root / name, [wheels[CORE_PACKAGE], *(wheels[p] for p in packages)])
+            out[name] = _venv_bin(root / name)
         yield out
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -56,7 +80,7 @@ def venvs(wheels):
 
 def run(bin_dir, script, *args):
     return run_process(
-        [str(bin_dir / script), *args],
+        [str(_script(bin_dir, script)), *args],
         capture_output=True,
         text=True,
         env=clean_env(),
@@ -68,7 +92,7 @@ def run(bin_dir, script, *args):
 
 def imported_from(bin_dir, module):
     out = subprocess.run(
-        [str(bin_dir / "python"), "-c", f"import {module}; print({module}.__file__)"],
+        [str(_python_exe(bin_dir.parent)), "-c", f"import {module}; print({module}.__file__)"],
         capture_output=True,
         text=True,
         env=clean_env(),
@@ -154,7 +178,7 @@ def test_mcp_script(venvs, extra_args):
 
     async def tools():
         params = StdioServerParameters(
-            command=str(venvs["mcp"] / "teamup-mcp"),
+            command=str(_script(venvs["mcp"], "teamup-mcp")),
             args=list(extra_args),
             env=clean_env()
             | {"TEAMUP_SOCKET": "/tmp/tu-no-such.sock", "TEAMUP_BINDING_KEY": "x" * 43},
