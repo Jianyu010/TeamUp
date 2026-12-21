@@ -436,6 +436,7 @@ class Consumer:
     """The production inbox drain over a notice store on disk."""
 
     def __init__(self, server, database):
+        self.database = database
         self.connection = sqlite3.connect(database)
         self.delivery = _NoticeDelivery(NoticeStore(self.connection))
         # Private seam: InboxWatcher.delivery is the collaborator that persists
@@ -450,9 +451,11 @@ class Consumer:
         )
 
     def stored(self):
-        return self.connection.execute(
-            "SELECT binding_scope, event_id FROM notices ORDER BY event_id"
-        ).fetchall()
+        # A separate connection sees committed rows only.
+        with closing(sqlite3.connect(self.database)) as audit:
+            return audit.execute(
+                "SELECT binding_scope, event_id FROM notices ORDER BY event_id"
+            ).fetchall()
 
     def close(self):
         self.connection.close()
