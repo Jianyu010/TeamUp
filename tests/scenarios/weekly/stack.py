@@ -268,7 +268,7 @@ class Developer:
         child = self.client.start()
         try:
             await wait_until(
-                lambda: client_is_ready(self.socket_path, child),
+                lambda: client_is_ready(self.socket_path),
                 f"{self.name} client socket",
                 child=child,
             )
