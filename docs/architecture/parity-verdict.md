@@ -131,8 +131,10 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 | retries | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_designated_window.py 2 passed (slack-100, feishu-50) |
 | faults | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_transport.py 21 passed (7 cases x 3), offline fake |
 | faults | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_faults.py 27 passed (9 cases x 3), offline fake |
-| ordering | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_ordering.py 25 passed, offline fake |
-| ordering | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_reordered_history.py 2 passed, offline fake |
+| ordering | Slack | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_ordering.py: the Slack cells pass, offline fake |
+| ordering | Feishu | macOS | n/a | msg-63057 | main `afc9791f` | simulated | test_ordering.py: the Feishu cells execute and pass, but the adapter declares `order none`, so n/a by declaration (named gap 10) |
+| ordering | Slack | macOS | pass | msg-63057 | main `afc9791f` | simulated | test_reordered_history.py: the Slack cells pass, offline fake |
+| ordering | Feishu | macOS | n/a | msg-63057 | main `afc9791f` | simulated | test_reordered_history.py: the Feishu cells execute and pass, but the adapter declares `order none`, so n/a by declaration (named gap 10) |
 | release gate | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | run_matrix.py standalone gate 75 passed (48 transport + 27 ordering) |
 | release gate (collaboration) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | release parity, 8 files, 48 passed in 146.63s; 16 nodes per provider (48 release nodes = 24 cells x 2 across three providers) |
 | faults (provider) | Slack, Feishu | macOS | pass | msg-63057 | main `afc9791f` | simulated | providers/test_external.py 36 passed |
@@ -169,9 +171,9 @@ Executed by Haowen Worker1 on main `afc9791f`, macOS 26.6.2 arm64, Python 3.13.1
 
 | Capability | Backend | OS | Verdict | Evidence | Revision | Kind | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| boards | Native | Windows | pass | msg-65076 | main `74b4fe16` | simulated | #94: board_cas 6/6 in the Windows `--release` run, 0 skipped; supersedes the `partial` row at `1e0c4f04`, where the negative node was skipped for AF_UNIX |
-| boards | Slack | Windows | pass | msg-65076 | main `74b4fe16` | simulated | Same run: board_cas 6/6, 0 skipped; supersedes the `partial` row at `1e0c4f04` |
-| boards | Feishu | Windows | pass | msg-65076 | main `74b4fe16` | simulated | Same run: board_cas 6/6, 0 skipped; supersedes the `partial` row at `1e0c4f04` |
+| boards | Native | Windows | pass | msg-65076 | main `74b4fe16` | simulated | #94: board_cas 6/6 in the Windows `--release` run, 0 skipped, the entire suite including three negatives; supersedes the `partial` row at `1e0c4f04`, where the negative node was skipped for AF_UNIX |
+| boards | Slack | Windows | pass | msg-65076 | main `74b4fe16` | simulated | Same run: board_cas 6/6, 0 skipped, the entire suite including three negatives; supersedes the `partial` row at `1e0c4f04` |
+| boards | Feishu | Windows | pass | msg-65076 | main `74b4fe16` | simulated | Same run: board_cas 6/6, 0 skipped, the entire suite including three negatives; supersedes the `partial` row at `1e0c4f04` |
 | identity | Native | Windows | pass | msg-65076 | main `74b4fe16` | simulated | #94: identity_and_replay now passes on Native (2 fail at `1e0c4f04`, the harness readiness bug #469 fixed by #474); supersedes the `gap` row at `1e0c4f04` |
 | recovery | Native | Windows | pass | msg-65076 | main `74b4fe16` | simulated | #94: the release crash_recovery cell now passes on Native (2 fail at `1e0c4f04`); the `gap` row in the matrix above is about the Mailbox test fixture, not this cell, and is not closed by this run |
 
@@ -191,7 +193,7 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | --- | --- | --- | --- |
 | transport | 7 pass | 7 pass | 7 pass |
 | faults | 9 pass | 9 pass | 9 pass |
-| ordering | no nodes | 15 pass | 10 pass, `order none` |
+| ordering | no nodes | 15 pass | n/a by declaration (10 supporting cells pass), `order none` |
 | reordered_history | no nodes | 1 pass | 1 pass |
 | board_cas | 1 pass, 1 skip | 1 pass, 1 skip | 1 pass, 1 skip |
 | task_serialization | 2 pass | 2 pass | 2 pass |
@@ -201,6 +203,8 @@ Stock `run_matrix.py --release` on Windows 26300, Python 3.12.14, simulated and 
 | migration | 2 fail | 2 pass | 2 pass |
 | crash_recovery | 2 fail | 2 pass | 2 pass |
 | wake_and_invitations | 2 fail | 2 fail | 2 fail |
+
+The Feishu ordering cells at this head execute and pass, but the Feishu adapter declares `order none`, so they are n/a by declaration (named gap 10); the per-backend totals count them as executed nodes.
 
 - At `1e0c4f04` the board_cas negative node was skipped on Win32 for all three backends, so it was not counted as evidence and the gate put the cell in Invalid and Unverified. That skip was added in `3c7fb5f9` and removed in `f6fd6396`, and #488 is in main. In #94 at `74b4fe16` board_cas is 6/6 and the run has 0 skipped, so the cell is no longer skipped; the tie to #432 is historical.
 - task_serialization never entered `harness.listening()`.
@@ -227,7 +231,7 @@ Stock `run_matrix.py --release` on Windows 26300 x64, Python 3.15.2, at main `74
 | --- | --- | --- | --- |
 | transport | pass | pass | pass |
 | faults | pass | pass | pass |
-| ordering | pass (supporting cells; the adapter declares `order none`, so n/a by declaration) | pass | pass, `order none` |
+| ordering | pass (supporting cells; the adapter declares `order none`, so n/a by declaration) | pass | n/a by declaration (supporting cells pass), `order none` |
 | reordered_history | pass | pass | pass |
 | board_cas | 2 pass | 2 pass | 2 pass |
 | task_serialization | pass | pass | pass |
@@ -238,9 +242,9 @@ Stock `run_matrix.py --release` on Windows 26300 x64, Python 3.15.2, at main `74
 | crash_recovery | 2 pass | pass | pass |
 | wake_and_invitations | 2 fail | 2 fail | 2 fail |
 
-The Native ordering cells are supporting tests for the Native adapter, which declares `order none`; they are n/a by declaration (named gap 1), not an ordering parity pass.
+The Native ordering cells are supporting tests for the Native adapter, which declares `order none`; they are n/a by declaration (named gap 1), not an ordering parity pass. The Feishu ordering cells are the same: the Feishu adapter declares `order none`, so they are n/a by declaration (named gap 10), and a passing fixture run is not an ordering claim. The per-backend totals count both as executed nodes.
 
-- msg-65076 itemizes board_cas (6/6), the Native identity_and_replay and crash_recovery cells (now pass), Native migration (0/2), wake_and_invitations (0/6 across all backends) and the five additional ordering nodes. Cells marked `pass` without a count are not itemized per node in msg-65076: they pass because the run is 120 passed / 8 failed / 0 skipped and those eight failures are exactly the six wake_and_invitations and the two Native migration nodes (msg-65076, msg-65077). Per-backend pass counts are not itemized either; the 2-failures-per-backend split follows the 0/6 and 0/2 counts and the 2-node-per-cell layout recorded at `1e0c4f04`.
+- msg-65076 itemizes board_cas (6/6, the entire suite including three negatives), the Native identity_and_replay and crash_recovery cells (now pass), Native migration (0/2), wake_and_invitations (0/6 across all backends) and the five additional ordering nodes. Cells marked `pass` without a count are not itemized per node in msg-65076: they pass because the run is 120 passed / 8 failed / 0 skipped and those eight failures are exactly the six wake_and_invitations and the two Native migration nodes (msg-65076, msg-65077). Per-backend pass counts are not itemized either; the 2-failures-per-backend split follows the 0/6 and 0/2 counts and the 2-node-per-cell layout recorded at `1e0c4f04`.
 - msg-65076 gives the failures by cell and count, not by node id; the node ids are the `test_release_wake_and_invitations.py` and `test_release_migration.py::...[native-migration]` nodes listed verbatim in the `1e0c4f04` list above.
 - The run has 0 skipped, so no node was skipped for AF_UNIX in it; msg-65076 does not itemize the gate's Invalid or Unverified lists for #94.
 
@@ -261,7 +265,7 @@ Each gap names the evidence it came from. A gap is not a product failure unless 
 1. **Native ordering** has cells at main `8cdf260b` (#470, issue #459): `native-late_row`, `native-duplicate_reference` and `native-reordered_history`. The adapter declares `order none`, so the rows are `n/a` by declaration; this is ordering coverage, not a parity claim (msg-63752).
 2. **Closed.** Native faults are valid at main `8302bc97` after #448 merged, and #448 closes the Native send-outcome gap at `8302bc97` (msg-63044, msg-63046, msg-63055); the afc9791f-only limitation is retired.
 3. **Native fault coverage is Client-side only.** Server dedup is now partly exercised by the real loopback Server row above; the Client-Server fault composition is still open (msg-62872, msg-63044, msg-63046). The 2/2 probe row above is independent evidence; the checked-in integration case is assigned to Junfei Lead (msg-63066, msg-63067). #468 merged at `37935ed7` with the end-to-end version (`teamup-client serve` and `ipc.call`, 4/4 on Windows and macOS, msg-63522, msg-63535). Gap 3 is closed for Native single-host simulated reply loss only; no live or multi-host claim (msg-63560).
-4. **Closed for the simulated release gate at `74b4fe16`.** The negative board CAS case ran on Windows, 6/6 with 0 skipped, in the #94 run (msg-65076); it was macOS-only while the test needed AF_UNIX (msg-62860, msg-62864, msg-62899).
+4. **Closed for the simulated release gate at `74b4fe16`.** board_cas ran 6/6 with 0 skipped on Windows in the #94 run, which is the entire suite: one positive and one negative node per backend, three negatives in total, including the negative case (msg-65076); it was macOS-only while the test needed AF_UNIX (msg-62860, msg-62864, msg-62899).
 5. **Native Windows lacks the human-account Console routes**; the sessionless human-account, `/api/access` and `/api/room-previews` routes are recorded as known differences in PR #452 (issue #450, msg-62810, msg-62899).
 6. **DSH bridge session validation is external**: the bridge detects an unserved session by matching controller error text, with no typed signal yet, and the plugin can only map a controller `not_found` to 404. A wake can also reach a session that is not bound; #432 classifies that as an authorization defect and it is in scope as a bug fix (#48, msg-62808, msg-62879, msg-62947, msg-62745, msg-62790, msg-62845).
 7. **No live cross-host, bystander or wake evidence exists** on any backend or OS, and no real provider account or sandbox participates in the gate (msg-62899, msg-62901, parity-evidence.md).
