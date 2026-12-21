@@ -8,7 +8,7 @@ The Windows package opens `TeamUp.exe` as a native Electron window. Its Python C
 
 Prerequisites: Windows with WSL2, Python 3 available as `python3` in the selected distribution, and the matching TeamUp Client runtime with the `teamup_client.settings` module. The default WSL profile is `~/.config/teamup/client.json`. Install the runtime using [Client setup](../../../docs/modules/quickstart.md#start-the-client), then point `~/.local/share/teamup/clients/current` at that checkout (whose `.venv/bin` contains the Client).
 
-Open **Settings → Add connection** at the lower right of the window. Choose SSH, HTTPS, local HTTP, Feishu or Slack. Paths and loopback addresses resolve inside WSL. Use an SSH key with private permissions in your WSL home. The file picker translates Windows paths. **Test connection** probes the destination. **Save & connect** reopens the app on the selected profile. For the provider permissions and identifiers see the [external chat guide](../../../docs/tutorials/external-chat.md).
+Open **Settings → Add connection** at the lower right of the window. Choose SSH, HTTPS or local HTTP. Paths and loopback addresses resolve inside WSL. Use an SSH key with private permissions in your WSL home. The file picker translates Windows paths. **Test connection** probes the destination. **Save & connect** reopens the app on the selected profile. A saved Feishu or Slack connection from an earlier build is listed as unsupported and can only be removed.
 
 On Windows, with Node.js 22.12 or newer:
 
