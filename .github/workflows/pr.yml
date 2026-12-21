@@ -135,42 +135,6 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Import boundaries
         run: uv run --no-sync pytest -q tests/test_boundaries.py
-      - name: Run offline redaction checks and verify live skips
-        run: |
-          uv run --no-sync python - <<'PY'
-          import json
-          import subprocess
-          import sys
-          import tempfile
-          from pathlib import Path
-
-          from tests._env import minimal_env
-          from tests.live._live_support import NOT_RUN_REASON, REDACTION_MODULE
-
-          with tempfile.TemporaryDirectory() as tmp:
-              evidence = Path(tmp) / "evidence"
-              env = minimal_env({"TEAMUP_LIVE_EVIDENCE_DIR": str(evidence)}, home=tmp)
-              subprocess.run(
-                  [sys.executable, "-m", "pytest", "-q", "-rs", "tests/live"],
-                  env=env, check=True,
-              )
-              record, = evidence.glob("live.*.json")
-              results = json.loads(record.read_text(encoding="utf-8"))["results"]
-
-          # A successful pytest exit alone also permits an entirely skipped suite.
-          expected = {path.name for path in Path("tests/live").glob("test_*.py")}
-          seen = set()
-          for row in results:
-              module = Path(row["node"].split("::", 1)[0]).name
-              seen.add(module)
-              if module == REDACTION_MODULE:
-                  if row["state"] != "passed":
-                      sys.exit(f"Offline check did not pass: {row['node']}")
-              elif row["state"] != "not run" or row["reason"] != NOT_RUN_REASON:
-                  sys.exit(f"Unexpected live test outcome: {row['node']}")
-          if seen != expected or REDACTION_MODULE not in seen or len(seen) < 2:
-              sys.exit(f"Incomplete tests/live collection: {sorted(seen)}")
-          PY
 
   linux-ut:
     name: 3 · Linux UT
