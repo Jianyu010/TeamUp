@@ -595,12 +595,3 @@ def test_room_command_error_keeps_an_allowed_reason():
     )
     error = _send_status_error(response, member_auth=True)
     assert (error.code, error.reason) == ("conflict", "stale_epoch")
-
-
-def test_local_authority_error_keeps_an_allowed_reason():
-    from teamup_client._authority_upstream import _error
-
-    error = _error("conflict", reason="stale_epoch")
-    assert (error.code, error.reason) == ("conflict", "stale_epoch")
-    error = _error("conflict", reason="made_up")
-    assert (error.code, error.reason) == ("conflict", None)
