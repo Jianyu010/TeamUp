@@ -15,8 +15,9 @@ The shared Client consumes [communication.py](../../client/shared/src/teamup_cli
 
 Compatibility:
 
-- Desktop settings offer Native connections only. A saved Slack or Feishu connection no longer opens. If it was selected, the app opens the original profile. The saved record stays on disk unchanged, including its encrypted credential, and saving other settings preserves it.
-- The `designated-*` commands and `python -m teamup_client.chat` are removed. The Client does not migrate or delete their local data.
+- Desktop settings offer Native connections only. A saved Slack or Feishu connection no longer opens. If it was selected, the app opens the original profile without decrypting the saved credential.
+- Settings lists such a connection as unsupported, and the only action is to remove it. After confirmation, removal deletes the record and its encrypted credential from the connection catalog. Selecting, editing or testing it is refused. Until it is removed, the record stays unchanged and saving other settings preserves it. Removal does not revoke the token with Slack or Feishu or delete other local room data.
+- The `designated-*` commands and `python -m teamup_client.chat` are removed. The Client does not migrate or delete their local data. Owner commands given a directory as `--config` fail with a clear configuration error.
 - MCP tools, Native IPC and Server contracts do not change.
 
 Shared code must not name a provider or contain provider-specific limits. A provider plugs in through the interfaces below, and only the composition root selects it. A new or restored provider needs an agreed contract change first.
