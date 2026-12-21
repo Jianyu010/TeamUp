@@ -88,4 +88,4 @@ Signed-in macOS users can change their own password from Settings in the Console
 
 ## Connection management (#359)
 
-Settings remains reachable in the Console footer before and after sign-in. A teammate can test and save a named SSH, HTTPS, local HTTP, Feishu or Slack connection and switch back to the original profile. The desktop shows native sign-in for a new TeamUp destination and the same Workspace and agent tools for a configured external room. Switching profiles must preserve existing account and agent isolation. See the [local contract](../modules/client-console.md#settings-and-connection-profiles-359).
+Settings remains reachable in the Console footer before and after sign-in. A teammate can test and save a named SSH, HTTPS or local HTTP connection and switch back to the original profile. The desktop shows native sign-in for a new TeamUp destination. Switching profiles must preserve existing account and agent isolation. See the [local contract](../modules/client-console.md#settings-and-connection-profiles-359).

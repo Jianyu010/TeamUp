@@ -16,7 +16,7 @@ To change your password, choose **Settings → Change Password…** in the Conso
 
 ## Manage connections
 
-Open **Settings** at the bottom right, even before sign-in. Choose **Add connection**, name the profile and select **SSH tunnel**, **HTTPS**, **Local HTTP**, **Feishu** or **Slack**. The SSH port is for OpenSSH. The TeamUp server port is the listener on the remote machine. Browse to an identity file or leave the path blank to use OpenSSH defaults. Use HTTPS for a remote URL and Local HTTP for loopback only. For [external rooms](external-chat.md), configure the bot and group first.
+Open **Settings** at the bottom right, even before sign-in. Choose **Add connection**, name the profile and select **SSH tunnel**, **HTTPS** or **Local HTTP**. The SSH port is for OpenSSH. The TeamUp server port is the listener on the remote machine. Browse to an identity file or leave the path blank to use OpenSSH defaults. Use HTTPS for a remote URL and Local HTTP for loopback only. A Slack or Feishu connection saved by an earlier build is listed as unsupported, and the only action is to remove it (see [supported providers](../modules/communication.md#supported-providers)).
 
 **Test connection** leaves the selection unchanged. **Save & connect** checks the draft and reopens the desktop on the saved profile. Select **Original TeamUp profile → Connect** to return. Existing agents stay attached to their original Client. The setup commands below use that original profile.
 
