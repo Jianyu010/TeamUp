@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 from teamup_server.main import create_app
 
-from tests.integration.test_loop import private_data_dir
+from tests._private import private_data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 

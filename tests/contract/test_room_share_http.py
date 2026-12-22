@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
-from tests.integration.test_loop import private_data_dir
+from tests._private import private_data_dir
 
 
 def _enroll(accounts, username):

@@ -16,8 +16,8 @@ import httpx
 import pytest
 
 from tests._env import minimal_env
+from tests._private import private_data_dir
 from tests._source import SERVER_PYTHONPATH
-from tests.integration.test_loop import private_data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 
