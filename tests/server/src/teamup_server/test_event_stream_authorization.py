@@ -172,6 +172,11 @@ def test_idle_streams_share_one_read_and_an_outside_denial_closes_only_its_strea
     asyncio.run(scenario())
 
 
+def test_an_idle_stream_asks_for_itself_within_the_documented_time():
+    # client-server-v1.md, GET /v1/events. The other tests allow a second more for slow runners.
+    assert gateway_module._STREAM_CHECK_SECONDS + gateway_module._SHARED_CHECK_SECONDS == 1.5
+
+
 def test_a_failed_shared_read_leaves_each_stream_to_its_own_check(store, monkeypatch):
     tokens = [enroll(store, name) for name in ("denied", "kept")]
 
