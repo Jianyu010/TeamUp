@@ -262,6 +262,7 @@ def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
     config = tmp_path / "client.json"
     endpoint = tmp_path / "client.sock"
     config.write_text(json.dumps({"socket_path": str(endpoint)}))
+    env = _stall_watch_env() | {"TEAMUP_TEST_CLIENT_STALL_SECONDS": "1.0"}
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -269,15 +270,21 @@ def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
             json.dumps({"port": listener.getsockname()[1], "token": "stale"})
         )
         command = [
-            sys.executable, "-c", "import time; time.sleep(2)",
+            sys.executable, "-c", "import time; time.sleep(2.5)",
             "serve", "--config", str(config),
         ]
         child = subprocess.Popen(
-            command, env=_stall_watch_env(), stdout=subprocess.PIPE,
+            command, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True,
         )
+        lines = []
         try:
-            time.sleep(0.75)
+            # Do not race child startup: wait for the first dump before
+            # replacing the endpoint, so the dump provably precedes readiness.
+            while line := child.stderr.readline():
+                lines.append(line)
+                if "Timeout (" in line:
+                    break
             replacement = tmp_path / "replacement.sock"
             replacement.write_text(json.dumps({
                 "port": listener.getsockname()[1], "token": "fresh",
@@ -286,9 +293,12 @@ def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
             listener.settimeout(5)
             connection, _ = listener.accept()
             connection.close()
-            _, stderr = child.communicate(timeout=20)
+            lines.append(child.stderr.read())
+            assert child.wait(timeout=20) == 0
         finally:
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+    stderr = "".join(lines)
+    assert "stall-watch armed: 1.0s" in stderr
     assert stderr.count("Timeout (") == 1
