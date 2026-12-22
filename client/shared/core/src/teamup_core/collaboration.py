@@ -3499,6 +3499,7 @@ class Collaboration:
                     connection.execute("SELECT name FROM sqlite_master")
                 ) as cursor:
                     cursor.fetchall()
+                assert not connection.in_transaction
                 self._verify_storage()
                 with self._storage_condition:
                     if self._serving and self._held_connection is None:
@@ -3534,6 +3535,7 @@ class Collaboration:
                 )
         if duration_ms > _SLOW_CHECKPOINT_MS:
             _LOGGER.warning("A WAL checkpoint took %.0f ms", duration_ms)
+        # Never due sooner: a delayed checkpoint waits for the next ordinary pass.
         return False
 
     def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
