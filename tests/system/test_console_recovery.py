@@ -1,5 +1,6 @@
 """Plain loopback Console recovery across outages and in-flight roster reads."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from tests.scenarios._room_sync import (
@@ -65,3 +66,77 @@ def test_console_drops_member_who_left_during_roster_read(ws):
                     stack.api.call("POST", f"/v1/rooms/{room}/leave", peer.token)
                 pending.result(timeout=15)
             assert roster() == remaining
+
+
+def test_console_tracks_presence_across_rooms(ws):
+    with room_sync_stack(ws) as stack:
+        rooms = [stack.create_room() for _ in range(2)]
+        peers = []
+        for index, room in enumerate(rooms):
+            peer = stack.api.enroll(
+                stack.relay.upstream.keys["writer"],
+                f"Peer {index}",
+                session=f"peer-{index}",
+            )
+            stack.api.join(peer, room)
+            stack.api.read_and_ack_board(peer, room)
+            peers.append(peer)
+        writers = [stack.writer, *peers]
+        with stack.console(stack.first_reader) as console:
+            session = console_session_id(console, stack.reader)
+
+            def reads():
+                return len(stack.relay.calls("/v1/presence"))
+
+            def roster(room, peer):
+                before = reads()
+                response = console.get(
+                    "/api/room-members", params={"session": session, "room": room}
+                )
+                response.raise_for_status()
+                body = response.json()
+                assert body["state"] == "ready" and body["presence_as_of"]
+                assert reads() == before + 1
+                members = {row["id"]: row["presence"] for row in body["members"]}
+                assert set(members) == {
+                    stack.reader.member_id,
+                    stack.writer.member_id,
+                    peer.member_id,
+                }
+                return members
+
+            for room, peer in zip(rooms, peers, strict=True):
+                roster(room, peer)
+            before = reads()
+            for turn in range(8):
+                for index, writer in enumerate(writers):
+                    state = "disabled" if (turn + index) % 2 else "ready"
+                    stack.api.call(
+                        "POST",
+                        "/v1/presence/heartbeat",
+                        writer.token,
+                        json={"reachability": {"state": state, "rooms": None}},
+                    )
+            assert reads() == before
+            for room, peer, final in zip(
+                rooms, peers, ("ready", "disabled"), strict=True
+            ):
+                members = roster(room, peer)
+                for writer, state in ((stack.writer, "disabled"), (peer, final)):
+                    presence = members[writer.member_id]
+                    assert presence["state"] == "online"
+                    assert presence["reachability"] == {"state": state, "rooms": None}
+
+            # The real Server fixes heartbeat expiry at 45 seconds. Wait once
+            # for all peers together, keeping this same Console and session open.
+            time.sleep(45)
+            observed = stack.api.call("GET", "/v1/presence", stack.reader.token)
+            states = {row["member_id"]: row["state"] for row in observed["members"]}
+            for writer in writers:
+                assert states[writer.member_id] == "offline"
+            for room, peer in zip(rooms, peers, strict=True):
+                members = roster(room, peer)
+                for writer in (stack.writer, peer):
+                    presence = members[writer.member_id]
+                    assert presence["state"] == "offline"
+                    assert "reachability" not in presence

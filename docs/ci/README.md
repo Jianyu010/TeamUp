@@ -120,6 +120,8 @@ Windows reads reviewed exceptions from `windows_exclusions.weekly` through `scri
 
 NP-18 checks expiry and revocation of a [private macOS offline grant](../modules/client-console.md#offline-workspace-on-macos). Windows uses an authenticated loopback Console without that grant. The cross-component tests in `tests/system/test_console_transcript.py` verify that disabling an account removes its rooms and blocks transcript access on the plain Console.
 
+The plain Console test `tests/system/test_console_recovery.py::test_console_tracks_presence_across_rooms` keeps one session open across two rooms. It checks that alternating heartbeats update shared and room-specific members without background presence reads. Each roster request reads presence once. After the Server's 45-second heartbeat lifetime, the same rosters must show the peers offline without stale reachability.
+
 Nightly and weekly also run NP-19, which checks concurrent sends and directed notice delivery across sessions attached to one Client. See the profiles, reproduction commands, and observed load results. [Shared Client session load](shared-client-load.md)
 
 Nightly and weekly run NP-28 through the real Client and Server and a local Codex queue fixture. Each tier varies the mention arrival rate, session and room counts, and Board revisions. Weekly sends ten times as many mentions in each profile. The report includes unique mentions processed, queue adds and edits, peak outstanding submissions, batch sizes, payload sizes, and wake latency. [Codex batching load profiles](contract.md#codex-batching-load)
