@@ -96,7 +96,9 @@ async def run(root, port):
                 assert receiver.attempts == attempts
 
 
-def test_connected_but_ungranted_leader_gets_a_notice_naming_the_blocker():
+def test_connected_but_ungranted_leader_gets_a_notice_naming_the_blocker(monkeypatch):
+    # Arm the stall watcher so a failed or slow tool call leaves stacks behind (#640).
+    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     with tempfile.TemporaryDirectory(prefix="tu-ready-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def scenario():

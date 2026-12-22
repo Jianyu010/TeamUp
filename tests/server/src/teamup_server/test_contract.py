@@ -29,7 +29,10 @@ from tests.server.src.teamup_server._live_server import (
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
     _TailClient,
+    _TimedClient,
     server_stderr,
+    stall_dump_armed,
+    stall_watch_env,
 )
 
 
@@ -72,6 +75,11 @@ def live_server(db_path, *, legacy=True, extra=()):
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
+    client_class = _TailClient
+    if stall_dump_armed():
+        dump_trigger = Path(f"{db_path}.stall-dump")
+        env = stall_watch_env(env, dump_trigger)
+        client_class = _TimedClient
     # The child's stderr goes to a file, not a pipe: an unread pipe can block
     # the child once it fills, and a stack dump would have nowhere to land.
     log_path = Path(f"{db_path}.stderr.log")
@@ -85,7 +93,7 @@ def live_server(db_path, *, legacy=True, extra=()):
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
         ) as process,
-        _TailClient(
+        client_class(
             base_url=f"http://127.0.0.1:{port}",
             trust_env=False,
             timeout=SERVER_REQUEST_TIMEOUT,
@@ -93,6 +101,8 @@ def live_server(db_path, *, legacy=True, extra=()):
         ) as client,
     ):
         process.stderr_log = log_path
+        if client_class is _TimedClient:
+            client.watch(process, dump_trigger)
         try:
             _await_ready(client, process, SERVER_STARTUP_TIMEOUT)
             yield client, process
