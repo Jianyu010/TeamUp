@@ -26,6 +26,7 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._cleanup import remove_folder
 from tests._env import (
     PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
@@ -276,7 +277,7 @@ class Workspace:
         for proc in reversed(self.procs):
             with suppress(Exception):
                 proc.stop()
-        shutil.rmtree(self.root, ignore_errors=True)
+        remove_folder(self.root)
 
 
 # Server ----------------------------------------------------------------------
