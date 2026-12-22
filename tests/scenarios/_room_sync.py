@@ -339,10 +339,12 @@ class RoomSyncStack:
 
 
 @contextmanager
-def room_sync_stack(ws, bin_dir=None, *, desktop=False, forward_events=False):
+def room_sync_stack(
+    ws, bin_dir=None, *, desktop=False, forward_events=False, server_args=()
+):
     password, writer_password, key = new_secret(), new_secret(), new_secret()
     # The legacy key stays for scenarios that enroll an outsider without an account.
-    server = Server(ws, {"writer": key}, bin_dir=bin_dir)
+    server = Server(ws, {"writer": key}, bin_dir=bin_dir, server_args=server_args)
     account_cli(server, "create", RoomSyncStack.account, password=password)
     account_cli(
         server, "create", RoomSyncStack.writer_account, password=writer_password

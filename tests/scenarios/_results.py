@@ -98,7 +98,11 @@ def write(path, doc):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(path.suffix + ".tmp")
-    partial.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    # The judge reads these files as UTF-8 on every platform; the default
+    # encoding on Windows is the runner's code page.
+    partial.write_text(
+        json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     partial.replace(path)
     return path
 
