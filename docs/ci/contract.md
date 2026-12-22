@@ -149,6 +149,10 @@ Weekly NP-27 floods several rooms while a shared member changes between two inde
 
 Weekly WE-09 uses real agents to force a same-account handoff after the original agent has seen the outstanding mentions. The judge checks the Server binding, room replies keyed by the original event IDs, task history and the displaced agent's tool calls after its notice. The original task history through the incumbent's checkpoint must remain intact. The successor may append progress to that task under the same member ID before finishing it. The existing scripted weekly mode uses the same Server, Client and MCP operations.
 
+### Desktop room convergence
+
+NP-22 through NP-26 compare the final roster badges and unreachable members against a fresh Server presence observation on each check within the same 35-second wait. A heartbeat may expire while the room opens. NP-24 requires the shared writer to stay online during verification and NP-25 requires all churn writers online. NP-26 separately checks actual heartbeat expiry. Every room still requires the exact authorized transcript in Server order.
+
 ### Codex batching load
 
 NP-28 submits room mentions to the real Server and drives the real Client through its Unix IPC interface. A local Codex app-server fixture holds an unrelated turn open and records queue adds, edits, and the exact input that reaches each started wake turn. The fixture then completes the turn. Between phases, the room leader publishes a new Board for one room and the sessions read and acknowledge it. Multi-room profiles exercise batches containing both revised and original Boards.
