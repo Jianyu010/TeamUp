@@ -59,7 +59,7 @@
   "windows_exclusions": {
     "nightly": {},
     "weekly": {
-      "NP-18": "no-equivalent: Windows has no private offline grant to expire, renew or revoke (docs/modules/client-console.md lines 176, 215–222)."
+      "NP-18": "no-equivalent: Windows has no private offline grant to expire, renew or revoke (docs/modules/client-console.md, Offline workspace on macOS)."
     },
     "pytest": {
       "tests/server/src/teamup_server/test_admin_server_updates.py::test_dashboard_reads_latest_final_and_development_without_deploy_authority": "no-equivalent: the server update worker is a Linux host feature (systemd unit, private AF_UNIX socket, linux bundles; docs/modules/server-update-worker.md), and CPython on Windows has no socketserver.UnixStreamServer. test_unconfigured_dashboard_shows_version_and_refuses_submission stays required on Windows. Remove with Windows host updates (#599).",

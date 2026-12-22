@@ -134,7 +134,7 @@ jobs:
           TEAMUP_SCENARIO_EXCLUDE: ${{ steps.exclusions.outputs.ids }}
         timeout-minutes: 55
         continue-on-error: true # the checked-in report judges the written scenario verdicts
-        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 3120
       - name: Keep the performance results
         if: always()
         uses: actions/upload-artifact@v4
@@ -152,7 +152,7 @@ jobs:
           EXCLUDED: ${{ steps.exclusions.outputs.ids }}
         run: |
           dir=results/weekly_windows_excluded
-          uv run --no-sync python -m tests.scenarios.perf --suite weekly --only "$EXCLUDED" --out "$dir/perf.json" || true
+          uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 240 --only "$EXCLUDED" --out "$dir/perf.json" || true
           python -E -s -m scripts.ci.scenario_exclusions --suite weekly report --results "$dir"
 
   report:
