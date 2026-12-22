@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 from teamup_client import ipc
 
+from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios import _stack
 from tests.scenarios._stack import _endpoint_stamp, _wait_for_windows_client
 
@@ -315,7 +316,10 @@ def test_posix_keeps_socket_predicate(monkeypatch, tmp_path):
     )
     assert _stack.Developer.start(dev) is dev
     wait.assert_called_once_with(
-        dev.socket_path.is_socket, dev.proc, what="client socket"
+        dev.socket_path.is_socket,
+        dev.proc,
+        timeout=PROCESS_START_TIMEOUT,
+        what="client socket",
     )
 
 

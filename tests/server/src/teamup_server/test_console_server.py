@@ -65,6 +65,8 @@ from test_server_accounts import (
     token_from_login,
 )
 
+from tests._env import PROCESS_START_TIMEOUT
+
 SERVER = Path(__file__).resolve().parents[4] / "server"
 CONSOLE_DIR = SERVER / "src/teamup_server/console"
 CSP = (
@@ -332,7 +334,7 @@ def test_transcript_grant_cli_roundtrip(tmp_path):
             env=server_env(),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=PROCESS_START_TIMEOUT,
             check=False,
         )
         assert result.returncode != 0, args

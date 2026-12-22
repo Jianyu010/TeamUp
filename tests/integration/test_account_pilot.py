@@ -20,10 +20,10 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
 
 
@@ -53,7 +53,7 @@ def password_command(args, password, prompts=1, env=None):
     buffer = b""
     output = b""
     try:
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + PROCESS_START_TIMEOUT
         while time.monotonic() < deadline:
             ready, _, _ = select.select([master], [], [], 0.1)
             if not ready:
@@ -233,7 +233,7 @@ def test_two_login_accounts_exchange_and_disable_over_public_entry_points():
                     env=minimal_env(env),
                     check=True,
                     capture_output=True,
-                    timeout=10,
+                    timeout=PROCESS_START_TIMEOUT,
                 )
 
         with process(
@@ -242,5 +242,5 @@ def test_two_login_accounts_exchange_and_disable_over_public_entry_points():
             ["--db", database, "--port", port],
             root / "server.log",
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             asyncio.run(account_exchange(root, port, admin))

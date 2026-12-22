@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import httpx
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import (
     ROOT,
     Developer,
@@ -69,7 +70,7 @@ def console_listener(developer, *, desktop=False):
             re.MULTILINE,
         )
         launch = wait_for(
-            lambda: pattern.search(proc.text()), proc, what="Console launch URL"
+            lambda: pattern.search(proc.text()), proc, PROCESS_START_TIMEOUT, "Console launch URL"
         )
         origin, bearer, *sock = launch.groups()
         # Process logs are printed on failure. Keep the launch bearer out.

@@ -41,6 +41,7 @@ from tests.integration.test_loop import (
     tcp_is_ready,
     tool,
     wait_for,
+    wait_for_start,
 )
 
 DSH_INSTANCE = "isolation-dsh"
@@ -505,7 +506,7 @@ def test_wakes_reach_only_the_fixture_endpoints(poison, root):
             ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             asyncio.run(asyncio.wait_for(run(), 60))
 
 
@@ -585,7 +586,7 @@ def test_home_state_file_alone_cannot_wake_a_fixture_client(root, monkeypatch):
         bob.daemon(),
         dave.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         asyncio.run(asyncio.wait_for(run(), 60))
 
     assert [body["sessionId"] for _, body in fixture_bridge.received] == [DSH_SESSION]

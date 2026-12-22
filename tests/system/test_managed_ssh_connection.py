@@ -23,7 +23,7 @@ from _stack import (
 )
 from teamup_client.ipc import ClientError, call
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests.scenarios._ssh_fixture import SSHFixture
 
 pytestmark = [
@@ -117,7 +117,7 @@ def test_managed_client_attachment_disconnect_and_recovery(ws, managed_stack):
         "/usr/bin/ssh", "-F", str(ssh.client_config), "-N", "-T",
         "-L", f"{external}:127.0.0.1:{server.port}", ssh.host,
     ])
-    wait_for(external.is_socket, external_process, what="external forward")
+    wait_for(external.is_socket, external_process, PROCESS_START_TIMEOUT, "external forward")
 
     setup = launch(ws, provider, "--connection-setup", ssh.host, str(server.port))
     assert setup.returncode == 0, setup.stderr
@@ -269,7 +269,7 @@ def test_update_stops_the_app_client_without_stopping_an_external_forward(ws, ma
         "-o", "ExitOnForwardFailure=yes",
         "-L", f"{forwarded}:127.0.0.1:{server.port}", ssh.host,
     ])
-    wait_for(forwarded.is_socket, external, what="external SSH forward")
+    wait_for(forwarded.is_socket, external, PROCESS_START_TIMEOUT, "external SSH forward")
     agent_socket = ws.path("client.sock")
     config = ws.path("client.json")
     config.touch(mode=0o600)

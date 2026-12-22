@@ -4,6 +4,7 @@ import getpass
 import shutil
 import subprocess
 
+from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import clean_env, free_port, wait_for
 
 
@@ -81,6 +82,7 @@ LogLevel VERBOSE
         wait_for(
             lambda: "Server listening on" in process.text(),
             process,
-            what="disposable SSH server",
+            PROCESS_START_TIMEOUT,
+            "disposable SSH server",
         )
         return self

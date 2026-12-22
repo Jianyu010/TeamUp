@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
+
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Unix socket forwarding")
 PROVIDER = Path(__file__).resolve().parents[4] / "client/shared/desktop/ssh.py"
 
@@ -22,7 +24,7 @@ def test_provider_refuses_existing_forward_without_disturbing_its_listener():
             attempt = subprocess.run(
                 [sys.executable, "-I", str(PROVIDER), "--socket", str(path),
                  "--host", "example.invalid", "--remote-port", "8765"],
-                input="", capture_output=True, text=True, timeout=5, check=False,
+                input="", capture_output=True, text=True, timeout=PROCESS_START_TIMEOUT, check=False,
             )
             assert attempt.stdout == "socket_conflict\n"
             assert path.stat().st_ino == identity
@@ -44,10 +46,10 @@ def test_provider_reaps_a_recorded_socket_after_its_listener_stops():
             record.chmod(0o600)
             argv = [sys.executable, "-I", str(PROVIDER), "--verify-stopped", "--socket", str(path),
                     "--host", "example.invalid", "--remote-port", "8765"]
-            live = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
+            live = subprocess.run(argv, capture_output=True, text=True, timeout=PROCESS_START_TIMEOUT, check=False)
             assert live.stdout == "socket_conflict\n"
             assert path.is_socket()
-        stopped = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
+        stopped = subprocess.run(argv, capture_output=True, text=True, timeout=PROCESS_START_TIMEOUT, check=False)
         assert stopped.returncode == 0, stopped.stdout
         assert not path.exists()
         assert not record.exists()

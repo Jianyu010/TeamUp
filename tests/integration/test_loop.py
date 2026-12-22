@@ -14,6 +14,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests._env import (
+    PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
     isolated_client_config,
     minimal_env,
@@ -85,6 +86,11 @@ def wait_for(predicate, child=None, timeout=15):
         "Timed out waiting for TeamUp readiness or notification"
         + _child_log_tail(child)
     )
+
+
+def wait_for_start(predicate, child=None):
+    """``wait_for`` with the budget for a process that is still starting."""
+    return wait_for(predicate, child, timeout=PROCESS_START_TIMEOUT)
 
 
 def available_port():
@@ -235,7 +241,7 @@ class Developer:
             self.log,
             home=self.config_path.parent,
         ) as child:
-            wait_for(lambda: client_is_ready(self.socket_path, child), child)
+            wait_for_start(lambda: client_is_ready(self.socket_path, child), child)
             yield child
 
     @asynccontextmanager
@@ -340,7 +346,7 @@ async def run_exchange(root, port):
         ) as server,
         a.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with a.agent() as agent_a:
             alice = await tool(
                 agent_a,
@@ -563,7 +569,7 @@ async def run_dm_exchange(root, port):
         ) as server,
         a.daemon() as alice_daemon,
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with a.agent() as agent_a:
             alice = await tool(
                 agent_a,
@@ -757,7 +763,7 @@ async def run_focused_room_exchange(root, port):
         alice.daemon(),
         bob.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with harness.running(), alice.agent() as leader, bob.agent(harness.env()) as peer:
             await tool(leader, "register", name="Build Lead",
                        description="Coordinates the build and team handoffs.")
@@ -866,7 +872,7 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
             creator.daemon(),
             reader.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with creator.agent() as owner, reader.agent() as newcomer:
                 await tool(owner, "register", name="Release Lead", description="Leads releases.")
                 target = await tool(owner, "create_room", name="Release Review", history_policy="retained")
