@@ -131,7 +131,11 @@ async def prepare(kind: str, fields: dict, ssh_program: Path, path: Path | None)
             ssh["identity_file"] = _file(fields["identity_file"])
         settings = SSHSettings.parse(ssh)
         origin = f"http://127.0.0.1:{settings.remote_port}"
-        with TemporaryDirectory(prefix="tu-probe-", dir="/tmp") as tmp:
+        # The forwarded socket path has to stay short on macOS, so /tmp is
+        # used where it exists; Windows has no /tmp and uses its own
+        # temporary directory instead.
+        probe_root = "/tmp" if Path("/tmp").is_dir() else None
+        with TemporaryDirectory(prefix="tu-probe-", dir=probe_root) as tmp:
             # The helper emits ready only after wait_for_server probes the forwarded TeamUp API.
             async with SSHProvider(
                 ssh_program, Path(tmp) / "server.sock", settings
