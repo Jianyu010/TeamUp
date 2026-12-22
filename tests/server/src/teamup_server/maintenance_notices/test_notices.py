@@ -1,4 +1,5 @@
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -8,6 +9,7 @@ from teamup_server.maintenance_notices import (
     MaintenanceNotices,
     MaintenanceNoticesUnavailable,
 )
+from teamup_server.private_paths import PrivatePathError, WindowsStorageGuard
 
 NOW = datetime(2026, 11, 30, 12, tzinfo=UTC)
 START = "2026-11-30T12:01:00Z"
@@ -81,6 +83,29 @@ def test_conflicting_announcements_are_serialized_across_owners(tmp_path):
         results = list(workers.map(publish, ("job-1", "job-2")))
     (accepted,) = [notice for notice in results if notice]
     assert MaintenanceNotices(database, clock=lambda: NOW).current() == accepted
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows storage guard create race")
+def test_create_race_fallback_refuses_a_swapped_file(tmp_path, monkeypatch):
+    """Losing the create race retries once; a swapped file is still refused."""
+    database = tmp_path / "server.db"
+    store = MaintenanceNotices(database, clock=lambda: NOW)
+    original = WindowsStorageGuard.acquire
+    calls = []
+
+    def acquire(self, path, *, create):
+        calls.append(create)
+        if create:
+            # The concurrent winner left a directory at the path; the fallback
+            # must run the full check on it and refuse.
+            path.mkdir()
+            raise PrivatePathError("private_path_identity_changed")
+        return original(self, path, create=create)
+
+    monkeypatch.setattr(WindowsStorageGuard, "acquire", acquire)
+    with pytest.raises(MaintenanceNoticesUnavailable):
+        announce(store)
+    assert calls == [True, False]
 
 
 def test_invalid_writes_leave_existing_notice_intact(tmp_path):
@@ -207,7 +232,11 @@ def test_trusted_parent_alias_and_configured_filename_share_the_private_store(tm
 def test_opt_in_missing_finish_changes_only_existing_exact_notice(tmp_path):
     store = MaintenanceNotices(tmp_path / "server.db", clock=lambda: NOW)
     assert store.finish("missing", "completed", if_present=True) is None
-    assert list(tmp_path.iterdir()) == []
+    # Windows provisioning leaves its one-use first-setup marker in the private
+    # root; only the notice storage itself must be absent.
+    assert [
+        path for path in tmp_path.iterdir() if path.name != ".teamup-first-setup"
+    ] == []
     pending = announce(store)
     assert store.finish("joB-1", "failed", if_present=True) is None
     assert store.current() == pending
