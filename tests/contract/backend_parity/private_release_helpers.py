@@ -32,9 +32,9 @@ from tests.integration.test_loop import (
 class Authority:
     """Observe HTTP operations without recording credentials or private messages.
 
-    With ``manual_clock`` a test may move the Server's clock. Maintenance then runs
-    only at startup, before any room exists. Otherwise a pass on a slow machine can
-    start a private room's 24-hour countdown, which the moved clock then passes (#687).
+    With ``manual_clock`` a test may move the Server's clock. Maintenance then never
+    runs. Otherwise a pass on a slow machine can start a private room's 24-hour
+    countdown, which the moved clock then passes (#687).
     """
 
     def __init__(self, root, port, *, manual_clock=False):
@@ -42,7 +42,7 @@ class Authority:
         self.now = datetime.now(UTC)
         self.requests = []
         self.offline = False
-        cadence = {"maintenance_cadence": timedelta(days=1)} if manual_clock else {}
+        cadence = {"maintenance_cadence": None} if manual_clock else {}
         self.app = create_app(root / "server.db", clock=lambda: self.now, **cadence)
         self.server = uvicorn.Server(
             uvicorn.Config(

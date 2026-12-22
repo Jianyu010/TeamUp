@@ -1,4 +1,8 @@
-"""``create_app`` runs maintenance at startup and then at the chosen cadence."""
+"""``create_app`` runs maintenance at startup and then at the chosen cadence.
+
+Without a cadence it never runs, not even at startup: that pass runs on its own
+thread, so on a slow machine it could land after a test created its room (#687).
+"""
 
 import time
 from datetime import timedelta
@@ -10,9 +14,10 @@ from teamup_server.main import create_app
 
 
 @pytest.mark.parametrize(
-    "cadence, repeats", [(timedelta(days=1), False), (timedelta(milliseconds=20), True)]
+    "cadence, expected",
+    [(None, 0), (timedelta(days=1), 1), (timedelta(milliseconds=20), 2)],
 )
-def test_maintenance_follows_the_cadence(tmp_path, monkeypatch, cadence, repeats):
+def test_maintenance_follows_the_cadence(tmp_path, monkeypatch, cadence, expected):
     passes = []
     maintain = Collaboration.maintain_rooms
 
@@ -22,8 +27,8 @@ def test_maintenance_follows_the_cadence(tmp_path, monkeypatch, cadence, repeats
 
     monkeypatch.setattr(Collaboration, "maintain_rooms", counted)
     with TestClient(create_app(tmp_path / "team.db", maintenance_cadence=cadence)):
-        deadline = time.monotonic() + (10 if repeats else 0.5)
-        while time.monotonic() < deadline and not (repeats and len(passes) > 1):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and len(passes) < expected:
             time.sleep(0.01)
-    assert passes
-    assert (len(passes) > 1) is repeats
+        time.sleep(0.5)
+    assert len(passes) >= 2 if expected == 2 else len(passes) == expected

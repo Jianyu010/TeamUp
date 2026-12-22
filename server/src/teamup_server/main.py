@@ -7,7 +7,7 @@ import os
 import socket
 import sys
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -49,7 +49,7 @@ def create_app(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
-    maintenance_cadence: timedelta = MAINTENANCE_CADENCE,
+    maintenance_cadence: timedelta | None = MAINTENANCE_CADENCE,
     liveness: LivenessPolicy | None = None,
     allow_private_room_creation: bool = True,
     private_archive_dir: str | Path | None = None,
@@ -85,7 +85,7 @@ def _compose(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
-    maintenance_cadence: timedelta = MAINTENANCE_CADENCE,
+    maintenance_cadence: timedelta | None = MAINTENANCE_CADENCE,
     liveness: LivenessPolicy | None = None,
     allow_private_room_creation: bool = True,
     private_archive_dir: str | Path | None = None,
@@ -141,7 +141,12 @@ def _compose(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         collaboration.start_liveness()
         try:
-            with Maintenance(collaboration.maintain_rooms, maintenance_cadence):
+            # None leaves maintenance out, for tests that move the clock themselves.
+            with (
+                Maintenance(collaboration.maintain_rooms, maintenance_cadence)
+                if maintenance_cadence is not None
+                else nullcontext()
+            ):
                 async with gateway_lifespan(app):
                     yield
         finally:
