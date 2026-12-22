@@ -7,6 +7,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -204,6 +205,35 @@ def _write_windows_endpoint(path, port, token):
             temporary.unlink(missing_ok=True)
 
 
+# Windows refuses to delete a file that another process has open without delete
+# sharing (ERROR_SHARING_VIOLATION). Readers outside TeamUp, such as scripts,
+# antivirus or backup tools, can hold the stale endpoint briefly (#626).
+_SHARING_VIOLATION = 32
+STALE_ENDPOINT_UNLINK_SECONDS = 1.0
+_STALE_ENDPOINT_UNLINK_PAUSE = 0.05
+
+
+def _unlink_stale_endpoint(path):
+    """Delete the stale Windows endpoint, waiting briefly for a reader to close it.
+
+    Only a sharing violation is retried, for at most
+    STALE_ENDPOINT_UNLINK_SECONDS. Any other error, including access denied,
+    and a sharing violation that outlasts the bound, is raised as before.
+    """
+    deadline = time.monotonic() + STALE_ENDPOINT_UNLINK_SECONDS
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError as exc:
+            if (
+                getattr(exc, "winerror", None) != _SHARING_VIOLATION
+                or time.monotonic() >= deadline
+            ):
+                raise
+        time.sleep(_STALE_ENDPOINT_UNLINK_PAUSE)
+
+
 def _remove_stale_socket(path):
     if sys.platform == "win32":
         try:
@@ -213,14 +243,14 @@ def _remove_stale_socket(path):
         try:
             port, _ = _read_windows_endpoint(path)
         except LocalError:
-            path.unlink(missing_ok=True)
+            _unlink_stale_endpoint(path)
             return
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.5)
             try:
                 probe.connect(("127.0.0.1", port))
             except OSError:
-                path.unlink(missing_ok=True)
+                _unlink_stale_endpoint(path)
                 return
         raise LocalError("Client socket is already in use")
     try:
