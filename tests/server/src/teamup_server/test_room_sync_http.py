@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from teamup_server.private_paths import create_private_directory
 from test_contract import (
     api,
     auth,
@@ -400,7 +401,12 @@ def test_generation_survives_restart_and_rotates_for_restore(tmp_path):
         assert response.json()["server_generation"] == baseline["server_generation"]
 
     recovery = tmp_path / "recovery"
-    recovery.mkdir(mode=0o700)
+    if sys.platform == "win32":
+        # restore_backup.py requires an owner-only parent on Windows; mkdir's
+        # mode argument only toggles the read-only attribute there.
+        create_private_directory(recovery)
+    else:
+        recovery.mkdir(mode=0o700)
     restored = recovery / "restored.sqlite3"
     scripts = Path(__file__).resolve().parents[4] / "scripts" / "ops"
     subprocess.run(
