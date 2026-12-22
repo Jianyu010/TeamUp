@@ -4,6 +4,7 @@ import json
 import secrets
 import shutil
 import sqlite3
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -228,9 +229,14 @@ def test_opt_in_archive_export_changed_destination_and_operator_delete(tmp_path:
 def test_export_failure_does_not_extend_production_expiry_and_restore_reconciliation(tmp_path: Path) -> None:
     clock = _Clock()
     db_path = tmp_path / "teamup.sqlite3"
-    # Point archive_dir at an existing regular file so mkdir/write fails with OSError.
-    bad_dir = tmp_path / "not_a_dir"
-    bad_dir.write_text("blocker", encoding="utf-8")
+    # POSIX points archive_dir at a regular file so mkdir/write fails with OSError.
+    # Windows refuses a non-private archive root before export, so keep a valid
+    # private archive directory and block the artifact write inside it instead.
+    if sys.platform == "win32":
+        bad_dir = tmp_path / "blocked_archive"
+    else:
+        bad_dir = tmp_path / "not_a_dir"
+        bad_dir.write_text("blocker", encoding="utf-8")
     app = create_app(db_path, clock=clock, private_archive_dir=bad_dir)
     collab = Collaboration(db_path, {}, clock=clock, private_archive_dir=bad_dir)
     client = TestClient(app)
@@ -258,6 +264,9 @@ def test_export_failure_does_not_extend_production_expiry_and_restore_reconcilia
         headers=_auth(alice_tok),
         json={"member_id": bob_id, "client_request_id": str(uuid4())},
     )
+    if sys.platform == "win32":
+        # A directory at the temporary artifact path makes the export write fail.
+        (bad_dir / f".{room_id}.json.tmp").mkdir()
     assert client.post(f"/v1/rooms/{room_id}/archive", headers=_auth(alice_tok)).status_code == 200
 
     # Export failure recorded for operator.
