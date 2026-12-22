@@ -393,6 +393,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 )
             return None
         membership = Membership(None, 0)
+        marked = False
         if scope.room_id:
             try:
                 membership = await self._membership(binding, scope.room_id, generation)
@@ -445,16 +446,21 @@ class RoomCommands[ActiveBinding: Binding]:
                 **({"room_id": scope.room_id} if scope.room_id else {}),
                 "parameters": parameters,
             }
+            self._check_binding(binding)
             command = self._store.stage_command(
-                scope, generation, membership.identifier, retry_key, intent, body
+                scope, generation, membership.identifier, retry_key, intent, body,
+                dispatching=True,
             )
+            marked = True
             if command is None:
                 raise ClientError(
                     "command_pending", "The room has an unresolved command"
                 )
         receipt = command.receipt
         if receipt is None:
-            receipt = await self._dispatch(binding, command, ephemeral_token=ephemeral_token)
+            receipt = await self._dispatch(
+                binding, command, ephemeral_token=ephemeral_token, marked=marked
+            )
         self._check_binding(binding)
         if not self._store.command_result_current(command.operation_id):
             raise _result_unavailable()
@@ -605,10 +611,11 @@ class RoomCommands[ActiveBinding: Binding]:
         *,
         automatic: bool = False,
         ephemeral_token: str | None = None,
+        marked: bool = False,
     ) -> dict:
         self._check_binding(binding)
-        if command.request is None or not self._store.mark_command_dispatch(
-            command, automatic=automatic
+        if command.request is None or not (
+            marked or self._store.mark_command_dispatch(command, automatic=automatic)
         ):
             raise _blocked(command)
         body = command.request
