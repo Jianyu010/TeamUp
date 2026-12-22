@@ -1,0 +1,43 @@
+"""Workflow interface for selecting and checking reviewed Windows exceptions."""
+
+import json
+
+from scripts.ci import scenario_exclusions
+
+
+def test_helper_selects_one_suite_and_reports_only_listed_passes(tmp_path, capsys):
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "windows_exclusions": {
+                    "weekly": {
+                        "NP-02": "covered-by: tests/example.py::test_two",
+                        "NP-01": "no-equivalent: private route",
+                    },
+                    "nightly": {"NS-01": "no-equivalent: private route"},
+                }
+            }
+        )
+    )
+    args = ["--suite", "weekly", "--policy", str(policy)]
+    assert scenario_exclusions.main(args) == 0
+    assert capsys.readouterr().out.splitlines() == ["NP-01", "NP-02"]
+    rows = [
+        {"id": "NP-01", "status": "fail"},
+        {"id": "NP-02", "status": "pass"},
+        {"id": "NP-03", "status": "pass"},
+    ]
+    (tmp_path / "perf.json").write_text(json.dumps({"scenarios": rows}))
+    assert scenario_exclusions.main([*args, "report", "--results", str(tmp_path)]) == 0
+    (warning,) = capsys.readouterr().out.splitlines()
+    assert warning.startswith("::warning::NP-02 passes on Windows")
+
+
+def test_unreviewed_reason_fails_before_listing_any_id(tmp_path, capsys):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"weekly": {"NP-01": "slow"}}}))
+    assert scenario_exclusions.main(["--suite", "weekly", "--policy", str(policy)]) == 1
+    assert capsys.readouterr().out.startswith(
+        "::error::windows_exclusions.weekly[NP-01]"
+    )
