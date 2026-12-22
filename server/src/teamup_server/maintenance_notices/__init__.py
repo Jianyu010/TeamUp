@@ -196,7 +196,16 @@ class MaintenanceNotices:
                 yield None, None
                 return
             else:
-                guard = WindowsStorageGuard().acquire(self._path, create=True)
+                try:
+                    guard = WindowsStorageGuard().acquire(self._path, create=True)
+                except PrivatePathError as exc:
+                    if exc.category != "private_path_identity_changed":
+                        raise
+                    # Another owner won the create race. Fall back once to the
+                    # full check on the file that now exists; a swapped file
+                    # still fails that check, and a second failure stays
+                    # unavailable. POSIX gets the same outcome from O_EXCL.
+                    guard = WindowsStorageGuard().acquire(self._path, create=False)
             guard.verify()
             yield self._path, guard
         except PrivatePathError as exc:
