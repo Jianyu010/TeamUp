@@ -2,11 +2,11 @@
 
 [English](server-backup.md)
 
-> 在 #492 解决之前仅支持 POSIX 主机：运维工具（备份、恢复、服务端更新）使用仅 POSIX 可用的 `os.geteuid()` 检查所有权，因此无法在 Windows 上运行。
+> POSIX 和 Windows 主机均支持快照与恢复。异机接收端、定时异机备份和服务端更新服务仅支持 POSIX。
 
 ## Windows 主机（#492）
 
-状态：契约提案；达成一致前不写代码。权威隐私策略见
+快照与恢复已实现。仅支持 POSIX 的操作见下文“范围”。权威隐私策略见
 [Windows Server 存储隐私](../architecture/windows-server-storage-proposal.md)。
 本节只说明备份、恢复和迁移如何遵循该策略。
 
