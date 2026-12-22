@@ -298,7 +298,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -314,7 +314,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -325,7 +325,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -358,7 +358,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -374,7 +374,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -385,7 +385,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -418,7 +418,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -434,7 +434,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -445,7 +445,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -478,7 +478,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -494,7 +494,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -505,7 +505,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -538,7 +538,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -554,7 +554,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -565,7 +565,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -598,7 +598,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -614,7 +614,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -625,7 +625,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -658,7 +658,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -674,7 +674,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           mkdir -p results
@@ -688,7 +688,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
@@ -721,7 +721,7 @@ jobs:
     # Informational until PR B of #599 adds it to required_checks: a red result must not
     # fail the CI run, because the merge gate fails every PR whose CI run fails.
     continue-on-error: true
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -737,7 +737,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p results
@@ -748,7 +748,7 @@ jobs:
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \

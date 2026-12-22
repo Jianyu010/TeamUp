@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import os
+import posixpath
 import subprocess
 import sys
 from pathlib import Path
@@ -40,10 +41,10 @@ def _file(node: str) -> str:
 
 def under(node: str, paths: list[str], ignore_globs: list[str]) -> bool:
     """Whether a node ID's file is one of ``paths`` or below one, and not ignored."""
-    file = _file(node)
+    file = posixpath.normpath(_file(node))
     for path in paths:
-        root = path.replace("\\", "/").rstrip("/")
-        if file == root or file.startswith(root + "/"):
+        root = posixpath.normpath(path.replace("\\", "/"))
+        if root == "." or file == root or file.startswith(root + "/"):
             return not any(fnmatch.fnmatch(file, glob) for glob in ignore_globs)
     return False
 
@@ -57,8 +58,20 @@ def covered_by(reason: Any) -> list[str]:
     """The nodes a ``covered-by: <node>[, <node>...] (why)`` reason names; empty if none."""
     if not (isinstance(reason, str) and reason.startswith("covered-by:")):
         return []
-    named = reason[len("covered-by:"):].split(" (", 1)[0]
-    return [node.strip() for node in named.split(",") if node.strip()]
+    nodes: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in reason[len("covered-by:"):]:
+        if depth == 0 and char == "(" and current and current[-1] == " ":
+            break  # the "(why)" after the last node
+        if depth == 0 and char == ",":
+            nodes.append("".join(current))
+            current = []
+            continue
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        current.append(char)
+    nodes.append("".join(current))
+    return [node.strip() for node in nodes if node.strip()]
 
 
 def coverage(
@@ -124,6 +137,10 @@ def uncovered(
     by_file: dict[Path, dict[str, str]],
 ) -> list[tuple[str, str, str]]:
     """Linux-run nodes with no Windows run and no entry: node, Windows status, source files."""
+    sources_by_file: dict[str, set[str]] = {}
+    for path, nodes in by_file.items():
+        for other in nodes:
+            sources_by_file.setdefault(_file(other), set()).add(path.name)
     rows = []
     for node in sorted(linux):
         if linux[node] not in results.RAN or node in listed_ids:
@@ -131,10 +148,7 @@ def uncovered(
         status = windows.get(node, "missing")
         if status in results.RAN:
             continue
-        sources = sorted(
-            path.name for path, nodes in by_file.items()
-            if any(_file(other) == _file(node) for other in nodes)
-        )
+        sources = sorted(sources_by_file.get(_file(node), ()))
         rows.append((node, status, ", ".join(sources) or "no Windows outcome file"))
     return rows
 
@@ -146,14 +160,25 @@ def _deselect(args: argparse.Namespace) -> int:
 
 
 def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
-    """Node IDs pytest collects under the job's paths (ignoring the job's globs)."""
+    """Node IDs pytest collects under the job's paths (ignoring the job's globs).
+
+    Exit 1 (some modules failed to collect) keeps what was collected and shows why; any
+    other failure raises, so a broken collection never passes for "nothing to run".
+    """
     command = [
         sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
         "--continue-on-collection-errors", *(f"--ignore-glob={glob}" for glob in ignore_globs),
         *paths,
     ]
     result = subprocess.run(command, capture_output=True, text=True, check=False)
-    return {line.strip() for line in result.stdout.splitlines() if "::" in line}
+    nodes = {line.strip() for line in result.stdout.splitlines() if "::" in line}
+    if result.returncode in (0, 5):
+        return nodes
+    sys.stderr.write(result.stdout[-4000:] + result.stderr[-4000:])
+    if result.returncode == 1 and nodes:
+        print("::warning::Some test modules failed to collect; their listed IDs are not run.")
+        return nodes
+    raise RuntimeError(f"pytest --collect-only exited {result.returncode}")
 
 
 def _run_excluded(args: argparse.Namespace) -> int:
@@ -165,7 +190,11 @@ def _run_excluded(args: argparse.Namespace) -> int:
     out.write_text("", encoding="utf-8")  # present even if the step is stopped early
     # pytest refuses the whole call when one node ID is not collected, so a listed ID this
     # platform never generates would stop the others from running.
-    present = collected(args.paths, args.ignore_glob) if wanted else set()
+    try:
+        present = collected(args.paths, args.ignore_glob) if wanted else set()
+    except RuntimeError as error:
+        print(f"::error::Listed IDs not run: {error}")
+        return 1
     for node in sorted(set(wanted) - present):
         print(f"Not collected here, so not run: {node}")
     nodes = [node for node in wanted if node in present]

@@ -122,15 +122,21 @@ def test_a_missing_or_unreadable_outcome_file_is_refused(tmp_path):
 @pytest.mark.parametrize(
     "node",
     [
-        "t.py::test[C:\\Users\\x]",
+        "t.py::test[C:\\Users\\r\\AppData\\Local\\Temp\\pytest-of-r\\x]",
         "t.py::test[/tmp/pytest-of-runner/x]",
-        "t.py::test[D:/a]",
+        "t.py::test[D:\\a\\_temp\\pytest-0\\x]",
         "t.py::test[/var/folders/ab/x]",
+        "t.py::test[/tmp/tmpab12cd]",
     ],
-    ids=["drive-backslash", "tmp", "drive-slash", "var-folders"],
+    ids=["appdata-temp", "pytest-of", "runner-temp", "var-folders", "mkdtemp"],
 )
-def test_a_node_id_with_a_platform_path_is_flagged(node):
+def test_a_node_id_with_a_runtime_temporary_path_is_flagged(node):
     assert pytest_outcomes.platform_specific([node, "t.py::fine[a/b]"]) == [node]
+
+
+def test_a_literal_path_parameter_is_the_same_everywhere_and_allowed():
+    literal = ["t.py::test[C:/x]", "t.py::test[D:\\a]", "t.py::test[/tmp/x]"]
+    assert pytest_outcomes.platform_specific(literal) == []
 
 
 def _details(issues):
@@ -194,6 +200,23 @@ def test_run_excluded_only_takes_ids_under_the_job_paths(node, expected):
     assert windows_pytest.under(node, ["tests/server"], ["*test_member_*.py"]) is expected
 
 
+@pytest.mark.parametrize("path", [".", "./tests/server", "tests/server/", ".\\tests\\server"])
+def test_run_excluded_accepts_the_usual_path_spellings(path):
+    assert windows_pytest.under("tests/server/x/test_a.py::t", [path], []) is True
+
+
+def test_a_failed_collection_is_not_reported_as_nothing_to_run(tmp_path, monkeypatch, capsys):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {
+        "suite/test_x.py::t": "no-equivalent: x"}}}))
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    code = windows_pytest.main(["--policy", str(policy), "run-excluded", "--out",
+                                str(tmp_path / "x.jsonl"), "suite"])
+    assert code == 1
+    assert "pytest --collect-only exited 4" in capsys.readouterr().out
+
+
 def test_run_excluded_writes_an_empty_file_when_no_listed_id_applies(tmp_path):
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"windows_exclusions": {"pytest": {
@@ -231,10 +254,10 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
     assert windows.count(f"python -m pytest {options}") == 8
     assert windows.count("-p no:cacheprovider") == 8
-    # main step 25 + excluded step 10 + setup must fit inside the job limit.
-    assert windows.count("    timeout-minutes: 40\n") == 8
-    assert windows.count("        timeout-minutes: 25\n") == 8
-    assert windows.count("        timeout-minutes: 10\n") == 8
+    # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
+    assert windows.count("    timeout-minutes: 30\n") == 8
+    assert windows.count("        timeout-minutes: 20\n") == 8
+    assert windows.count("        timeout-minutes: 5\n") == 8
 
 
 def test_coverage_lists_every_uncovered_node_on_its_own_line(tmp_path, capsys, monkeypatch):
@@ -292,6 +315,11 @@ def test_run_excluded_skips_ids_this_platform_never_collects(tmp_path, monkeypat
 def test_covered_by_keeps_parameters_with_spaces_and_brackets():
     reason = "covered-by: t.py::a[x y], t.py::b[(1)] (why)"
     assert windows_pytest.covered_by(reason) == ["t.py::a[x y]", "t.py::b[(1)]"]
+
+
+def test_covered_by_keeps_commas_and_parentheses_inside_parameters():
+    reason = "covered-by: t.py::a[x, y], t.py::b[foo (bar)] (why, with a comma)"
+    assert windows_pytest.covered_by(reason) == ["t.py::a[x, y]", "t.py::b[foo (bar)]"]
 
 
 def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():

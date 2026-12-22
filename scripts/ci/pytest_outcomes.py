@@ -16,8 +16,12 @@ from typing import Any
 
 # Worst first. A node's result is the worst of its phases.
 ORDER = ("error", "fail", "skip", "pass")
-# A node ID that names a temporary or drive path can never match across platforms.
-PLATFORM_PATH = re.compile(r"(?i)(?:\b[a-z]:[\\/]|/tmp/|\\temp\\|pytest-of-|/var/folders/)")
+# A node ID that names a runtime temporary directory can never match across platforms.
+# Literal paths a test passes as parameters are the same everywhere, so they are allowed.
+PLATFORM_PATH = re.compile(
+    r"(?i)(?:pytest-of-|/var/folders/|/private/var/|\\appdata\\local\\temp\\|"
+    r"[\\/]_temp[\\/]|/tmp/tmp)"
+)
 
 
 def pytest_addoption(parser: Any) -> None:
