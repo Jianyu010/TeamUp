@@ -41,3 +41,30 @@ def test_unreviewed_reason_fails_before_listing_any_id(tmp_path, capsys):
     assert capsys.readouterr().out.startswith(
         "::error::windows_exclusions.weekly[NP-01]"
     )
+
+
+def test_report_names_every_missing_result(tmp_path, capsys):
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "windows_exclusions": {
+                    "nightly": {
+                        "NP-01": "no-equivalent: test",
+                        "NS-01": "no-equivalent: test",
+                    }
+                }
+            }
+        )
+    )
+    args = ["--policy", str(policy), "report", "--results", str(tmp_path)]
+    assert scenario_exclusions.main(args) == 1
+    output = capsys.readouterr().out
+    assert "NS-01" in output and "NP-01" in output
+    (tmp_path / "scenarios.json").write_text(
+        json.dumps({"scenarios": [{"id": "NS-01", "status": "error"}]})
+    )
+    assert scenario_exclusions.main(args) == 1
+    output = capsys.readouterr().out
+    assert "NS-01" not in output and "NP-01" in output
+    assert scenario_exclusions.main(["--suite", "weekly", *args]) == 0

@@ -131,6 +131,7 @@ def child_env(home):
         else:
             cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
         extra["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
+    extra["PYTHONIOENCODING"] = "utf-8"
     extra["PYTHONUNBUFFERED"] = "1"
     return minimal_env(extra, home=home)
 
@@ -193,18 +194,20 @@ def _spawn(argv, handle, env):
 
 
 def _read_child(out, id_, suite, code):
+    # Return the origin of the detail separately. A child cannot opt its
+    # private output into the CI log by imitating a runner error.
     try:
         document = json.loads(out.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "error", f"child exited {code} without a readable result", []
+        return "error", f"child exited {code} without a readable result", [], True
     if not isinstance(document, dict) or document.get("suite") != suite:
-        return "error", "child reported the wrong suite", []
+        return "error", "child reported the wrong suite", [], True
     rows = document.get("scenarios")
     if not isinstance(rows, list) or len(rows) != 1:
-        return "error", "child must report exactly one scenario", []
+        return "error", "child must report exactly one scenario", [], True
     row = rows[0]
     if not isinstance(row, dict) or row.get("id") != id_:
-        return "error", f"child reported the wrong ID for {id_}", []
+        return "error", f"child reported the wrong ID for {id_}", [], True
     metrics = document.get("metrics")
     if not isinstance(metrics, list) or not all(
         isinstance(m, dict)
@@ -213,31 +216,39 @@ def _read_child(out, id_, suite, code):
         and {"n", "p50", "p95", "p99", "max"} <= m["stats"].keys()
         for m in metrics
     ):
-        return "error", "child reported invalid metrics", []
+        return "error", "child reported invalid metrics", [], True
     status = row.get("status")
     if status not in ("pass", "fail", "error"):
-        return "error", "child reported an invalid status", []
+        return "error", "child reported an invalid status", [], True
     if status == "pass" and code != 0:
-        return "error", f"child exited {code} after reporting a pass", metrics
-    return status, str(row.get("detail") or ""), metrics
+        return "error", f"child exited {code} after reporting a pass", metrics, True
+    return status, str(row.get("detail") or ""), metrics, False
 
 
-def _failure_log(id_, status, detail, log):
-    # NP-29 deliberately sanitizes HTTP failures. Never append its raw workspace
-    # logs. Desktop assertions can contain payloads, so keep their logs private too.
-    if id_ in {"NP-22", "NP-23", "NP-24", "NP-25", "NP-26"}:
-        print(f"{id_} {status} (desktop logs withheld)", flush=True)
-        return
-    if id_ == "NP-29":
-        if status == "fail" and detail.startswith("NP-29 seed="):
-            print(detail, flush=True)
+def _print_lines(id_, text, byte_limit, line_limit):
+    lines = text.splitlines()[-line_limit:]
+    bounded = "\n".join(lines).encode("utf-8", "replace")[-byte_limit:]
+    for line in bounded.decode("utf-8", "ignore").splitlines():
+        print(f"{id_} | {line}", flush=True)
+
+
+def _failure_log(id_, status, detail, log, *, runner_detail=False):
+    # Only the runner can describe a private child's failure, except for
+    # NP-29's sanitized seed line. Never expose these workspace logs.
+    private = id_ in {"NP-22", "NP-23", "NP-24", "NP-25", "NP-26", "NP-29"}
+    if runner_detail or not private:
+        _print_lines(id_, detail, 2000, 24)
+    elif id_ == "NP-29" and status == "fail" and detail.startswith("NP-29 seed="):
+        _print_lines(id_, detail.splitlines()[0], 2000, 1)
+    if private:
         return
     with log.open("rb") as stream:
-        stream.seek(max(0, log.stat().st_size - 16000))
-        tail = stream.read().decode("utf-8", errors="replace")[-4000:]
-    # Prefix every line so synthetic text cannot become a workflow command.
-    for line in (tail or detail).splitlines():
-        print(f"{id_} | {line}", flush=True)
+        offset = max(0, log.stat().st_size - 16000)
+        stream.seek(offset)
+        if offset:
+            stream.readline()  # discard a partial line that may omit a field name
+        tail = stream.read().decode("utf-8", errors="replace")
+    _print_lines(id_, tail, 4000, 48)
 
 
 def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
@@ -267,8 +278,9 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         except subprocess.TimeoutExpired:
             code, timed_out = None, True
     took = time.monotonic() - started
-    status, detail, metrics = _read_child(out, id_, suite, code)
+    status, detail, metrics, runner_detail = _read_child(out, id_, suite, code)
     if timed_out:
+        runner_detail = True
         reason = (
             f"stopped at the run's remaining budget ({limit:.0f}s)"
             if clipped
@@ -278,11 +290,13 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
     # Keep the verdict separate from child logs, which may contain private data.
     if status != "pass":
-        _failure_log(id_, status, detail, log)
+        _failure_log(id_, status, detail, log, runner_detail=runner_detail)
     return status, detail, took, metrics
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="python -m tests.scenarios.perf")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--suite", choices=("nightly", "weekly"), default="nightly")

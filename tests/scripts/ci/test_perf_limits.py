@@ -1,11 +1,13 @@
 """Performance children report exactly their own result and leave no processes."""
 
+import io
 import json
 import os
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +30,14 @@ Path(sys.argv[1]).write_text(str(child.pid))
 """
 
 
+def _linux_zombie(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False  # Fall back to the signal check if procfs is unavailable.
+    return stat.rpartition(b") ")[2].startswith(b"Z ")
+
+
 def _alive(pid):
     if os.name == "nt":
         listing = subprocess.run(
@@ -39,6 +49,8 @@ def _alive(pid):
             env=minimal_env(),
         )
         return f'"{pid}"' in listing.stdout
+    if sys.platform == "linux" and _linux_zombie(pid):
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -107,7 +119,9 @@ def test_child_env_only_passes_required_settings(monkeypatch, tmp_path):
         "PLAYWRIGHT_BROWSERS_PATH",
     ):
         monkeypatch.setenv(name, "example")
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
     env = perf.child_env(tmp_path)
+    assert env["PYTHONIOENCODING"] == "utf-8"
     assert "unwanted" not in env.values()
     assert env["HOME"] == str(tmp_path)
     assert sum(value == "example" for value in env.values()) == 5
@@ -118,8 +132,8 @@ def test_wrong_child_rows_cannot_pass(tmp_path, ids):
     out = tmp_path / "child.json"
     rows = [_results.scenario_entry(key, "sample", "pass", 0) for key in ids]
     _results.write(out, _results.document("nightly", None, rows, []))
-    status, detail, _ = perf._read_child(out, "NP-01", "nightly", 0)
-    assert status == "error" and "child" in detail
+    status, detail, _, runner_detail = perf._read_child(out, "NP-01", "nightly", 0)
+    assert status == "error" and "child" in detail and runner_detail
 
 
 def test_child_exit_cannot_be_hidden_by_checkpoint(tmp_path):
@@ -257,6 +271,7 @@ def test_only_failed_children_print_the_last_line_after_stop(
         assert status == "pass" and not output
     else:
         assert status == "error" and "NP-01 | ::warning::last line" in output
+        assert f"NP-01 | {detail}" in output
 
 
 @pytest.mark.parametrize("id_", ["NP-22", "NP-23", "NP-24", "NP-25", "NP-26", "NP-29"])
@@ -267,3 +282,55 @@ def test_sensitive_workspace_logs_stay_private(tmp_path, capsys, id_):
     output = capsys.readouterr().out
     assert "private body" not in output
     assert ("seed=123" in output) == (id_ == "NP-29")
+
+
+def test_sanitized_failure_cannot_emit_workflow_commands(tmp_path, capsys):
+    perf._failure_log(
+        "NP-29", "fail", "NP-29 seed=123\n::error::synthetic", tmp_path / "private"
+    )
+    assert capsys.readouterr().out.splitlines() == ["NP-29 | NP-29 seed=123"]
+
+
+def test_failure_prints_reason_and_bounded_utf8_tail(tmp_path, capsys):
+    log = tmp_path / "child.log"
+    log.write_text(
+        "old line\n" * 70 + "期望值" * 1800 + "\nTraceback (most recent call last):\n",
+        encoding="utf-8",
+    )
+    perf._failure_log("NP-01", "error", "budget exhausted", log)
+    output = capsys.readouterr().out
+    assert "NP-01 | budget exhausted" in output
+    assert "NP-01 | Traceback (most recent call last):" in output
+    assert "old line" not in output
+    assert len(output.splitlines()) <= 49
+    assert len(output.encode("utf-8")) <= 4500
+
+
+@pytest.mark.parametrize("id_", ["NP-22", "NP-29"])
+def test_private_failure_only_allows_runner_diagnostic(tmp_path, capsys, id_):
+    log = tmp_path / "private.log"
+    log.write_text("private log")
+    perf._failure_log(id_, "error", "private detail", log)
+    assert not capsys.readouterr().out
+    perf._failure_log(
+        id_, "error", "child reported invalid metrics", log, runner_detail=True
+    )
+    assert capsys.readouterr().out == f"{id_} | child reported invalid metrics\n"
+
+
+def test_parent_handles_ascii_output(monkeypatch, tmp_path):
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(perf, "benchmark_registry", lambda _: {})
+    assert perf.main(["--out", str(tmp_path / "期望值.json")]) == 0
+    stream.flush()
+    assert b"\\u671f" in buffer.getvalue()
+
+
+@pytest.mark.parametrize("state,alive", [(b"Z", False), (b"S", True)])
+def test_linux_process_liveness_distinguishes_zombies(monkeypatch, state, alive):
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda _: b"12 (name ) with spaces) " + state + b" 1"
+    )
+    assert _linux_zombie(12) is not alive
