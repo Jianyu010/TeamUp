@@ -152,9 +152,9 @@ connections, so without another open connection each one pays that cost
   storage failures.
 - **Checkpoints.** After a write, the next maintenance pass that leaves no sweep
   work due runs one `PASSIVE` checkpoint. Passes that repeat at once to clear a
-  backlog don't checkpoint, so there is at most one per 15-second interval. It
-  runs without the write lock, because `PASSIVE` waits for no reader or writer.
-  During a long backlog, SQLite's automatic checkpoint still bounds the WAL. The
+  backlog don't checkpoint, so there is at most one per 15-second interval. A
+  backlog that lasts gets one a minute. The checkpoint runs without the write
+  lock, because `PASSIVE` waits for no reader or writer. The
   Server logs a warning with a running count when a checkpoint leaves frames in
   the WAL, and when one takes longer than a second.
 - **Recovery.** Each commit is still flushed to the WAL before it is

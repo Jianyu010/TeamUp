@@ -167,6 +167,8 @@ _LOG_WINDOW_MICROS = 3_600_000_000
 _LOG_RESULT_LIMIT = 500
 # Checkpoints don't block writers, and 0.2 s is ordinary on Windows (#661).
 _SLOW_CHECKPOINT_MS = 1000
+# A maintenance backlog postpones checkpoints by at most this long.
+_CHECKPOINT_BACKLOG_SECONDS = 60
 _OBSERVATION_FIELDS = (
     "db_size_bytes",
     "schema_version",
@@ -2357,6 +2359,7 @@ class Collaboration:
         self._serving = False
         self._held_connection: sqlite3.Connection | None = None
         self._checkpoint_due = False
+        self._checkpointed_at = monotonic()
         self._checkpoint_shortfalls = 0
         if allow_create is None:
             allow_create = storage_guard is None
@@ -3524,6 +3527,7 @@ class Collaboration:
         if self._held_connection is None or not self._checkpoint_due:
             return
         self._checkpoint_due = False
+        self._checkpointed_at = monotonic()
         complete = False
         try:
             with self._storage_use(), closing(self._connect()) as connection:
@@ -12710,14 +12714,16 @@ class Collaboration:
             self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
-        if any(due):
-            # The Server repeats this pass at once. Checkpoint after the last one.
-            return True
-        try:
-            self._checkpoint()
-        except Exception:
-            _LOGGER.exception("The WAL checkpoint failed")
-        return False
+        # The Server repeats a pass with more work due at once, so checkpoint after
+        # the last one, or when a long backlog has postponed it enough.
+        more_due = any(due)
+        waited = monotonic() - self._checkpointed_at
+        if not more_due or waited >= _CHECKPOINT_BACKLOG_SECONDS:
+            try:
+                self._checkpoint()
+            except Exception:
+                _LOGGER.exception("The WAL checkpoint failed")
+        return more_due
 
     def _sweep_room_log(self) -> bool:
         """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.

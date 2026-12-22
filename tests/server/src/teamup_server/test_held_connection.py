@@ -118,6 +118,21 @@ def test_a_maintenance_backlog_gets_one_checkpoint_at_its_end(serving, database,
     assert in_main_file(database) == 4
 
 
+def test_a_backlog_that_lasts_still_gets_a_checkpoint_a_minute(serving, database, monkeypatch):
+    monkeypatch.setattr(serving, "sweep_liveness", lambda: True)
+    now = time.monotonic()
+    monkeypatch.setattr(core, "monotonic", lambda: now)
+    write(serving)
+    serving._checkpoint()
+    write(serving)
+    now += 59
+    assert serving.maintain_rooms()
+    assert in_main_file(database) == 1
+    now += 1
+    assert serving.maintain_rooms()
+    assert in_main_file(database) == 2
+
+
 def test_a_checkpoint_does_not_wait_for_a_writer(serving, database):
     write(serving)
     with serving._transaction(write=True) as connection:
