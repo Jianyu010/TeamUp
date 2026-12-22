@@ -57,6 +57,62 @@ def stop_server(process):
 GRACEFUL_EXIT_CODES = (0, 3) if sys.platform == "win32" else (0, -15)
 
 
+# Starting the Server subprocess is dominated by imports (about 1.9 s on
+# Windows) and database setup: measured cold starts on Windows took 2.1 s to
+# 3.8 s, so a 5 s readiness limit left almost no headroom on a loaded runner.
+# No product contract sets a startup budget, so waiting for the Server to
+# answer has its own bounded budget, and a Server that never answers still
+# fails the test.
+SERVER_STARTUP_TIMEOUT = 30.0
+# One request keeps httpx's default budget, so a request that stalls partway
+# through a run still fails instead of waiting for the startup budget.
+SERVER_REQUEST_TIMEOUT = 5.0
+
+
+def _await_ready(client, process, timeout):
+    """Poll the Server until it answers unauthenticated, or fail the test."""
+    deadline = monotonic() + timeout
+    while monotonic() < deadline and process.poll() is None:
+        try:
+            response = client.get("/v1/members/me")
+        except httpx.TransportError:
+            # Not listening yet, or still starting once the socket is bound.
+            sleep(0.02)
+            continue
+        assert response.status_code == 401
+        return
+    if process.poll() is not None:
+        pytest.fail(f"Server exited on startup: {server_stderr(process)}")
+    pytest.fail(
+        f"Server did not start within {timeout:g} seconds\n"
+        f"Server stderr tail:\n{_stderr_tail(process.stderr_log)}"
+    )
+
+
+_STDERR_TAIL_BYTES = 4000
+
+
+def _stderr_tail(path):
+    """The end of the Server's stderr file, or a note that it is unavailable."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            handle.seek(max(0, size - _STDERR_TAIL_BYTES))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return "(unavailable)"
+
+
+def server_stderr(process):
+    """The Server's stderr text, which ``live_server`` writes beside its database."""
+    try:
+        with open(process.stderr_log, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return "(unavailable)"
+
+
 @contextmanager
 def live_server(db_path, *, legacy=True, extra=()):
     with socket.socket() as candidate:
@@ -65,31 +121,28 @@ def live_server(db_path, *, legacy=True, extra=()):
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
+    # The child's stderr goes to a file, not a pipe: an unread pipe can block
+    # the child once it fills, and a stack dump would have nowhere to land.
+    log_path = Path(f"{db_path}.stderr.log")
     with (
+        open(log_path, "wb") as log,
         subprocess.Popen(
             [*server_command(db_path, "--port", str(port), *extra)],
             env=env,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=log,
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
         ) as process,
-        httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
+        httpx.Client(
+            base_url=f"http://127.0.0.1:{port}",
+            trust_env=False,
+            timeout=SERVER_REQUEST_TIMEOUT,
+        ) as client,
     ):
+        process.stderr_log = log_path
         try:
-            deadline = monotonic() + 5
-            while monotonic() < deadline and process.poll() is None:
-                try:
-                    response = client.get("/v1/members/me")
-                except httpx.ConnectError:
-                    sleep(0.02)
-                    continue
-                assert response.status_code == 401
-                break
-            else:
-                if process.poll() is not None:
-                    pytest.fail(f"Server exited on startup: {process.stderr.read()}")
-                pytest.fail("Server did not start within 5 seconds")
+            _await_ready(client, process, SERVER_STARTUP_TIMEOUT)
             yield client, process
         finally:
             if process.poll() is None:
@@ -946,7 +999,7 @@ def test_sse_signals_committed_visible_changes_and_closes_on_shutdown(tmp_path):
         assert lines.get(timeout=3) is None
         reader.join(timeout=3)
         assert process.wait(timeout=3) in GRACEFUL_EXIT_CODES
-        assert "ERROR:" not in process.stderr.read()
+        assert "ERROR:" not in server_stderr(process)
 
 
 def test_cli_rejects_cleartext_nonloopback_listener(tmp_path):

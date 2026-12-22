@@ -29,6 +29,7 @@ from test_contract import (
     post,
     room,
     send,
+    server_stderr,
     stop_server,
 )
 from test_server_accounts import PASSWORD, admin, bind, enter_password, login_token
@@ -689,7 +690,7 @@ def test_dm_sse_notifies_recipient_only_after_commit(tmp_path):
         assert lines.get(timeout=3) is None
         reader.join(timeout=3)
         assert process.wait(timeout=3) in GRACEFUL_EXIT_CODES
-        stderr = process.stderr.read()
+        stderr = server_stderr(process)
         assert "ERROR:" not in stderr
         assert "wake up quietly" not in stderr
 
