@@ -2,7 +2,7 @@
 
 import httpx
 import pytest
-from test_contract import (
+from _live_server import (
     SERVER_REQUEST_TIMEOUT,
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
@@ -49,8 +49,10 @@ def test_startup_wait_keeps_polling_through_transport_errors():
 
 def test_startup_wait_fails_when_the_server_never_answers():
     client = _Client([httpx.ReadTimeout("silent")] * 1000)
-    with pytest.raises(pytest.fail.Exception, match="did not start within 0.2 seconds"):
+    with pytest.raises(pytest.fail.Exception) as failure:
         _await_ready(client, _Process(), 0.2)
+    assert "did not start within 0.2 seconds" in str(failure.value)
+    assert "last probe error: ReadTimeout" in str(failure.value)
 
 
 def test_startup_wait_fails_when_the_server_exits(tmp_path):
