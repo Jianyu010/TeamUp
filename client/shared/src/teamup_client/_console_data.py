@@ -304,9 +304,12 @@ class _JoinedRooms:
     """One session's memberships in the latest Workspace inventory that listed them."""
 
     session: ConsoleSession
-    inventory: int
-    # Room -> the inventory that first saw this membership, and its ID if reported.
-    rooms: dict[str, tuple[int, str | None]]
+    # When the listing was requested. A later request can be answered first.
+    listed: int
+    # Room -> its membership ID, if one was ever reported.
+    rooms: dict[str, str | None]
+    # Room -> when this Client last saw the member leave or rejoin it.
+    changed: dict[str, int]
 
 
 class SessionLifecycle(Protocol):
@@ -388,7 +391,8 @@ class ConsoleReader:
             str, dict[str, tuple[int, int, str | None, str | None]]
         ] = {}
         self._workspace_observed = False
-        self._inventories = 0
+        # Orders room reads, room listings and the membership changes they show.
+        self._membership_clock = 0
         self._joined_rooms: dict[str, _JoinedRooms] = {}
         self._task_paging_downgraded: set[tuple[str, str | None]] = set()
         self._task_paging_generations: dict[str, str | None] = {}
@@ -572,7 +576,11 @@ class ConsoleReader:
             return unavailable()
         return ClientError("not_found", "Local session is unavailable")
 
-    def _record_memberships(self, inventory: int, reports: list, approved: set[str]) -> None:
+    def _membership_tick(self) -> int:
+        self._membership_clock += 1
+        return self._membership_clock
+
+    def _record_memberships(self, listed: dict[str, int], reports: list, approved: set[str]) -> None:
         current = {session.id for session in self._sessions()}
         for identity in self._joined_rooms.keys() - current:
             del self._joined_rooms[identity]
@@ -583,22 +591,21 @@ class ConsoleReader:
             previous = self._joined_rooms.get(session.id)
             if previous is not None and previous.session != session:
                 previous = None
-            if previous is not None and previous.inventory > inventory:
+            if previous is not None and previous.listed > listed[session.id]:
                 continue
-            rooms = {}
-            for room in listing:
-                identifier, membership = room["room_id"], room.get("membership_id")
-                since, known = (
-                    previous.rooms.get(identifier, (inventory, membership))
-                    if previous is not None else (inventory, membership)
-                )
-                if None not in (known, membership) and known != membership:
-                    since = inventory
-                rooms[identifier] = since, membership or known
-            self._joined_rooms[session.id] = _JoinedRooms(session, inventory, rooms)
+            rooms = {room["room_id"]: room.get("membership_id") for room in listing}
+            changed = {}
+            if previous is not None:
+                now, changed = self._membership_tick(), dict(previous.changed)
+                for room_id, known in previous.rooms.items():
+                    if room_id not in rooms or None not in (known, rooms[room_id]) and known != rooms[room_id]:
+                        changed[room_id] = now
+                    elif rooms[room_id] is None:
+                        rooms[room_id] = known
+            self._joined_rooms[session.id] = _JoinedRooms(session, listed[session.id], rooms, changed)
 
     def _membership_fence(self, session: ConsoleSession, room_id: str) -> Callable[[], None]:
-        """Capture a member's place in a room before a read of that room is issued.
+        """Capture the moment before a room read is issued for a member.
 
         Call the result once the answer is complete. It raises what a fresh read
         would report if a Workspace inventory has since shown that the member left
@@ -610,22 +617,21 @@ class ConsoleReader:
             joined = self._joined_rooms.get(session.id)
             return joined if joined is not None and joined.session == session else None
 
-        issued, earlier = self._inventories, observed()
-        before = earlier.rooms.get(room_id) if earlier is not None else None
+        issued, first = self._membership_tick(), observed() is None
 
         def confirm() -> None:
             joined = observed()
             if joined is None:
                 return
-            now = joined.rooms.get(room_id)
-            if now is None:
-                # Without an earlier inventory, only one that began after the read can
-                # tell a departure from a room it had not listed yet. A room that was
-                # already missing is unchanged: a closed room is read without a listing.
-                if before is not None or (earlier is None and joined.inventory > issued):
-                    raise ClientError("not_found", "The member left the room")
-            elif before is not None and before[0] != now[0]:
-                raise ClientError("membership_changed", "Room membership changed")
+            if joined.changed.get(room_id, 0) > issued:
+                if room_id in joined.rooms:
+                    raise ClientError("membership_changed", "Room membership changed")
+                raise ClientError("not_found", "The member left the room")
+            # Without an earlier inventory, only a listing requested after the read can
+            # tell a departure from a room it had not listed yet. A room that no
+            # inventory listed is unchanged: a closed room is read without a listing.
+            if first and room_id not in joined.rooms and joined.listed > issued:
+                raise ClientError("not_found", "The member left the room")
 
         return confirm
 
@@ -812,8 +818,11 @@ class ConsoleReader:
         }
 
     async def _describe(
-        self, session: ConsoleSession
+        self, session: ConsoleSession, listed: dict[str, int],
     ) -> tuple[ConsoleSession, dict, list]:
+        def requested() -> None:
+            listed[session.id] = self._membership_tick()
+
         description = {
             "id": session.id,
             "label": session.label,
@@ -826,7 +835,7 @@ class ConsoleReader:
             description.update(_profile_fields(member))
             description["label"] = description.get("name", member["role_description"])
             description["member_id"] = member["member_id"]
-            listing = await self._read(session, "/rooms", {"include_membership": "true"})
+            listing = await self._read(session, "/rooms", {"include_membership": "true"}, guard=requested)
         except ClientError as exc:
             description["state"] = exc.code
             return session, description, []
@@ -940,10 +949,9 @@ class ConsoleReader:
     async def workspace(
         self, *, directory_deadline: float | None = None, require_confirmed_bindings: bool = False,
     ) -> dict:
-        self._inventories += 1
-        inventory = self._inventories
+        listed: dict[str, int] = {}
         reports = await asyncio.gather(
-            *(self._describe(item) for item in self._sessions())
+            *(self._describe(item, listed) for item in self._sessions())
         )
         # The first projection only feeds the directory and task observation.
         draft = {
@@ -1045,7 +1053,7 @@ class ConsoleReader:
             }
             for identifier, room in rooms.items()
         }
-        self._record_memberships(inventory, reports, approved)
+        self._record_memberships(listed, reports, approved)
         self._workspace_observed = True
         directory_available = (
             directory_session is not None and directory_session.id in approved

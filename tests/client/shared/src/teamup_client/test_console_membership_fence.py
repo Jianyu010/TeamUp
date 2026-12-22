@@ -267,6 +267,95 @@ def test_a_closed_room_missing_from_every_inventory_stays_readable(read):
     assert result["state"] == "ready"
 
 
+@pytest.mark.parametrize(("read", "listed"), [
+    # A loaded Console asks for tasks only in the rooms its last Workspace listed.
+    *((read, True) for read in READS if read not in AGGREGATES),
+    *((read, False) for read in READS),
+])
+@pytest.mark.parametrize("membership", [None, "second"], ids=["left", "rejoined"])
+def test_a_read_does_not_outlive_a_membership_first_listed_after_it(read, membership, listed):
+    """The member joins and leaves while one read is in flight."""
+
+    async def scenario():
+        server, reader = console(ALPHA)
+        joined = server.memberships[ALPHA.token]
+        if listed:
+            del joined[ROOM]
+            await reader.workspace()
+            joined[ROOM] = "first"
+        operation, path = READS[read]
+        async with server.hold(path) as (reached, release):
+            pending = asyncio.create_task(operation(reader))
+            await reached.wait()
+            await reader.workspace()
+            if membership is None:
+                del joined[ROOM]
+            else:
+                joined[ROOM] = membership
+            await reader.workspace()
+            release.set()
+            result = await pending
+        assert result["state"] == (
+            "not_found" if membership is None or read in AGGREGATES else "membership_changed"
+        )
+        assert shows_nothing(result)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("last", ["older-listing-last", "newer-listing-last"])
+def test_overlapping_inventories_follow_their_listing_order(last):
+    """A Workspace that started first can list the rooms last, after the member left."""
+
+    async def scenario():
+        server, reader = console(ALPHA)
+        await reader.workspace()
+        operation, path = READS["board"]
+        async with (
+            server.hold(path) as (reading, answer),
+            server.hold("/members/me") as (started, proceed),
+            server.hold("/rooms") as (listed, finish),
+        ):
+            pending = asyncio.create_task(operation(reader))
+            await reading.wait()
+            newer = asyncio.create_task(reader.workspace())
+            await started.wait()
+            older = asyncio.create_task(reader.workspace())
+            await listed.wait()
+            del server.memberships[ALPHA.token][ROOM]
+            for release, workspace in (
+                ((proceed, newer), (finish, older)) if last == "older-listing-last"
+                else ((finish, older), (proceed, newer))
+            ):
+                release.set()
+                await workspace
+            answer.set()
+            assert (await pending)["state"] == "not_found"
+        # The departure stays recorded for a read that is issued afterwards, too.
+        assert ROOM not in reader._joined_rooms[ALPHA.id].rooms
+
+    asyncio.run(scenario())
+
+
+def test_a_room_closed_during_a_read_drops_only_that_answer():
+    """The list omits closed rooms, so the Client cannot tell a closure from a departure."""
+
+    async def scenario():
+        server, reader = console(ALPHA)
+
+        def close():
+            del server.memberships[ALPHA.token][ROOM]
+            server.closed.add(ROOM)
+
+        for read in CLOSED_ROOM_READS:
+            server.closed.clear()
+            server.memberships[ALPHA.token][ROOM] = "first"
+            assert (await late(server, reader, read, close))["state"] == "not_found"
+            assert (await READS[read][0](reader))["state"] == "ready"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("held", [ALPHA, BETA], ids=["leaver-late", "leaver-early"])
 @pytest.mark.parametrize("membership", [None, "second"], ids=["left", "rejoined"])
 def test_a_task_page_drops_only_the_session_that_left(held, membership):
