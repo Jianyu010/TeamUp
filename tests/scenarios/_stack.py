@@ -670,12 +670,15 @@ def _wait_for_windows_public_client(path, previous, proc, argv, config_path, env
         stamp = _endpoint_stamp(path)
         if stamp is None or stamp == previous:
             return False
-        result = run_process(
-            [*argv, "sessions", *args],
-            env=clean_env() | env,
-            capture_output=True,
-            timeout=15,
-        )
+        try:
+            result = run_process(
+                [*argv, "sessions", *args],
+                env=clean_env() | env,
+                capture_output=True,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            return False  # A slow answer is not a ready Client. Ask again until the deadline.
         return result.returncode == 0 and stamp == _endpoint_stamp(path)
 
     wait_for(ready, proc, timeout, "a listening Client daemon")

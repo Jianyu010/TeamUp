@@ -206,13 +206,7 @@ async def _point(ws, count, pings, timeout, poll_interval):
         assert_isolated_drivers(
             config, ("claude-code", "dsh") if windows else ("claude-code",)
         )
-    except BaseException:
-        if receiver is not None:
-            receiver.stop()
-        raise
-    client.config_path.write_text(json.dumps(config))
-
-    try:
+        client.config_path.write_text(json.dumps(config))
         server.start()
         client.start()
         async with AsyncExitStack() as stack:
