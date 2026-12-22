@@ -131,6 +131,7 @@ def child_env(home):
         else:
             cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
         extra["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
+    extra["PYTHONUNBUFFERED"] = "1"
     return minimal_env(extra, home=home)
 
 
@@ -164,7 +165,7 @@ def _spawn(argv, handle, env):
         yield proc
     finally:
         # The leader may already have exited while a grandchild is still running.
-        with suppress(ProcessLookupError):
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, 0)
             try:
                 listing = subprocess.run(
@@ -221,6 +222,24 @@ def _read_child(out, id_, suite, code):
     return status, str(row.get("detail") or ""), metrics
 
 
+def _failure_log(id_, status, detail, log):
+    # NP-29 deliberately sanitizes HTTP failures. Never append its raw workspace
+    # logs. Desktop assertions can contain payloads, so keep their logs private too.
+    if id_ in {"NP-22", "NP-23", "NP-24", "NP-25", "NP-26"}:
+        print(f"{id_} {status} (desktop logs withheld)", flush=True)
+        return
+    if id_ == "NP-29":
+        if status == "fail" and detail.startswith("NP-29 seed="):
+            print(detail, flush=True)
+        return
+    with log.open("rb") as stream:
+        stream.seek(max(0, log.stat().st_size - 16000))
+        tail = stream.read().decode("utf-8", errors="replace")[-4000:]
+    # Prefix every line so synthetic text cannot become a workflow command.
+    for line in (tail or detail).splitlines():
+        print(f"{id_} | {line}", flush=True)
+
+
 def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
     """Run one benchmark in its own process; return (status, detail, took, metrics)."""
     out = workdir / f"{id_}.json"
@@ -241,7 +260,8 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
     started = time.monotonic()
     timed_out = False
     env = child_env(workdir / f"{id_}-home")
-    with _spawn(argv, subprocess.DEVNULL, env) as proc:
+    log = workdir / f"{id_}.log"
+    with log.open("wb") as handle, _spawn(argv, handle, env) as proc:
         try:
             code = proc.wait(timeout=max(0, limit - (time.monotonic() - started)))
         except subprocess.TimeoutExpired:
@@ -258,7 +278,7 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
     # Keep the verdict separate from child logs, which may contain private data.
     if status != "pass":
-        print(f"{id_} {status}: {detail}", flush=True)
+        _failure_log(id_, status, detail, log)
     return status, detail, took, metrics
 
 
@@ -285,6 +305,8 @@ def main(argv=None):
         parser.error("a child requires exactly one --only ID")
     excluded = set() if args.child else _id_list("TEAMUP_SCENARIO_EXCLUDE")
     only = set() if args.child else _id_list("TEAMUP_SCENARIO_ONLY")
+    if only and excluded:
+        parser.error("TEAMUP_SCENARIO_ONLY and TEAMUP_SCENARIO_EXCLUDE conflict")
     dropped = sorted(excluded & benchmarks.keys())
     if dropped:
         print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(dropped)}", flush=True)

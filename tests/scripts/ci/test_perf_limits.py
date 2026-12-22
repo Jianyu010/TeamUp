@@ -91,7 +91,13 @@ if sys.argv[3] == "hang":
 
 
 def test_child_env_only_passes_required_settings(monkeypatch, tmp_path):
-    for name in ("TEAMUP_SCENARIO_ONLY", "TEAMUP_SCENARIO_EXCLUDE", "GITHUB_TOKEN"):
+    for name in (
+        "TEAMUP_SCENARIO_ONLY",
+        "TEAMUP_SCENARIO_EXCLUDE",
+        "GITHUB_TOKEN",
+        "TEAMUP_MODEL_WORKER_TOKEN",
+        "TEAMUP_UNKNOWN",
+    ):
         monkeypatch.setenv(name, "unwanted")
     for name in (
         "TEAMUP_SHA",
@@ -146,7 +152,7 @@ def test_informational_children_keep_different_verdicts(
         },
     )
     monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NP-01,NP-02,NS-55")
-    monkeypatch.setenv("TEAMUP_SCENARIO_EXCLUDE", "NP-02")
+
     out = tmp_path / "perf.json"
     assert perf.main(["--out", str(out)]) == 1
     rows = json.loads(out.read_text())["scenarios"]
@@ -197,3 +203,67 @@ def test_invalid_metric_cannot_break_parent_summary(tmp_path):
     rows = [_results.scenario_entry("NP-01", "sample", "pass", 0)]
     _results.write(out, _results.document("nightly", None, rows, [{}]))
     assert perf._read_child(out, "NP-01", "nightly", 0)[0] == "error"
+
+
+def test_parent_rejects_conflicting_selection(monkeypatch, tmp_path):
+    monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NP-01,NP-02")
+    monkeypatch.setenv("TEAMUP_SCENARIO_EXCLUDE", "NP-02")
+    with pytest.raises(SystemExit) as exc:
+        perf.main(["--out", str(tmp_path / "perf.json")])
+    assert exc.value.code == 2
+
+
+def test_child_ignores_both_parent_lists(monkeypatch, tmp_path):
+    async def passes(ws, quick, profile):
+        return []
+
+    monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NP-01")
+    monkeypatch.setenv("TEAMUP_SCENARIO_EXCLUDE", "NP-02")
+    monkeypatch.setattr(
+        perf, "benchmark_registry", lambda _: {"NP-02": ("chosen", passes)}
+    )
+    out = tmp_path / "child.json"
+    assert perf.main(["--child", "--only", "NP-02", "--out", str(out)]) == 0
+    (row,) = json.loads(out.read_text())["scenarios"]
+    assert row["id"] == "NP-02" and row["status"] == "pass"
+
+
+@pytest.mark.parametrize("outcome", ["exit", "timeout", "pass"])
+def test_only_failed_children_print_the_last_line_after_stop(
+    tmp_path, monkeypatch, capsys, outcome
+):
+    @contextmanager
+    def spawn(argv, handle, env):
+        def wait(timeout):
+            handle.write(b"discard-me" + b"x" * 4100 + b"\n::warning::last line\n")
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if outcome == "exit":
+                return 2
+            rows = [_results.scenario_entry("NP-01", "sample", "pass", 0)]
+            _results.write(
+                tmp_path / "NP-01.json", _results.document("nightly", None, rows, [])
+            )
+            return 0
+
+        yield SimpleNamespace(wait=wait)
+        assert not capsys.readouterr().out
+
+    monkeypatch.setattr(perf, "_spawn", spawn)
+    status, detail, *_ = perf.run_in_child("NP-01", "nightly", False, tmp_path, 10)
+    output = capsys.readouterr().out
+    assert "discard-me" not in output and "last line" not in detail
+    if outcome == "pass":
+        assert status == "pass" and not output
+    else:
+        assert status == "error" and "NP-01 | ::warning::last line" in output
+
+
+@pytest.mark.parametrize("id_", ["NP-22", "NP-23", "NP-24", "NP-25", "NP-26", "NP-29"])
+def test_sensitive_workspace_logs_stay_private(tmp_path, capsys, id_):
+    log = tmp_path / "private.log"
+    log.write_text("private body")
+    perf._failure_log(id_, "fail", "NP-29 seed=123 AssertionError at test:1", log)
+    output = capsys.readouterr().out
+    assert "private body" not in output
+    assert ("seed=123" in output) == (id_ == "NP-29")
