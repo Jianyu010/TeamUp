@@ -151,7 +151,7 @@ Weekly WE-09 uses real agents to force a same-account handoff after the original
 
 ### Desktop room convergence
 
-NP-22 through NP-26 compare the final roster badges and unreachable members against a fresh Server presence observation on each check within the same 35-second wait. A heartbeat may expire while the room opens. NP-24 requires the shared writer to stay online during verification and NP-25 requires all churn writers online. NP-26 separately checks actual heartbeat expiry. Every room still requires the exact authorized transcript in Server order.
+NP-22 through NP-26 compare the final roster badges and unreachable members against a fresh Server presence observation on each check within the same 35-second wait. A heartbeat may expire while the room opens. NP-24 requires the shared writer to stay online during verification and NP-25 requires all churn writers online. Before verifying each room, the fixture refreshes only these writers with their final disabled reachability outside the measured workload. NP-26 separately checks actual heartbeat expiry without those refreshes. Every room still requires the exact authorized transcript in Server order.
 
 ### Codex batching load
 

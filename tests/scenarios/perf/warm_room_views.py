@@ -481,11 +481,15 @@ def _room_presence(stack, room, roster):
     return states, deaf
 
 
-def _verify_room(page, stack, room, *, required_online=()):
+def _verify_room(page, stack, room, *, required_online):
     expected = _authorized_messages(stack.api, stack.reader, room)
     expected_titles = [f"msg-{row['message_id']}" for row in expected]
     room_path = f"/v1/rooms/{room}/members"
     roster = stack.api.call("GET", room_path, stack.reader.token)["members"]
+    # Verifying all rooms can outlast a lease. Renew only the active
+    # writers, preserving the final disabled state from _confirm_presence.
+    for writer in required_online.values():
+        _heartbeat(stack.api, writer, "disabled")
     latest = page.locator("#messages .message-title").last
     initial = None
 
@@ -842,14 +846,14 @@ def _exercise(ws, quick, profile, benchmark, mode):
                     assert samples["older_server_miss"], (
                         "No older page crossed the local coverage window"
                     )
-                    required_online = set()
+                    required_online = {}
                     if mode in {"same-member", "distinct-members", "mixed"}:
                         peers = writers[:1] if mode == "same-member" else writers
                         # _confirm_presence refreshes the shared writer (NP-24)
                         # or every distinct writer (NP-25) immediately before
                         # verification. NP-26 deliberately waits for expiry.
                         if mode != "mixed":
-                            required_online = {writer.member_id for writer in peers}
+                            required_online = {writer.member_id: writer for writer in peers}
                         _confirm_presence(
                             page, stack, peers, samples, expires=mode == "mixed"
                         )
