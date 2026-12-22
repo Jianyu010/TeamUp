@@ -16,7 +16,7 @@ from test_loop import (
     tool,
     wait_for,
 )
-from test_wake import FakeClaudeCode
+from test_wake import wake_receiver, wake_session
 
 
 async def at_risk_notice(agent, room_id):
@@ -32,9 +32,9 @@ async def at_risk_notice(agent, room_id):
 
 async def run(root, port):
     leader = Developer(root, "alice", port)
-    harness = FakeClaudeCode(root, "leader")
+    harness = wake_session(root, "leader")
     config = json.loads(leader.config_path.read_text())
-    config["bindings"][0].update(harness="claude-code", session_key=harness.session_id)
+    config["bindings"][0].update(harness=harness.kind, session_key=harness.session_id)
     leader.config_path.write_text(json.dumps(config))
     leader.harness = harness  # The owner CLI addresses this session.
     # A real account makes the creator the room leader; plain `serve` has no
@@ -42,6 +42,7 @@ async def run(root, port):
     seed_accounts(private_data_dir(root) / "server.db", leader)
 
     with (
+        wake_receiver(leader, harness) as receiver,
         process(
             "teamup_server.main",
             "server/src",
@@ -73,6 +74,8 @@ async def run(root, port):
                 "state": "ready", "rooms": None, "blocker": None, "action": None, "poll": None,
             }
             # The owner revokes it: wake stays connected, but nothing grants room wake.
+            if receiver is not None:
+                attempts = receiver.attempts
             await asyncio.to_thread(leader.grant_wake)
             receipt = await tool(agent, "connect_wake")
             assert receipt["wake_connected"] is True
@@ -89,6 +92,8 @@ async def run(root, port):
             assert f"teamup-client wake --room {room_id}" in text
             assert "teamup_connect_wake alone does not grant room wake permission" in text
             assert harness.received == []
+            if receiver is not None:
+                assert receiver.attempts == attempts
 
 
 def test_connected_but_ungranted_leader_gets_a_notice_naming_the_blocker():

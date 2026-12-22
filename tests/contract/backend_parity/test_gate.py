@@ -278,6 +278,36 @@ def test_windows_process_imports_are_path_scoped(tmp_path, monkeypatch):
     }
 
 
+def test_dsh_receiver_has_one_audited_importer_and_only_stdlib_dependencies(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    integration = tmp_path / "tests/integration"
+    integration.mkdir()
+    receiver = tmp_path / "tests/_dsh_receiver.py"
+    helper = "tests._dsh_receiver"
+    assert helper in run_matrix.HARNESS_MODULES
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    modules = (helper, "tests.integration.test_wake", "tests.integration.test_loop")
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", modules)
+    receiver.write_text("from http.server import HTTPServer")
+    use = f"from {helper} import DshReceiver"
+    (integration / "test_wake.py").write_text(use)
+    (integration / "test_loop.py").write_text("import asyncio")
+    assert not audit_sources()
+    (folder / "test_wake.py").write_text(use)
+    (integration / "test_loop.py").write_text(f"import {helper} as receiver")
+    receiver.write_text("import teamup_client._bindings, teamup_server._sessions, teamup_client.main")
+    assert audit_sources() == {
+        f"test_wake.py unapproved import {helper}",
+        f"test_loop.py unapproved import {helper}",
+        "_dsh_receiver.py unapproved import teamup_client._bindings",
+        "_dsh_receiver.py unapproved import teamup_server._sessions",
+        "_dsh_receiver.py unapproved import teamup_client.main",
+    }
+
+
 @pytest.mark.parametrize("skip_setup", [False, True])
 def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
     from . import run_matrix

@@ -18,29 +18,28 @@ from test_loop import (
     tool,
     wait_for,
 )
-from test_wake import FakeClaudeCode, InstallDeveloper, until
+from test_wake import InstallDeveloper, until, wake_receiver, wake_session
 
 SUFFIX = "Read them with teamup_read_messages using after, then answer only where you are needed."
 
 
 def contents(harness):
-    return [
-        frames[1]["message"]["content"] for frames in harness.received if len(frames) == 2
-    ]
+    return [harness.content(delivery) for delivery in harness.received]
 
 
 async def run_catch_up(root, port):
     alice = Developer(root, "alice", port)
     bob = Developer(root, "bob", port)
-    harness = FakeClaudeCode(root, "bob")
+    harness = wake_session(root, "bob")
     config = json.loads(bob.config_path.read_text())
     config["bindings"][0]["session_key"] = harness.session_id
-    config["bindings"][0]["harness"] = "claude-code"
+    config["bindings"][0]["harness"] = harness.kind
     bob.config_path.write_text(json.dumps(config))
     keys = json.dumps({"alice": alice.enrollment_key, "bob": bob.enrollment_key})
     store = bob.socket_path.with_name(f"{bob.socket_path.name}.notices.sqlite3")
 
     with (
+        wake_receiver(bob, harness),
         process(
             "teamup_server.main", "server/src",
             ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
@@ -60,7 +59,7 @@ async def run_catch_up(root, port):
                 await tool(sender, "ack_board", room_id=rooms[name], version=board["version"])
 
             with bob.daemon():
-                async with bob.agent(harness.env(), identity_source="claude-code") as agent:
+                async with bob.agent(harness.env()) as agent:
                     me = await tool(agent, "register", name="Reviewer",
                                     description="Reviews changes and answers questions.")
                     for room_id in rooms.values():
@@ -102,7 +101,7 @@ async def run_catch_up(root, port):
                 db.execute("UPDATE binding_contacts SET last_contact = last_contact - 120")
 
             with bob.daemon():
-                async with bob.agent(harness.env(), identity_source="claude-code") as agent:
+                async with bob.agent(harness.env()) as agent:
                     prompts = await until(
                         lambda: [text for text in contents(harness)
                                  if text.startswith("TeamUp catch-up")],
