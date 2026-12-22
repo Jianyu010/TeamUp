@@ -116,6 +116,7 @@ def test_desktop_launcher_attaches_to_headless_client(login_server, alternate_sp
                     sleep(0.05)
                 if headless.poll() is not None:
                     pytest.fail(f"Headless Client exited: {headless.stderr.read().decode()}")
+                assert client_socket.is_socket(), "The headless Client did not open its socket in time"
                 original = client_socket.stat()
                 params = {"profile": str(profile)}
                 assert asyncio.run(call(client_socket, owner, "sessions", {})) == {"sessions": []}
