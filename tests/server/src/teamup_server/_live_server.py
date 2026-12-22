@@ -145,7 +145,9 @@ def _described(request):
 
 
 class _TimedClient(_TailClient):
-    """With the watcher armed, a read timeout also reports the Server's stacks."""
+    """Once ``watch`` is called, a read timeout also reports the Server's stacks."""
+
+    _process = None
 
     def watch(self, process, dump_trigger):
         self._process = process
@@ -157,6 +159,8 @@ class _TimedClient(_TailClient):
         self._dump_lock = threading.Lock()
 
     def send(self, request, *args, **kwargs):
+        if self._process is None:
+            return super().send(request, *args, **kwargs)
         started = request.extensions["teamup_test_started"] = monotonic()
         response = super().send(request, *args, **kwargs)
         with self._history_lock:
@@ -164,6 +168,8 @@ class _TimedClient(_TailClient):
         return response
 
     def _report(self, error):
+        if self._process is None:
+            return super()._report(error)
         request = error.request
         started = request.extensions.get("teamup_test_started")
         waited = "an unknown time" if started is None else f"{monotonic() - started:.2f}s"
@@ -171,14 +177,15 @@ class _TimedClient(_TailClient):
             history = list(self._history)
         # Read the tail before asking for the dump, which also goes to stderr.
         tail = super()._report(error)
-        exit_code = self._process.poll()
-        if exit_code is None:
-            state = "running"
-            with self._dump_lock:
+        with self._dump_lock:
+            # Checked in turn: the Server may exit while another report has the lock.
+            exit_code = self._process.poll()
+            if exit_code is None:
+                state = "running"
                 stacks = request_stack_dump(self._dump_trigger)
-        else:
-            state = f"exited {exit_code}"
-            stacks = "(none: the Server has exited)"
+            else:
+                state = f"exited {exit_code}"
+                stacks = "(none: the Server has exited)"
         return "\n".join(
             [
                 f"Stalled request: {_described(request)} after {waited}",
@@ -192,8 +199,12 @@ class _TimedClient(_TailClient):
         )
 
 
-def _await_ready(client, process, timeout):
-    """Poll the Server until it answers unauthenticated, or fail the test."""
+def _await_ready(client, process, timeout, dump_trigger=None):
+    """Poll the Server until it answers unauthenticated, or fail the test.
+
+    With ``dump_trigger``, a Server that never answers is asked for its stacks, but
+    only once the budget is spent: a probe must not use it up waiting for a dump.
+    """
     deadline = monotonic() + timeout
     last_error = None
     while monotonic() < deadline and process.poll() is None:
@@ -216,4 +227,9 @@ def _await_ready(client, process, timeout):
         f"Server did not start within {timeout:g} seconds "
         f"(last probe error: {last_error or 'none'})\n"
         f"Server stderr tail:\n{_stderr_tail(process.stderr_log)}"
+        + (
+            f"\nServer stacks at the timeout:\n{request_stack_dump(dump_trigger)}"
+            if dump_trigger
+            else ""
+        )
     )

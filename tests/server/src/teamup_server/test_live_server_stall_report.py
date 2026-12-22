@@ -141,6 +141,103 @@ def test_a_streamed_request_is_reported_too(tmp_path):
     assert "Stalled request: GET /v1/events after" in failure.value.__notes__[0]
 
 
+def test_a_server_that_exits_while_a_report_waits_its_turn_is_not_asked(tmp_path):
+    process, done = _Process(), []
+
+    def stall():
+        with pytest.raises(httpx.ReadTimeout) as failure:
+            client.get("/v1/inbox")
+        done.append(failure.value.__notes__[0])
+
+    with _client(tmp_path, process) as client:
+        waiting = threading.Event()
+
+        class Lock:
+            def __enter__(self):
+                waiting.set()
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        lock = threading.Lock()
+        client._dump_lock = Lock()
+        with lock:
+            thread = threading.Thread(target=stall)
+            thread.start()
+            assert waiting.wait(timeout=10)
+            process._returncode = 3
+        thread.join(timeout=10)
+    assert "Server process: exited 3" in done[0]
+    assert not (tmp_path / "server.stall-dump").exists()
+
+
+@pytest.mark.parametrize("path", ["/v1/body", "/v1/moved"])
+def test_a_timeout_in_the_body_or_after_a_redirect_is_reported_in_full(path, tmp_path):
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"first"
+            raise httpx.ReadTimeout("stalled")  # raised without a request, as httpcore's is
+
+    def handle(request):
+        if request.url.path == "/v1/moved":
+            return httpx.Response(307, headers={"Location": "/v1/body"})
+        return httpx.Response(200, stream=Body())
+
+    with (
+        _TimedClient(
+            base_url="http://test",
+            trust_env=False,
+            transport=httpx.MockTransport(handle),
+            stderr_path=tmp_path / "server.stderr.log",
+            follow_redirects=True,
+        ) as client,
+        pytest.raises(httpx.ReadTimeout) as failure,
+    ):
+        client.watch(_Process(), tmp_path / "server.stall-dump")
+        client.get(path)
+    [report] = failure.value.__notes__
+    assert "Stalled request: GET /v1/body after" in report
+    assert "an unknown time" not in report
+
+
+def test_readiness_probes_never_wait_for_a_dump(monkeypatch, tmp_path):
+    asked = []
+    monkeypatch.setattr(
+        _live_server, "request_stack_dump", lambda path: asked.append(path) or "stacks"
+    )
+    probes = []
+
+    def handle(request):
+        probes.append(request)
+        if len(probes) < 3:
+            raise httpx.ReadTimeout("still starting", request=request)
+        return httpx.Response(401)
+
+    process = _Process()
+    process.stderr_log = tmp_path / "server.stderr.log"
+    trigger = tmp_path / "server.stall-dump"
+
+    def client(handler):
+        return _TimedClient(
+            base_url="http://test",
+            transport=httpx.MockTransport(handler),
+            stderr_path=process.stderr_log,
+        )
+
+    with client(handle) as starting:
+        _live_server._await_ready(starting, process, 5.0, trigger)
+    assert len(probes) == 3 and asked == []
+
+    def never(request):
+        raise httpx.ReadTimeout("still starting", request=request)
+
+    # A Server that never answers is asked once, after its budget is spent.
+    with client(never) as stuck, pytest.raises(pytest.fail.Exception, match="stacks"):
+        _live_server._await_ready(stuck, process, 0.1, trigger)
+    assert asked == [trigger]
+
+
 def test_an_answered_request_stays_quiet(capsys, tmp_path):
     with _client(tmp_path) as client:
         assert client.get("/v1/answered").status_code == 200
