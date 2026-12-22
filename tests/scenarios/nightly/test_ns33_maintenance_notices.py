@@ -1,5 +1,6 @@
 """Exercise maintenance notices through real browser Consoles."""
 
+import sys
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
@@ -22,6 +23,11 @@ from tests.scenarios._stack import Server, new_secret, wait_for
 
 BANNER = "#maintenance-notice-banner"
 DIALOG = "#maintenance-notice-dialog"
+# A Console learns of an outage from its next version poll: up to 5 s until the
+# poll, then the Client's observation budget, which is 10 s on Windows and 2 s
+# elsewhere. Windows reports a refused loopback connect only after about 2 s, and
+# the Client tries twice, so an answer there takes about 4 s.
+OUTAGE_SHOWN_MS = 20_000 if sys.platform == "win32" else 8_000
 
 
 def origin(url):
@@ -84,7 +90,9 @@ def test_open_consoles_and_late_reconnect_see_restart_outcome(ws, outcome, title
             page.unroute("**/api/versions")
             expect(page.locator("#server-version")).to_have_text(known_version)
             server.stop()
-            expect(other.locator("#connection")).to_have_text("Reconnecting…")
+            expect(other.locator("#connection")).to_have_text(
+                "Reconnecting…", timeout=OUTAGE_SHOWN_MS
+            )
             expect(other.locator(BANNER)).to_be_hidden()
             expect(other.locator(DIALOG)).to_be_hidden()
             server.start()
@@ -104,7 +112,9 @@ def test_open_consoles_and_late_reconnect_see_restart_outcome(ws, outcome, title
             what="announced maintenance start",
         )
         server.stop()
-        expect(other.locator("#connection")).to_have_text("Reconnecting…")
+        expect(other.locator("#connection")).to_have_text(
+            "Reconnecting…", timeout=OUTAGE_SHOWN_MS
+        )
         expect(other.locator(BANNER)).to_be_visible()
         expect(other.locator(DIALOG)).to_be_hidden()
         server.start()
