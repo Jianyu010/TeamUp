@@ -15,7 +15,7 @@ from test_loop import (
     tcp_is_ready,
     tool,
     trust_room_accounts,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import InstallDeveloper, until, wake_receiver, wake_session
 
@@ -59,7 +59,7 @@ async def run_deferred_handoff(root, port):
         leader.daemon(),
         peer.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with (
             harness.running(),
             successor_harness.running(),

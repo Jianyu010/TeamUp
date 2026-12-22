@@ -16,7 +16,7 @@ from test_loop import (
     seed_accounts,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
 
@@ -41,7 +41,7 @@ async def run(root, port):
         ) as server,
         leader.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         # No harness plugin attaches, so nothing can wake this session.
         async with leader.agent() as agent:
             profile = await tool(

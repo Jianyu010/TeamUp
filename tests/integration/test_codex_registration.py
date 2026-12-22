@@ -10,10 +10,16 @@ from uuid import uuid4
 
 import pytest
 from test_codex_wake import call
-from test_loop import available_port, private_data_dir, process, tcp_is_ready, wait_for
+from test_loop import (
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    wait_for_start,
+)
 from test_wake import InstallDeveloper
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -59,7 +65,7 @@ async def hook(
                 }
             ).encode()
         ),
-        timeout=10,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert child.returncode == 0, stderr.decode()
     assert stdout == stderr == b""
@@ -140,7 +146,7 @@ async def check_auto_registration(root, port):
     # A lifecycle event while the Client is down has no effect on the turn.
     await hook(developer, new_thread)
     with server(root, port, developer) as upstream:
-        wait_for(lambda: tcp_is_ready(port), upstream)
+        wait_for_start(lambda: tcp_is_ready(port), upstream)
         with developer.daemon():
             async with developer.agent({"TEAMUP_BINDING_KEY": legacy_key}, identity_source=None) as legacy:
                 original = await call(
@@ -195,7 +201,7 @@ async def check_owner_approval(root, port):
     declined, approved = str(uuid4()), str(uuid4())
 
     with server(root, port, developer) as upstream, developer.daemon():
-        wait_for(lambda: tcp_is_ready(port), upstream)
+        wait_for_start(lambda: tcp_is_ready(port), upstream)
         for thread in (declined, approved):
             await hook(developer, thread)
             assert developer.sessions()[thread]["state"] == "pending"

@@ -25,6 +25,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     wait_for,
+    wait_for_start,
 )
 from test_wake import InstallDeveloper, complete_denied, until
 
@@ -180,7 +181,7 @@ async def run_codex_wake(root, port):
         a.daemon(),
         b.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with a.agent() as agent_a, b.codex_process() as codex_mcp:
             alice = await call(
                 agent_a,
@@ -378,7 +379,7 @@ async def check_signed_in_console_wake(root, port):
         ) as server,
         a.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with (
             b.signed_in_console(password) as console,
             a.agent() as agent_a,
@@ -442,7 +443,7 @@ async def run_codex_wake_across_restart(root, port):
         ) as server,
         a.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with a.agent() as agent_a:
             alice = await call(
                 agent_a,
@@ -562,7 +563,7 @@ def test_dm_queues_for_the_recipient_codex_thread_and_deduplicates():
             ) as server,
             sender.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with sender.agent() as alice:
                 a = await call(alice, None, "register", name="Backend", description="Sends DM handoffs.")
                 with recipient.daemon():

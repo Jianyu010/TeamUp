@@ -16,7 +16,7 @@ import pytest
 from teamup_core.collaboration import _ACCOUNT_SCHEMA, _SCHEMA, Collaboration
 from teamup_server.main import create_app
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import SERVER_PYTHONPATH
 
 
@@ -54,7 +54,7 @@ def live_server(db_path):
         httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
     ):
         try:
-            deadline = monotonic() + 5
+            deadline = monotonic() + PROCESS_START_TIMEOUT
             while monotonic() < deadline and process.poll() is None:
                 try:
                     response = client.get("/v1/members/me")
@@ -66,7 +66,7 @@ def live_server(db_path):
             else:
                 if process.poll() is not None:
                     pytest.fail(f"Server exited on startup: {process.stderr.read()}")
-                pytest.fail("Server did not start within 5 seconds")
+                pytest.fail(f"Server did not start within {PROCESS_START_TIMEOUT:g} seconds")
             yield client
         finally:
             if process.poll() is None:

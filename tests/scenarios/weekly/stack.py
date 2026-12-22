@@ -24,7 +24,12 @@ from teamup_client.ipc import ClientError, attach
 from teamup_client.ipc import call as ipc_call
 
 from tests._dsh_receiver import DshReceiver
-from tests._env import assert_isolated_drivers, isolated_client_config, minimal_env
+from tests._env import (
+    PROCESS_START_TIMEOUT,
+    assert_isolated_drivers,
+    isolated_client_config,
+    minimal_env,
+)
 from tests._source import (
     CLIENT_PYTHONPATH,
     CLIENT_SOURCES,
@@ -307,7 +312,8 @@ class Developer:
             await wait_until(
                 lambda: client_is_ready(self.socket_path, child),
                 f"{self.name} client socket",
-                child=child,
+                PROCESS_START_TIMEOUT,
+                child,
             )
             await self.hold_attachment()
         except BaseException:
@@ -516,7 +522,9 @@ class Stack:
 
     async def start(self) -> None:
         child = self.server.start()
-        await wait_until(lambda: tcp_is_ready(self.port), "server port", child=child)
+        await wait_until(
+            lambda: tcp_is_ready(self.port), "server port", PROCESS_START_TIMEOUT, child
+        )
         if self.accounts:
             async with httpx.AsyncClient(trust_env=False) as api:
                 for index, names in enumerate(self.accounts, start=1):

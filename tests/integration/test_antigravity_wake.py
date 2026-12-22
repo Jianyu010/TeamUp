@@ -18,7 +18,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import (
     InstallDeveloper,
@@ -53,8 +53,8 @@ async def run_antigravity_wake(root, port, conversation, command, message, *, si
             ["serve", "--config", recipient.config_path], recipient.log, sidecar_env,
         ) as client,
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
-        wait_for(lambda: client_is_ready(recipient.socket_path, client), client)
+        wait_for_start(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: client_is_ready(recipient.socket_path, client), client)
         async with (
             sender.agent() as alice,
             recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}, identity_source=None) as bob,
@@ -158,7 +158,7 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
         args = ["serve", "--config", recipient.config_path]
         with process("teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
                      root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys}) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             with sender.daemon():
                 async with sender.agent() as alice:
                     owner, room_id = await register_sender(alice, "Synthetic Antigravity merge")
@@ -183,7 +183,7 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
                         return event_ids
 
                     with process("teamup_client.main", "client/shared/src", args, recipient.log, env) as client:
-                        wait_for(lambda: client_is_ready(recipient.socket_path, client), client)
+                        wait_for_start(lambda: client_is_ready(recipient.socket_path, client), client)
                         async with recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}) as bob:
                             member = await tool(bob, "register", name="Merge worker", description="Isolated batching test")
                             await tool(bob, "join_room", room_id=room_id)
@@ -198,13 +198,13 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
                         recipient.socket_path.unlink(missing_ok=True)
                         await send_mentions()
                         with process("teamup_client.main", "client/shared/src", args, recipient.log, env) as client:
-                            wait_for(lambda: client_is_ready(recipient.socket_path, client), client)
+                            wait_for_start(lambda: client_is_ready(recipient.socket_path, client), client)
                             async with recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}):
                                 event_ids = await wait_for_handoffs()
                         if outcome != "submitted":
                             recipient.socket_path.unlink(missing_ok=True)
                             with process("teamup_client.main", "client/shared/src", args, recipient.log, env) as client:
-                                wait_for(lambda: client_is_ready(recipient.socket_path, client), client)
+                                wait_for_start(lambda: client_is_ready(recipient.socket_path, client), client)
                                 async with recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}):
                                     await asyncio.sleep(2)
                                     assert all(harness_states(recipient).get(item["message_id"]) == outcome
